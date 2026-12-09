@@ -7,7 +7,7 @@ An opinionated, unified Wayland desktop environment built in Rust on [Smithay](h
 ## Guiding Principles
 
 ### 1. Unified Vertical Stack
-Own both the compositor and the desktop shell (bar, centered launcher, notifications, and window chrome) inside a single shared GPU pipeline. Eliminating `wlr-layer-shell` multi-process seams removes IPC latency, synchronization glitches, and visual discontinuities while allowing unused Wayland protocols to be pruned.
+Own both the compositor and the desktop shell (bar, centered launcher, notifications, and window chrome) as one tightly coupled stack, eliminating `wlr-layer-shell` and pruning unused Wayland protocols. The shell runs as a separate supervised process for crash isolation and draws directly into the compositor's single-pass GPU pipeline over the `wgpu` bridge.
 
 ### 2. Rust + Smithay + Vulkan / `wgpu`
 Use **Smithay** for Wayland, DRM/KMS, and input protocol plumbing. Initialize **Vulkan** directly via `ash` to control DMA-BUF imports, DRM format modifiers, and explicit sync (`linux-drm-syncobj-v1`), then wrap that Vulkan device into `wgpu` via `wgpu-hal` so client surfaces and Rune UI render together in a single zero-copy pass.
@@ -38,7 +38,7 @@ Scaling and peripheral shrinking happen purely in the `wgpu` transform pass—av
 Render Server-Side Decorations directly in **Rune**—full titlebars for floating windows, tab strips for stacked/tabbed containers, and 1px borders for tiling—automatically inheriting compositor transforms and semantic theme tokens.
 
 ### 6. Semantic Tokens & Parametric Roundness
-Drive **Strata**, **Runeshell**, and window chrome from a single dark-first semantic token schema:
+Drive **Strata**, the **Kylver shell**, and window chrome from a single dark-first semantic token schema:
 
 - `surface.*`
 - `border.*`
@@ -52,7 +52,7 @@ A `0–200%` parametric roundness multiplier is enforced consistently via concen
 ### 7. Zero-Bash Desktop Glue & Standard Packaging
 Replace shell-script desktop glue with:
 
-- A native Rust control daemon and CLI (`runectl`) using `zbus` for D-Bus and atomic TOML theme reloads.
+- A native Rust control daemon and CLI (`kylverctl`) using `zbus` for D-Bus and atomic TOML theme reloads.
 - Capability-gated **Luau** for user workflows and automation.
 - `systemd --user` for session and daemon supervision.
 - Standard distro packaging with immutable defaults in `/usr/share/` and user overrides strictly in `~/.config/`, eliminating configuration migration scripts.
@@ -63,14 +63,15 @@ Replace shell-script desktop glue with:
 flowchart LR
     Inputs["Wayland / DRM / Input (Smithay)"] --> Reducer["Pure Reducer\n(State, Action) -> (DesiredState, Effects[])"]
     Luau["Sandboxed Luau\nLayout Plugins (WindowPose)"] --> Reducer
-    Control["runectl / D-Bus (zbus)\n& Atomic TOML Tokens"] --> Reducer
+    Control["kylverctl / D-Bus (zbus)\n& Atomic TOML Tokens"] --> Reducer
+    Shell["Kylver Shell Process\n(Rune UI via wgpu Bridge)"] --> Pipeline
 
     Reducer --> Effects["Async Rust Effect Host"]
     Reducer --> Spring["Critically Damped\nSpring Reconciler"]
 
     Spring --> Pipeline["Single-Pass GPU Pipeline\nash (DMA-BUF + syncobj) -> wgpu-hal -> wgpu"]
     Tokens["Semantic Tokens &\nParametric Roundness (SDF)"] --> Pipeline
-    Pipeline --> Output["Client Surfaces + Runeshell + Rune SSD"]
+    Pipeline --> Output["Client Surfaces + Kylver Shell + Rune SSD"]
 ```
 
 ## Development
