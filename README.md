@@ -1,0 +1,90 @@
+# kylver-de
+
+An opinionated, unified Wayland desktop environment built in Rust on [Smithay](https://github.com/Smithay/smithay), Vulkan (`ash`), `wgpu`, and Rune UI.
+
+> **Status:** Early repository initialization. Core architecture and workspace scaffolding are being established.
+
+## Guiding Principles
+
+### 1. Unified Vertical Stack
+Own both the compositor and the desktop shell (bar, centered launcher, notifications, and window chrome) inside a single shared GPU pipeline. Eliminating `wlr-layer-shell` multi-process seams removes IPC latency, synchronization glitches, and visual discontinuities while allowing unused Wayland protocols to be pruned.
+
+### 2. Rust + Smithay + Vulkan / `wgpu`
+Use **Smithay** for Wayland, DRM/KMS, and input protocol plumbing. Initialize **Vulkan** directly via `ash` to control DMA-BUF imports, DRM format modifiers, and explicit sync (`linux-drm-syncobj-v1`), then wrap that Vulkan device into `wgpu` via `wgpu-hal` so client surfaces and Rune UI render together in a single zero-copy pass.
+
+### 3. Elm-Style Reducer & Spring Reconciler
+Drive all compositor and shell state transitions through a pure loop:
+
+```text
+(State, Action) -> (DesiredState, Effects[])
+```
+
+The Rust host executes emitted side effects asynchronously and continuously reconciles `current_visual_state` toward `DesiredState` using critically damped springs—while snapping 1:1 with zero lag during live pointer drags and resizes.
+
+### 4. Transform-Rich `WindowPose` & Luau Layouts
+Sandboxed **Luau** layout plugins emit a transform-rich `WindowPose` rather than flat integer rectangles:
+
+- `rect`
+- `scale`
+- `anchor` (normalized)
+- `rotation`
+- `z_index`
+- `opacity`
+- `decorations`
+
+Scaling and peripheral shrinking happen purely in the `wgpu` transform pass—avoiding expensive client reflows—while normalized anchors let edge windows expand inward over neighbors without cursor oscillation. Floating, tiling, and experimental layouts all share this single contract.
+
+### 5. Layout-Aware Rune SSD
+Render Server-Side Decorations directly in **Rune**—full titlebars for floating windows, tab strips for stacked/tabbed containers, and 1px borders for tiling—automatically inheriting compositor transforms and semantic theme tokens.
+
+### 6. Semantic Tokens & Parametric Roundness
+Drive **Strata**, **Runeshell**, and window chrome from a single dark-first semantic token schema:
+
+- `surface.*`
+- `border.*`
+- `text.*`
+- `type.*`
+- `space.*`
+- `motion.*`
+
+A `0–200%` parametric roundness multiplier is enforced consistently via concentric inner-radius math and compositor-level `wgpu` SDF clipping.
+
+### 7. Zero-Bash Desktop Glue & Standard Packaging
+Replace shell-script desktop glue with:
+
+- A native Rust control daemon and CLI (`runectl`) using `zbus` for D-Bus and atomic TOML theme reloads.
+- Capability-gated **Luau** for user workflows and automation.
+- `systemd --user` for session and daemon supervision.
+- Standard distro packaging with immutable defaults in `/usr/share/` and user overrides strictly in `~/.config/`, eliminating configuration migration scripts.
+
+## High-Level Architecture
+
+```mermaid
+flowchart LR
+    Inputs["Wayland / DRM / Input (Smithay)"] --> Reducer["Pure Reducer\n(State, Action) -> (DesiredState, Effects[])"]
+    Luau["Sandboxed Luau\nLayout Plugins (WindowPose)"] --> Reducer
+    Control["runectl / D-Bus (zbus)\n& Atomic TOML Tokens"] --> Reducer
+
+    Reducer --> Effects["Async Rust Effect Host"]
+    Reducer --> Spring["Critically Damped\nSpring Reconciler"]
+
+    Spring --> Pipeline["Single-Pass GPU Pipeline\nash (DMA-BUF + syncobj) -> wgpu-hal -> wgpu"]
+    Tokens["Semantic Tokens &\nParametric Roundness (SDF)"] --> Pipeline
+    Pipeline --> Output["Client Surfaces + Runeshell + Rune SSD"]
+```
+
+## Development
+
+```bash
+# Type-check the workspace
+cargo check --workspace
+
+# Run lints
+cargo clippy --workspace --all-targets
+
+# Run tests
+cargo test --workspace
+
+# Check formatting
+cargo fmt --all -- --check
+```
