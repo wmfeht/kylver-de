@@ -1,16 +1,49 @@
+# Unified virtual workspace for kylver-de (see docs/architecture/workspace.md).
 [workspace]
-members = ["."]
 resolver = "3"
+members = [
+    # Layer 0 — Pure foundations
+    "crates/kylver-tokens",
+    "crates/kylver-protocol",
+    "crates/kylver-core",
+
+    # Layer 1 — Shared scripting & self-contained UI kit
+    "crates/kylver-luau",
+    "crates/kylver-kit",
+
+    # Layer 2 — GPU host & compositor stack
+    "crates/kylver-gpu",
+    "crates/kylver-ssd",
+    "crates/kylver-compositor",
+
+    # Layer 3 — Out-of-process GPU-free shell stack
+    "crates/kylver-services",
+    "crates/kylver-shell-core",
+    "crates/kylver-shell-ui",
+
+    # Layer 4 — Thin binaries
+    "crates/kylver",
+    "crates/kylver-shell",
+    "crates/kylverctl",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.99.1"
+license = "MIT"
 publish = false
+
+# Add internal crates and shared external dependencies here as crates begin using them
+# (Cargo warns on unused `[workspace.dependencies]` entries).
+[workspace.dependencies]
 
 [workspace.lints.rust]
 missing_docs = "warn"
-unsafe_op_in_unsafe_fn = "warn"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unused_unsafe = "deny"
 
 [workspace.lints.clippy]
 correctness = { level = "deny", priority = -1 }
@@ -18,30 +51,26 @@ suspicious = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
-undocumented_unsafe_blocks = "warn"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+missing_safety_doc = "deny"
+multiple_unsafe_ops_per_block = "deny"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "warn"
+unwrap_used = "warn"
 
-[package]
-name = "kylver-de"
-description = "Unified Smithay-based Wayland desktop environment"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
-
-[lints]
-workspace = true
-
-[dependencies]
-
+# Keep dev builds light when linking Rune + wgpu, matching Strata and RuneShell.
 [profile.dev]
-opt-level = 0
-debug = true
+debug = 0
 
 [profile.dev.package."*"]
 opt-level = 3
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = true
 codegen-units = 1
-strip = true

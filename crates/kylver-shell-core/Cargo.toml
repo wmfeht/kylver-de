@@ -1,0 +1,13 @@
+[package]
+name = "kylver-shell-core"
+description = "GPU-free Rune client host, memfd instance/atlas streaming, and kylver_shell_v1 Wayland client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

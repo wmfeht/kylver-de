@@ -1,0 +1,13 @@
+[package]
+name = "kylver-shell-ui"
+description = "Kylver shell Rune UI chrome: status bar, centered launcher, quick settings, dock, notifications, settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

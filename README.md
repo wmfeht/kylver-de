@@ -38,7 +38,7 @@ Scaling and peripheral shrinking happen purely in the `wgpu` transform pass—av
 Render Server-Side Decorations directly in **Rune**—full titlebars for floating windows, tab strips for stacked/tabbed containers, and 1px borders for tiling—automatically inheriting compositor transforms and semantic theme tokens.
 
 ### 6. Semantic Tokens & Parametric Roundness
-Drive **Strata**, the **Kylver shell**, and window chrome from a single dark-first semantic token schema:
+Drive the **Kylver shell** and window chrome from a single dark-first semantic token schema:
 
 - `surface.*`
 - `border.*`
@@ -78,6 +78,8 @@ flowchart LR
 
 See [docs/architecture/](docs/architecture/README.md) for detailed design documents and research findings:
 
+- [Workspace Architecture & Crate Layering](docs/architecture/workspace.md)
+- [ADR-001: Process Boundary, In-Compositor SSD, and `kylver_shell_v1`](docs/architecture/adr-001-shell-boundary-and-protocol.md)
 - [Embedding Rune Out-of-Process in a Smithay Compositor: Findings & Optimization Roadmap](docs/architecture/poc-rune-out-of-process.md)
 
 ## Development

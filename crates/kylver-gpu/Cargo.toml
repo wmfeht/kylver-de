@@ -1,0 +1,13 @@
+[package]
+name = "kylver-gpu"
+description = "Vulkan (ash) + wgpu-hal device bridge, DMA-BUF explicit sync, Rune renderer host, and Direct Scanout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

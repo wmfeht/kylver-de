@@ -3,5 +3,57 @@
 version = 4
 
 [[package]]
-name = "kylver-de"
+name = "kylver"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-compositor"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-core"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-gpu"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-kit"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-luau"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-services"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-shell"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-shell-core"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-shell-ui"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-ssd"
+version = "0.1.0"
+
+[[package]]
+name = "kylver-tokens"
+version = "0.1.0"
+
+[[package]]
+name = "kylverctl"
 version = "0.1.0"

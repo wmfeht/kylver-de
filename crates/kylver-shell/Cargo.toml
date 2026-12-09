@@ -1,0 +1,13 @@
+[package]
+name = "kylver-shell"
+description = "Kylver out-of-process GPU-free desktop shell daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

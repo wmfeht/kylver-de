@@ -1,0 +1,13 @@
+[package]
+name = "kylver-tokens"
+description = "Dark-first semantic design tokens, parametric roundness, and atomic TOML theme loading"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
