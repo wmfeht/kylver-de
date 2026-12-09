@@ -7,7 +7,7 @@ An opinionated, unified Wayland desktop environment built in Rust on [Smithay](h
 ## Guiding Principles
 
 ### 1. Unified Vertical Stack
-Own both the compositor and the desktop shell (bar, centered launcher, notifications, and window chrome) as one tightly coupled stack, eliminating `wlr-layer-shell` and pruning unused Wayland protocols. The shell runs as a separate supervised process for crash isolation and draws directly into the compositor's single-pass GPU pipeline over the `wgpu` bridge.
+Own both the compositor and the desktop shell (bar, centered launcher, notifications, and window chrome) as one tightly coupled stack, eliminating `wlr-layer-shell` and pruning unused Wayland protocols. The shell runs as a separate, GPU-free supervised process for crash isolation and streams `rune::render::Instance` buffers and incremental glyph atlas rows over `memfd` into the compositor's single-pass Vulkan/`wgpu` pipeline.
 
 ### 2. Rust + Smithay + Vulkan / `wgpu`
 Use **Smithay** for Wayland, DRM/KMS, and input protocol plumbing. Initialize **Vulkan** directly via `ash` to control DMA-BUF imports, DRM format modifiers, and explicit sync (`linux-drm-syncobj-v1`), then wrap that Vulkan device into `wgpu` via `wgpu-hal` so client surfaces and Rune UI render together in a single zero-copy pass.
@@ -64,15 +64,21 @@ flowchart LR
     Inputs["Wayland / DRM / Input (Smithay)"] --> Reducer["Pure Reducer\n(State, Action) -> (DesiredState, Effects[])"]
     Luau["Sandboxed Luau\nLayout Plugins (WindowPose)"] --> Reducer
     Control["kylverctl / D-Bus (zbus)\n& Atomic TOML Tokens"] --> Reducer
-    Shell["Kylver Shell Process\n(Rune UI via wgpu Bridge)"] --> Pipeline
+    Shell["Kylver Shell Process (GPU-free)\nRune Instance + Atlas memfd Stream"] --> Pipeline
 
     Reducer --> Effects["Async Rust Effect Host"]
     Reducer --> Spring["Critically Damped\nSpring Reconciler"]
 
-    Spring --> Pipeline["Single-Pass GPU Pipeline\nash (DMA-BUF + syncobj) -> wgpu-hal -> wgpu"]
+    Spring --> Pipeline["Single-Pass GPU Pipeline\nash + wgpu-hal -> wgpu + Rune Renderer\n(Direct Scanout Bypass when Unobstructed)"]
     Tokens["Semantic Tokens &\nParametric Roundness (SDF)"] --> Pipeline
     Pipeline --> Output["Client Surfaces + Kylver Shell + Rune SSD"]
 ```
+
+## Architecture Docs
+
+See [docs/architecture/](docs/architecture/README.md) for detailed design documents and research findings:
+
+- [Embedding Rune Out-of-Process in a Smithay Compositor: Findings & Optimization Roadmap](docs/architecture/poc-rune-out-of-process.md)
 
 ## Development
 
