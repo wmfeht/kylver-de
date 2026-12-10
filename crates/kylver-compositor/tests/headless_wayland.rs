@@ -349,6 +349,8 @@ fn advertises_core_protocols_and_prunes_wlr_layer_shell() {
         "wl_seat",
         "wl_output",
         "wl_data_device_manager",
+        "zwp_relative_pointer_manager_v1",
+        "zwp_pointer_constraints_v1",
     ] {
         assert!(
             state.globals.contains(required),

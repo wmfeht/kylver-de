@@ -332,11 +332,14 @@ pub fn build_scene_elements(
     let now = Instant::now();
     let mut elements = Vec::new();
 
-    // 1. Pointer cursor (topmost on bare-metal TTY outputs). Honors client cursor surfaces and
-    // hidden cursors (e.g. fullscreen YouTube) while keeping our software cursor over the Start Menu.
+    // 1. Pointer cursor (topmost on bare-metal TTY outputs). Honors client cursor surfaces,
+    // hidden cursors (e.g. fullscreen YouTube), and active FPS pointer locks while keeping our
+    // software cursor visible over the Start Menu.
     if let Some(cursor) = cursor_buffer {
         let force_default_cursor = launcher.is_some();
+        let locked_hidden = !force_default_cursor && state.is_pointer_locked();
         match &state.cursor_status {
+            _ if locked_hidden => {}
             CursorImageStatus::Hidden if !force_default_cursor => {}
             CursorImageStatus::Surface(cursor_surface) if !force_default_cursor => {
                 let hotspot = with_states(cursor_surface, |states| {

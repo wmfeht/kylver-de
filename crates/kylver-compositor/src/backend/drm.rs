@@ -429,6 +429,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         rt.state.poll_plugin_reloads();
         if rt.state.take_launcher_toggle() {
             rt.launcher.toggle();
+            if rt.launcher.is_open() {
+                rt.state.deactivate_pointer_constraint();
+            }
             rt.needs_redraw = true;
         }
         if let Some(app) = rt.launcher.take_launch() {
@@ -452,6 +455,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 };
             if rt.state.take_launcher_toggle() {
                 rt.launcher.toggle();
+                if rt.launcher.is_open() {
+                    rt.state.deactivate_pointer_constraint();
+                }
                 rt.needs_redraw = true;
             }
             let launcher_updated = rt.launcher.render_if_needed();
@@ -506,16 +512,55 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
             rt.needs_redraw = true;
         }
         InputEvent::PointerMotion { event } => {
-            let next = rt
-                .state
-                .clamp_pointer(rt.state.pointer_location + event.delta());
             if rt.launcher.is_open() {
+                let next = rt
+                    .state
+                    .clamp_pointer(rt.state.pointer_location + event.delta());
                 rt.state.pointer_location = next;
                 rt.launcher.handle_pointer_motion(next);
+                rt.needs_redraw = true;
+            } else if rt.state.has_active_pointer_constraint()
+                || rt.state.core.active_grab().is_some()
+                || rt.state.has_popup_grab()
+            {
+                if rt.bar_hovered {
+                    rt.bar_renderer.pointer_leave();
+                    rt.bar_hovered = false;
+                }
+                if rt.state.apply_relative_pointer_motion(
+                    event.delta(),
+                    event.delta_unaccel(),
+                    event.time_msec(),
+                    event.time(),
+                ) {
+                    rt.needs_redraw = true;
+                }
             } else {
-                route_pointer_motion(rt, next, event.time_msec());
+                let next = rt
+                    .state
+                    .clamp_pointer(rt.state.pointer_location + event.delta());
+                let bar_visible = !rt.state.core.has_active_fullscreen();
+                if bar_visible && (next.y < f64::from(BAR_HEIGHT) || rt.bar_renderer.is_pressing())
+                {
+                    rt.state.pointer_location = next;
+                    rt.bar_hovered = true;
+                    rt.bar_renderer.pointer_move(next.x as f32, next.y as f32);
+                    rt.needs_redraw = true;
+                } else {
+                    if rt.bar_hovered {
+                        rt.bar_renderer.pointer_leave();
+                        rt.bar_hovered = false;
+                    }
+                    if rt.state.apply_relative_pointer_motion(
+                        event.delta(),
+                        event.delta_unaccel(),
+                        event.time_msec(),
+                        event.time(),
+                    ) {
+                        rt.needs_redraw = true;
+                    }
+                }
             }
-            rt.needs_redraw = true;
         }
         InputEvent::PointerMotionAbsolute { event } => {
             let out_size = rt.state.core.output_size();
@@ -547,6 +592,7 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
             if bar_visible
                 && rt.state.core.active_grab().is_none()
                 && !rt.state.has_popup_grab()
+                && !rt.state.has_active_pointer_constraint()
                 && (rt.state.pointer_location.y < f64::from(BAR_HEIGHT)
                     || rt.bar_renderer.is_pressing())
             {
@@ -596,6 +642,9 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
             }
             if rt.state.take_launcher_toggle() {
                 rt.launcher.toggle();
+                if rt.launcher.is_open() {
+                    rt.state.deactivate_pointer_constraint();
+                }
             }
             rt.needs_redraw = true;
         }
@@ -611,6 +660,7 @@ fn route_pointer_motion(
     if bar_visible
         && rt.state.core.active_grab().is_none()
         && !rt.state.has_popup_grab()
+        && !rt.state.has_active_pointer_constraint()
         && (pos.y < f64::from(BAR_HEIGHT) || rt.bar_renderer.is_pressing())
     {
         rt.state.pointer_location = pos;

@@ -24,8 +24,9 @@ use smithay::{
         renderer::utils::on_commit_buffer_handler,
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_fractional_scale, delegate_output, delegate_primary_selection, delegate_seat,
-    delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_keyboard_grab,
     delegate_xwayland_shell,
     desktop::{
@@ -35,7 +36,10 @@ use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, ModifiersState, XkbConfig, xkb},
-        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, Focus, MotionEvent, PointerHandle},
+        pointer::{
+            AxisFrame, ButtonEvent, CursorImageStatus, Focus, MotionEvent, PointerHandle,
+            RelativeMotionEvent,
+        },
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -63,6 +67,11 @@ use smithay::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
         output::{OutputHandler, OutputManagerState},
+        pointer_constraints::{
+            PointerConstraint, PointerConstraintsHandler, PointerConstraintsState,
+            with_pointer_constraint,
+        },
+        relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
         selection::{
             SelectionHandler, SelectionSource, SelectionTarget,
@@ -162,6 +171,10 @@ pub struct KylverState {
     pub xdg_activation_state: XdgActivationState,
     /// `wp_cursor_shape_manager_v1` global state.
     pub cursor_shape_state: CursorShapeManagerState,
+    /// `zwp_relative_pointer_manager_v1` global state (raw mouse deltas for FPS/3D games).
+    pub relative_pointer_state: RelativePointerManagerState,
+    /// `zwp_pointer_constraints_v1` global state (pointer lock & confinement for games).
+    pub pointer_constraints_state: PointerConstraintsState,
     /// `xwayland_shell_v1` global state associating X11 windows with `wl_surface`s.
     pub xwayland_shell_state: XWaylandShellState,
     /// `zwp_xwayland_keyboard_grab_manager_v1` global state (for X11 games / Steam).
@@ -256,6 +269,8 @@ impl KylverState {
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&display_handle);
         let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let popups = PopupManager::default();
@@ -328,6 +343,8 @@ impl KylverState {
             fractional_scale_state,
             xdg_activation_state,
             cursor_shape_state,
+            relative_pointer_state,
+            pointer_constraints_state,
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             xwm: None,
@@ -551,6 +568,9 @@ impl KylverState {
                 if keyboard.is_grabbed() && keyboard.current_focus() != target {
                     keyboard.unset_grab(self);
                 }
+                if self.pointer.current_focus() != target {
+                    self.deactivate_pointer_constraint();
+                }
                 let serial = SERIAL_COUNTER.next_serial();
                 keyboard.set_focus(self, target, serial);
             }
@@ -727,31 +747,307 @@ impl KylverState {
         (pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)).into()
     }
 
+    /// Returns `true` while the focused surface holds an active `zwp_locked_pointer_v1` lock.
+    #[must_use]
+    pub fn is_pointer_locked(&self) -> bool {
+        let Some(focus) = self.pointer.current_focus() else {
+            return false;
+        };
+        let Some(wl) = focus.wl_surface() else {
+            return false;
+        };
+        with_pointer_constraint(&wl, &self.pointer, |constraint| {
+            matches!(
+                constraint.as_deref(),
+                Some(PointerConstraint::Locked(_)) if constraint.as_ref().is_some_and(|c| c.is_active())
+            )
+        })
+    }
+
+    /// Returns `true` while the focused surface holds an active pointer lock or confinement.
+    #[must_use]
+    pub fn has_active_pointer_constraint(&self) -> bool {
+        let Some(focus) = self.pointer.current_focus() else {
+            return false;
+        };
+        let Some(wl) = focus.wl_surface() else {
+            return false;
+        };
+        with_pointer_constraint(&wl, &self.pointer, |constraint| {
+            constraint.is_some_and(|c| c.is_active())
+        })
+    }
+
+    /// Deactivates any active pointer lock/confinement on the current pointer focus (e.g. when
+    /// opening the Start Menu or switching workspaces/windows).
+    pub fn deactivate_pointer_constraint(&mut self) {
+        let Some(focus) = self.pointer.current_focus() else {
+            return;
+        };
+        let Some(wl) = focus.wl_surface() else {
+            return;
+        };
+        with_pointer_constraint(&wl, &self.pointer, |constraint| {
+            if let Some(c) = constraint
+                && c.is_active()
+            {
+                c.deactivate();
+            }
+        });
+    }
+
+    fn surface_bounds_for_wl(&self, surface: &WlSurface) -> Option<Rectangle<f64, Logical>> {
+        if let Some(&win_id) = self.surface_to_window.get(&surface.id())
+            && let Some(win) = self.core.window(win_id)
+        {
+            let pose = self.visual_pose(win_id).unwrap_or(win.desired_pose);
+            let vis_w = f64::from((pose.rect.width * pose.scale).max(1.0));
+            let vis_h = f64::from((pose.rect.height * pose.scale).max(1.0));
+            let vis_x = f64::from(pose.rect.x)
+                + (f64::from(pose.rect.width) - vis_w) * f64::from(pose.anchor.x);
+            let vis_y = f64::from(pose.rect.y)
+                + (f64::from(pose.rect.height) - vis_h) * f64::from(pose.anchor.y);
+            let geo_offset = if self
+                .windows
+                .get(&win_id)
+                .and_then(ManagedWindow::as_wayland)
+                .is_some()
+            {
+                window_geometry_offset(surface)
+            } else {
+                (0, 0).into()
+            };
+            return Some(Rectangle::new(
+                (
+                    f64::from(vis_x.round() as i32 - geo_offset.x),
+                    f64::from(vis_y.round() as i32 - geo_offset.y),
+                )
+                    .into(),
+                (vis_w, vis_h).into(),
+            ));
+        }
+        if let Some(or_win) = self
+            .override_redirect_windows
+            .iter()
+            .rev()
+            .find(|w| w.wl_surface().as_ref() == Some(surface))
+        {
+            let geo = or_win.geometry();
+            return Some(Rectangle::new(
+                (f64::from(geo.loc.x), f64::from(geo.loc.y)).into(),
+                (f64::from(geo.size.w.max(1)), f64::from(geo.size.h.max(1))).into(),
+            ));
+        }
+        None
+    }
+
+    fn try_activate_pointer_constraint(&self, target: &FocusTarget, origin: Point<f64, Logical>) {
+        let Some(wl) = target.wl_surface() else {
+            return;
+        };
+        let local = self.pointer_location - origin;
+        with_pointer_constraint(&wl, &self.pointer, |constraint| {
+            if let Some(c) = constraint
+                && !c.is_active()
+                && c.region()
+                    .is_none_or(|region| region.contains(local.to_i32_round()))
+            {
+                c.activate();
+            }
+        });
+    }
+
+    /// Processes a relative pointer device motion event (`libinput` / hardware mouse) with full
+    /// `zwp_relative_pointer_v1` and `zwp_pointer_constraints_v1` (locked / confined) support.
+    ///
+    /// Returns `true` if the visible cursor position moved on screen.
+    pub fn apply_relative_pointer_motion(
+        &mut self,
+        delta: Point<f64, Logical>,
+        delta_unaccel: Point<f64, Logical>,
+        time_msec: u32,
+        utime: u64,
+    ) -> bool {
+        if self.core.active_grab().is_some() {
+            let next = self.clamp_pointer(self.pointer_location + delta);
+            self.pointer_location = next;
+            self.dispatch(Action::UpdateGrab {
+                pointer: (next.x as f32, next.y as f32),
+            });
+            return true;
+        }
+
+        let serial = SERIAL_COUNTER.next_serial();
+        let rel_event = RelativeMotionEvent {
+            delta,
+            delta_unaccel,
+            utime,
+        };
+
+        // Check active lock/confinement on the currently focused pointer target first so FPS
+        // camera turning never hits screen edges or escapes into the top bar.
+        if let Some(focus) = self.pointer.current_focus()
+            && let Some(wl) = focus.wl_surface().map(std::borrow::Cow::into_owned)
+        {
+            enum ActiveConstraint {
+                Locked,
+                Confined(Option<smithay::wayland::compositor::RegionAttributes>),
+                None,
+            }
+
+            let active = with_pointer_constraint(&wl, &self.pointer, |constraint| match constraint
+                .as_deref()
+            {
+                Some(PointerConstraint::Locked(_))
+                    if constraint.as_ref().is_some_and(|c| c.is_active()) =>
+                {
+                    ActiveConstraint::Locked
+                }
+                Some(PointerConstraint::Confined(confined))
+                    if constraint.as_ref().is_some_and(|c| c.is_active()) =>
+                {
+                    ActiveConstraint::Confined(confined.region().cloned())
+                }
+                _ => ActiveConstraint::None,
+            });
+
+            match active {
+                ActiveConstraint::Locked => {
+                    let origin = self
+                        .surface_bounds_for_wl(&wl)
+                        .map(|r| r.loc)
+                        .unwrap_or_default();
+                    let pointer = self.pointer.clone();
+                    pointer.relative_motion(self, Some((focus, origin)), &rel_event);
+                    pointer.frame(self);
+                    return false;
+                }
+                ActiveConstraint::Confined(region) => {
+                    if let Some(bounds) = self.surface_bounds_for_wl(&wl) {
+                        let min_x = bounds.loc.x;
+                        let min_y = bounds.loc.y;
+                        let max_x = (bounds.loc.x + bounds.size.w - 1.0).max(min_x);
+                        let max_y = (bounds.loc.y + bounds.size.h - 1.0).max(min_y);
+                        let clamp_to_bounds = |p: Point<f64, Logical>| -> Point<f64, Logical> {
+                            self.clamp_pointer(
+                                (p.x.clamp(min_x, max_x), p.y.clamp(min_y, max_y)).into(),
+                            )
+                        };
+                        let in_region = |p: Point<f64, Logical>| -> bool {
+                            region.as_ref().is_none_or(|r| {
+                                let local = p - bounds.loc;
+                                r.contains(local.to_i32_round())
+                            })
+                        };
+
+                        let cand_xy = clamp_to_bounds(self.pointer_location + delta);
+                        let cand_x = clamp_to_bounds(
+                            (self.pointer_location.x + delta.x, self.pointer_location.y).into(),
+                        );
+                        let cand_y = clamp_to_bounds(
+                            (self.pointer_location.x, self.pointer_location.y + delta.y).into(),
+                        );
+                        let next = if in_region(cand_xy) {
+                            cand_xy
+                        } else if in_region(cand_x) {
+                            cand_x
+                        } else if in_region(cand_y) {
+                            cand_y
+                        } else {
+                            self.pointer_location
+                        };
+                        self.pointer_location = next;
+                        let pointer = self.pointer.clone();
+                        pointer.motion(
+                            self,
+                            Some((focus.clone(), bounds.loc)),
+                            &MotionEvent {
+                                location: next,
+                                serial,
+                                time: time_msec,
+                            },
+                        );
+                        pointer.relative_motion(self, Some((focus, bounds.loc)), &rel_event);
+                        pointer.frame(self);
+                        return true;
+                    }
+                }
+                ActiveConstraint::None => {}
+            }
+        }
+
+        // Unconstrained motion: move pointer, deliver both normal + relative motion, and activate
+        // any pending pointer constraint on the surface under the cursor.
+        let next = self.clamp_pointer(self.pointer_location + delta);
+        self.pointer_location = next;
+        let under = self.surface_under_pointer();
+        let pointer = self.pointer.clone();
+        pointer.motion(
+            self,
+            under.clone(),
+            &MotionEvent {
+                location: next,
+                serial,
+                time: time_msec,
+            },
+        );
+        pointer.relative_motion(self, under.clone(), &rel_event);
+        pointer.frame(self);
+
+        if let Some((ref target, origin)) = under {
+            self.try_activate_pointer_constraint(target, origin);
+        }
+        true
+    }
+
     /// Applies a clamped pointer position to either an active grab or Wayland client pointer focus.
     pub fn apply_pointer_motion(&mut self, pos: Point<f64, Logical>, time_msec: u32) {
+        let prev = self.pointer_location;
         let pos = self.clamp_pointer(pos);
-        self.pointer_location = pos;
+        let delta = pos - prev;
 
         if self.core.active_grab().is_some() {
+            self.pointer_location = pos;
             self.dispatch(Action::UpdateGrab {
                 pointer: (pos.x as f32, pos.y as f32),
             });
             return;
         }
 
+        if self.is_pointer_locked() {
+            let utime = u64::from(time_msec) * 1_000;
+            let _ = self.apply_relative_pointer_motion(delta, delta, time_msec, utime);
+            return;
+        }
+
+        self.pointer_location = pos;
         let serial = SERIAL_COUNTER.next_serial();
         let under = self.surface_under_pointer();
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
-            under,
+            under.clone(),
             &MotionEvent {
                 location: pos,
                 serial,
                 time: time_msec,
             },
         );
+        if delta.x != 0.0 || delta.y != 0.0 {
+            pointer.relative_motion(
+                self,
+                under.clone(),
+                &RelativeMotionEvent {
+                    delta,
+                    delta_unaccel: delta,
+                    utime: u64::from(time_msec) * 1_000,
+                },
+            );
+        }
         pointer.frame(self);
+        if let Some((ref target, origin)) = under {
+            self.try_activate_pointer_constraint(target, origin);
+        }
     }
 
     /// Sends Wayland frame-done callbacks to every mapped toplevel, X11 surface, override-redirect
@@ -845,8 +1141,12 @@ impl KylverState {
                 }
             }
             InputEvent::PointerMotion { event } => {
-                let next = self.pointer_location + event.delta();
-                self.apply_pointer_motion(next, event.time_msec());
+                let _ = self.apply_relative_pointer_motion(
+                    event.delta(),
+                    event.delta_unaccel(),
+                    event.time_msec(),
+                    event.time(),
+                );
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 let out_size = self.core.output_size();
@@ -1522,6 +1822,73 @@ impl ServerDndGrabHandler for KylverState {
     fn send(&mut self, _mime_type: String, _fd: OwnedFd, _seat: Seat<Self>) {}
 }
 
+impl PointerConstraintsHandler for KylverState {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        // If the pointer hasn't moved since this window mapped, enter the surface under the
+        // current cursor so FPS pointer lock activates immediately without requiring a mouse jiggle.
+        let currently_focused = pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface().map(std::borrow::Cow::into_owned))
+            .is_some_and(|wl| wl == *surface);
+
+        if !currently_focused
+            && let Some((target, origin)) = self.surface_under_pointer()
+            && target.wl_surface().is_some_and(|wl| wl.as_ref() == surface)
+        {
+            let serial = SERIAL_COUNTER.next_serial();
+            let ptr = self.pointer.clone();
+            ptr.motion(
+                self,
+                Some((target, origin)),
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial,
+                    time: u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX),
+                },
+            );
+            ptr.frame(self);
+        }
+
+        let focused_now = pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface().map(std::borrow::Cow::into_owned))
+            .is_some_and(|wl| wl == *surface);
+
+        if focused_now {
+            let origin = self
+                .surface_bounds_for_wl(surface)
+                .map(|r| r.loc)
+                .unwrap_or_default();
+            let local = self.pointer_location - origin;
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(c) = constraint
+                    && !c.is_active()
+                    && c.region()
+                        .is_none_or(|region| region.contains(local.to_i32_round()))
+                {
+                    c.activate();
+                }
+            });
+            self.needs_redraw = true;
+        }
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        let active = with_pointer_constraint(surface, pointer, |constraint| {
+            constraint.is_some_and(|c| c.is_active())
+        });
+        if active && let Some(bounds) = self.surface_bounds_for_wl(surface) {
+            self.pointer_location = self.clamp_pointer(bounds.loc + location);
+            self.needs_redraw = true;
+        }
+    }
+}
+
 delegate_compositor!(KylverState);
 delegate_shm!(KylverState);
 delegate_dmabuf!(KylverState);
@@ -1536,6 +1903,8 @@ delegate_single_pixel_buffer!(KylverState);
 delegate_fractional_scale!(KylverState);
 delegate_xdg_activation!(KylverState);
 delegate_cursor_shape!(KylverState);
+delegate_relative_pointer!(KylverState);
+delegate_pointer_constraints!(KylverState);
 delegate_xwayland_shell!(KylverState);
 delegate_xwayland_keyboard_grab!(KylverState);
 
