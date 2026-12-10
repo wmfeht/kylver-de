@@ -1185,6 +1185,66 @@ mod tests {
             "idle panel must produce None without redundant memfd commits"
         );
 
+        // Mutate text with brand-new glyphs and verify the next commit alternates to slot 1
+        // (when frame 1 settled in slot 0) and writes incremental dirty R8 atlas rows readable by
+        // ShmRingReader.
+        let prev_slot = rt.frame_seq() % (RING_SLOTS as u32);
+        let expected_next_slot = prev_slot % (RING_SLOTS as u32);
+        assert!(rt.update_state(|s, _tx| {
+            s.label = "Quartz Sphinx 9876 @#%!".to_owned();
+            true
+        }));
+        let meta2 = rt
+            .step_frame(1.0 / 60.0, glass)
+            .expect("step frame 2")
+            .expect("frame 2 with new glyphs commits");
+        assert_eq!(meta2.slot_idx, expected_next_slot);
+        assert_eq!(
+            meta2.slot_idx, 1,
+            "second committed frame should alternate to ring slot 1"
+        );
+        assert!(meta2.frame_seq > meta1.frame_seq);
+        assert!(meta2.instance_count > 0);
+        assert!(
+            meta2.atlas_dirty_y_end > meta2.atlas_dirty_y_start,
+            "mutating text with new glyphs must emit incremental dirty R8 atlas rows"
+        );
+        reader
+            .layout()
+            .validate_commit(&meta2)
+            .expect("valid commit 2 metadata");
+
+        let mut read_instances2 = Vec::new();
+        reader
+            .read_slot_instances(
+                meta2.slot_idx as usize,
+                meta2.instance_count,
+                &mut read_instances2,
+            )
+            .expect("read slot 1 instances");
+        let expected_instances2: &[u8] = bytemuck::cast_slice(rt.instances());
+        assert_eq!(read_instances2.as_slice(), expected_instances2);
+
+        let mut read_atlas2 = Vec::new();
+        reader
+            .read_slot_atlas_rows(
+                meta2.slot_idx as usize,
+                meta2.atlas_dirty_y_start,
+                meta2.atlas_dirty_y_end,
+                &mut read_atlas2,
+            )
+            .expect("read slot 1 incremental dirty atlas rows");
+        let start_b2 = meta2.atlas_dirty_y_start as usize * ATLAS_SIZE as usize;
+        let end_b2 = meta2.atlas_dirty_y_end as usize * ATLAS_SIZE as usize;
+        assert_eq!(
+            read_atlas2.as_slice(),
+            &rt.runtime().text.atlas.data[start_b2..end_b2]
+        );
+        assert!(
+            read_atlas2.iter().any(|&px| px > 0),
+            "incremental dirty atlas strip must carry non-zero rasterized glyph coverage"
+        );
+
         // Simulate compositor gpu_reset: force_full_atlas_resync must re-upload 0..max_seen_row.
         let max_row = rt.max_seen_atlas_row();
         assert!(max_row > 0);

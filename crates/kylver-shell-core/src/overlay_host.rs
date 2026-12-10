@@ -685,6 +685,15 @@ impl TooltipManager {
         }
     }
 
+    /// Returns `true` when the tooltip is currently in [`TooltipPhase::Visible`].
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_visible()
+    }
+
     /// Returns the currently visible tooltip request, if any.
     #[must_use]
     pub fn visible_request(&self) -> Option<TooltipRequest> {

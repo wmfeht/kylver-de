@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
-use std::io::Read;
 use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 
 use kylver_protocol::ipc::CompositorSnapshot;
 use kylver_protocol::shm_ring::FrameCommitMeta;
@@ -342,8 +342,8 @@ impl OutputRecord {
         } else {
             (self.physical_width, self.physical_height)
         };
-        let logical_w = (pw.max(1) as f32) / scale;
-        let logical_h = (ph.max(1) as f32) / scale;
+        let logical_w = if pw > 0 { (pw as f32) / scale } else { 0.0 };
+        let logical_h = if ph > 0 { (ph as f32) / scale } else { 0.0 };
         let name = self
             .connector_name
             .clone()
@@ -384,9 +384,9 @@ impl XkbState {
             tracing::warn!(size, "ignoring out-of-range XKB keymap payload");
             return;
         }
-        let mut file = File::from(fd);
+        let file = File::from(fd);
         let mut buf = vec![0_u8; size_usize];
-        if let Err(err) = file.read_exact(&mut buf) {
+        if let Err(err) = file.read_exact_at(&mut buf, 0) {
             tracing::warn!(error = %err, "failed to read XKB keymap from compositor fd");
             return;
         }
@@ -530,11 +530,12 @@ impl WaylandShellState {
         self.events.drain(..).collect()
     }
 
-    /// Returns snapshots of all currently known [`OutputInfo`]s keyed by Wayland global name.
+    /// Returns snapshots of all announced [`OutputInfo`]s keyed by Wayland global name.
     #[must_use]
     pub fn outputs(&self) -> BTreeMap<u32, OutputInfo> {
         self.outputs
             .iter()
+            .filter(|(_, rec)| rec.announced)
             .map(|(&gid, rec)| (gid, rec.to_output_info()))
             .collect()
     }
@@ -1373,6 +1374,42 @@ mod tests {
                 key: Key::Text("3".to_owned()),
                 mods: alt,
             })
+        );
+    }
+
+    #[test]
+    fn xkb_keymap_loader_uses_pread_without_mutating_shared_file_offset() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let mut tmp = tempfile::tempfile().expect("create tempfile");
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap =
+            xkb::Keymap::new_from_names(&ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+                .expect("compile default us keymap");
+        let mut raw = keymap
+            .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+            .into_bytes();
+        raw.push(0); // NUL terminator as sent by wl_keyboard.keymap
+
+        tmp.write_all(&raw).expect("write keymap");
+        // Advance the shared open file description offset to a non-zero sentinel position (as
+        // Smithay's keymap memfd may be left at EOF after writing).
+        let sentinel_offset = 17_u64.min(raw.len() as u64);
+        tmp.seek(SeekFrom::Start(sentinel_offset))
+            .expect("seek to sentinel");
+
+        let dup_fd = OwnedFd::from(tmp.try_clone().expect("dup fd"));
+        let mut xkb_state = XkbState::new();
+        xkb_state.load_keymap_fd(dup_fd, raw.len() as u32);
+
+        assert!(
+            xkb_state.keymap.is_some() && xkb_state.state.is_some(),
+            "keymap must compile even when shared file offset is non-zero"
+        );
+        assert_eq!(
+            tmp.stream_position().expect("read offset"),
+            sentinel_offset,
+            "pread must not mutate the compositor's shared open file description offset"
         );
     }
 }

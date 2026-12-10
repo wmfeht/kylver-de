@@ -6,6 +6,7 @@
 //! signals readiness/shutdown via `sd_notify`.
 
 use std::collections::BTreeMap;
+use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,7 @@ use calloop::EventLoop;
 use calloop::channel::{self, Channel, Event as ChannelEvent, Sender};
 use calloop_wayland_source::WaylandSource;
 use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
+use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_services::launcher::actions::{
     detect_terminal_command, open_recent_file, reap_exited_children,
 };
@@ -29,7 +31,7 @@ use crate::overlay_host::{BarAnchorRegistry, LogicalRect, PopupCoordinator, Tool
 use crate::panel_runtime::PanelRuntimeError;
 use crate::surface::{
     BarEdge, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent,
-    OutputInfo, PanelDriver, PanelRole, ShellAction, ShellDispatcher, SurfaceContext,
+    OutputInfo, PanelDriver, PanelRole, ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
     SurfacePlacement,
 };
 use crate::wayland::{
@@ -58,6 +60,150 @@ pub enum ShellHostError {
     EventLoop(#[from] calloop::Error),
 }
 
+/// Internal transport-agnostic panel surface identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SurfaceKey {
+    Wayland(ObjectId),
+    #[cfg(test)]
+    Mock(u64),
+}
+
+/// Internal abstraction over a per-panel protocol handle (`WaylandPanelHandle` in production,
+/// mock recorder in isolated unit tests).
+trait PanelTransport {
+    fn surface_key(&self) -> SurfaceKey;
+    fn attach_ring(&self, memfd: BorrowedFd<'_>, byte_size: u32);
+    fn set_geometry(&self, x: i32, y: i32, width: u32, height: u32);
+    fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>);
+    fn set_keyboard_interactivity(&self, mode: KeyboardMode);
+    fn set_visible(&self, visible: bool);
+    fn commit_frame(&self, meta: &FrameCommitMeta);
+}
+
+impl PanelTransport for WaylandPanelHandle {
+    fn surface_key(&self) -> SurfaceKey {
+        SurfaceKey::Wayland(self.surface_id())
+    }
+
+    fn attach_ring(&self, memfd: BorrowedFd<'_>, byte_size: u32) {
+        WaylandPanelHandle::attach_ring(self, memfd, byte_size);
+    }
+
+    fn set_geometry(&self, x: i32, y: i32, width: u32, height: u32) {
+        WaylandPanelHandle::set_geometry(self, x, y, width, height);
+    }
+
+    fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>) {
+        WaylandPanelHandle::set_exclusive_zone(self, zone);
+    }
+
+    fn set_keyboard_interactivity(&self, mode: KeyboardMode) {
+        WaylandPanelHandle::set_keyboard_interactivity(self, mode);
+    }
+
+    fn set_visible(&self, visible: bool) {
+        WaylandPanelHandle::set_visible(self, visible);
+    }
+
+    fn commit_frame(&self, meta: &FrameCommitMeta) {
+        WaylandPanelHandle::commit_frame(self, meta);
+    }
+}
+
+/// Internal abstraction over compositor protocol state (`WaylandShellState` in production,
+/// mock transport in isolated unit tests).
+trait HostTransport {
+    fn drain_events(&mut self) -> Vec<WaylandEvent>;
+    fn panel_id_for_surface(&self, surface_key: &SurfaceKey) -> Option<&str>;
+    fn unregister_surface(&mut self, surface_key: &SurfaceKey);
+    fn repeat_info(&self) -> KeyRepeatInfo;
+    fn create_panel(
+        &mut self,
+        panel_id: String,
+        output_global_name: Option<u32>,
+        role: PanelRole,
+        layer: SurfaceLayer,
+    ) -> Result<Box<dyn PanelTransport>, WaylandClientError>;
+    fn switch_workspace(&self, workspace_id: u32);
+    fn cycle_layout(&self);
+    fn set_layout(&self, layout_id: &str);
+    fn focus_window(&self, window_id: u64);
+    fn close_window(&self, window_id: u64);
+    fn toggle_float(&self, window_id: u64);
+    fn reload_theme(&self);
+    fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str);
+}
+
+impl HostTransport for WaylandShellState {
+    fn drain_events(&mut self) -> Vec<WaylandEvent> {
+        WaylandShellState::drain_events(self)
+    }
+
+    fn panel_id_for_surface(&self, surface_key: &SurfaceKey) -> Option<&str> {
+        match surface_key {
+            SurfaceKey::Wayland(id) => WaylandShellState::panel_id_for_surface(self, id),
+            #[cfg(test)]
+            SurfaceKey::Mock(_) => None,
+        }
+    }
+
+    fn unregister_surface(&mut self, surface_key: &SurfaceKey) {
+        match surface_key {
+            SurfaceKey::Wayland(id) => WaylandShellState::unregister_surface(self, id),
+            #[cfg(test)]
+            SurfaceKey::Mock(_) => {}
+        }
+    }
+
+    fn repeat_info(&self) -> KeyRepeatInfo {
+        WaylandShellState::repeat_info(self)
+    }
+
+    fn create_panel(
+        &mut self,
+        panel_id: String,
+        output_global_name: Option<u32>,
+        role: PanelRole,
+        layer: SurfaceLayer,
+    ) -> Result<Box<dyn PanelTransport>, WaylandClientError> {
+        let handle =
+            WaylandShellState::create_panel(self, panel_id, output_global_name, role, layer)?;
+        Ok(Box::new(handle))
+    }
+
+    fn switch_workspace(&self, workspace_id: u32) {
+        WaylandShellState::switch_workspace(self, workspace_id);
+    }
+
+    fn cycle_layout(&self) {
+        WaylandShellState::cycle_layout(self);
+    }
+
+    fn set_layout(&self, layout_id: &str) {
+        WaylandShellState::set_layout(self, layout_id);
+    }
+
+    fn focus_window(&self, window_id: u64) {
+        WaylandShellState::focus_window(self, window_id);
+    }
+
+    fn close_window(&self, window_id: u64) {
+        WaylandShellState::close_window(self, window_id);
+    }
+
+    fn toggle_float(&self, window_id: u64) {
+        WaylandShellState::toggle_float(self, window_id);
+    }
+
+    fn reload_theme(&self) {
+        WaylandShellState::reload_theme(self);
+    }
+
+    fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str) {
+        WaylandShellState::shell_reply(self, seq, ok, json_payload);
+    }
+}
+
 struct MountedPanel {
     panel_id: String,
     output_global_name: Option<u32>,
@@ -69,13 +215,13 @@ struct MountedPanel {
     last_keyboard_mode: Option<KeyboardMode>,
     last_visible: Option<bool>,
     last_frame_time: Instant,
-    in_flight: bool,
-    wayland: WaylandPanelHandle,
+    in_flight_seq: Option<u32>,
+    wayland: Box<dyn PanelTransport>,
     driver: Box<dyn PanelDriver>,
 }
 
 struct HeldRepeatKey {
-    surface_id: ObjectId,
+    surface_key: SurfaceKey,
     raw_keycode: u32,
     event: KeyEvent,
     next_fire: Instant,
@@ -193,7 +339,7 @@ impl ShellHost {
 
     fn run_with_client(mut self, client: WaylandShellClient) -> Result<(), ShellHostError> {
         let (connection, event_queue, wayland_state) = client.into_parts();
-        let mut event_loop: EventLoop<HostRuntime> = EventLoop::try_new()?;
+        let mut event_loop: EventLoop<HostRuntime<WaylandShellState>> = EventLoop::try_new()?;
         let loop_handle = event_loop.handle();
 
         let action_rx = self
@@ -247,26 +393,35 @@ impl ShellHost {
 
         let wayland_source = WaylandSource::new(connection.clone(), event_queue);
         loop_handle
-            .insert_source(wayland_source, |_, queue, rt: &mut HostRuntime| {
-                let count = queue.dispatch_pending(&mut rt.wayland)?;
-                rt.process_wayland_events();
-                Ok(count)
-            })
+            .insert_source(
+                wayland_source,
+                |_, queue, rt: &mut HostRuntime<WaylandShellState>| {
+                    let count = queue.dispatch_pending(&mut rt.wayland)?;
+                    rt.process_wayland_events();
+                    Ok(count)
+                },
+            )
             .map_err(|err| err.error)?;
 
         loop_handle
-            .insert_source(action_rx, |event, _, rt: &mut HostRuntime| match event {
-                ChannelEvent::Msg(action) => rt.handle_action(action),
-                ChannelEvent::Closed => rt.should_quit = true,
-            })
+            .insert_source(
+                action_rx,
+                |event, _, rt: &mut HostRuntime<WaylandShellState>| match event {
+                    ChannelEvent::Msg(action) => rt.handle_action(action),
+                    ChannelEvent::Closed => rt.should_quit = true,
+                },
+            )
             .map_err(|err| err.error)?;
 
         loop_handle
-            .insert_source(snapshot_rx, |event, _, rt: &mut HostRuntime| {
-                if let ChannelEvent::Msg(snapshot) = event {
-                    rt.apply_service_snapshot(snapshot);
-                }
-            })
+            .insert_source(
+                snapshot_rx,
+                |event, _, rt: &mut HostRuntime<WaylandShellState>| {
+                    if let ChannelEvent::Msg(snapshot) = event {
+                        rt.apply_service_snapshot(snapshot);
+                    }
+                },
+            )
             .map_err(|err| err.error)?;
 
         sd_notify_ready("kylver-shell running");
@@ -305,9 +460,9 @@ impl ShellHost {
     }
 }
 
-struct HostRuntime {
+struct HostRuntime<T: HostTransport> {
     hub: ServiceHub,
-    wayland: WaylandShellState,
+    wayland: T,
     dispatcher: ShellDispatcher,
     bar_factory: Option<BarDriverFactory>,
     cutouts: DisplayCutouts,
@@ -324,13 +479,27 @@ struct HostRuntime {
     should_quit: bool,
 }
 
-impl HostRuntime {
+impl<T: HostTransport> HostRuntime<T> {
+    fn clear_held_repeat_for_surface(&mut self, surface_key: &SurfaceKey) {
+        if self
+            .held_repeat
+            .as_ref()
+            .is_some_and(|held| &held.surface_key == surface_key)
+        {
+            self.held_repeat = None;
+        }
+    }
+
     fn mount_bar_for_output(&mut self, output: &OutputInfo) {
         let Some(factory) = &self.bar_factory else {
             return;
         };
+        let already_mounted = self.panels.values().any(|p| {
+            p.driver.spec().role == PanelRole::Bar
+                && p.output_global_name == Some(output.global_name)
+        });
         let panel_id = format!("bar:{}", output.connector_name);
-        if self.panels.contains_key(&panel_id) {
+        if already_mounted || self.panels.contains_key(&panel_id) {
             return;
         }
         match factory(output, self.dispatcher.clone()) {
@@ -407,12 +576,17 @@ impl HostRuntime {
             last_keyboard_mode: None,
             last_visible: None,
             last_frame_time: Instant::now(),
-            in_flight: false,
+            in_flight_seq: None,
             wayland: wayland_panel,
             driver,
         };
         self.sync_panel_properties(&mut mounted, rect);
-        self.panels.insert(panel_id, mounted);
+        if let Some(old) = self.panels.insert(panel_id, mounted) {
+            let old_key = old.wayland.surface_key();
+            self.clear_held_repeat_for_surface(&old_key);
+            self.wayland.unregister_surface(&old_key);
+            drop(old.wayland);
+        }
         Ok(())
     }
 
@@ -428,16 +602,22 @@ impl HostRuntime {
             && let Some(connector) = output.map(|o| o.connector_name.as_str())
         {
             if edge.is_horizontal() {
-                rect.height = self
-                    .cutouts
-                    .effective_bar_size(connector, edge, rect.height);
-                if edge == BarEdge::Bottom {
-                    rect.y = (output_size.1 - rect.height).max(0.0);
+                let old_h = rect.height;
+                let new_h = self.cutouts.effective_bar_size(connector, edge, old_h);
+                if new_h > old_h {
+                    rect.height = new_h;
+                    if edge == BarEdge::Bottom {
+                        rect.y = (rect.y - (new_h - old_h)).max(0.0);
+                    }
                 }
             } else {
-                rect.width = self.cutouts.effective_bar_size(connector, edge, rect.width);
-                if edge == BarEdge::Right {
-                    rect.x = (output_size.0 - rect.width).max(0.0);
+                let old_w = rect.width;
+                let new_w = self.cutouts.effective_bar_size(connector, edge, old_w);
+                if new_w > old_w {
+                    rect.width = new_w;
+                    if edge == BarEdge::Right {
+                        rect.x = (rect.x - (new_w - old_w)).max(0.0);
+                    }
                 }
             }
         }
@@ -603,7 +783,7 @@ impl HostRuntime {
                 WaylandEvent::GpuReset => {
                     tracing::info!("received compositor gpu_reset; resyncing all panel atlases");
                     for panel in self.panels.values_mut() {
-                        panel.in_flight = false;
+                        panel.in_flight_seq = None;
                         panel.driver.on_gpu_reset();
                     }
                 }
@@ -622,32 +802,33 @@ impl HostRuntime {
                     frame_seq,
                 } => {
                     if let Some(panel) = self.panels.get_mut(&panel_id) {
-                        panel.in_flight = false;
+                        if panel.in_flight_seq == Some(frame_seq) {
+                            panel.in_flight_seq = None;
+                        }
                         panel.driver.on_frame_done(slot_idx, frame_seq);
                     }
                 }
                 WaylandEvent::PanelClosed { panel_id } => {
                     if let Some(panel) = self.panels.remove(&panel_id) {
-                        let surface_id = panel.wayland.surface_id();
-                        self.wayland.unregister_surface(&surface_id);
-                        panel.wayland.destroy();
+                        let surface_key = panel.wayland.surface_key();
+                        self.clear_held_repeat_for_surface(&surface_key);
+                        self.wayland.unregister_surface(&surface_key);
+                        drop(panel.wayland);
                     }
                 }
                 WaylandEvent::PointerMove { surface_id, x, y } => {
-                    if let Some(panel_id) = self
-                        .wayland
-                        .panel_id_for_surface(&surface_id)
-                        .map(str::to_owned)
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
                     {
                         panel.driver.on_pointer_move(x, y);
                     }
                 }
                 WaylandEvent::PointerLeave { surface_id } => {
-                    if let Some(panel_id) = self
-                        .wayland
-                        .panel_id_for_surface(&surface_id)
-                        .map(str::to_owned)
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
                     {
                         panel.driver.on_pointer_leave();
@@ -660,10 +841,9 @@ impl HostRuntime {
                     button,
                     pressed,
                 } => {
-                    if let Some(panel_id) = self
-                        .wayland
-                        .panel_id_for_surface(&surface_id)
-                        .map(str::to_owned)
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
                     {
                         panel.driver.on_pointer_button(x, y, button, pressed);
@@ -676,31 +856,28 @@ impl HostRuntime {
                     dx,
                     dy,
                 } => {
-                    if let Some(panel_id) = self
-                        .wayland
-                        .panel_id_for_surface(&surface_id)
-                        .map(str::to_owned)
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
                     {
                         panel.driver.on_pointer_scroll(x, y, dx, dy);
                     }
                 }
                 WaylandEvent::KeyboardEnter { surface_id } => {
-                    if let Some(panel_id) = self
-                        .wayland
-                        .panel_id_for_surface(&surface_id)
-                        .map(str::to_owned)
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
                     {
                         panel.driver.on_keyboard_enter();
                     }
                 }
                 WaylandEvent::KeyboardLeave { surface_id } => {
-                    self.held_repeat = None;
-                    if let Some(panel_id) = self
-                        .wayland
-                        .panel_id_for_surface(&surface_id)
-                        .map(str::to_owned)
+                    let key = SurfaceKey::Wayland(surface_id);
+                    self.clear_held_repeat_for_surface(&key);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
                     {
                         panel.driver.on_keyboard_leave();
@@ -713,47 +890,22 @@ impl HostRuntime {
                     pressed,
                     repeats,
                 } => {
-                    if pressed {
-                        let repeat_info = self.wayland.repeat_info();
-                        if repeats && repeat_info.rate_hz > 0 {
-                            let delay = Duration::from_millis(repeat_info.delay_ms.max(1) as u64);
-                            self.held_repeat = Some(HeldRepeatKey {
-                                surface_id: surface_id.clone(),
-                                raw_keycode,
-                                event: event.clone(),
-                                next_fire: Instant::now() + delay,
-                            });
-                        } else {
-                            self.held_repeat = None;
-                        }
-                    } else if self
-                        .held_repeat
-                        .as_ref()
-                        .is_some_and(|held| held.raw_keycode == raw_keycode)
-                    {
-                        self.held_repeat = None;
-                    }
-
-                    if let Some(panel_id) = self
-                        .wayland
-                        .panel_id_for_surface(&surface_id)
-                        .map(str::to_owned)
-                        && let Some(panel) = self.panels.get_mut(&panel_id)
-                    {
-                        let _ = panel.driver.on_key(event, pressed, false, &self.dispatcher);
-                    }
+                    let key = SurfaceKey::Wayland(surface_id);
+                    self.handle_keyboard_key(key, raw_keycode, event, pressed, repeats);
                 }
                 WaylandEvent::KeyboardModifiers {
                     surface_id,
                     mods,
                     mod_state,
                 } => {
-                    if let Some(sid) = surface_id
-                        && let Some(panel_id) =
-                            self.wayland.panel_id_for_surface(&sid).map(str::to_owned)
-                        && let Some(panel) = self.panels.get_mut(&panel_id)
-                    {
-                        panel.driver.on_modifiers(mods, mod_state);
+                    if let Some(sid) = surface_id {
+                        let key = SurfaceKey::Wayland(sid);
+                        if let Some(panel_id) =
+                            self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                            && let Some(panel) = self.panels.get_mut(&panel_id)
+                        {
+                            panel.driver.on_modifiers(mods, mod_state);
+                        }
                     }
                 }
                 WaylandEvent::KeyboardRepeatInfo(KeyRepeatInfo { rate_hz, .. }) => {
@@ -762,6 +914,45 @@ impl HostRuntime {
                     }
                 }
             }
+        }
+    }
+
+    fn handle_keyboard_key(
+        &mut self,
+        surface_key: SurfaceKey,
+        raw_keycode: u32,
+        event: KeyEvent,
+        pressed: bool,
+        repeats: bool,
+    ) {
+        if pressed {
+            let repeat_info = self.wayland.repeat_info();
+            if repeats && repeat_info.rate_hz > 0 {
+                let delay = Duration::from_millis(repeat_info.delay_ms.max(1) as u64);
+                self.held_repeat = Some(HeldRepeatKey {
+                    surface_key: surface_key.clone(),
+                    raw_keycode,
+                    event: event.clone(),
+                    next_fire: Instant::now() + delay,
+                });
+            } else {
+                self.held_repeat = None;
+            }
+        } else if self
+            .held_repeat
+            .as_ref()
+            .is_some_and(|held| held.raw_keycode == raw_keycode)
+        {
+            self.held_repeat = None;
+        }
+
+        if let Some(panel_id) = self
+            .wayland
+            .panel_id_for_surface(&surface_key)
+            .map(str::to_owned)
+            && let Some(panel) = self.panels.get_mut(&panel_id)
+        {
+            let _ = panel.driver.on_key(event, pressed, false, &self.dispatcher);
         }
     }
 
@@ -824,9 +1015,10 @@ impl HostRuntime {
                     .collect();
                 for id in doomed {
                     if let Some(panel) = self.panels.remove(&id) {
-                        let sid = panel.wayland.surface_id();
-                        self.wayland.unregister_surface(&sid);
-                        panel.wayland.destroy();
+                        let surface_key = panel.wayland.surface_key();
+                        self.clear_held_repeat_for_surface(&surface_key);
+                        self.wayland.unregister_surface(&surface_key);
+                        drop(panel.wayland);
                     }
                 }
             }
@@ -984,6 +1176,16 @@ impl HostRuntime {
         let Some(mut panel) = self.panels.remove(panel_id) else {
             return;
         };
+        let was_visible = panel.driver.is_visible();
+        if was_visible != visible {
+            // Clear any in-flight frame wait across visibility transitions so hiding while a frame
+            // is pending cannot deadlock subsequent commits when re-shown.
+            panel.in_flight_seq = None;
+        }
+        if !visible {
+            let surface_key = panel.wayland.surface_key();
+            self.clear_held_repeat_for_surface(&surface_key);
+        }
         panel.driver.set_visible(visible);
         let output_size = panel.output.as_ref().map_or(
             (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
@@ -1230,17 +1432,25 @@ impl HostRuntime {
         {
             let repeat_info = self.wayland.repeat_info();
             if repeat_info.rate_hz > 0 {
-                let interval = Duration::from_secs_f64(1.0 / (repeat_info.rate_hz as f64));
-                held.next_fire = now + interval;
-                let surface_id = held.surface_id.clone();
+                let surface_key = held.surface_key.clone();
                 let ev = held.event.clone();
-                if let Some(panel_id) = self
+                let target_panel_id = self
                     .wayland
-                    .panel_id_for_surface(&surface_id)
-                    .map(str::to_owned)
-                    && let Some(panel) = self.panels.get_mut(&panel_id)
-                {
-                    let _ = panel.driver.on_key(ev, true, true, &self.dispatcher);
+                    .panel_id_for_surface(&surface_key)
+                    .map(str::to_owned);
+                let target_alive = target_panel_id
+                    .as_deref()
+                    .and_then(|id| self.panels.get(id))
+                    .is_some_and(|panel| panel.driver.is_visible());
+
+                if target_alive && let Some(panel_id) = target_panel_id {
+                    let interval = Duration::from_secs_f64(1.0 / (repeat_info.rate_hz as f64));
+                    held.next_fire = now + interval;
+                    if let Some(panel) = self.panels.get_mut(&panel_id) {
+                        let _ = panel.driver.on_key(ev, true, true, &self.dispatcher);
+                    }
+                } else {
+                    self.held_repeat = None;
                 }
             } else {
                 self.held_repeat = None;
@@ -1250,14 +1460,21 @@ impl HostRuntime {
         if let Some(tt_deadline) = self.tooltips.next_deadline()
             && now >= tt_deadline
         {
-            let _ = self.tooltips.tick(now);
+            if self.tooltips.is_visible() {
+                let _ = self.tooltips.watchdog_tick(now, true);
+            } else {
+                let _ = self.tooltips.tick(now);
+            }
         }
     }
 
     fn commit_pending_frames(&mut self) {
         let now = Instant::now();
         for panel in self.panels.values_mut() {
-            if !panel.driver.is_visible() || panel.in_flight || !panel.driver.needs_frame() {
+            if !panel.driver.is_visible()
+                || panel.in_flight_seq.is_some()
+                || !panel.driver.needs_frame()
+            {
                 continue;
             }
             let dt = now
@@ -1274,7 +1491,7 @@ impl HostRuntime {
                             .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
                     }
                     panel.wayland.commit_frame(&meta);
-                    panel.in_flight = true;
+                    panel.in_flight_seq = Some(meta.frame_seq);
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -1289,12 +1506,13 @@ impl HostRuntime {
     }
 
     fn shutdown(&mut self) {
+        self.held_repeat = None;
         self.hub.stop();
         let panels: Vec<MountedPanel> = std::mem::take(&mut self.panels).into_values().collect();
         for panel in panels {
-            let sid = panel.wayland.surface_id();
-            self.wayland.unregister_surface(&sid);
-            panel.wayland.destroy();
+            let key = panel.wayland.surface_key();
+            self.wayland.unregister_surface(&key);
+            drop(panel.wayland);
         }
     }
 }
@@ -1359,7 +1577,235 @@ fn spawn_detached_app(program: &str, args: &[String], terminal: bool) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, VecDeque};
+
+    use rune::{Color, Cx, El, Key, el, text};
+
     use super::*;
+    use crate::cutout::NotchSpec;
+    use crate::overlay_host::{
+        BarSection, BarWidgetAnchor, TOOLTIP_INITIAL_DELAY, TOOLTIP_WARM_WINDOW,
+        TOOLTIP_WATCHDOG_INTERVAL, TooltipRequest,
+    };
+    use crate::panel_runtime::RunePanelComponent;
+    use crate::surface::SurfaceSpec;
+
+    #[derive(Default)]
+    struct MockRecords {
+        created_panels: Vec<String>,
+        destroyed_panels: Vec<String>,
+        commits: Vec<(String, FrameCommitMeta)>,
+        geometries: Vec<(String, (i32, i32, u32, u32))>,
+        visibilities: Vec<(String, bool)>,
+        shell_replies: Vec<(u32, bool, String)>,
+    }
+
+    struct MockPanelHandle {
+        panel_id: String,
+        surface_key: SurfaceKey,
+        records: Arc<Mutex<MockRecords>>,
+    }
+
+    impl PanelTransport for MockPanelHandle {
+        fn surface_key(&self) -> SurfaceKey {
+            self.surface_key.clone()
+        }
+
+        fn attach_ring(&self, _memfd: BorrowedFd<'_>, _byte_size: u32) {}
+
+        fn set_geometry(&self, x: i32, y: i32, width: u32, height: u32) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .geometries
+                .push((self.panel_id.clone(), (x, y, width, height)));
+        }
+
+        fn set_exclusive_zone(&self, _zone: Option<(BarEdge, u32)>) {}
+
+        fn set_keyboard_interactivity(&self, _mode: KeyboardMode) {}
+
+        fn set_visible(&self, visible: bool) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .visibilities
+                .push((self.panel_id.clone(), visible));
+        }
+
+        fn commit_frame(&self, meta: &FrameCommitMeta) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .commits
+                .push((self.panel_id.clone(), *meta));
+        }
+    }
+
+    impl Drop for MockPanelHandle {
+        fn drop(&mut self) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .destroyed_panels
+                .push(self.panel_id.clone());
+        }
+    }
+
+    struct MockHostTransport {
+        next_surface_id: u64,
+        events: VecDeque<WaylandEvent>,
+        surface_to_panel: HashMap<SurfaceKey, String>,
+        repeat_info: KeyRepeatInfo,
+        records: Arc<Mutex<MockRecords>>,
+    }
+
+    impl MockHostTransport {
+        fn new() -> (Self, Arc<Mutex<MockRecords>>) {
+            let records = Arc::new(Mutex::new(MockRecords::default()));
+            (
+                Self {
+                    next_surface_id: 1,
+                    events: VecDeque::new(),
+                    surface_to_panel: HashMap::new(),
+                    repeat_info: KeyRepeatInfo {
+                        rate_hz: 20,
+                        delay_ms: 50,
+                    },
+                    records: Arc::clone(&records),
+                },
+                records,
+            )
+        }
+
+        fn push_event(&mut self, event: WaylandEvent) {
+            self.events.push_back(event);
+        }
+    }
+
+    impl HostTransport for MockHostTransport {
+        fn drain_events(&mut self) -> Vec<WaylandEvent> {
+            self.events.drain(..).collect()
+        }
+
+        fn panel_id_for_surface(&self, surface_key: &SurfaceKey) -> Option<&str> {
+            self.surface_to_panel.get(surface_key).map(String::as_str)
+        }
+
+        fn unregister_surface(&mut self, surface_key: &SurfaceKey) {
+            self.surface_to_panel.remove(surface_key);
+        }
+
+        fn repeat_info(&self) -> KeyRepeatInfo {
+            self.repeat_info
+        }
+
+        fn create_panel(
+            &mut self,
+            panel_id: String,
+            _output_global_name: Option<u32>,
+            _role: PanelRole,
+            _layer: SurfaceLayer,
+        ) -> Result<Box<dyn PanelTransport>, WaylandClientError> {
+            let key = SurfaceKey::Mock(self.next_surface_id);
+            self.next_surface_id += 1;
+            self.surface_to_panel.insert(key.clone(), panel_id.clone());
+            self.records
+                .lock()
+                .expect("records lock")
+                .created_panels
+                .push(panel_id.clone());
+            Ok(Box::new(MockPanelHandle {
+                panel_id,
+                surface_key: key,
+                records: Arc::clone(&self.records),
+            }))
+        }
+
+        fn switch_workspace(&self, _workspace_id: u32) {}
+        fn cycle_layout(&self) {}
+        fn set_layout(&self, _layout_id: &str) {}
+        fn focus_window(&self, _window_id: u64) {}
+        fn close_window(&self, _window_id: u64) {}
+        fn toggle_float(&self, _window_id: u64) {}
+        fn reload_theme(&self) {}
+
+        fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .shell_replies
+                .push((seq, ok, json_payload.to_owned()));
+        }
+    }
+
+    #[derive(Default)]
+    struct MockPanelState {
+        label: String,
+        commands: Vec<String>,
+        key_hits: usize,
+    }
+
+    fn mock_panel_view(state: &MockPanelState, _cx: &mut Cx<MockPanelState>) -> El {
+        el().w_full()
+            .h_full()
+            .child(text(&state.label).color(Color::WHITE))
+    }
+
+    fn build_mock_panel(spec: SurfaceSpec, label: &str) -> Box<dyn PanelDriver> {
+        let panel = RunePanelComponent::new(
+            spec,
+            MockPanelState {
+                label: label.to_owned(),
+                commands: Vec::new(),
+                key_hits: 0,
+            },
+            mock_panel_view,
+        )
+        .expect("build mock rune panel")
+        .with_on_key(|s, _ev, _tx| {
+            s.key_hits += 1;
+            true
+        })
+        .with_on_command(|s, action, args, _disp| {
+            s.commands.push(format!("{action}:{args:?}"));
+            s.label = format!("cmd:{action}");
+            Ok(serde_json::json!({ "handled": action, "args": args }))
+        });
+        Box::new(panel)
+    }
+
+    fn new_test_host(
+        cutouts: DisplayCutouts,
+    ) -> (HostRuntime<MockHostTransport>, Arc<Mutex<MockRecords>>) {
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let slices = snap.slices;
+        let (transport, records) = MockHostTransport::new();
+        let runtime = HostRuntime {
+            hub,
+            wayland: transport,
+            dispatcher: ShellDispatcher::noop(),
+            bar_factory: Some(Box::new(|out, _disp| {
+                let spec =
+                    SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
+                Ok(build_mock_panel(spec, &out.connector_name))
+            })),
+            cutouts,
+            bar_anchors: Arc::new(BarAnchorRegistry::new()),
+            popups: PopupCoordinator::new(),
+            tooltips: TooltipManager::new(),
+            launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
+            outputs: BTreeMap::new(),
+            panels: BTreeMap::new(),
+            latest_snapshot: snap,
+            last_slices: slices,
+            bar_hidden: false,
+            held_repeat: None,
+            should_quit: false,
+        };
+        (runtime, records)
+    }
 
     #[test]
     fn parses_shell_command_args_variants() {
@@ -1380,9 +1826,303 @@ mod tests {
         let dispatcher = host.dispatcher();
         dispatcher.dispatch(ShellAction::CycleLayout);
         dispatcher.dispatch(ShellAction::Quit);
-        // Verify queued actions landed in the host's calloop channel cleanly.
         let rx = host.action_rx.expect("action channel present");
         assert_eq!(rx.try_recv().expect("action 1"), ShellAction::CycleLayout);
         assert_eq!(rx.try_recv().expect("action 2"), ShellAction::Quit);
+    }
+
+    #[test]
+    fn host_runtime_handles_shell_command_gpu_reset_and_frame_done_hide_show_without_deadlock() {
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+        let mut launcher_spec = SurfaceSpec::launcher("launcher");
+        launcher_spec.initially_visible = true;
+        host.mount_panel(build_mock_panel(launcher_spec, "Launcher Initial"), None)
+            .expect("mount launcher");
+
+        // 1. Initial frame commit sets in_flight_seq = Some(1).
+        host.commit_pending_frames();
+        assert_eq!(records.lock().expect("lock").commits.len(), 1);
+        let first_seq = records.lock().expect("lock").commits[0].1.frame_seq;
+        assert_eq!(first_seq, 1);
+
+        // Stale frame_done for an unrelated seq must NOT unblock commits.
+        host.wayland.push_event(WaylandEvent::PanelFrameDone {
+            panel_id: "launcher".to_owned(),
+            slot_idx: 0,
+            frame_seq: 999,
+        });
+        host.process_wayland_events();
+        assert_eq!(host.panels["launcher"].in_flight_seq, Some(1));
+
+        // Matching frame_done clears in_flight_seq cleanly.
+        host.wayland.push_event(WaylandEvent::PanelFrameDone {
+            panel_id: "launcher".to_owned(),
+            slot_idx: 0,
+            frame_seq: 1,
+        });
+        host.process_wayland_events();
+        assert_eq!(host.panels["launcher"].in_flight_seq, None);
+
+        // 2. shell_command -> shell_reply for list, panel command, and unknown panel.
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 10,
+            target: "shell".to_owned(),
+            action: "list".to_owned(),
+            args_json: String::new(),
+        });
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 11,
+            target: "launcher".to_owned(),
+            action: "show".to_owned(),
+            args_json: r#"["apps"]"#.to_owned(),
+        });
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 12,
+            target: "missing-panel".to_owned(),
+            action: "ping".to_owned(),
+            args_json: String::new(),
+        });
+        host.process_wayland_events();
+
+        let replies = records.lock().expect("lock").shell_replies.clone();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0].0, 10);
+        assert!(replies[0].1);
+        assert!(replies[0].2.contains("\"launcher\""));
+        assert_eq!(replies[1].0, 11);
+        assert!(replies[1].1);
+        assert_eq!(replies[2].0, 12);
+        assert!(!replies[2].1);
+
+        // 3. Commit frame 2 (leaves in_flight_seq = Some(2)), then hide + show WITHOUT frame_done:
+        // must clear in_flight_seq so frame 3 commits immediately without deadlock!
+        host.commit_pending_frames();
+        assert_eq!(records.lock().expect("lock").commits.len(), 2);
+        assert!(host.panels["launcher"].in_flight_seq.is_some());
+
+        host.set_panel_visibility("launcher", false);
+        assert_eq!(host.panels["launcher"].in_flight_seq, None);
+        host.set_panel_visibility("launcher", true);
+        host.commit_pending_frames();
+        assert_eq!(
+            records.lock().expect("lock").commits.len(),
+            3,
+            "re-showing a panel hidden while a frame was in flight must not deadlock"
+        );
+
+        // 4. gpu_reset clears in_flight_seq and forces a full 0..max_seen_row atlas resync.
+        host.wayland.push_event(WaylandEvent::GpuReset);
+        host.process_wayland_events();
+        assert_eq!(host.panels["launcher"].in_flight_seq, None);
+        host.commit_pending_frames();
+        let commits = records.lock().expect("lock").commits.clone();
+        assert_eq!(commits.len(), 4);
+        assert_eq!(commits[3].1.atlas_dirty_y_start, 0);
+        assert!(
+            commits[3].1.atlas_dirty_y_end > 0,
+            "gpu_reset must upload full R8 atlas rows 0..max_seen_row"
+        );
+    }
+
+    #[test]
+    fn host_runtime_output_lifecycle_deduplicates_bars_and_clears_repeat_on_remove_or_hide() {
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+        let dp1 = OutputInfo::new(7, "DP-1", 1920.0, 1080.0, 1.0, 120_000);
+
+        // Duplicate Added events for the same output global must only mount one bar.
+        host.wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Added(
+                dp1.clone(),
+            )));
+        host.wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Added(
+                dp1.clone(),
+            )));
+        host.process_wayland_events();
+        assert_eq!(host.panels.len(), 1);
+        assert_eq!(records.lock().expect("lock").created_panels.len(), 1);
+
+        // Record an anchor on DP-1 and start a held key repeat on its bar surface.
+        host.bar_anchors.record(BarWidgetAnchor {
+            owner_id: "clock".to_owned(),
+            monitor_name: "DP-1".to_owned(),
+            monitor_global_id: Some(7),
+            section: BarSection::Center,
+            order: 0,
+            rect: LogicalRect {
+                x: 900.0,
+                y: 0.0,
+                width: 80.0,
+                height: 30.0,
+            },
+            has_panel: false,
+        });
+        let surface_key = host.panels["bar:DP-1"].wayland.surface_key();
+        host.handle_keyboard_key(
+            surface_key.clone(),
+            30,
+            KeyEvent::from(Key::Text("a".to_owned())),
+            true,
+            true,
+        );
+        assert!(host.held_repeat.is_some());
+
+        // Hiding the panel clears its held repeat timer immediately.
+        host.set_panel_visibility("bar:DP-1", false);
+        assert!(host.held_repeat.is_none());
+
+        // Re-show and update output resolution -> bar geometry updates cleanly.
+        host.set_panel_visibility("bar:DP-1", true);
+        let dp1_4k = OutputInfo::new(7, "DP-1", 2560.0, 1440.0, 1.5, 144_000);
+        host.wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Updated(
+                dp1_4k,
+            )));
+        host.process_wayland_events();
+        assert_eq!(host.panels["bar:DP-1"].logical_size, (2560.0, 30.0));
+
+        // Re-arm held repeat, then unplug DP-1 -> panel destroyed, anchors cleared, repeat cleared.
+        host.handle_keyboard_key(
+            surface_key,
+            30,
+            KeyEvent::from(Key::Text("a".to_owned())),
+            true,
+            true,
+        );
+        assert!(host.held_repeat.is_some());
+        host.wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Removed {
+                global_name: 7,
+                connector_name: "DP-1".to_owned(),
+            }));
+        host.process_wayland_events();
+        assert!(host.panels.is_empty());
+        assert!(host.bar_anchors.is_empty());
+        assert!(host.held_repeat.is_none());
+        assert_eq!(
+            records.lock().expect("lock").destroyed_panels,
+            vec!["bar:DP-1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn host_runtime_tooltip_watchdog_advances_without_busy_spin() {
+        let (mut host, _records) = new_test_host(DisplayCutouts::empty());
+        let t0 = Instant::now();
+        let req = TooltipRequest {
+            owner_id: "ws-1".to_owned(),
+            text: "Workspace 1".to_owned(),
+            anchor_rect: LogicalRect {
+                x: 20.0,
+                y: 0.0,
+                width: 30.0,
+                height: 30.0,
+            },
+            bar_edge: BarEdge::Top,
+            is_panel: false,
+            monitor_size: (1920.0, 1080.0),
+            monitor_global_id: Some(1),
+        };
+
+        let _ = host.tooltips.hover_enter(req, t0);
+        assert!(!host.tooltips.is_visible());
+
+        // Reveal after initial 400ms delay.
+        let t_show = t0 + TOOLTIP_INITIAL_DELAY;
+        host.tick_timers(t_show);
+        assert!(host.tooltips.is_visible());
+        assert_eq!(host.next_timeout(t_show), Some(TOOLTIP_WATCHDOG_INTERVAL));
+
+        // Watchdog fires at +100ms -> transitions to Cooldown (400ms) instead of spinning at 0ms!
+        let t_watchdog = t_show + TOOLTIP_WATCHDOG_INTERVAL;
+        host.tick_timers(t_watchdog);
+        assert!(!host.tooltips.is_visible());
+        assert_eq!(host.next_timeout(t_watchdog), Some(TOOLTIP_WARM_WINDOW));
+
+        // Cooldown expires at +400ms -> Idle (`next_timeout == None`, 0% CPU).
+        let t_idle = t_watchdog + TOOLTIP_WARM_WINDOW;
+        host.tick_timers(t_idle);
+        assert_eq!(host.next_timeout(t_idle), None);
+    }
+
+    #[test]
+    fn compute_panel_rect_preserves_floating_margins_on_bottom_and_right_bars_with_cutouts() {
+        let mut cutouts = DisplayCutouts::empty();
+        cutouts.insert(NotchSpec {
+            connector: "eDP-1".to_owned(),
+            height: 40.0,
+            width: 180.0,
+            edge: BarEdge::Bottom,
+            notch_floor: None,
+        });
+        cutouts.insert(NotchSpec {
+            connector: "eDP-2".to_owned(),
+            height: 44.0,
+            width: 180.0,
+            edge: BarEdge::Right,
+            notch_floor: None,
+        });
+        let (host, _records) = new_test_host(cutouts);
+
+        // Floating bottom bar on an output WITHOUT cutout keeps its outer floating_margin_y (6px).
+        let dp1 = OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let bottom_bar = build_mock_panel(
+            SurfaceSpec::bar("bar:DP-1", BarEdge::Bottom, 30.0),
+            "bottom",
+        );
+        let rect_no_cutout =
+            host.compute_panel_rect(&*bottom_bar, Some(&dp1), (1920.0, 1080.0), true);
+        assert_eq!(
+            rect_no_cutout,
+            LogicalRect {
+                x: 8.0,
+                y: 1080.0 - 30.0 - 6.0,
+                width: 1904.0,
+                height: 30.0,
+            }
+        );
+
+        // Floating bottom bar on eDP-1 (40px bottom cutout) grows by +10px inward while keeping 6px outer margin.
+        let edp1 = OutputInfo::new(2, "eDP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let rect_with_cutout =
+            host.compute_panel_rect(&*bottom_bar, Some(&edp1), (1920.0, 1080.0), true);
+        assert_eq!(
+            rect_with_cutout,
+            LogicalRect {
+                x: 8.0,
+                y: 1080.0 - 40.0 - 6.0,
+                width: 1904.0,
+                height: 40.0,
+            }
+        );
+
+        // Floating right bar without cutout keeps outer floating_margin_x (8px); with 44px cutout grows inward by +12px.
+        let right_bar = build_mock_panel(
+            SurfaceSpec::bar("bar:DP-1-r", BarEdge::Right, 32.0),
+            "right",
+        );
+        let right_no_cutout =
+            host.compute_panel_rect(&*right_bar, Some(&dp1), (1920.0, 1080.0), true);
+        assert_eq!(
+            right_no_cutout,
+            LogicalRect {
+                x: 1920.0 - 32.0 - 8.0,
+                y: 6.0,
+                width: 32.0,
+                height: 1068.0,
+            }
+        );
+        let edp2 = OutputInfo::new(3, "eDP-2", 1920.0, 1080.0, 1.0, 60_000);
+        let right_with_cutout =
+            host.compute_panel_rect(&*right_bar, Some(&edp2), (1920.0, 1080.0), true);
+        assert_eq!(
+            right_with_cutout,
+            LogicalRect {
+                x: 1920.0 - 44.0 - 8.0,
+                y: 6.0,
+                width: 44.0,
+                height: 1068.0,
+            }
+        );
     }
 }
