@@ -14,6 +14,8 @@ workspace = true
 kylver-core.workspace = true
 kylver-tokens.workspace = true
 rune.workspace = true
+rune-kit.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
