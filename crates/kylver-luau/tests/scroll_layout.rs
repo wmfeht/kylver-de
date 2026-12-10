@@ -4,10 +4,11 @@
 use std::{collections::BTreeMap, path::Path};
 
 use kylver_core::{
-    Action, CompositorState, DecorationStyle, Direction, Effect, GesturePhase, KeyModifiers,
-    LayoutEngine, LayoutValue, Rect, ResizeEdges, Size, TabPosition, WindowId, reduce_with_layout,
+    Action, CompositorState, DecorationStyle, Direction, DragKind, Effect, GesturePhase,
+    KeyModifiers, LayoutEngine, LayoutEvent, LayoutValue, Rect, ResizeEdges, Size, TabPosition,
+    WindowId, reduce_with_layout,
 };
-use kylver_luau::{DEFAULT_SCROLL_LAYOUT_ID, LayoutPluginRegistry};
+use kylver_luau::{DEFAULT_SCROLL_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin};
 
 fn layouts_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts")
@@ -960,4 +961,389 @@ fn single_tab_hides_indicator_drag_into_tabbed_column_and_swipe_cancel() {
     );
     assert_eq!(pose(&state, 2).rect.x, x_before);
     assert!(!state.snap_tiled_springs());
+}
+
+#[test]
+fn per_side_struts_constrain_viewport_origin_and_dimensions() {
+    let tmp = tempfile::tempdir().expect("create temp plugin root");
+    let plugin_dir = tmp.path().join("scroll");
+    std::fs::create_dir_all(&plugin_dir).expect("create scroll override dir");
+    std::fs::copy(
+        layouts_dir().join("scroll/layout.luau"),
+        plugin_dir.join("layout.luau"),
+    )
+    .expect("copy layout.luau");
+    std::fs::write(
+        plugin_dir.join("manifest.toml"),
+        r#"
+id = "kylver.scroll"
+name = "Scroll"
+version = "0.2.0"
+kind = "layout"
+entry = "layout.luau"
+
+[defaults]
+default_column_width = "0.5"
+always_center_single_column = false
+strut_left = 40
+strut_right = 60
+strut_top = 20
+strut_bottom = 30
+"#,
+    )
+    .expect("write manifest with struts");
+
+    let mut reg = LayoutPluginRegistry::discover(
+        vec![tmp.path().to_path_buf()],
+        Some(DEFAULT_SCROLL_LAYOUT_ID),
+    );
+    assert!(reg.is_plugin_loaded());
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_SCROLL_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::SetTopInset(36), Some(&mut reg));
+
+    // outer = 12, inner = 10, top_inset = 36, struts L=40, R=60, T=20, B=30.
+    // viewport_x0 = 40 + 12 = 52
+    // viewport_y0 = 36 + 20 + 12 = 68
+    // viewport_w  = 1920 - 40 - 60 - 24 = 1796 => 0.5 col_w = round((1796 + 10) * 0.5 - 10) = 893
+    // viewport_h  = 1080 - 36 - 20 - 30 - 24 = 970
+    add_win(&mut state, &mut reg, 1);
+    let r = pose(&state, 1).rect;
+    assert_eq!(r, Rect::new(52.0, 68.0, 893.0, 970.0));
+}
+
+#[test]
+fn closing_unfocused_earlier_tab_in_three_tab_column_preserves_active_tab() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+    add_win(&mut state, &mut reg, 3);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+
+    // Column 1 is [1, 2, 3]; make it tabbed with window 3 active & focused.
+    cmd0(&mut state, &mut reg, "toggle_column_tabbed_display");
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert!(!pose(&state, 3).hidden);
+    assert!(pose(&state, 1).hidden);
+    assert!(pose(&state, 2).hidden);
+
+    // Close unfocused earlier tab 1 -> active tab MUST stay window 3 (not shift to window 2!).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::WindowRemoved { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert!(!pose(&state, 3).hidden, "active tab 3 must remain visible");
+    assert!(pose(&state, 2).hidden, "inactive tab 2 must remain hidden");
+    let strip = pose(&state, 3)
+        .tab_strip
+        .as_ref()
+        .expect("2-tab column must keep tab_strip");
+    assert_eq!(strip.tabs.len(), 2);
+    assert_eq!(strip.tabs[0].id, WindowId(2));
+    assert!(!strip.tabs[0].active);
+    assert_eq!(strip.tabs[1].id, WindowId(3));
+    assert!(strip.tabs[1].active);
+}
+
+#[test]
+fn cancelled_resize_drag_preserves_proportion_width_and_auto_height() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+    add_win(&mut state, &mut reg, 3);
+
+    // Column 1 has stacked [1, 2] with default 0.5 proportion width and auto heights.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let input = state.layout_input_for_workspace(1);
+    let start_w = pose(&state, 1).rect.width;
+    let start_h = pose(&state, 1).rect.height;
+
+    let _ = reg
+        .on_event(
+            1,
+            &LayoutEvent::DragBegin {
+                kind: DragKind::Resize,
+                window: WindowId(1),
+                pointer: (start_w, start_h),
+                edges: Some(ResizeEdges::BOTTOM_RIGHT),
+            },
+            &input,
+        )
+        .expect("drag begin");
+    let _ = reg
+        .on_event(
+            1,
+            &LayoutEvent::DragUpdate {
+                kind: DragKind::Resize,
+                window: WindowId(1),
+                pointer: (start_w + 180.0, start_h + 120.0),
+            },
+            &input,
+        )
+        .expect("drag update");
+    let _ = reg
+        .on_event(
+            1,
+            &LayoutEvent::DragEnd {
+                kind: DragKind::Resize,
+                window: WindowId(1),
+                pointer: (start_w + 180.0, start_h + 120.0),
+                cancelled: true,
+            },
+            &input,
+        )
+        .expect("drag cancel");
+
+    // Resize output from 1920x1080 to 1600x900:
+    // If proportion 0.5 and auto height were truly preserved (not converted to fixed px!),
+    // col 1 width becomes round((1576 + 10) * 0.5 - 10) = 783 and heights split 876 evenly!
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1600, 900)),
+        Some(&mut reg),
+    );
+    assert_eq!(
+        pose(&state, 1).rect.width,
+        783.0,
+        "cancelled resize must restore original proportion width, not fixed px"
+    );
+    assert_eq!(
+        pose(&state, 1).rect.height,
+        pose(&state, 2).rect.height,
+        "cancelled resize must restore original auto height"
+    );
+    assert_eq!(
+        pose(&state, 1).rect.height + 10.0 + pose(&state, 2).rect.height,
+        876.0
+    );
+}
+
+#[test]
+fn migrate_workspace_handles_json_null_stringified_keys_and_missing_fields() {
+    let mut plugin =
+        LuauLayoutPlugin::load_dir(&layouts_dir().join("scroll")).expect("load scroll plugin");
+
+    // Craft a snapshot with stringified 1-based object keys (out of order), JSON nulls, and omitted optional fields.
+    let saved = serde_json::json!({
+        "version": 1,
+        "camera_x": 0,
+        "prev_focused_col": null,
+        "focused_col": 1,
+        "last_focused_id": 10,
+        "center_focused_column_override": null,
+        "columns": {
+            "2": {
+                "width": { "kind": "fixed", "px": 700 },
+                "saved_width": null,
+                "preset_width_idx": null,
+                "windows": {
+                    "1": { "id": 20, "height": null }
+                }
+            },
+            "1": {
+                "width": { "kind": "fixed", "px": 600 },
+                "display": "tabbed",
+                "active_window_idx": 2,
+                "windows": {
+                    "2": { "id": 11, "preset_height_idx": null },
+                    "1": { "id": 10 }
+                }
+            }
+        }
+    });
+    let mut snaps = BTreeMap::new();
+    snaps.insert(1, saved);
+    plugin.import_workspace_snapshots(snaps);
+
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_SCROLL_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        },
+        None,
+    );
+    for id in [10, 11, 20] {
+        let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: WindowId(id) }, None);
+    }
+    let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: WindowId(11) }, None);
+
+    let input = state.layout_input_for_workspace(1);
+    let poses = plugin.compute_poses(&input).expect("migrate + compute");
+    assert_eq!(poses[&WindowId(11)].rect.width, 600.0);
+    assert!(!poses[&WindowId(11)].hidden);
+    assert!(poses[&WindowId(10)].hidden);
+    assert_eq!(poses[&WindowId(20)].rect.width, 700.0);
+    assert!(poses[&WindowId(20)].rect.x > poses[&WindowId(11)].rect.x);
+
+    let order = plugin
+        .query_overview_order(1, &input)
+        .expect("overview_order after migration")
+        .expect("non-none order");
+    assert_eq!(order, vec![WindowId(10), WindowId(11), WindowId(20)]);
+}
+
+#[test]
+fn non_finite_inputs_invalid_specs_and_unknown_commands_are_safely_rejected() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+
+    // Unknown command on an EMPTY workspace must return handled = false.
+    let empty_input = state.layout_input_for_workspace(1);
+    let unknown_fx = reg
+        .on_command(1, "totally_unknown_cmd", &BTreeMap::new(), &empty_input)
+        .expect("unknown command must not error");
+    assert!(!unknown_fx.handled);
+
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    let w2_before = pose(&state, 2).rect.width;
+
+    // Invalid relative pixel specs "+64p" and "+64x" must be rejected without mutating width.
+    for bad_spec in ["+64p", "+64x", "-10p", "NaN"] {
+        let mut args = BTreeMap::new();
+        args.insert("spec".to_owned(), LayoutValue::String(bad_spec.to_owned()));
+        let input = state.layout_input_for_workspace(1);
+        let fx = reg
+            .on_command(1, "set_column_width", &args, &input)
+            .expect("bad spec must not error");
+        assert!(!fx.handled, "spec `{bad_spec}` must be rejected");
+        assert_eq!(pose(&state, 2).rect.width, w2_before);
+    }
+
+    // Non-finite Float args (NaN / +Inf / -Inf) in index/workspace commands must be rejected safely.
+    for bad_num in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let input = state.layout_input_for_workspace(1);
+        let mut idx_args = BTreeMap::new();
+        idx_args.insert("index".to_owned(), LayoutValue::Float(bad_num));
+        assert!(
+            !reg.on_command(1, "focus_column_index", &idx_args, &input)
+                .expect("focus_column_index NaN/Inf")
+                .handled
+        );
+        assert!(
+            !reg.on_command(1, "move_column_to_index", &idx_args, &input)
+                .expect("move_column_to_index NaN/Inf")
+                .handled
+        );
+        let mut ws_args = BTreeMap::new();
+        ws_args.insert("target".to_owned(), LayoutValue::Float(bad_num));
+        assert!(
+            !reg.on_command(1, "move_column_to_workspace", &ws_args, &input)
+                .expect("move_column_to_workspace NaN/Inf")
+                .handled
+        );
+    }
+
+    // Non-finite event deltas (ResizeFocused, GestureSwipe, ScrollAxis) must never poison poses.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: f32::NAN,
+            dy: f32::INFINITY,
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutGesture {
+            phase: GesturePhase::Begin,
+            fingers: 3,
+            dx: 0.0,
+            dy: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutGesture {
+            phase: GesturePhase::Update,
+            fingers: 3,
+            dx: f32::NAN,
+            dy: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutGesture {
+            phase: GesturePhase::End,
+            fingers: 3,
+            dx: 0.0,
+            dy: 0.0,
+            vx: f32::INFINITY,
+            vy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutScrollAxis {
+            dx: f32::NAN,
+            dy: f32::NEG_INFINITY,
+            modifiers: KeyModifiers {
+                mod_key: true,
+                shift: false,
+                ctrl: false,
+            },
+        },
+        Some(&mut reg),
+    );
+
+    for id in [1, 2] {
+        let r = pose(&state, id).rect;
+        assert!(
+            r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite(),
+            "pose rect for window {id} must stay finite: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn many_columns_keep_unfocused_z_index_strictly_below_focused_and_maximized() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=15 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    // Focus column 1 and verify all 14 unfocused columns stay strictly below focused (10).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).z_index, 10);
+    for id in 2..=15 {
+        assert!(
+            pose(&state, id).z_index < 10,
+            "unfocused column {id} z_index ({}) must stay strictly below focused (10)",
+            pose(&state, id).z_index
+        );
+    }
+
+    // Toggle maximized-to-edges on column 1 -> z_index = 40 strictly above all tiled windows.
+    cmd0(&mut state, &mut reg, "toggle_maximize_window_to_edges");
+    assert_eq!(pose(&state, 1).z_index, 40);
+    for id in 2..=15 {
+        assert!(pose(&state, id).z_index < 40);
+    }
 }

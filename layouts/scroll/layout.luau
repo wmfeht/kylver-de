@@ -187,6 +187,14 @@ type ActiveDrag = {
 	start_y: number,
 	start_col_w: number?,
 	start_win_h: number?,
+	start_camera_x: number,
+	start_manual_camera: boolean,
+	orig_col_width: ColumnWidth?,
+	orig_col_maximized: boolean?,
+	orig_col_saved_width: ColumnWidth?,
+	orig_col_preset_width_idx: number?,
+	orig_win_height: WindowHeight?,
+	orig_win_preset_height_idx: number?,
 	resize_edges: ResizeEdges?,
 	drop_target: DropTarget?,
 }
@@ -246,7 +254,17 @@ local DRAG_EDGE_SCROLL_ZONE_PX = 48
 local DRAG_EDGE_SCROLL_STEP_PX = 24
 local SWIPE_INERTIA_SEC = 0.14
 
+local function is_finite(value: any): boolean
+	return type(value) == "number"
+		and value == value
+		and value ~= math.huge
+		and value ~= -math.huge
+end
+
 local function clamp(value: number, lo: number, hi: number): number
+	if not is_finite(value) then
+		return lo
+	end
 	if value < lo then
 		return lo
 	elseif value > hi then
@@ -256,6 +274,9 @@ local function clamp(value: number, lo: number, hi: number): number
 end
 
 local function round(value: number): number
+	if not is_finite(value) then
+		return 0
+	end
 	return math.floor(value + 0.5)
 end
 
@@ -291,7 +312,7 @@ local function make_scroll_window(id: number): ScrollWindow
 end
 
 local function parse_column_width_token(raw: any): ColumnWidth?
-	if type(raw) == "number" then
+	if is_finite(raw) then
 		if raw > 0 and raw <= 1.0 then
 			return { kind = "proportion", value = clamp(raw, 0.05, 1.0) }
 		elseif raw > 1.0 then
@@ -312,32 +333,33 @@ local function parse_column_width_token(raw: any): ColumnWidth?
 	local pct = string.match(s, "^([%d%.]+)%%$")
 	if pct then
 		local n = tonumber(pct)
-		if n and n > 0 then
-			return { kind = "proportion", value = clamp(n / 100.0, 0.05, 1.0) }
+		if is_finite(n) and (n :: number) > 0 then
+			return { kind = "proportion", value = clamp((n :: number) / 100.0, 0.05, 1.0) }
 		end
 		return nil
 	end
 	local px = string.match(s, "^([%d%.]+)px$")
 	if px then
 		local n = tonumber(px)
-		if n and n > 0 then
-			return { kind = "fixed", px = math.max(MIN_COL_WIDTH_PX, round(n)) }
+		if is_finite(n) and (n :: number) > 0 then
+			return { kind = "fixed", px = math.max(MIN_COL_WIDTH_PX, round(n :: number)) }
 		end
 		return nil
 	end
 	local bare = tonumber(s)
-	if bare and bare > 0 then
-		if bare <= 1.0 then
-			return { kind = "proportion", value = clamp(bare, 0.05, 1.0) }
+	if is_finite(bare) and (bare :: number) > 0 then
+		local num = bare :: number
+		if num <= 1.0 then
+			return { kind = "proportion", value = clamp(num, 0.05, 1.0) }
 		else
-			return { kind = "fixed", px = math.max(MIN_COL_WIDTH_PX, round(bare)) }
+			return { kind = "fixed", px = math.max(MIN_COL_WIDTH_PX, round(num)) }
 		end
 	end
 	return nil
 end
 
 local function parse_window_height_token(raw: any): WindowHeight?
-	if type(raw) == "number" then
+	if is_finite(raw) then
 		if raw > 0 and raw <= 1.0 then
 			return { kind = "proportion", value = clamp(raw, 0.05, 1.0) }
 		elseif raw > 1.0 then
@@ -358,25 +380,26 @@ local function parse_window_height_token(raw: any): WindowHeight?
 	local pct = string.match(s, "^([%d%.]+)%%$")
 	if pct then
 		local n = tonumber(pct)
-		if n and n > 0 then
-			return { kind = "proportion", value = clamp(n / 100.0, 0.05, 1.0) }
+		if is_finite(n) and (n :: number) > 0 then
+			return { kind = "proportion", value = clamp((n :: number) / 100.0, 0.05, 1.0) }
 		end
 		return nil
 	end
 	local px = string.match(s, "^([%d%.]+)px$")
 	if px then
 		local n = tonumber(px)
-		if n and n > 0 then
-			return { kind = "fixed", px = math.max(MIN_WIN_HEIGHT_PX, round(n)) }
+		if is_finite(n) and (n :: number) > 0 then
+			return { kind = "fixed", px = math.max(MIN_WIN_HEIGHT_PX, round(n :: number)) }
 		end
 		return nil
 	end
 	local bare = tonumber(s)
-	if bare and bare > 0 then
-		if bare <= 1.0 then
-			return { kind = "proportion", value = clamp(bare, 0.05, 1.0) }
+	if is_finite(bare) and (bare :: number) > 0 then
+		local num = bare :: number
+		if num <= 1.0 then
+			return { kind = "proportion", value = clamp(num, 0.05, 1.0) }
 		else
-			return { kind = "fixed", px = math.max(MIN_WIN_HEIGHT_PX, round(bare)) }
+			return { kind = "fixed", px = math.max(MIN_WIN_HEIGHT_PX, round(num)) }
 		end
 	end
 	return nil
@@ -461,14 +484,14 @@ local function read_config(ctx: LayoutContext, state: ScrollWorkspaceState?): Sc
 	end
 
 	local max_scroll = 0.0
-	if type(d.focus_follows_mouse_max_scroll) == "number" then
+	if is_finite(d.focus_follows_mouse_max_scroll) then
 		max_scroll = math.max(0.0, d.focus_follows_mouse_max_scroll)
 	end
 
-	local strut_left = if type(d.strut_left) == "number" then math.max(0, d.strut_left) else 0
-	local strut_right = if type(d.strut_right) == "number" then math.max(0, d.strut_right) else 0
-	local strut_top = if type(d.strut_top) == "number" then math.max(0, d.strut_top) else 0
-	local strut_bottom = if type(d.strut_bottom) == "number" then math.max(0, d.strut_bottom) else 0
+	local strut_left = if is_finite(d.strut_left) then math.max(0, round(d.strut_left)) else 0
+	local strut_right = if is_finite(d.strut_right) then math.max(0, round(d.strut_right)) else 0
+	local strut_top = if is_finite(d.strut_top) then math.max(0, round(d.strut_top)) else 0
+	local strut_bottom = if is_finite(d.strut_bottom) then math.max(0, round(d.strut_bottom)) else 0
 
 	local place_within = false
 	if type(d.tab_indicator_place_within_column) == "boolean" then
@@ -505,15 +528,17 @@ local function read_config(ctx: LayoutContext, state: ScrollWorkspaceState?): Sc
 end
 
 local function compute_viewport(ctx: LayoutContext, cfg: ScrollConfig): Viewport
-	local top_inset = if type(ctx.gaps.top_inset) == "number"
-		then math.max(0, ctx.gaps.top_inset)
+	local top_inset = if is_finite(ctx.gaps.top_inset)
+		then math.max(0, round(ctx.gaps.top_inset :: number))
 		else 0
-	local outer = math.max(0, ctx.gaps.outer)
-	local inner = math.max(0, ctx.gaps.inner)
+	local outer = if is_finite(ctx.gaps.outer) then math.max(0, round(ctx.gaps.outer)) else 0
+	local inner = if is_finite(ctx.gaps.inner) then math.max(0, round(ctx.gaps.inner)) else 0
+	local out_w = if is_finite(ctx.output.width) then math.max(1, round(ctx.output.width)) else 1
+	local out_h = if is_finite(ctx.output.height) then math.max(1, round(ctx.output.height)) else 1
 	local x0 = cfg.strut_left + outer
 	local y0 = top_inset + cfg.strut_top + outer
-	local w = math.max(1, ctx.output.width - cfg.strut_left - cfg.strut_right - outer * 2)
-	local h = math.max(1, ctx.output.height - top_inset - cfg.strut_top - cfg.strut_bottom - outer * 2)
+	local w = math.max(1, out_w - cfg.strut_left - cfg.strut_right - outer * 2)
+	local h = math.max(1, out_h - top_inset - cfg.strut_top - cfg.strut_bottom - outer * 2)
 	return {
 		x0 = x0,
 		y0 = y0,
@@ -591,6 +616,7 @@ local function resolve_column_heights(col: ScrollColumn, vp: Viewport): { number
 	local min_h = math.min(MIN_WIN_HEIGHT_PX, math.max(1, math.floor(avail_h / n)))
 
 	local explicit_h: { [number]: number } = {}
+	local explicit_indices: { number } = {}
 	local explicit_sum = 0
 	local auto_indices: { number } = {}
 	local auto_weight_sum = 0.0
@@ -601,10 +627,12 @@ local function resolve_column_heights(col: ScrollColumn, vp: Viewport): { number
 			local p = clamp(h.value, 0.05, 1.0)
 			local desired = math.max(min_h, round((vp.h + vp.inner) * p - vp.inner))
 			explicit_h[i] = desired
+			table.insert(explicit_indices, i)
 			explicit_sum += desired
 		elseif h.kind == "fixed" then
 			local desired = math.max(min_h, round(h.px))
 			explicit_h[i] = desired
+			table.insert(explicit_indices, i)
 			explicit_sum += desired
 		else
 			table.insert(auto_indices, i)
@@ -613,6 +641,7 @@ local function resolve_column_heights(col: ScrollColumn, vp: Viewport): { number
 	end
 
 	local auto_count = #auto_indices
+	local explicit_count = #explicit_indices
 	if auto_count > 0 then
 		local reserved_for_auto = auto_count * min_h
 		if explicit_sum + reserved_for_auto <= avail_h then
@@ -624,49 +653,61 @@ local function resolve_column_heights(col: ScrollColumn, vp: Viewport): { number
 			for k = 1, auto_count do
 				local idx = auto_indices[k]
 				if k == auto_count then
-					heights[idx] = math.max(1, rem - used)
+					heights[idx] = math.max(min_h, rem - used)
 				else
 					local hw = col.windows[idx].height
 					local w_val = if hw.kind == "auto" then math.max(0.1, hw.weight) else 1.0
-					local share = math.max(min_h, round(rem * (w_val / auto_weight_sum)))
+					local rem_after = auto_count - k
+					local max_share = math.max(min_h, rem - used - rem_after * min_h)
+					local share = clamp(round(rem * (w_val / auto_weight_sum)), min_h, max_share)
 					heights[idx] = share
 					used += share
 				end
 			end
 		else
-			-- Scale explicit heights down to fit while giving auto windows min_h.
-			local budget_explicit = math.max(1, avail_h - reserved_for_auto)
+			-- Scale explicit heights down cleanly while guaranteeing >= min_h for every window.
+			local budget_explicit = math.max(explicit_count * min_h, avail_h - reserved_for_auto)
 			local scale = if explicit_sum > 0 then budget_explicit / explicit_sum else 1.0
 			local used = 0
-			for i = 1, n do
-				if explicit_h[i] ~= nil then
-					local scaled = math.max(min_h, round(explicit_h[i] * scale))
-					heights[i] = scaled
+			for k = 1, explicit_count do
+				local idx = explicit_indices[k]
+				if k == explicit_count then
+					heights[idx] = math.max(min_h, budget_explicit - used)
+					used += heights[idx]
+				else
+					local rem_after = explicit_count - k
+					local max_scaled = math.max(min_h, budget_explicit - used - rem_after * min_h)
+					local scaled = clamp(round((explicit_h[idx] or min_h) * scale), min_h, max_scaled)
+					heights[idx] = scaled
 					used += scaled
 				end
 			end
-			local rem = math.max(auto_count, avail_h - used)
+			local rem = math.max(auto_count * min_h, avail_h - used)
 			local auto_used = 0
 			for k = 1, auto_count do
 				local idx = auto_indices[k]
 				if k == auto_count then
-					heights[idx] = math.max(1, rem - auto_used)
+					heights[idx] = math.max(min_h, rem - auto_used)
 				else
-					local share = math.max(1, round(rem / auto_count))
+					local rem_after = auto_count - k
+					local max_share = math.max(min_h, rem - auto_used - rem_after * min_h)
+					local share = clamp(round(rem / auto_count), min_h, max_share)
 					heights[idx] = share
 					auto_used += share
 				end
 			end
 		end
 	else
-		-- Every window has an explicit height; normalize proportionally to fill avail_h cleanly.
+		-- Every window has an explicit height; normalize proportionally without starving any window.
 		local scale = if explicit_sum > 0 then avail_h / explicit_sum else 1.0
 		local used = 0
 		for i = 1, n do
 			if i == n then
-				heights[i] = math.max(1, avail_h - used)
+				heights[i] = math.max(min_h, avail_h - used)
 			else
-				local val = math.max(min_h, round((explicit_h[i] or min_h) * scale))
+				local rem_after = n - i
+				local max_val = math.max(min_h, avail_h - used - rem_after * min_h)
+				local val = clamp(round((explicit_h[i] or min_h) * scale), min_h, max_val)
 				heights[i] = val
 				used += val
 			end
@@ -762,6 +803,25 @@ local function resolve_focused_location(
 	return nil, nil
 end
 
+local function remove_window_from_column(
+	col: ScrollColumn,
+	removed_idx: number,
+	was_focused: boolean
+): ScrollWindow?
+	local removed = table.remove(col.windows, removed_idx)
+	if #col.windows == 0 then
+		col.active_window_idx = 1
+		return removed
+	end
+	if was_focused or col.active_window_idx == removed_idx then
+		col.active_window_idx = math.min(removed_idx, #col.windows)
+	elseif col.active_window_idx > removed_idx then
+		col.active_window_idx -= 1
+	end
+	col.active_window_idx = clamp(col.active_window_idx, 1, #col.windows)
+	return removed
+end
+
 local function reconcile_windows(
 	state: ScrollWorkspaceState,
 	ctx: LayoutContext,
@@ -779,7 +839,7 @@ local function reconcile_windows(
 		while w <= #col.windows do
 			local wid = col.windows[w].id
 			if win_map[wid] == nil or tracked[wid] then
-				table.remove(col.windows, w)
+				remove_window_from_column(col, w, false)
 			else
 				tracked[wid] = true
 				w += 1
@@ -1046,7 +1106,7 @@ local function commit_move_drop(
 		end
 	end
 
-	local moved_win = table.remove(src_col.windows, src_win_idx)
+	local moved_win = remove_window_from_column(src_col, src_win_idx, false)
 	if moved_win == nil then
 		return
 	end
@@ -1055,8 +1115,6 @@ local function commit_move_drop(
 	if #src_col.windows == 0 then
 		table.remove(state.columns, src_col_idx)
 		removed_src_col = true
-	else
-		src_col.active_window_idx = clamp(src_col.active_window_idx, 1, #src_col.windows)
 	end
 
 	if removed_src_col and src_col_idx < target_idx then
@@ -1259,10 +1317,10 @@ local function apply_column_width_spec(
 	local sign_pct, val_pct = string.match(s, "^([%+%-])([%d%.]+)%%$")
 	if sign_pct and val_pct then
 		local delta = tonumber(val_pct)
-		if delta then
+		if is_finite(delta) then
 			local dir = if sign_pct == "-" then -1.0 else 1.0
 			local cur_p = (cur_w + vp.inner) / math.max(1, vp.w + vp.inner)
-			local next_p = clamp(cur_p + dir * (delta / 100.0), 0.05, 1.0)
+			local next_p = clamp(cur_p + dir * ((delta :: number) / 100.0), 0.05, 1.0)
 			col.width = { kind = "proportion", value = next_p }
 			col.maximized = false
 			col.saved_width = nil
@@ -1271,13 +1329,16 @@ local function apply_column_width_spec(
 		end
 	end
 
-	-- Relative pixels: "+64px", "-64px", "+64", "-64"
-	local sign_px, val_px = string.match(s, "^([%+%-])([%d%.]+)p?x?$")
+	-- Relative pixels: "+64px", "-64px", "+64", "-64" (explicitly reject "+64p" / "+64x").
+	local sign_px, val_px = string.match(s, "^([%+%-])([%d%.]+)px$")
+	if sign_px == nil then
+		sign_px, val_px = string.match(s, "^([%+%-])([%d%.]+)$")
+	end
 	if sign_px and val_px then
 		local delta = tonumber(val_px)
-		if delta then
+		if is_finite(delta) then
 			local dir = if sign_px == "-" then -1.0 else 1.0
-			local next_px = math.max(min_w, round(cur_w + dir * delta))
+			local next_px = math.max(min_w, round(cur_w + dir * (delta :: number)))
 			col.width = { kind = "fixed", px = next_px }
 			col.maximized = false
 			col.saved_width = nil
@@ -1321,22 +1382,25 @@ local function apply_window_height_spec(
 	local sign_pct, val_pct = string.match(s, "^([%+%-])([%d%.]+)%%$")
 	if sign_pct and val_pct then
 		local delta = tonumber(val_pct)
-		if delta then
+		if is_finite(delta) then
 			local dir = if sign_pct == "-" then -1.0 else 1.0
 			local cur_p = (cur_h + vp.inner) / math.max(1, vp.h + vp.inner)
-			local next_p = clamp(cur_p + dir * (delta / 100.0), 0.05, 1.0)
+			local next_p = clamp(cur_p + dir * ((delta :: number) / 100.0), 0.05, 1.0)
 			win.height = { kind = "proportion", value = next_p }
 			win.preset_height_idx = nil
 			return true
 		end
 	end
 
-	local sign_px, val_px = string.match(s, "^([%+%-])([%d%.]+)p?x?$")
+	local sign_px, val_px = string.match(s, "^([%+%-])([%d%.]+)px$")
+	if sign_px == nil then
+		sign_px, val_px = string.match(s, "^([%+%-])([%d%.]+)$")
+	end
 	if sign_px and val_px then
 		local delta = tonumber(val_px)
-		if delta then
+		if is_finite(delta) then
 			local dir = if sign_px == "-" then -1.0 else 1.0
-			local next_px = clamp(round(cur_h + dir * delta), min_h, vp.h)
+			local next_px = clamp(round(cur_h + dir * (delta :: number)), min_h, vp.h)
 			win.height = { kind = "fixed", px = next_px }
 			win.preset_height_idx = nil
 			return true
@@ -1357,9 +1421,9 @@ local function sanitize_column_width(raw: any, fallback: ColumnWidth): ColumnWid
 	if type(raw) ~= "table" then
 		return copy_column_width(fallback)
 	end
-	if raw.kind == "proportion" and type(raw.value) == "number" then
+	if raw.kind == "proportion" and is_finite(raw.value) then
 		return { kind = "proportion", value = clamp(raw.value, 0.05, 1.0) }
-	elseif raw.kind == "fixed" and type(raw.px) == "number" then
+	elseif raw.kind == "fixed" and is_finite(raw.px) then
 		return { kind = "fixed", px = math.max(MIN_COL_WIDTH_PX, round(raw.px)) }
 	elseif raw.kind == "auto" then
 		return { kind = "auto" }
@@ -1371,14 +1435,53 @@ local function sanitize_window_height(raw: any): WindowHeight
 	if type(raw) ~= "table" then
 		return { kind = "auto", weight = 1.0 }
 	end
-	if raw.kind == "proportion" and type(raw.value) == "number" then
+	if raw.kind == "proportion" and is_finite(raw.value) then
 		return { kind = "proportion", value = clamp(raw.value, 0.05, 1.0) }
-	elseif raw.kind == "fixed" and type(raw.px) == "number" then
+	elseif raw.kind == "fixed" and is_finite(raw.px) then
 		return { kind = "fixed", px = math.max(MIN_WIN_HEIGHT_PX, round(raw.px)) }
-	elseif raw.kind == "auto" and type(raw.weight) == "number" then
+	elseif raw.kind == "auto" and is_finite(raw.weight) then
 		return { kind = "auto", weight = math.max(0.1, raw.weight) }
 	end
 	return { kind = "auto", weight = 1.0 }
+end
+
+local function ordered_sequence_values(tbl: any): { any }
+	local out: { any } = {}
+	if type(tbl) ~= "table" then
+		return out
+	end
+	local seq_len = #tbl
+	if seq_len > 0 then
+		for i = 1, seq_len do
+			local v = tbl[i]
+			if v ~= nil then
+				table.insert(out, v)
+			end
+		end
+		return out
+	end
+	local entries: { { idx: number, val: any } } = {}
+	for k, v in pairs(tbl) do
+		local n: number? = nil
+		if type(k) == "number" then
+			n = k
+		elseif type(k) == "string" then
+			n = tonumber(k)
+		end
+		if is_finite(n) then
+			local num = n :: number
+			if num >= 1 and math.floor(num) == num then
+				table.insert(entries, { idx = num, val = v })
+			end
+		end
+	end
+	table.sort(entries, function(a, b)
+		return a.idx < b.idx
+	end)
+	for i = 1, #entries do
+		table.insert(out, entries[i].val)
+	end
+	return out
 end
 
 local ScrollLayout = {}
@@ -1433,17 +1536,17 @@ function ScrollLayout.migrate_workspace(saved: any, ctx: LayoutContext): ScrollW
 
 	local cfg = read_config(ctx, nil)
 
-	if type(saved.camera_x) == "number" then
+	if is_finite(saved.camera_x) then
 		state.camera_x = saved.camera_x
 	end
-	if type(saved.prev_focused_col) == "number" then
+	if is_finite(saved.prev_focused_col) then
 		state.prev_focused_col = round(saved.prev_focused_col)
 	end
-	if type(saved.focused_col) == "number" then
+	if is_finite(saved.focused_col) then
 		state.focused_col = round(saved.focused_col)
 	end
-	if type(saved.last_focused_id) == "number" then
-		state.last_focused_id = saved.last_focused_id
+	if is_finite(saved.last_focused_id) then
+		state.last_focused_id = round(saved.last_focused_id)
 	end
 	if type(saved.center_focused_column_override) == "string" then
 		state.center_focused_column_override = parse_center_mode(saved.center_focused_column_override)
@@ -1452,47 +1555,47 @@ function ScrollLayout.migrate_workspace(saved: any, ctx: LayoutContext): ScrollW
 		state.manual_camera = saved.manual_camera
 	end
 
-	if type(saved.columns) == "table" then
-		for i = 1, #saved.columns do
-			local raw_col = saved.columns[i]
-			if type(raw_col) == "table" and type(raw_col.windows) == "table" then
-				local wins: { ScrollWindow } = {}
-				for j = 1, #raw_col.windows do
-					local rw = raw_col.windows[j]
-					if type(rw) == "table" and type(rw.id) == "number" then
-						table.insert(wins, {
-							id = rw.id,
-							height = sanitize_window_height(rw.height),
-							preset_height_idx = if type(rw.preset_height_idx) == "number"
-								then round(rw.preset_height_idx)
-								else nil,
-							maximized_to_edges = if type(rw.maximized_to_edges) == "boolean"
-								then rw.maximized_to_edges
-								else false,
-						})
-					end
-				end
-
-				if #wins > 0 then
-					local saved_w: ColumnWidth? = nil
-					if type(raw_col.saved_width) == "table" then
-						saved_w = sanitize_column_width(raw_col.saved_width, cfg.default_column_width)
-					end
-					local active_idx = if type(raw_col.active_window_idx) == "number"
-						then clamp(round(raw_col.active_window_idx), 1, #wins)
-						else 1
-					table.insert(state.columns, {
-						windows = wins,
-						width = sanitize_column_width(raw_col.width, cfg.default_column_width),
-						preset_width_idx = if type(raw_col.preset_width_idx) == "number"
-							then round(raw_col.preset_width_idx)
+	local raw_cols = ordered_sequence_values(saved.columns)
+	for i = 1, #raw_cols do
+		local raw_col = raw_cols[i]
+		if type(raw_col) == "table" and type(raw_col.windows) == "table" then
+			local wins: { ScrollWindow } = {}
+			local raw_wins = ordered_sequence_values(raw_col.windows)
+			for j = 1, #raw_wins do
+				local rw = raw_wins[j]
+				if type(rw) == "table" and is_finite(rw.id) then
+					table.insert(wins, {
+						id = round(rw.id),
+						height = sanitize_window_height(rw.height),
+						preset_height_idx = if is_finite(rw.preset_height_idx)
+							then round(rw.preset_height_idx)
 							else nil,
-						saved_width = saved_w,
-						maximized = if type(raw_col.maximized) == "boolean" then raw_col.maximized else false,
-						display = parse_column_display(raw_col.display),
-						active_window_idx = active_idx,
+						maximized_to_edges = if type(rw.maximized_to_edges) == "boolean"
+							then rw.maximized_to_edges
+							else false,
 					})
 				end
+			end
+
+			if #wins > 0 then
+				local saved_w: ColumnWidth? = nil
+				if type(raw_col.saved_width) == "table" then
+					saved_w = sanitize_column_width(raw_col.saved_width, cfg.default_column_width)
+				end
+				local active_idx = if is_finite(raw_col.active_window_idx)
+					then clamp(round(raw_col.active_window_idx), 1, #wins)
+					else 1
+				table.insert(state.columns, {
+					windows = wins,
+					width = sanitize_column_width(raw_col.width, cfg.default_column_width),
+					preset_width_idx = if is_finite(raw_col.preset_width_idx)
+						then round(raw_col.preset_width_idx)
+						else nil,
+					saved_width = saved_w,
+					maximized = if type(raw_col.maximized) == "boolean" then raw_col.maximized else false,
+					display = parse_column_display(raw_col.display),
+					active_window_idx = active_idx,
+				})
 			end
 		end
 	end
@@ -1564,19 +1667,13 @@ function ScrollLayout.on_event(
 			or (ctx.focused_id == nil and state.focused_col == col_idx)
 
 		local col = state.columns[col_idx]
-		table.remove(col.windows, win_idx)
+		remove_window_from_column(col, win_idx, was_focused)
 
 		local next_focus: number? = nil
 		local next_col_idx: number? = nil
 
 		if #col.windows > 0 then
-			local next_win_idx = math.min(win_idx, #col.windows)
-			if was_focused or col.active_window_idx >= win_idx then
-				col.active_window_idx = next_win_idx
-			else
-				col.active_window_idx = clamp(col.active_window_idx, 1, #col.windows)
-			end
-			next_focus = col.windows[next_win_idx].id
+			next_focus = col.windows[col.active_window_idx].id
 			next_col_idx = col_idx
 		else
 			table.remove(state.columns, col_idx)
@@ -1653,11 +1750,10 @@ function ScrollLayout.on_event(
 			local col_idx, win_idx = find_window(state, event.id)
 			if col_idx ~= nil and win_idx ~= nil then
 				local col = state.columns[col_idx]
-				table.remove(col.windows, win_idx)
+				local was_focused = (state.last_focused_id == event.id)
+				remove_window_from_column(col, win_idx, was_focused)
 				if #col.windows == 0 then
 					table.remove(state.columns, col_idx)
-				else
-					col.active_window_idx = clamp(col.active_window_idx, 1, #col.windows)
 				end
 				local cur_c, _ = resolve_focused_location(state, ctx)
 				state.focused_col = cur_c
@@ -1693,6 +1789,9 @@ function ScrollLayout.on_event(
 		return state, step_move_direction(state, event.dir, ctx, vp, cfg, win_map)
 
 	elseif event.type == "resize_focused" then
+		if not is_finite(event.dx) or not is_finite(event.dy) then
+			return state, { handled = false }
+		end
 		local win_map = reconcile_windows(state, ctx, cfg, nil)
 		local col_idx, win_idx = resolve_focused_location(state, ctx)
 		if col_idx == nil or win_idx == nil then
@@ -1725,12 +1824,17 @@ function ScrollLayout.on_event(
 		return state, { handled = true }
 
 	elseif event.type == "drag_begin" then
+		if not is_finite(event.x) or not is_finite(event.y) then
+			return state, { handled = false }
+		end
 		local win_map = reconcile_windows(state, ctx, cfg, nil)
 		local col_idx, win_idx = find_window(state, event.window)
 		if col_idx == nil or win_idx == nil then
 			return state, { handled = false }
 		end
 
+		local col = state.columns[col_idx]
+		local sw = col.windows[win_idx]
 		local spans, _ = compute_column_spans(state.columns, vp, win_map)
 		if event.kind == "move" then
 			local target, preview = compute_drag_drop_target(state, vp, spans, event.x, event.y)
@@ -1741,12 +1845,20 @@ function ScrollLayout.on_event(
 				start_y = event.y,
 				start_col_w = spans[col_idx].width,
 				start_win_h = nil,
+				start_camera_x = state.camera_x,
+				start_manual_camera = state.manual_camera,
+				orig_col_width = nil,
+				orig_col_maximized = nil,
+				orig_col_saved_width = nil,
+				orig_col_preset_width_idx = nil,
+				orig_win_height = nil,
+				orig_win_preset_height_idx = nil,
 				resize_edges = nil,
 				drop_target = target,
 			}
 			return state, { handled = true, drop_preview = preview }
 		else
-			local heights = resolve_column_heights(state.columns[col_idx], vp)
+			local heights = resolve_column_heights(col, vp)
 			state.active_drag = {
 				kind = "resize",
 				window = event.window,
@@ -1754,6 +1866,16 @@ function ScrollLayout.on_event(
 				start_y = event.y,
 				start_col_w = spans[col_idx].width,
 				start_win_h = heights[win_idx],
+				start_camera_x = state.camera_x,
+				start_manual_camera = state.manual_camera,
+				orig_col_width = copy_column_width(col.width),
+				orig_col_maximized = col.maximized,
+				orig_col_saved_width = if col.saved_width ~= nil
+					then copy_column_width(col.saved_width)
+					else nil,
+				orig_col_preset_width_idx = col.preset_width_idx,
+				orig_win_height = copy_window_height(sw.height),
+				orig_win_preset_height_idx = sw.preset_height_idx,
 				resize_edges = event.edges,
 				drop_target = nil,
 			}
@@ -1761,6 +1883,9 @@ function ScrollLayout.on_event(
 		end
 
 	elseif event.type == "drag_update" then
+		if not is_finite(event.x) or not is_finite(event.y) then
+			return state, { handled = false }
+		end
 		local win_map = reconcile_windows(state, ctx, cfg, nil)
 		local drag = state.active_drag
 		if drag == nil or drag.kind ~= event.kind or drag.window ~= event.window then
@@ -1824,20 +1949,39 @@ function ScrollLayout.on_event(
 			return state, { handled = false }
 		end
 
-		if drag.kind == "move" and not event.cancelled and drag.drop_target ~= nil then
-			commit_move_drop(state, drag.window, drag.drop_target, vp, cfg, win_map)
-		elseif drag.kind == "resize" and event.cancelled then
+		if drag.kind == "move" then
+			if event.cancelled then
+				state.camera_x = drag.start_camera_x
+				state.manual_camera = drag.start_manual_camera
+			elseif drag.drop_target ~= nil then
+				commit_move_drop(state, drag.window, drag.drop_target, vp, cfg, win_map)
+			end
+		elseif drag.kind == "resize" then
 			local col_idx, win_idx = find_window(state, drag.window)
-			if col_idx ~= nil and win_idx ~= nil then
-				if drag.start_col_w ~= nil then
-					state.columns[col_idx].width = { kind = "fixed", px = drag.start_col_w }
+			if event.cancelled then
+				state.camera_x = drag.start_camera_x
+				state.manual_camera = drag.start_manual_camera
+				if col_idx ~= nil and win_idx ~= nil then
+					local col = state.columns[col_idx]
+					if drag.orig_col_width ~= nil then
+						col.width = copy_column_width(drag.orig_col_width)
+					end
+					if drag.orig_col_maximized ~= nil then
+						col.maximized = drag.orig_col_maximized
+					end
+					col.saved_width = if drag.orig_col_saved_width ~= nil
+						then copy_column_width(drag.orig_col_saved_width)
+						else nil
+					col.preset_width_idx = drag.orig_col_preset_width_idx
+					if drag.orig_win_height ~= nil then
+						col.windows[win_idx].height = copy_window_height(drag.orig_win_height)
+						col.windows[win_idx].preset_height_idx = drag.orig_win_preset_height_idx
+					end
 				end
-				if drag.start_win_h ~= nil and #state.columns[col_idx].windows > 1 then
-					state.columns[col_idx].windows[win_idx].height = {
-						kind = "fixed",
-						px = drag.start_win_h,
-					}
-				end
+			elseif col_idx ~= nil then
+				state.manual_camera = false
+				local spans, total_w = compute_column_spans(state.columns, vp, win_map)
+				update_camera_for_focus(state, col_idx, state.prev_focused_col, vp, cfg, spans, total_w)
 			end
 		end
 
@@ -1853,6 +1997,9 @@ function ScrollLayout.on_event(
 			state.gesture_offset_x = 0
 			return state, { handled = true, snap_springs = true }
 		elseif event.phase == "update" then
+			if not is_finite(event.dx) then
+				return state, { handled = true, snap_springs = true }
+			end
 			if state.gesture_start_camera_x == nil then
 				state.gesture_start_camera_x = state.camera_x
 			end
@@ -1861,7 +2008,8 @@ function ScrollLayout.on_event(
 		elseif event.phase == "end" then
 			local win_map = reconcile_windows(state, ctx, cfg, nil)
 			local base_cam = state.gesture_start_camera_x or state.camera_x
-			local projected_cam = base_cam + state.gesture_offset_x + event.vx * SWIPE_INERTIA_SEC
+			local vx = if is_finite(event.vx) then event.vx else 0
+			local projected_cam = base_cam + state.gesture_offset_x + vx * SWIPE_INERTIA_SEC
 			state.gesture_start_camera_x = nil
 			state.gesture_offset_x = 0
 			state.manual_camera = false
@@ -1910,6 +2058,9 @@ function ScrollLayout.on_event(
 		if not event.mod_key then
 			return state, { handled = false }
 		end
+		if not is_finite(event.dx) or not is_finite(event.dy) then
+			return state, { handled = false }
+		end
 		local win_map = reconcile_windows(state, ctx, cfg, nil)
 		if #state.columns == 0 then
 			return state, { handled = true }
@@ -1944,6 +2095,10 @@ function ScrollLayout.on_command(
 	args: { [string]: any },
 	ctx: LayoutContext
 ): (ScrollWorkspaceState, LayoutEffects?)
+	if ScrollLayout.commands[command] == nil then
+		return state, { handled = false }
+	end
+
 	local cfg = read_config(ctx, state)
 	local vp = compute_viewport(ctx, cfg)
 	local win_map = reconcile_windows(state, ctx, cfg, nil)
@@ -2143,8 +2298,7 @@ function ScrollLayout.on_command(
 	elseif command == "consume_or_expel_left" then
 		if #col.windows > 1 then
 			-- Expel focused window into a new column immediately to the LEFT.
-			local expelled = table.remove(col.windows, win_idx)
-			col.active_window_idx = clamp(col.active_window_idx, 1, #col.windows)
+			local expelled = remove_window_from_column(col, win_idx, true)
 			if expelled ~= nil then
 				expelled.height = { kind = "auto", weight = 1.0 }
 				expelled.preset_height_idx = nil
@@ -2184,8 +2338,7 @@ function ScrollLayout.on_command(
 	elseif command == "consume_or_expel_right" then
 		if #col.windows > 1 then
 			-- Expel focused window into a new column immediately to the RIGHT.
-			local expelled = table.remove(col.windows, win_idx)
-			col.active_window_idx = clamp(col.active_window_idx, 1, #col.windows)
+			local expelled = remove_window_from_column(col, win_idx, true)
 			if expelled ~= nil then
 				expelled.height = { kind = "auto", weight = 1.0 }
 				expelled.preset_height_idx = nil
@@ -2225,11 +2378,9 @@ function ScrollLayout.on_command(
 	elseif command == "consume_window_into_column" then
 		if col_idx < #state.columns then
 			local right_col = state.columns[col_idx + 1]
-			local pulled = table.remove(right_col.windows, 1)
+			local pulled = remove_window_from_column(right_col, 1, false)
 			if #right_col.windows == 0 then
 				table.remove(state.columns, col_idx + 1)
-			else
-				right_col.active_window_idx = clamp(right_col.active_window_idx, 1, #right_col.windows)
 			end
 			if pulled ~= nil then
 				table.insert(col.windows, pulled)
@@ -2242,8 +2393,7 @@ function ScrollLayout.on_command(
 
 	elseif command == "expel_window_from_column" then
 		if #col.windows > 1 then
-			local expelled = table.remove(col.windows, win_idx)
-			col.active_window_idx = clamp(col.active_window_idx, 1, #col.windows)
+			local expelled = remove_window_from_column(col, win_idx, true)
 			if expelled ~= nil then
 				expelled.height = { kind = "auto", weight = 1.0 }
 				expelled.preset_height_idx = nil
@@ -2315,7 +2465,7 @@ function ScrollLayout.on_command(
 		return state, { handled = true, focus = target.windows[tidx].id }
 
 	elseif command == "focus_column_index" then
-		if type(args.index) == "number" then
+		if is_finite(args.index) then
 			local idx = clamp(round(args.index), 1, #state.columns)
 			local target = state.columns[idx]
 			local tidx = clamp(target.active_window_idx, 1, #target.windows)
@@ -2353,7 +2503,7 @@ function ScrollLayout.on_command(
 		return state, { handled = true }
 
 	elseif command == "move_column_to_index" then
-		if type(args.index) == "number" then
+		if is_finite(args.index) then
 			local dest = clamp(round(args.index), 1, #state.columns)
 			if dest ~= col_idx then
 				local moved = table.remove(state.columns, col_idx)
@@ -2373,7 +2523,7 @@ function ScrollLayout.on_command(
 	elseif command == "move_column_to_workspace" then
 		local raw_target = args.target
 		local target: WorkspaceTarget? = nil
-		if type(raw_target) == "number" then
+		if is_finite(raw_target) then
 			target = math.max(1, round(raw_target))
 		elseif raw_target == "up" or raw_target == "down" then
 			target = raw_target
@@ -2510,7 +2660,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 						scale = 1.0,
 						anchor = { x = 0.5, y = 0.5 },
 						rotation = 0.0,
-						z_index = if is_focused then 10 else i - 1,
+						z_index = if is_focused then 10 else 0,
 						opacity = 1.0,
 						decorations = if tab_strip ~= nil then "tab_strip" else "tiling_border",
 						hidden = false,
@@ -2573,7 +2723,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 						scale = 1.0,
 						anchor = { x = 0.5, y = 0.5 },
 						rotation = 0.0,
-						z_index = if is_focused then 10 else (i - 1) * 4 + (j - 1),
+						z_index = if is_focused then 10 else 0,
 						opacity = 1.0,
 						decorations = "tiling_border",
 						hidden = false,
