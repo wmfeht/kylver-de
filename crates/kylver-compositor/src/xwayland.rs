@@ -16,6 +16,7 @@ use smithay::{
     },
     utils::{Logical, Rectangle, SERIAL_COUNTER},
     wayland::{
+        seat::WaylandFocus,
         selection::{
             SelectionTarget,
             data_device::{
@@ -182,9 +183,19 @@ impl XWaylandShellHandler for KylverState {
         if let Some(&win_id) = self.x11_to_window.get(&surface.window_id()) {
             self.surface_to_window.insert(wl_surface.id(), win_id);
             if self.core.focused_window() == Some(win_id) {
-                let serial = SERIAL_COUNTER.next_serial();
+                if let Some(xwm) = self.xwm.as_mut() {
+                    let _ = xwm.raise_window(&surface);
+                }
                 let keyboard = self.keyboard.clone();
-                keyboard.set_focus(self, Some(FocusTarget(wl_surface)), serial);
+                if keyboard.is_grabbed() {
+                    keyboard.unset_grab(self);
+                }
+                // Force a fresh `X11Surface::enter` now that `wl_surface` is bound so both X11
+                // `SetInputFocus` / `WM_TAKE_FOCUS` and Wayland `wl_keyboard::enter` are sent.
+                let s1 = SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(self, None, s1);
+                let s2 = SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(self, Some(FocusTarget::X11(surface)), s2);
             }
         }
         self.needs_redraw = true;
@@ -193,7 +204,20 @@ impl XWaylandShellHandler for KylverState {
 
 impl XWaylandKeyboardGrabHandler for KylverState {
     fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<Self::KeyboardFocus> {
-        Some(FocusTarget(surface.clone()))
+        if let Some(&win_id) = self.surface_to_window.get(&surface.id())
+            && let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id)
+        {
+            return Some(FocusTarget::X11(x11.clone()));
+        }
+        if let Some(or_win) = self
+            .override_redirect_windows
+            .iter()
+            .rev()
+            .find(|w| w.wl_surface().as_ref() == Some(surface))
+        {
+            return Some(FocusTarget::X11(or_win.clone()));
+        }
+        Some(FocusTarget::Wayland(surface.clone()))
     }
 }
 
@@ -392,8 +416,11 @@ impl XwmHandler for KylverState {
         let Some(focused) = self.keyboard.current_focus() else {
             return false;
         };
+        let Some(wl) = focused.wl_surface() else {
+            return false;
+        };
         self.display_handle
-            .get_client(focused.0.id())
+            .get_client(wl.id())
             .ok()
             .is_some_and(|client| client == *xwayland_client)
     }

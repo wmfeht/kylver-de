@@ -63,6 +63,7 @@ use smithay::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
         output::{OutputHandler, OutputManagerState},
+        seat::WaylandFocus,
         selection::{
             SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
@@ -533,13 +534,25 @@ impl KylverState {
                 {
                     let _ = xwm.raise_window(&x11);
                 }
-                let surface = id
+                let target = id
                     .and_then(|win_id| self.windows.get(&win_id))
-                    .and_then(ManagedWindow::wl_surface)
-                    .map(FocusTarget);
-                let serial = SERIAL_COUNTER.next_serial();
+                    .and_then(|win| match win {
+                        ManagedWindow::Wayland(toplevel) => {
+                            Some(FocusTarget::Wayland(toplevel.wl_surface().clone()))
+                        }
+                        ManagedWindow::X11(x11) => {
+                            // Wait for `surface_associated` if the X11 surface has no `wl_surface`
+                            // yet so `X11Surface::enter` fires both X11 SetInputFocus and Wayland
+                            // `wl_keyboard::enter` together.
+                            x11.wl_surface().map(|_| FocusTarget::X11(x11.clone()))
+                        }
+                    });
                 let keyboard = self.keyboard.clone();
-                keyboard.set_focus(self, surface, serial);
+                if keyboard.is_grabbed() && keyboard.current_focus() != target {
+                    keyboard.unset_grab(self);
+                }
+                let serial = SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(self, target, serial);
             }
             Effect::CloseWindow { id } => {
                 if let Some(window) = self.windows.get(&id) {
@@ -801,9 +814,13 @@ impl KylverState {
                                 .unwrap_or_else(|| keysym_handle.modified_sym());
                             let key_name = xkb::keysym_get_name(sym);
                             if !key_name.is_empty() {
+                                // Keep `Super` (`Logo`) active everywhere, but stop stealing `Alt`
+                                // chords while a fullscreen app/game is active so in-game `Alt+*`
+                                // hotkeys pass through cleanly.
+                                let allow_alt_mod = !state.core.has_active_fullscreen();
                                 let chord = KeyChord::new(
                                     KeyModifiers {
-                                        mod_key: modifiers.alt || modifiers.logo,
+                                        mod_key: modifiers.logo || (allow_alt_mod && modifiers.alt),
                                         shift: modifiers.shift,
                                         ctrl: modifiers.ctrl,
                                     },
@@ -879,6 +896,18 @@ impl KylverState {
                         && let Some((win_id, _, _)) = self.window_at_visual(px, py)
                     {
                         self.dispatch(Action::FocusWindow { id: win_id });
+                        // Clicking an already-focused X11 window (e.g. a Proton game after an
+                        // internal popup closes) should also re-assert X11 `SetInputFocus` if the
+                        // keyboard focus drifted away.
+                        if let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id).cloned()
+                            && x11.wl_surface().is_some()
+                        {
+                            let expected = Some(FocusTarget::X11(x11.clone()));
+                            if self.keyboard.current_focus() != expected {
+                                let keyboard = self.keyboard.clone();
+                                keyboard.set_focus(self, expected, serial);
+                            }
+                        }
                     }
                 }
 
@@ -981,6 +1010,9 @@ impl KylverState {
             )
                 .into();
             let rel: Point<f64, Logical> = (px - surface_origin.x, py - surface_origin.y).into();
+            if let ManagedWindow::X11(x11) = window {
+                return Some((FocusTarget::X11(x11.clone()), surface_origin));
+            }
             if let Some((surf, sub_loc)) = under_from_surface_tree(
                 &wl_surface,
                 rel,
@@ -992,9 +1024,9 @@ impl KylverState {
                     surface_origin.y + f64::from(sub_loc.y),
                 )
                     .into();
-                return Some((FocusTarget(surf), hit_origin));
+                return Some((FocusTarget::Wayland(surf), hit_origin));
             }
-            return Some((FocusTarget(wl_surface), surface_origin));
+            return Some((FocusTarget::Wayland(wl_surface), surface_origin));
         }
 
         None
@@ -1006,9 +1038,9 @@ impl KylverState {
 
         // 1. Check X11 override-redirect windows (Steam dropdowns, tooltips, menus) topmost-first.
         for or_win in self.override_redirect_windows.iter().rev() {
-            let Some(wl) = or_win.wl_surface() else {
+            if or_win.wl_surface().is_none() {
                 continue;
-            };
+            }
             let geo = or_win.geometry();
             if px >= f64::from(geo.loc.x)
                 && py >= f64::from(geo.loc.y)
@@ -1017,7 +1049,7 @@ impl KylverState {
             {
                 let origin: Point<f64, Logical> =
                     (f64::from(geo.loc.x), f64::from(geo.loc.y)).into();
-                return Some((FocusTarget(wl), origin));
+                return Some((FocusTarget::X11(or_win.clone()), origin));
             }
         }
 
@@ -1059,7 +1091,7 @@ impl KylverState {
                         popup_origin.y + f64::from(sub_loc.y),
                     )
                         .into();
-                    return Some((FocusTarget(surf), hit_origin));
+                    return Some((FocusTarget::Wayland(surf), hit_origin));
                 }
             }
         }
@@ -1264,7 +1296,7 @@ impl XdgShellHandler for KylverState {
         };
         match self
             .popups
-            .grab_popup(FocusTarget(root_surface), kind, &seat, serial)
+            .grab_popup(FocusTarget::Wayland(root_surface), kind, &seat, serial)
         {
             Ok(mut grab) => {
                 if let Some(keyboard) = seat.get_keyboard() {
@@ -1386,7 +1418,9 @@ impl SeatHandler for KylverState {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&FocusTarget>) {
-        let client = focused.and_then(|target| self.display_handle.get_client(target.0.id()).ok());
+        let client = focused
+            .and_then(WaylandFocus::wl_surface)
+            .and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
     }

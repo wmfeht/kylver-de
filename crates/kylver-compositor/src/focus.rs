@@ -1,5 +1,6 @@
-//! Seat focus target wrapper enabling Smithay [`PopupManager`](smithay::desktop::PopupManager)
-//! keyboard & pointer popup grabs alongside normal [`WlSurface`] focus.
+//! Unified seat focus target covering native Wayland surfaces ([`WlSurface`], `xdg_popup`s) and
+//! XWayland windows ([`X11Surface`]) so X11 clients properly receive X11 `SetInputFocus` and
+//! `WM_TAKE_FOCUS` alongside Wayland `wl_keyboard::enter`.
 
 use std::borrow::Cow;
 
@@ -23,39 +24,64 @@ use smithay::{
     reexports::wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface},
     utils::{IsAlive, Serial},
     wayland::seat::WaylandFocus,
+    xwayland::X11Surface,
 };
 
 use crate::state::KylverState;
 
-/// Unified keyboard, pointer, and touch focus target wrapping a [`WlSurface`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FocusTarget(pub WlSurface);
+/// Unified keyboard, pointer, and touch focus target for both native Wayland and XWayland
+/// surfaces.
+///
+/// Delegating [`KeyboardTarget`] directly to [`X11Surface`] is required so Smithay sends X11
+/// `SetInputFocus` and ICCCM `WM_TAKE_FOCUS` when focusing Steam, Proton, or legacy X11 games.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FocusTarget {
+    /// Native Wayland `wl_surface` (toplevels, popups, subsurfaces).
+    Wayland(WlSurface),
+    /// XWayland `X11Surface` (managed X11 windows and override-redirect windows).
+    X11(X11Surface),
+}
 
 impl From<WlSurface> for FocusTarget {
     fn from(surface: WlSurface) -> Self {
-        Self(surface)
+        Self::Wayland(surface)
     }
 }
 
 impl From<PopupKind> for FocusTarget {
     fn from(popup: PopupKind) -> Self {
-        Self(popup.wl_surface().clone())
+        Self::Wayland(popup.wl_surface().clone())
+    }
+}
+
+impl From<X11Surface> for FocusTarget {
+    fn from(surface: X11Surface) -> Self {
+        Self::X11(surface)
     }
 }
 
 impl IsAlive for FocusTarget {
     fn alive(&self) -> bool {
-        self.0.alive()
+        match self {
+            Self::Wayland(s) => s.alive(),
+            Self::X11(x) => x.alive(),
+        }
     }
 }
 
 impl WaylandFocus for FocusTarget {
     fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
-        Some(Cow::Borrowed(&self.0))
+        match self {
+            Self::Wayland(s) => Some(Cow::Borrowed(s)),
+            Self::X11(x) => x.wl_surface().map(Cow::Owned),
+        }
     }
 
     fn same_client_as(&self, object_id: &ObjectId) -> bool {
-        self.0.same_client_as(object_id)
+        match self {
+            Self::Wayland(s) => s.same_client_as(object_id),
+            Self::X11(x) => x.wl_surface().is_some_and(|s| s.same_client_as(object_id)),
+        }
     }
 }
 
@@ -67,11 +93,17 @@ impl KeyboardTarget<KylverState> for FocusTarget {
         keys: Vec<KeysymHandle<'_>>,
         serial: Serial,
     ) {
-        KeyboardTarget::enter(&self.0, seat, data, keys, serial);
+        match self {
+            Self::Wayland(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
+            Self::X11(x) => KeyboardTarget::enter(x, seat, data, keys, serial),
+        }
     }
 
     fn leave(&self, seat: &Seat<KylverState>, data: &mut KylverState, serial: Serial) {
-        KeyboardTarget::leave(&self.0, seat, data, serial);
+        match self {
+            Self::Wayland(s) => KeyboardTarget::leave(s, seat, data, serial),
+            Self::X11(x) => KeyboardTarget::leave(x, seat, data, serial),
+        }
     }
 
     fn key(
@@ -83,7 +115,10 @@ impl KeyboardTarget<KylverState> for FocusTarget {
         serial: Serial,
         time: u32,
     ) {
-        KeyboardTarget::key(&self.0, seat, data, key, state, serial, time);
+        match self {
+            Self::Wayland(s) => KeyboardTarget::key(s, seat, data, key, state, serial, time),
+            Self::X11(x) => KeyboardTarget::key(x, seat, data, key, state, serial, time),
+        }
     }
 
     fn modifiers(
@@ -93,17 +128,26 @@ impl KeyboardTarget<KylverState> for FocusTarget {
         modifiers: ModifiersState,
         serial: Serial,
     ) {
-        KeyboardTarget::modifiers(&self.0, seat, data, modifiers, serial);
+        match self {
+            Self::Wayland(s) => KeyboardTarget::modifiers(s, seat, data, modifiers, serial),
+            Self::X11(x) => KeyboardTarget::modifiers(x, seat, data, modifiers, serial),
+        }
     }
 }
 
 impl PointerTarget<KylverState> for FocusTarget {
     fn enter(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &MotionEvent) {
-        PointerTarget::enter(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::enter(s, seat, data, event),
+            Self::X11(x) => PointerTarget::enter(x, seat, data, event),
+        }
     }
 
     fn motion(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &MotionEvent) {
-        PointerTarget::motion(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::motion(s, seat, data, event),
+            Self::X11(x) => PointerTarget::motion(x, seat, data, event),
+        }
     }
 
     fn relative_motion(
@@ -112,19 +156,31 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &RelativeMotionEvent,
     ) {
-        PointerTarget::relative_motion(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::relative_motion(s, seat, data, event),
+            Self::X11(x) => PointerTarget::relative_motion(x, seat, data, event),
+        }
     }
 
     fn button(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &ButtonEvent) {
-        PointerTarget::button(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::button(s, seat, data, event),
+            Self::X11(x) => PointerTarget::button(x, seat, data, event),
+        }
     }
 
     fn axis(&self, seat: &Seat<KylverState>, data: &mut KylverState, frame: AxisFrame) {
-        PointerTarget::axis(&self.0, seat, data, frame);
+        match self {
+            Self::Wayland(s) => PointerTarget::axis(s, seat, data, frame),
+            Self::X11(x) => PointerTarget::axis(x, seat, data, frame),
+        }
     }
 
     fn frame(&self, seat: &Seat<KylverState>, data: &mut KylverState) {
-        PointerTarget::frame(&self.0, seat, data);
+        match self {
+            Self::Wayland(s) => PointerTarget::frame(s, seat, data),
+            Self::X11(x) => PointerTarget::frame(x, seat, data),
+        }
     }
 
     fn gesture_swipe_begin(
@@ -133,7 +189,10 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureSwipeBeginEvent,
     ) {
-        PointerTarget::gesture_swipe_begin(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_begin(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_swipe_begin(x, seat, data, event),
+        }
     }
 
     fn gesture_swipe_update(
@@ -142,7 +201,10 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureSwipeUpdateEvent,
     ) {
-        PointerTarget::gesture_swipe_update(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_update(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_swipe_update(x, seat, data, event),
+        }
     }
 
     fn gesture_swipe_end(
@@ -151,7 +213,10 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureSwipeEndEvent,
     ) {
-        PointerTarget::gesture_swipe_end(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_end(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_swipe_end(x, seat, data, event),
+        }
     }
 
     fn gesture_pinch_begin(
@@ -160,7 +225,10 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GesturePinchBeginEvent,
     ) {
-        PointerTarget::gesture_pinch_begin(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_begin(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_pinch_begin(x, seat, data, event),
+        }
     }
 
     fn gesture_pinch_update(
@@ -169,7 +237,10 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GesturePinchUpdateEvent,
     ) {
-        PointerTarget::gesture_pinch_update(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_update(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_pinch_update(x, seat, data, event),
+        }
     }
 
     fn gesture_pinch_end(
@@ -178,7 +249,10 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GesturePinchEndEvent,
     ) {
-        PointerTarget::gesture_pinch_end(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_end(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_pinch_end(x, seat, data, event),
+        }
     }
 
     fn gesture_hold_begin(
@@ -187,7 +261,10 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureHoldBeginEvent,
     ) {
-        PointerTarget::gesture_hold_begin(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_hold_begin(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_hold_begin(x, seat, data, event),
+        }
     }
 
     fn gesture_hold_end(
@@ -196,11 +273,17 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureHoldEndEvent,
     ) {
-        PointerTarget::gesture_hold_end(&self.0, seat, data, event);
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_hold_end(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_hold_end(x, seat, data, event),
+        }
     }
 
     fn leave(&self, seat: &Seat<KylverState>, data: &mut KylverState, serial: Serial, time: u32) {
-        PointerTarget::leave(&self.0, seat, data, serial, time);
+        match self {
+            Self::Wayland(s) => PointerTarget::leave(s, seat, data, serial, time),
+            Self::X11(x) => PointerTarget::leave(x, seat, data, serial, time),
+        }
     }
 }
 
@@ -212,11 +295,17 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &DownEvent,
         seq: Serial,
     ) {
-        TouchTarget::down(&self.0, seat, data, event, seq);
+        match self {
+            Self::Wayland(s) => TouchTarget::down(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::down(x, seat, data, event, seq),
+        }
     }
 
     fn up(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &UpEvent, seq: Serial) {
-        TouchTarget::up(&self.0, seat, data, event, seq);
+        match self {
+            Self::Wayland(s) => TouchTarget::up(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::up(x, seat, data, event, seq),
+        }
     }
 
     fn motion(
@@ -226,15 +315,24 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &TouchMotionEvent,
         seq: Serial,
     ) {
-        TouchTarget::motion(&self.0, seat, data, event, seq);
+        match self {
+            Self::Wayland(s) => TouchTarget::motion(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::motion(x, seat, data, event, seq),
+        }
     }
 
     fn frame(&self, seat: &Seat<KylverState>, data: &mut KylverState, seq: Serial) {
-        TouchTarget::frame(&self.0, seat, data, seq);
+        match self {
+            Self::Wayland(s) => TouchTarget::frame(s, seat, data, seq),
+            Self::X11(x) => TouchTarget::frame(x, seat, data, seq),
+        }
     }
 
     fn cancel(&self, seat: &Seat<KylverState>, data: &mut KylverState, seq: Serial) {
-        TouchTarget::cancel(&self.0, seat, data, seq);
+        match self {
+            Self::Wayland(s) => TouchTarget::cancel(s, seat, data, seq),
+            Self::X11(x) => TouchTarget::cancel(x, seat, data, seq),
+        }
     }
 
     fn shape(
@@ -244,7 +342,10 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &ShapeEvent,
         seq: Serial,
     ) {
-        TouchTarget::shape(&self.0, seat, data, event, seq);
+        match self {
+            Self::Wayland(s) => TouchTarget::shape(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::shape(x, seat, data, event, seq),
+        }
     }
 
     fn orientation(
@@ -254,6 +355,9 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &OrientationEvent,
         seq: Serial,
     ) {
-        TouchTarget::orientation(&self.0, seat, data, event, seq);
+        match self {
+            Self::Wayland(s) => TouchTarget::orientation(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::orientation(x, seat, data, event, seq),
+        }
     }
 }
