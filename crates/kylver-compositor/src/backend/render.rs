@@ -28,11 +28,17 @@ use smithay::{
             utils::{CommitCounter, with_renderer_surface_state},
         },
     },
+    desktop::PopupManager,
+    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     render_elements,
     utils::{Buffer as BufferCoord, Physical, Rectangle, Scale, Transform},
+    wayland::compositor::with_states,
 };
 
-use crate::{backend::launcher::LauncherRenderRef, state::KylverState};
+use crate::{
+    backend::launcher::LauncherRenderRef,
+    state::{KylverState, window_geometry_offset},
+};
 
 /// Compositor background clear color (dark slate matching `kylver-tokens`).
 pub const BG_COLOR: Color32F = Color32F::new(0.06, 0.07, 0.10, 1.0);
@@ -55,10 +61,12 @@ pub const CURSOR_HEIGHT: i32 = 22;
 render_elements! {
     /// Unified front-to-back render element enum consumed by `DrmCompositor` and nested drawing.
     pub KylverRenderElement<R> where R: ImportAll + ImportMem, R::TextureId: Texture + Clone + 'static;
-    /// Software cursor overlay or Rune-rendered top status bar.
+    /// Software cursor overlay or Rune-rendered top status bar / Start Menu panel.
     Memory = MemoryRenderBufferRenderElement<R>,
-    /// Crisp outer window border strips and exposed grow-pad backdrop strips.
+    /// Crisp outer window border strips, backdrop scrim, and exposed grow-pad strips.
     Solid = SolidColorRenderElement,
+    /// Unclipped Wayland popup surfaces (Chromium menus, tooltips, dropdowns) and client cursors.
+    Popup = WaylandSurfaceRenderElement<R>,
     /// Fading previous 1:1 client texture shown briefly across resize reflow transitions.
     Crossfade = CropRenderElement<RescaleRenderElement<TextureRenderElement<R::TextureId>>>,
     /// Live 1:1 Wayland client surface clipped cleanly to the animated window rect.
@@ -312,19 +320,62 @@ pub fn build_scene_elements(
     let now = Instant::now();
     let mut elements = Vec::new();
 
-    // 1. Software cursor sprite (topmost on bare-metal TTY outputs).
+    // 1. Pointer cursor (topmost on bare-metal TTY outputs). Honors client cursor surfaces and
+    // hidden cursors (e.g. fullscreen YouTube) while keeping our software cursor over the Start Menu.
     if let Some(cursor) = cursor_buffer {
-        let cursor_elem = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            (state.pointer_location.x, state.pointer_location.y),
-            cursor,
-            None,
-            None,
-            None,
-            Kind::Cursor,
-        )
-        .map_err(|err| anyhow::anyhow!("failed to prepare cursor render element: {err}"))?;
-        elements.push(KylverRenderElement::Memory(cursor_elem));
+        let force_default_cursor = launcher.is_some();
+        match &state.cursor_status {
+            CursorImageStatus::Hidden if !force_default_cursor => {}
+            CursorImageStatus::Surface(cursor_surface) if !force_default_cursor => {
+                let hotspot = with_states(cursor_surface, |states| {
+                    states
+                        .data_map
+                        .get::<CursorImageSurfaceData>()
+                        .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
+                        .unwrap_or_default()
+                });
+                let cx = state.pointer_location.x.round() as i32 - hotspot.x;
+                let cy = state.pointer_location.y.round() as i32 - hotspot.y;
+                let cursor_elems = render_elements_from_surface_tree::<
+                    _,
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
+                    renderer, cursor_surface, (cx, cy), 1.0, 1.0, Kind::Cursor
+                );
+                if cursor_elems.is_empty() {
+                    let fallback = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        (state.pointer_location.x, state.pointer_location.y),
+                        cursor,
+                        None,
+                        None,
+                        None,
+                        Kind::Cursor,
+                    )
+                    .map_err(|err| {
+                        anyhow::anyhow!("failed to prepare fallback cursor render element: {err}")
+                    })?;
+                    elements.push(KylverRenderElement::Memory(fallback));
+                } else {
+                    for elem in cursor_elems {
+                        elements.push(KylverRenderElement::Popup(elem));
+                    }
+                }
+            }
+            _ => {
+                let cursor_elem = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (state.pointer_location.x, state.pointer_location.y),
+                    cursor,
+                    None,
+                    None,
+                    None,
+                    Kind::Cursor,
+                )
+                .map_err(|err| anyhow::anyhow!("failed to prepare cursor render element: {err}"))?;
+                elements.push(KylverRenderElement::Memory(cursor_elem));
+            }
+        }
     }
 
     // 2. Centered Rune Start Menu overlay + translucent dark scrim when open.
@@ -358,41 +409,73 @@ pub fn build_scene_elements(
         )));
     }
 
-    // 3. Top status bar anchored at (0, 0).
-    let bar_elem = MemoryRenderBufferRenderElement::from_buffer(
-        renderer,
-        (0.0, 0.0),
-        bar_buffer,
-        None,
-        None,
-        None,
-        Kind::Unspecified,
-    )
-    .map_err(|err| anyhow::anyhow!("failed to prepare top bar render element: {err}"))?;
-    elements.push(KylverRenderElement::Memory(bar_elem));
-
-    // 3. Managed windows in front-to-back order (reversing back-to-front ordering).
+    // Prepare front-to-back window ordering once (reused for both popups and windows).
     let focused_id = state.core.focused_window();
     let grabbed_id = state.core.grabbed_window();
     let drop_target_id = state.core.active_drop_target();
+    let has_fullscreen = state.core.has_active_fullscreen();
     let pad_color = pad_canvas_color();
 
     let live_ids: HashSet<WindowId> = state.windows.keys().copied().collect();
     scene.prune_closed(&live_ids);
 
-    let mut ordered: Vec<(WindowId, kylver_core::WindowPose, Size)> = state
+    let mut ordered: Vec<(WindowId, kylver_core::WindowPose, Size, bool)> = state
         .core
         .windows_back_to_front()
         .into_iter()
         .map(|win| {
             let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
-            (win.id, pose, win.committed_size)
+            (win.id, pose, win.committed_size, win.fullscreen)
         })
         .collect();
-    ordered.sort_by_key(|(id, pose, _)| (pose.z_index, *id));
+    ordered.sort_by_key(|(id, pose, _, _)| (pose.z_index, *id));
     ordered.reverse();
 
-    for (win_id, pose, committed_size) in ordered {
+    // 3. Active xdg_popup trees (Chromium context menus, tooltips, dropdowns, submenus) rendered
+    // ABOVE all windows and the top bar, unclipped by parent window bounds.
+    for &(win_id, pose, _, _) in &ordered {
+        let Some(toplevel) = state.windows.get(&win_id) else {
+            continue;
+        };
+        let win_x = pose.rect.x.round() as i32;
+        let win_y = pose.rect.y.round() as i32;
+        let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
+        for (popup, popup_loc) in popups.into_iter().rev() {
+            let popup_geo_loc = popup.geometry().loc;
+            let px = win_x + popup_loc.x - popup_geo_loc.x;
+            let py = win_y + popup_loc.y - popup_geo_loc.y;
+            let popup_elems =
+                render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
+                    renderer,
+                    popup.wl_surface(),
+                    (px, py),
+                    1.0,
+                    pose.opacity,
+                    Kind::Unspecified,
+                );
+            for elem in popup_elems {
+                elements.push(KylverRenderElement::Popup(elem));
+            }
+        }
+    }
+
+    // 4. Top status bar anchored at (0, 0) (hidden while a fullscreen window covers the output).
+    if !has_fullscreen {
+        let bar_elem = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (0.0, 0.0),
+            bar_buffer,
+            None,
+            None,
+            None,
+            Kind::Unspecified,
+        )
+        .map_err(|err| anyhow::anyhow!("failed to prepare top bar render element: {err}"))?;
+        elements.push(KylverRenderElement::Memory(bar_elem));
+    }
+
+    // 5. Managed windows in front-to-back order.
+    for (win_id, pose, committed_size, is_fullscreen) in ordered {
         let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
         let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
         let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
@@ -404,58 +487,70 @@ pub fn build_scene_elements(
         let vis_h = (vis_h_f.round() as i32).max(1);
         let clip_rect = Rectangle::<i32, Physical>::new((x, y).into(), (vis_w, vis_h).into());
 
-        let (border_color, b) = if grabbed_id == Some(win_id) {
-            (GRABBED_BORDER, ACTIVE_BORDER_WIDTH_PX)
-        } else if drop_target_id == Some(win_id) {
-            (DROP_TARGET_BORDER, ACTIVE_BORDER_WIDTH_PX)
-        } else if focused_id == Some(win_id) {
-            (FOCUSED_BORDER, BORDER_WIDTH_PX)
-        } else {
-            (UNFOCUSED_BORDER, BORDER_WIDTH_PX)
-        };
+        // 5a. Outer non-overlapping 4-edge border strips (omitted for fullscreen windows).
+        if !is_fullscreen {
+            let (border_color, b) = if grabbed_id == Some(win_id) {
+                (GRABBED_BORDER, ACTIVE_BORDER_WIDTH_PX)
+            } else if drop_target_id == Some(win_id) {
+                (DROP_TARGET_BORDER, ACTIVE_BORDER_WIDTH_PX)
+            } else if focused_id == Some(win_id) {
+                (FOCUSED_BORDER, BORDER_WIDTH_PX)
+            } else {
+                (UNFOCUSED_BORDER, BORDER_WIDTH_PX)
+            };
 
-        // 3a. Outer non-overlapping 4-edge border strips (topmost within this window).
-        let edge_ids = scene
-            .border_ids
-            .entry(win_id)
-            .or_insert_with(|| [Id::new(), Id::new(), Id::new(), Id::new()]);
-        let outer_w = vis_w + b * 2;
-        let border_rects = [
-            Rectangle::<i32, Physical>::new((x - b, y - b).into(), (outer_w, b).into()),
-            Rectangle::<i32, Physical>::new((x - b, y + vis_h).into(), (outer_w, b).into()),
-            Rectangle::<i32, Physical>::new((x - b, y).into(), (b, vis_h).into()),
-            Rectangle::<i32, Physical>::new((x + vis_w, y).into(), (b, vis_h).into()),
-        ];
-        for (edge_id, rect) in edge_ids.iter().zip(border_rects) {
-            elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
-                edge_id.clone(),
-                rect,
-                CommitCounter::default(),
-                border_color,
-                Kind::Unspecified,
-            )));
+            let edge_ids = scene
+                .border_ids
+                .entry(win_id)
+                .or_insert_with(|| [Id::new(), Id::new(), Id::new(), Id::new()]);
+            let outer_w = vis_w + b * 2;
+            let border_rects = [
+                Rectangle::<i32, Physical>::new((x - b, y - b).into(), (outer_w, b).into()),
+                Rectangle::<i32, Physical>::new((x - b, y + vis_h).into(), (outer_w, b).into()),
+                Rectangle::<i32, Physical>::new((x - b, y).into(), (b, vis_h).into()),
+                Rectangle::<i32, Physical>::new((x + vis_w, y).into(), (b, vis_h).into()),
+            ];
+            for (edge_id, rect) in edge_ids.iter().zip(border_rects) {
+                elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+                    edge_id.clone(),
+                    rect,
+                    CommitCounter::default(),
+                    border_color,
+                    Kind::Unspecified,
+                )));
+            }
         }
 
         // 1:1 native pixel sampling: honor only explicit `pose.scale` (1.0 during resizes).
         let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
         let surface_scale = Scale::from((pose_scale, pose_scale));
 
-        // 3b. Render live client surface elements first so Smithay uploads any fresh buffer
-        // into `RendererSurfaceState` before we capture/compare its `GlesTexture` snapshot.
+        // 5b. Render live client surface tree anchored by subtracting any CSD window geometry
+        // offset so Chromium / GTK4 content sits flush inside `clip_rect`.
         let mut live_surfaces = Vec::new();
+        let mut surf_x = x;
+        let mut surf_y = y;
         if let Some(toplevel) = state.windows.get(&win_id) {
             let wl_surface = toplevel.wl_surface();
+            let geo_offset = window_geometry_offset(wl_surface);
+            surf_x = x - geo_offset.x;
+            surf_y = y - geo_offset.y;
+
             let raw_surfaces =
                 render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
                     renderer,
                     wl_surface,
-                    (x, y),
+                    (surf_x, surf_y),
                     1.0,
                     pose.opacity,
                     Kind::Unspecified,
                 );
             for elem in raw_surfaces {
-                let scaled = RescaleRenderElement::from_element(elem, (x, y).into(), surface_scale);
+                let scaled = RescaleRenderElement::from_element(
+                    elem,
+                    (surf_x, surf_y).into(),
+                    surface_scale,
+                );
                 if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
                     live_surfaces.push(KylverRenderElement::Surface(cropped));
                 }
@@ -481,28 +576,31 @@ pub fn build_scene_elements(
             }
         }
 
-        // 3c. Optional smooth ease-out crossfade of the previous 1:1 texture right over the new
+        // 5c. Optional smooth ease-out crossfade of the previous 1:1 texture right over the new
         // resized frame, clipped to the same animated rect.
         if let Some((old_buf, old_alpha)) = scene.active_crossfade(win_id, now) {
             let fade_elem = TextureRenderElement::from_texture_buffer(
-                (f64::from(x), f64::from(y)),
+                (f64::from(surf_x), f64::from(surf_y)),
                 old_buf,
                 Some(old_alpha * pose.opacity),
                 None,
                 None,
                 Kind::Unspecified,
             );
-            let scaled =
-                RescaleRenderElement::from_element(fade_elem, (x, y).into(), surface_scale);
+            let scaled = RescaleRenderElement::from_element(
+                fade_elem,
+                (surf_x, surf_y).into(),
+                surface_scale,
+            );
             if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
                 elements.push(KylverRenderElement::Crossfade(cropped));
             }
         }
 
-        // 3d. Live 1:1 cropped client surfaces.
+        // 5d. Live 1:1 cropped client surfaces.
         elements.extend(live_surfaces);
 
-        // 3e. Exposed growing backdrop pad strips (`surface.canvas`) behind client surfaces.
+        // 5e. Exposed growing backdrop pad strips (`surface.base`) behind client surfaces.
         let pad_ids = scene
             .pad_ids
             .entry(win_id)

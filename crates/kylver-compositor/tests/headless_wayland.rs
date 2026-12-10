@@ -22,7 +22,7 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::{
     decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
-    shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+    shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
 struct TestHarness {
@@ -69,9 +69,17 @@ impl TestHarness {
 struct WindowEvents {
     last_size: Option<(i32, i32)>,
     activated: bool,
+    fullscreen: bool,
     closed: bool,
     decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
     configured_count: usize,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PopupEvents {
+    last_geometry: Option<(i32, i32, i32, i32)>,
+    repositioned_tokens: Vec<u32>,
+    dismissed: bool,
 }
 
 #[derive(Default)]
@@ -82,6 +90,7 @@ struct TestClient {
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     windows: HashMap<u32, WindowEvents>,
+    popups: HashMap<u32, PopupEvents>,
     pending_serials: HashMap<u32, u32>,
 }
 
@@ -285,6 +294,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, u32> for TestClient {
                     entry.activated = states.as_chunks::<4>().0.iter().any(|&chunk| {
                         u32::from_ne_bytes(chunk) == xdg_toplevel::State::Activated as u32
                     });
+                    entry.fullscreen = states.as_chunks::<4>().0.iter().any(|&chunk| {
+                        u32::from_ne_bytes(chunk) == xdg_toplevel::State::Fullscreen as u32
+                    });
                 }
             }
             xdg_toplevel::Event::Close => {
@@ -452,6 +464,156 @@ fn luau_keybinds_resize_and_close_real_wayland_clients() {
     w1.destroy();
     let _ = w1_cleanup_noop(&mut queue, &mut state);
     harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn chromium_protocols_xdg_popup_unconstraining_reposition_and_fullscreen() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    // Verify all Chromium Ozone/Wayland globals are advertised.
+    for required in [
+        "wp_viewporter",
+        "wp_single_pixel_buffer_manager_v1",
+        "wp_fractional_scale_manager_v1",
+        "xdg_activation_v1",
+        "zwp_primary_selection_device_manager_v1",
+        "wp_cursor_shape_manager_v1",
+        "wl_data_device_manager",
+    ] {
+        assert!(
+            state.globals.contains(required),
+            "expected Chromium-required Wayland global `{required}`, got: {:?}",
+            state.globals
+        );
+    }
+
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((1256, 696)) && w.activated)
+    });
+    w1.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("commit w1");
+
+    // Create an xdg_popup positioned near the far right/bottom edge so unconstraining must slide
+    // or flip it inside the 1280x720 output.
+    let compositor = state.compositor.as_ref().expect("wl_compositor").clone();
+    let wm_base = state.wm_base.as_ref().expect("xdg_wm_base").clone();
+    let popup_wl = compositor.create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_wl, &qh, 100);
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(240, 180);
+    pos.set_anchor_rect(1200, 620, 10, 10);
+    pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+    pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    pos.set_constraint_adjustment(
+        xdg_positioner::ConstraintAdjustment::FlipX
+            | xdg_positioner::ConstraintAdjustment::FlipY
+            | xdg_positioner::ConstraintAdjustment::SlideX
+            | xdg_positioner::ConstraintAdjustment::SlideY,
+    );
+    let popup = popup_xdg.get_popup(Some(&w1.xdg_surface), &pos, &qh, 100);
+    popup_wl.commit();
+
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.popups.get(&100).and_then(|p| p.last_geometry).is_some()
+    });
+    let (px, py, pw, ph) = state.popups[&100]
+        .last_geometry
+        .expect("popup configured geometry");
+    assert_eq!((pw, ph), (240, 180));
+    // Window sits at (12, 12); popup right edge (12 + px + 240) must not overflow 1280, and
+    // bottom edge (12 + py + 180) must not overflow 720.
+    assert!(
+        12 + px + pw <= 1280,
+        "popup x={px} w={pw} overflowed output width"
+    );
+    assert!(
+        12 + py + ph <= 720,
+        "popup y={py} h={ph} overflowed output height"
+    );
+
+    // Reposition request must send `repositioned(token)` + updated `configure`.
+    let pos2 = wm_base.create_positioner(&qh, ());
+    pos2.set_size(200, 140);
+    pos2.set_anchor_rect(40, 40, 10, 10);
+    pos2.set_anchor(xdg_positioner::Anchor::BottomLeft);
+    pos2.set_gravity(xdg_positioner::Gravity::BottomRight);
+    popup.reposition(&pos2, 42);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.popups.get(&100).is_some_and(|p| {
+            p.repositioned_tokens.contains(&42) && p.last_geometry == Some((40, 50, 200, 140))
+        })
+    });
+
+    popup.destroy();
+    popup_xdg.destroy();
+    popup_wl.destroy();
+    pos.destroy();
+    pos2.destroy();
+
+    // Fullscreen request must configure full output dimensions (1280x720) with Fullscreen state.
+    w1.toplevel.set_fullscreen(None);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.fullscreen && w.last_size == Some((1280, 720)))
+    });
+    w1.toplevel.unset_fullscreen();
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| !w.fullscreen && w.last_size == Some((1256, 696)))
+    });
+
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+impl Dispatch<xdg_positioner::XdgPositioner, ()> for TestClient {
+    fn event(
+        _: &mut Self,
+        _: &xdg_positioner::XdgPositioner,
+        _: xdg_positioner::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, u32> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        &tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let entry = state.popups.entry(tag).or_default();
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                entry.last_geometry = Some((x, y, width, height));
+            }
+            xdg_popup::Event::Repositioned { token } => {
+                entry.repositioned_tokens.push(token);
+            }
+            xdg_popup::Event::PopupDone => {
+                entry.dismissed = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn w1_cleanup_noop(

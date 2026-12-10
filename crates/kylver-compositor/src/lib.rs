@@ -3,6 +3,7 @@
 //! server (`kylver-protocol`), and the single-pass Vulkan/`wgpu` pipeline (`kylver-gpu`).
 
 pub mod backend;
+pub mod focus;
 pub mod state;
 
 use std::{

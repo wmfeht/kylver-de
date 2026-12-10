@@ -23,12 +23,18 @@ use smithay::{
         },
         renderer::utils::on_commit_buffer_handler,
     },
-    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat,
-    delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
+    delegate_fractional_scale, delegate_output, delegate_primary_selection, delegate_seat,
+    delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_xdg_decoration, delegate_xdg_shell,
+    desktop::{
+        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
+        find_popup_root_surface, utils::under_from_surface_tree,
+    },
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, ModifiersState, XkbConfig, xkb},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle},
+        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, Focus, MotionEvent, PointerHandle},
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -39,32 +45,49 @@ use smithay::{
         wayland_server::{
             Client, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
-            protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+            protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
         },
     },
-    utils::{Logical, Point, SERIAL_COUNTER, Serial, Transform},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
             CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
-            TraversalAction, with_surface_tree_downward,
+            TraversalAction, with_states, with_surface_tree_downward,
         },
+        cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        fractional_scale::{
+            FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
+        },
         output::{OutputHandler, OutputManagerState},
         selection::{
             SelectionHandler,
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                set_data_device_focus,
+            },
+            primary_selection::{
+                PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
             },
         },
         shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+            XdgShellState,
             decoration::{XdgDecorationHandler, XdgDecorationState},
         },
         shm::{ShmHandler, ShmState},
+        single_pixel_buffer::SinglePixelBufferState,
+        tablet_manager::TabletSeatHandler,
+        viewporter::ViewporterState,
+        xdg_activation::{
+            XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+        },
     },
 };
 use tracing::{debug, info, warn};
+
+use crate::focus::FocusTarget;
 
 /// Per-client Wayland state attached to each connected client.
 #[derive(Default)]
@@ -121,12 +144,28 @@ pub struct KylverState {
     pub seat_state: SeatState<Self>,
     /// `wl_data_device_manager` global state.
     pub data_device_state: DataDeviceState,
+    /// `zwp_primary_selection_device_manager_v1` global state (middle-click paste).
+    pub primary_selection_state: PrimarySelectionState,
+    /// `wp_viewporter` global state (critical for Chromium video/canvas/HiDPI scaling).
+    pub viewporter_state: ViewporterState,
+    /// `wp_single_pixel_buffer_v1` global state (used heavily by Chromium Ozone solid quads).
+    pub single_pixel_buffer_state: SinglePixelBufferState,
+    /// `wp_fractional_scale_manager_v1` global state.
+    pub fractional_scale_state: FractionalScaleManagerState,
+    /// `xdg_activation_v1` global state (focus/link activation across apps).
+    pub xdg_activation_state: XdgActivationState,
+    /// `wp_cursor_shape_manager_v1` global state.
+    pub cursor_shape_state: CursorShapeManagerState,
+    /// Smithay `xdg_popup` tracker, geometry unconstrainer, and grab manager.
+    pub popups: PopupManager,
     /// Primary Wayland seat.
     pub seat: Seat<Self>,
     /// Keyboard handle on the primary seat.
     pub keyboard: KeyboardHandle<Self>,
     /// Pointer handle on the primary seat.
     pub pointer: PointerHandle<Self>,
+    /// Current client-requested cursor image status (`Default`, `Named`, `Surface`, `Hidden`).
+    pub cursor_status: CursorImageStatus,
     /// Primary virtual or nested output.
     pub output: Output,
     /// Map of managed [`WindowId`] to Smithay [`ToplevelSurface`].
@@ -189,6 +228,13 @@ impl KylverState {
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
+        let viewporter_state = ViewporterState::new::<Self>(&display_handle);
+        let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&display_handle);
+        let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&display_handle);
+        let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
+        let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
+        let popups = PopupManager::default();
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
         let keyboard = seat
@@ -241,9 +287,17 @@ impl KylverState {
             output_manager_state,
             seat_state,
             data_device_state,
+            primary_selection_state,
+            viewporter_state,
+            single_pixel_buffer_state,
+            fractional_scale_state,
+            xdg_activation_state,
+            cursor_shape_state,
+            popups,
             seat,
             keyboard,
             pointer,
+            cursor_status: CursorImageStatus::default_named(),
             output,
             windows: HashMap::new(),
             surface_to_window: HashMap::new(),
@@ -384,6 +438,7 @@ impl KylverState {
                 size,
                 activated,
                 tiled,
+                fullscreen,
             } => {
                 if let Some(toplevel) = self.windows.get(&id) {
                     toplevel.with_pending_state(|pending| {
@@ -392,6 +447,11 @@ impl KylverState {
                             pending.states.set(xdg_toplevel::State::Activated);
                         } else {
                             pending.states.unset(xdg_toplevel::State::Activated);
+                        }
+                        if fullscreen {
+                            pending.states.set(xdg_toplevel::State::Fullscreen);
+                        } else {
+                            pending.states.unset(xdg_toplevel::State::Fullscreen);
                         }
                         for edge in [
                             xdg_toplevel::State::TiledLeft,
@@ -412,7 +472,7 @@ impl KylverState {
             Effect::SetKeyboardFocus { id } => {
                 let surface = id
                     .and_then(|win_id| self.windows.get(&win_id))
-                    .map(|toplevel| toplevel.wl_surface().clone());
+                    .map(|toplevel| FocusTarget(toplevel.wl_surface().clone()));
                 let serial = SERIAL_COUNTER.next_serial();
                 let keyboard = self.keyboard.clone();
                 keyboard.set_focus(self, surface, serial);
@@ -604,12 +664,25 @@ impl KylverState {
         pointer.frame(self);
     }
 
-    /// Sends Wayland frame-done callbacks to every mapped toplevel surface tree.
+    /// Sends Wayland frame-done callbacks to every mapped toplevel and active popup surface tree.
     pub fn send_frame_callbacks(&self) {
         let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
         for toplevel in self.windows.values() {
             send_frames_surface_tree(toplevel.wl_surface(), time_ms);
+            for (popup, _loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                send_frames_surface_tree(popup.wl_surface(), time_ms);
+            }
         }
+        if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status {
+            send_frames_surface_tree(cursor_surface, time_ms);
+        }
+    }
+
+    /// Returns whether the Wayland seat pointer currently holds an active grab (e.g. a Chromium
+    /// `xdg_popup` context menu grab).
+    #[must_use]
+    pub fn has_popup_grab(&self) -> bool {
+        self.pointer.is_grabbed()
     }
 
     /// Processes a backend input event (keyboard shortcuts, pointer focus, and forwarding).
@@ -691,29 +764,35 @@ impl KylverState {
                     return;
                 }
 
-                if state == ButtonState::Pressed
-                    && self.is_mod_held()
-                    && (button == BTN_LEFT || button == BTN_RIGHT)
-                    && let Some((win_id, _, _)) = self.window_at_visual(px, py)
-                {
-                    if button == BTN_LEFT {
-                        self.dispatch(Action::BeginMove {
-                            window: win_id,
-                            pointer: (px, py),
-                        });
-                    } else {
-                        self.dispatch(Action::BeginResize {
-                            window: win_id,
-                            pointer: (px, py),
-                        });
+                // When an xdg_popup grab (e.g. Chromium menu/dropdown) is active, deliver button
+                // events directly to Smithay's PopupPointerGrab so clicks outside dismiss it and
+                // clicks inside activate menu items cleanly without stealing focus.
+                if !self.pointer.is_grabbed() {
+                    if state == ButtonState::Pressed
+                        && self.is_mod_held()
+                        && (button == BTN_LEFT || button == BTN_RIGHT)
+                        && let Some((win_id, _, _)) = self.window_at_visual(px, py)
+                    {
+                        if button == BTN_LEFT {
+                            self.dispatch(Action::BeginMove {
+                                window: win_id,
+                                pointer: (px, py),
+                            });
+                        } else {
+                            self.dispatch(Action::BeginResize {
+                                window: win_id,
+                                pointer: (px, py),
+                            });
+                        }
+                        return;
                     }
-                    return;
-                }
 
-                if state == ButtonState::Pressed
-                    && let Some((win_id, _, _)) = self.window_at_visual(px, py)
-                {
-                    self.dispatch(Action::FocusWindow { id: win_id });
+                    if state == ButtonState::Pressed
+                        && self.popup_surface_under_pointer().is_none()
+                        && let Some((win_id, _, _)) = self.window_at_visual(px, py)
+                    {
+                        self.dispatch(Action::FocusWindow { id: win_id });
+                    }
                 }
 
                 let pointer = self.pointer.clone();
@@ -767,15 +846,145 @@ impl KylverState {
         }
     }
 
-    fn surface_under_pointer(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let (win_id, _, _) = self.window_at_visual(
-            self.pointer_location.x as f32,
-            self.pointer_location.y as f32,
-        )?;
-        let pose = self.visual_pose(win_id)?;
-        let toplevel = self.windows.get(&win_id)?;
-        let origin: Point<f64, Logical> = (f64::from(pose.rect.x), f64::from(pose.rect.y)).into();
-        Some((toplevel.wl_surface().clone(), origin))
+    fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        if let Some(hit) = self.popup_surface_under_pointer() {
+            return Some(hit);
+        }
+
+        let px = self.pointer_location.x;
+        let py = self.pointer_location.y;
+
+        // Check visible windows front-to-back using Smithay's `under_from_surface_tree` so
+        // Chromium subsurfaces (video overlays, GPU canvases, tab strips) receive exact hits.
+        let mut ordered: Vec<(WindowId, WindowPose)> = self
+            .core
+            .windows_back_to_front()
+            .into_iter()
+            .map(|w| (w.id, self.visual_pose(w.id).unwrap_or(w.desired_pose)))
+            .collect();
+        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
+        ordered.reverse();
+
+        for (win_id, pose) in ordered {
+            let vis_w = (pose.rect.width * pose.scale).max(1.0);
+            let vis_h = (pose.rect.height * pose.scale).max(1.0);
+            let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+            let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
+            if px < f64::from(vis_x)
+                || py < f64::from(vis_y)
+                || px >= f64::from(vis_x + vis_w)
+                || py >= f64::from(vis_y + vis_h)
+            {
+                continue;
+            }
+            let Some(toplevel) = self.windows.get(&win_id) else {
+                continue;
+            };
+            let geo_offset = window_geometry_offset(toplevel.wl_surface());
+            let surface_origin: Point<f64, Logical> = (
+                f64::from(vis_x.round() as i32 - geo_offset.x),
+                f64::from(vis_y.round() as i32 - geo_offset.y),
+            )
+                .into();
+            let rel: Point<f64, Logical> = (px - surface_origin.x, py - surface_origin.y).into();
+            if let Some((surf, sub_loc)) = under_from_surface_tree(
+                toplevel.wl_surface(),
+                rel,
+                (0, 0),
+                smithay::desktop::WindowSurfaceType::ALL,
+            ) {
+                let hit_origin: Point<f64, Logical> = (
+                    surface_origin.x + f64::from(sub_loc.x),
+                    surface_origin.y + f64::from(sub_loc.y),
+                )
+                    .into();
+                return Some((FocusTarget(surf), hit_origin));
+            }
+            return Some((FocusTarget(toplevel.wl_surface().clone()), surface_origin));
+        }
+
+        None
+    }
+
+    fn popup_surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        let px = self.pointer_location.x;
+        let py = self.pointer_location.y;
+
+        let mut ordered: Vec<(WindowId, WindowPose)> = self
+            .core
+            .windows_back_to_front()
+            .into_iter()
+            .map(|w| (w.id, self.visual_pose(w.id).unwrap_or(w.desired_pose)))
+            .collect();
+        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
+        ordered.reverse();
+
+        for (win_id, pose) in ordered {
+            let Some(toplevel) = self.windows.get(&win_id) else {
+                continue;
+            };
+            let win_origin_x = pose.rect.x.round() as i32;
+            let win_origin_y = pose.rect.y.round() as i32;
+
+            // Collect popups and check topmost (last) first for nested submenus.
+            let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
+            for (popup, popup_loc) in popups.into_iter().rev() {
+                let popup_geo_loc = popup.geometry().loc;
+                let popup_origin: Point<f64, Logical> = (
+                    f64::from(win_origin_x + popup_loc.x - popup_geo_loc.x),
+                    f64::from(win_origin_y + popup_loc.y - popup_geo_loc.y),
+                )
+                    .into();
+                let rel: Point<f64, Logical> = (px - popup_origin.x, py - popup_origin.y).into();
+                if let Some((surf, sub_loc)) = under_from_surface_tree(
+                    popup.wl_surface(),
+                    rel,
+                    (0, 0),
+                    smithay::desktop::WindowSurfaceType::ALL,
+                ) {
+                    let hit_origin: Point<f64, Logical> = (
+                        popup_origin.x + f64::from(sub_loc.x),
+                        popup_origin.y + f64::from(sub_loc.y),
+                    )
+                        .into();
+                    return Some((FocusTarget(surf), hit_origin));
+                }
+            }
+        }
+        None
+    }
+
+    fn popup_parent_toplevel_origin(&self, popup: &PopupKind) -> Point<i32, Logical> {
+        let Ok(root) = find_popup_root_surface(popup) else {
+            return (0, 0).into();
+        };
+        let Some(&win_id) = self.surface_to_window.get(&root.id()) else {
+            return (0, 0).into();
+        };
+        let Some(pose) = self.visual_pose(win_id) else {
+            return (0, 0).into();
+        };
+        (pose.rect.x.round() as i32, pose.rect.y.round() as i32).into()
+    }
+
+    fn unconstrain_popup(&self, surface: &PopupSurface, positioner: PositionerState) {
+        let popup = PopupKind::Xdg(surface.clone());
+        let parent_origin = self.popup_parent_toplevel_origin(&popup);
+        let out = self.core.output_size();
+        let top = if self.core.has_active_fullscreen() {
+            0
+        } else {
+            self.core.top_inset()
+        };
+        let target = Rectangle::new(
+            (-parent_origin.x, top - parent_origin.y).into(),
+            (out.width.max(1), (out.height - top).max(1)).into(),
+        );
+        let unconstrained = positioner.get_unconstrained_geometry(target);
+        surface.with_pending_state(|state| {
+            state.geometry = unconstrained;
+            state.positioner = positioner;
+        });
     }
 }
 
@@ -831,6 +1040,15 @@ impl CompositorHandler for KylverState {
 
         if self.track_renderer_buffers {
             on_commit_buffer_handler::<Self>(surface);
+        }
+
+        // Notify PopupManager of popup surface commits and ensure initial configure is sent.
+        self.popups.commit(surface);
+        if let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(surface)
+            && !popup.is_initial_configure_sent()
+            && let Err(err) = popup.send_configure()
+        {
+            warn!(error = %err, "failed to send initial xdg_popup configure on commit");
         }
 
         let Some(&win_id) = self.surface_to_window.get(&surface.id()) else {
@@ -904,21 +1122,119 @@ impl XdgShellHandler for KylverState {
         }
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.output.enter(surface.wl_surface());
+        self.unconstrain_popup(&surface, positioner);
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
+            warn!(error = %err, "failed to track xdg_popup");
+        }
         if let Err(err) = surface.send_configure() {
             warn!(error = %err, "failed to configure xdg_popup");
         }
+        self.needs_redraw = true;
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.popups.cleanup();
+        self.needs_redraw = true;
+    }
+
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+            return;
+        };
+        let kind = PopupKind::Xdg(surface);
+        let Ok(root_surface) = find_popup_root_surface(&kind) else {
+            return;
+        };
+        match self
+            .popups
+            .grab_popup(FocusTarget(root_surface), kind, &seat, serial)
+        {
+            Ok(mut grab) => {
+                if let Some(keyboard) = seat.get_keyboard() {
+                    if keyboard.is_grabbed()
+                        && !(keyboard.has_grab(serial)
+                            || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
+                    {
+                        grab.ungrab(PopupUngrabStrategy::All);
+                        return;
+                    }
+                    keyboard.set_focus(self, grab.current_grab(), serial);
+                    keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+                }
+                if let Some(pointer) = seat.get_pointer() {
+                    if pointer.is_grabbed()
+                        && !(pointer.has_grab(serial)
+                            || pointer.has_grab(grab.previous_serial().unwrap_or(serial)))
+                    {
+                        grab.ungrab(PopupUngrabStrategy::All);
+                        return;
+                    }
+                    pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+                }
+            }
+            Err(err) => {
+                debug!(?err, "denied xdg_popup grab");
+            }
+        }
+    }
 
     fn reposition_request(
         &mut self,
         surface: PopupSurface,
-        _positioner: PositionerState,
+        positioner: PositionerState,
         token: u32,
     ) {
+        self.unconstrain_popup(&surface, positioner);
         surface.send_repositioned(token);
+        if let Err(err) = surface.send_configure() {
+            warn!(error = %err, "failed to configure repositioned xdg_popup");
+        }
+        self.needs_redraw = true;
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            let pointer = (
+                self.pointer_location.x as f32,
+                self.pointer_location.y as f32,
+            );
+            self.dispatch(Action::BeginMove {
+                window: id,
+                pointer,
+            });
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        surface.send_configure();
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        surface.send_configure();
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<wl_output::WlOutput>,
+    ) {
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            self.dispatch(Action::SetFullscreen {
+                id,
+                fullscreen: true,
+            });
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            self.dispatch(Action::SetFullscreen {
+                id,
+                fullscreen: false,
+            });
+        }
     }
 }
 
@@ -946,21 +1262,58 @@ impl XdgDecorationHandler for KylverState {
 }
 
 impl SeatHandler for KylverState {
-    type KeyboardFocus = WlSurface;
-    type PointerFocus = WlSurface;
-    type TouchFocus = WlSurface;
+    type KeyboardFocus = FocusTarget;
+    type PointerFocus = FocusTarget;
+    type TouchFocus = FocusTarget;
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&FocusTarget>) {
+        let client = focused.and_then(|target| self.display_handle.get_client(target.0.id()).ok());
+        set_data_device_focus(&self.display_handle, seat, client.clone());
+        set_primary_focus(&self.display_handle, seat, client);
+    }
 
-    fn cursor_image(
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+        self.needs_redraw = true;
+    }
+}
+
+impl TabletSeatHandler for KylverState {}
+
+impl FractionalScaleHandler for KylverState {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        with_states(&surface, |states| {
+            with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(1.0);
+            });
+        });
+    }
+}
+
+impl XdgActivationHandler for KylverState {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.xdg_activation_state
+    }
+
+    fn request_activation(
         &mut self,
-        _seat: &Seat<Self>,
-        _image: smithay::input::pointer::CursorImageStatus,
+        _token: XdgActivationToken,
+        _token_data: XdgActivationTokenData,
+        surface: WlSurface,
     ) {
+        if let Some(&id) = self.surface_to_window.get(&surface.id()) {
+            if let Some(win) = self.core.window(id) {
+                let ws = win.workspace;
+                if ws != self.core.active_workspace() {
+                    self.dispatch(Action::SwitchWorkspace(ws));
+                }
+            }
+            self.dispatch(Action::FocusWindow { id });
+        }
     }
 }
 
@@ -971,6 +1324,12 @@ impl SelectionHandler for KylverState {
 impl DataDeviceHandler for KylverState {
     fn data_device_state(&self) -> &DataDeviceState {
         &self.data_device_state
+    }
+}
+
+impl PrimarySelectionHandler for KylverState {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        &self.primary_selection_state
     }
 }
 
@@ -988,6 +1347,27 @@ delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
 delegate_seat!(KylverState);
 delegate_data_device!(KylverState);
+delegate_primary_selection!(KylverState);
+delegate_viewporter!(KylverState);
+delegate_single_pixel_buffer!(KylverState);
+delegate_fractional_scale!(KylverState);
+delegate_xdg_activation!(KylverState);
+delegate_cursor_shape!(KylverState);
+
+/// Returns the client-declared `xdg_surface::set_window_geometry` top-left offset (used to align
+/// CSD-shadowed clients like Chromium/GTK4 flush against compositor borders and popups).
+#[must_use]
+pub fn window_geometry_offset(surface: &WlSurface) -> Point<i32, Logical> {
+    with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .map(|geo| geo.loc)
+            .unwrap_or_default()
+    })
+}
 
 /// Decodes XKB `XF86_Switch_VT_1..=XF86_Switch_VT_12` keysyms (`Ctrl+Alt+F1..F12`) into Linux
 /// virtual terminal numbers `1..=12`.

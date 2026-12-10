@@ -520,7 +520,10 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
                 return;
             }
             const BTN_LEFT: u32 = 0x110;
-            if rt.state.core.active_grab().is_none()
+            let bar_visible = !rt.state.core.has_active_fullscreen();
+            if bar_visible
+                && rt.state.core.active_grab().is_none()
+                && !rt.state.has_popup_grab()
                 && (rt.state.pointer_location.y < f64::from(BAR_HEIGHT)
                     || rt.bar_renderer.is_pressing())
             {
@@ -581,7 +584,10 @@ fn route_pointer_motion(
     pos: smithay::utils::Point<f64, smithay::utils::Logical>,
     time_msec: u32,
 ) {
-    if rt.state.core.active_grab().is_none()
+    let bar_visible = !rt.state.core.has_active_fullscreen();
+    if bar_visible
+        && rt.state.core.active_grab().is_none()
+        && !rt.state.has_popup_grab()
         && (pos.y < f64::from(BAR_HEIGHT) || rt.bar_renderer.is_pressing())
     {
         rt.state.pointer_location = pos;

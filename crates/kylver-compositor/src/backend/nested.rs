@@ -165,7 +165,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         if launcher.is_open() {
                             state.pointer_location = pos;
                             launcher.handle_pointer_motion(pos);
-                        } else if state.core.active_grab().is_none()
+                        } else if !state.core.has_active_fullscreen()
+                            && state.core.active_grab().is_none()
+                            && !state.has_popup_grab()
                             && (pos.y < f64::from(BAR_HEIGHT) || bar_renderer.is_pressing())
                         {
                             state.pointer_location = pos;
@@ -194,7 +196,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             return;
                         }
                         const BTN_LEFT: u32 = 0x110;
-                        if state.core.active_grab().is_none()
+                        if !state.core.has_active_fullscreen()
+                            && state.core.active_grab().is_none()
+                            && !state.has_popup_grab()
                             && (state.pointer_location.y < f64::from(BAR_HEIGHT)
                                 || bar_renderer.is_pressing())
                         {

@@ -322,6 +322,8 @@ pub const MIN_WINDOW_HEIGHT: f32 = 100.0;
 const DETACH_DRAG_THRESHOLD_PX: f32 = 8.0;
 /// Elevated `z_index` for floating windows.
 const FLOATING_BASE_Z: i32 = 100;
+/// Elevated `z_index` for fullscreen windows covering the entire output.
+const FULLSCREEN_Z: i32 = 500;
 /// Elevated `z_index` for the actively dragged window.
 const DRAG_ACTIVE_Z: i32 = 1000;
 
@@ -394,6 +396,8 @@ pub struct WindowState {
     pub tiled_rect: Rect,
     /// Whether the window is currently floating rather than tiled.
     pub floating: bool,
+    /// Whether the window is currently fullscreen (covers the entire output including top bar).
+    pub fullscreen: bool,
     /// Explicit floating bounds when `floating == true`.
     pub floating_rect: Option<Rect>,
     /// Relative layout weight (e.g. stack height weight, default `1.0`).
@@ -402,6 +406,8 @@ pub struct WindowState {
     pub activated: bool,
     /// Whether the last configure marked this window as tiled (`TiledLeft|Right|Top|Bottom`).
     pub configured_tiled: bool,
+    /// Whether the last configure marked this window as `Fullscreen`.
+    pub configured_fullscreen: bool,
 }
 
 /// Pure compositor model driven by [`reduce`] / [`reduce_with_layout`].
@@ -462,6 +468,14 @@ impl CompositorState {
     #[must_use]
     pub const fn active_workspace(&self) -> u32 {
         self.active_workspace
+    }
+
+    /// Returns `true` if any window on the active workspace is currently fullscreen.
+    #[must_use]
+    pub fn has_active_fullscreen(&self) -> bool {
+        self.windows
+            .values()
+            .any(|w| w.workspace == self.active_workspace && w.fullscreen)
     }
 
     /// Returns ordered summaries of workspaces `1..=min_slots` plus any higher occupied/active
@@ -797,6 +811,13 @@ pub enum Action {
     Relayout,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Enter or leave fullscreen mode for a managed window (`xdg_toplevel::set_fullscreen`).
+    SetFullscreen {
+        /// Target window ID.
+        id: WindowId,
+        /// Whether fullscreen should be active.
+        fullscreen: bool,
+    },
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -812,6 +833,8 @@ pub enum Effect {
         activated: bool,
         /// Whether the window should advertise tiled edges (`TiledLeft|Right|Top|Bottom`).
         tiled: bool,
+        /// Whether the window should advertise `Fullscreen`.
+        fullscreen: bool,
     },
     /// Update Wayland seat keyboard focus.
     SetKeyboardFocus {
@@ -905,10 +928,12 @@ pub fn reduce_with_layout(
                         desired_pose: WindowPose::default(),
                         tiled_rect: Rect::default(),
                         floating: false,
+                        fullscreen: false,
                         floating_rect: None,
                         weight: 1.0,
                         activated: false,
                         configured_tiled: false,
+                        configured_fullscreen: false,
                     },
                 );
                 state.focused = Some(id);
@@ -1192,6 +1217,17 @@ pub fn reduce_with_layout(
         Action::ToggleLauncher => {
             effects.push(Effect::ToggleLauncher);
         }
+        Action::SetFullscreen { id, fullscreen } => {
+            if let Some(win) = state.windows.get_mut(&id)
+                && win.fullscreen != fullscreen
+            {
+                win.fullscreen = fullscreen;
+                if fullscreen {
+                    state.focused = Some(id);
+                }
+                layout_dirty = true;
+            }
+        }
     }
 
     if layout_dirty {
@@ -1213,7 +1249,8 @@ pub fn reduce_with_layout(
                 && win.workspace == state.active_workspace
             {
                 let should_activate = state.focused == Some(id);
-                let should_tile = !win.floating;
+                let should_tile = !win.floating && !win.fullscreen;
+                let should_fullscreen = win.fullscreen;
                 let target_size = Size::new(
                     (win.desired_pose.rect.width.round() as i32).max(1),
                     (win.desired_pose.rect.height.round() as i32).max(1),
@@ -1221,15 +1258,18 @@ pub fn reduce_with_layout(
                 if win.configured_size != target_size
                     || win.activated != should_activate
                     || win.configured_tiled != should_tile
+                    || win.configured_fullscreen != should_fullscreen
                 {
                     win.configured_size = target_size;
                     win.activated = should_activate;
                     win.configured_tiled = should_tile;
+                    win.configured_fullscreen = should_fullscreen;
                     effects.push(Effect::ConfigureWindow {
                         id,
                         size: target_size,
                         activated: should_activate,
                         tiled: should_tile,
+                        fullscreen: should_fullscreen,
                     });
                 }
             }
@@ -1265,6 +1305,7 @@ fn apply_layout(state: &mut CompositorState, engine: Option<&mut dyn LayoutEngin
         if let Some(win) = state.windows.get_mut(&id)
             && win.workspace == state.active_workspace
             && win.floating
+            && !win.fullscreen
         {
             let rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
             let z = if state.focused == Some(id) {
@@ -1279,6 +1320,27 @@ fn apply_layout(state: &mut CompositorState, engine: Option<&mut dyn LayoutEngin
                 ..WindowPose::default()
             };
             floating_z += 1;
+        }
+    }
+
+    // Fullscreen windows cover the entire output (including the top status bar).
+    let out_rect = Rect::new(
+        0.0,
+        0.0,
+        state.output_size.width.max(1) as f32,
+        state.output_size.height.max(1) as f32,
+    );
+    for &id in &state.order {
+        if let Some(win) = state.windows.get_mut(&id)
+            && win.workspace == state.active_workspace
+            && win.fullscreen
+        {
+            win.desired_pose = WindowPose {
+                rect: out_rect,
+                z_index: FULLSCREEN_Z,
+                decorations: DecorationStyle::None,
+                ..WindowPose::default()
+            };
         }
     }
 }
@@ -1458,6 +1520,7 @@ mod tests {
             size: Size::new(976, 576),
             activated: true,
             tiled: true,
+            fullscreen: false,
         }));
     }
 
@@ -1477,12 +1540,14 @@ mod tests {
             size: Size::new(531, 576),
             activated: false,
             tiled: true,
+            fullscreen: false,
         }));
         assert!(effects.contains(&Effect::ConfigureWindow {
             id: w2,
             size: Size::new(435, 576),
             activated: true,
             tiled: true,
+            fullscreen: false,
         }));
 
         let close_effects = reduce(&mut state, Action::WindowRemoved { id: w2 });
@@ -1492,6 +1557,7 @@ mod tests {
             size: Size::new(976, 576),
             activated: true,
             tiled: true,
+            fullscreen: false,
         }));
     }
 
@@ -1546,6 +1612,7 @@ mod tests {
             size: Size::new(531, 576),
             activated: true,
             tiled: true,
+            fullscreen: false,
         }));
     }
 
