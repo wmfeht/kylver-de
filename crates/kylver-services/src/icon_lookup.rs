@@ -369,7 +369,7 @@ fn expand_theme_search_order(active_themes: &[String], roots: &[PathBuf]) -> Vec
     ordered
 }
 
-fn percent_decode_path(raw: &str) -> String {
+pub(crate) fn percent_decode_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -391,13 +391,13 @@ fn percent_decode_path(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
 }
 
-fn has_file_uri_prefix(raw: &str) -> bool {
+pub(crate) fn has_file_uri_prefix(raw: &str) -> bool {
     raw.as_bytes()
         .get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
 }
 
-fn parse_icon_file_uri(raw: &str) -> Option<PathBuf> {
+pub(crate) fn parse_icon_file_uri(raw: &str) -> Option<PathBuf> {
     if !has_file_uri_prefix(raw) {
         return None;
     }
