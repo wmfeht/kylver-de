@@ -16,6 +16,10 @@ pub const DEFAULT_OVERVIEW_CARD_GAP: f32 = 28.0;
 pub const DEFAULT_OVERVIEW_LABEL_HEIGHT: f32 = 56.0;
 /// Default vertical gap between a card's bottom edge and its label pill in logical pixels.
 pub const DEFAULT_OVERVIEW_LABEL_GAP: f32 = 12.0;
+/// Maximum Unicode scalar count permitted in [`OverviewState::filter_query`].
+pub const MAX_OVERVIEW_FILTER_CHARS: usize = 128;
+/// Extra top inset reserved for the native overview filter HUD pill when a filter query is active.
+pub const OVERVIEW_FILTER_HUD_INSET: f32 = 56.0;
 
 const OVERVIEW_TOP_MARGIN: f32 = 40.0;
 const OVERVIEW_BOTTOM_HUD_MARGIN: f32 = 44.0;
@@ -27,6 +31,70 @@ const OVERVIEW_SELECTED_SCALE_BOOST: f32 = 1.04;
 const OVERVIEW_UNSELECTED_OPACITY: f32 = 0.92;
 const OVERVIEW_SELECTED_Z: i32 = 50;
 const OVERVIEW_BASE_Z: i32 = 10;
+
+/// Read-only snapshot of a single *already-filtered* window passed to
+/// [`crate::LayoutEngine::compute_overview`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverviewWindow {
+    /// Managed window identifier.
+    pub id: WindowId,
+    /// Preserved logical width (must not be resized; scale via [`WindowPose::scale`]).
+    pub width: f32,
+    /// Preserved logical height (must not be resized; scale via [`WindowPose::scale`]).
+    pub height: f32,
+    /// Whether this window is the currently selected card in overview.
+    pub selected: bool,
+    /// Whether the pointer is currently hovering over this card.
+    pub hovered: bool,
+    /// Whether this window is currently floating.
+    pub floating: bool,
+    /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
+    pub app_id: String,
+    /// Window title (empty when unset).
+    pub title: String,
+}
+
+/// Pure input provided to a layout plugin's optional [`crate::LayoutEngine::compute_overview`]
+/// hook.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverviewLayoutInput {
+    /// 1-based workspace ID currently being previewed in overview.
+    pub workspace: u32,
+    /// Active workspace's layout plugin ID.
+    pub layout_id: String,
+    /// Logical output dimensions.
+    pub output_size: Size,
+    /// Reserved top strut inset in logical pixels (e.g. top status bar height).
+    pub top_inset: i32,
+    /// Extra top inset reserved for the native overview filter HUD when visible (`0.0` when
+    /// hidden).
+    pub top_hud_inset: f32,
+    /// Already-filtered windows in canonical overview order.
+    pub items: Vec<OverviewWindow>,
+    /// Horizontal camera offset along the overview strip in logical pixels.
+    pub camera_x: f32,
+    /// Whether the user has manually panned the overview strip.
+    pub manual_pan: bool,
+    /// Preferred base zoom factor.
+    pub zoom: f32,
+    /// Horizontal spacing between adjacent cards in logical pixels.
+    pub card_gap: f32,
+    /// Height of the per-window label pill underneath each card in logical pixels.
+    pub label_height: f32,
+    /// Vertical gap between a card's bottom edge and its label pill in logical pixels.
+    pub label_gap: f32,
+}
+
+/// Pure output of [`filter_overview_items`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewFilterResult {
+    /// Matched window IDs in canonical `all_items` order.
+    pub items: Vec<WindowId>,
+    /// Next selected window (preserved if still matched, else best-scoring match).
+    pub selected: Option<WindowId>,
+    /// Next hovered window (`None` if no longer matched).
+    pub hovered: Option<WindowId>,
+}
 
 /// Visual bounding boxes computed for a single window card and its label in overview mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,8 +146,14 @@ pub struct OverviewState {
     pub selected: Option<WindowId>,
     /// Window card currently hovered by the pointer, if any.
     pub hovered: Option<WindowId>,
-    /// Ordered list of windows presented horizontally in overview (including background tabs).
+    /// Full canonical window order for `workspace` (from [`crate::LayoutEngine::overview_order`]
+    /// plus compositor fallback).
+    pub all_items: Vec<WindowId>,
+    /// Filtered subset of [`Self::all_items`] matching [`Self::filter_query`] (preserving
+    /// canonical order). When `filter_query.trim().is_empty()`, `items == all_items`.
     pub items: Vec<WindowId>,
+    /// Current user-typed snippet filter query.
+    pub filter_query: String,
     /// Horizontal camera scroll offset along the overview strip in logical pixels.
     pub camera_x: f32,
     /// When `true`, preserves manual horizontal panning rather than auto-centering `selected`.
@@ -105,7 +179,9 @@ impl Default for OverviewState {
             origin_window: None,
             selected: None,
             hovered: None,
+            all_items: Vec::new(),
             items: Vec::new(),
+            filter_query: String::new(),
             camera_x: 0.0,
             manual_pan: false,
             zoom: DEFAULT_OVERVIEW_ZOOM,
@@ -150,6 +226,207 @@ pub fn hit_test_card_or_label(
     None
 }
 
+/// Replaces common `app_id` and title delimiters (`.`, `-`, `_`, `/`) with ASCII spaces so
+/// snippet queries like `"code oss"` or `"firefox"` match `"code-oss"` and `"org.mozilla.firefox"`.
+fn normalize_delimiters(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '.' | '-' | '_' | '/' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Returns `true` if a window with `(title, app_id)` matches the case-insensitive,
+/// whitespace-tokenized snippet `query`.
+///
+/// An empty or whitespace-only `query` matches every window. For non-empty queries, every
+/// whitespace-separated token must occur as a case-insensitive substring of `title`, `app_id`, or
+/// delimiter-normalized `app_id` (splitting `.`, `-`, `_`, `/` to spaces).
+#[must_use]
+pub fn match_overview_window(query: &str, title: &str, app_id: &str) -> bool {
+    let trimmed = query.trim().to_lowercase();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    score_overview_window(&tokens, &trimmed, title, app_id).is_some()
+}
+
+fn score_overview_window(
+    tokens: &[&str],
+    normalized_query: &str,
+    title: &str,
+    app_id: &str,
+) -> Option<u8> {
+    if tokens.is_empty() {
+        return Some(0);
+    }
+
+    let title_lower = title.to_lowercase();
+    let app_id_lower = app_id.to_lowercase();
+    let app_tokens = normalize_delimiters(&app_id_lower);
+
+    let matched = tokens.iter().all(|tok| {
+        title_lower.contains(tok) || app_id_lower.contains(tok) || app_tokens.contains(tok)
+    });
+    if !matched {
+        return None;
+    }
+
+    let app_leaf = app_id_lower
+        .rsplit(['.', '/'])
+        .next()
+        .unwrap_or(&app_id_lower);
+    let collapsed_query = tokens.join(" ");
+    let collapsed_app_tokens = app_tokens.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // Rank 1 (highest): exact match on `app_id` leaf, full `app_id`, or `title`.
+    if title_lower == normalized_query
+        || title_lower == collapsed_query
+        || app_id_lower == normalized_query
+        || app_id_lower == collapsed_query
+        || app_leaf == normalized_query
+        || app_leaf == collapsed_query
+        || (!collapsed_app_tokens.is_empty() && collapsed_app_tokens == collapsed_query)
+    {
+        return Some(5);
+    }
+
+    // Rank 2: every token matches a word prefix in `title` or delimiter-normalized `app_id`.
+    let title_delim_norm = normalize_delimiters(&title_lower);
+    let all_word_prefix = tokens.iter().all(|tok| {
+        title_lower.split_whitespace().any(|w| w.starts_with(tok))
+            || title_delim_norm
+                .split_whitespace()
+                .any(|w| w.starts_with(tok))
+            || app_tokens.split_whitespace().any(|w| w.starts_with(tok))
+    });
+    if all_word_prefix {
+        return Some(4);
+    }
+
+    // Rank 3: substring match in `title` (all tokens in title outranks partial title + app_id).
+    if tokens.iter().all(|tok| title_lower.contains(tok)) {
+        return Some(3);
+    }
+    if tokens.iter().any(|tok| title_lower.contains(tok)) {
+        return Some(2);
+    }
+
+    // Rank 4: substring match in `app_id` / `app_tokens`.
+    Some(1)
+}
+
+/// Filters `all_items` against `query` using per-window `(title, app_id)` metadata, preserving
+/// canonical `all_items` order and updating selection/hover deterministically.
+///
+/// Selection rules:
+/// - If `current_selected` is still present in the matched items, it is preserved unchanged.
+/// - Otherwise, the highest-scoring match (exact `app_id` leaf/title > word prefix > title
+///   substring > `app_id` substring; ties broken by earliest index in `items`) is selected.
+/// - If no windows match, both `selected` and `hovered` become `None`.
+#[must_use]
+pub fn filter_overview_items<'a, F>(
+    all_items: &[WindowId],
+    query: &str,
+    current_selected: Option<WindowId>,
+    current_hovered: Option<WindowId>,
+    mut metadata: F,
+) -> OverviewFilterResult
+where
+    F: FnMut(WindowId) -> Option<(&'a str, &'a str)>,
+{
+    let trimmed = query.trim().to_lowercase();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+
+    if tokens.is_empty() {
+        let items = all_items.to_vec();
+        let selected = current_selected
+            .filter(|id| items.contains(id))
+            .or_else(|| items.first().copied());
+        let hovered = current_hovered.filter(|id| items.contains(id));
+        return OverviewFilterResult {
+            items,
+            selected,
+            hovered,
+        };
+    }
+
+    let mut items = Vec::with_capacity(all_items.len());
+    let mut best_match: Option<(WindowId, u8)> = None;
+
+    for &id in all_items {
+        let (title, app_id) = metadata(id).unwrap_or(("", ""));
+        if let Some(score) = score_overview_window(&tokens, &trimmed, title, app_id) {
+            items.push(id);
+            if best_match.is_none_or(|(_, best_score)| score > best_score) {
+                best_match = Some((id, score));
+            }
+        }
+    }
+
+    if items.is_empty() {
+        return OverviewFilterResult {
+            items,
+            selected: None,
+            hovered: None,
+        };
+    }
+
+    let selected = current_selected
+        .filter(|id| items.contains(id))
+        .or_else(|| best_match.map(|(id, _)| id))
+        .or_else(|| items.first().copied());
+    let hovered = current_hovered.filter(|id| items.contains(id));
+
+    OverviewFilterResult {
+        items,
+        selected,
+        hovered,
+    }
+}
+
+/// Deterministically derives [`OverviewCardGeometry`] entries (`visual_rect` and underneath
+/// `label_rect`) from sanitized overview [`WindowPose`]s for `overview.items`.
+#[must_use]
+pub fn derive_overview_cards(
+    overview: &OverviewState,
+    poses: &BTreeMap<WindowId, WindowPose>,
+) -> Vec<OverviewCardGeometry> {
+    let label_gap = overview.label_gap.max(0.0);
+    let label_height = overview.label_height.max(0.0);
+    let mut cards = Vec::with_capacity(overview.items.len());
+
+    for &id in &overview.items {
+        let Some(pose) = poses.get(&id) else {
+            continue;
+        };
+        let w = pose.rect.width.max(1.0);
+        let h = pose.rect.height.max(1.0);
+        let vis_w = (w * pose.scale).max(1.0);
+        let vis_h = (h * pose.scale).max(1.0);
+        let origin_x = pose.rect.x + w * pose.anchor.x;
+        let origin_y = pose.rect.y + h * pose.anchor.y;
+        let vis_x = origin_x - vis_w * pose.anchor.x;
+        let vis_y = origin_y - vis_h * pose.anchor.y;
+
+        let label_w = vis_w.min(OVERVIEW_MAX_LABEL_WIDTH);
+        let label_x = vis_x + (vis_w - label_w) * 0.5;
+        let label_y = vis_y + vis_h + label_gap;
+
+        cards.push(OverviewCardGeometry {
+            id,
+            visual_rect: Rect::new(vis_x, vis_y, vis_w, vis_h),
+            label_rect: Rect::new(label_x, label_y, label_w, label_height),
+            selected: overview.selected == Some(id),
+            hovered: overview.hovered == Some(id),
+        });
+    }
+
+    cards
+}
+
 /// Computes zero-reflow overview [`WindowPose`]s and per-card/label geometries for all windows in
 /// `overview.items`.
 ///
@@ -170,6 +447,11 @@ pub fn compute_overview_poses(
     let out_w = output_size.width.max(1) as f32;
     let out_h = output_size.height.max(1) as f32;
     let top_inset_f = top_inset.max(0) as f32;
+    let top_hud_inset = if overview.filter_query.is_empty() {
+        0.0
+    } else {
+        OVERVIEW_FILTER_HUD_INSET
+    };
     let usable_h = (out_h - top_inset_f).max(1.0);
 
     let label_gap = overview.label_gap.max(0.0);
@@ -178,7 +460,8 @@ pub fn compute_overview_poses(
     let card_gap = overview.card_gap.max(0.0);
 
     let stage_h =
-        (usable_h - OVERVIEW_TOP_MARGIN - label_space - OVERVIEW_BOTTOM_HUD_MARGIN).max(1.0);
+        (usable_h - top_hud_inset - OVERVIEW_TOP_MARGIN - label_space - OVERVIEW_BOTTOM_HUD_MARGIN)
+            .max(1.0);
     let base_scale = overview
         .zoom
         .min(stage_h / usable_h)
@@ -258,7 +541,7 @@ pub fn compute_overview_poses(
         }
     };
 
-    let avail_v_top = top_inset_f + OVERVIEW_TOP_MARGIN;
+    let avail_v_top = top_inset_f + top_hud_inset + OVERVIEW_TOP_MARGIN;
     let avail_v_h = (out_h - OVERVIEW_BOTTOM_HUD_MARGIN - avail_v_top).max(1.0);
     let block_h = max_vis_h + label_space;
     let block_top = avail_v_top + ((avail_v_h - block_h) * 0.5).max(0.0);
@@ -321,5 +604,132 @@ pub fn compute_overview_poses(
         poses,
         cards,
         camera_x,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_overview_window_handles_case_tokens_and_delimiters() {
+        assert!(match_overview_window("", "Any Title", "any.app"));
+        assert!(match_overview_window("   \t ", "Any Title", "any.app"));
+
+        // Case-insensitive substring on title and delimiter-normalized app_id.
+        assert!(match_overview_window(
+            "firefox",
+            "GitHub - Pull Requests",
+            "org.mozilla.firefox"
+        ));
+        assert!(match_overview_window("code oss", "overview.rs", "code-oss"));
+        assert!(match_overview_window(
+            "my tool",
+            "Scratchpad",
+            "dev/my_tool"
+        ));
+
+        // Multi-token AND across title and app_id.
+        assert!(match_overview_window(
+            "firefox github",
+            "GitHub - Pull Requests",
+            "org.mozilla.firefox"
+        ));
+        assert!(!match_overview_window(
+            "firefox gitlab",
+            "GitHub - Pull Requests",
+            "org.mozilla.firefox"
+        ));
+
+        // Unicode case-folding.
+        assert!(match_overview_window("übung", "ÜBUNG 1", "foot"));
+    }
+
+    #[test]
+    fn filter_overview_items_preserves_order_and_ranks_fallback_selection() {
+        let w1 = WindowId(1);
+        let w2 = WindowId(2);
+        let w3 = WindowId(3);
+        let w4 = WindowId(4);
+        let all = vec![w1, w2, w3, w4];
+
+        let meta = |id: WindowId| -> Option<(&'static str, &'static str)> {
+            match id {
+                WindowId(1) => Some(("Unrelated", "com.example.myfirefox")), // app_id substring
+                WindowId(2) => Some(("Superfirefox Notes", "notes")),        // title substring
+                WindowId(3) => Some(("Firefox Nightly", "browser")),         // word prefix
+                WindowId(4) => Some(("Docs", "org.mozilla.firefox")),        // exact app_id leaf
+                _ => None,
+            }
+        };
+
+        // When current selection is filtered out (or None), best-scoring match wins (w4 exact leaf)
+        // while canonical order [w1, w2, w3, w4] is strictly preserved.
+        let res = filter_overview_items(&all, "firefox", None, Some(w2), meta);
+        assert_eq!(res.items, vec![w1, w2, w3, w4]);
+        assert_eq!(res.selected, Some(w4));
+        assert_eq!(res.hovered, Some(w2));
+
+        // When current selection remains matched, selection stays stable without jitter.
+        let res_stable = filter_overview_items(&all, "firefox", Some(w2), Some(w2), meta);
+        assert_eq!(res_stable.selected, Some(w2));
+
+        // Word prefix (w3) beats title substring (w2) beats app_id substring (w1).
+        let res_prefix = filter_overview_items(&[w1, w2, w3], "firefox", None, None, meta);
+        assert_eq!(res_prefix.selected, Some(w3));
+
+        let res_title_sub = filter_overview_items(&[w1, w2], "firefox", None, None, meta);
+        assert_eq!(res_title_sub.selected, Some(w2));
+
+        // Ties break by earliest index in `items`.
+        let res_tie = filter_overview_items(&[w1, w2], "o", None, None, |id| match id {
+            WindowId(1) => Some(("foo", "app1")),
+            WindowId(2) => Some(("boo", "app2")),
+            _ => None,
+        });
+        assert_eq!(res_tie.items, vec![w1, w2]);
+        assert_eq!(res_tie.selected, Some(w1));
+
+        // Non-matching query clears selection and hover.
+        let res_empty = filter_overview_items(&all, "zzzz-no-match", Some(w2), Some(w2), meta);
+        assert!(res_empty.items.is_empty());
+        assert_eq!(res_empty.selected, None);
+        assert_eq!(res_empty.hovered, None);
+    }
+
+    #[test]
+    fn compute_overview_poses_applies_top_hud_inset_when_filter_active() {
+        let w1 = WindowId(1);
+        let mut sizes = BTreeMap::new();
+        sizes.insert(w1, (1600.0, 900.0));
+        let output = Size::new(1600, 900);
+
+        let mut ov = OverviewState {
+            active: true,
+            all_items: vec![w1],
+            items: vec![w1],
+            selected: Some(w1),
+            ..OverviewState::default()
+        };
+
+        let unfiltered = compute_overview_poses(&ov, &sizes, output, 32);
+        ov.filter_query = "term".to_owned();
+        let filtered = compute_overview_poses(&ov, &sizes, output, 32);
+
+        let card_unfiltered = unfiltered.cards[0];
+        let card_filtered = filtered.cards[0];
+        assert!(
+            card_filtered.visual_rect.y > card_unfiltered.visual_rect.y,
+            "active filter query must shift overview cards down below the filter HUD"
+        );
+        assert!(
+            card_filtered.visual_rect.y
+                >= 32.0 + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN - 0.1,
+            "filtered card top {} must clear top_inset + OVERVIEW_FILTER_HUD_INSET + top_margin",
+            card_filtered.visual_rect.y
+        );
+        // Zero-reflow: logical dimensions remain untouched.
+        assert_eq!(filtered.poses[&w1].rect.width, 1600.0);
+        assert_eq!(filtered.poses[&w1].rect.height, 900.0);
     }
 }
