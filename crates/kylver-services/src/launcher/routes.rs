@@ -1,0 +1,626 @@
+//! Built-in Kylver launcher menu tree (`root`, `apps`, `windows`, `recent`, `appearance.themes`,
+//! `session` / `power`) and pure-Rust route resolution.
+
+use serde_json::Value;
+
+use crate::launcher::model::{
+    BuiltInMenuRoute, DesktopApp, LauncherActionKind, MenuItem, MenuKind, MenuTree, PowerActionKind,
+};
+use crate::launcher::search::leaf_id_for;
+
+/// Outcome of resolving a launcher route string or JSON payload against a [`MenuTree`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedRoute {
+    /// Built-in top-level route (`root`, `apps`, `windows`, `recent`, `themes`, `power`).
+    BuiltInRoute(BuiltInMenuRoute),
+    /// Resolved submenu container plus its ancestor breadcrumb chain below `root`
+    /// (e.g. `["appearance", "appearance.themes"]`).
+    Submenu(Vec<String>),
+    /// Resolved leaf action item together with its parent submenu breadcrumb chain.
+    Action {
+        /// Matched [`MenuItem::id`].
+        item_id: String,
+        /// Ancestor submenu chain from below `root` to the item's parent.
+        parent_path: Vec<String>,
+        /// Typed action to invoke.
+        action_kind: LauncherActionKind,
+    },
+}
+
+impl ResolvedRoute {
+    /// Canonical route identity key used to compare whether two route requests target the same
+    /// destination.
+    #[must_use]
+    pub fn canonical_route_key(&self) -> String {
+        match self {
+            Self::BuiltInRoute(route) => format!("builtin:{}", route.as_str()),
+            Self::Submenu(path) => path
+                .last()
+                .map_or_else(|| "builtin:root".to_owned(), |id| format!("submenu:{id}")),
+            Self::Action { item_id, .. } => format!("action:{item_id}"),
+        }
+    }
+
+    /// Target submenu ID if this resolved route is a [`Self::Submenu`].
+    #[must_use]
+    pub fn submenu_id(&self) -> Option<&str> {
+        match self {
+            Self::Submenu(path) => path.last().map(String::as_str),
+            _ => None,
+        }
+    }
+}
+
+/// Builds the canonical Kylver launcher [`MenuTree`] populated with installed `apps` and bundled
+/// theme `preset_names`.
+#[must_use]
+pub fn build_kylver_menu_tree(apps: &[DesktopApp], preset_names: &[&str]) -> MenuTree {
+    let mut tree = MenuTree::new();
+    let mut order = 0usize;
+    let mut next_order = || {
+        let cur = order;
+        order += 1;
+        cur
+    };
+
+    tree.insert(MenuItem {
+        id: "root".to_owned(),
+        parent: String::new(),
+        kind: MenuKind::Menu,
+        icon: "layout-grid".to_owned(),
+        label: "Kylver".to_owned(),
+        title: "Kylver".to_owned(),
+        action_kind: LauncherActionKind::BuiltInRoute {
+            route: BuiltInMenuRoute::Root,
+        },
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    // Top-level: Apps
+    tree.insert(MenuItem {
+        id: "apps".to_owned(),
+        parent: "root".to_owned(),
+        kind: MenuKind::Menu,
+        icon: "layout-grid".to_owned(),
+        label: "Apps".to_owned(),
+        title: "Applications".to_owned(),
+        description: "Installed desktop applications".to_owned(),
+        action_kind: LauncherActionKind::BuiltInRoute {
+            route: BuiltInMenuRoute::Apps,
+        },
+        aliases: vec!["app".to_owned(), "applications".to_owned()],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    // Top-level: Open Windows
+    tree.insert(MenuItem {
+        id: "windows".to_owned(),
+        parent: "root".to_owned(),
+        kind: MenuKind::Menu,
+        icon: "app-window".to_owned(),
+        label: "Open Windows".to_owned(),
+        title: "Open Windows".to_owned(),
+        description: "Switch to a running compositor window".to_owned(),
+        action_kind: LauncherActionKind::BuiltInRoute {
+            route: BuiltInMenuRoute::Windows,
+        },
+        aliases: vec!["window".to_owned(), "open-windows".to_owned()],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    // Top-level: Recent Files
+    tree.insert(MenuItem {
+        id: "recent".to_owned(),
+        parent: "root".to_owned(),
+        kind: MenuKind::Menu,
+        icon: "clock".to_owned(),
+        label: "Recent".to_owned(),
+        title: "Recent Files".to_owned(),
+        description: "Recently opened files and folders".to_owned(),
+        action_kind: LauncherActionKind::BuiltInRoute {
+            route: BuiltInMenuRoute::Recent,
+        },
+        aliases: vec!["recents".to_owned(), "recent-files".to_owned()],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    // Top-level: Appearance -> Themes
+    tree.insert(MenuItem {
+        id: "appearance".to_owned(),
+        parent: "root".to_owned(),
+        kind: MenuKind::Menu,
+        icon: "palette".to_owned(),
+        label: "Appearance".to_owned(),
+        title: "Appearance".to_owned(),
+        description: "Themes and visual styling".to_owned(),
+        action_kind: LauncherActionKind::Submenu {
+            target: "appearance".to_owned(),
+        },
+        aliases: vec!["style".to_owned()],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    tree.insert(MenuItem {
+        id: "appearance.themes".to_owned(),
+        parent: "appearance".to_owned(),
+        kind: MenuKind::Menu,
+        icon: "palette".to_owned(),
+        label: "Themes".to_owned(),
+        title: "Themes".to_owned(),
+        description: "Switch bundled Kylver color presets".to_owned(),
+        action_kind: LauncherActionKind::Submenu {
+            target: "appearance.themes".to_owned(),
+        },
+        aliases: vec!["theme".to_owned(), "themes".to_owned()],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    for &preset in preset_names {
+        let display = format_preset_label(preset);
+        tree.insert(MenuItem {
+            id: format!("appearance.themes.{preset}"),
+            parent: "appearance.themes".to_owned(),
+            kind: MenuKind::Action,
+            icon: "swatch-book".to_owned(),
+            label: display,
+            description: format!("Apply the {preset} theme preset"),
+            action_kind: LauncherActionKind::SwitchTheme {
+                preset: preset.to_owned(),
+            },
+            aliases: vec![preset.to_owned(), "theme".to_owned()],
+            order: next_order(),
+            ..MenuItem::default()
+        });
+    }
+
+    // Top-level: Session / Power
+    tree.insert(MenuItem {
+        id: "session".to_owned(),
+        parent: "root".to_owned(),
+        kind: MenuKind::Menu,
+        icon: "power".to_owned(),
+        label: "Session".to_owned(),
+        title: "Session & Power".to_owned(),
+        description: "Lock, suspend, log out, reboot, or shut down".to_owned(),
+        action_kind: LauncherActionKind::Submenu {
+            target: "session".to_owned(),
+        },
+        aliases: vec![
+            "power".to_owned(),
+            "power-menu".to_owned(),
+            "system".to_owned(),
+        ],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    struct PowerItemSpec {
+        id: &'static str,
+        icon: &'static str,
+        label: &'static str,
+        description: &'static str,
+        kind: PowerActionKind,
+        aliases: &'static [&'static str],
+    }
+
+    let power_items: &[PowerItemSpec] = &[
+        PowerItemSpec {
+            id: "session.lock",
+            icon: "lock",
+            label: "Lock",
+            description: "Lock the active desktop session",
+            kind: PowerActionKind::Lock,
+            aliases: &["lock-screen"],
+        },
+        PowerItemSpec {
+            id: "session.suspend",
+            icon: "moon",
+            label: "Suspend",
+            description: "Put the machine into sleep state",
+            kind: PowerActionKind::Suspend,
+            aliases: &["sleep"],
+        },
+        PowerItemSpec {
+            id: "session.logout",
+            icon: "log-out",
+            label: "Log Out",
+            description: "Exit the current Kylver session",
+            kind: PowerActionKind::Logout,
+            aliases: &["sign-out", "quit"],
+        },
+        PowerItemSpec {
+            id: "session.reboot",
+            icon: "rotate-ccw",
+            label: "Reboot",
+            description: "Restart the machine",
+            kind: PowerActionKind::Reboot,
+            aliases: &["restart"],
+        },
+        PowerItemSpec {
+            id: "session.shutdown",
+            icon: "power",
+            label: "Shut Down",
+            description: "Power off the machine",
+            kind: PowerActionKind::Shutdown,
+            aliases: &["poweroff", "power-off"],
+        },
+    ];
+
+    for spec in power_items {
+        tree.insert(MenuItem {
+            id: spec.id.to_owned(),
+            parent: "session".to_owned(),
+            kind: MenuKind::Action,
+            icon: spec.icon.to_owned(),
+            label: spec.label.to_owned(),
+            description: spec.description.to_owned(),
+            action_kind: LauncherActionKind::PowerAction { action: spec.kind },
+            aliases: spec.aliases.iter().map(|s| (*s).to_owned()).collect(),
+            order: next_order(),
+            ..MenuItem::default()
+        });
+    }
+
+    // Populate installed apps under `apps`.
+    for app in apps {
+        tree.insert(app.to_menu_item(next_order()));
+    }
+
+    tree
+}
+
+fn format_preset_label(slug: &str) -> String {
+    slug.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extracts a route token from a plain route string (`"apps"`, `"appearance.themes"`), quoted
+/// string, or JSON payload (`{"route":"apps"}`, `{"menu":"power"}`, `{"mode":"recent"}`).
+#[must_use]
+pub fn parse_route_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed).ok()?;
+        let obj = parsed.as_object()?;
+        for key in ["route", "menu", "mode"] {
+            if let Some(value) = obj.get(key).and_then(Value::as_str) {
+                let candidate = value.trim();
+                if !candidate.is_empty() {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+        return None;
+    }
+
+    if trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && let Ok(unwrapped) = serde_json::from_str::<String>(trimmed)
+    {
+        let candidate = unwrapped.trim();
+        return (!candidate.is_empty()).then(|| candidate.to_owned());
+    }
+
+    Some(trimmed.to_owned())
+}
+
+/// Resolves a route string or JSON payload against `tree`.
+///
+/// Resolution order:
+/// 1. Built-in top-level routes (`root`, `apps`, `windows`, `recent`, `themes`, `power`).
+/// 2. Exact non-app item ID in `tree` (e.g. `"appearance.themes"`, `"session.lock"`).
+/// 3. Explicit alias match on non-app items.
+/// 4. Dotted submenu traversal (`"appearance.themes"`, `"style.themes"`, `"power.reboot"`).
+/// 5. Short leaf-ID or label match across non-app items (preferring containers and shallower
+///    depth).
+/// 6. Safe fallback to [`ResolvedRoute::BuiltInRoute`]`(`[`BuiltInMenuRoute::Root`]`)`.
+#[must_use]
+pub fn resolve_route(tree: &MenuTree, route: &str) -> ResolvedRoute {
+    let Some(extracted) = parse_route_input(route) else {
+        return ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root);
+    };
+    let normalized = normalize_token(&extracted);
+    if normalized.is_empty() {
+        return ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root);
+    }
+
+    if let Some(builtin) = builtin_route_for_token(&normalized) {
+        return ResolvedRoute::BuiltInRoute(builtin);
+    }
+
+    let matched = resolve_exact_id(tree, &normalized)
+        .or_else(|| resolve_explicit_alias(tree, &normalized))
+        .or_else(|| resolve_dotted_path(tree, &normalized))
+        .or_else(|| resolve_short_name(tree, &normalized));
+
+    match matched {
+        Some(entry) => classify_matched_item(tree, entry),
+        None => ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root),
+    }
+}
+
+fn normalize_token(input: &str) -> String {
+    input.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn normalize_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut prev_dash = false;
+    for ch in label.trim().chars() {
+        if ch.is_whitespace() || ch == '_' || ch == '-' {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_dash = false;
+        }
+    }
+    out
+}
+
+fn builtin_route_for_token(token: &str) -> Option<BuiltInMenuRoute> {
+    match token {
+        "" | "root" | "home" | "menu" => Some(BuiltInMenuRoute::Root),
+        "apps" | "app" | "applications" => Some(BuiltInMenuRoute::Apps),
+        "windows" | "window" | "open-windows" => Some(BuiltInMenuRoute::Windows),
+        "recent" | "recents" | "recent-files" => Some(BuiltInMenuRoute::Recent),
+        "themes" | "theme" => Some(BuiltInMenuRoute::Themes),
+        "power" | "power-menu" => Some(BuiltInMenuRoute::Power),
+        _ => None,
+    }
+}
+
+fn resolve_exact_id<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a MenuItem> {
+    if let Some(entry) = tree.get(normalized)
+        && entry.kind != MenuKind::App
+    {
+        return Some(entry);
+    }
+    tree.order.iter().find_map(|id| {
+        let entry = tree.get(id)?;
+        if entry.kind == MenuKind::App {
+            return None;
+        }
+        (normalize_token(&entry.id) == normalized).then_some(entry)
+    })
+}
+
+fn resolve_explicit_alias<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a MenuItem> {
+    tree.order.iter().find_map(|id| {
+        let entry = tree.get(id)?;
+        if entry.kind == MenuKind::App {
+            return None;
+        }
+        entry
+            .aliases
+            .iter()
+            .any(|alias| normalize_token(alias) == normalized)
+            .then_some(entry)
+    })
+}
+
+fn resolve_dotted_path<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a MenuItem> {
+    if !normalized.contains('.') {
+        return None;
+    }
+    let segments: Vec<&str> = normalized.split('.').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return None;
+    }
+
+    let mut current_parent = "root";
+    let mut matched: Option<&MenuItem> = None;
+
+    for segment in segments {
+        let child = find_direct_child_matching(tree, current_parent, segment)?;
+        current_parent = child.open_target();
+        matched = Some(child);
+    }
+
+    matched
+}
+
+fn find_direct_child_matching<'a>(
+    tree: &'a MenuTree,
+    parent_id: &str,
+    segment: &str,
+) -> Option<&'a MenuItem> {
+    let expected_id = if parent_id == "root" {
+        segment.to_owned()
+    } else {
+        format!("{parent_id}.{segment}")
+    };
+
+    for id in &tree.order {
+        let Some(child) = tree.get(id) else {
+            continue;
+        };
+        if child.parent != parent_id || child.kind == MenuKind::App {
+            continue;
+        }
+        if normalize_token(&child.id) == expected_id
+            || normalize_token(leaf_id_for(&child.id)) == segment
+        {
+            return Some(child);
+        }
+    }
+
+    for id in &tree.order {
+        let Some(child) = tree.get(id) else {
+            continue;
+        };
+        if child.parent != parent_id || child.kind == MenuKind::App {
+            continue;
+        }
+        if child
+            .aliases
+            .iter()
+            .any(|alias| normalize_token(alias) == segment)
+        {
+            return Some(child);
+        }
+    }
+
+    let normalized_segment = normalize_label(segment);
+    for id in &tree.order {
+        let Some(child) = tree.get(id) else {
+            continue;
+        };
+        if child.parent != parent_id || child.kind == MenuKind::App {
+            continue;
+        }
+        if normalize_label(&child.label) == normalized_segment {
+            return Some(child);
+        }
+    }
+
+    None
+}
+
+fn resolve_short_name<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a MenuItem> {
+    if normalized.contains('.') {
+        return None;
+    }
+    let normalized_label = normalize_label(normalized);
+    let mut best: Option<(u8, usize, usize, &'a MenuItem)> = None;
+    for (order_idx, id) in tree.order.iter().enumerate() {
+        let Some(entry) = tree.get(id) else {
+            continue;
+        };
+        if entry.id == "root" || entry.kind == MenuKind::App {
+            continue;
+        }
+        let match_tier = if normalize_token(leaf_id_for(&entry.id)) == normalized {
+            0_u8
+        } else if normalize_label(&entry.label) == normalized_label {
+            1_u8
+        } else {
+            continue;
+        };
+        let container_rank: u8 = u8::from(!entry.is_container());
+        let rank = (
+            match_tier * 2 + container_rank,
+            tree.depth_for(&entry.id),
+            order_idx,
+        );
+        if best.is_none_or(|(b_tier, b_depth, b_ord, _)| rank < (b_tier, b_depth, b_ord)) {
+            best = Some((rank.0, rank.1, rank.2, entry));
+        }
+    }
+    best.map(|(_, _, _, entry)| entry)
+}
+
+fn classify_matched_item(tree: &MenuTree, entry: &MenuItem) -> ResolvedRoute {
+    if entry.is_container() {
+        let target = entry.open_target();
+        let path = if tree.get(target).is_some() {
+            tree.ancestor_path(target)
+        } else {
+            tree.ancestor_path(&entry.id)
+        };
+        if path.is_empty() {
+            return ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root);
+        }
+        return ResolvedRoute::Submenu(path);
+    }
+
+    let parent_path = if entry.parent.is_empty() || entry.parent == "root" {
+        Vec::new()
+    } else {
+        tree.ancestor_path(&entry.parent)
+    };
+    ResolvedRoute::Action {
+        item_id: entry.id.clone(),
+        parent_path,
+        action_kind: entry.action_kind.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_builtin_dotted_submenu_and_leaf_routes() {
+        let tree = build_kylver_menu_tree(&[], kylver_tokens::bundled_preset_names());
+
+        assert_eq!(
+            resolve_route(&tree, "root"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root)
+        );
+        assert_eq!(
+            resolve_route(&tree, "apps"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Apps)
+        );
+        assert_eq!(
+            resolve_route(&tree, "windows"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Windows)
+        );
+        assert_eq!(
+            resolve_route(&tree, "recent"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Recent)
+        );
+        assert_eq!(
+            resolve_route(&tree, "themes"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Themes)
+        );
+        assert_eq!(
+            resolve_route(&tree, "power"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Power)
+        );
+        assert_eq!(
+            resolve_route(&tree, r#"{"route":"appearance.themes"}"#),
+            ResolvedRoute::Submenu(vec![
+                "appearance".to_owned(),
+                "appearance.themes".to_owned(),
+            ])
+        );
+        assert_eq!(
+            resolve_route(&tree, "style.themes.tokyo-night"),
+            ResolvedRoute::Action {
+                item_id: "appearance.themes.tokyo-night".to_owned(),
+                parent_path: vec!["appearance".to_owned(), "appearance.themes".to_owned()],
+                action_kind: LauncherActionKind::SwitchTheme {
+                    preset: "tokyo-night".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "power.reboot"),
+            ResolvedRoute::Action {
+                item_id: "session.reboot".to_owned(),
+                parent_path: vec!["session".to_owned()],
+                action_kind: LauncherActionKind::PowerAction {
+                    action: PowerActionKind::Reboot,
+                },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "unknown.route"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root)
+        );
+    }
+}

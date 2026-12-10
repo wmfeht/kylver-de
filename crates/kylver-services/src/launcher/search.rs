@@ -1,0 +1,606 @@
+//! Multi-tier fuzzy, prefix, word, and keyword ranked search across desktop applications, open
+//! compositor windows, recent files, and Kylver system menu items.
+
+use std::cmp::Ordering;
+
+use crate::launcher::LauncherSnapshot;
+use crate::launcher::model::{
+    AppBadge, DisplayRow, LauncherActionKind, MenuItem, MenuKind, MenuTree, OpenWindowEntry,
+    RecentFile, RowSection,
+};
+use crate::launcher::pins::PinStore;
+
+/// Normalizes a dotted/slugged identifier into space-separated search tokens.
+#[must_use]
+pub fn searchable_token(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut prev_space = false;
+    for ch in value.chars() {
+        if matches!(ch, '.' | '_' | '-' | '/') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = ch.is_whitespace();
+        }
+    }
+    out
+}
+
+/// Returns the final `.`-separated segment of a launcher item ID.
+#[must_use]
+pub fn leaf_id_for(id: &str) -> &str {
+    id.rsplit('.').next().unwrap_or(id)
+}
+
+/// Builds the lowercase search haystack for a [`MenuItem`] (label, leaf ID, aliases, search terms).
+#[must_use]
+pub fn name_search_text(entry: &MenuItem) -> String {
+    let mut parts = Vec::with_capacity(3 + entry.aliases.len() + entry.search_terms.len());
+    parts.push(entry.label.clone());
+    parts.push(searchable_token(leaf_id_for(&entry.id)));
+    if !entry.app_id.is_empty() {
+        parts.push(searchable_token(&entry.app_id));
+    }
+    for alias in entry.aliases.iter().chain(entry.search_terms.iter()) {
+        parts.push(searchable_token(alias));
+    }
+    parts.join(" ").to_lowercase()
+}
+
+/// Computes a fuzzy subsequence penalty score when every non-whitespace character in `needle`
+/// appears in order within `haystack`. Returns `None` if `needle` is not a subsequence.
+///
+/// Lower scores indicate tighter, earlier, and more word-boundary-aligned matches.
+#[must_use]
+pub fn fuzzy_subsequence_score(needle: &str, haystack: &str) -> Option<i64> {
+    let needle_chars: Vec<char> = needle.chars().filter(|c| !c.is_whitespace()).collect();
+    if needle_chars.len() < 2 {
+        return None;
+    }
+    let hay_chars: Vec<char> = haystack.chars().collect();
+    let mut ni = 0usize;
+    let mut first_pos = None;
+    let mut prev_pos = None;
+    let mut gaps: i64 = 0;
+    let mut boundary_hits: i64 = 0;
+
+    for (hi, &ch) in hay_chars.iter().enumerate() {
+        if ni < needle_chars.len() && ch == needle_chars[ni] {
+            if first_pos.is_none() {
+                first_pos = Some(hi);
+            }
+            if let Some(prev) = prev_pos {
+                let step = hi.saturating_sub(prev + 1);
+                gaps = gaps.saturating_add(i64::try_from(step).unwrap_or(64));
+            }
+            let is_boundary =
+                hi == 0 || hay_chars.get(hi - 1).is_some_and(|c| !c.is_alphanumeric());
+            if is_boundary {
+                boundary_hits += 1;
+            }
+            prev_pos = Some(hi);
+            ni += 1;
+        }
+    }
+
+    if ni != needle_chars.len() {
+        return None;
+    }
+
+    let start_penalty = i64::try_from(first_pos.unwrap_or(0)).unwrap_or(32).min(20);
+    let gap_penalty = gaps.min(40);
+    let boundary_bonus = boundary_hits.min(6) * 2;
+    Some((75 + start_penalty + gap_penalty - boundary_bonus).max(58))
+}
+
+fn term_in_search_words(term: &str, text: &str) -> bool {
+    text.split_whitespace().any(|word| word == term)
+}
+
+fn word_prefix_matches(needle: &str, text: &str) -> bool {
+    text.split_whitespace().any(|word| word.starts_with(needle))
+}
+
+fn description_text_matches(query: &str, text: &str) -> bool {
+    query
+        .split_whitespace()
+        .all(|term| term_in_search_words(term, text))
+}
+
+/// Checks whether a [`MenuItem`] matches `query` (exact, prefix, word, keyword, description, or
+/// fuzzy subsequence).
+#[must_use]
+pub fn matches_query(entry: &MenuItem, query: &str) -> bool {
+    if entry.id == "root" {
+        return false;
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let needle = trimmed.to_lowercase();
+    let label = entry.label.to_lowercase();
+    let name_text = name_search_text(entry);
+    let description_text = entry.description.to_lowercase();
+
+    let all_terms_match = needle
+        .split_whitespace()
+        .all(|term| name_text.contains(term) || term_in_search_words(term, &description_text));
+    if all_terms_match {
+        return true;
+    }
+
+    fuzzy_subsequence_score(&needle, &label).is_some()
+}
+
+/// Computes multi-tier search rank for a [`MenuItem`] (lower is better), boosting exact/prefix
+/// matches, apps, containers, and pinned items.
+#[must_use]
+pub fn search_score(tree: &MenuTree, entry: &MenuItem, query: &str, pinned: bool) -> i64 {
+    let needle = query.trim().to_lowercase();
+    let label = entry.label.to_lowercase();
+    let name_text = name_search_text(entry);
+    let description_text = entry.description.to_lowercase();
+
+    let mut tier: i64 = if label == needle {
+        if entry.parent == "root" { 2 } else { 0 }
+    } else if label.split_whitespace().any(|w| w == needle) {
+        6
+    } else if label.starts_with(&needle) {
+        10
+    } else if word_prefix_matches(&needle, &label) {
+        18
+    } else if label.contains(&needle) {
+        30
+    } else if name_text.contains(&needle) {
+        40
+    } else if description_text_matches(&needle, &description_text) {
+        55
+    } else {
+        fuzzy_subsequence_score(&needle, &label).unwrap_or(90)
+    };
+
+    if entry.is_container() {
+        tier -= 2;
+    }
+    if entry.kind == MenuKind::App {
+        tier -= 5;
+    }
+    if pinned {
+        tier -= 4;
+    }
+
+    let depth = i64::try_from(tree.depth_for(&entry.id)).unwrap_or(32);
+    let order = i64::try_from(entry.order).unwrap_or(i64::MAX / 4);
+    tier.saturating_mul(1_000)
+        .saturating_add(depth.saturating_mul(25))
+        .saturating_add(order)
+}
+
+fn score_text_candidate(
+    needle: &str,
+    label: &str,
+    extra_haystack: &str,
+    base_bias: i64,
+) -> Option<i64> {
+    let label_lower = label.to_lowercase();
+    let extra_lower = extra_haystack.to_lowercase();
+    let combined = format!("{label_lower} {extra_lower}");
+
+    let terms_ok = needle
+        .split_whitespace()
+        .all(|term| combined.contains(term));
+
+    let tier = if label_lower == needle {
+        2
+    } else if label_lower.starts_with(needle) {
+        12
+    } else if word_prefix_matches(needle, &label_lower) {
+        20
+    } else if label_lower.contains(needle) {
+        32
+    } else if extra_lower.contains(needle) {
+        42
+    } else if terms_ok {
+        50
+    } else {
+        fuzzy_subsequence_score(needle, &label_lower)?
+    };
+
+    Some((tier + base_bias).saturating_mul(1_000))
+}
+
+/// Builds ordered [`DisplayRow`] items for `active_menu` and `query` across Apps, Open Windows,
+/// Recent Files, and System Menu items.
+#[must_use]
+pub fn build_display_rows(
+    tree: &MenuTree,
+    pins: &PinStore,
+    open_windows: &[OpenWindowEntry],
+    recent_files: &[RecentFile],
+    active_menu: &str,
+    query: &str,
+    show_open_windows: bool,
+) -> Vec<DisplayRow> {
+    let active =
+        if active_menu == "windows" || active_menu == "recent" || tree.get(active_menu).is_some() {
+            active_menu
+        } else {
+            "root"
+        };
+    let trimmed = query.trim();
+
+    if !trimmed.is_empty() {
+        return build_search_rows(
+            tree,
+            pins,
+            open_windows,
+            recent_files,
+            active,
+            trimmed,
+            show_open_windows,
+        );
+    }
+
+    if active == "windows" {
+        return open_windows
+            .iter()
+            .enumerate()
+            .map(|(idx, win)| window_to_row(win, i64::try_from(idx).unwrap_or(0)))
+            .collect();
+    }
+
+    if active == "recent" {
+        return recent_files
+            .iter()
+            .enumerate()
+            .map(|(idx, file)| recent_to_row(file, i64::try_from(idx).unwrap_or(0)))
+            .collect();
+    }
+
+    let mut rows = Vec::new();
+
+    if active == "root" {
+        for pin_id in pins.ids() {
+            let Some(entry) = tree.get(&pin_id) else {
+                continue;
+            };
+            let detail = {
+                let parent = tree.parent_path_for(&entry.id);
+                if parent.is_empty() {
+                    entry.description.clone()
+                } else {
+                    parent
+                }
+            };
+            rows.push(make_display_row(
+                tree,
+                entry,
+                detail,
+                0,
+                RowSection::Pinned,
+                true,
+            ));
+        }
+    }
+
+    let mut main_rows = Vec::new();
+    for id in &tree.order {
+        let Some(child) = tree.get(id) else {
+            continue;
+        };
+        if child.parent != active {
+            continue;
+        }
+        let pinned = pins.is_pinned(&child.id);
+        let order = i64::try_from(child.order).unwrap_or(0);
+        let section = if active == "apps" {
+            RowSection::Apps
+        } else {
+            RowSection::Main
+        };
+        main_rows.push(make_display_row(
+            tree,
+            child,
+            child.description.clone(),
+            order,
+            section,
+            pinned,
+        ));
+    }
+
+    if active == "apps" {
+        main_rows.sort_by(
+            |a, b| match a.label.to_lowercase().cmp(&b.label.to_lowercase()) {
+                Ordering::Equal => a.item_id.cmp(&b.item_id),
+                other => other,
+            },
+        );
+    }
+
+    rows.extend(main_rows);
+    rows
+}
+
+/// Convenience entry point searching an entire [`LauncherSnapshot`].
+#[must_use]
+pub fn search_launcher(
+    snapshot: &LauncherSnapshot,
+    active_menu: &str,
+    query: &str,
+    show_open_windows: bool,
+) -> Vec<DisplayRow> {
+    build_display_rows(
+        &snapshot.menu_tree,
+        &snapshot.pins,
+        &snapshot.open_windows,
+        &snapshot.recent_files,
+        active_menu,
+        query,
+        show_open_windows,
+    )
+}
+
+fn build_search_rows(
+    tree: &MenuTree,
+    pins: &PinStore,
+    open_windows: &[OpenWindowEntry],
+    recent_files: &[RecentFile],
+    active: &str,
+    trimmed_query: &str,
+    show_open_windows: bool,
+) -> Vec<DisplayRow> {
+    let needle = trimmed_query.to_lowercase();
+    let mut results = Vec::new();
+
+    // 1. Menu tree items (apps + system menu items)
+    if active != "windows" && active != "recent" {
+        for id in &tree.order {
+            let Some(entry) = tree.get(id) else {
+                continue;
+            };
+            if entry.id == "root" || !tree.is_descendant_of(&entry.id, active) {
+                continue;
+            }
+            if !matches_query(entry, trimmed_query) {
+                continue;
+            }
+            let pinned = pins.is_pinned(&entry.id);
+            let detail = if entry.kind == MenuKind::App && !entry.description.is_empty() {
+                entry.description.clone()
+            } else {
+                tree.parent_path_for(&entry.id)
+            };
+            let score = search_score(tree, entry, trimmed_query, pinned);
+            let section = if entry.kind == MenuKind::App {
+                RowSection::Apps
+            } else if entry.parent == active {
+                RowSection::Main
+            } else {
+                RowSection::Drilldown
+            };
+            results.push(make_display_row(
+                tree, entry, detail, score, section, pinned,
+            ));
+        }
+    }
+
+    // 2. Open compositor windows (included on root and windows view)
+    if show_open_windows && (active == "root" || active == "windows") {
+        for (idx, win) in open_windows.iter().enumerate() {
+            let label = win.display_label();
+            let extra = format!(
+                "{} {} workspace {}",
+                searchable_token(&win.app_id),
+                win.app_id,
+                win.workspace_id
+            );
+            let bias = if win.focused { -2 } else { -3 };
+            if let Some(base_score) = score_text_candidate(&needle, &label, &extra, bias) {
+                let score = base_score.saturating_add(i64::try_from(idx).unwrap_or(0));
+                results.push(window_to_row(win, score));
+            }
+        }
+    }
+
+    // 3. Recent files (included on root and recent view)
+    if active == "root" || active == "recent" {
+        for (idx, file) in recent_files.iter().enumerate() {
+            let extra = searchable_token(&file.parent_display);
+            if let Some(base_score) = score_text_candidate(&needle, &file.name, &extra, 4) {
+                let score = base_score.saturating_add(i64::try_from(idx).unwrap_or(0));
+                results.push(recent_to_row(file, score));
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        a.score
+            .cmp(&b.score)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.item_id.cmp(&b.item_id))
+    });
+    results
+}
+
+fn make_display_row(
+    tree: &MenuTree,
+    entry: &MenuItem,
+    detail: String,
+    score: i64,
+    section: RowSection,
+    pinned: bool,
+) -> DisplayRow {
+    let target = entry.open_target().to_owned();
+    let child_count = if entry.is_container() {
+        tree.child_count(&target)
+    } else {
+        0
+    };
+    DisplayRow {
+        item_id: entry.id.clone(),
+        kind: entry.kind,
+        badge: entry.badge,
+        icon: entry.icon.clone(),
+        app_icon: entry.app_icon.clone(),
+        icon_path: entry.icon_path.clone(),
+        app_id: entry.app_id.clone(),
+        label: entry.label.clone(),
+        target,
+        detail,
+        path: tree.path_for(&entry.id),
+        child_count,
+        action_kind: entry.action_kind.clone(),
+        pinned,
+        score,
+        section,
+    }
+}
+
+fn window_to_row(win: &OpenWindowEntry, score: i64) -> DisplayRow {
+    let label = win.display_label();
+    DisplayRow {
+        item_id: win.item_id(),
+        kind: MenuKind::Window,
+        badge: AppBadge::None,
+        icon: "app-window".to_owned(),
+        app_icon: win.app_id.clone(),
+        icon_path: None,
+        app_id: win.app_id.clone(),
+        label: label.clone(),
+        target: String::new(),
+        detail: win.detail(),
+        path: format!("Open Windows › {label}"),
+        child_count: 0,
+        action_kind: LauncherActionKind::FocusWindow {
+            window_id: win.window_id,
+        },
+        pinned: false,
+        score,
+        section: RowSection::Windows,
+    }
+}
+
+fn recent_to_row(file: &RecentFile, score: i64) -> DisplayRow {
+    DisplayRow {
+        item_id: file.item_id(),
+        kind: MenuKind::RecentFile,
+        badge: AppBadge::None,
+        icon: if file.is_dir { "folder" } else { "file" }.to_owned(),
+        app_icon: String::new(),
+        icon_path: None,
+        app_id: String::new(),
+        label: file.name.clone(),
+        target: String::new(),
+        detail: file.subtitle(),
+        path: format!("Recent › {}", file.name),
+        child_count: 0,
+        action_kind: LauncherActionKind::OpenFile {
+            path: file.path.clone(),
+        },
+        pinned: false,
+        score,
+        section: RowSection::Recent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::launcher::model::DesktopApp;
+    use crate::launcher::routes::build_kylver_menu_tree;
+
+    fn sample_app(desktop_id: &str, name: &str, keywords: &[&str]) -> DesktopApp {
+        DesktopApp {
+            id: format!("apps.{desktop_id}"),
+            desktop_id: desktop_id.to_owned(),
+            name: name.to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            exec: desktop_id.to_owned(),
+            raw_exec: desktop_id.to_owned(),
+            icon_name: desktop_id.to_owned(),
+            icon_path: None,
+            keywords: keywords.iter().map(|s| (*s).to_owned()).collect(),
+            categories: Vec::new(),
+            terminal: false,
+            startup_wm_class: None,
+            badge: AppBadge::None,
+            desktop_file: PathBuf::from(format!("/usr/share/applications/{desktop_id}.desktop")),
+        }
+    }
+
+    #[test]
+    fn ranks_exact_prefix_pinned_fuzzy_windows_and_recent_files() {
+        let apps = vec![
+            sample_app("firefox", "Firefox", &["browser", "web"]),
+            sample_app("firefox-dev", "Firefox Developer Edition", &["browser"]),
+            sample_app("foot", "Foot Terminal", &["shell"]),
+        ];
+        let tree = build_kylver_menu_tree(&apps, &["kylver-dark", "tokyo-night"]);
+        let pins = PinStore::from_ids(["apps.firefox-dev".to_owned()]);
+        let windows = vec![OpenWindowEntry {
+            window_id: 9,
+            app_id: "firefox".to_owned(),
+            title: "Firefox Release Notes".to_owned(),
+            workspace_id: 2,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+        }];
+        let recent = vec![RecentFile {
+            path: PathBuf::from("/home/alice/docs/firefox-profile.txt"),
+            name: "firefox-profile.txt".to_owned(),
+            parent_display: "~/docs".to_owned(),
+            is_dir: false,
+            modified_unix: 100,
+            relative_time: "5 min ago".to_owned(),
+        }];
+
+        // Exact match ("Firefox") must rank above prefix ("Firefox Developer Edition"),
+        // open window, and recent file.
+        let rows = build_display_rows(&tree, &pins, &windows, &recent, "root", "firefox", true);
+        assert_eq!(rows[0].item_id, "apps.firefox");
+        assert!(rows.iter().any(|r| r.section == RowSection::Windows));
+        assert!(rows.iter().any(|r| r.section == RowSection::Recent));
+
+        // Pinned prefix item gets boosted over unpinned peer in same tier.
+        let tied_apps = vec![
+            sample_app("alpha-edit", "Alpha Editor", &[]),
+            sample_app("alpha-extra", "Alpha Extras", &[]),
+        ];
+        let tied_tree = build_kylver_menu_tree(&tied_apps, &[]);
+        let pinned_second = PinStore::from_ids(["apps.alpha-extra".to_owned()]);
+        let tied_rows =
+            build_display_rows(&tied_tree, &pinned_second, &[], &[], "root", "alpha", true);
+        assert_eq!(tied_rows[0].item_id, "apps.alpha-extra");
+        assert!(tied_rows[0].pinned);
+
+        // Fuzzy subsequence match ("ffx" -> "Firefox").
+        let fuzzy_rows =
+            build_display_rows(&tree, &PinStore::default(), &[], &[], "root", "ffx", true);
+        assert_eq!(
+            fuzzy_rows.first().map(|r| r.item_id.as_str()),
+            Some("apps.firefox")
+        );
+    }
+
+    #[test]
+    fn root_home_surfaces_pinned_rows_first() {
+        let apps = vec![sample_app("foot", "Foot", &[])];
+        let tree = build_kylver_menu_tree(&apps, &["kylver-dark"]);
+        let pins = PinStore::from_ids(["apps.foot".to_owned(), "session.lock".to_owned()]);
+        let rows = build_display_rows(&tree, &pins, &[], &[], "root", "", true);
+        assert_eq!(rows[0].section, RowSection::Pinned);
+        assert_eq!(rows[0].item_id, "apps.foot");
+        assert_eq!(rows[1].section, RowSection::Pinned);
+        assert_eq!(rows[1].item_id, "session.lock");
+        assert_eq!(rows[2].section, RowSection::Main);
+        assert_eq!(rows[2].item_id, "apps");
+    }
+}

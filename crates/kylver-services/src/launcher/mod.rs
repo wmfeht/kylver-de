@@ -1,0 +1,138 @@
+//! Pure-Rust Kylver launcher providers: `.desktop` application scanner, open windows, XDG
+//! `recently-used.xbel`, persistent `pins.toml`, built-in menu tree, multi-tier ranked search,
+//! and detached launching.
+
+pub mod actions;
+pub mod apps;
+pub mod model;
+pub mod pins;
+pub mod recent;
+pub mod routes;
+pub mod search;
+
+use std::path::{Path, PathBuf};
+
+use kylver_protocol::ipc::WindowSummary;
+
+use crate::icon_lookup::XdgIconCache;
+use crate::theme::bundled_preset_names;
+
+pub use actions::{
+    build_desktop_app_command, build_exec_command, build_open_file_command,
+    detect_terminal_command, open_recent_file, parse_exec_argv, spawn_desktop_app, spawn_exec,
+};
+pub use apps::{
+    classify_app_badge, load_desktop_apps, load_desktop_apps_from, parse_desktop_file, slugify,
+    strip_desktop_field_codes, xdg_application_dirs,
+};
+pub use model::{
+    AppBadge, BuiltInMenuRoute, DesktopApp, DisplayRow, LauncherActionKind, MenuItem, MenuKind,
+    MenuTree, OpenWindowEntry, PowerActionKind, RecentFile, RowSection,
+};
+pub use pins::{PinEntry, PinStore, PinTarget, PinnedChild, default_pins_path};
+pub use recent::{
+    default_recent_xbel_path, format_relative_time, load_recent_files, parse_iso8601_unix,
+    parse_recent_xbel,
+};
+pub use routes::{ResolvedRoute, build_kylver_menu_tree, parse_route_input, resolve_route};
+pub use search::{
+    build_display_rows, fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text,
+    search_launcher, search_score, searchable_token,
+};
+
+/// Immutable reactive snapshot of launcher data maintained inside [`crate::ShellSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherSnapshot {
+    /// Installed `.desktop` applications sorted alphabetically.
+    pub apps: Vec<DesktopApp>,
+    /// Currently open compositor windows mirrored from the compositor snapshot.
+    pub open_windows: Vec<OpenWindowEntry>,
+    /// Recently opened local files loaded from XDG `recently-used.xbel`.
+    pub recent_files: Vec<RecentFile>,
+    /// Persistent user pins (seeded with sensible defaults when `pins.toml` does not exist).
+    pub pins: PinStore,
+    /// Built-in Kylver menu tree populated with apps and bundled theme presets.
+    pub menu_tree: MenuTree,
+}
+
+impl Default for LauncherSnapshot {
+    fn default() -> Self {
+        Self::offline()
+    }
+}
+
+impl LauncherSnapshot {
+    /// Creates an empty deterministic offline snapshot containing only the built-in menu tree.
+    #[must_use]
+    pub fn offline() -> Self {
+        let menu_tree = build_kylver_menu_tree(&[], bundled_preset_names());
+        Self {
+            apps: Vec::new(),
+            open_windows: Vec::new(),
+            recent_files: Vec::new(),
+            pins: PinStore::default(),
+            menu_tree,
+        }
+    }
+
+    /// Scans apps, pins, and recent files from explicit paths (isolated from host `$HOME` /
+    /// `XDG_*` when explicit paths are supplied).
+    #[must_use]
+    pub fn load_from(
+        app_dirs: &[PathBuf],
+        pins_path: Option<&Path>,
+        recent_xbel_path: Option<&Path>,
+        max_recent: usize,
+        windows: &[WindowSummary],
+        icon_cache: Option<&XdgIconCache>,
+    ) -> Self {
+        let apps = load_desktop_apps_from(app_dirs, icon_cache);
+        let open_windows: Vec<OpenWindowEntry> =
+            windows.iter().map(OpenWindowEntry::from).collect();
+        let recent_files = recent_xbel_path
+            .map(|p| load_recent_files(p, max_recent))
+            .unwrap_or_default();
+        let mut pins = pins_path.map(PinStore::load_or_default).unwrap_or_default();
+        pins.seed_defaults_from_apps(&apps);
+        let menu_tree = build_kylver_menu_tree(&apps, bundled_preset_names());
+        Self {
+            apps,
+            open_windows,
+            recent_files,
+            pins,
+            menu_tree,
+        }
+    }
+
+    /// Searches and builds ordered [`DisplayRow`] results for `active_menu` and `query`.
+    #[must_use]
+    pub fn search(
+        &self,
+        active_menu: &str,
+        query: &str,
+        show_open_windows: bool,
+    ) -> Vec<DisplayRow> {
+        search_launcher(self, active_menu, query, show_open_windows)
+    }
+
+    /// Resolves a route string or JSON payload against [`Self::menu_tree`].
+    #[must_use]
+    pub fn resolve_route(&self, route: &str) -> ResolvedRoute {
+        resolve_route(&self.menu_tree, route)
+    }
+
+    /// Looks up a [`DesktopApp`] by either its menu item ID (`"apps.foot"`) or desktop ID
+    /// (`"foot"`).
+    #[must_use]
+    pub fn app_by_id(&self, id: &str) -> Option<&DesktopApp> {
+        self.apps
+            .iter()
+            .find(|app| app.id == id || app.desktop_id == id)
+    }
+
+    /// Looks up an [`OpenWindowEntry`] by compositor window ID.
+    #[must_use]
+    pub fn window_by_id(&self, window_id: u64) -> Option<&OpenWindowEntry> {
+        self.open_windows.iter().find(|w| w.window_id == window_id)
+    }
+}
