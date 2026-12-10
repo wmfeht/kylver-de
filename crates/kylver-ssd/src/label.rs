@@ -18,6 +18,13 @@ use rune::render::Instance;
 use rune::text::Atlas;
 use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, row, text};
 
+use crate::overview_filter::{
+    CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_FILTER_BAR_HEIGHT,
+    OverviewEmptyStateSpec, OverviewFilterBarSpec, build_empty_state_el, build_filter_bar_el,
+    overview_empty_state_cache_key, overview_filter_bar_cache_key, quantize_empty_state_width,
+    quantize_filter_bar_width,
+};
+
 /// Default logical height of an overview window label pill in pixels.
 pub const DEFAULT_LABEL_HEIGHT: u32 = 56;
 /// Minimum allowed logical height of an overview window label pill in pixels.
@@ -33,6 +40,9 @@ pub const LABEL_WIDTH_BUCKET_PX: u32 = 16;
 
 /// Maximum number of compiled label pills retained in the CPU-side instance cache.
 const MAX_COMPILED_LABEL_CACHE: usize = 128;
+/// Maximum number of compiled overview HUD pills (filter bar + empty state) retained in the
+/// CPU-side instance cache.
+const MAX_COMPILED_HUD_CACHE: usize = 32;
 
 /// Declarative specification of an overview window label pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,38 +171,59 @@ pub fn label_cache_key(
 }
 
 #[derive(Clone)]
+enum LabelViewKind {
+    WindowLabel {
+        title: String,
+        app_id: String,
+        badge: Option<String>,
+        height: u32,
+        selected: bool,
+        hovered: bool,
+    },
+    OverviewFilterBar {
+        query: String,
+        matched_count: usize,
+        total_count: usize,
+        height: u32,
+    },
+    OverviewEmptyState {
+        query: String,
+        workspace: u32,
+        height: u32,
+    },
+}
+
+#[derive(Clone)]
 struct LabelViewState {
-    title: String,
-    app_id: String,
-    badge: Option<String>,
-    height: u32,
-    selected: bool,
-    hovered: bool,
+    kind: LabelViewKind,
     look: KylverLook,
 }
 
 impl Default for LabelViewState {
     fn default() -> Self {
         Self {
-            title: String::new(),
-            app_id: String::new(),
-            badge: None,
-            height: DEFAULT_LABEL_HEIGHT,
-            selected: false,
-            hovered: false,
+            kind: LabelViewKind::WindowLabel {
+                title: String::new(),
+                app_id: String::new(),
+                badge: None,
+                height: DEFAULT_LABEL_HEIGHT,
+                selected: false,
+                hovered: false,
+            },
             look: KylverLook::default(),
         }
     }
 }
 
-/// CPU-only Rune label compiler owning the shared in-compositor glyph [`Atlas`] and a bounded
-/// compiled-instance cache.
+/// CPU-only Rune overview chrome compiler owning the shared in-compositor glyph [`Atlas`] and
+/// bounded compiled-instance caches for window label pills and overview HUD surfaces.
 pub(crate) struct LabelCompiler {
     runtime: Runtime<LabelViewState>,
     fonts_synced_revision: Option<u64>,
     last_atlas_resets: u64,
     last_theme_revision: u64,
     cache: HashMap<u64, CompiledWindowLabel>,
+    hud_cache: HashMap<u64, CompiledOverviewHud>,
 }
 
 impl LabelCompiler {
@@ -218,6 +249,7 @@ impl LabelCompiler {
             last_atlas_resets,
             last_theme_revision: theme_revision,
             cache: HashMap::new(),
+            hud_cache: HashMap::new(),
         }
     }
 
@@ -231,6 +263,55 @@ impl LabelCompiler {
         self.cache.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn hud_cache_len(&self) -> usize {
+        self.hud_cache.len()
+    }
+
+    fn prepare_runtime(&mut self, look: &KylverLook, theme_revision: u64) {
+        if self.last_theme_revision != theme_revision {
+            self.cache.clear();
+            self.hud_cache.clear();
+            self.last_theme_revision = theme_revision;
+        }
+        let current_resets = self.runtime.text.atlas.resets();
+        if current_resets != self.last_atlas_resets {
+            self.cache.clear();
+            self.hud_cache.clear();
+            self.last_atlas_resets = current_resets;
+        }
+
+        if self.fonts_synced_revision != Some(theme_revision) {
+            let _ = register_shell_fonts_on_runtime(&mut self.runtime, Some(&look.families));
+            self.fonts_synced_revision = Some(theme_revision);
+        }
+    }
+
+    fn render_view(
+        &mut self,
+        width: u32,
+        height: u32,
+        next_state: LabelViewState,
+    ) -> Vec<Instance> {
+        self.runtime
+            .set_viewport((width as f32, height as f32), 1.0);
+        let _ = self.runtime.update_if(|state, tx| {
+            *state = next_state;
+            tx.settle();
+            true
+        });
+        let _ = self.runtime.frame(0.0);
+
+        let after_resets = self.runtime.text.atlas.resets();
+        if after_resets != self.last_atlas_resets {
+            self.cache.clear();
+            self.hud_cache.clear();
+            self.last_atlas_resets = after_resets;
+        }
+
+        self.runtime.instances.clone()
+    }
+
     /// Compiles `spec` against `look` at `theme_revision`, reusing cached instances whenever the
     /// content hash and atlas epoch match.
     pub(crate) fn compile(
@@ -239,20 +320,7 @@ impl LabelCompiler {
         look: &KylverLook,
         theme_revision: u64,
     ) -> CompiledWindowLabel {
-        if self.last_theme_revision != theme_revision {
-            self.cache.clear();
-            self.last_theme_revision = theme_revision;
-        }
-        let current_resets = self.runtime.text.atlas.resets();
-        if current_resets != self.last_atlas_resets {
-            self.cache.clear();
-            self.last_atlas_resets = current_resets;
-        }
-
-        if self.fonts_synced_revision != Some(theme_revision) {
-            let _ = register_shell_fonts_on_runtime(&mut self.runtime, Some(&look.families));
-            self.fonts_synced_revision = Some(theme_revision);
-        }
+        self.prepare_runtime(look, theme_revision);
 
         let width = quantize_label_width(spec.max_width);
         let height = normalize_label_height(spec.height);
@@ -278,35 +346,23 @@ impl LabelCompiler {
         }
 
         let next_state = LabelViewState {
-            title: spec.title.clone(),
-            app_id: spec.app_id.clone(),
-            badge: badge.map(str::to_owned),
-            height,
-            selected: spec.selected,
-            hovered: spec.hovered,
+            kind: LabelViewKind::WindowLabel {
+                title: spec.title.clone(),
+                app_id: spec.app_id.clone(),
+                badge: badge.map(str::to_owned),
+                height,
+                selected: spec.selected,
+                hovered: spec.hovered,
+            },
             look: look.clone(),
         };
 
-        self.runtime
-            .set_viewport((width as f32, height as f32), 1.0);
-        let _ = self.runtime.update_if(|state, tx| {
-            *state = next_state;
-            tx.settle();
-            true
-        });
-        let _ = self.runtime.frame(0.0);
-
-        let after_resets = self.runtime.text.atlas.resets();
-        if after_resets != self.last_atlas_resets {
-            self.cache.clear();
-            self.last_atlas_resets = after_resets;
-        }
-
+        let instances = self.render_view(width, height, next_state);
         let compiled = CompiledWindowLabel {
             width,
             height,
             cache_key,
-            instances: self.runtime.instances.clone(),
+            instances,
         };
 
         if self.cache.len() >= MAX_COMPILED_LABEL_CACHE {
@@ -315,22 +371,144 @@ impl LabelCompiler {
         self.cache.insert(cache_key, compiled.clone());
         compiled
     }
+
+    /// Compiles an overview live-filter bar pill on the shared Rune runtime and glyph atlas.
+    pub(crate) fn compile_overview_filter_bar(
+        &mut self,
+        spec: &OverviewFilterBarSpec,
+        look: &KylverLook,
+        theme_revision: u64,
+    ) -> CompiledOverviewHud {
+        self.prepare_runtime(look, theme_revision);
+
+        let width = quantize_filter_bar_width(spec.max_width);
+        let height = OVERVIEW_FILTER_BAR_HEIGHT;
+        let cache_key = overview_filter_bar_cache_key(spec, theme_revision);
+
+        if let Some(cached) = self.hud_cache.get(&cache_key) {
+            return cached.clone();
+        }
+
+        let next_state = LabelViewState {
+            kind: LabelViewKind::OverviewFilterBar {
+                query: spec.query.clone(),
+                matched_count: spec.matched_count,
+                total_count: spec.total_count,
+                height,
+            },
+            look: look.clone(),
+        };
+
+        let instances = self.render_view(width, height, next_state);
+        let compiled = CompiledOverviewHud {
+            width,
+            height,
+            cache_key,
+            instances,
+        };
+
+        if self.hud_cache.len() >= MAX_COMPILED_HUD_CACHE {
+            self.hud_cache.clear();
+        }
+        self.hud_cache.insert(cache_key, compiled.clone());
+        compiled
+    }
+
+    /// Compiles an overview empty-state HUD pill on the shared Rune runtime and glyph atlas.
+    pub(crate) fn compile_overview_empty_state(
+        &mut self,
+        spec: &OverviewEmptyStateSpec,
+        look: &KylverLook,
+        theme_revision: u64,
+    ) -> CompiledOverviewHud {
+        self.prepare_runtime(look, theme_revision);
+
+        let width = quantize_empty_state_width(spec.max_width);
+        let height = OVERVIEW_EMPTY_STATE_HEIGHT;
+        let cache_key = overview_empty_state_cache_key(spec, theme_revision);
+
+        if let Some(cached) = self.hud_cache.get(&cache_key) {
+            return cached.clone();
+        }
+
+        let next_state = LabelViewState {
+            kind: LabelViewKind::OverviewEmptyState {
+                query: spec.query.clone(),
+                workspace: spec.workspace,
+                height,
+            },
+            look: look.clone(),
+        };
+
+        let instances = self.render_view(width, height, next_state);
+        let compiled = CompiledOverviewHud {
+            width,
+            height,
+            cache_key,
+            instances,
+        };
+
+        if self.hud_cache.len() >= MAX_COMPILED_HUD_CACHE {
+            self.hud_cache.clear();
+        }
+        self.hud_cache.insert(cache_key, compiled.clone());
+        compiled
+    }
 }
 
 fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El {
-    let look = &state.look;
+    match &state.kind {
+        LabelViewKind::WindowLabel {
+            title,
+            app_id,
+            badge,
+            height,
+            selected,
+            hovered,
+        } => render_window_label_el(
+            &state.look,
+            title,
+            app_id,
+            badge.as_deref(),
+            *height,
+            *selected,
+            *hovered,
+        ),
+        LabelViewKind::OverviewFilterBar {
+            query,
+            matched_count,
+            total_count,
+            height,
+        } => build_filter_bar_el(&state.look, query, *matched_count, *total_count, *height),
+        LabelViewKind::OverviewEmptyState {
+            query,
+            workspace,
+            height,
+        } => build_empty_state_el(&state.look, query, *workspace, *height),
+    }
+}
+
+fn render_window_label_el(
+    look: &KylverLook,
+    title: &str,
+    app_id: &str,
+    badge: Option<&str>,
+    height: u32,
+    selected: bool,
+    hovered: bool,
+) -> El {
     let kit = &look.kit;
 
-    let pill_h = state.height as f32;
+    let pill_h = height as f32;
     let pill_radius = look.round(11.0).min(pill_h * 0.5);
 
-    let (bg_fill, border_width, border_color) = if state.selected {
+    let (bg_fill, border_width, border_color) = if selected {
         (
             look.transparency.panel_fill(look.bg_elevated),
             2.0,
             look.border_accent,
         )
-    } else if state.hovered {
+    } else if hovered {
         (
             panel_translucent(look.bg_raised, 0.92),
             1.0,
@@ -344,16 +522,16 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
         )
     };
 
-    let primary_title = if !state.title.trim().is_empty() {
-        state.title.trim().to_owned()
-    } else if !state.app_id.trim().is_empty() {
-        state.app_id.trim().to_owned()
+    let primary_title = if !title.trim().is_empty() {
+        title.trim().to_owned()
+    } else if !app_id.trim().is_empty() {
+        app_id.trim().to_owned()
     } else {
         "Window".to_owned()
     };
-    let subtitle = state.app_id.trim();
+    let subtitle = app_id.trim();
 
-    let icon_tile = build_icon_badge(look, &state.app_id, &primary_title, state.selected);
+    let icon_tile = build_icon_badge(look, app_id, &primary_title, selected);
 
     let title_style = TextStyle {
         size: 13.0,
@@ -396,8 +574,8 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
         .child(icon_tile)
         .child(text_col);
 
-    if let Some(badge_text) = state.badge.as_deref() {
-        pill = pill.child(build_badge_pill(look, badge_text, state.selected));
+    if let Some(badge_text) = badge {
+        pill = pill.child(build_badge_pill(look, badge_text, selected));
     }
 
     pill
@@ -477,7 +655,7 @@ fn build_badge_pill(look: &KylverLook, label: &str, selected: bool) -> El {
         )
 }
 
-fn panel_translucent(base: Color, opacity: f32) -> Color {
+pub(crate) fn panel_translucent(base: Color, opacity: f32) -> Color {
     let a = if base.a.is_finite() {
         (base.a * opacity).clamp(0.0, 1.0)
     } else {

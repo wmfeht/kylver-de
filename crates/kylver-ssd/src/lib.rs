@@ -6,6 +6,7 @@
 pub mod animator;
 pub mod compiler;
 pub mod label;
+pub mod overview_filter;
 pub mod resolve;
 pub mod tab_strip;
 
@@ -25,6 +26,13 @@ pub use label::{
     CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, LABEL_WIDTH_BUCKET_PX, MAX_LABEL_HEIGHT,
     MAX_LABEL_WIDTH, MIN_LABEL_HEIGHT, MIN_LABEL_WIDTH, WindowLabelSpec, label_cache_key,
     normalize_label_height, quantize_label_width,
+};
+pub use overview_filter::{
+    CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_EMPTY_STATE_MAX_WIDTH,
+    OVERVIEW_EMPTY_STATE_MIN_WIDTH, OVERVIEW_FILTER_BAR_HEIGHT, OVERVIEW_FILTER_BAR_MAX_WIDTH,
+    OVERVIEW_FILTER_BAR_MIN_WIDTH, OVERVIEW_HUD_WIDTH_BUCKET_PX, OverviewEmptyStateSpec,
+    OverviewFilterBarSpec, overview_empty_state_cache_key, overview_filter_bar_cache_key,
+    quantize_empty_state_width, quantize_filter_bar_width,
 };
 pub use resolve::{
     BleedInsets, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
@@ -140,6 +148,34 @@ impl SsdEngine {
         self.sync_theme(tokens, theme_revision);
         self.label_compiler
             .compile(spec, &self.look, theme_revision)
+    }
+
+    /// Compiles the in-compositor overview live-filter bar pill into Rune GPU instances backed by
+    /// this engine's shared CPU-rasterized glyph [`Atlas`].
+    #[must_use]
+    pub fn compile_overview_filter_bar(
+        &mut self,
+        spec: &OverviewFilterBarSpec,
+        tokens: &SemanticTokens,
+        theme_revision: u64,
+    ) -> CompiledOverviewHud {
+        self.sync_theme(tokens, theme_revision);
+        self.label_compiler
+            .compile_overview_filter_bar(spec, &self.look, theme_revision)
+    }
+
+    /// Compiles the centered in-compositor overview empty-state pill into Rune GPU instances
+    /// backed by this engine's shared CPU-rasterized glyph [`Atlas`].
+    #[must_use]
+    pub fn compile_overview_empty_state(
+        &mut self,
+        spec: &OverviewEmptyStateSpec,
+        tokens: &SemanticTokens,
+        theme_revision: u64,
+    ) -> CompiledOverviewHud {
+        self.sync_theme(tokens, theme_revision);
+        self.label_compiler
+            .compile_overview_empty_state(spec, &self.look, theme_revision)
     }
 
     /// Returns a shared reference to the engine's CPU-rasterized Rune glyph and SVG icon [`Atlas`]
@@ -910,5 +946,309 @@ mod tests {
                 .expect("rev2")
                 .cache_key
         );
+    }
+
+    #[test]
+    fn overview_filter_bar_compiles_buckets_width_tints_zero_matches_and_shares_atlas() {
+        let tokens = SemanticTokens::dark_default();
+        let look = KylverLook::from_tokens(&tokens);
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        let atlas_ptr_before = std::ptr::from_ref(engine.glyph_atlas());
+        assert_eq!(engine.glyph_atlas().rasterized(), 0);
+
+        let base_spec = OverviewFilterBarSpec {
+            query: "fire".to_owned(),
+            matched_count: 2,
+            total_count: 7,
+            workspace: 1,
+            max_width: 405, // quantizes to 400
+        };
+
+        let first = engine.compile_overview_filter_bar(&base_spec, &tokens, 1);
+        assert!(
+            !first.instances.is_empty(),
+            "filter bar must emit Rune instances"
+        );
+        assert_eq!(first.width, 400);
+        assert_eq!(first.width, quantize_filter_bar_width(405));
+        assert_eq!(first.height, OVERVIEW_FILTER_BAR_HEIGHT);
+        assert_eq!(
+            first.cache_key,
+            overview_filter_bar_cache_key(&base_spec, 1)
+        );
+        assert_eq!(
+            std::ptr::from_ref(engine.glyph_atlas()),
+            atlas_ptr_before,
+            "filter bar must share the single SsdEngine glyph atlas"
+        );
+        let rasterized_after_filter = engine.glyph_atlas().rasterized();
+        assert!(
+            rasterized_after_filter > 0 && !engine.glyph_atlas().data.is_empty(),
+            "filter bar compilation must rasterize icon and text glyphs into the shared atlas"
+        );
+
+        // Minor width jitter inside the same 16px bucket hits cache cleanly.
+        let mut jittered = base_spec.clone();
+        jittered.max_width = 415; // still quantizes to 400
+        let second = engine.compile_overview_filter_bar(&jittered, &tokens, 1);
+        assert_eq!(second.width, first.width);
+        assert_eq!(second.cache_key, first.cache_key);
+        assert_eq!(second.instances.len(), first.instances.len());
+        assert_eq!(engine.label_compiler.hud_cache_len(), 1);
+
+        // Zero matches tints the counter badge with `look.text_danger`.
+        let mut zero_match = base_spec.clone();
+        zero_match.matched_count = 0;
+        let zero_compiled = engine.compile_overview_filter_bar(&zero_match, &tokens, 1);
+        assert_ne!(zero_compiled.cache_key, first.cache_key);
+        let danger_rgba = look.text_danger.premul_srgb(1.0);
+        let has_danger_tint = |instances: &[rune::render::Instance]| {
+            instances.iter().any(|inst| {
+                (inst.fill[0] - danger_rgba[0]).abs() < 1e-3
+                    && (inst.fill[1] - danger_rgba[1]).abs() < 1e-3
+                    && (inst.fill[2] - danger_rgba[2]).abs() < 1e-3
+                    && (inst.fill[3] - danger_rgba[3]).abs() < 1e-3
+            })
+        };
+        assert!(
+            has_danger_tint(&zero_compiled.instances),
+            "0-match filter bar must tint match badge with text_danger"
+        );
+        assert!(
+            !has_danger_tint(&first.instances),
+            "non-zero match filter bar must not use danger tint"
+        );
+
+        // Query change, total_count change, workspace change, and theme revision bump all
+        // invalidate cache_key.
+        let mut other_query = base_spec.clone();
+        other_query.query = "firefox".to_owned();
+        assert_ne!(
+            engine
+                .compile_overview_filter_bar(&other_query, &tokens, 1)
+                .cache_key,
+            first.cache_key
+        );
+
+        let mut other_total = base_spec.clone();
+        other_total.total_count = 9;
+        assert_ne!(
+            engine
+                .compile_overview_filter_bar(&other_total, &tokens, 1)
+                .cache_key,
+            first.cache_key
+        );
+
+        let mut other_ws = base_spec.clone();
+        other_ws.workspace = 3;
+        assert_ne!(
+            engine
+                .compile_overview_filter_bar(&other_ws, &tokens, 1)
+                .cache_key,
+            first.cache_key
+        );
+
+        let rev2 = engine.compile_overview_filter_bar(&base_spec, &tokens, 2);
+        assert_ne!(rev2.cache_key, first.cache_key);
+
+        // Very long query truncates strictly inside the quantized pill bounds without overflowing
+        // the caret or counter badge.
+        let long_spec = OverviewFilterBarSpec {
+            query: "super-long-filter-query-that-must-truncate-cleanly-without-pushing-out-the-badge-0123456789"
+                .to_owned(),
+            matched_count: 1,
+            total_count: 42,
+            workspace: 1,
+            max_width: OVERVIEW_FILTER_BAR_MIN_WIDTH,
+        };
+        let long_compiled = engine.compile_overview_filter_bar(&long_spec, &tokens, 2);
+        assert_eq!(long_compiled.width, OVERVIEW_FILTER_BAR_MIN_WIDTH);
+        let max_x = long_compiled.width as f32 + 1.0;
+        let max_y = long_compiled.height as f32 + 1.0;
+        for inst in &long_compiled.instances {
+            let eff_right = if inst.clip[2] < 1e8 {
+                (inst.rect[0] + inst.rect[2]).min(inst.clip[2])
+            } else {
+                inst.rect[0] + inst.rect[2]
+            };
+            let eff_bottom = if inst.clip[3] < 1e8 {
+                (inst.rect[1] + inst.rect[3]).min(inst.clip[3])
+            } else {
+                inst.rect[1] + inst.rect[3]
+            };
+            assert!(
+                eff_right <= max_x && eff_bottom <= max_y,
+                "filter bar instance escaped pill bounds ({}x{}): rect={:?} clip={:?}",
+                long_compiled.width,
+                long_compiled.height,
+                inst.rect,
+                inst.clip
+            );
+        }
+
+        // Verify the 2px x 16px accent caret rect is emitted inside the filter bar.
+        let accent_rgba = look.text_accent.premul_srgb(1.0);
+        assert!(
+            first.instances.iter().any(|inst| {
+                inst.params[1] == KIND_RECT
+                    && (inst.rect[2] - 2.0).abs() < 0.25
+                    && (inst.rect[3] - 16.0).abs() < 0.25
+                    && (inst.fill[0] - accent_rgba[0]).abs() < 1e-3
+                    && (inst.fill[1] - accent_rgba[1]).abs() < 1e-3
+                    && (inst.fill[2] - accent_rgba[2]).abs() < 1e-3
+            }),
+            "filter bar must emit the 2px x 16px accent caret rect"
+        );
+
+        // Width clamp bounds.
+        assert_eq!(
+            quantize_filter_bar_width(100),
+            OVERVIEW_FILTER_BAR_MIN_WIDTH
+        );
+        assert_eq!(
+            quantize_filter_bar_width(999),
+            OVERVIEW_FILTER_BAR_MAX_WIDTH
+        );
+
+        // Bounded HUD cache eviction (> 32 distinct HUD entries).
+        for i in 0..40_u32 {
+            let _ = engine.compile_overview_filter_bar(
+                &OverviewFilterBarSpec {
+                    query: format!("q{i}"),
+                    matched_count: 1,
+                    total_count: 5,
+                    workspace: 1,
+                    max_width: 400,
+                },
+                &tokens,
+                2,
+            );
+            assert!(
+                engine.label_compiler.hud_cache_len() <= 32,
+                "HUD cache must stay bounded at <= 32 entries, got {}",
+                engine.label_compiler.hud_cache_len()
+            );
+        }
+    }
+
+    #[test]
+    fn overview_empty_state_handles_empty_workspace_vs_no_matches_bounds_and_shared_atlas() {
+        let tokens = SemanticTokens::dark_default();
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        // Compile a window label, a filter bar, and both empty-state modes on the same engine to
+        // verify all three rasterize into the single shared atlas.
+        let _label = engine.compile_window_label(
+            &WindowLabelSpec {
+                window_id: WindowId(1),
+                title: "Terminal".to_owned(),
+                app_id: "foot".to_owned(),
+                ..WindowLabelSpec::default()
+            },
+            &tokens,
+            1,
+        );
+        let atlas_after_label = engine.glyph_atlas().rasterized();
+        assert!(atlas_after_label > 0);
+
+        let empty_ws_spec = OverviewEmptyStateSpec {
+            query: String::new(),
+            workspace: 3,
+            max_width: 350, // quantizes to 344 (280 + 4 * 16)
+        };
+        let empty_ws = engine.compile_overview_empty_state(&empty_ws_spec, &tokens, 1);
+        assert!(!empty_ws.instances.is_empty());
+        assert_eq!(empty_ws.width, 344);
+        assert_eq!(empty_ws.width, quantize_empty_state_width(350));
+        assert_eq!(empty_ws.height, OVERVIEW_EMPTY_STATE_HEIGHT);
+        assert_eq!(
+            empty_ws.cache_key,
+            overview_empty_state_cache_key(&empty_ws_spec, 1)
+        );
+        assert!(
+            engine.glyph_atlas().rasterized() >= atlas_after_label,
+            "shared atlas rasterized count must advance monotonically"
+        );
+
+        // Non-empty query renders no-matches state with distinct cache key and geometry.
+        let no_match_spec = OverviewEmptyStateSpec {
+            query: "nonexistent-window-query-that-should-ellipsize-cleanly-inside-pill".to_owned(),
+            workspace: 3,
+            max_width: OVERVIEW_EMPTY_STATE_MIN_WIDTH,
+        };
+        let no_match = engine.compile_overview_empty_state(&no_match_spec, &tokens, 1);
+        assert!(!no_match.instances.is_empty());
+        assert_eq!(no_match.width, OVERVIEW_EMPTY_STATE_MIN_WIDTH);
+        assert_ne!(no_match.cache_key, empty_ws.cache_key);
+
+        let max_x = no_match.width as f32 + 1.0;
+        let max_y = no_match.height as f32 + 1.0;
+        for inst in &no_match.instances {
+            let eff_right = if inst.clip[2] < 1e8 {
+                (inst.rect[0] + inst.rect[2]).min(inst.clip[2])
+            } else {
+                inst.rect[0] + inst.rect[2]
+            };
+            let eff_bottom = if inst.clip[3] < 1e8 {
+                (inst.rect[1] + inst.rect[3]).min(inst.clip[3])
+            } else {
+                inst.rect[1] + inst.rect[3]
+            };
+            assert!(
+                eff_right <= max_x && eff_bottom <= max_y,
+                "empty-state instance escaped pill bounds ({}x{}): rect={:?} clip={:?}",
+                no_match.width,
+                no_match.height,
+                inst.rect,
+                inst.clip
+            );
+        }
+
+        // Cache hit on same bucket & invalidation on workspace / theme revision changes.
+        let mut same_bucket = empty_ws_spec.clone();
+        same_bucket.max_width = 359; // still quantizes to 344
+        assert_eq!(
+            engine
+                .compile_overview_empty_state(&same_bucket, &tokens, 1)
+                .cache_key,
+            empty_ws.cache_key
+        );
+
+        let mut other_ws = empty_ws_spec.clone();
+        other_ws.workspace = 4;
+        assert_ne!(
+            engine
+                .compile_overview_empty_state(&other_ws, &tokens, 1)
+                .cache_key,
+            empty_ws.cache_key
+        );
+
+        assert_ne!(
+            engine
+                .compile_overview_empty_state(&empty_ws_spec, &tokens, 2)
+                .cache_key,
+            empty_ws.cache_key
+        );
+
+        // Domain separation: filter bar and empty state keys never collide.
+        let filter_key = overview_filter_bar_cache_key(
+            &OverviewFilterBarSpec {
+                query: String::new(),
+                matched_count: 0,
+                total_count: 0,
+                workspace: 3,
+                max_width: 350,
+            },
+            1,
+        );
+        assert_ne!(filter_key, empty_ws.cache_key);
+
+        // Width clamp bounds.
+        assert_eq!(
+            quantize_empty_state_width(120),
+            OVERVIEW_EMPTY_STATE_MIN_WIDTH
+        );
+        assert!(quantize_empty_state_width(999) <= OVERVIEW_EMPTY_STATE_MAX_WIDTH);
     }
 }
