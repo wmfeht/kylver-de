@@ -1,0 +1,841 @@
+//! JSON-line Unix domain socket control protocol shared between `kylver`, `kylver-shell`, and
+//! `kylverctl`, plus zero-dependency systemd `sd_notify` readiness helpers.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const DEFAULT_SOCKET_NAME: &str = "kylver.sock";
+const SOCKET_ENV: &str = "KYLVER_SOCKET";
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Errors emitted by control IPC socket operations and framing.
+#[derive(Debug, Error)]
+pub enum IpcError {
+    /// Failed to create parent directories or bind the control socket.
+    #[error("failed to bind IPC socket at {path}: {source}")]
+    Bind {
+        /// Socket path that failed to bind.
+        path: PathBuf,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Failed to connect to a running `kylver` control socket.
+    #[error("kylver compositor is not reachable at {path}: {source}")]
+    Connect {
+        /// Socket path that could not be reached.
+        path: PathBuf,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Received an empty stream or a single JSON line exceeding the safety cap.
+    #[error("invalid IPC frame: {reason}")]
+    InvalidFrame {
+        /// Human-readable description of the framing error.
+        reason: &'static str,
+    },
+    /// Underlying socket I/O error.
+    #[error("IPC I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// JSON encoding or decoding error.
+    #[error("IPC JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Launcher actions relayed from `kylverctl` / compositor keybindings to `kylver-shell`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LauncherAction {
+    /// Toggle launcher visibility.
+    Toggle,
+    /// Show the launcher (optionally navigated to a specific route).
+    Show,
+    /// Close/hide the launcher.
+    Close,
+    /// Refresh launcher providers and indexed items.
+    Refresh,
+    /// Pin a launcher item by identifier.
+    Pin,
+    /// Unpin a launcher item by identifier.
+    Unpin,
+}
+
+impl LauncherAction {
+    /// Returns the wire string representation used in `kylver_shell_manager_v1.launcher_command`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggle",
+            Self::Show => "show",
+            Self::Close => "close",
+            Self::Refresh => "refresh",
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+        }
+    }
+}
+
+/// Status bar visibility actions relayed to `kylver-shell`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BarAction {
+    /// Show the status bar.
+    Show,
+    /// Hide the status bar.
+    Hide,
+    /// Toggle status bar visibility.
+    Toggle,
+}
+
+impl BarAction {
+    /// Returns the wire string representation used in `kylver_shell_manager_v1.bar_command`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Hide => "hide",
+            Self::Toggle => "toggle",
+        }
+    }
+}
+
+/// Theme inspection and live update subcommands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum ThemeCommand {
+    /// Return the active theme metadata and token summary.
+    Get,
+    /// Reload theme TOML files from disk and broadcast updates.
+    Reload,
+    /// Switch to a named theme preset.
+    Set {
+        /// Preset or theme name.
+        name: String,
+    },
+    /// Update the `0–200%` parametric roundness multiplier.
+    Roundness {
+        /// Parametric roundness percentage (`0..=200`).
+        percent: u16,
+    },
+}
+
+/// Control request sent over the `kylver` Unix domain socket (typically by `kylverctl`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum ControlRequest {
+    /// Health check.
+    Ping,
+    /// Query a structured [`CompositorSnapshot`].
+    Status,
+    /// Switch focus to a 1-based workspace identifier.
+    SwitchWorkspace {
+        /// 1-based workspace ID.
+        id: u32,
+    },
+    /// List all registered layout plugin IDs.
+    LayoutList,
+    /// Query the active workspace's layout plugin ID.
+    LayoutGet,
+    /// Set a named layout plugin on the active workspace.
+    LayoutSet {
+        /// Layout plugin ID (e.g. `"master"`, `"dwindle"`, `"scroll"`, `"floating"`).
+        id: String,
+    },
+    /// Cycle the active workspace to the next registered layout.
+    LayoutCycle,
+    /// List open top-level windows.
+    WindowList,
+    /// Focus a window by 64-bit compositor ID.
+    WindowFocus {
+        /// Stable compositor window ID.
+        id: u64,
+    },
+    /// Close a specific window ID, or the currently focused window when `id` is `None`.
+    WindowClose {
+        /// Optional window ID (`None` targets the focused window).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    /// Toggle floating mode on a specific window ID, or the focused window when `id` is `None`.
+    WindowToggleFloat {
+        /// Optional window ID (`None` targets the focused window).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    /// Dispatch a launcher command to `kylver-shell`.
+    Launcher {
+        /// Launcher action to execute.
+        action: LauncherAction,
+        /// Optional route path (used with [`LauncherAction::Show`] or [`LauncherAction::Toggle`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<String>,
+        /// Optional launcher item ID (used with [`LauncherAction::Pin`] / [`LauncherAction::Unpin`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+    },
+    /// Dispatch a status bar visibility command to `kylver-shell`.
+    Bar {
+        /// Bar visibility action.
+        action: BarAction,
+    },
+    /// Query or mutate the active theme.
+    Theme {
+        /// Theme operation.
+        command: ThemeCommand,
+    },
+    /// List shell panels registered by `kylver-shell`.
+    ShellList,
+    /// Show a shell panel by stable panel ID.
+    ShellShow {
+        /// Registered panel identifier.
+        id: String,
+    },
+    /// Hide a shell panel by stable panel ID.
+    ShellHide {
+        /// Registered panel identifier.
+        id: String,
+    },
+    /// Toggle a shell panel by stable panel ID.
+    ShellToggle {
+        /// Registered panel identifier.
+        id: String,
+    },
+    /// Relay a generic target/action command to `kylver-shell`.
+    ShellDispatch {
+        /// Target component or panel identifier.
+        target: String,
+        /// Action name to execute on `target`.
+        action: String,
+        /// Positional string arguments.
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// Ask `kylver-shell` to reload its configuration and extensions.
+    ShellReload,
+    /// Shut down the compositor session cleanly.
+    Quit,
+}
+
+/// Reply returned by the compositor control socket for a single [`ControlRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum ControlResponse {
+    /// Request succeeded.
+    Ok {
+        /// Optional short human-readable summary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Optional structured JSON payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
+    },
+    /// Request failed.
+    Err {
+        /// Human-readable error message.
+        message: String,
+    },
+}
+
+impl ControlResponse {
+    /// Creates an affirmative response with a short human-readable message.
+    #[must_use]
+    pub fn ok(message: impl Into<String>) -> Self {
+        Self::Ok {
+            message: Some(message.into()),
+            data: None,
+        }
+    }
+
+    /// Creates an affirmative response carrying structured JSON data.
+    #[must_use]
+    pub fn ok_data(message: impl Into<String>, data: serde_json::Value) -> Self {
+        Self::Ok {
+            message: Some(message.into()),
+            data: Some(data),
+        }
+    }
+
+    /// Creates an error response.
+    #[must_use]
+    pub fn err(message: impl Into<String>) -> Self {
+        Self::Err {
+            message: message.into(),
+        }
+    }
+
+    /// Returns `true` when this response is [`ControlResponse::Ok`].
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
+}
+
+/// Snapshot of a single workspace in [`CompositorSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    /// 1-based workspace identifier.
+    pub id: u32,
+    /// Human-readable workspace name.
+    #[serde(default)]
+    pub name: String,
+    /// Active layout plugin ID on this workspace.
+    #[serde(default)]
+    pub layout_id: String,
+    /// Number of windows currently placed on this workspace.
+    #[serde(default)]
+    pub window_count: usize,
+    /// Whether this workspace is currently active.
+    #[serde(default)]
+    pub active: bool,
+    /// Whether any window on this workspace is marked urgent.
+    #[serde(default)]
+    pub urgent: bool,
+}
+
+/// Summary of an open top-level window in [`CompositorSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    /// Stable compositor window identifier.
+    pub id: u64,
+    /// Application identifier (`app_id` or X11 class).
+    #[serde(default)]
+    pub app_id: String,
+    /// Window title.
+    #[serde(default)]
+    pub title: String,
+    /// Workspace identifier containing this window.
+    pub workspace_id: u32,
+    /// Whether this window currently holds focus.
+    #[serde(default)]
+    pub focused: bool,
+    /// Whether this window is floating rather than tiled.
+    #[serde(default)]
+    pub floating: bool,
+    /// Whether this window is currently fullscreen.
+    #[serde(default)]
+    pub fullscreen: bool,
+}
+
+/// Summary of a connected display output in [`CompositorSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSummary {
+    /// Wayland output connector name (e.g. `"DP-1"`).
+    pub name: String,
+    /// Logical width in pixels.
+    pub width: u32,
+    /// Logical height in pixels.
+    pub height: u32,
+    /// Refresh rate in millihertz (e.g. `120_000` for 120 Hz).
+    #[serde(default)]
+    pub refresh_mhz: u32,
+    /// Fractional scale numerator in 1/120th units (`120` = 1.0x).
+    #[serde(default = "default_scale_120")]
+    pub scale_120: u32,
+    /// Whether this output currently holds pointer/workspace focus.
+    #[serde(default)]
+    pub focused: bool,
+}
+
+/// Summary of a registered `kylver_shell_panel_v1` surface in [`CompositorSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelSummary {
+    /// Stable shell panel identifier (e.g. `"bar:DP-1"`, `"launcher"`).
+    pub panel_id: String,
+    /// Panel role name (`"bar"`, `"launcher"`, `"panel"`, `"modal"`, `"hud"`, `"notification"`).
+    pub role: String,
+    /// Panel Z-order layer name (`"background"`, `"bottom"`, `"bar"`, `"top"`, `"overlay"`).
+    pub layer: String,
+    /// Target output connector name, if pinned to a specific output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    /// Whether the panel is currently visible.
+    #[serde(default)]
+    pub visible: bool,
+    /// Logical width in pixels.
+    #[serde(default)]
+    pub width: u32,
+    /// Logical height in pixels.
+    #[serde(default)]
+    pub height: u32,
+}
+
+/// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
+/// `kylverctl status`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositorSnapshot {
+    /// Active Wayland display socket name (e.g. `"wayland-1"`).
+    #[serde(default)]
+    pub wayland_display: String,
+    /// Currently active 1-based workspace ID.
+    #[serde(default)]
+    pub active_workspace: u32,
+    /// Active layout plugin ID on the active workspace.
+    #[serde(default)]
+    pub active_layout: String,
+    /// Available layout plugin IDs registered in the compositor.
+    #[serde(default)]
+    pub available_layouts: Vec<String>,
+    /// Focused window ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_window_id: Option<u64>,
+    /// Whether the trusted out-of-process `kylver-shell` client is connected.
+    #[serde(default)]
+    pub shell_connected: bool,
+    /// Active theme name.
+    #[serde(default)]
+    pub theme_name: String,
+    /// Active parametric roundness percentage (`0..=200`).
+    #[serde(default = "default_roundness_percent")]
+    pub roundness_percent: u16,
+    /// Known workspaces.
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceSnapshot>,
+    /// Open top-level windows.
+    #[serde(default)]
+    pub windows: Vec<WindowSummary>,
+    /// Connected outputs.
+    #[serde(default)]
+    pub outputs: Vec<OutputSummary>,
+    /// Registered shell panels.
+    #[serde(default)]
+    pub panels: Vec<PanelSummary>,
+}
+
+const fn default_scale_120() -> u32 {
+    120
+}
+
+const fn default_roundness_percent() -> u16 {
+    100
+}
+
+/// Computes the compositor control socket path for an optional runtime directory and
+/// `WAYLAND_DISPLAY` name.
+///
+/// When `wayland_display` is `Some(non_empty)`, the filename is `kylver-<display>.sock`
+/// (with path separators normalized to `_`); otherwise it falls back to `kylver.sock`.
+/// When `runtime_dir` is `None` or empty, `/tmp` is used.
+#[must_use]
+pub fn socket_path_for_display(
+    runtime_dir: Option<&Path>,
+    wayland_display: Option<&str>,
+) -> PathBuf {
+    let base = runtime_dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), Path::to_path_buf);
+
+    let file_name = match wayland_display.filter(|disp| !disp.is_empty()) {
+        Some(disp) => {
+            let safe_disp = disp.replace('/', "_");
+            format!("kylver-{safe_disp}.sock")
+        }
+        None => DEFAULT_SOCKET_NAME.to_owned(),
+    };
+    base.join(file_name)
+}
+
+/// Resolves the default `kylver` control socket path, honoring `KYLVER_SOCKET` first and then
+/// `$XDG_RUNTIME_DIR/kylver-<WAYLAND_DISPLAY>.sock`.
+#[must_use]
+pub fn default_socket_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os(SOCKET_ENV).filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let wayland_display = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|v| !v.is_empty());
+    socket_path_for_display(runtime_dir.as_deref(), wayland_display.as_deref())
+}
+
+/// Binds a Unix domain socket listener, cleaning up stale unowned sockets first while refusing
+/// to clobber an active listener.
+///
+/// # Errors
+/// Returns [`IpcError::Bind`] if parent directories cannot be created, another live daemon owns
+/// the socket, or binding fails.
+pub fn bind_listener(path: &Path) -> Result<UnixListener, IpcError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| IpcError::Bind {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            return Err(IpcError::Bind {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "another kylver instance is already listening on this socket",
+                ),
+            });
+        }
+        let _ = fs::remove_file(path);
+    }
+    UnixListener::bind(path).map_err(|source| IpcError::Bind {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Sends a single [`ControlRequest`] to `path` and awaits its [`ControlResponse`].
+///
+/// # Errors
+/// Returns an [`IpcError`] if connecting, writing, reading, or JSON decoding fails.
+pub fn send_request(path: &Path, request: &ControlRequest) -> Result<ControlResponse, IpcError> {
+    let mut stream = UnixStream::connect(path).map_err(|source| IpcError::Connect {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+
+    let mut payload = serde_json::to_string(request)?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+
+    let line = read_bounded_line(&stream)?;
+    Ok(serde_json::from_str(line.trim())?)
+}
+
+/// Reads a single JSON-line [`ControlRequest`] from an accepted client stream.
+///
+/// # Errors
+/// Returns an [`IpcError`] if reading, line bounds validation, or JSON decoding fails.
+pub fn read_request(stream: &UnixStream) -> Result<ControlRequest, IpcError> {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let line = read_bounded_line(stream)?;
+    Ok(serde_json::from_str(line.trim())?)
+}
+
+/// Writes a single JSON-line [`ControlResponse`] to a client stream.
+///
+/// # Errors
+/// Returns an [`IpcError`] if JSON encoding or writing fails.
+pub fn write_response(stream: &mut UnixStream, response: &ControlResponse) -> Result<(), IpcError> {
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let mut payload = serde_json::to_string(response)?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Notifies systemd (`NOTIFY_SOCKET`) that the daemon is ready.
+pub fn sd_notify_ready(status: &str) {
+    let msg = format!("READY=1\nSTATUS={status}");
+    sd_notify(&msg);
+}
+
+/// Notifies systemd (`NOTIFY_SOCKET`) that the daemon is shutting down.
+pub fn sd_notify_stopping() {
+    sd_notify("STOPPING=1");
+}
+
+fn read_bounded_line(stream: &UnixStream) -> Result<String, IpcError> {
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES + 1));
+    let read_bytes = reader.read_line(&mut line)?;
+    if read_bytes == 0 {
+        return Err(IpcError::InvalidFrame {
+            reason: "unexpected EOF before receiving JSON line",
+        });
+    }
+    if (read_bytes as u64) > MAX_IPC_LINE_BYTES {
+        return Err(IpcError::InvalidFrame {
+            reason: "JSON line exceeded maximum frame size",
+        });
+    }
+    Ok(line)
+}
+
+fn sd_notify(payload: &str) {
+    let Some(raw) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    sd_notify_to(&raw, payload);
+}
+
+fn sd_notify_to(target: &std::ffi::OsStr, payload: &str) {
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return;
+    };
+    if let Some(abstract_name) = target.to_str().and_then(|s| s.strip_prefix('@')) {
+        if let Ok(addr) = SocketAddr::from_abstract_name(abstract_name.as_bytes()) {
+            let _ = sock.send_to_addr(payload.as_bytes(), &addr);
+        }
+        return;
+    }
+    let _ = sock.send_to(payload.as_bytes(), PathBuf::from(target));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn socket_path_for_display_formats_cleanly() {
+        let dir = Path::new("/run/user/1000");
+        assert_eq!(
+            socket_path_for_display(Some(dir), Some("wayland-1")),
+            PathBuf::from("/run/user/1000/kylver-wayland-1.sock")
+        );
+        assert_eq!(
+            socket_path_for_display(Some(dir), None),
+            PathBuf::from("/run/user/1000/kylver.sock")
+        );
+        assert_eq!(
+            socket_path_for_display(Some(dir), Some("")),
+            PathBuf::from("/run/user/1000/kylver.sock")
+        );
+        assert_eq!(
+            socket_path_for_display(None, Some("wayland-0")),
+            PathBuf::from("/tmp/kylver-wayland-0.sock")
+        );
+        assert_eq!(
+            socket_path_for_display(Some(dir), Some("nested/wayland-2")),
+            PathBuf::from("/run/user/1000/kylver-nested_wayland-2.sock")
+        );
+    }
+
+    #[test]
+    fn control_request_and_response_serde_round_trip() {
+        let requests = vec![
+            ControlRequest::Ping,
+            ControlRequest::Status,
+            ControlRequest::SwitchWorkspace { id: 3 },
+            ControlRequest::LayoutList,
+            ControlRequest::LayoutGet,
+            ControlRequest::LayoutSet {
+                id: "dwindle".to_owned(),
+            },
+            ControlRequest::LayoutCycle,
+            ControlRequest::WindowList,
+            ControlRequest::WindowFocus { id: 42 },
+            ControlRequest::WindowClose { id: None },
+            ControlRequest::WindowClose { id: Some(99) },
+            ControlRequest::WindowToggleFloat { id: None },
+            ControlRequest::WindowToggleFloat { id: Some(7) },
+            ControlRequest::Launcher {
+                action: LauncherAction::Show,
+                route: Some("apps".to_owned()),
+                item_id: None,
+            },
+            ControlRequest::Launcher {
+                action: LauncherAction::Pin,
+                route: None,
+                item_id: Some("org.mozilla.firefox".to_owned()),
+            },
+            ControlRequest::Bar {
+                action: BarAction::Toggle,
+            },
+            ControlRequest::Theme {
+                command: ThemeCommand::Get,
+            },
+            ControlRequest::Theme {
+                command: ThemeCommand::Reload,
+            },
+            ControlRequest::Theme {
+                command: ThemeCommand::Set {
+                    name: "nord".to_owned(),
+                },
+            },
+            ControlRequest::Theme {
+                command: ThemeCommand::Roundness { percent: 150 },
+            },
+            ControlRequest::ShellList,
+            ControlRequest::ShellShow {
+                id: "bar:DP-1".to_owned(),
+            },
+            ControlRequest::ShellHide {
+                id: "bar:DP-1".to_owned(),
+            },
+            ControlRequest::ShellToggle {
+                id: "launcher".to_owned(),
+            },
+            ControlRequest::ShellDispatch {
+                target: "launcher".to_owned(),
+                action: "toggle".to_owned(),
+                args: vec!["apps".to_owned()],
+            },
+            ControlRequest::ShellReload,
+            ControlRequest::Quit,
+        ];
+
+        for req in requests {
+            let encoded = serde_json::to_string(&req).expect("serialize request");
+            let decoded: ControlRequest =
+                serde_json::from_str(&encoded).expect("deserialize request");
+            assert_eq!(decoded, req);
+        }
+
+        let responses = vec![
+            ControlResponse::ok("pong"),
+            ControlResponse::ok_data("status", json!({ "active_workspace": 2 })),
+            ControlResponse::err("unknown layout"),
+        ];
+
+        for resp in responses {
+            let encoded = serde_json::to_string(&resp).expect("serialize response");
+            let decoded: ControlResponse =
+                serde_json::from_str(&encoded).expect("deserialize response");
+            assert_eq!(decoded, resp);
+        }
+    }
+
+    #[test]
+    fn compositor_snapshot_serde_round_trip() {
+        let snapshot = CompositorSnapshot {
+            wayland_display: "wayland-1".to_owned(),
+            active_workspace: 2,
+            active_layout: "master".to_owned(),
+            available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
+            focused_window_id: Some(1001),
+            shell_connected: true,
+            theme_name: "kylver-dark".to_owned(),
+            roundness_percent: 120,
+            workspaces: vec![WorkspaceSnapshot {
+                id: 2,
+                name: "2".to_owned(),
+                layout_id: "master".to_owned(),
+                window_count: 1,
+                active: true,
+                urgent: false,
+            }],
+            windows: vec![WindowSummary {
+                id: 1001,
+                app_id: "foot".to_owned(),
+                title: "Terminal".to_owned(),
+                workspace_id: 2,
+                focused: true,
+                floating: false,
+                fullscreen: false,
+            }],
+            outputs: vec![OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 240_000,
+                scale_120: 120,
+                focused: true,
+            }],
+            panels: vec![PanelSummary {
+                panel_id: "bar:DP-1".to_owned(),
+                role: "bar".to_owned(),
+                layer: "bar".to_owned(),
+                output_name: Some("DP-1".to_owned()),
+                visible: true,
+                width: 2560,
+                height: 30,
+            }],
+        };
+
+        let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        let parsed: CompositorSnapshot =
+            serde_json::from_str(&json_str).expect("deserialize snapshot");
+        assert_eq!(parsed, snapshot);
+    }
+
+    #[test]
+    fn unix_socket_round_trip_and_stale_socket_cleanup() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let sock_path = temp.path().join("nested").join("kylver-test.sock");
+
+        // Plant a stale regular file at the socket path and ensure bind_listener replaces it.
+        fs::create_dir_all(sock_path.parent().expect("parent")).expect("create parent");
+        fs::write(&sock_path, b"stale").expect("write stale file");
+
+        let listener = bind_listener(&sock_path).expect("bind after stale cleanup");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let req = read_request(&stream).expect("read request");
+            assert_eq!(req, ControlRequest::SwitchWorkspace { id: 4 });
+            write_response(&mut stream, &ControlResponse::ok("switched")).expect("write response");
+        });
+
+        let resp = send_request(&sock_path, &ControlRequest::SwitchWorkspace { id: 4 })
+            .expect("send request");
+        assert_eq!(resp, ControlResponse::ok("switched"));
+        assert!(resp.is_ok());
+
+        server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn bind_listener_refuses_to_clobber_active_socket() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let sock_path = temp.path().join("active.sock");
+        let _active = bind_listener(&sock_path).expect("bind active listener");
+
+        assert!(matches!(
+            bind_listener(&sock_path),
+            Err(IpcError::Bind { source, .. }) if source.kind() == std::io::ErrorKind::AddrInUse
+        ));
+    }
+
+    #[test]
+    fn action_as_str_matches_wire_names() {
+        assert_eq!(LauncherAction::Toggle.as_str(), "toggle");
+        assert_eq!(LauncherAction::Show.as_str(), "show");
+        assert_eq!(LauncherAction::Close.as_str(), "close");
+        assert_eq!(LauncherAction::Refresh.as_str(), "refresh");
+        assert_eq!(LauncherAction::Pin.as_str(), "pin");
+        assert_eq!(LauncherAction::Unpin.as_str(), "unpin");
+        assert_eq!(BarAction::Show.as_str(), "show");
+        assert_eq!(BarAction::Hide.as_str(), "hide");
+        assert_eq!(BarAction::Toggle.as_str(), "toggle");
+    }
+
+    #[test]
+    fn ipc_error_paths_cover_missing_socket_and_eof() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = temp.path().join("does-not-exist.sock");
+        assert!(matches!(
+            send_request(&missing, &ControlRequest::Ping),
+            Err(IpcError::Connect { .. })
+        ));
+
+        let (client, server) = UnixStream::pair().expect("unix stream pair");
+        drop(client);
+        assert!(matches!(
+            read_request(&server),
+            Err(IpcError::InvalidFrame { .. })
+        ));
+    }
+
+    #[test]
+    fn sd_notify_delivers_datagram_to_socket_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let notify_path = temp.path().join("notify.sock");
+        let receiver = UnixDatagram::bind(&notify_path).expect("bind notify datagram");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set read timeout");
+
+        sd_notify_to(notify_path.as_os_str(), "READY=1\nSTATUS=kylver ready");
+
+        let mut buf = [0_u8; 64];
+        let n = receiver.recv(&mut buf).expect("recv notify datagram");
+        assert_eq!(&buf[..n], b"READY=1\nSTATUS=kylver ready");
+    }
+}

@@ -1,0 +1,298 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="kylver_shell_v1">
+  <copyright>
+    Copyright (c) 2026 kylver-de contributors.
+    Licensed under the MIT License.
+  </copyright>
+
+  <description summary="private Wayland protocol for out-of-process Kylver shell panels">
+    This protocol defines the privileged boundary between the Kylver compositor
+    and its GPU-free out-of-process desktop shell (`kylver-shell`).
+
+    Shell surfaces render CPU-side Rune instance lists and incremental R8 glyph
+    atlas updates into double-buffered Linux memfd rings attached via this
+    protocol, while reusing native Wayland seat input (`wl_seat`), outputs
+    (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
+  </description>
+
+  <interface name="kylver_shell_manager_v1" version="1">
+    <description summary="privileged manager global for Kylver shell panels and control">
+      Bound exclusively by the trusted `kylver-shell` process to register shell
+      panels, issue compositor workspace/layout/window actions, receive live
+      compositor state and theme updates, and answer relayed control commands.
+    </description>
+
+    <enum name="panel_role">
+      <description summary="semantic role of a shell panel">
+        Identifies the desktop chrome role of a shell surface.
+      </description>
+      <entry name="bar" value="0" summary="edge-docked status bar"/>
+      <entry name="launcher" value="1" summary="centered start menu or application launcher"/>
+      <entry name="panel" value="2" summary="anchored popup or quick-settings panel"/>
+      <entry name="modal" value="3" summary="centered modal dialog or picker"/>
+      <entry name="hud" value="4" summary="non-interactive on-screen display or HUD"/>
+      <entry name="notification" value="5" summary="notification toast overlay"/>
+    </enum>
+
+    <enum name="panel_layer">
+      <description summary="compositor Z-ordering layer for a shell panel">
+        Controls where a panel is composited relative to client windows.
+      </description>
+      <entry name="background" value="0" summary="wallpaper and desktop background layer"/>
+      <entry name="bottom" value="1" summary="below regular client windows"/>
+      <entry name="bar" value="2" summary="docked status bar layer above tiled windows"/>
+      <entry name="top" value="3" summary="above regular windows and bar"/>
+      <entry name="overlay" value="4" summary="topmost overlay layer above fullscreen windows"/>
+    </enum>
+
+    <enum name="edge">
+      <description summary="output edge for exclusive zone reservation">
+        Indicates which edge of the output reserves space away from tiled windows.
+      </description>
+      <entry name="none" value="0" summary="no edge reservation"/>
+      <entry name="top" value="1" summary="top edge of the output"/>
+      <entry name="bottom" value="2" summary="bottom edge of the output"/>
+      <entry name="left" value="3" summary="left edge of the output"/>
+      <entry name="right" value="4" summary="right edge of the output"/>
+    </enum>
+
+    <enum name="keyboard_interactivity">
+      <description summary="keyboard focus policy for a shell panel">
+        Controls whether and how a shell panel accepts compositor keyboard focus.
+      </description>
+      <entry name="none" value="0" summary="panel never takes keyboard focus"/>
+      <entry name="on_demand" value="1" summary="panel takes keyboard focus when clicked or focused"/>
+      <entry name="exclusive" value="2" summary="panel holds exclusive keyboard grab while visible"/>
+    </enum>
+
+    <request name="create_panel">
+      <description summary="create a managed shell panel bound to a wl_surface">
+        Associates a `wl_surface` with a `kylver_shell_panel_v1` object on an
+        optional target output, specifying its semantic role, compositor layer,
+        and stable panel identifier.
+      </description>
+      <arg name="id" type="new_id" interface="kylver_shell_panel_v1" summary="new panel object"/>
+      <arg name="surface" type="object" interface="wl_surface" summary="Wayland surface for input and identity"/>
+      <arg name="output" type="object" interface="wl_output" allow-null="true" summary="target output, or null for the active output"/>
+      <arg name="role" type="uint" enum="panel_role" summary="semantic panel role"/>
+      <arg name="layer" type="uint" enum="panel_layer" summary="compositor Z-order layer"/>
+      <arg name="panel_id" type="string" summary="stable shell panel identifier"/>
+    </request>
+
+    <request name="switch_workspace">
+      <description summary="activate a workspace by 1-based identifier">
+        Requests the compositor to switch focus to the specified workspace.
+      </description>
+      <arg name="workspace_id" type="uint" summary="1-based target workspace identifier"/>
+    </request>
+
+    <request name="cycle_layout">
+      <description summary="cycle the active workspace layout">
+        Advances the active workspace to the next registered layout plugin.
+      </description>
+    </request>
+
+    <request name="set_layout">
+      <description summary="select a specific layout on the active workspace">
+        Activates a named layout plugin on the current workspace.
+      </description>
+      <arg name="layout_id" type="string" summary="registered layout plugin identifier"/>
+    </request>
+
+    <request name="focus_window">
+      <description summary="focus a compositor window by 64-bit identifier">
+        Brings the window identified by `(window_id_lo, window_id_hi)` into focus.
+      </description>
+      <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
+      <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
+    </request>
+
+    <request name="close_window">
+      <description summary="request closure of a compositor window by 64-bit identifier">
+        Sends a close request to the window identified by `(window_id_lo, window_id_hi)`.
+      </description>
+      <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
+      <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
+    </request>
+
+    <request name="toggle_float">
+      <description summary="toggle floating mode on a compositor window by 64-bit identifier">
+        Toggles the floating state of the window identified by `(window_id_lo, window_id_hi)`.
+      </description>
+      <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
+      <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
+    </request>
+
+    <request name="reload_theme">
+      <description summary="trigger a theme reload in the compositor">
+        Requests the compositor to reload theme files and broadcast updated tokens.
+      </description>
+    </request>
+
+    <request name="shell_reply">
+      <description summary="reply to a relayed shell_command event">
+        Completes an in-flight `shell_command` identified by `seq`.
+      </description>
+      <arg name="seq" type="uint" summary="sequence number from the originating shell_command"/>
+      <arg name="ok" type="uint" summary="non-zero on success, zero on error"/>
+      <arg name="json_payload" type="string" summary="JSON-encoded response payload or error message"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the shell manager binding">
+        Releases the client's binding to `kylver_shell_manager_v1`. Existing
+        panels should be destroyed separately.
+      </description>
+    </request>
+
+    <event name="state_snapshot">
+      <description summary="push updated compositor state snapshot to the shell">
+        Delivers a JSON-encoded `CompositorSnapshot` whenever workspace, layout,
+        window, or output state changes.
+      </description>
+      <arg name="json_payload" type="string" summary="JSON-encoded CompositorSnapshot"/>
+    </event>
+
+    <event name="theme_changed">
+      <description summary="push updated theme configuration to the shell">
+        Delivers the active TOML theme payload when themes are loaded or reloaded.
+      </description>
+      <arg name="toml_payload" type="string" summary="serialized TOML theme payload"/>
+    </event>
+
+    <event name="launcher_command">
+      <description summary="dispatch a launcher control command to the shell">
+        Relays a launcher action (for example from a compositor keybind or `kylverctl`).
+      </description>
+      <arg name="action" type="string" summary="launcher action name"/>
+      <arg name="route" type="string" summary="optional route or item argument, empty if none"/>
+    </event>
+
+    <event name="bar_command">
+      <description summary="dispatch a status bar control command to the shell">
+        Relays a bar visibility action (`show`, `hide`, `toggle`).
+      </description>
+      <arg name="action" type="string" summary="bar action name"/>
+    </event>
+
+    <event name="shell_command">
+      <description summary="dispatch a generic shell IPC command expecting a shell_reply">
+        Relays a `kylverctl shell` command with a sequence number that the shell
+        must acknowledge using `shell_reply`.
+      </description>
+      <arg name="seq" type="uint" summary="monotonically increasing correlation sequence"/>
+      <arg name="target" type="string" summary="target component or panel identifier"/>
+      <arg name="action" type="string" summary="action to execute on the target"/>
+      <arg name="args_json" type="string" summary="JSON-encoded argument array or object"/>
+    </event>
+
+    <event name="gpu_reset">
+      <description summary="notify the shell that compositor GPU resources were reset">
+        Instructs the shell to invalidate cached atlas state and upload full
+        glyph atlas rows on the next committed frame for every visible panel.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="kylver_shell_panel_v1" version="1">
+    <description summary="out-of-process Rune shell panel surface">
+      Represents a single shell surface backed by a double-buffered `memfd` ring
+      carrying Rune draw instances and incremental R8 glyph atlas rows.
+    </description>
+
+    <request name="attach_ring">
+      <description summary="attach or replace the double-buffered memfd ring for this panel">
+        Registers a Linux `memfd` backing store containing the ring header and
+        per-slot instance and R8 glyph atlas buffers.
+      </description>
+      <arg name="memfd" type="fd" summary="memfd file descriptor passed over SCM_RIGHTS"/>
+      <arg name="byte_size" type="uint" summary="total byte length of the ring backing store"/>
+    </request>
+
+    <request name="set_geometry">
+      <description summary="set logical panel position and size on its output">
+        Updates the logical output-local bounding rectangle of the panel.
+      </description>
+      <arg name="x" type="int" summary="logical X offset relative to the output"/>
+      <arg name="y" type="int" summary="logical Y offset relative to the output"/>
+      <arg name="width" type="uint" summary="logical width in pixels"/>
+      <arg name="height" type="uint" summary="logical height in pixels"/>
+    </request>
+
+    <request name="set_exclusive_zone">
+      <description summary="reserve an exclusive inset along an output edge">
+        Informs the compositor to exclude tiled windows from the specified edge
+        strip (for example, a docked status bar).
+      </description>
+      <arg name="edge" type="uint" enum="kylver_shell_manager_v1.edge" summary="reserved output edge"/>
+      <arg name="size" type="int" summary="exclusive zone thickness in logical pixels"/>
+    </request>
+
+    <request name="set_keyboard_interactivity">
+      <description summary="configure keyboard focus behavior for this panel">
+        Sets whether this panel refuses keyboard focus, takes focus on demand,
+        or holds an exclusive keyboard grab while visible.
+      </description>
+      <arg name="mode" type="uint" enum="kylver_shell_manager_v1.keyboard_interactivity" summary="keyboard interactivity mode"/>
+    </request>
+
+    <request name="set_visible">
+      <description summary="show or hide this panel">
+        Controls whether the panel is composited and eligible for input focus.
+      </description>
+      <arg name="visible" type="uint" summary="non-zero to show, zero to hide"/>
+    </request>
+
+    <request name="commit_frame">
+      <description summary="commit a rendered Rune frame from the attached memfd ring">
+        Publishes a populated ring slot containing `instance_count` 128-byte
+        Rune instances and optional dirty R8 glyph atlas rows, along with
+        frosted-glass metadata and animation pacing hint.
+      </description>
+      <arg name="slot_idx" type="uint" summary="ring slot index populated for this frame"/>
+      <arg name="frame_seq" type="uint" summary="monotonic frame sequence number"/>
+      <arg name="instance_count" type="uint" summary="number of 128-byte Rune instances in the slot"/>
+      <arg name="atlas_dirty_y_start" type="uint" summary="first dirty R8 glyph atlas row (inclusive)"/>
+      <arg name="atlas_dirty_y_end" type="uint" summary="last dirty R8 glyph atlas row (exclusive)"/>
+      <arg name="atlas_width" type="uint" summary="glyph atlas width in texels"/>
+      <arg name="atlas_height" type="uint" summary="glyph atlas height in texels"/>
+      <arg name="glass_blur_px" type="uint" summary="frosted-glass blur radius in logical pixels"/>
+      <arg name="glass_opacity_u8" type="uint" summary="surface opacity in 0..=255"/>
+      <arg name="wants_next_frame" type="uint" summary="non-zero if another animation frame is requested"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this shell panel">
+        Unmaps the panel, releases exclusive zones and grabs, and frees the
+        attached `memfd` ring reference in the compositor.
+      </description>
+    </request>
+
+    <event name="configure">
+      <description summary="deliver target output geometry and scale to the panel">
+        Notifies the panel of its assigned output dimensions, fractional scale
+        factor (in 1/120th units), and output connector name.
+      </description>
+      <arg name="width" type="uint" summary="output logical width in pixels"/>
+      <arg name="height" type="uint" summary="output logical height in pixels"/>
+      <arg name="scale_120" type="uint" summary="fractional scale numerator in 1/120th units"/>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+    </event>
+
+    <event name="frame_done">
+      <description summary="acknowledge completion of a committed panel frame">
+        Signals that the compositor has consumed `slot_idx` for `frame_seq` and
+        the shell may reuse the slot and pace its next animation frame.
+      </description>
+      <arg name="slot_idx" type="uint" summary="ring slot index that was consumed"/>
+      <arg name="frame_seq" type="uint" summary="frame sequence number that was consumed"/>
+    </event>
+
+    <event name="closed">
+      <description summary="notify the shell that the compositor closed this panel">
+        Sent when the backing output is removed or the compositor tears down
+        the panel; the client should destroy the panel object in response.
+      </description>
+    </event>
+  </interface>
+</protocol>
