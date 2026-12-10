@@ -82,7 +82,7 @@ pub enum Command {
         command: LayoutSubcommand,
     },
 
-    /// Open, close, or toggle the global horizontal window overview.
+    /// Open, close, toggle, or filter the global horizontal window overview.
     Overview {
         /// Overview action to run.
         #[command(subcommand)]
@@ -305,16 +305,26 @@ pub enum OverviewSubcommand {
         #[arg(long, default_value_t = false)]
         cancel: bool,
     },
+
+    /// Replace the active overview snippet filter query (omit or pass `""` to clear).
+    Filter {
+        /// Snippet filter query string (empty string clears the filter).
+        #[arg(value_name = "QUERY", default_value = "")]
+        query: String,
+    },
 }
 
 impl OverviewSubcommand {
     /// Converts this overview subcommand into a [`ControlRequest`].
     #[must_use]
-    pub const fn to_request(&self) -> ControlRequest {
+    pub fn to_request(&self) -> ControlRequest {
         let action = match self {
             Self::Toggle => OverviewAction::Toggle,
             Self::Open => OverviewAction::Open,
             Self::Close { cancel } => OverviewAction::Close { confirm: !*cancel },
+            Self::Filter { query } => OverviewAction::SetFilter {
+                query: query.clone(),
+            },
         };
         ControlRequest::Overview { action }
     }
@@ -1324,6 +1334,36 @@ mod tests {
                 .to_request(),
             ControlRequest::Overview {
                 action: OverviewAction::Close { confirm: false },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "filter", "firefox"])
+                .expect("overview filter firefox")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "filter", ""])
+                .expect("overview filter empty")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: String::new(),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "filter"])
+                .expect("overview filter omitted")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: String::new(),
+                },
             }
         );
     }

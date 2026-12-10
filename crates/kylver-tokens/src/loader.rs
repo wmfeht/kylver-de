@@ -294,6 +294,9 @@ pub struct MotionOverride {
     /// Override for `motion.animations_enabled`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animations_enabled: Option<bool>,
+    /// Override for `motion.workspace_slide_gap`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_slide_gap: Option<f32>,
 }
 
 /// Sparse transparency & frosted-glass overrides (`[transparency]`).
@@ -595,6 +598,9 @@ impl ThemeOverride {
             }
             if let Some(v) = motion.animations_enabled {
                 tokens.motion.animations_enabled = v;
+            }
+            if let Some(v) = motion.workspace_slide_gap {
+                tokens.motion.workspace_slide_gap = v;
             }
         }
 

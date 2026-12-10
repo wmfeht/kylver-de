@@ -61,6 +61,7 @@ base_size = 12.0
 spring_stiffness = 420.0
 spring_damping = 34.0
 animations_enabled = true
+workspace_slide_gap = 24.0
 
 [transparency]
 surface_opacity = 0.94
