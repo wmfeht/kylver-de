@@ -6,8 +6,9 @@ use std::{
 };
 
 use kylver_core::{
-    Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, ResizeEdges, Size,
-    SpringConfig, SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
+    Action, CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, Effect, GesturePhase,
+    KeyChord, KeyModifiers, Rect, ResizeEdges, Size, SpringConfig, SpringReconciler,
+    WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::PanelId;
 use kylver_luau::{
@@ -23,7 +24,7 @@ use kylver_protocol::{
         KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
     },
 };
-use kylver_ssd::SsdEngine;
+use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine, hit_test_tab_segment, quantize_label_width};
 use kylver_tokens::{
     ThemeOverride, ThemeSnapshot, ThemeStore, WallpaperEntry, WallpaperFit,
     discover_wallpapers_in_dirs, is_supported_wallpaper_path,
@@ -33,8 +34,9 @@ use smithay::{
         allocator::{Format, dmabuf::Dmabuf},
         drm::DrmDeviceFd,
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-            KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+            GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
+            KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
         renderer::{
             sync::Fence,
@@ -153,6 +155,24 @@ pub struct DndIcon {
     pub surface: WlSurface,
     /// Accumulated surface attach/offset delta relative to the pointer hotspot.
     pub offset: Point<i32, Logical>,
+}
+
+/// Active multi-finger touchpad swipe gesture tracking accumulators and smoothed velocity.
+#[derive(Debug, Clone, Copy)]
+struct ActiveSwipeGesture {
+    fingers: u32,
+    accum_dx: f64,
+    accum_dy: f64,
+    last_time_ms: u32,
+    vx: f64,
+    vy: f64,
+}
+
+/// Outcome of handling a key press while global overview mode is active.
+enum OverviewKeyOutcome {
+    Actions(Vec<Action>),
+    CloseWindow(WindowId),
+    Swallow,
 }
 
 /// Per-client Wayland state attached to each connected client.
@@ -323,6 +343,13 @@ pub struct KylverState {
     pub track_renderer_buffers: bool,
     /// Terminal executable used by `Alt+Return` in interactive dev sessions.
     pub terminal_cmd: String,
+    /// Whether a right-button drag pan is currently active inside overview mode.
+    overview_pan_drag: bool,
+    /// Active libinput multi-finger touchpad swipe gesture state.
+    active_swipe: Option<ActiveSwipeGesture>,
+    /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before
+    /// overview mode strips per-column `tab_strip` metadata.
+    tab_badge_cache: HashMap<(u32, WindowId), (usize, usize)>,
 }
 
 impl KylverState {
@@ -581,6 +608,9 @@ impl KylverState {
             pending_vt_switch: None,
             track_renderer_buffers,
             terminal_cmd,
+            overview_pan_drag: false,
+            active_swipe: None,
+            tab_badge_cache: HashMap::new(),
         })
     }
 
@@ -627,9 +657,19 @@ impl KylverState {
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted [`Effect`]s.
     pub fn dispatch(&mut self, action: Action) {
+        if !self.core.is_overview_active() {
+            self.refresh_tab_badge_cache();
+        }
         let should_broadcast = !matches!(
             action,
-            Action::UpdateGrab { .. } | Action::WindowCommittedSize { .. }
+            Action::UpdateGrab { .. }
+                | Action::WindowCommittedSize { .. }
+                | Action::OverviewHoverWindow(_)
+                | Action::OverviewPanCamera(_)
+                | Action::LayoutGesture {
+                    phase: GesturePhase::Update,
+                    ..
+                }
         );
         let effects = kylver_core::reduce_with_layout(
             &mut self.core,
@@ -639,6 +679,12 @@ impl KylverState {
         for effect in effects {
             self.execute_effect(effect);
         }
+        if self.core.is_overview_active() {
+            self.deactivate_pointer_constraint();
+        } else {
+            self.overview_pan_drag = false;
+            self.refresh_tab_badge_cache();
+        }
         // Keep visual state synchronized immediately for snapped live drags and newly opened windows.
         let _ = self.reconciler.reconcile(&self.core, 0.0);
         self.sync_x11_geometries();
@@ -646,6 +692,65 @@ impl KylverState {
             self.push_shell_state_snapshot();
         }
         self.needs_redraw = true;
+    }
+
+    fn refresh_tab_badge_cache(&mut self) {
+        let ws = self.core.active_workspace();
+        self.tab_badge_cache.retain(|&(cached_ws, id), _| {
+            cached_ws != ws
+                && self
+                    .core
+                    .window(id)
+                    .is_some_and(|w| w.workspace == cached_ws)
+        });
+        for win in self.core.windows_back_to_front() {
+            if let Some(ref strip) = win.desired_pose.tab_strip
+                && strip.tabs.len() > 1
+            {
+                let total = strip.tabs.len();
+                for (idx, entry) in strip.tabs.iter().enumerate() {
+                    self.tab_badge_cache
+                        .insert((ws, entry.id), (idx + 1, total));
+                }
+            }
+        }
+    }
+
+    /// Computes the optional overview label badge text (`"Float"` or `"Tab N/M"`) for `id`.
+    #[must_use]
+    pub(crate) fn overview_badge_for_window(&self, id: WindowId) -> Option<String> {
+        let win = self.core.window(id)?;
+        if win.floating {
+            return Some("Float".to_owned());
+        }
+        if let Some(ref strip) = win.desired_pose.tab_strip
+            && strip.tabs.len() > 1
+            && let Some(pos) = strip.tabs.iter().position(|t| t.id == id)
+        {
+            return Some(format!("Tab {}/{}", pos + 1, strip.tabs.len()));
+        }
+        self.tab_badge_cache
+            .get(&(win.workspace, id))
+            .map(|&(idx, total)| format!("Tab {idx}/{total}"))
+    }
+
+    /// Synchronizes Wayland `app_id`/`title` or X11 `class`/`title` into [`Self::core`] whenever
+    /// it differs from the cached [`kylver_core::WindowState`] metadata.
+    pub(crate) fn sync_window_metadata(&mut self, id: WindowId) -> bool {
+        let Some(managed) = self.windows.get(&id) else {
+            return false;
+        };
+        let (app_id, title) = managed_window_metadata(managed);
+        let changed = self
+            .core
+            .window(id)
+            .is_some_and(|w| w.app_id != app_id || w.title != title);
+        if changed {
+            self.dispatch(Action::WindowMetadataChanged { id, app_id, title });
+            true
+        } else {
+            false
+        }
     }
 
     /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
@@ -720,11 +825,15 @@ impl KylverState {
                 let pose = self
                     .visual_pose(id)
                     .unwrap_or_else(|| win_state.desired_pose.clone());
+                let vis_w_f = (pose.rect.width * pose.scale).max(0.0);
+                let vis_h_f = (pose.rect.height * pose.scale).max(0.0);
+                let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+                let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
                 let geometry = [
-                    pose.rect.x.round() as i32,
-                    pose.rect.y.round() as i32,
-                    (pose.rect.width.round() as i32).max(0),
-                    (pose.rect.height.round() as i32).max(0),
+                    vis_x_f.round() as i32,
+                    vis_y_f.round() as i32,
+                    (vis_w_f.round() as i32).max(0),
+                    (vis_h_f.round() as i32).max(0),
                 ];
                 Some(WindowSummary {
                     id: id.0,
@@ -1373,9 +1482,24 @@ impl KylverState {
         self.perf.record_frame();
     }
 
-    /// Evaluates `chord` against the active `.luau` workflow plugins and dispatches any emitted
-    /// [`Action`]s through the pure Elm reducer. Returns `true` if the chord was intercepted.
+    /// Evaluates `chord` against the active `.luau` workflow plugins (or overview keyboard handler
+    /// while overview mode is active) and dispatches any emitted [`Action`]s through the pure Elm
+    /// reducer. Returns `true` if the chord was intercepted.
     pub fn trigger_key_chord(&mut self, chord: &KeyChord) -> bool {
+        if self.core.is_overview_active() {
+            match self.overview_key_outcome(&chord.key, chord.modifiers) {
+                OverviewKeyOutcome::Actions(actions) => {
+                    for action in actions {
+                        self.dispatch(action);
+                    }
+                }
+                OverviewKeyOutcome::CloseWindow(win_id) => {
+                    let _ = self.close_window(win_id);
+                }
+                OverviewKeyOutcome::Swallow => {}
+            }
+            return true;
+        }
         let ctx = self.workflow_context();
         let Some(actions) = self.workflow_registry.dispatch_key(chord, &ctx) else {
             return false;
@@ -1384,6 +1508,171 @@ impl KylverState {
             self.dispatch(action);
         }
         true
+    }
+
+    fn overview_key_outcome(
+        &self,
+        raw_key_name: &str,
+        modifiers: KeyModifiers,
+    ) -> OverviewKeyOutcome {
+        let key = raw_key_name.trim().to_ascii_lowercase();
+        let overview = self.core.overview();
+
+        if modifiers.mod_key && key == "o" {
+            return OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }]);
+        }
+
+        match key.as_str() {
+            "iso_left_tab" => OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]),
+            "tab" => {
+                let delta = if modifiers.shift { -1 } else { 1 };
+                OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(delta)])
+            }
+            "left" => OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]),
+            "right" => OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]),
+            "h" if !modifiers.ctrl => {
+                OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)])
+            }
+            "l" if !modifiers.ctrl => {
+                OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)])
+            }
+            "home" => OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(0)]),
+            "end" => {
+                if overview.items.is_empty() {
+                    OverviewKeyOutcome::Swallow
+                } else {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
+                        overview.items.len() - 1,
+                    )])
+                }
+            }
+            "up" | "prior" | "page_up" => {
+                OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)])
+            }
+            "k" if !modifiers.ctrl => {
+                OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)])
+            }
+            "down" | "next" | "page_down" => {
+                OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)])
+            }
+            "j" if !modifiers.ctrl => {
+                OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)])
+            }
+            "return" | "enter" | "kp_enter" | "space" | "spacebar" => {
+                OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }])
+            }
+            "escape" | "esc" => {
+                OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: false }])
+            }
+            "w" | "delete" | "backspace" if !modifiers.ctrl => {
+                if let Some(sel) = overview.selected {
+                    OverviewKeyOutcome::CloseWindow(sel)
+                } else {
+                    OverviewKeyOutcome::Swallow
+                }
+            }
+            other if !modifiers.mod_key && !modifiers.ctrl && !modifiers.shift => {
+                if other.len() == 1 {
+                    let b = other.as_bytes()[0];
+                    if (b'1'..=b'9').contains(&b) {
+                        return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
+                            usize::from(b - b'1'),
+                        )]);
+                    }
+                }
+                OverviewKeyOutcome::Swallow
+            }
+            _ => OverviewKeyOutcome::Swallow,
+        }
+    }
+
+    /// Hit-tests visible overview window cards and their underneath label pills front-to-back
+    /// using live spring-reconciled visual poses.
+    #[must_use]
+    pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
+        if !self.core.is_overview_active() {
+            return None;
+        }
+        let mut ordered: Vec<(WindowId, WindowPose)> = self
+            .core
+            .windows_back_to_front()
+            .into_iter()
+            .filter_map(|w| {
+                let pose = self
+                    .visual_pose(w.id)
+                    .unwrap_or_else(|| w.desired_pose.clone());
+                (!pose.hidden).then_some((w.id, pose))
+            })
+            .collect();
+        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
+        ordered.reverse();
+
+        for (win_id, pose) in ordered {
+            let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+            let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+            let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+            let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+
+            let card_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+            if card_rect.contains(px, py) {
+                return Some(win_id);
+            }
+
+            let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
+            let label_w = quantize_label_width(vis_w_u32) as f32;
+            let label_h = DEFAULT_LABEL_HEIGHT as f32;
+            let label_x = vis_x_f + (vis_w_f - label_w) * 0.5;
+            let label_y = vis_y_f + vis_h_f + DEFAULT_OVERVIEW_LABEL_GAP;
+            let label_rect = Rect::new(label_x, label_y, label_w, label_h);
+            if label_rect.contains(px, py) {
+                return Some(win_id);
+            }
+        }
+        None
+    }
+
+    fn tab_indicator_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
+        if self.core.is_overview_active() {
+            return None;
+        }
+        let snap = self.theme_store.snapshot();
+        let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
+
+        let mut ordered: Vec<(WindowId, WindowPose, kylver_core::TabStripSpec)> = self
+            .core
+            .windows_back_to_front()
+            .into_iter()
+            .filter_map(|w| {
+                let tab_strip = w.desired_pose.tab_strip.clone()?;
+                let pose = self
+                    .visual_pose(w.id)
+                    .unwrap_or_else(|| w.desired_pose.clone());
+                (!pose.hidden).then_some((w.id, pose, tab_strip))
+            })
+            .collect();
+        ordered.sort_by_key(|(id, pose, _)| (pose.z_index, *id));
+        ordered.reverse();
+
+        for (_win_id, pose, tab_spec) in ordered {
+            let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+            let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+            let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+            let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+            let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
+            let vis_h_u32 = vis_h_f.round().max(1.0) as u32;
+            if let Some(compiled) = self.ssd_engine.compile_tab_indicator(
+                &tab_spec,
+                vis_w_u32,
+                vis_h_u32,
+                &snap.tokens,
+                theme_rev,
+            ) && let Some(clicked_id) =
+                hit_test_tab_segment(&compiled, px - vis_x_f, py - vis_y_f)
+            {
+                return Some(clicked_id);
+            }
+        }
+        None
     }
 
     fn workflow_context(&self) -> WorkflowContext {
@@ -1949,10 +2238,17 @@ impl KylverState {
             } else {
                 (0, 0).into()
             };
+            let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
             return Some(Rectangle::new(
                 (
-                    f64::from(vis_x.round() as i32 - geo_offset.x),
-                    f64::from(vis_y.round() as i32 - geo_offset.y),
+                    f64::from(
+                        vis_x.round() as i32
+                            - (f64::from(geo_offset.x) * pose_scale).round() as i32,
+                    ),
+                    f64::from(
+                        vis_y.round() as i32
+                            - (f64::from(geo_offset.y) * pose_scale).round() as i32,
+                    ),
                 )
                     .into(),
                 (vis_w, vis_h).into(),
@@ -2008,7 +2304,7 @@ impl KylverState {
     }
 
     fn maybe_focus_on_hover(&mut self, under: Option<&FocusTarget>, serial: Serial) {
-        if self.active_focus_policy() != FocusPolicy::Hover {
+        if self.core.is_overview_active() || self.active_focus_policy() != FocusPolicy::Hover {
             return;
         }
         if self.pointer.is_grabbed()
@@ -2026,6 +2322,13 @@ impl KylverState {
         let Some((win_id, _, _)) = self.window_at_visual(px, py) else {
             return;
         };
+        if !self
+            .core
+            .window(win_id)
+            .is_some_and(|w| w.desired_pose.hover_focusable)
+        {
+            return;
+        }
         if self.core.focused_window() == Some(win_id) {
             return;
         }
@@ -2036,6 +2339,65 @@ impl KylverState {
         {
             let keyboard = self.keyboard.clone();
             keyboard.set_focus(self, expected, serial);
+        }
+    }
+
+    fn handle_overview_pointer_motion(
+        &mut self,
+        next: Point<f64, Logical>,
+        delta: Point<f64, Logical>,
+        time_msec: u32,
+    ) {
+        self.pointer_location = next;
+        self.needs_redraw = true;
+        if self.overview_pan_drag {
+            if delta.x != 0.0 {
+                self.dispatch(Action::OverviewPanCamera(-delta.x as f32));
+            }
+            return;
+        }
+
+        let bar_or_overlay = self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Bar),
+            panel_layer_rank(PanelLayer::Overlay),
+        );
+        if let Some(panel_hit) = bar_or_overlay {
+            let serial = SERIAL_COUNTER.next_serial();
+            let pointer = self.pointer.clone();
+            pointer.motion(
+                self,
+                Some(panel_hit),
+                &MotionEvent {
+                    location: next,
+                    serial,
+                    time: time_msec,
+                },
+            );
+            pointer.frame(self);
+            if self.core.overview().hovered.is_some() {
+                self.dispatch(Action::OverviewHoverWindow(None));
+            }
+            return;
+        }
+
+        if self.pointer.current_focus().is_some() {
+            let serial = SERIAL_COUNTER.next_serial();
+            let pointer = self.pointer.clone();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: next,
+                    serial,
+                    time: time_msec,
+                },
+            );
+            pointer.frame(self);
+        }
+
+        let hovered = self.overview_window_at(next.x as f32, next.y as f32);
+        if hovered != self.core.overview().hovered {
+            self.dispatch(Action::OverviewHoverWindow(hovered));
         }
     }
 
@@ -2050,6 +2412,12 @@ impl KylverState {
         time_msec: u32,
         utime: u64,
     ) -> bool {
+        if self.core.is_overview_active() {
+            let next = self.clamp_pointer(self.pointer_location + delta);
+            self.handle_overview_pointer_motion(next, delta, time_msec);
+            return true;
+        }
+
         if self.core.active_grab().is_some() {
             let next = self.clamp_pointer(self.pointer_location + delta);
             self.pointer_location = next;
@@ -2190,6 +2558,11 @@ impl KylverState {
         let prev = self.pointer_location;
         let pos = self.clamp_pointer(pos);
         let delta = pos - prev;
+
+        if self.core.is_overview_active() {
+            self.handle_overview_pointer_motion(pos, delta, time_msec);
+            return;
+        }
 
         if self.core.active_grab().is_some() {
             self.pointer_location = pos;
@@ -2358,10 +2731,74 @@ impl KylverState {
     pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
         const BTN_LEFT: u32 = 0x110;
         const BTN_RIGHT: u32 = 0x111;
+        const BTN_MIDDLE: u32 = 0x112;
 
         let serial = SERIAL_COUNTER.next_serial();
         let px = self.pointer_location.x as f32;
         let py = self.pointer_location.y as f32;
+
+        if self.core.is_overview_active() {
+            if state == ButtonState::Released && button == BTN_RIGHT {
+                self.overview_pan_drag = false;
+                return;
+            }
+
+            if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self
+                .shell_panel_under_pointer_in_layers(
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
+            {
+                if state == ButtonState::Pressed
+                    && self.shell.exclusive_keyboard_surface().is_none()
+                    && self
+                        .shell
+                        .panel_for_surface(&panel_surface)
+                        .is_some_and(|p| {
+                            p.keyboard_interactivity == KeyboardInteractivity::OnDemand
+                        })
+                {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(self, Some(FocusTarget::ShellPanel(panel_surface)), serial);
+                }
+                let pointer = self.pointer.clone();
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state,
+                        serial,
+                        time: time_msec,
+                    },
+                );
+                pointer.frame(self);
+                return;
+            }
+
+            if state == ButtonState::Pressed {
+                match button {
+                    BTN_LEFT => {
+                        if let Some(win_id) = self.overview_window_at(px, py) {
+                            self.dispatch(Action::OverviewSelectWindow(win_id));
+                            self.dispatch(Action::CloseOverview { confirm: true });
+                        } else {
+                            self.dispatch(Action::CloseOverview { confirm: false });
+                        }
+                        self.refresh_pointer_focus(time_msec);
+                    }
+                    BTN_MIDDLE => {
+                        if let Some(win_id) = self.overview_window_at(px, py) {
+                            let _ = self.close_window(win_id);
+                        }
+                    }
+                    BTN_RIGHT => {
+                        self.overview_pan_drag = true;
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
 
         if state == ButtonState::Released && self.core.active_grab().is_some() {
             self.dispatch(Action::EndGrab);
@@ -2386,6 +2823,23 @@ impl KylverState {
                     keyboard.set_focus(self, Some(FocusTarget::ShellPanel(panel_surface)), serial);
                 }
             } else {
+                if state == ButtonState::Pressed
+                    && button == BTN_LEFT
+                    && !self.is_mod_held()
+                    && self.popup_surface_under_pointer().is_none()
+                    && let Some(clicked_id) = self.tab_indicator_window_at(px, py)
+                {
+                    self.dispatch(Action::FocusWindow { id: clicked_id });
+                    let expected = self.focused_window_target();
+                    if self.shell.exclusive_keyboard_surface().is_none()
+                        && self.keyboard.current_focus() != expected
+                    {
+                        let keyboard = self.keyboard.clone();
+                        keyboard.set_focus(self, expected, serial);
+                    }
+                    return;
+                }
+
                 if state == ButtonState::Pressed
                     && self.is_mod_held()
                     && (button == BTN_LEFT || button == BTN_RIGHT)
@@ -2444,77 +2898,108 @@ impl KylverState {
         }
     }
 
-    /// Processes a backend input event (keyboard shortcuts, pointer focus, and forwarding).
+    /// Processes a raw XKB keycode press or release through the seat keyboard, VT switcher,
+    /// overview keyboard interceptor, and Luau workflow keybind registry.
+    pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let keyboard = self.keyboard.clone();
+        let mut cancel_dnd = false;
+        let mut overview_close_window: Option<WindowId> = None;
+
+        let intercepted_actions = keyboard.input::<Vec<Action>, _>(
+            self,
+            keycode,
+            key_state,
+            serial,
+            time,
+            |state, modifiers, keysym_handle| {
+                state.modifiers = *modifiers;
+                if key_state == KeyState::Pressed {
+                    if let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw()) {
+                        state.pending_vt_switch = Some(vt);
+                        return FilterResult::Intercept(Vec::new());
+                    }
+
+                    let sym = keysym_handle
+                        .raw_syms()
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| keysym_handle.modified_sym());
+                    let mod_sym = keysym_handle.modified_sym();
+
+                    if state.core.is_overview_active() {
+                        let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                            "ISO_Left_Tab".to_owned()
+                        } else {
+                            xkb::keysym_get_name(sym)
+                        };
+                        let key_mods = KeyModifiers {
+                            mod_key: modifiers.logo || modifiers.alt,
+                            shift: modifiers.shift,
+                            ctrl: modifiers.ctrl,
+                        };
+                        return match state.overview_key_outcome(&key_name, key_mods) {
+                            OverviewKeyOutcome::Actions(actions) => {
+                                FilterResult::Intercept(actions)
+                            }
+                            OverviewKeyOutcome::CloseWindow(win_id) => {
+                                overview_close_window = Some(win_id);
+                                FilterResult::Intercept(Vec::new())
+                            }
+                            OverviewKeyOutcome::Swallow => FilterResult::Intercept(Vec::new()),
+                        };
+                    }
+
+                    if state.dnd_active && sym.raw() == xkb::keysyms::KEY_Escape {
+                        cancel_dnd = true;
+                        return FilterResult::Intercept(Vec::new());
+                    }
+                    let key_name = xkb::keysym_get_name(sym);
+                    if !key_name.is_empty() {
+                        // Keep `Super` (`Logo`) active everywhere, but stop stealing `Alt`
+                        // chords while a fullscreen app/game is active so in-game `Alt+*`
+                        // hotkeys pass through cleanly.
+                        let allow_alt_mod = !state.core.has_active_fullscreen();
+                        let chord = KeyChord::new(
+                            KeyModifiers {
+                                mod_key: modifiers.logo || (allow_alt_mod && modifiers.alt),
+                                shift: modifiers.shift,
+                                ctrl: modifiers.ctrl,
+                            },
+                            key_name,
+                        );
+                        let ctx = state.workflow_context();
+                        if let Some(actions) = state.workflow_registry.dispatch_key(&chord, &ctx) {
+                            return FilterResult::Intercept(actions);
+                        }
+                    }
+                }
+                FilterResult::Forward
+            },
+        );
+
+        if cancel_dnd {
+            self.cancel_dnd(serial, time);
+        } else if let Some(win_id) = overview_close_window {
+            let _ = self.close_window(win_id);
+        } else if let Some(actions) = intercepted_actions {
+            for action in actions {
+                self.dispatch(action);
+            }
+            // If the user switched workspaces mid-drag (e.g. `Mod+2` while dragging a
+            // file), immediately deliver `wl_data_device::enter` to the newly visible
+            // window under the pointer.
+            if self.dnd_active {
+                self.refresh_pointer_focus(time);
+            }
+        }
+    }
+
+    /// Processes a backend input event (keyboard shortcuts, pointer focus, gestures, and forwarding).
     pub fn handle_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
         match event {
             InputEvent::Keyboard { event } => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = Event::time_msec(&event);
-                let key_state = event.state();
-                let keyboard = self.keyboard.clone();
-                let mut cancel_dnd = false;
-
-                let intercepted_actions = keyboard.input::<Vec<Action>, _>(
-                    self,
-                    event.key_code(),
-                    key_state,
-                    serial,
-                    time,
-                    |state, modifiers, keysym_handle| {
-                        state.modifiers = *modifiers;
-                        if key_state == KeyState::Pressed {
-                            if let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw()) {
-                                state.pending_vt_switch = Some(vt);
-                                return FilterResult::Intercept(Vec::new());
-                            }
-                            let sym = keysym_handle
-                                .raw_syms()
-                                .first()
-                                .copied()
-                                .unwrap_or_else(|| keysym_handle.modified_sym());
-                            if state.dnd_active && sym.raw() == xkb::keysyms::KEY_Escape {
-                                cancel_dnd = true;
-                                return FilterResult::Intercept(Vec::new());
-                            }
-                            let key_name = xkb::keysym_get_name(sym);
-                            if !key_name.is_empty() {
-                                // Keep `Super` (`Logo`) active everywhere, but stop stealing `Alt`
-                                // chords while a fullscreen app/game is active so in-game `Alt+*`
-                                // hotkeys pass through cleanly.
-                                let allow_alt_mod = !state.core.has_active_fullscreen();
-                                let chord = KeyChord::new(
-                                    KeyModifiers {
-                                        mod_key: modifiers.logo || (allow_alt_mod && modifiers.alt),
-                                        shift: modifiers.shift,
-                                        ctrl: modifiers.ctrl,
-                                    },
-                                    key_name,
-                                );
-                                let ctx = state.workflow_context();
-                                if let Some(actions) =
-                                    state.workflow_registry.dispatch_key(&chord, &ctx)
-                                {
-                                    return FilterResult::Intercept(actions);
-                                }
-                            }
-                        }
-                        FilterResult::Forward
-                    },
-                );
-
-                if cancel_dnd {
-                    self.cancel_dnd(serial, time);
-                } else if let Some(actions) = intercepted_actions {
-                    for action in actions {
-                        self.dispatch(action);
-                    }
-                    // If the user switched workspaces mid-drag (e.g. `Mod+2` while dragging a
-                    // file), immediately deliver `wl_data_device::enter` to the newly visible
-                    // window under the pointer.
-                    if self.dnd_active {
-                        self.refresh_pointer_focus(time);
-                    }
-                }
+                self.handle_key_event(event.key_code(), event.state(), Event::time_msec(&event));
             }
             InputEvent::PointerMotion { event } => {
                 let _ = self.apply_relative_pointer_motion(
@@ -2547,6 +3032,33 @@ impl KylverState {
                     .or_else(|| event.amount_v120(Axis::Vertical).map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
 
+                if self.core.is_overview_active() {
+                    let delta = if horizontal != 0.0 {
+                        horizontal
+                    } else {
+                        vertical
+                    };
+                    if delta != 0.0 {
+                        self.dispatch(Action::OverviewPanCamera(delta as f32 * 2.5));
+                    }
+                    return;
+                }
+
+                if self.is_mod_held() {
+                    if horizontal != 0.0 || vertical != 0.0 {
+                        self.dispatch(Action::LayoutScrollAxis {
+                            dx: horizontal as f32,
+                            dy: vertical as f32,
+                            modifiers: KeyModifiers {
+                                mod_key: true,
+                                shift: self.modifiers.shift,
+                                ctrl: self.modifiers.ctrl,
+                            },
+                        });
+                    }
+                    return;
+                }
+
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
                 if horizontal != 0.0 {
                     frame = frame.value(Axis::Horizontal, horizontal);
@@ -2567,11 +3079,98 @@ impl KylverState {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
+            InputEvent::GestureSwipeBegin { event } => {
+                let fingers = event.fingers();
+                let time_ms = event.time_msec();
+                self.active_swipe = Some(ActiveSwipeGesture {
+                    fingers,
+                    accum_dx: 0.0,
+                    accum_dy: 0.0,
+                    last_time_ms: time_ms,
+                    vx: 0.0,
+                    vy: 0.0,
+                });
+                if fingers == 3 && !self.core.is_overview_active() {
+                    self.dispatch(Action::LayoutGesture {
+                        phase: GesturePhase::Begin,
+                        fingers: 3,
+                        dx: 0.0,
+                        dy: 0.0,
+                        vx: 0.0,
+                        vy: 0.0,
+                    });
+                }
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                let delta = event.delta();
+                let time_ms = event.time_msec();
+                let Some(swipe) = self.active_swipe.as_mut() else {
+                    return;
+                };
+                let dt_ms = time_ms.wrapping_sub(swipe.last_time_ms);
+                swipe.last_time_ms = time_ms;
+                swipe.accum_dx += delta.x;
+                swipe.accum_dy += delta.y;
+                if dt_ms > 0 && dt_ms < 500 {
+                    let dt_s = f64::from(dt_ms) / 1000.0;
+                    let inst_vx = (delta.x * 2.0) / dt_s;
+                    let inst_vy = (delta.y * 2.0) / dt_s;
+                    const VEL_SMOOTHING: f64 = 0.35;
+                    swipe.vx = swipe.vx * (1.0 - VEL_SMOOTHING) + inst_vx * VEL_SMOOTHING;
+                    swipe.vy = swipe.vy * (1.0 - VEL_SMOOTHING) + inst_vy * VEL_SMOOTHING;
+                }
+                let fingers = swipe.fingers;
+                let vx = swipe.vx;
+                let vy = swipe.vy;
+                if fingers == 3 {
+                    if self.core.is_overview_active() {
+                        if delta.x != 0.0 {
+                            self.dispatch(Action::OverviewPanCamera(-delta.x as f32 * 2.0));
+                        }
+                    } else {
+                        self.dispatch(Action::LayoutGesture {
+                            phase: GesturePhase::Update,
+                            fingers: 3,
+                            dx: delta.x as f32 * 2.0,
+                            dy: delta.y as f32 * 2.0,
+                            vx: vx as f32,
+                            vy: vy as f32,
+                        });
+                    }
+                }
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                let cancelled = event.cancelled();
+                let Some(swipe) = self.active_swipe.take() else {
+                    return;
+                };
+                let overview_active = self.core.is_overview_active();
+                if swipe.fingers == 3 && !overview_active {
+                    self.dispatch(Action::LayoutGesture {
+                        phase: if cancelled {
+                            GesturePhase::Cancel
+                        } else {
+                            GesturePhase::End
+                        },
+                        fingers: 3,
+                        dx: 0.0,
+                        dy: 0.0,
+                        vx: swipe.vx as f32,
+                        vy: swipe.vy as f32,
+                    });
+                } else if swipe.fingers == 4 && !cancelled {
+                    if swipe.accum_dy < -40.0 && !overview_active {
+                        self.dispatch(Action::OpenOverview);
+                    } else if swipe.accum_dy > 40.0 && overview_active {
+                        self.dispatch(Action::CloseOverview { confirm: true });
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+    pub(crate) fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
         // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows
         //    (Top is skipped while a fullscreen window covers the output).
         if let Some(hit) = self.shell_panel_under_pointer_in_layers(
@@ -2615,6 +3214,9 @@ impl KylverState {
         ordered.reverse();
 
         for (win_id, pose) in ordered {
+            if pose.hidden {
+                continue;
+            }
             let vis_w = (pose.rect.width * pose.scale).max(1.0);
             let vis_h = (pose.rect.height * pose.scale).max(1.0);
             let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
@@ -2637,9 +3239,14 @@ impl KylverState {
             } else {
                 (0, 0).into()
             };
+            let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
             let surface_origin: Point<f64, Logical> = (
-                f64::from(vis_x.round() as i32 - geo_offset.x),
-                f64::from(vis_y.round() as i32 - geo_offset.y),
+                f64::from(
+                    vis_x.round() as i32 - (f64::from(geo_offset.x) * pose_scale).round() as i32,
+                ),
+                f64::from(
+                    vis_y.round() as i32 - (f64::from(geo_offset.y) * pose_scale).round() as i32,
+                ),
             )
                 .into();
             let rel: Point<f64, Logical> = (px - surface_origin.x, py - surface_origin.y).into();
@@ -2670,6 +3277,9 @@ impl KylverState {
     }
 
     fn popup_surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        if self.core.is_overview_active() {
+            return None;
+        }
         let px = self.pointer_location.x;
         let py = self.pointer_location.y;
 
@@ -2707,6 +3317,9 @@ impl KylverState {
         ordered.reverse();
 
         for (win_id, pose) in ordered {
+            if pose.hidden {
+                continue;
+            }
             let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id) else {
                 continue;
             };
@@ -2928,6 +3541,8 @@ impl CompositorHandler for KylverState {
         {
             toplevel.send_configure();
         }
+
+        self.sync_window_metadata(win_id);
 
         // Resolve logical committed size honoring `xdg_surface::set_window_geometry` and
         // `wp_viewporter` destination size so Chromium delegated overlays (which may attach a 1x1
@@ -3154,11 +3769,21 @@ impl XdgShellHandler for KylverState {
         }
     }
 
-    fn title_changed(&mut self, _surface: ToplevelSurface) {
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(&win_id) = self.surface_to_window.get(&surface.wl_surface().id())
+            && self.sync_window_metadata(win_id)
+        {
+            return;
+        }
         self.push_shell_state_snapshot();
     }
 
-    fn app_id_changed(&mut self, _surface: ToplevelSurface) {
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(&win_id) = self.surface_to_window.get(&surface.wl_surface().id())
+            && self.sync_window_metadata(win_id)
+        {
+            return;
+        }
         self.push_shell_state_snapshot();
     }
 }
@@ -3498,7 +4123,7 @@ pub const fn vt_switch_target(raw_keysym: u32) -> Option<i32> {
     }
 }
 
-fn managed_window_metadata(window: &ManagedWindow) -> (String, String) {
+pub(crate) fn managed_window_metadata(window: &ManagedWindow) -> (String, String) {
     match window {
         ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
             let data = states

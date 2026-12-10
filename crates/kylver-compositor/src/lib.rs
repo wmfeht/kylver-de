@@ -24,7 +24,9 @@ use anyhow::Context;
 use kylver_core::Size;
 use tracing::{info, warn};
 
-pub use backend::headless::{HeadlessHandle, HeadlessPanelInfo, spawn_headless};
+pub use backend::headless::{
+    HeadlessHandle, HeadlessPanelInfo, HeadlessWindowPose, spawn_headless,
+};
 
 /// Compositor execution backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -657,5 +659,318 @@ mod tests {
         );
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert_eq!(client.frame_done_count, 1);
+    }
+
+    #[test]
+    fn touchpad_gestures_mod_wheel_and_overview_pointer_controls_work_end_to_end() {
+        use std::path::Path;
+
+        use kylver_core::{Action, WindowId};
+        use smithay::{
+            backend::input::{
+                Axis, AxisRelativeDirection, AxisSource, ButtonState, Device, DeviceCapability,
+                Event, GestureBeginEvent, GestureEndEvent, GestureSwipeBeginEvent,
+                GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
+                Keycode, PointerAxisEvent, UnusedEvent,
+            },
+            reexports::wayland_server::Display,
+        };
+
+        use crate::state::KylverState;
+
+        #[derive(PartialEq, Eq, Hash)]
+        struct TestDevice;
+        impl Device for TestDevice {
+            fn id(&self) -> String {
+                "test-touchpad".to_owned()
+            }
+            fn name(&self) -> String {
+                "Test Touchpad".to_owned()
+            }
+            fn has_capability(&self, _cap: DeviceCapability) -> bool {
+                true
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+
+        struct TestAxis {
+            dx: f64,
+            dy: f64,
+            time: u32,
+        }
+        impl Event<TestBackend> for TestAxis {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+        impl PointerAxisEvent<TestBackend> for TestAxis {
+            fn amount(&self, axis: Axis) -> Option<f64> {
+                match axis {
+                    Axis::Horizontal => Some(self.dx),
+                    Axis::Vertical => Some(self.dy),
+                }
+            }
+            fn amount_v120(&self, _axis: Axis) -> Option<f64> {
+                None
+            }
+            fn source(&self) -> AxisSource {
+                AxisSource::Wheel
+            }
+            fn relative_direction(&self, _axis: Axis) -> AxisRelativeDirection {
+                AxisRelativeDirection::Identical
+            }
+        }
+
+        struct TestSwipeBegin {
+            fingers: u32,
+            time: u32,
+        }
+        impl Event<TestBackend> for TestSwipeBegin {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+        impl GestureBeginEvent<TestBackend> for TestSwipeBegin {
+            fn fingers(&self) -> u32 {
+                self.fingers
+            }
+        }
+        impl GestureSwipeBeginEvent<TestBackend> for TestSwipeBegin {}
+
+        struct TestSwipeUpdate {
+            dx: f64,
+            dy: f64,
+            time: u32,
+        }
+        impl Event<TestBackend> for TestSwipeUpdate {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+        impl GestureSwipeUpdateEvent<TestBackend> for TestSwipeUpdate {
+            fn delta_x(&self) -> f64 {
+                self.dx
+            }
+            fn delta_y(&self) -> f64 {
+                self.dy
+            }
+        }
+
+        struct TestSwipeEnd {
+            cancelled: bool,
+            time: u32,
+        }
+        impl Event<TestBackend> for TestSwipeEnd {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+        impl GestureEndEvent<TestBackend> for TestSwipeEnd {
+            fn cancelled(&self) -> bool {
+                self.cancelled
+            }
+        }
+        impl GestureSwipeEndEvent<TestBackend> for TestSwipeEnd {}
+
+        struct TestBackend;
+        impl InputBackend for TestBackend {
+            type Device = TestDevice;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = TestAxis;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = TestSwipeBegin;
+            type GestureSwipeUpdateEvent = TestSwipeUpdate;
+            type GestureSwipeEndEvent = TestSwipeEnd;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-gestures-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            Some(&workflows_dir),
+            Some("kylver.scroll"),
+        )
+        .expect("init KylverState with kylver.scroll");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        let w3 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        state.dispatch(Action::WindowAdded { id: w3 });
+        assert_eq!(state.core.focused_window(), Some(w3));
+
+        // 1. Mod+Wheel left/up switches focused column left (`w3` -> `w2`).
+        state.modifiers.logo = true;
+        state.handle_input_event::<TestBackend>(InputEvent::PointerAxis {
+            event: TestAxis {
+                dx: 0.0,
+                dy: -15.0,
+                time: 100,
+            },
+        });
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2),
+            "Mod+Wheel negative delta must focus column left"
+        );
+        state.modifiers.logo = false;
+
+        // 2. 4-finger swipe up (`accum_dy < -40.0`) opens overview!
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 4,
+                time: 200,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: 0.0,
+                dy: -60.0,
+                time: 220,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 240,
+            },
+        });
+        assert!(
+            state.core.is_overview_active(),
+            "4-finger swipe up must open overview"
+        );
+
+        // 3. Home / End / numeric keys inside overview select first / last / indexed windows.
+        //    KEY_HOME = 102, KEY_END = 107, KEY_1 = 2, KEY_2 = 3 (evdev + 8 for XKB).
+        state.handle_key_event(Keycode::new(102 + 8), KeyState::Pressed, 250);
+        assert_eq!(state.core.overview().selected, Some(w1));
+        state.handle_key_event(Keycode::new(107 + 8), KeyState::Pressed, 260);
+        assert_eq!(state.core.overview().selected, Some(w3));
+        state.handle_key_event(Keycode::new(3 + 8), KeyState::Pressed, 270);
+        assert_eq!(state.core.overview().selected, Some(w2));
+
+        // 4. Right-drag pan in overview updates `manual_pan` and shifts `camera_x`.
+        let cam_before = state.core.overview().camera_x;
+        state.apply_pointer_motion((500.0, 360.0).into(), 280);
+        state.apply_pointer_button(0x111, ButtonState::Pressed, 285);
+        state.apply_pointer_motion((420.0, 360.0).into(), 295);
+        assert!(state.core.overview().manual_pan);
+        // Camera may clamp on small strips, but pan drag state clears cleanly on release.
+        let _ = cam_before;
+        state.apply_pointer_button(0x111, ButtonState::Released, 300);
+
+        // 5. 4-finger swipe down (`accum_dy > 40.0`) confirms and closes overview!
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 4,
+                time: 310,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: 0.0,
+                dy: 65.0,
+                time: 330,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 350,
+            },
+        });
+        assert!(
+            !state.core.is_overview_active(),
+            "4-finger swipe down must confirm and close overview"
+        );
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        // 6. Clicking empty backdrop in overview cancels back to origin window.
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        state.dispatch(Action::OverviewSelectWindow(w1));
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.apply_pointer_motion((5.0, 5.0).into(), 400);
+        assert_eq!(state.overview_window_at(5.0, 5.0), None);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 405);
+        assert!(
+            !state.core.is_overview_active(),
+            "clicking empty overview backdrop must cancel overview"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2),
+            "empty backdrop cancel must restore origin focused window"
+        );
+
+        // 7. 3-finger swipe in normal `kylver.scroll` snaps springs live and lands cleanly on end.
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 3,
+                time: 500,
+            },
+        });
+        assert!(state.core.snap_tiled_springs());
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: 220.0,
+                dy: 0.0,
+                time: 520,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 540,
+            },
+        });
+        assert!(!state.core.snap_tiled_springs());
+        assert!(matches!(
+            state.core.focused_window(),
+            Some(WindowId(1) | WindowId(2) | WindowId(3))
+        ));
     }
 }

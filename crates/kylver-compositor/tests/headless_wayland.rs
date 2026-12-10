@@ -10,8 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_compositor::{BackendKind, CompositorConfig, HeadlessHandle, spawn_headless};
-use kylver_core::{KeyChord, Size};
+use kylver_compositor::{
+    BackendKind, CompositorConfig, HeadlessHandle, HeadlessWindowPose, spawn_headless,
+};
+use kylver_core::{DEFAULT_OVERVIEW_LABEL_GAP, KeyChord, Size, WindowId};
+use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine};
+use kylver_tokens::SemanticTokens;
 use rustix::fs::MemfdFlags;
 use tempfile::TempDir;
 use wayland_client::{
@@ -76,6 +80,7 @@ impl TestHarness {
 #[derive(Debug, Default, Clone)]
 struct WindowEvents {
     last_size: Option<(i32, i32)>,
+    size_changes: usize,
     activated: bool,
     fullscreen: bool,
     closed: bool,
@@ -323,6 +328,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, u32> for TestClient {
                 states,
             } => {
                 if let Some(entry) = state.windows.get_mut(&tag) {
+                    if entry.last_size != Some((width, height)) {
+                        entry.size_changes += 1;
+                    }
                     entry.last_size = Some((width, height));
                     entry.activated = states.as_chunks::<4>().0.iter().any(|&chunk| {
                         u32::from_ne_bytes(chunk) == xdg_toplevel::State::Activated as u32
@@ -996,6 +1004,683 @@ fn layout_focus_policy_hover_for_tiling_and_click_for_floating() {
         let _ = w1_cleanup_noop(&mut queue, &mut state);
         harness.handle.stop().expect("clean floating shutdown");
     }
+}
+
+fn wait_for_poses(
+    handle: &HeadlessHandle,
+    queue: &mut EventQueue<TestClient>,
+    state: &mut TestClient,
+    timeout: Duration,
+    mut pred: impl FnMut(&[HeadlessWindowPose]) -> bool,
+) -> Vec<HeadlessWindowPose> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        queue.roundtrip(state).expect("Wayland roundtrip");
+        let poses = handle.window_poses().expect("query window poses");
+        if pred(&poses) {
+            return poses;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    panic!("timed out waiting for expected compositor window poses");
+}
+
+fn visual_rect_of(pose: &kylver_core::WindowPose) -> (f64, f64, f64, f64) {
+    let vis_w = f64::from((pose.rect.width * pose.scale).max(1.0));
+    let vis_h = f64::from((pose.rect.height * pose.scale).max(1.0));
+    let vis_x =
+        f64::from(pose.rect.x) + (f64::from(pose.rect.width) - vis_w) * f64::from(pose.anchor.x);
+    let vis_y =
+        f64::from(pose.rect.y) + (f64::from(pose.rect.height) - vis_h) * f64::from(pose.anchor.y);
+    (vis_x, vis_y, vis_w, vis_h)
+}
+
+#[test]
+fn scroll_layout_niri_parity_zero_reflow_tabs_and_hover_guard() {
+    let harness = TestHarness::start_with_layout(Size::new(1200, 720), Some("kylver.scroll"));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    // 1. Open Window 1 -> verify initial size in `kylver.scroll`.
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    w1.toplevel.set_title("Editor".to_owned());
+    w1.toplevel.set_app_id("dev.editor".to_owned());
+    w1.surface.commit();
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size.is_some() && w.activated)
+    });
+    w1.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("roundtrip w1");
+    let w1_initial_size = state.windows[&1].last_size.expect("w1 initial size");
+    let w1_size_changes_before = state.windows[&1].size_changes;
+
+    // 2. Open Window 2 to the right of Window 1 -> Window 1 MUST NOT receive any size reflow!
+    let w2 = ManagedTestWindow::create(2, &mut state, &qh);
+    w2.toplevel.set_title("Terminal".to_owned());
+    w2.toplevel.set_app_id("com.terminal".to_owned());
+    w2.surface.commit();
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&2)
+            .is_some_and(|w| w.last_size.is_some() && w.activated)
+            && s.windows.get(&1).is_some_and(|w| !w.activated)
+    });
+    w2.ack_and_attach(&mut state);
+    w1.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("roundtrip w2");
+    assert_eq!(
+        state.windows[&1].last_size,
+        Some(w1_initial_size),
+        "opening Window 2 in kylver.scroll must not resize Window 1"
+    );
+    assert_eq!(
+        state.windows[&1].size_changes, w1_size_changes_before,
+        "Window 1 must receive zero size reflow configures when Window 2 opens"
+    );
+
+    // 3. Open Window 3 to the right of Window 2.
+    let w3 = ManagedTestWindow::create(3, &mut state, &qh);
+    w3.toplevel.set_title("Browser".to_owned());
+    w3.toplevel.set_app_id("org.browser".to_owned());
+    w3.surface.commit();
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&3)
+            .is_some_and(|w| w.last_size.is_some() && w.activated)
+    });
+    w3.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("roundtrip w3");
+
+    // 4. Consume Window 3 into Window 2's column (`Mod+BracketLeft`) and toggle tabbed display
+    //    (`Mod+T`): Window 3 stays active & visible with a 2-tab strip, Window 2 becomes hidden.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+BracketLeft").expect("parse Mod+BracketLeft"))
+        .expect("send Mod+BracketLeft");
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+T").expect("parse Mod+T"))
+        .expect("send Mod+T");
+
+    let _ = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |ps| {
+            let p2 = ps.iter().find(|p| p.id == WindowId(2));
+            let p3 = ps.iter().find(|p| p.id == WindowId(3));
+            matches!(
+                (p2, p3),
+                (Some(p2), Some(p3))
+                    if p2.desired.hidden
+                        && p2.visual.hidden
+                        && !p3.desired.hidden
+                        && p3.desired.tab_strip.as_ref().is_some_and(|ts| ts.tabs.len() == 2)
+            )
+        },
+    );
+    // Allow spring positions to settle cleanly.
+    std::thread::sleep(Duration::from_millis(250));
+    queue.roundtrip(&mut state).expect("settle tabbed column");
+    let poses = harness.handle.window_poses().expect("settled tabbed poses");
+    let p3 = poses.iter().find(|p| p.id == WindowId(3)).expect("w3 pose");
+    let (p3_x, p3_y, p3_w, p3_h) = visual_rect_of(&p3.visual);
+
+    // 5. Verify `surface_under_pointer` skips the hidden inactive tab (w2) and hits active tab w3.
+    harness
+        .handle
+        .send_pointer_motion(p3_x + p3_w * 0.5, p3_y + p3_h * 0.5)
+        .expect("move pointer over tabbed column");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip pointer over tab");
+    assert_eq!(
+        harness
+            .handle
+            .pointer_target_window()
+            .expect("query pointer target"),
+        Some(WindowId(3)),
+        "surface_under_pointer must skip hidden inactive tab w2 and hit active tab w3"
+    );
+
+    // 6. Click Window 2's tab indicator segment -> switches active tab back to Window 2!
+    let tab_spec = p3
+        .desired
+        .tab_strip
+        .as_ref()
+        .expect("active tab must expose tab_strip");
+    let ssd = SsdEngine::default();
+    let compiled_tab = ssd
+        .compile_tab_indicator(
+            tab_spec,
+            p3_w.round().max(1.0) as u32,
+            p3_h.round().max(1.0) as u32,
+            &SemanticTokens::dark_default(),
+            0,
+        )
+        .expect("compile tab indicator for hit-test");
+    let w2_seg = compiled_tab
+        .segments
+        .iter()
+        .find(|(id, _)| *id == WindowId(2))
+        .expect("w2 tab segment")
+        .1;
+    let click_x = p3_x + f64::from(w2_seg.x + w2_seg.width * 0.5);
+    let click_y = p3_y + f64::from(w2_seg.y + w2_seg.height * 0.5);
+    harness
+        .handle
+        .send_pointer_motion(click_x, click_y)
+        .expect("move pointer to w2 tab segment");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click w2 tab segment");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release w2 tab segment");
+
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.activated)
+            && s.windows.get(&3).is_some_and(|w| !w.activated)
+    });
+    let switched_poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |ps| {
+            let p2 = ps.iter().find(|p| p.id == WindowId(2));
+            let p3 = ps.iter().find(|p| p.id == WindowId(3));
+            matches!(
+                (p2, p3),
+                (Some(p2), Some(p3)) if !p2.desired.hidden && p3.desired.hidden
+            )
+        },
+    );
+    assert!(
+        switched_poses
+            .iter()
+            .find(|p| p.id == WindowId(2))
+            .is_some_and(|p| !p.desired.hidden)
+    );
+
+    // 7. Verify `hover_focusable = false` guard on a peeking edge column:
+    //    Widen column 2 (`Mod+R` cycles 1/2 -> 2/3) so column 1 (w1) peeks partially on the left
+    //    edge (`x < 0`, `right > 50`) with `hover_focusable == false`.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+R").expect("parse Mod+R"))
+        .expect("send Mod+R to widen col 2");
+    let hover_poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |ps| {
+            ps.iter().find(|p| p.id == WindowId(1)).is_some_and(|p1| {
+                !p1.desired.hover_focusable
+                    && p1.desired.rect.x < 0.0
+                    && (p1.desired.rect.x + p1.desired.rect.width) > 40.0
+            })
+        },
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    queue.roundtrip(&mut state).expect("settle widened column");
+    let settled_poses = harness.handle.window_poses().expect("settled hover poses");
+    let p1 = settled_poses
+        .iter()
+        .find(|p| p.id == WindowId(1))
+        .expect("w1 pose");
+    assert!(!p1.desired.hover_focusable);
+    let (p1_x, p1_y, p1_w, p1_h) = visual_rect_of(&p1.visual);
+    let peek_x = ((p1_x + p1_w) * 0.5).clamp(16.0, (p1_x + p1_w - 8.0).max(16.0));
+    let peek_y = p1_y + p1_h * 0.5;
+    let _ = hover_poses;
+
+    // Hover over the peeking left column (w1) without clicking -> focus MUST stay on w2!
+    harness
+        .handle
+        .send_pointer_motion(peek_x, peek_y)
+        .expect("hover peeking w1");
+    std::thread::sleep(Duration::from_millis(120));
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after peeking hover");
+    assert!(
+        state.windows[&2].activated && !state.windows[&1].activated,
+        "hovering a peeking edge column with hover_focusable=false must NOT steal focus or oscillate camera"
+    );
+
+    // Explicitly clicking the peeking edge column DOES focus it.
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click peeking w1");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release peeking w1");
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.activated)
+            && s.windows.get(&2).is_some_and(|w| !w.activated)
+    });
+
+    w3.destroy();
+    w2.destroy();
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean scroll test shutdown");
+}
+
+#[test]
+fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
+    const KEY_ESC: u32 = 1;
+    const KEY_W: u32 = 17;
+    const KEY_ENTER: u32 = 28;
+    const KEY_A: u32 = 30;
+    const KEY_LEFT: u32 = 105;
+    const KEY_RIGHT: u32 = 106;
+
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.scroll"));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    w1.toplevel.set_title("Alpha Editor".to_owned());
+    w1.toplevel.set_app_id("dev.alpha".to_owned());
+    w1.surface.commit();
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    w1.ack_and_attach(&mut state);
+
+    let w2 = ManagedTestWindow::create(2, &mut state, &qh);
+    w2.toplevel.set_title("Beta Term".to_owned());
+    w2.toplevel.set_app_id("com.beta".to_owned());
+    w2.surface.commit();
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    w2.ack_and_attach(&mut state);
+
+    let w3 = ManagedTestWindow::create(3, &mut state, &qh);
+    w3.toplevel.set_title("Gamma Docs".to_owned());
+    w3.toplevel.set_app_id("org.gamma".to_owned());
+    w3.surface.commit();
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&3)
+            .is_some_and(|w| w.last_size.is_some() && w.activated)
+    });
+    w3.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("roundtrip 3 windows");
+
+    // Put w3 into w2's column and switch to tabbed display so w2 is hidden (`hidden == true`).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+BracketLeft").expect("parse Mod+BracketLeft"))
+        .expect("consume w3 into w2 col");
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+T").expect("parse Mod+T"))
+        .expect("tab col 2");
+    let _ = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |ps| {
+            ps.iter()
+                .find(|p| p.id == WindowId(2))
+                .is_some_and(|p| p.desired.hidden)
+                && ps
+                    .iter()
+                    .find(|p| p.id == WindowId(3))
+                    .is_some_and(|p| !p.desired.hidden)
+        },
+    );
+    w1.ack_and_attach(&mut state);
+    w2.ack_and_attach(&mut state);
+    w3.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("flush before overview");
+
+    // Snapshot configure counts right before entering overview to enforce ZERO reflow configures!
+    let cfg_before = (
+        state.windows[&1].configured_count,
+        state.windows[&2].configured_count,
+        state.windows[&3].configured_count,
+    );
+
+    // 1. Trigger `Mod+O` -> enter overview!
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+O").expect("parse Mod+O"))
+        .expect("toggle overview on");
+
+    let ov_poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |ps| {
+            ps.len() == 3
+                && ps
+                    .iter()
+                    .all(|p| !p.desired.hidden && !p.visual.hidden && p.desired.scale < 0.9)
+        },
+    );
+    assert_eq!(ov_poses.len(), 3);
+
+    // Wait for zoom springs to settle so visual scale < 1.0 and bounds match cards cleanly.
+    std::thread::sleep(Duration::from_millis(280));
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip overview settle");
+
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot in overview");
+    let ov = snap.overview.expect("overview snapshot must be active");
+    assert!(ov.active);
+    assert_eq!(ov.window_ids.len(), 3);
+    let orig_sel = ov.selected_window_id.expect("selected window in overview");
+    assert_eq!(orig_sel, 3);
+
+    // Verify metadata sync + scaled visual bounds in window_summaries().
+    let w1_summary = snap.windows.iter().find(|w| w.id == 1).expect("w1 summary");
+    assert_eq!(w1_summary.title, "Alpha Editor");
+    assert_eq!(w1_summary.app_id, "dev.alpha");
+    let w1_orig_w = state.windows[&1].last_size.expect("w1 size").0;
+    assert!(
+        w1_summary.geometry[2] < w1_orig_w,
+        "window_summaries() must report scaled visual width ({}) < unscaled width ({})",
+        w1_summary.geometry[2],
+        w1_orig_w
+    );
+
+    // Verify ALL 3 windows (including hidden tab w2!) are visible with visual.scale < 1.0 and
+    // ZERO xdg_toplevel::configure events were sent!
+    let settled_ov_poses = harness
+        .handle
+        .window_poses()
+        .expect("settled overview poses");
+    for p in &settled_ov_poses {
+        assert!(!p.desired.hidden && !p.visual.hidden);
+        assert!(
+            p.visual.scale < 0.95 && p.visual.scale > 0.25,
+            "overview visual scale for {:?} must be zoomed out, got {}",
+            p.id,
+            p.visual.scale
+        );
+    }
+    assert_eq!(
+        (
+            state.windows[&1].configured_count,
+            state.windows[&2].configured_count,
+            state.windows[&3].configured_count,
+        ),
+        cfg_before,
+        "entering overview MUST send zero xdg_toplevel::configure reflow events"
+    );
+
+    // 2. Real XKB keyboard navigation (`Right` / `Left` / stray `a` / `Escape` cancel).
+    harness
+        .handle
+        .send_key(KEY_RIGHT, true)
+        .expect("press Right");
+    harness
+        .handle
+        .send_key(KEY_RIGHT, false)
+        .expect("release Right");
+    std::thread::sleep(Duration::from_millis(30));
+    let after_right = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snap after Right")
+        .overview
+        .expect("still in overview")
+        .selected_window_id;
+    assert_ne!(after_right, Some(orig_sel), "Right must advance selection");
+
+    harness.handle.send_key(KEY_LEFT, true).expect("press Left");
+    harness
+        .handle
+        .send_key(KEY_LEFT, false)
+        .expect("release Left");
+    std::thread::sleep(Duration::from_millis(30));
+    let after_left = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snap after Left")
+        .overview
+        .expect("still in overview")
+        .selected_window_id;
+    assert_eq!(
+        after_left,
+        Some(orig_sel),
+        "Left must move selection back to original card"
+    );
+
+    // Move selection away again, send stray letter 'a' (must be swallowed), then Escape to cancel.
+    harness
+        .handle
+        .send_key(KEY_RIGHT, true)
+        .expect("press Right 2");
+    harness
+        .handle
+        .send_key(KEY_RIGHT, false)
+        .expect("release Right 2");
+    harness.handle.send_key(KEY_A, true).expect("press stray a");
+    harness
+        .handle
+        .send_key(KEY_A, false)
+        .expect("release stray a");
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snap after stray key")
+            .overview
+            .is_some(),
+        "stray typing must be swallowed while overview stays open"
+    );
+
+    harness
+        .handle
+        .send_key(KEY_ESC, true)
+        .expect("press Escape");
+    harness
+        .handle
+        .send_key(KEY_ESC, false)
+        .expect("release Escape");
+    std::thread::sleep(Duration::from_millis(40));
+    queue.roundtrip(&mut state).expect("roundtrip after Escape");
+    let after_esc = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snap after Escape");
+    assert!(
+        after_esc.overview.is_none(),
+        "Escape must exit overview mode"
+    );
+    assert_eq!(
+        after_esc.focused_window_id,
+        Some(3),
+        "Escape cancel must restore original focused window (w3)"
+    );
+
+    // 3. Re-enter `Mod+O`, select hidden tab `w2`, and press `Enter` -> exits overview, unhides
+    //    and focuses `w2`!
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+O").expect("parse Mod+O"))
+        .expect("re-enter overview");
+    std::thread::sleep(Duration::from_millis(40));
+    for _ in 0..4 {
+        let cur_sel = harness
+            .handle
+            .compositor_snapshot()
+            .expect("snap seeking w2")
+            .overview
+            .expect("overview open")
+            .selected_window_id;
+        if cur_sel == Some(2) {
+            break;
+        }
+        harness
+            .handle
+            .send_key(KEY_RIGHT, true)
+            .expect("step Right");
+        harness
+            .handle
+            .send_key(KEY_RIGHT, false)
+            .expect("release Right");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snap selected w2")
+            .overview
+            .expect("overview open")
+            .selected_window_id,
+        Some(2),
+        "must be able to select formerly-hidden tab w2 in overview"
+    );
+    harness
+        .handle
+        .send_key(KEY_ENTER, true)
+        .expect("press Enter to confirm w2");
+    harness
+        .handle
+        .send_key(KEY_ENTER, false)
+        .expect("release Enter");
+
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.activated)
+    });
+    let after_confirm_poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |ps| {
+            ps.iter()
+                .find(|p| p.id == WindowId(2))
+                .is_some_and(|p| !p.desired.hidden)
+                && ps
+                    .iter()
+                    .find(|p| p.id == WindowId(3))
+                    .is_some_and(|p| p.desired.hidden)
+        },
+    );
+    assert!(
+        after_confirm_poses
+            .iter()
+            .find(|p| p.id == WindowId(2))
+            .is_some_and(|p| !p.desired.hidden)
+    );
+    assert!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snap after Enter")
+            .overview
+            .is_none()
+    );
+
+    // 4. Re-enter `Mod+O`, click directly on Window 1's label pill underneath its card!
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+O").expect("parse Mod+O"))
+        .expect("re-enter overview for label click");
+    std::thread::sleep(Duration::from_millis(280));
+    queue
+        .roundtrip(&mut state)
+        .expect("settle overview for label click");
+    let label_poses = harness
+        .handle
+        .window_poses()
+        .expect("poses for label click");
+    let w1_pose = label_poses
+        .iter()
+        .find(|p| p.id == WindowId(1))
+        .expect("w1 overview pose");
+    let (w1_x, w1_y, w1_w, w1_h) = visual_rect_of(&w1_pose.visual);
+    let label_click_x = w1_x + w1_w * 0.5;
+    let label_click_y =
+        w1_y + w1_h + f64::from(DEFAULT_OVERVIEW_LABEL_GAP) + f64::from(DEFAULT_LABEL_HEIGHT) * 0.5;
+    assert!(
+        label_click_y > w1_y + w1_h + 10.0,
+        "label click must land strictly underneath the card rect"
+    );
+
+    harness
+        .handle
+        .send_pointer_motion(label_click_x, label_click_y)
+        .expect("hover w1 label pill");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click w1 label pill");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release w1 label pill");
+
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.activated)
+    });
+    assert!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snap after label click")
+            .overview
+            .is_none(),
+        "clicking w1's label pill must exit overview and focus w1"
+    );
+
+    // 5. Re-enter `Mod+O`, press `w` -> sends `xdg_toplevel::close` to selected window (w1)!
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+O").expect("parse Mod+O"))
+        .expect("re-enter overview for close");
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snap before w close")
+            .overview
+            .expect("overview active")
+            .selected_window_id,
+        Some(1)
+    );
+    harness
+        .handle
+        .send_key(KEY_W, true)
+        .expect("press w in overview");
+    harness
+        .handle
+        .send_key(KEY_W, false)
+        .expect("release w in overview");
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.closed)
+    });
+
+    w3.destroy();
+    w2.destroy();
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean overview test shutdown");
 }
 
 impl Dispatch<xdg_positioner::XdgPositioner, ()> for TestClient {
