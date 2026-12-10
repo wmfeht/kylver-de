@@ -11,3 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+kylver-compositor.workspace = true
+kylver-core.workspace = true
+tracing-subscriber.workspace = true

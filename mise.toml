@@ -36,18 +36,46 @@ run = '''
 set -euo pipefail
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-env -u DISPLAY -u WAYLAND_SOCKET -u XDG_RUNTIME_DIR -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
+mkdir -p "$tmp/runtime"
+chmod 700 "$tmp/runtime"
+env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
   WAYLAND_DISPLAY=kylver-test-no-wayland \
   DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-test-no-bus \
   NO_AT_BRIDGE=1 \
   CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
   RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
   HOME="$tmp" \
+  XDG_RUNTIME_DIR="$tmp/runtime" \
   XDG_CONFIG_HOME="$tmp/config" \
   XDG_DATA_HOME="$tmp/data" \
   XDG_CACHE_HOME="$tmp/cache" \
   XDG_STATE_HOME="$tmp/state" \
   cargo test --workspace --all-targets --all-features "$@"
+'''
+
+[tasks.test-compositor]
+description = "Run headless Wayland compositor integration tests isolated from the desktop session"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/runtime"
+chmod 700 "$tmp/runtime"
+env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
+  WAYLAND_DISPLAY=kylver-test-no-wayland \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-test-no-bus \
+  NO_AT_BRIDGE=1 \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+  RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$tmp" \
+  XDG_RUNTIME_DIR="$tmp/runtime" \
+  XDG_CONFIG_HOME="$tmp/config" \
+  XDG_DATA_HOME="$tmp/data" \
+  XDG_CACHE_HOME="$tmp/cache" \
+  XDG_STATE_HOME="$tmp/state" \
+  cargo test -p kylver-compositor --test headless_wayland "$@"
 '''
 
 [tasks.deny]
@@ -83,8 +111,13 @@ depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-che
 description = "Build release binaries for kylver, kylver-shell, and kylverctl"
 run = "cargo build --workspace --release"
 
+[tasks.dev]
+description = "Launch an isolated nested kylver dev compositor window with a terminal"
+raw_args = true
+run = "./scripts/kylver-dev.sh"
+
 [tasks.dev-compositor]
-description = "Run the kylver compositor binary"
+description = "Run the kylver compositor binary directly"
 raw_args = true
 run = "cargo run -p kylver --"
 

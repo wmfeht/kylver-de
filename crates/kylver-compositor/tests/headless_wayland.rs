@@ -1,0 +1,401 @@
+//! Headless end-to-end Wayland integration tests against the real Smithay compositor.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Write,
+    os::fd::AsFd,
+    os::unix::net::UnixStream,
+    time::{Duration, Instant},
+};
+
+use kylver_compositor::{BackendKind, CompositorConfig, HeadlessHandle, spawn_headless};
+use kylver_core::Size;
+use rustix::fs::MemfdFlags;
+use tempfile::TempDir;
+use wayland_client::{
+    Connection, Dispatch, EventQueue, QueueHandle,
+    protocol::{
+        wl_buffer, wl_compositor, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    },
+};
+use wayland_protocols::xdg::{
+    decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
+    shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+};
+
+struct TestHarness {
+    _tmp: TempDir,
+    handle: HeadlessHandle,
+}
+
+impl TestHarness {
+    fn start(size: Size) -> Self {
+        let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
+        let sock = tmp.path().join("kylver-test.sock");
+        let config = CompositorConfig {
+            backend: BackendKind::Headless,
+            socket_name: Some(sock.to_string_lossy().into_owned()),
+            initial_size: size,
+            ..CompositorConfig::default()
+        };
+        let handle = spawn_headless(config).expect("spawn headless compositor");
+        Self { _tmp: tmp, handle }
+    }
+
+    fn connect(&self) -> (Connection, EventQueue<TestClient>, TestClient) {
+        let stream =
+            UnixStream::connect(self.handle.socket_path()).expect("connect to headless socket");
+        let conn = Connection::from_socket(stream).expect("create Wayland connection");
+        let event_queue = conn.new_event_queue::<TestClient>();
+        let qh = event_queue.handle();
+        let display = conn.display();
+        let _registry = display.get_registry(&qh, ());
+        let mut state = TestClient::default();
+        let mut queue = event_queue;
+        queue
+            .roundtrip(&mut state)
+            .expect("initial registry roundtrip");
+        (conn, queue, state)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct WindowEvents {
+    last_size: Option<(i32, i32)>,
+    activated: bool,
+    decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+    configured_count: usize,
+}
+
+#[derive(Default)]
+struct TestClient {
+    globals: HashSet<String>,
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    windows: HashMap<u32, WindowEvents>,
+    pending_serials: HashMap<u32, u32>,
+}
+
+struct ManagedTestWindow {
+    tag: u32,
+    surface: wl_surface::WlSurface,
+    xdg_surface: xdg_surface::XdgSurface,
+    toplevel: xdg_toplevel::XdgToplevel,
+    decoration: zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+    _pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+    _memfd: File,
+}
+
+impl ManagedTestWindow {
+    fn create(tag: u32, state: &mut TestClient, qh: &QueueHandle<TestClient>) -> Self {
+        let compositor = state.compositor.as_ref().expect("wl_compositor bound");
+        let shm = state.shm.as_ref().expect("wl_shm bound");
+        let wm_base = state.wm_base.as_ref().expect("xdg_wm_base bound");
+        let deco_mgr = state
+            .decoration_manager
+            .as_ref()
+            .expect("zxdg_decoration_manager_v1 bound");
+
+        let surface = compositor.create_surface(qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, tag);
+        let toplevel = xdg_surface.get_toplevel(qh, tag);
+        let decoration = deco_mgr.get_toplevel_decoration(&toplevel, qh, tag);
+        decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+
+        // Allocate a real 4x4 ARGB8888 wl_shm buffer via safe memfd_create.
+        let fd =
+            rustix::fs::memfd_create("kylver-test-buf", MemfdFlags::CLOEXEC).expect("create memfd");
+        let mut memfd = File::from(fd);
+        let stride = 4 * 4;
+        let bytes = vec![0xff_u8; (stride * 4) as usize];
+        memfd.write_all(&bytes).expect("write shm pixels");
+
+        let pool = shm.create_pool(memfd.as_fd(), stride * 4, qh, ());
+        let buffer = pool.create_buffer(0, 4, 4, stride, wl_shm::Format::Argb8888, qh, ());
+
+        state.windows.insert(tag, WindowEvents::default());
+        surface.commit();
+
+        Self {
+            tag,
+            surface,
+            xdg_surface,
+            toplevel,
+            decoration,
+            _pool: pool,
+            buffer,
+            _memfd: memfd,
+        }
+    }
+
+    fn ack_and_attach(&self, state: &mut TestClient) {
+        if let Some(serial) = state.pending_serials.remove(&self.tag) {
+            self.xdg_surface.ack_configure(serial);
+            self.surface.attach(Some(&self.buffer), 0, 0);
+            self.surface.commit();
+        }
+    }
+
+    fn destroy(self) {
+        self.decoration.destroy();
+        self.toplevel.destroy();
+        self.xdg_surface.destroy();
+        self.buffer.destroy();
+        self.surface.destroy();
+    }
+}
+
+fn pump_until(
+    queue: &mut EventQueue<TestClient>,
+    state: &mut TestClient,
+    timeout: Duration,
+    mut predicate: impl FnMut(&TestClient) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        queue.roundtrip(state).expect("Wayland roundtrip");
+        if predicate(state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for expected Wayland compositor state");
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            state.globals.insert(interface.clone());
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(6),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_shm" => {
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                        name,
+                        version.min(5),
+                        qh,
+                        (),
+                    ));
+                }
+                "zxdg_decoration_manager_v1" => {
+                    state.decoration_manager = Some(
+                        registry.bind::<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "wl_seat" => {
+                    let _ = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ());
+                }
+                "wl_output" => {
+                    let _ =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for TestClient {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, u32> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        &tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.pending_serials.insert(tag, serial);
+            if let Some(entry) = state.windows.get_mut(&tag) {
+                entry.configured_count += 1;
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, u32> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        &tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+            && let Some(entry) = state.windows.get_mut(&tag)
+        {
+            entry.last_size = Some((width, height));
+            entry.activated =
+                states.as_chunks::<4>().0.iter().any(|&chunk| {
+                    u32::from_ne_bytes(chunk) == xdg_toplevel::State::Activated as u32
+                });
+        }
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, u32> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        &tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event
+            && let Ok(mode) = mode.into_result()
+            && let Some(entry) = state.windows.get_mut(&tag)
+        {
+            entry.decoration_mode = Some(mode);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(TestClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(TestClient: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(TestClient: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(TestClient: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(TestClient: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(TestClient: ignore wl_seat::WlSeat);
+wayland_client::delegate_noop!(TestClient: ignore wl_output::WlOutput);
+wayland_client::delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+
+#[test]
+fn advertises_core_protocols_and_prunes_wlr_layer_shell() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn, _queue, state) = harness.connect();
+
+    for required in [
+        "wl_compositor",
+        "wl_shm",
+        "xdg_wm_base",
+        "zxdg_decoration_manager_v1",
+        "wl_seat",
+        "wl_output",
+        "wl_data_device_manager",
+    ] {
+        assert!(
+            state.globals.contains(required),
+            "expected Wayland global `{required}` to be advertised; got {:?}",
+            state.globals
+        );
+    }
+
+    assert!(
+        !state.globals.contains("zwlr_layer_shell_v1"),
+        "wlr-layer-shell must stay pruned from kylver-de"
+    );
+
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn tiles_two_real_xdg_toplevels_and_negotiates_ssd() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    // Window 1 opens -> full usable area (976x576), Activated, ServerSide decoration.
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| {
+            w.last_size == Some((976, 576))
+                && w.activated
+                && w.decoration_mode == Some(zxdg_toplevel_decoration_v1::Mode::ServerSide)
+        })
+    });
+    w1.ack_and_attach(&mut state);
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after w1 attach");
+
+    // Window 2 opens -> master-stack 50/50 split (483x576 each); w2 focused, w1 deactivated.
+    let w2 = ManagedTestWindow::create(2, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        let ok1 = s
+            .windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((483, 576)) && !w.activated);
+        let ok2 = s
+            .windows
+            .get(&2)
+            .is_some_and(|w| w.last_size == Some((483, 576)) && w.activated);
+        ok1 && ok2
+    });
+    w1.ack_and_attach(&mut state);
+    w2.ack_and_attach(&mut state);
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after w2 attach");
+
+    // Window 2 closes -> Window 1 re-expands to 976x576 and regains Activated focus.
+    w2.destroy();
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((976, 576)) && w.activated)
+    });
+
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+fn w1_cleanup_noop(
+    queue: &mut EventQueue<TestClient>,
+    state: &mut TestClient,
+) -> Result<(), String> {
+    let _ = queue.roundtrip(state);
+    Ok(())
+}

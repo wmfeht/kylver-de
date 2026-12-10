@@ -37,6 +37,18 @@ publish = false
 # Add internal crates and shared external dependencies here as crates begin using them
 # (Cargo warns on unused `[workspace.dependencies]` entries).
 [workspace.dependencies]
+kylver-core = { version = "0.1.0", path = "crates/kylver-core" }
+kylver-compositor = { version = "0.1.0", path = "crates/kylver-compositor" }
+
+anyhow = "1.0"
+clap = { version = "4", features = ["derive"] }
+rustix = { version = "1.1", default-features = false, features = ["fs"] }
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "backend_winit", "renderer_gl"] }
+tempfile = "3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -90,6 +90,13 @@ Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
 # Run all local pre-push checks (fmt, compile, clippy, doc, headless test, deny, typos, luau-check)
 mise run check
 
+# Launch an isolated nested dev compositor window (with terminal auto-spawned)
+# Shortcuts: Alt+Return (terminal), Alt+Tab (focus), Alt+Q (close), Alt+Shift+E (quit)
+mise run dev
+
+# Run headless Wayland compositor integration tests (never touches host display)
+mise run test-compositor
+
 # Individual checks
 mise run fmt
 mise run compile

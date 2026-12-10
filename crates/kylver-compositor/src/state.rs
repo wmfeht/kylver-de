@@ -1,0 +1,614 @@
+//! Shared Smithay Wayland protocol state wired to [`kylver_core`].
+
+use std::{collections::HashMap, os::unix::io::OwnedFd, process::Command, time::Instant};
+
+use kylver_core::{Action, CompositorState as CoreState, Effect, Size, WindowId};
+use smithay::{
+    backend::{
+        input::{
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
+            KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        },
+        renderer::utils::on_commit_buffer_handler,
+    },
+    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
+    delegate_xdg_decoration, delegate_xdg_shell,
+    input::{
+        Seat, SeatHandler, SeatState,
+        keyboard::{FilterResult, KeyboardHandle, Keysym, ModifiersState, XkbConfig, keysyms},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle},
+    },
+    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            shell::server::xdg_toplevel,
+        },
+        wayland_server::{
+            Client, DisplayHandle, Resource,
+            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
+            protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+        },
+    },
+    utils::{Logical, Point, SERIAL_COUNTER, Serial, Transform},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+            TraversalAction, with_surface_tree_downward,
+        },
+        output::{OutputHandler, OutputManagerState},
+        selection::{
+            SelectionHandler,
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+            },
+        },
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            decoration::{XdgDecorationHandler, XdgDecorationState},
+        },
+        shm::{ShmHandler, ShmState},
+    },
+};
+use tracing::{debug, info, warn};
+
+/// Per-client Wayland state attached to each connected client.
+#[derive(Default)]
+pub struct ClientState {
+    /// Smithay compositor state tracked per Wayland client.
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, client_id: ClientId) {
+        debug!(?client_id, "wayland client connected");
+    }
+
+    fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
+        debug!(?client_id, ?reason, "wayland client disconnected");
+    }
+}
+
+/// Unified Smithay + [`kylver_core`] compositor state shared by nested and headless backends.
+pub struct KylverState {
+    /// Pure Elm compositor model.
+    pub core: CoreState,
+    /// Wayland display handle for flushing and globals.
+    pub display_handle: DisplayHandle,
+    /// Socket name (`WAYLAND_DISPLAY`) bound by this compositor instance.
+    pub socket_name: String,
+    /// `wl_compositor` / `wl_subcompositor` global state.
+    pub compositor_state: CompositorState,
+    /// `xdg_wm_base` global state.
+    pub xdg_shell_state: XdgShellState,
+    /// `zxdg_decoration_manager_v1` global state.
+    pub xdg_decoration_state: XdgDecorationState,
+    /// `wl_shm` global state.
+    pub shm_state: ShmState,
+    /// `wl_output` / `xdg_output` global state.
+    pub output_manager_state: OutputManagerState,
+    /// `wl_seat` global state.
+    pub seat_state: SeatState<Self>,
+    /// `wl_data_device_manager` global state.
+    pub data_device_state: DataDeviceState,
+    /// Primary Wayland seat.
+    pub seat: Seat<Self>,
+    /// Keyboard handle on the primary seat.
+    pub keyboard: KeyboardHandle<Self>,
+    /// Pointer handle on the primary seat.
+    pub pointer: PointerHandle<Self>,
+    /// Primary virtual or nested output.
+    pub output: Output,
+    /// Map of managed [`WindowId`] to Smithay [`ToplevelSurface`].
+    pub windows: HashMap<WindowId, ToplevelSurface>,
+    /// Reverse lookup from `wl_surface` [`ObjectId`] to [`WindowId`].
+    pub surface_to_window: HashMap<ObjectId, WindowId>,
+    /// Current logical pointer position.
+    pub pointer_location: Point<f64, Logical>,
+    /// Compositor start instant for Wayland millisecond timestamps.
+    pub start_time: Instant,
+    /// Set to `true` when the compositor should exit its event loop.
+    pub should_quit: bool,
+    /// Whether renderer buffer bookkeeping (`on_commit_buffer_handler`) should run on commits.
+    pub track_renderer_buffers: bool,
+    /// Terminal executable used by `Alt+Return` in interactive dev sessions.
+    pub terminal_cmd: String,
+}
+
+impl KylverState {
+    /// Initializes Smithay protocol globals and the pure [`kylver_core`] model.
+    ///
+    /// # Errors
+    /// Returns an error if adding the XKB keyboard to the primary seat fails.
+    pub fn new(
+        display_handle: DisplayHandle,
+        socket_name: String,
+        initial_size: Size,
+        track_renderer_buffers: bool,
+    ) -> anyhow::Result<Self> {
+        let compositor_state = CompositorState::new::<Self>(&display_handle);
+        let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
+        let shm_state = ShmState::new::<Self>(&display_handle, Vec::new());
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
+        let mut seat_state = SeatState::new();
+        let data_device_state = DataDeviceState::new::<Self>(&display_handle);
+
+        let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
+        let keyboard = seat
+            .add_keyboard(XkbConfig::default(), 200, 25)
+            .map_err(|err| anyhow::anyhow!("failed to initialize xkb keyboard: {err}"))?;
+        let pointer = seat.add_pointer();
+
+        let output = Output::new(
+            "kylver-0".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Kylver".to_owned(),
+                model: "Virtual".to_owned(),
+            },
+        );
+        let mode = OutputMode {
+            size: (initial_size.width.max(1), initial_size.height.max(1)).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            None,
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        let _output_global = output.create_global::<Self>(&display_handle);
+
+        let terminal_cmd = std::env::var("TERMINAL").unwrap_or_else(|_| "foot".to_owned());
+
+        Ok(Self {
+            core: CoreState::new(initial_size),
+            display_handle,
+            socket_name,
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            seat,
+            keyboard,
+            pointer,
+            output,
+            windows: HashMap::new(),
+            surface_to_window: HashMap::new(),
+            pointer_location: (0.0, 0.0).into(),
+            start_time: Instant::now(),
+            should_quit: false,
+            track_renderer_buffers,
+            terminal_cmd,
+        })
+    }
+
+    /// Dispatches an [`Action`] through [`kylver_core::reduce`] and executes emitted [`Effect`]s.
+    pub fn dispatch(&mut self, action: Action) {
+        let effects = kylver_core::reduce(&mut self.core, action);
+        for effect in effects {
+            self.execute_effect(effect);
+        }
+    }
+
+    fn execute_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::ConfigureWindow {
+                id,
+                size,
+                activated,
+            } => {
+                if let Some(toplevel) = self.windows.get(&id) {
+                    toplevel.with_pending_state(|pending| {
+                        pending.size = Some((size.width.max(1), size.height.max(1)).into());
+                        if activated {
+                            pending.states.set(xdg_toplevel::State::Activated);
+                        } else {
+                            pending.states.unset(xdg_toplevel::State::Activated);
+                        }
+                    });
+                    toplevel.send_configure();
+                }
+            }
+            Effect::SetKeyboardFocus { id } => {
+                let surface = id
+                    .and_then(|win_id| self.windows.get(&win_id))
+                    .map(|toplevel| toplevel.wl_surface().clone());
+                let serial = SERIAL_COUNTER.next_serial();
+                let keyboard = self.keyboard.clone();
+                keyboard.set_focus(self, surface, serial);
+            }
+            Effect::CloseWindow { id } => {
+                if let Some(toplevel) = self.windows.get(&id) {
+                    toplevel.send_close();
+                }
+            }
+        }
+    }
+
+    /// Updates output geometry and runs [`Action::OutputResized`].
+    pub fn resize_output(&mut self, size: Size) {
+        let clamped = Size::new(size.width.max(1), size.height.max(1));
+        let mode = OutputMode {
+            size: (clamped.width, clamped.height).into(),
+            refresh: 60_000,
+        };
+        self.output
+            .change_current_state(Some(mode), None, None, None);
+        self.output.set_preferred(mode);
+        self.dispatch(Action::OutputResized(clamped));
+    }
+
+    /// Sends Wayland frame-done callbacks to every mapped toplevel surface tree.
+    pub fn send_frame_callbacks(&self) {
+        let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+        for toplevel in self.windows.values() {
+            send_frames_surface_tree(toplevel.wl_surface(), time_ms);
+        }
+    }
+
+    /// Processes a backend input event (keyboard shortcuts, pointer focus, and forwarding).
+    pub fn handle_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        match event {
+            InputEvent::Keyboard { event } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = Event::time_msec(&event);
+                let key_state = event.state();
+                let keyboard = self.keyboard.clone();
+
+                let shortcut = keyboard.input::<ShortcutAction, _>(
+                    self,
+                    event.key_code(),
+                    key_state,
+                    serial,
+                    time,
+                    |_, modifiers, keysym_handle| {
+                        if key_state == KeyState::Pressed {
+                            let sym = keysym_handle.modified_sym();
+                            if let Some(action) = match_dev_shortcut(*modifiers, sym) {
+                                return FilterResult::Intercept(action);
+                            }
+                        }
+                        FilterResult::Forward
+                    },
+                );
+
+                if let Some(action) = shortcut {
+                    self.run_shortcut(action);
+                }
+            }
+            InputEvent::PointerMotionAbsolute { event } => {
+                let out_size = self.core.output_size();
+                let pos = event.position_transformed((out_size.width, out_size.height).into());
+                self.pointer_location = pos;
+                let serial = SERIAL_COUNTER.next_serial();
+                let under = self.surface_under_pointer();
+                let pointer = self.pointer.clone();
+                pointer.motion(
+                    self,
+                    under,
+                    &MotionEvent {
+                        location: pos,
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                pointer.frame(self);
+            }
+            InputEvent::PointerButton { event } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let button = event.button_code();
+                let state = event.state();
+
+                if state == ButtonState::Pressed
+                    && let Some((win_id, _, _)) = self.core.window_at(
+                        self.pointer_location.x as f32,
+                        self.pointer_location.y as f32,
+                    )
+                {
+                    self.dispatch(Action::FocusWindow { id: win_id });
+                }
+
+                let pointer = self.pointer.clone();
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state,
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                pointer.frame(self);
+            }
+            InputEvent::PointerAxis { event } => {
+                let source = event.source();
+                let horizontal = event
+                    .amount(Axis::Horizontal)
+                    .or_else(|| {
+                        event
+                            .amount_v120(Axis::Horizontal)
+                            .map(|v| v * 15.0 / 120.0)
+                    })
+                    .unwrap_or(0.0);
+                let vertical = event
+                    .amount(Axis::Vertical)
+                    .or_else(|| event.amount_v120(Axis::Vertical).map(|v| v * 15.0 / 120.0))
+                    .unwrap_or(0.0);
+
+                let mut frame = AxisFrame::new(event.time_msec()).source(source);
+                if horizontal != 0.0 {
+                    frame = frame.value(Axis::Horizontal, horizontal);
+                }
+                if vertical != 0.0 {
+                    frame = frame.value(Axis::Vertical, vertical);
+                }
+                if source == AxisSource::Finger {
+                    if event.amount(Axis::Horizontal) == Some(0.0) {
+                        frame = frame.stop(Axis::Horizontal);
+                    }
+                    if event.amount(Axis::Vertical) == Some(0.0) {
+                        frame = frame.stop(Axis::Vertical);
+                    }
+                }
+
+                let pointer = self.pointer.clone();
+                pointer.axis(self, frame);
+                pointer.frame(self);
+            }
+            _ => {}
+        }
+    }
+
+    fn surface_under_pointer(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let (win_id, _, _) = self.core.window_at(
+            self.pointer_location.x as f32,
+            self.pointer_location.y as f32,
+        )?;
+        let win_state = self.core.window(win_id)?;
+        let toplevel = self.windows.get(&win_id)?;
+        let origin: Point<f64, Logical> = (
+            f64::from(win_state.desired_pose.rect.x),
+            f64::from(win_state.desired_pose.rect.y),
+        )
+            .into();
+        Some((toplevel.wl_surface().clone(), origin))
+    }
+
+    fn run_shortcut(&mut self, action: ShortcutAction) {
+        match action {
+            ShortcutAction::SpawnTerminal => {
+                info!(
+                    cmd = %self.terminal_cmd,
+                    wayland_display = %self.socket_name,
+                    "spawning terminal"
+                );
+                if let Err(err) = Command::new(&self.terminal_cmd)
+                    .env("WAYLAND_DISPLAY", &self.socket_name)
+                    .env_remove("DISPLAY")
+                    .spawn()
+                {
+                    warn!(cmd = %self.terminal_cmd, error = %err, "failed to spawn terminal");
+                }
+            }
+            ShortcutAction::CloseFocused => self.dispatch(Action::CloseFocused),
+            ShortcutAction::FocusNext => self.dispatch(Action::FocusNext),
+            ShortcutAction::Quit => {
+                info!("quit shortcut triggered");
+                self.should_quit = true;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ShortcutAction {
+    SpawnTerminal,
+    CloseFocused,
+    FocusNext,
+    Quit,
+}
+
+fn match_dev_shortcut(modifiers: ModifiersState, sym: Keysym) -> Option<ShortcutAction> {
+    if !modifiers.alt {
+        return None;
+    }
+    match sym.raw() {
+        keysyms::KEY_Return => Some(ShortcutAction::SpawnTerminal),
+        keysyms::KEY_q | keysyms::KEY_Q => Some(ShortcutAction::CloseFocused),
+        keysyms::KEY_Tab => Some(ShortcutAction::FocusNext),
+        keysyms::KEY_E | keysyms::KEY_e if modifiers.shift => Some(ShortcutAction::Quit),
+        _ => None,
+    }
+}
+
+fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |_surf, states, &()| {
+            for callback in states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .frame_callbacks
+                .drain(..)
+            {
+                callback.done(time);
+            }
+        },
+        |_, _, &()| true,
+    );
+}
+
+impl CompositorHandler for KylverState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client
+            .get_data::<ClientState>()
+            .expect("every accepted client carries ClientState")
+            .compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        if self.track_renderer_buffers {
+            on_commit_buffer_handler::<Self>(surface);
+        }
+
+        let Some(&win_id) = self.surface_to_window.get(&surface.id()) else {
+            return;
+        };
+
+        // Ensure newly created toplevels receive an initial configure if not yet sent.
+        if let Some(toplevel) = self.windows.get(&win_id)
+            && !toplevel.is_initial_configure_sent()
+        {
+            toplevel.send_configure();
+        }
+
+        // Notify pure core when a client commits a concrete buffer size.
+        if let Some(size) = smithay::wayland::compositor::with_states(surface, |states| {
+            let mut guard = states.cached_state.get::<SurfaceAttributes>();
+            guard.current().buffer.as_ref().and_then(|assignment| {
+                if let smithay::wayland::compositor::BufferAssignment::NewBuffer(buf) = assignment {
+                    smithay::backend::renderer::buffer_dimensions(buf)
+                        .map(|dims| Size::new(dims.w, dims.h))
+                } else {
+                    None
+                }
+            })
+        }) {
+            self.dispatch(Action::WindowCommittedSize { id: win_id, size });
+        }
+    }
+}
+
+impl BufferHandler for KylverState {
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+impl ShmHandler for KylverState {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl OutputHandler for KylverState {}
+
+impl XdgShellHandler for KylverState {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        let id = self.core.allocate_window_id();
+        let wl_id = surface.wl_surface().id();
+        self.windows.insert(id, surface);
+        self.surface_to_window.insert(wl_id, id);
+        info!(?id, "new xdg_toplevel");
+        self.dispatch(Action::WindowAdded { id });
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(id) = self.surface_to_window.remove(&wl_id) {
+            self.windows.remove(&id);
+            info!(?id, "xdg_toplevel destroyed");
+            self.dispatch(Action::WindowRemoved { id });
+        }
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        if let Err(err) = surface.send_configure() {
+            warn!(error = %err, "failed to configure xdg_popup");
+        }
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        _positioner: PositionerState,
+        token: u32,
+    ) {
+        surface.send_repositioned(token);
+    }
+}
+
+impl XdgDecorationHandler for KylverState {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+}
+
+impl SeatHandler for KylverState {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+
+    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+
+    fn cursor_image(
+        &mut self,
+        _seat: &Seat<Self>,
+        _image: smithay::input::pointer::CursorImageStatus,
+    ) {
+    }
+}
+
+impl SelectionHandler for KylverState {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for KylverState {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for KylverState {}
+
+impl ServerDndGrabHandler for KylverState {
+    fn send(&mut self, _mime_type: String, _fd: OwnedFd, _seat: Seat<Self>) {}
+}
+
+delegate_compositor!(KylverState);
+delegate_shm!(KylverState);
+delegate_output!(KylverState);
+delegate_xdg_shell!(KylverState);
+delegate_xdg_decoration!(KylverState);
+delegate_seat!(KylverState);
+delegate_data_device!(KylverState);

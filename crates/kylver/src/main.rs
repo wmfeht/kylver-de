@@ -1,3 +1,73 @@
 //! Thin binary entrypoint for the `kylver` Wayland compositor.
 
-fn main() {}
+use std::path::PathBuf;
+
+use clap::{Parser, ValueEnum};
+use kylver_compositor::{BackendKind, CompositorConfig};
+use kylver_core::Size;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBackend {
+    /// Windowed nested development backend (winit + GLES).
+    Nested,
+    /// Headless Wayland server backend (no GPU or host display required).
+    Headless,
+}
+
+impl From<CliBackend> for BackendKind {
+    fn from(value: CliBackend) -> Self {
+        match value {
+            CliBackend::Nested => Self::Nested,
+            CliBackend::Headless => Self::Headless,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "kylver", version, about = "Kylver unified Wayland compositor")]
+struct Cli {
+    /// Execution backend to launch.
+    #[arg(long, value_enum, default_value_t = CliBackend::Nested)]
+    backend: CliBackend,
+
+    /// Explicit WAYLAND_DISPLAY socket name (auto-assigned if omitted).
+    #[arg(long)]
+    socket: Option<String>,
+
+    /// Initial logical output width in pixels.
+    #[arg(long, default_value_t = 1440)]
+    width: i32,
+
+    /// Initial logical output height in pixels.
+    #[arg(long, default_value_t = 900)]
+    height: i32,
+
+    /// Write the bound WAYLAND_DISPLAY socket name to this path once listening.
+    #[arg(long)]
+    ready_file: Option<PathBuf>,
+
+    /// Optional command (and arguments) to spawn inside the compositor once ready.
+    #[arg(last = true)]
+    spawn: Vec<String>,
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("kylver=info,kylver_compositor=info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let config = CompositorConfig {
+        backend: cli.backend.into(),
+        socket_name: cli.socket,
+        initial_size: Size::new(cli.width, cli.height),
+        spawn_command: cli.spawn,
+        ready_file: cli.ready_file,
+    };
+
+    kylver_compositor::run(config)
+}

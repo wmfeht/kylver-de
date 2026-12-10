@@ -1,0 +1,213 @@
+//! Nested windowed dev backend (`winit` + Smithay `GlesRenderer`).
+//!
+//! Runs `kylver` inside an existing host Wayland/X11 desktop session for rapid local iteration
+//! without switching TTYs. Will later be joined by the DRM/KMS + `kylver-gpu` (`ash`/`wgpu`)
+//! production backend.
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Context;
+use kylver_core::Size;
+use smithay::{
+    backend::{
+        renderer::{
+            Color32F, Frame, Renderer,
+            element::{
+                Id, Kind,
+                solid::SolidColorRenderElement,
+                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+            },
+            gles::GlesRenderer,
+            utils::{CommitCounter, draw_render_elements},
+        },
+        winit::{self, WinitEvent},
+    },
+    reexports::{
+        wayland_server::Display,
+        winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::WindowAttributes},
+    },
+    utils::{Physical, Rectangle, Transform},
+};
+use tracing::{info, warn};
+
+use crate::{
+    CompositorConfig,
+    state::{ClientState, KylverState},
+    write_ready_file,
+};
+
+const BG_COLOR: Color32F = Color32F::new(0.067, 0.075, 0.094, 1.0);
+const FOCUSED_BORDER_COLOR: Color32F = Color32F::new(0.369, 0.612, 1.0, 1.0);
+const UNFOCUSED_BORDER_COLOR: Color32F = Color32F::new(0.18, 0.21, 0.27, 1.0);
+const BORDER_PX: i32 = 2;
+
+/// Runs the nested winit development compositor on the current thread.
+///
+/// # Errors
+/// Returns an error if the winit window, GLES renderer, or Wayland socket cannot be initialized.
+pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
+    let mut display: Display<KylverState> =
+        Display::new().context("failed to create Wayland display")?;
+    let display_handle = display.handle();
+
+    let (listener, socket_name, _) =
+        crate::backend::headless::bind_socket(config.socket_name.as_deref())?;
+
+    let window_attrs = WindowAttributes::default()
+        .with_title(format!("kylver (nested dev — {socket_name})"))
+        .with_inner_size(LogicalSize::new(
+            f64::from(config.initial_size.width.max(320)),
+            f64::from(config.initial_size.height.max(240)),
+        ));
+
+    let (mut backend, mut winit) = winit::init_from_attributes::<GlesRenderer>(window_attrs)
+        .map_err(|err| anyhow::anyhow!("failed to initialize nested winit backend: {err}"))?;
+
+    let initial_phys = backend.window_size();
+    let initial_size = Size::new(initial_phys.w, initial_phys.h);
+
+    let mut state = KylverState::new(display_handle, socket_name.clone(), initial_size, true)?;
+
+    if let Some(path) = config.ready_file.as_deref() {
+        write_ready_file(path, &socket_name)?;
+    }
+
+    info!(
+        wayland_display = %socket_name,
+        width = initial_size.width,
+        height = initial_size.height,
+        "kylver nested dev compositor started (Alt+Return: terminal, Alt+Tab: focus, Alt+Q: close, Alt+Shift+E: quit)"
+    );
+    crate::spawn_initial_command(&config.spawn_command, &socket_name);
+
+    let mut clients = Vec::new();
+    let border_id = Id::new();
+
+    while !state.should_quit {
+        let status = winit.dispatch_new_events(|event| match event {
+            WinitEvent::Resized { size, .. } => {
+                state.resize_output(Size::new(size.w, size.h));
+            }
+            WinitEvent::Input(input) => {
+                state.handle_input_event(input);
+            }
+            WinitEvent::CloseRequested => {
+                state.should_quit = true;
+            }
+            WinitEvent::Focus(_) | WinitEvent::Redraw => {}
+        });
+
+        if matches!(status, PumpStatus::Exit(_)) || state.should_quit {
+            break;
+        }
+
+        // Accept any pending Wayland client connections.
+        while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
+            match display
+                .handle()
+                .insert_client(stream, Arc::new(ClientState::default()))
+            {
+                Ok(client) => clients.push(client),
+                Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+            }
+        }
+
+        display
+            .dispatch_clients(&mut state)
+            .context("Wayland client dispatch failed")?;
+
+        let size = backend.window_size();
+        let damage = Rectangle::from_size(size);
+
+        {
+            let (renderer, mut framebuffer) = backend
+                .bind()
+                .map_err(|err| anyhow::anyhow!("failed to bind winit framebuffer: {err}"))?;
+
+            let ordered = state.core.windows_back_to_front();
+            let focused_id = state.core.focused_window();
+
+            let mut border_elements: Vec<SolidColorRenderElement> =
+                Vec::with_capacity(ordered.len());
+            let mut surface_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+
+            for win in &ordered {
+                let rect = win.desired_pose.rect;
+                let x = rect.x.round() as i32;
+                let y = rect.y.round() as i32;
+                let w = (rect.width.round() as i32).max(1);
+                let h = (rect.height.round() as i32).max(1);
+
+                let border_color = if focused_id == Some(win.id) {
+                    FOCUSED_BORDER_COLOR
+                } else {
+                    UNFOCUSED_BORDER_COLOR
+                };
+                let border_rect: Rectangle<i32, Physical> = Rectangle::new(
+                    (x - BORDER_PX, y - BORDER_PX).into(),
+                    (w + BORDER_PX * 2, h + BORDER_PX * 2).into(),
+                );
+                border_elements.push(SolidColorRenderElement::new(
+                    border_id.clone(),
+                    border_rect,
+                    CommitCounter::default(),
+                    border_color,
+                    Kind::Unspecified,
+                ));
+
+                if let Some(toplevel) = state.windows.get(&win.id) {
+                    let elems = render_elements_from_surface_tree::<
+                        _,
+                        WaylandSurfaceRenderElement<GlesRenderer>,
+                    >(
+                        renderer,
+                        toplevel.wl_surface(),
+                        (x, y),
+                        1.0,
+                        win.desired_pose.opacity,
+                        Kind::Unspecified,
+                    );
+                    surface_elements.extend(elems);
+                }
+            }
+
+            let mut frame = renderer
+                .render(&mut framebuffer, size, Transform::Flipped180)
+                .map_err(|err| anyhow::anyhow!("failed to start frame: {err}"))?;
+            frame
+                .clear(BG_COLOR, &[damage])
+                .map_err(|err| anyhow::anyhow!("failed to clear frame: {err}"))?;
+            draw_render_elements::<GlesRenderer, _, _>(
+                &mut frame,
+                1.0,
+                &border_elements,
+                &[damage],
+            )
+            .map_err(|err| anyhow::anyhow!("failed to draw borders: {err}"))?;
+            draw_render_elements::<GlesRenderer, _, _>(
+                &mut frame,
+                1.0,
+                &surface_elements,
+                &[damage],
+            )
+            .map_err(|err| anyhow::anyhow!("failed to draw surfaces: {err}"))?;
+            let _ = frame
+                .finish()
+                .map_err(|err| anyhow::anyhow!("failed to finish frame: {err}"))?;
+        }
+
+        state.send_frame_callbacks();
+        display
+            .flush_clients()
+            .context("Wayland client flush failed")?;
+
+        if let Err(err) = backend.submit(Some(&[damage])) {
+            warn!(error = %err, "winit buffer submit failed");
+        }
+
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    info!(wayland_display = %socket_name, "kylver nested dev compositor exited");
+    Ok(())
+}
