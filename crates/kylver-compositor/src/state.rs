@@ -657,8 +657,30 @@ impl KylverState {
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted [`Effect`]s.
     pub fn dispatch(&mut self, action: Action) {
-        if !self.core.is_overview_active() {
+        let was_overview = self.core.is_overview_active();
+        if !was_overview {
             self.refresh_tab_badge_cache();
+        }
+        if !was_overview
+            && matches!(action, Action::OpenOverview | Action::ToggleOverview)
+            && let Some(swipe) = self.active_swipe.take()
+            && swipe.fingers == 3
+        {
+            let cancel_effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::LayoutGesture {
+                    phase: GesturePhase::Cancel,
+                    fingers: 3,
+                    dx: 0.0,
+                    dy: 0.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                },
+                Some(&mut self.layout_registry),
+            );
+            for effect in cancel_effects {
+                self.execute_effect(effect);
+            }
         }
         let should_broadcast = !matches!(
             action,
@@ -679,7 +701,29 @@ impl KylverState {
         for effect in effects {
             self.execute_effect(effect);
         }
-        if self.core.is_overview_active() {
+        let now_overview = self.core.is_overview_active();
+        if was_overview != now_overview
+            && let Some(swipe) = self.active_swipe.take()
+            && !was_overview
+            && swipe.fingers == 3
+        {
+            let cancel_effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::LayoutGesture {
+                    phase: GesturePhase::Cancel,
+                    fingers: 3,
+                    dx: 0.0,
+                    dy: 0.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                },
+                Some(&mut self.layout_registry),
+            );
+            for effect in cancel_effects {
+                self.execute_effect(effect);
+            }
+        }
+        if now_overview {
             self.deactivate_pointer_constraint();
         } else {
             self.overview_pan_drag = false;
@@ -1638,16 +1682,15 @@ impl KylverState {
         let snap = self.theme_store.snapshot();
         let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
 
-        let mut ordered: Vec<(WindowId, WindowPose, kylver_core::TabStripSpec)> = self
+        let mut ordered: Vec<(WindowId, WindowPose, Option<kylver_core::TabStripSpec>)> = self
             .core
             .windows_back_to_front()
             .into_iter()
             .filter_map(|w| {
-                let tab_strip = w.desired_pose.tab_strip.clone()?;
                 let pose = self
                     .visual_pose(w.id)
                     .unwrap_or_else(|| w.desired_pose.clone());
-                (!pose.hidden).then_some((w.id, pose, tab_strip))
+                (!pose.hidden).then_some((w.id, pose, w.desired_pose.tab_strip.clone()))
             })
             .collect();
         ordered.sort_by_key(|(id, pose, _)| (pose.z_index, *id));
@@ -1658,18 +1701,27 @@ impl KylverState {
             let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
             let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
             let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
-            let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
-            let vis_h_u32 = vis_h_f.round().max(1.0) as u32;
-            if let Some(compiled) = self.ssd_engine.compile_tab_indicator(
-                &tab_spec,
-                vis_w_u32,
-                vis_h_u32,
-                &snap.tokens,
-                theme_rev,
-            ) && let Some(clicked_id) =
-                hit_test_tab_segment(&compiled, px - vis_x_f, py - vis_y_f)
-            {
-                return Some(clicked_id);
+
+            if let Some(ref spec) = tab_spec {
+                let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
+                let vis_h_u32 = vis_h_f.round().max(1.0) as u32;
+                if let Some(compiled) = self.ssd_engine.compile_tab_indicator(
+                    spec,
+                    vis_w_u32,
+                    vis_h_u32,
+                    &snap.tokens,
+                    theme_rev,
+                ) && let Some(clicked_id) =
+                    hit_test_tab_segment(&compiled, px - vis_x_f, py - vis_y_f)
+                {
+                    return Some(clicked_id);
+                }
+            }
+
+            // A higher-z window covering `(px, py)` occludes any lower-z tab strips beneath it.
+            let vis_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+            if vis_rect.contains(px, py) {
+                return None;
             }
         }
         None
@@ -2738,7 +2790,7 @@ impl KylverState {
         let py = self.pointer_location.y as f32;
 
         if self.core.is_overview_active() {
-            if state == ButtonState::Released && button == BTN_RIGHT {
+            if state == ButtonState::Released && button == BTN_RIGHT && self.overview_pan_drag {
                 self.overview_pan_drag = false;
                 return;
             }
@@ -2808,6 +2860,30 @@ impl KylverState {
         // When an xdg_popup or DnD grab is active, deliver button events directly to Smithay's
         // grab without starting window move/resize grabs or stealing focus mid-drag.
         if !self.pointer.is_grabbed() {
+            let has_top_panel = self
+                .shell_panel_under_pointer_in_layers(
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
+                .is_some();
+            if state == ButtonState::Pressed
+                && button == BTN_LEFT
+                && !self.is_mod_held()
+                && !has_top_panel
+                && self.popup_surface_under_pointer().is_none()
+                && let Some(clicked_id) = self.tab_indicator_window_at(px, py)
+            {
+                self.dispatch(Action::FocusWindow { id: clicked_id });
+                let expected = self.focused_window_target();
+                if self.shell.exclusive_keyboard_surface().is_none()
+                    && self.keyboard.current_focus() != expected
+                {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(self, expected, serial);
+                }
+                return;
+            }
+
             if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self.surface_under_pointer()
             {
                 if state == ButtonState::Pressed
@@ -2823,23 +2899,6 @@ impl KylverState {
                     keyboard.set_focus(self, Some(FocusTarget::ShellPanel(panel_surface)), serial);
                 }
             } else {
-                if state == ButtonState::Pressed
-                    && button == BTN_LEFT
-                    && !self.is_mod_held()
-                    && self.popup_surface_under_pointer().is_none()
-                    && let Some(clicked_id) = self.tab_indicator_window_at(px, py)
-                {
-                    self.dispatch(Action::FocusWindow { id: clicked_id });
-                    let expected = self.focused_window_target();
-                    if self.shell.exclusive_keyboard_surface().is_none()
-                        && self.keyboard.current_focus() != expected
-                    {
-                        let keyboard = self.keyboard.clone();
-                        keyboard.set_focus(self, expected, serial);
-                    }
-                    return;
-                }
-
                 if state == ButtonState::Pressed
                     && self.is_mod_held()
                     && (button == BTN_LEFT || button == BTN_RIGHT)
@@ -3033,7 +3092,7 @@ impl KylverState {
                     .unwrap_or(0.0);
 
                 if self.core.is_overview_active() {
-                    let delta = if horizontal != 0.0 {
+                    let delta = if horizontal.abs() > vertical.abs() {
                         horizontal
                     } else {
                         vertical
@@ -3111,10 +3170,12 @@ impl KylverState {
                 swipe.last_time_ms = time_ms;
                 swipe.accum_dx += delta.x;
                 swipe.accum_dy += delta.y;
+                let cam_dx = -delta.x * 2.0;
+                let cam_dy = -delta.y * 2.0;
                 if dt_ms > 0 && dt_ms < 500 {
                     let dt_s = f64::from(dt_ms) / 1000.0;
-                    let inst_vx = (delta.x * 2.0) / dt_s;
-                    let inst_vy = (delta.y * 2.0) / dt_s;
+                    let inst_vx = cam_dx / dt_s;
+                    let inst_vy = cam_dy / dt_s;
                     const VEL_SMOOTHING: f64 = 0.35;
                     swipe.vx = swipe.vx * (1.0 - VEL_SMOOTHING) + inst_vx * VEL_SMOOTHING;
                     swipe.vy = swipe.vy * (1.0 - VEL_SMOOTHING) + inst_vy * VEL_SMOOTHING;
@@ -3125,14 +3186,14 @@ impl KylverState {
                 if fingers == 3 {
                     if self.core.is_overview_active() {
                         if delta.x != 0.0 {
-                            self.dispatch(Action::OverviewPanCamera(-delta.x as f32 * 2.0));
+                            self.dispatch(Action::OverviewPanCamera(cam_dx as f32));
                         }
                     } else {
                         self.dispatch(Action::LayoutGesture {
                             phase: GesturePhase::Update,
                             fingers: 3,
-                            dx: delta.x as f32 * 2.0,
-                            dy: delta.y as f32 * 2.0,
+                            dx: cam_dx as f32,
+                            dy: cam_dy as f32,
                             vx: vx as f32,
                             vy: vy as f32,
                         });

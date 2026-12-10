@@ -1051,6 +1051,20 @@ pub fn sync_window_decorations(
         );
     }
 
+    scene
+        .decoration_backings
+        .retain(|surf_id, _| match surf_id {
+            DecorationSurfaceId::WindowLabel { window_id } => next_plans
+                .get(window_id)
+                .and_then(|plan| plan.label)
+                .is_some_and(|(id, _, _)| id == *surf_id),
+            DecorationSurfaceId::TabIndicator { window_id } => next_plans
+                .get(window_id)
+                .and_then(|plan| plan.tab_indicator)
+                .is_some_and(|(id, _, _, _, _)| id == *surf_id),
+            DecorationSurfaceId::NineSlicePatch(_)
+            | DecorationSurfaceId::WindowFullFrame { .. } => true,
+        });
     scene.window_decorations = next_plans;
     updated
 }
@@ -2016,20 +2030,6 @@ pub fn build_scene_elements_with_options(
 
     // 5. Managed windows in front-to-back order.
     for (win_id, pose, committed_size, is_fullscreen) in ordered {
-        if !drop_preview_emitted
-            && grabbed_id != Some(win_id)
-            && let Some(preview_rect) = drop_preview_rect
-        {
-            elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
-                scene.drop_preview_id.clone(),
-                preview_rect,
-                CommitCounter::default(),
-                drop_preview_color,
-                Kind::Unspecified,
-            )));
-            drop_preview_emitted = true;
-        }
-
         let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
         let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
         let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
@@ -2311,6 +2311,22 @@ pub fn build_scene_elements_with_options(
                 clip_rect,
                 pose.opacity,
             )?;
+        }
+
+        // Emit scroll drag drop-zone preview immediately behind the grabbed window (and behind
+        // any higher-z floating windows) so it sits cleanly above lower-z tiled windows.
+        if !drop_preview_emitted
+            && grabbed_id == Some(win_id)
+            && let Some(preview_rect) = drop_preview_rect
+        {
+            elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+                scene.drop_preview_id.clone(),
+                preview_rect,
+                CommitCounter::default(),
+                drop_preview_color,
+                Kind::Unspecified,
+            )));
+            drop_preview_emitted = true;
         }
     }
 

@@ -835,12 +835,14 @@ mod tests {
         let w1 = state.core.allocate_window_id();
         let w2 = state.core.allocate_window_id();
         let w3 = state.core.allocate_window_id();
-        state.dispatch(Action::WindowAdded { id: w1 });
-        state.dispatch(Action::WindowAdded { id: w2 });
-        state.dispatch(Action::WindowAdded { id: w3 });
-        assert_eq!(state.core.focused_window(), Some(w3));
+        let w4 = state.core.allocate_window_id();
+        let w5 = state.core.allocate_window_id();
+        for id in [w1, w2, w3, w4, w5] {
+            state.dispatch(Action::WindowAdded { id });
+        }
+        assert_eq!(state.core.focused_window(), Some(w5));
 
-        // 1. Mod+Wheel left/up switches focused column left (`w3` -> `w2`).
+        // 1. Mod+Wheel left/up switches focused column left (`w5` -> `w4` -> `w3`).
         state.modifiers.logo = true;
         state.handle_input_event::<TestBackend>(InputEvent::PointerAxis {
             event: TestAxis {
@@ -851,9 +853,17 @@ mod tests {
         });
         assert_eq!(
             state.core.focused_window(),
-            Some(w2),
+            Some(w4),
             "Mod+Wheel negative delta must focus column left"
         );
+        state.handle_input_event::<TestBackend>(InputEvent::PointerAxis {
+            event: TestAxis {
+                dx: 0.0,
+                dy: -15.0,
+                time: 110,
+            },
+        });
+        assert_eq!(state.core.focused_window(), Some(w3));
         state.modifiers.logo = false;
 
         // 2. 4-finger swipe up (`accum_dy < -40.0`) opens overview!
@@ -882,23 +892,46 @@ mod tests {
         );
 
         // 3. Home / End / numeric keys inside overview select first / last / indexed windows.
-        //    KEY_HOME = 102, KEY_END = 107, KEY_1 = 2, KEY_2 = 3 (evdev + 8 for XKB).
+        //    KEY_HOME = 102, KEY_END = 107, KEY_3 = 4 (evdev + 8 for XKB).
         state.handle_key_event(Keycode::new(102 + 8), KeyState::Pressed, 250);
         assert_eq!(state.core.overview().selected, Some(w1));
         state.handle_key_event(Keycode::new(107 + 8), KeyState::Pressed, 260);
+        assert_eq!(state.core.overview().selected, Some(w5));
+        state.handle_key_event(Keycode::new(4 + 8), KeyState::Pressed, 270);
         assert_eq!(state.core.overview().selected, Some(w3));
-        state.handle_key_event(Keycode::new(3 + 8), KeyState::Pressed, 270);
-        assert_eq!(state.core.overview().selected, Some(w2));
 
-        // 4. Right-drag pan in overview updates `manual_pan` and shifts `camera_x`.
+        // 4. Right-drag pan in overview shifts `camera_x` on an overflowing 5-card strip and
+        //    stops panning cleanly after `BTN_RIGHT` release.
         let cam_before = state.core.overview().camera_x;
         state.apply_pointer_motion((500.0, 360.0).into(), 280);
         state.apply_pointer_button(0x111, ButtonState::Pressed, 285);
         state.apply_pointer_motion((420.0, 360.0).into(), 295);
         assert!(state.core.overview().manual_pan);
-        // Camera may clamp on small strips, but pan drag state clears cleanly on release.
-        let _ = cam_before;
+        let cam_after_drag = state.core.overview().camera_x;
+        assert!(
+            cam_after_drag > cam_before + 10.0,
+            "right-drag left must increase overview camera_x ({cam_before} -> {cam_after_drag})"
+        );
         state.apply_pointer_button(0x111, ButtonState::Released, 300);
+        state.apply_pointer_motion((300.0, 360.0).into(), 305);
+        assert_eq!(
+            state.core.overview().camera_x,
+            cam_after_drag,
+            "pointer motion after BTN_RIGHT release must not continue panning overview camera"
+        );
+
+        // Dominant-axis wheel selection in overview: small horizontal noise must not beat vertical.
+        state.handle_input_event::<TestBackend>(InputEvent::PointerAxis {
+            event: TestAxis {
+                dx: 2.0,
+                dy: -30.0,
+                time: 308,
+            },
+        });
+        assert!(
+            state.core.overview().camera_x < cam_after_drag,
+            "dominant vertical negative wheel must pan overview camera left"
+        );
 
         // 5. 4-finger swipe down (`accum_dy > 40.0`) confirms and closes overview!
         state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
@@ -924,7 +957,7 @@ mod tests {
             !state.core.is_overview_active(),
             "4-finger swipe down must confirm and close overview"
         );
-        assert_eq!(state.core.focused_window(), Some(w2));
+        assert_eq!(state.core.focused_window(), Some(w3));
 
         // 6. Clicking empty backdrop in overview cancels back to origin window.
         state.dispatch(Action::OpenOverview);
@@ -942,11 +975,14 @@ mod tests {
         );
         assert_eq!(
             state.core.focused_window(),
-            Some(w2),
+            Some(w3),
             "empty backdrop cancel must restore origin focused window"
         );
 
-        // 7. 3-finger swipe in normal `kylver.scroll` snaps springs live and lands cleanly on end.
+        // 7. 3-finger swipe RIGHT (`delta.x > 0`) moves windows right, revealing & focusing a
+        //    column to the LEFT of `w3` (`w1` or `w2`); 3-finger swipe LEFT (`delta.x < 0`) moves
+        //    windows left, advancing focus back RIGHT!
+        let w3_x_before = state.core.window(w3).expect("w3").desired_pose.rect.x;
         state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
             event: TestSwipeBegin {
                 fingers: 3,
@@ -956,21 +992,159 @@ mod tests {
         assert!(state.core.snap_tiled_springs());
         state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
             event: TestSwipeUpdate {
-                dx: 220.0,
+                dx: 280.0,
                 dy: 0.0,
-                time: 520,
+                time: 540,
+            },
+        });
+        let w3_x_mid = state.core.window(w3).expect("w3").desired_pose.rect.x;
+        assert!(
+            w3_x_mid > w3_x_before,
+            "swiping 3 fingers right must move windows right ({w3_x_before} -> {w3_x_mid})"
+        );
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 560,
+            },
+        });
+        assert!(!state.core.snap_tiled_springs());
+        let focused_after_right = state
+            .core
+            .focused_window()
+            .expect("focused after right swipe");
+        assert!(
+            focused_after_right.0 < w3.0,
+            "swiping 3 fingers right from w3 must focus a column to the left, got {focused_after_right:?}"
+        );
+
+        // Swipe LEFT (`delta.x < 0`) to move back to a column to the right.
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 3,
+                time: 600,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: -320.0,
+                dy: 0.0,
+                time: 640,
             },
         });
         state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
             event: TestSwipeEnd {
                 cancelled: false,
-                time: 540,
+                time: 660,
             },
         });
+        let focused_after_left = state
+            .core
+            .focused_window()
+            .expect("focused after left swipe");
+        assert!(
+            focused_after_left.0 > focused_after_right.0,
+            "swiping 3 fingers left from {focused_after_right:?} must focus a column to the right, got {focused_after_left:?}"
+        );
+
+        // 8. Entering overview mid-3-finger-swipe cancels the active swipe cleanly so subsequent
+        //    updates do not pan overview and closing overview does not leave snap_tiled_springs set.
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 3,
+                time: 700,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: 120.0,
+                dy: 0.0,
+                time: 720,
+            },
+        });
+        assert!(state.core.snap_tiled_springs());
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
         assert!(!state.core.snap_tiled_springs());
-        assert!(matches!(
+        let ov_cam_before_stray = state.core.overview().camera_x;
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: -150.0,
+                dy: 0.0,
+                time: 740,
+            },
+        });
+        assert_eq!(
+            state.core.overview().camera_x,
+            ov_cam_before_stray,
+            "stray update from pre-overview swipe must be ignored after overview transition"
+        );
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 760,
+            },
+        });
+        state.dispatch(Action::CloseOverview { confirm: false });
+        assert!(!state.core.snap_tiled_springs());
+
+        // 9. Higher-z floating window covering a tabbed column's tab strip blocks tab click-through.
+        state.dispatch(Action::FocusWindow { id: w5 });
+        state.dispatch(Action::LayoutCommand {
+            command: "consume_or_expel_left".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        state.dispatch(Action::LayoutCommand {
+            command: "toggle_column_tabbed_display".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        let w5_pose = state.visual_pose(w5).expect("w5 pose");
+        let tab_spec = state
+            .core
+            .window(w5)
+            .expect("w5")
+            .desired_pose
+            .tab_strip
+            .clone()
+            .expect("w5 must expose tab_strip");
+        let compiled_tab = state
+            .ssd_engine
+            .compile_tab_indicator(
+                &tab_spec,
+                w5_pose.rect.width.round().max(1.0) as u32,
+                w5_pose.rect.height.round().max(1.0) as u32,
+                &state.theme_store.snapshot().tokens,
+                0,
+            )
+            .expect("compile tab strip");
+        let w4_seg = compiled_tab
+            .segments
+            .iter()
+            .find(|(id, _)| *id == w4)
+            .expect("w4 tab segment")
+            .1;
+        let seg_x = f64::from(w5_pose.rect.x + w4_seg.x + w4_seg.width * 0.5);
+        let seg_y = f64::from(w5_pose.rect.y + w4_seg.y + w4_seg.height * 0.5);
+
+        // Place floating `w1` over the tab strip region -> click must hit `w1`, NOT hidden tab `w4`!
+        state.dispatch(Action::SetFloatingRect {
+            id: w1,
+            rect: kylver_core::Rect::new(0.0, 0.0, 1280.0, 720.0),
+        });
+        state.dispatch(Action::FocusWindow { id: w5 });
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.apply_pointer_motion((seg_x, seg_y).into(), 800);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 805);
+        assert_eq!(
             state.core.focused_window(),
-            Some(WindowId(1) | WindowId(2) | WindowId(3))
-        ));
+            Some(w1),
+            "floating window covering a lower-z tab strip must occlude tab clicks"
+        );
+        let _ = WindowId(0);
     }
 }
