@@ -1558,7 +1558,6 @@ dependencies = [
  "anyhow",
  "kylver-core",
  "kylver-gpu",
- "kylver-kit",
  "kylver-luau",
  "kylver-protocol",
  "kylver-tokens",
@@ -1597,7 +1596,6 @@ dependencies = [
 name = "kylver-kit"
 version = "0.1.0"
 dependencies = [
- "kylver-core",
  "kylver-tokens",
  "rune",
  "rune-kit",
@@ -1657,6 +1655,15 @@ dependencies = [
 [[package]]
 name = "kylver-shell"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "kylver-services",
+ "kylver-shell-core",
+ "kylver-shell-ui",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "kylver-shell-core"

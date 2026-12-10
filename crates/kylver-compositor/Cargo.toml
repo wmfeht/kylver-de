@@ -14,7 +14,6 @@ workspace = true
 anyhow.workspace = true
 kylver-core.workspace = true
 kylver-gpu.workspace = true
-kylver-kit.workspace = true
 kylver-luau.workspace = true
 kylver-protocol = { workspace = true, features = ["server"] }
 kylver-tokens.workspace = true

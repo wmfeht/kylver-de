@@ -2,9 +2,9 @@
 //! `libinput`.
 //!
 //! Launches directly from a Linux virtual terminal (`Ctrl+Alt+F2`), supports native monitor modes
-//! and refresh rates, renders a software pointer cursor and Rune top bar, advertises
-//! `zwp_linux_dmabuf_v1`, and cleanly handles `Ctrl+Alt+F1..F12` VT switching and session
-//! pause/resume.
+//! and refresh rates, renders a software pointer cursor and out-of-process `kylver-shell` panels,
+//! advertises `zwp_linux_dmabuf_v1`, and cleanly handles `Ctrl+Alt+F1..F12` VT switching and
+//! session pause/resume.
 
 use std::{
     os::fd::AsFd,
@@ -14,9 +14,8 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use kylver_core::{Action, Size};
-use kylver_gpu::{MemfdPanelHost, RunePanelRenderer, VulkanHostContext};
-use kylver_kit::top_bar::{BAR_HEIGHT, TopBarState, view as top_bar_view};
+use kylver_core::Size;
+use kylver_gpu::{MemfdPanelHost, VulkanHostContext};
 use smithay::{
     backend::{
         allocator::{
@@ -29,10 +28,7 @@ use smithay::{
             exporter::gbm::GbmFramebufferExporter,
         },
         egl::{EGLContext, EGLDisplay},
-        input::{
-            AbsolutePositionEvent, Axis, ButtonState, Event, InputEvent, PointerAxisEvent,
-            PointerButtonEvent, PointerMotionEvent,
-        },
+        input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{ImportDma, element::memory::MemoryRenderBuffer, gles::GlesRenderer},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
@@ -53,12 +49,8 @@ use tracing::{debug, info, warn};
 
 use crate::{
     CompositorConfig,
-    backend::{
-        launcher::LauncherOverlay,
-        render::{
-            BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer,
-            sync_memfd_panels, sync_top_bar,
-        },
+    backend::render::{
+        BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer, sync_memfd_panels,
     },
     ipc::{IpcServer, resolve_control_socket_path},
     shell_protocol::spawn_trusted_shell,
@@ -85,14 +77,10 @@ struct DrmRuntime {
     compositor: GbmDrmCompositor,
     renderer: GlesRenderer,
     crtc: crtc::Handle,
-    bar_renderer: RunePanelRenderer<TopBarState>,
-    bar_buffer: MemoryRenderBuffer,
-    launcher: LauncherOverlay,
     cursor_buffer: MemoryRenderBuffer,
     scene: SceneRenderState,
     panel_host: Option<MemfdPanelHost>,
     ipc_server: Option<IpcServer>,
-    bar_hovered: bool,
     session_active: bool,
     vblank_pending: bool,
     needs_redraw: bool,
@@ -217,10 +205,6 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     )
         .into();
 
-    let bar_height_px = BAR_HEIGHT.round() as i32;
-    state.default_top_inset = bar_height_px;
-    state.dispatch(Action::SetTopInset(bar_height_px));
-
     let control_socket_path =
         resolve_control_socket_path(config.control_socket.as_deref(), &socket_name);
     let ipc_server = match IpcServer::bind(control_socket_path) {
@@ -263,21 +247,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
     };
 
-    let bar_renderer = RunePanelRenderer::new(
-        TopBarState::default(),
-        top_bar_view,
-        output_size.width.max(1) as u32,
-        bar_height_px.max(1) as u32,
-    );
-    let bar_buffer = MemoryRenderBuffer::new(
-        Fourcc::Abgr8888,
-        (output_size.width.max(1), bar_height_px.max(1)),
-        1,
-        Transform::Normal,
-        None,
-    );
     let cursor_buffer = create_cursor_buffer();
-    let launcher = LauncherOverlay::new(output_size);
 
     let mut libinput_context =
         Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
@@ -397,7 +367,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             Err(err) => {
                 warn!(
                     error = %err,
-                    "failed to spawn trusted kylver-shell on DRM; continuing with fallback chrome"
+                    "failed to spawn trusted kylver-shell on DRM; continuing without shell chrome"
                 );
             }
         }
@@ -424,14 +394,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         compositor,
         renderer,
         crtc: selected.crtc,
-        bar_renderer,
-        bar_buffer,
-        launcher,
         cursor_buffer,
         scene: SceneRenderState::new(),
         panel_host,
         ipc_server,
-        bar_hovered: false,
         session_active: true,
         vblank_pending: false,
         needs_redraw: true,
@@ -442,13 +408,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut animating = false;
 
     while !rt.state.should_quit {
-        let use_external_shell = rt.state.shell.has_mounted_panels();
-        let has_render_work = rt.needs_redraw
-            || animating
-            || (!use_external_shell
-                && (rt.bar_renderer.needs_render() || rt.launcher.needs_render()))
-            || rt.scene.has_active_crossfades()
-            || rt.first_frame;
+        let has_render_work =
+            rt.needs_redraw || animating || rt.scene.has_active_crossfades() || rt.first_frame;
         let has_async_wait = rt.state.shell.any_wants_next_frame()
             || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io);
         let wait_timeout = if !rt.session_active {
@@ -515,63 +476,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             rt.needs_redraw = true;
         }
 
-        let use_external_shell = rt.state.shell.has_mounted_panels();
-        if use_external_shell {
-            if rt.launcher.is_open() {
-                rt.launcher.close();
-            }
-            if rt.bar_hovered {
-                rt.bar_renderer.pointer_leave();
-                rt.bar_hovered = false;
-            }
-            let _ = rt.state.take_launcher_toggle();
-        } else {
-            if rt.state.take_launcher_toggle() {
-                rt.launcher.toggle();
-                if rt.launcher.is_open() {
-                    rt.state.deactivate_pointer_constraint();
-                }
-                rt.needs_redraw = true;
-            }
-            if let Some(app) = rt.launcher.take_launch() {
-                rt.state.spawn_desktop_app(&app);
-                rt.needs_redraw = true;
-            }
-        }
         if rt.state.take_needs_redraw() {
             rt.needs_redraw = true;
         }
 
-        // Only advance animations and re-sync the top bar when we can actually submit a frame
-        // (coalesces 1000 Hz mouse events while waiting for VBlank).
+        // Only advance animations when we can actually submit a frame (coalesces 1000 Hz mouse
+        // events while waiting for VBlank).
         if rt.session_active && !rt.vblank_pending {
             animating = rt.state.tick_animations();
-            let bar_updated = if !use_external_shell
-                && (rt.needs_redraw
-                    || animating
-                    || rt.bar_renderer.needs_render()
-                    || rt.first_frame)
-            {
-                sync_top_bar(&mut rt.state, &mut rt.bar_renderer, &mut rt.bar_buffer)
-            } else {
-                false
-            };
-            if !use_external_shell && rt.state.take_launcher_toggle() {
-                rt.launcher.toggle();
-                if rt.launcher.is_open() {
-                    rt.state.deactivate_pointer_constraint();
-                }
-                rt.needs_redraw = true;
-            }
-            let launcher_updated = if use_external_shell {
-                false
-            } else {
-                rt.launcher.render_if_needed()
-            };
-            if !use_external_shell && let Some(app) = rt.launcher.take_launch() {
-                rt.state.spawn_desktop_app(&app);
-                rt.needs_redraw = true;
-            }
             if rt.state.take_needs_redraw() {
                 rt.needs_redraw = true;
             }
@@ -579,10 +491,6 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             let should_render = rt.needs_redraw
                 || animating
                 || panels_updated
-                || bar_updated
-                || launcher_updated
-                || (!use_external_shell
-                    && (rt.bar_renderer.needs_render() || rt.launcher.needs_render()))
                 || rt.scene.has_active_crossfades()
                 || rt.first_frame;
 
@@ -601,220 +509,22 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 }
 
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
-    if rt.state.shell.has_mounted_panels() {
-        if rt.launcher.is_open() {
-            rt.launcher.close();
-        }
-        if rt.bar_hovered {
-            rt.bar_renderer.pointer_leave();
-            rt.bar_hovered = false;
-        }
-        rt.state.handle_input_event::<LibinputInputBackend>(event);
-        if let Some(vt) = rt.state.take_pending_vt_switch() {
-            info!(vt, "switching virtual terminal via libseat");
-            if let Err(err) = rt.session.change_vt(vt) {
-                warn!(vt, error = %err, "failed to switch virtual terminal");
-            }
-        }
-        rt.needs_redraw = true;
-        return;
-    }
-
-    match event {
-        InputEvent::Keyboard { event } if rt.launcher.is_open() => {
-            let launcher = &mut rt.launcher;
-            rt.state
-                .handle_launcher_key::<LibinputInputBackend>(event, |mods, raw, modified| {
-                    launcher.handle_key_pressed(mods, raw, modified);
-                });
-            if let Some(vt) = rt.state.take_pending_vt_switch() {
-                info!(vt, "switching virtual terminal via libseat");
-                if let Err(err) = rt.session.change_vt(vt) {
-                    warn!(vt, error = %err, "failed to switch virtual terminal");
-                }
-            }
-            if let Some(app) = rt.launcher.take_launch() {
-                rt.state.spawn_desktop_app(&app);
-            }
-            rt.needs_redraw = true;
-        }
-        InputEvent::PointerMotion { event } => {
-            if rt.launcher.is_open() {
-                let next = rt
-                    .state
-                    .clamp_pointer(rt.state.pointer_location + event.delta());
-                rt.state.pointer_location = next;
-                rt.launcher.handle_pointer_motion(next);
-                rt.needs_redraw = true;
-            } else if rt.state.has_active_pointer_constraint()
-                || rt.state.core.active_grab().is_some()
-                || rt.state.has_popup_grab()
-            {
-                if rt.bar_hovered {
-                    rt.bar_renderer.pointer_leave();
-                    rt.bar_hovered = false;
-                }
-                if rt.state.apply_relative_pointer_motion(
-                    event.delta(),
-                    event.delta_unaccel(),
-                    event.time_msec(),
-                    event.time(),
-                ) {
-                    rt.needs_redraw = true;
-                }
-            } else {
-                let next = rt
-                    .state
-                    .clamp_pointer(rt.state.pointer_location + event.delta());
-                let bar_visible = !rt.state.core.has_active_fullscreen();
-                if bar_visible && (next.y < f64::from(BAR_HEIGHT) || rt.bar_renderer.is_pressing())
-                {
-                    rt.state.pointer_location = next;
-                    rt.bar_hovered = true;
-                    rt.bar_renderer.pointer_move(next.x as f32, next.y as f32);
-                    rt.needs_redraw = true;
-                } else {
-                    if rt.bar_hovered {
-                        rt.bar_renderer.pointer_leave();
-                        rt.bar_hovered = false;
-                    }
-                    if rt.state.apply_relative_pointer_motion(
-                        event.delta(),
-                        event.delta_unaccel(),
-                        event.time_msec(),
-                        event.time(),
-                    ) {
-                        rt.needs_redraw = true;
-                    }
-                }
-            }
-        }
-        InputEvent::PointerMotionAbsolute { event } => {
-            let out_size = rt.state.core.output_size();
-            let pos = event.position_transformed((out_size.width, out_size.height).into());
-            let next = rt.state.clamp_pointer(pos);
-            if rt.launcher.is_open() {
-                rt.state.pointer_location = next;
-                rt.launcher.handle_pointer_motion(next);
-            } else {
-                route_pointer_motion(rt, next, event.time_msec());
-            }
-            rt.needs_redraw = true;
-        }
-        InputEvent::PointerButton { event } => {
-            if rt.launcher.is_open() {
-                rt.launcher.handle_pointer_button(
-                    rt.state.pointer_location,
-                    event.button_code(),
-                    event.state(),
-                );
-                if let Some(app) = rt.launcher.take_launch() {
-                    rt.state.spawn_desktop_app(&app);
-                }
-                rt.needs_redraw = true;
-                return;
-            }
-            const BTN_LEFT: u32 = 0x110;
-            let bar_visible = !rt.state.core.has_active_fullscreen();
-            if bar_visible
-                && rt.state.core.active_grab().is_none()
-                && !rt.state.has_popup_grab()
-                && !rt.state.has_active_pointer_constraint()
-                && (rt.state.pointer_location.y < f64::from(BAR_HEIGHT)
-                    || rt.bar_renderer.is_pressing())
-            {
-                if event.button_code() == BTN_LEFT {
-                    let px = rt.state.pointer_location.x as f32;
-                    let py = rt.state.pointer_location.y as f32;
-                    match event.state() {
-                        ButtonState::Pressed => rt.bar_renderer.pointer_down(px, py),
-                        ButtonState::Released => rt.bar_renderer.pointer_up(px, py),
-                    }
-                    if let Some(ws_id) = rt
-                        .bar_renderer
-                        .inspect_state(TopBarState::take_workspace_switch)
-                    {
-                        rt.state.dispatch(Action::SwitchWorkspace(ws_id));
-                    }
-                    if rt
-                        .bar_renderer
-                        .inspect_state(TopBarState::take_launcher_toggle)
-                    {
-                        rt.launcher.toggle();
-                    }
-                }
-            } else {
-                rt.state
-                    .handle_input_event::<LibinputInputBackend>(InputEvent::PointerButton {
-                        event,
-                    });
-            }
-            rt.needs_redraw = true;
-        }
-        InputEvent::PointerAxis { event } if rt.launcher.is_open() => {
-            let vertical = event
-                .amount(Axis::Vertical)
-                .or_else(|| event.amount_v120(Axis::Vertical).map(|v| v * 15.0 / 120.0))
-                .unwrap_or(0.0);
-            rt.launcher.handle_pointer_axis(vertical);
-            rt.needs_redraw = true;
-        }
-        other => {
-            rt.state.handle_input_event::<LibinputInputBackend>(other);
-            if let Some(vt) = rt.state.take_pending_vt_switch() {
-                info!(vt, "switching virtual terminal via libseat");
-                if let Err(err) = rt.session.change_vt(vt) {
-                    warn!(vt, error = %err, "failed to switch virtual terminal");
-                }
-            }
-            if rt.state.take_launcher_toggle() {
-                rt.launcher.toggle();
-                if rt.launcher.is_open() {
-                    rt.state.deactivate_pointer_constraint();
-                }
-            }
-            rt.needs_redraw = true;
+    rt.state.handle_input_event::<LibinputInputBackend>(event);
+    if let Some(vt) = rt.state.take_pending_vt_switch() {
+        info!(vt, "switching virtual terminal via libseat");
+        if let Err(err) = rt.session.change_vt(vt) {
+            warn!(vt, error = %err, "failed to switch virtual terminal");
         }
     }
-}
-
-fn route_pointer_motion(
-    rt: &mut DrmRuntime,
-    pos: smithay::utils::Point<f64, smithay::utils::Logical>,
-    time_msec: u32,
-) {
-    let bar_visible = !rt.state.core.has_active_fullscreen();
-    if bar_visible
-        && rt.state.core.active_grab().is_none()
-        && !rt.state.has_popup_grab()
-        && !rt.state.has_active_pointer_constraint()
-        && (pos.y < f64::from(BAR_HEIGHT) || rt.bar_renderer.is_pressing())
-    {
-        rt.state.pointer_location = pos;
-        rt.bar_hovered = true;
-        rt.bar_renderer.pointer_move(pos.x as f32, pos.y as f32);
-    } else {
-        if rt.bar_hovered {
-            rt.bar_renderer.pointer_leave();
-            rt.bar_hovered = false;
-        }
-        rt.state.apply_pointer_motion(pos, time_msec);
-    }
+    rt.needs_redraw = true;
 }
 
 fn render_drm_frame(rt: &mut DrmRuntime) {
-    let use_external_shell = rt.state.shell.has_mounted_panels();
-    let legacy_bar = (!use_external_shell).then_some(&rt.bar_buffer);
-    let legacy_launcher = (!use_external_shell)
-        .then(|| rt.launcher.render_ref())
-        .flatten();
     let elements = match build_scene_elements(
         &mut rt.renderer,
         &rt.state,
         &mut rt.scene,
-        legacy_bar,
         Some(&rt.cursor_buffer),
-        legacy_launcher,
     ) {
         Ok(elems) => elems,
         Err(err) => {

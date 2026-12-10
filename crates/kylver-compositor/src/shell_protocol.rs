@@ -447,6 +447,22 @@ pub fn spawn_trusted_shell(
     binary_hint: Option<&Path>,
     socket_name: &str,
 ) -> anyhow::Result<(Client, Child)> {
+    spawn_trusted_shell_with_args(display_handle, binary_hint, &[], socket_name)
+}
+
+/// Spawns the trusted out-of-process `kylver-shell` binary with explicit CLI arguments,
+/// connected via a pre-authenticated `UnixStream::pair()` (`WAYLAND_SOCKET`) with
+/// `ClientState::is_trusted_shell = true`.
+///
+/// # Errors
+/// Returns an error if creating the socket pair, clearing `FD_CLOEXEC`, spawning `kylver-shell`,
+/// or inserting the trusted client into `display_handle` fails.
+pub fn spawn_trusted_shell_with_args(
+    display_handle: &DisplayHandle,
+    binary_hint: Option<&Path>,
+    args: &[&str],
+    socket_name: &str,
+) -> anyhow::Result<(Client, Child)> {
     let binary = resolve_shell_binary(binary_hint);
     let (parent, child_stream) =
         UnixStream::pair().context("failed to create UnixStream pair for kylver-shell")?;
@@ -456,7 +472,8 @@ pub fn spawn_trusted_shell(
     let child_fd = child_stream.as_raw_fd();
 
     let mut cmd = Command::new(&binary);
-    cmd.env("WAYLAND_SOCKET", child_fd.to_string())
+    cmd.args(args)
+        .env("WAYLAND_SOCKET", child_fd.to_string())
         .env("WAYLAND_DISPLAY", socket_name)
         .env("XDG_SESSION_TYPE", "wayland");
 
@@ -481,6 +498,7 @@ pub fn spawn_trusted_shell(
     info!(
         binary = %binary.display(),
         pid = child.id(),
+        ?args,
         wayland_display = socket_name,
         "spawned trusted out-of-process kylver-shell"
     );
@@ -488,9 +506,19 @@ pub fn spawn_trusted_shell(
     Ok((client, child))
 }
 
-fn resolve_shell_binary(binary_hint: Option<&Path>) -> PathBuf {
+/// Resolves the `kylver-shell` executable path in priority order:
+/// 1. Explicit `binary_hint` if provided.
+/// 2. Non-empty `KYLVER_SHELL_BIN` environment variable override (useful in dev scripts and tests).
+/// 3. Sibling `kylver-shell` next to `std::env::current_exe()` (including `../kylver-shell` when
+///    invoked from a Cargo integration test binary under `target/<profile>/deps/`).
+/// 4. Fallback bare `"kylver-shell"` resolved via `$PATH`.
+#[must_use]
+pub fn resolve_shell_binary(binary_hint: Option<&Path>) -> PathBuf {
     if let Some(hint) = binary_hint {
         return hint.to_path_buf();
+    }
+    if let Some(env_bin) = std::env::var_os("KYLVER_SHELL_BIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_bin);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -498,6 +526,14 @@ fn resolve_shell_binary(binary_hint: Option<&Path>) -> PathBuf {
         let sibling = dir.join("kylver-shell");
         if sibling.is_file() {
             return sibling;
+        }
+        // Handle Cargo test executable layouts (`target/<profile>/deps/<bin>` and
+        // `target/<profile>/build/<pkg>/<hash>/out/<bin>`).
+        for ancestor in dir.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("kylver-shell");
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
     PathBuf::from("kylver-shell")

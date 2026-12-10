@@ -6,6 +6,7 @@
 use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    process::Child,
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
@@ -29,10 +30,34 @@ use tracing::{info, warn};
 use crate::{
     CompositorConfig,
     ipc::{IpcServer, resolve_control_socket_path},
-    shell_protocol::spawn_trusted_shell,
+    shell_protocol::{
+        panel_layer_name, panel_role_name, spawn_trusted_shell, spawn_trusted_shell_with_args,
+    },
     state::{ClientState, KylverState},
     write_ready_file,
 };
+
+/// Diagnostic snapshot of a mounted out-of-process `kylver-shell` panel in the headless
+/// compositor (used by two-process E2E integration tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessPanelInfo {
+    /// Symbolic panel identifier (e.g. `"bar:kylver-0"`, `"launcher"`).
+    pub panel_id: String,
+    /// Semantic role wire label (`"bar"`, `"launcher"`, ...).
+    pub role: String,
+    /// Compositor layer wire label (`"bar"`, `"overlay"`, ...).
+    pub layer: String,
+    /// Whether the panel is currently marked visible.
+    pub visible: bool,
+    /// Logical panel width set via `set_geometry`.
+    pub width: u32,
+    /// Logical panel height set via `set_geometry`.
+    pub height: u32,
+    /// Whether a validated `memfd` ring is attached to this panel.
+    pub has_ring: bool,
+    /// Sequence number of the most recently acknowledged `commit_frame`, if any.
+    pub last_frame_seq: Option<u32>,
+}
 
 enum HeadlessControl {
     KeyChord(KeyChord),
@@ -41,6 +66,14 @@ enum HeadlessControl {
     InsertTrustedShell {
         stream: UnixStream,
         reply: mpsc::Sender<anyhow::Result<()>>,
+    },
+    SpawnTrustedShell {
+        binary_hint: Option<PathBuf>,
+        args: Vec<String>,
+        reply: mpsc::Sender<anyhow::Result<Child>>,
+    },
+    QueryShellPanels {
+        reply: mpsc::Sender<Vec<HeadlessPanelInfo>>,
     },
     Stop,
 }
@@ -98,6 +131,46 @@ impl HeadlessHandle {
             .recv()
             .context("headless compositor exited before inserting trusted shell")??;
         Ok(child)
+    }
+
+    /// Spawns a real out-of-process `kylver-shell` process connected via
+    /// [`crate::shell_protocol::spawn_trusted_shell_with_args`] (`WAYLAND_SOCKET`), returning the
+    /// spawned [`Child`] handle for lifecycle and crash-recovery verification.
+    ///
+    /// # Errors
+    /// Returns an error if the headless loop has exited or spawning/registering `kylver-shell`
+    /// fails.
+    pub fn spawn_trusted_shell(
+        &self,
+        binary_hint: Option<PathBuf>,
+        args: Vec<String>,
+    ) -> anyhow::Result<Child> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::SpawnTrustedShell {
+                binary_hint,
+                args,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before spawning trusted shell")?
+    }
+
+    /// Queries the current set of mounted `kylver-shell` panels, including `memfd` ring attachment
+    /// status and acknowledged `frame_seq`.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn shell_panels(&self) -> anyhow::Result<Vec<HeadlessPanelInfo>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QueryShellPanels { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with shell panels")
     }
 
     /// Injects a [`KeyChord`] into the live headless compositor's Luau workflow keybind dispatcher.
@@ -356,6 +429,39 @@ fn run_loop(
                                     anyhow::anyhow!("failed to insert trusted shell client: {err}")
                                 });
                             let _ = reply.send(res);
+                        }
+                        channel::Event::Msg(HeadlessControl::SpawnTrustedShell {
+                            binary_hint,
+                            args,
+                            reply,
+                        }) => {
+                            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                            let res = spawn_trusted_shell_with_args(
+                                &data.display.handle(),
+                                binary_hint.as_deref(),
+                                &arg_refs,
+                                &data.state.socket_name,
+                            )
+                            .map(|(_client, child)| child);
+                            let _ = reply.send(res);
+                        }
+                        channel::Event::Msg(HeadlessControl::QueryShellPanels { reply }) => {
+                            let panels = data
+                                .state
+                                .shell
+                                .panels()
+                                .map(|panel| HeadlessPanelInfo {
+                                    panel_id: panel.panel_key.clone(),
+                                    role: panel_role_name(panel.role).to_owned(),
+                                    layer: panel_layer_name(panel.layer).to_owned(),
+                                    visible: panel.visible,
+                                    width: panel.geometry.width,
+                                    height: panel.geometry.height,
+                                    has_ring: panel.ring_layout.is_some(),
+                                    last_frame_seq: panel.last_frame_seq,
+                                })
+                                .collect();
+                            let _ = reply.send(panels);
                         }
                         channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
                             data.state.should_quit = true;
