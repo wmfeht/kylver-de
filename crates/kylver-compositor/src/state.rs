@@ -792,6 +792,13 @@ impl KylverState {
             })
     }
 
+    /// Returns elapsed compositor uptime in milliseconds (clamped to `u32::MAX` for Wayland
+    /// input timestamps).
+    #[must_use]
+    pub fn elapsed_ms(&self) -> u32 {
+        u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX)
+    }
+
     /// Consumes the pending redraw flag set by Wayland surface commits or reducer actions.
     #[must_use]
     pub fn take_needs_redraw(&mut self) -> bool {
@@ -1557,8 +1564,7 @@ impl KylverState {
         // When an xdg_popup or DnD grab is active, deliver button events directly to Smithay's
         // grab without starting window move/resize grabs or stealing focus mid-drag.
         if !self.pointer.is_grabbed() {
-            if let Some((FocusTarget::ShellPanel(panel_surface), _)) =
-                self.shell_panel_under_pointer()
+            if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self.surface_under_pointer()
             {
                 if state == ButtonState::Pressed
                     && self.shell.exclusive_keyboard_surface().is_none()
@@ -1758,7 +1764,8 @@ impl KylverState {
     }
 
     fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
-        // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows.
+        // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows
+        //    (Top is skipped while a fullscreen window covers the output).
         if let Some(hit) = self.shell_panel_under_pointer_in_layers(
             panel_layer_rank(PanelLayer::Top),
             panel_layer_rank(PanelLayer::Overlay),
@@ -1771,9 +1778,9 @@ impl KylverState {
             return Some(hit);
         }
 
-        // 3. Remaining visible shell panels (Bar -> Bottom -> Background) before managed windows.
+        // 3. Docked Bar layer panels sit above managed windows (unless fullscreen).
         if let Some(hit) = self.shell_panel_under_pointer_in_layers(
-            panel_layer_rank(PanelLayer::Background),
+            panel_layer_rank(PanelLayer::Bar),
             panel_layer_rank(PanelLayer::Bar),
         ) {
             return Some(hit);
@@ -1841,7 +1848,11 @@ impl KylverState {
             return Some((FocusTarget::Wayland(wl_surface), surface_origin));
         }
 
-        None
+        // 5. Bottom and Background shell panels sit behind managed windows.
+        self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Background),
+            panel_layer_rank(PanelLayer::Bottom),
+        )
     }
 
     fn popup_surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
@@ -2122,7 +2133,9 @@ impl XdgShellHandler for KylverState {
             .grab_popup(FocusTarget::Wayland(root_surface), kind, &seat, serial)
         {
             Ok(mut grab) => {
-                if let Some(keyboard) = seat.get_keyboard() {
+                if self.shell.exclusive_keyboard_surface().is_none()
+                    && let Some(keyboard) = seat.get_keyboard()
+                {
                     if keyboard.is_grabbed()
                         && !(keyboard.has_grab(serial)
                             || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))

@@ -3,8 +3,10 @@
 
 use std::{
     collections::BTreeMap,
-    os::fd::AsRawFd,
-    os::unix::net::UnixStream,
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::Arc,
@@ -109,6 +111,9 @@ pub struct ShellPanelRecord {
     pub visible: bool,
     /// Validated ring layout of the currently attached `memfd` ring, if any.
     pub ring_layout: Option<RingLayout>,
+    /// Duplicated `memfd` handle + byte length retained so `MemfdPanelHost` can cleanly fall back
+    /// from DMA-BUF to `Offscreen` pixel rendering and re-attach rings at runtime.
+    pub ring_fd: Option<(OwnedFd, usize)>,
     /// Newly attached `ShmRingReader` awaiting handoff to `MemfdPanelHost`.
     pub pending_ring: Option<ShmRingReader>,
     /// Latest `commit_frame` awaiting consumption by `MemfdPanelHost` in GPU-backed backends.
@@ -134,6 +139,16 @@ impl ShellPanelRecord {
             width: self.geometry.width,
             height: self.geometry.height,
         }
+    }
+
+    /// Re-opens a fresh [`ShmRingReader`] from the retained `memfd` descriptor (used when
+    /// `MemfdPanelHost` switches to `Offscreen` RGBA8 fallback after a runtime DMA-BUF import
+    /// failure).
+    #[must_use]
+    pub fn reopen_ring_reader(&self) -> Option<ShmRingReader> {
+        let (fd, byte_size) = self.ring_fd.as_ref()?;
+        let cloned = fd.try_clone().ok()?;
+        ShmRingReader::from_fd(cloned, *byte_size).ok()
     }
 }
 
@@ -445,7 +460,7 @@ pub fn spawn_trusted_shell(
         .env("WAYLAND_DISPLAY", socket_name)
         .env("XDG_SESSION_TYPE", "wayland");
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn trusted shell binary {}", binary.display()))?;
 
@@ -453,9 +468,15 @@ pub fn spawn_trusted_shell(
     drop(child_stream);
 
     let mut dh = display_handle.clone();
-    let client = dh
-        .insert_client(parent, Arc::new(ClientState::trusted_shell()))
-        .context("failed to register trusted kylver-shell client on Wayland display")?;
+    let client = match dh.insert_client(parent, Arc::new(ClientState::trusted_shell())) {
+        Ok(client) => client,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err)
+                .context("failed to register trusted kylver-shell client on Wayland display");
+        }
+    };
 
     info!(
         binary = %binary.display(),
@@ -606,6 +627,7 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                     keyboard_interactivity: KeyboardInteractivity::None,
                     visible: false,
                     ring_layout: None,
+                    ring_fd: None,
                     pending_ring: None,
                     pending_commit: None,
                     last_glass: PanelGlassSpec::default(),
@@ -695,6 +717,7 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
         }
         state.sync_shell_exclusive_zone();
         state.sync_shell_keyboard_focus();
+        state.refresh_pointer_focus(state.elapsed_ms());
         state.needs_redraw = true;
     }
 }
@@ -712,11 +735,13 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
         match request {
             kylver_shell_panel_v1::Request::AttachRing { memfd, byte_size } => {
                 let byte_size_usize = usize::try_from(byte_size).unwrap_or(usize::MAX);
+                let retained_fd = memfd.try_clone().ok();
                 match ShmRingReader::from_fd(memfd, byte_size_usize) {
                     Ok(reader) => {
                         let layout = *reader.layout();
                         if let Some(panel) = state.shell.panel_mut(*panel_id) {
                             panel.ring_layout = Some(layout);
+                            panel.ring_fd = retained_fd.map(|fd| (fd, byte_size_usize));
                             panel.pending_ring = Some(reader);
                             state.needs_redraw = true;
                             debug!(
@@ -841,11 +866,19 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                     panel.last_glass = meta.glass;
                     panel.wants_next_frame = meta.wants_next_frame;
                     if headless_ack {
+                        if let Some(prev) = panel.pending_commit.take()
+                            && resource.is_alive()
+                        {
+                            resource.frame_done(prev.slot_idx, prev.frame_seq);
+                        }
                         panel.last_frame_seq = Some(frame_seq);
-                        panel.pending_commit = None;
                         resource.frame_done(slot_idx, frame_seq);
                     } else {
-                        panel.pending_commit = Some(meta);
+                        if let Some(prev) = panel.pending_commit.replace(meta)
+                            && resource.is_alive()
+                        {
+                            resource.frame_done(prev.slot_idx, prev.frame_seq);
+                        }
                         state.needs_redraw = true;
                     }
                 }

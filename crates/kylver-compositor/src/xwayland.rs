@@ -186,16 +186,18 @@ impl XWaylandShellHandler for KylverState {
                 if let Some(xwm) = self.xwm.as_mut() {
                     let _ = xwm.raise_window(&surface);
                 }
-                let keyboard = self.keyboard.clone();
-                if keyboard.is_grabbed() {
-                    keyboard.unset_grab(self);
+                if self.shell.exclusive_keyboard_surface().is_none() {
+                    let keyboard = self.keyboard.clone();
+                    if keyboard.is_grabbed() {
+                        keyboard.unset_grab(self);
+                    }
+                    // Force a fresh `X11Surface::enter` now that `wl_surface` is bound so both X11
+                    // `SetInputFocus` / `WM_TAKE_FOCUS` and Wayland `wl_keyboard::enter` are sent.
+                    let s1 = SERIAL_COUNTER.next_serial();
+                    keyboard.set_focus(self, None, s1);
+                    let s2 = SERIAL_COUNTER.next_serial();
+                    keyboard.set_focus(self, Some(FocusTarget::X11(surface)), s2);
                 }
-                // Force a fresh `X11Surface::enter` now that `wl_surface` is bound so both X11
-                // `SetInputFocus` / `WM_TAKE_FOCUS` and Wayland `wl_keyboard::enter` are sent.
-                let s1 = SERIAL_COUNTER.next_serial();
-                keyboard.set_focus(self, None, s1);
-                let s2 = SERIAL_COUNTER.next_serial();
-                keyboard.set_focus(self, Some(FocusTarget::X11(surface)), s2);
             }
         }
         self.needs_redraw = true;

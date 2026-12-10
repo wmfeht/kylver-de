@@ -10,6 +10,7 @@ use std::{
 use kylver_core::{Action, Size, WindowId};
 use kylver_gpu::{
     ExportedDmabuf, GpuError, MemfdPanelHost, PanelId, PanelRenderOutput, RunePanelRenderer,
+    VulkanHostContext,
 };
 use kylver_kit::top_bar::{MIN_WORKSPACE_SLOTS, TopBarState};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
@@ -424,12 +425,15 @@ pub fn sync_memfd_panels(
             }
             Err(err) => {
                 warn!(error = %err, "MemfdPanelHost GPU reset recovery failed");
+                state.ack_headless_shell_frames();
                 return updated;
             }
         }
     }
 
     let mut trigger_gpu_reset = false;
+    let mut dmabuf_fallback_retry: Option<(PanelId, kylver_protocol::shm_ring::FrameCommitMeta)> =
+        None;
     for panel in state.shell.panels_mut() {
         let width = panel.geometry.width.max(1);
         let height = panel.geometry.height.max(1);
@@ -472,6 +476,7 @@ pub fn sync_memfd_panels(
         if let Some(commit) = panel.pending_commit.take() {
             match panel_host.ingest_commit(panel.id, &commit) {
                 Ok(rendered) => {
+                    let mut dmabuf_import_failed = false;
                     if (rendered || !scene.has_shell_panel_backing(panel.id))
                         && let Some(output) = panel_host.panel(panel.id).and_then(|p| p.output())
                     {
@@ -486,8 +491,9 @@ pub fn sync_memfd_panels(
                                         warn!(
                                             panel = %panel.id,
                                             error = %err,
-                                            "failed to import panel DMA-BUF into GlesRenderer"
+                                            "failed to import panel DMA-BUF into GlesRenderer; falling back to Offscreen RGBA8"
                                         );
+                                        dmabuf_import_failed = true;
                                     }
                                 }
                             }
@@ -500,6 +506,10 @@ pub fn sync_memfd_panels(
                                 updated = true;
                             }
                         }
+                    }
+                    if dmabuf_import_failed && panel_host.prefers_dmabuf() {
+                        dmabuf_fallback_retry = Some((panel.id, commit));
+                        break;
                     }
                     panel.last_frame_seq = Some(commit.frame_seq);
                     if panel.resource.is_alive() {
@@ -527,7 +537,31 @@ pub fn sync_memfd_panels(
         }
     }
 
-    if trigger_gpu_reset {
+    if let Some((retry_id, retry_commit)) = dmabuf_fallback_retry {
+        if switch_panel_host_to_offscreen(state, panel_host, scene) {
+            if let Ok(true) = panel_host.ingest_commit(retry_id, &retry_commit)
+                && let Some(PanelRenderOutput::Pixels {
+                    width: pw,
+                    height: ph,
+                    rgba,
+                }) = panel_host.panel(retry_id).and_then(|p| p.output())
+            {
+                scene.set_shell_panel_pixels(retry_id, *pw, *ph, rgba);
+                updated = true;
+            }
+            state.shell.send_gpu_reset();
+        }
+        if let Some(panel) = state.shell.panel_mut(retry_id) {
+            panel.last_frame_seq = Some(retry_commit.frame_seq);
+            if panel.resource.is_alive() {
+                panel
+                    .resource
+                    .frame_done(retry_commit.slot_idx, retry_commit.frame_seq);
+            }
+        }
+        // Acknowledge any remaining queued commits on other panels after switching hosts.
+        state.ack_headless_shell_frames();
+    } else if trigger_gpu_reset {
         match panel_host.handle_gpu_reset() {
             Ok(()) => {
                 scene.clear_shell_panels();
@@ -536,11 +570,61 @@ pub fn sync_memfd_panels(
             }
             Err(err) => {
                 warn!(error = %err, "MemfdPanelHost GPU reset recovery failed");
+                state.ack_headless_shell_frames();
             }
         }
     }
 
     updated
+}
+
+fn switch_panel_host_to_offscreen(
+    state: &mut KylverState,
+    panel_host: &mut MemfdPanelHost,
+    scene: &mut SceneRenderState,
+) -> bool {
+    let ctx = match VulkanHostContext::new().or_else(|_| VulkanHostContext::new_headless_fallback())
+    {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to create Offscreen VulkanHostContext fallback after DMA-BUF import failure"
+            );
+            return false;
+        }
+    };
+
+    let mut offscreen_host = MemfdPanelHost::new_offscreen(ctx);
+    for panel in state.shell.panels_mut() {
+        let width = panel.geometry.width.max(1);
+        let height = panel.geometry.height.max(1);
+        if let Err(err) = offscreen_host.register_panel(panel.id, &panel.panel_key, width, height) {
+            warn!(
+                panel = %panel.id,
+                error = %err,
+                "failed to re-register shell panel on Offscreen MemfdPanelHost"
+            );
+            continue;
+        }
+        let ring = panel
+            .pending_ring
+            .take()
+            .or_else(|| panel.reopen_ring_reader());
+        if let Some(ring) = ring
+            && let Err(err) = offscreen_host.attach_ring(panel.id, ring)
+        {
+            warn!(
+                panel = %panel.id,
+                error = %err,
+                "failed to re-attach memfd ring on Offscreen MemfdPanelHost"
+            );
+        }
+    }
+
+    *panel_host = offscreen_host;
+    scene.clear_shell_panels();
+    true
 }
 
 fn import_exported_dmabuf(
@@ -786,21 +870,25 @@ pub fn build_scene_elements(
         )));
     }
 
-    // 2c. Out-of-process `kylver-shell` Top layer panels (popovers, quick settings, notifications).
-    push_shell_panel_elements_for_layer(
-        &mut elements,
-        renderer,
-        state,
-        scene,
-        PanelLayer::Top,
-        &mut emitted_shell_launcher_scrim,
-    )?;
+    let has_fullscreen = state.core.has_active_fullscreen();
+
+    // 2c. Out-of-process `kylver-shell` Top layer panels (popovers, quick settings, notifications),
+    // hidden while a fullscreen window covers the output to match pointer hit-testing.
+    if !has_fullscreen {
+        push_shell_panel_elements_for_layer(
+            &mut elements,
+            renderer,
+            state,
+            scene,
+            PanelLayer::Top,
+            &mut emitted_shell_launcher_scrim,
+        )?;
+    }
 
     // Prepare front-to-back window ordering once (reused for both popups and windows).
     let focused_id = state.core.focused_window();
     let grabbed_id = state.core.grabbed_window();
     let drop_target_id = state.core.active_drop_target();
-    let has_fullscreen = state.core.has_active_fullscreen();
     let pad_color = pad_canvas_color();
 
     let live_ids: HashSet<WindowId> = state.windows.keys().copied().collect();

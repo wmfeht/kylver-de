@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashSet,
+    io::Write,
     os::unix::net::UnixStream,
     path::Path,
     thread,
@@ -75,8 +76,10 @@ struct UntrustedClient {
     compositor: Option<wl_compositor::WlCompositor>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     last_configure_size: Option<(i32, i32)>,
+    pointer_entered_surface_ids: Vec<wayland_client::backend::ObjectId>,
     keyboard_entered_count: usize,
     keyboard_focused: bool,
 }
@@ -191,6 +194,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for UntrustedClient {
     }
 }
 
+impl Dispatch<wl_pointer::WlPointer, ()> for UntrustedClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Enter { surface, .. } = event {
+            state.pointer_entered_surface_ids.push(surface.id());
+        }
+    }
+}
+
 wayland_client::delegate_noop!(UntrustedClient: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(UntrustedClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(UntrustedClient: ignore wl_seat::WlSeat);
@@ -211,6 +229,7 @@ struct TrustedShellClient {
     panel_configures: Vec<(u32, u32, u32, u32, String)>,
     frame_dones: Vec<(u32, u32, u32)>,
     pointer_entered_surface_ids: Vec<wayland_client::backend::ObjectId>,
+    pointer_enters: Vec<(wayland_client::backend::ObjectId, f64, f64)>,
     pointer_button_count: usize,
     keyboard_entered_surface_ids: Vec<wayland_client::backend::ObjectId>,
 }
@@ -336,8 +355,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TrustedShellClient {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { surface, .. } => {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
                 state.pointer_entered_surface_ids.push(surface.id());
+                state
+                    .pointer_enters
+                    .push((surface.id(), surface_x, surface_y));
             }
             wl_pointer::Event::Button {
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
@@ -924,5 +951,337 @@ fn kylver_shell_v1_security_lifecycle_input_relay_and_disconnect_cleanup() {
     win_toplevel.destroy();
     win_xdg.destroy();
     win_surface.destroy();
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn stalled_ipc_client_does_not_block_concurrent_ping() {
+    let harness = Harness::start(Size::new(1280, 720));
+    let sock = harness.control_socket();
+
+    // Open a raw IPC socket, write a partial frame without '\n', and hold it open.
+    let mut stalled = UnixStream::connect(sock).expect("connect stalled IPC client");
+    stalled
+        .write_all(br#"{"cmd":"#)
+        .expect("write partial JSON line");
+    stalled.flush().expect("flush partial JSON line");
+
+    // A concurrent Ping must complete promptly without waiting on the stalled client's deadline.
+    let started = Instant::now();
+    let pong = send_request(sock, &ControlRequest::Ping).expect("concurrent ping must succeed");
+    assert_eq!(pong, ControlResponse::ok("pong"));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "stalled IPC client blocked concurrent Ping for {:?}",
+        started.elapsed()
+    );
+
+    drop(stalled);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn panel_z_order_hit_testing_and_local_pointer_coordinates() {
+    let harness = Harness::start(Size::new(1280, 720));
+
+    // Open a managed window on an untrusted client with wl_pointer bound.
+    let untrusted_stream =
+        UnixStream::connect(harness.handle.socket_path()).expect("connect untrusted");
+    let untrusted_conn = Connection::from_socket(untrusted_stream).expect("untrusted conn");
+    let mut untrusted_queue = untrusted_conn.new_event_queue::<UntrustedClient>();
+    let u_qh = untrusted_queue.handle();
+    let _u_reg = untrusted_conn.display().get_registry(&u_qh, ());
+    let mut untrusted = UntrustedClient::default();
+    untrusted_queue
+        .roundtrip(&mut untrusted)
+        .expect("untrusted registry roundtrip");
+    untrusted.pointer = Some(
+        untrusted
+            .seat
+            .as_ref()
+            .expect("seat")
+            .get_pointer(&u_qh, ()),
+    );
+    let win_surface = untrusted
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&u_qh, ());
+    let win_xdg = untrusted
+        .wm_base
+        .as_ref()
+        .expect("wm_base")
+        .get_xdg_surface(&win_surface, &u_qh, ());
+    let win_toplevel = win_xdg.get_toplevel(&u_qh, ());
+    win_surface.commit();
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.last_configure_size.is_some(),
+    );
+
+    // Connect trusted shell and mount a Background panel behind the window AND an Overlay panel
+    // at non-zero origin (300, 200) above the window.
+    let trusted_stream = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let trusted_conn = Connection::from_socket(trusted_stream).expect("trusted conn");
+    let mut trusted_queue = trusted_conn.new_event_queue::<TrustedShellClient>();
+    let t_qh = trusted_queue.handle();
+    let _t_reg = trusted_conn.display().get_registry(&t_qh, ());
+    let mut shell = TrustedShellClient::default();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("trusted registry roundtrip");
+    shell.pointer = Some(shell.seat.as_ref().expect("seat").get_pointer(&t_qh, ()));
+    let manager = shell
+        .manager
+        .as_ref()
+        .expect("kylver_shell_manager_v1")
+        .clone();
+
+    // Position pointer inside the managed window at (100, 100) BEFORE mounting the Background panel
+    // so we prove neither `set_visible(1)` nor subsequent pointer motion inside the window lets
+    // the Background panel steal focus from the managed window.
+    harness
+        .handle
+        .send_pointer_motion(100.0, 100.0)
+        .expect("move pointer over managed window");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.pointer_entered_surface_ids.contains(&win_surface.id()),
+    );
+
+    let bg_surface = shell
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&t_qh, ());
+    let bg_panel = manager.create_panel(
+        &bg_surface,
+        None,
+        PanelRole::Panel,
+        PanelLayer::Background,
+        "wallpaper".to_owned(),
+        &t_qh,
+        10,
+    );
+    bg_panel.set_geometry(0, 0, 1280, 720);
+    bg_panel.set_visible(1);
+
+    let overlay_surface = shell
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&t_qh, ());
+    let overlay_panel = manager.create_panel(
+        &overlay_surface,
+        None,
+        PanelRole::Launcher,
+        PanelLayer::Overlay,
+        "launcher".to_owned(),
+        &t_qh,
+        11,
+    );
+    overlay_panel.set_geometry(300, 200, 400, 300);
+    overlay_panel.set_visible(1);
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("flush panel geometry");
+
+    // 1. Move pointer within the managed window at (150, 150) (inside both the Background panel
+    //    and the managed window, outside Overlay). The managed window MUST win over Background!
+    harness
+        .handle
+        .send_pointer_motion(150.0, 150.0)
+        .expect("move pointer inside managed window");
+    untrusted_queue
+        .roundtrip(&mut untrusted)
+        .expect("roundtrip untrusted after motion");
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("roundtrip shell after window hover");
+    assert!(
+        !shell.pointer_entered_surface_ids.contains(&bg_surface.id()),
+        "Background panel behind managed window must not steal pointer focus"
+    );
+
+    // 2. Pointer at (345, 260) hits the Overlay panel at origin (300, 200) and must deliver exact
+    //    surface-local coordinates (45.0, 60.0).
+    harness
+        .handle
+        .send_pointer_motion(345.0, 260.0)
+        .expect("move pointer over overlay panel");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| {
+            s.pointer_enters.iter().any(|(id, sx, sy)| {
+                *id == overlay_surface.id()
+                    && (*sx - 45.0).abs() < 1e-3
+                    && (*sy - 60.0).abs() < 1e-3
+            })
+        },
+    );
+
+    overlay_panel.destroy();
+    bg_panel.destroy();
+    overlay_surface.destroy();
+    bg_surface.destroy();
+    win_toplevel.destroy();
+    win_xdg.destroy();
+    win_surface.destroy();
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn disconnecting_shell_fails_inflight_relayed_ipc_immediately() {
+    let harness = Harness::start(Size::new(1280, 720));
+    let sock = harness.control_socket().to_path_buf();
+
+    let trusted_stream = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let trusted_conn = Connection::from_socket(trusted_stream).expect("trusted conn");
+    let mut trusted_queue = trusted_conn.new_event_queue::<TrustedShellClient>();
+    let t_qh = trusted_queue.handle();
+    let _t_reg = trusted_conn.display().get_registry(&t_qh, ());
+    let mut shell = TrustedShellClient::default();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("trusted registry roundtrip");
+    // Second roundtrip flushes `registry.bind(kylver_shell_manager_v1)` to the compositor.
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("trusted bind roundtrip");
+    assert!(shell.manager.is_some());
+    assert!(!shell.snapshots.is_empty());
+
+    // Start an in-flight relayed ShellToggle IPC request on a background thread.
+    let sock_clone = sock.clone();
+    let ipc_thread = thread::spawn(move || {
+        send_request(
+            &sock_clone,
+            &ControlRequest::ShellToggle {
+                id: "bar:kylver-0".to_owned(),
+            },
+        )
+    });
+
+    // Wait until the trusted shell receives the relayed shell_command.
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| !s.shell_commands.is_empty(),
+    );
+
+    // Drop the trusted shell connection abruptly without replying.
+    let dropped_at = Instant::now();
+    drop(shell);
+    drop(trusted_queue);
+    drop(trusted_conn);
+
+    // Waiting IPC client must receive a clean disconnect error promptly (well under the 1.5s timeout).
+    let resp = ipc_thread
+        .join()
+        .expect("ipc thread finished")
+        .expect("IPC client receives JSON error response");
+    assert!(
+        matches!(resp, ControlResponse::Err { ref message } if message.contains("disconnected")),
+        "expected disconnect error response, got {resp:?}"
+    );
+    assert!(
+        dropped_at.elapsed() < Duration::from_millis(800),
+        "disconnect error took too long ({:?}); expected immediate failure rather than timeout",
+        dropped_at.elapsed()
+    );
+
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn theme_set_and_roundness_ipc_broadcast_theme_changed_toml() {
+    let harness = Harness::start(Size::new(1280, 720));
+    let sock = harness.control_socket();
+
+    let trusted_stream = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let trusted_conn = Connection::from_socket(trusted_stream).expect("trusted conn");
+    let mut trusted_queue = trusted_conn.new_event_queue::<TrustedShellClient>();
+    let t_qh = trusted_queue.handle();
+    let _t_reg = trusted_conn.display().get_registry(&t_qh, ());
+    let mut shell = TrustedShellClient::default();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("trusted registry roundtrip");
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("flush initial theme_changed");
+    let initial_count = shell.theme_payloads.len();
+    assert!(initial_count >= 1);
+
+    // Theme::Set -> must broadcast updated theme_changed(toml) with `name == "tokyo-night"`.
+    let set_resp = send_request(
+        sock,
+        &ControlRequest::Theme {
+            command: ThemeCommand::Set {
+                name: "tokyo-night".to_owned(),
+            },
+        },
+    )
+    .expect("theme set tokyo-night");
+    assert!(set_resp.is_ok());
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.theme_payloads.len() > initial_count,
+    );
+    let after_set_toml = shell
+        .theme_payloads
+        .last()
+        .expect("theme_changed after set");
+    let parsed_after_set: SemanticTokens =
+        toml::from_str(after_set_toml).expect("valid SemanticTokens TOML after Set");
+    assert_eq!(parsed_after_set.name, "tokyo-night");
+
+    // Theme::Roundness -> must broadcast updated theme_changed(toml) with `roundness == 1.6`.
+    let count_after_set = shell.theme_payloads.len();
+    let round_resp = send_request(
+        sock,
+        &ControlRequest::Theme {
+            command: ThemeCommand::Roundness { percent: 160 },
+        },
+    )
+    .expect("theme roundness 160");
+    assert!(round_resp.is_ok());
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.theme_payloads.len() > count_after_set,
+    );
+    let after_round_toml = shell
+        .theme_payloads
+        .last()
+        .expect("theme_changed after roundness");
+    let parsed_after_round: SemanticTokens =
+        toml::from_str(after_round_toml).expect("valid SemanticTokens TOML after Roundness");
+    assert_eq!(parsed_after_round.name, "tokyo-night");
+    assert!(
+        (parsed_after_round.roundness - 1.6).abs() < 1e-4,
+        "expected roundness 1.6, got {}",
+        parsed_after_round.roundness
+    );
+
     harness.handle.stop().expect("clean shutdown");
 }

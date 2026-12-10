@@ -1,10 +1,14 @@
 //! Compositor Unix domain socket control server (`kylver-protocol::ipc`) serving `kylverctl`
 //! directly for compositor state/actions and relaying shell commands over `kylver_shell_v1`.
+//!
+//! All accepted client sockets remain strictly non-blocking with bounded read buffers, bounded
+//! write queues, a connection cap, and per-operation deadlines so a stalled or trickling client
+//! can never block the compositor event loop.
 
 use std::{
     collections::HashMap,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
         unix::net::{UnixListener, UnixStream},
@@ -16,26 +20,57 @@ use std::{
 use anyhow::Context;
 use kylver_core::{Action, WindowId};
 use kylver_protocol::ipc::{
-    ControlRequest, ControlResponse, ThemeCommand, bind_listener, read_request,
-    socket_path_for_display, write_response,
+    ControlRequest, ControlResponse, ThemeCommand, bind_listener, socket_path_for_display,
 };
 use serde_json::json;
 use tracing::{debug, info, warn};
 
 use crate::{shell_protocol::ShellCommandReply, state::KylverState};
 
+/// Maximum JSON-line request frame size (4 MiB, matching `kylver-protocol::ipc`).
+const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum total concurrent in-flight IPC client connections across read, relay, and write phases.
+const MAX_INFLIGHT_CONNECTIONS: usize = 64;
+
+/// Maximum time an accepted client has to finish transmitting a newline-terminated JSON request.
+const IPC_READ_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Maximum time allowed to drain a queued non-blocking JSON response back to a client.
+const IPC_WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
 /// Bounded server-side timeout waiting for `kylver_shell_manager_v1.shell_reply` so `kylverctl`
 /// receives a clean JSON error before its client socket read timeout expires.
 const SHELL_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+struct PendingReader {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    deadline: Instant,
+}
 
 struct PendingShellReply {
     stream: UnixStream,
     deadline: Instant,
 }
 
+struct PendingWriter {
+    stream: UnixStream,
+    bytes: Vec<u8>,
+    written: usize,
+    deadline: Instant,
+}
+
 enum DispatchOutcome {
     Immediate(ControlResponse),
     Relayed { seq: u32 },
+}
+
+enum ReadProgress {
+    NeedMore,
+    Ready(Vec<u8>),
+    TooLarge,
+    Closed,
 }
 
 /// Resolves the control socket path for a compositor instance, honoring an explicit path first
@@ -55,7 +90,9 @@ pub fn resolve_control_socket_path(explicit: Option<&Path>, wayland_display: &st
 pub struct IpcServer {
     listener: UnixListener,
     socket_path: PathBuf,
+    readers: Vec<PendingReader>,
     pending_replies: HashMap<u32, PendingShellReply>,
+    writers: Vec<PendingWriter>,
 }
 
 impl IpcServer {
@@ -74,7 +111,9 @@ impl IpcServer {
         Ok(Self {
             listener,
             socket_path,
+            readers: Vec::new(),
             pending_replies: HashMap::new(),
+            writers: Vec::new(),
         })
     }
 
@@ -101,27 +140,37 @@ impl IpcServer {
         !self.pending_replies.is_empty()
     }
 
-    /// Completes any received/timed-out relayed `shell_reply` entries and accepts + handles all
-    /// currently queued client connections without blocking.
+    /// Returns `true` when any non-blocking IPC client is currently in-flight (reading a request,
+    /// waiting for a relayed `shell_reply`, or draining a response).
+    #[must_use]
+    pub fn has_active_io(&self) -> bool {
+        !self.readers.is_empty() || !self.pending_replies.is_empty() || !self.writers.is_empty()
+    }
+
+    fn inflight_count(&self) -> usize {
+        self.readers.len() + self.pending_replies.len() + self.writers.len()
+    }
+
+    /// Completes any received/timed-out relayed `shell_reply` entries, accepts new non-blocking
+    /// connections, advances incremental request readers, and flushes queued response writers
+    /// without ever blocking the compositor loop.
     ///
     /// Returns `true` if any control request or shell reply was processed.
     pub fn poll(&mut self, state: &mut KylverState) -> bool {
         let mut handled_any = false;
+        let now = Instant::now();
 
         // 1. Resolve completed shell_reply events first.
         for reply in state.shell.take_shell_replies() {
-            if let Some(mut pending) = self.pending_replies.remove(&reply.seq) {
+            if let Some(pending) = self.pending_replies.remove(&reply.seq) {
                 let response = format_shell_reply(&reply);
-                if let Err(err) = write_response(&mut pending.stream, &response) {
-                    debug!(seq = reply.seq, error = %err, "failed to write relayed shell reply");
-                }
+                self.enqueue_response(pending.stream, &response, now);
                 handled_any = true;
             }
         }
 
         // 2. Fail pending relayed commands cleanly if kylver-shell disconnected or timed out.
         if !self.pending_replies.is_empty() {
-            let now = Instant::now();
             let shell_connected = state.shell.is_connected();
             let expired: Vec<(u32, &'static str)> = self
                 .pending_replies
@@ -137,48 +186,35 @@ impl IpcServer {
                 })
                 .collect();
             for (seq, reason) in expired {
-                if let Some(mut pending) = self.pending_replies.remove(&seq) {
-                    let _ = write_response(&mut pending.stream, &ControlResponse::err(reason));
+                if let Some(pending) = self.pending_replies.remove(&seq) {
+                    self.enqueue_response(pending.stream, &ControlResponse::err(reason), now);
                     handled_any = true;
                 }
             }
         }
 
-        // 3. Accept and process all queued control connections without blocking.
+        // 3. Accept newly queued connections into the non-blocking reader queue (up to cap).
         loop {
             match self.listener.accept() {
-                Ok((mut stream, _addr)) => {
-                    handled_any = true;
-                    // Accepted sockets inherit blocking/non-blocking behavior depending on OS;
-                    // ensure blocking mode with bounded socket timeout for single JSON-line I/O.
-                    let _ = stream.set_nonblocking(false);
-                    let request = match read_request(&stream) {
-                        Ok(req) => req,
-                        Err(err) => {
-                            debug!(error = %err, "failed to decode control IPC request");
-                            let _ = write_response(
-                                &mut stream,
-                                &ControlResponse::err(format!("invalid control request: {err}")),
-                            );
-                            continue;
-                        }
-                    };
-                    match handle_request(state, request) {
-                        DispatchOutcome::Immediate(response) => {
-                            if let Err(err) = write_response(&mut stream, &response) {
-                                debug!(error = %err, "failed to write control IPC response");
-                            }
-                        }
-                        DispatchOutcome::Relayed { seq } => {
-                            self.pending_replies.insert(
-                                seq,
-                                PendingShellReply {
-                                    stream,
-                                    deadline: Instant::now() + SHELL_REPLY_TIMEOUT,
-                                },
-                            );
-                        }
+                Ok((stream, _addr)) => {
+                    if let Err(err) = stream.set_nonblocking(true) {
+                        debug!(error = %err, "failed to set accepted IPC client non-blocking");
+                        continue;
                     }
+                    if self.inflight_count() >= MAX_INFLIGHT_CONNECTIONS {
+                        self.enqueue_response(
+                            stream,
+                            &ControlResponse::err("too many concurrent IPC connections"),
+                            now,
+                        );
+                        handled_any = true;
+                        continue;
+                    }
+                    self.readers.push(PendingReader {
+                        stream,
+                        buf: Vec::new(),
+                        deadline: now + IPC_READ_DEADLINE,
+                    });
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) => {
@@ -192,20 +228,175 @@ impl IpcServer {
             }
         }
 
+        // 4. Advance all non-blocking request readers incrementally.
+        let readers = std::mem::take(&mut self.readers);
+        let mut remaining_readers = Vec::with_capacity(readers.len());
+        for mut reader in readers {
+            match poll_reader(&mut reader) {
+                ReadProgress::Ready(line_bytes) => {
+                    handled_any = true;
+                    let request = match std::str::from_utf8(&line_bytes)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<ControlRequest>(s.trim()).ok())
+                    {
+                        Some(req) => req,
+                        None => {
+                            let err_msg = match std::str::from_utf8(&line_bytes) {
+                                Ok(s) => match serde_json::from_str::<ControlRequest>(s.trim()) {
+                                    Ok(_) => unreachable!(),
+                                    Err(err) => format!("invalid control request: {err}"),
+                                },
+                                Err(err) => format!("invalid UTF-8 in control request: {err}"),
+                            };
+                            debug!(error = %err_msg, "failed to decode control IPC request");
+                            self.enqueue_response(
+                                reader.stream,
+                                &ControlResponse::err(err_msg),
+                                now,
+                            );
+                            continue;
+                        }
+                    };
+
+                    match handle_request(state, request) {
+                        DispatchOutcome::Immediate(response) => {
+                            self.enqueue_response(reader.stream, &response, now);
+                        }
+                        DispatchOutcome::Relayed { seq } => {
+                            self.pending_replies.insert(
+                                seq,
+                                PendingShellReply {
+                                    stream: reader.stream,
+                                    deadline: now + SHELL_REPLY_TIMEOUT,
+                                },
+                            );
+                        }
+                    }
+                }
+                ReadProgress::NeedMore => {
+                    if now < reader.deadline {
+                        remaining_readers.push(reader);
+                    } else {
+                        debug!("dropping stalled IPC client after read deadline");
+                    }
+                }
+                ReadProgress::TooLarge => {
+                    handled_any = true;
+                    self.enqueue_response(
+                        reader.stream,
+                        &ControlResponse::err("JSON line exceeded maximum frame size"),
+                        now,
+                    );
+                }
+                ReadProgress::Closed => {}
+            }
+        }
+        self.readers = remaining_readers;
+
+        // 5. Drain any queued non-blocking response writers.
+        self.flush_writers(now);
+
         handled_any
+    }
+
+    fn enqueue_response(&mut self, stream: UnixStream, response: &ControlResponse, now: Instant) {
+        let mut bytes = match serde_json::to_vec(response) {
+            Ok(mut v) => {
+                v.push(b'\n');
+                v
+            }
+            Err(err) => {
+                debug!(error = %err, "failed to serialize control IPC response");
+                return;
+            }
+        };
+        let mut writer = PendingWriter {
+            stream,
+            bytes: std::mem::take(&mut bytes),
+            written: 0,
+            deadline: now + IPC_WRITE_DEADLINE,
+        };
+        // Immediately attempt a non-blocking flush so responsive clients finish in the same poll.
+        if !flush_writer_once(&mut writer) && now < writer.deadline {
+            self.writers.push(writer);
+        }
+    }
+
+    fn flush_writers(&mut self, now: Instant) {
+        if self.writers.is_empty() {
+            return;
+        }
+        let writers = std::mem::take(&mut self.writers);
+        for mut writer in writers {
+            if !flush_writer_once(&mut writer) && now < writer.deadline {
+                self.writers.push(writer);
+            }
+        }
     }
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        for (_, mut pending) in self.pending_replies.drain() {
-            let _ = write_response(
-                &mut pending.stream,
-                &ControlResponse::err("compositor shutting down"),
-            );
+        let now = Instant::now();
+        let shutting_down = ControlResponse::err("compositor shutting down");
+        let pending: Vec<_> = self.pending_replies.drain().collect();
+        for (_, item) in pending {
+            self.enqueue_response(item.stream, &shutting_down, now);
         }
+        self.flush_writers(now);
         let _ = fs::remove_file(&self.socket_path);
     }
+}
+
+fn poll_reader(reader: &mut PendingReader) -> ReadProgress {
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match reader.stream.read(&mut chunk) {
+            Ok(0) => {
+                if reader.buf.is_empty() {
+                    return ReadProgress::Closed;
+                }
+                // Accept EOF-terminated line if client shut down write half without trailing '\n'.
+                return ReadProgress::Ready(std::mem::take(&mut reader.buf));
+            }
+            Ok(n) => {
+                if reader.buf.len().saturating_add(n) > MAX_IPC_LINE_BYTES {
+                    return ReadProgress::TooLarge;
+                }
+                let start = reader.buf.len();
+                reader.buf.extend_from_slice(&chunk[..n]);
+                if let Some(rel_nl) = reader.buf[start..].iter().position(|&b| b == b'\n') {
+                    let line_end = start + rel_nl + 1;
+                    reader.buf.truncate(line_end);
+                    return ReadProgress::Ready(std::mem::take(&mut reader.buf));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return ReadProgress::NeedMore,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                debug!(error = %err, "non-blocking IPC read failed");
+                return ReadProgress::Closed;
+            }
+        }
+    }
+}
+
+/// Attempts to write as many remaining response bytes as possible without blocking.
+/// Returns `true` when finished (or on fatal write error so the writer is dropped).
+fn flush_writer_once(writer: &mut PendingWriter) -> bool {
+    while writer.written < writer.bytes.len() {
+        match writer.stream.write(&writer.bytes[writer.written..]) {
+            Ok(0) => return true,
+            Ok(n) => writer.written += n,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return false,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                debug!(error = %err, "non-blocking IPC write failed");
+                return true;
+            }
+        }
+    }
+    true
 }
 
 fn format_shell_reply(reply: &ShellCommandReply) -> ControlResponse {

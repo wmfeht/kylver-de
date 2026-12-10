@@ -457,9 +457,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         let sleep_ms = if animating
             || panels_updated
             || state.shell.any_wants_next_frame()
-            || ipc_server
-                .as_ref()
-                .is_some_and(IpcServer::has_pending_replies)
+            || ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
             || (!use_external_shell && (bar_renderer.needs_render() || launcher.needs_render()))
             || scene.has_active_crossfades()
             || should_render

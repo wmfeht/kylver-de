@@ -443,22 +443,26 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     while !rt.state.should_quit {
         let use_external_shell = rt.state.shell.has_mounted_panels();
-        let active_motion = animating
-            || rt.state.shell.any_wants_next_frame()
-            || rt
-                .ipc_server
-                .as_ref()
-                .is_some_and(IpcServer::has_pending_replies)
+        let has_render_work = rt.needs_redraw
+            || animating
             || (!use_external_shell
                 && (rt.bar_renderer.needs_render() || rt.launcher.needs_render()))
-            || rt.scene.has_active_crossfades();
+            || rt.scene.has_active_crossfades()
+            || rt.first_frame;
+        let has_async_wait = rt.state.shell.any_wants_next_frame()
+            || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io);
         let wait_timeout = if !rt.session_active {
             // While switched to another VT, sleep deeply until libseat activates us again.
             Duration::from_millis(500)
-        } else if (rt.needs_redraw || active_motion || rt.first_frame) && !rt.vblank_pending {
+        } else if has_render_work && !rt.vblank_pending {
             // Frame is ready to render right now; drain pending input/Wayland without blocking.
             Duration::ZERO
-        } else if active_motion || rt.vblank_pending {
+        } else if has_async_wait {
+            // `wayland_poll_fd` and `ipc_poll_fd` wake epoll_wait immediately on incoming
+            // `shell_reply` / `commit_frame` / IPC data; bounded 16ms cap avoids busy-spinning
+            // while enforcing IPC read/write/reply deadlines cleanly.
+            Duration::from_millis(16)
+        } else if has_render_work || rt.vblank_pending {
             // VBlank event will wake us at exact monitor refresh; short safety cap only.
             Duration::from_millis(32)
         } else {
