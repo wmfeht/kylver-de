@@ -482,8 +482,11 @@ impl MemfdPanelHost {
     }
 
     /// Recreates the shared [`VulkanHostContext`] and every registered panel's [`Renderer`] and
-    /// [`PanelRenderTarget`], invalidating each panel's [`MirrorAtlas`] so the next frame
-    /// repopulates the fresh GPU textures cleanly (`GPU_LOST` / `gpu_reset` recovery).
+    /// [`PanelRenderTarget`] atomically, invalidating each panel's [`MirrorAtlas`] so the next
+    /// frame repopulates the fresh GPU textures cleanly (`GPU_LOST` / `gpu_reset` recovery).
+    ///
+    /// If recreating the context or any panel renderer/target fails, `self` is left untouched so
+    /// panels never hold mixed old/new `wgpu::Device` handles.
     ///
     /// # Errors
     /// Returns [`GpuError::DeviceInit`] or [`GpuError::RendererInit`] if rebuilding the device or
@@ -493,17 +496,26 @@ impl MemfdPanelHost {
             panels = self.panels.len(),
             "recreating VulkanHostContext and panel renderers after GPU_LOST"
         );
-        self.ctx.recreate()?;
-
-        for panel in self.panels.values_mut() {
-            panel.renderer = Renderer::try_new(self.ctx.device(), OFFSCREEN_FORMAT)
+        let next_ctx = VulkanHostContext::new()?;
+        let mut replacements = Vec::with_capacity(self.panels.len());
+        for (&id, panel) in &self.panels {
+            let renderer = Renderer::try_new(next_ctx.device(), OFFSCREEN_FORMAT)
                 .map_err(GpuError::RendererInit)?;
-            panel.target =
-                PanelRenderTarget::new(&self.ctx, panel.width, panel.height, self.prefer_dmabuf)?;
-            panel.atlas.invalidate();
-            panel.last_frame_seq = None;
-            panel.last_output = None;
-            panel.needs_rerender = true;
+            let target =
+                PanelRenderTarget::new(&next_ctx, panel.width, panel.height, self.prefer_dmabuf)?;
+            replacements.push((id, renderer, target));
+        }
+
+        self.ctx = next_ctx;
+        for (id, renderer, target) in replacements {
+            if let Some(panel) = self.panels.get_mut(&id) {
+                panel.renderer = renderer;
+                panel.target = target;
+                panel.atlas.invalidate();
+                panel.last_frame_seq = None;
+                panel.last_output = None;
+                panel.needs_rerender = true;
+            }
         }
         Ok(())
     }

@@ -101,9 +101,7 @@ impl MirrorAtlas {
         self.atlas.invalidate();
         self.gpu_atlas_height = ATLAS_START_ROWS;
         self.force_full_upload = true;
-        if self.max_seen_row > 0 {
-            self.atlas.dirty = Some((0, self.max_seen_row));
-        }
+        self.atlas.dirty = (self.max_seen_row > 0).then_some((0, self.max_seen_row));
     }
 
     /// Resets the mirror atlas completely, discarding all cached glyph rows (for example when a

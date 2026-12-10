@@ -13,6 +13,7 @@ pub use device::{VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles
 pub use dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
     DmabufPanelTarget, ExportedDmabuf, PanelRenderOutput, PanelRenderTarget,
+    wgpu_format_to_vk_and_drm,
 };
 pub use error::GpuError;
 pub use panel_host::{MemfdPanelHost, MemfdPanelSurface, PanelId};
@@ -22,17 +23,19 @@ pub use rune_panel::RunePanelRenderer;
 mod tests {
     use std::mem::size_of;
 
+    use ash::vk;
     use kylver_protocol::shm_ring::{
         FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, RingLayout, ShmRingReader,
         ShmRingWriter,
     };
-    use rune::render::Instance;
+    use rune::render::{Instance, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
     use rune::text::ATLAS_SIZE;
     use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, el, text};
 
     use super::{
-        ATLAS_START_ROWS, DRM_FORMAT_ABGR8888, GpuError, MemfdPanelHost, MirrorAtlas, PanelId,
-        PanelRenderOutput, RunePanelRenderer, VulkanHostContext,
+        ATLAS_START_ROWS, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, GpuError, MemfdPanelHost,
+        MirrorAtlas, PanelId, PanelRenderOutput, RunePanelRenderer, VulkanHostContext,
+        wgpu_format_to_vk_and_drm,
     };
 
     #[derive(Default)]
@@ -635,5 +638,128 @@ mod tests {
         mirror.invalidate();
         assert_eq!(mirror.gpu_atlas_height(), 256);
         assert_eq!(mirror.atlas().dirty, Some((0, 280)));
+    }
+
+    #[test]
+    fn mirror_atlas_invalidate_clears_stale_dirty_when_empty() {
+        let mut mirror = MirrorAtlas::new();
+        assert_eq!(mirror.max_seen_row(), 0);
+        // Simulate a stale dirty band when no rows were ever tracked by `sync_from_ring`.
+        mirror.atlas_mut().dirty = Some((0, 16));
+        mirror.invalidate();
+        assert_eq!(mirror.atlas().dirty, None);
+        assert_eq!(mirror.gpu_atlas_height(), ATLAS_START_ROWS);
+    }
+
+    #[test]
+    fn wgpu_format_to_vk_and_drm_maps_supported_formats_consistently() {
+        assert_eq!(
+            wgpu_format_to_vk_and_drm(wgpu::TextureFormat::Rgba8Unorm)
+                .expect("Rgba8Unorm must map"),
+            (vk::Format::R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888)
+        );
+        assert_eq!(
+            wgpu_format_to_vk_and_drm(wgpu::TextureFormat::Rgba8UnormSrgb)
+                .expect("Rgba8UnormSrgb must map"),
+            (vk::Format::R8G8B8A8_SRGB, DRM_FORMAT_ABGR8888)
+        );
+        assert_eq!(
+            wgpu_format_to_vk_and_drm(wgpu::TextureFormat::Bgra8Unorm)
+                .expect("Bgra8Unorm must map"),
+            (vk::Format::B8G8R8A8_UNORM, DRM_FORMAT_ARGB8888)
+        );
+        assert_eq!(
+            wgpu_format_to_vk_and_drm(wgpu::TextureFormat::Bgra8UnormSrgb)
+                .expect("Bgra8UnormSrgb must map"),
+            (vk::Format::B8G8R8A8_SRGB, DRM_FORMAT_ARGB8888)
+        );
+
+        // Verify Rune's active OFFSCREEN_FORMAT and OFFSCREEN_FORMAT_LINEAR both map cleanly.
+        assert_eq!(OFFSCREEN_FORMAT, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(
+            wgpu_format_to_vk_and_drm(OFFSCREEN_FORMAT).expect("OFFSCREEN_FORMAT must map"),
+            (vk::Format::R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888)
+        );
+        assert_eq!(OFFSCREEN_FORMAT_LINEAR, wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(
+            wgpu_format_to_vk_and_drm(OFFSCREEN_FORMAT_LINEAR)
+                .expect("OFFSCREEN_FORMAT_LINEAR must map"),
+            (vk::Format::R8G8B8A8_SRGB, DRM_FORMAT_ABGR8888)
+        );
+
+        assert!(matches!(
+            wgpu_format_to_vk_and_drm(wgpu::TextureFormat::Rgba16Float),
+            Err(GpuError::DmabufExport(_))
+        ));
+    }
+
+    #[test]
+    fn memfd_panel_host_zero_instance_commit_clears_previous_frame() {
+        let width = 128_u32;
+        let height = 64_u32;
+
+        let mut rt = Runtime::new(
+            PanelScene { phase: 0 },
+            panel_scene_view,
+            (width as f32, height as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+
+        let layout = RingLayout::new(1024, ATLAS_SIZE, ATLAS_SIZE).expect("layout");
+        let writer = ShmRingWriter::create("kylver-zero-inst", layout).expect("writer");
+        let reader =
+            ShmRingReader::from_fd(writer.try_clone_fd().expect("clone"), writer.byte_size())
+                .expect("reader");
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host = MemfdPanelHost::new_offscreen(ctx);
+        let id = PanelId(99);
+        host.register_panel(id, "clear-panel", width, height)
+            .expect("register");
+        host.attach_ring(id, reader).expect("attach");
+
+        // Frame 1: render visible content.
+        let commit_1 =
+            write_runtime_frame_to_ring(&mut rt, &writer, 0, 1, PanelGlassSpec::default());
+        assert!(host.ingest_commit(id, &commit_1).expect("render frame 1"));
+        let rgba_1 = host
+            .panel(id)
+            .and_then(|p| p.output())
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("frame 1 pixels");
+        assert!(
+            rgba_1.iter().any(|&b| b != 0),
+            "frame 1 must contain non-zero rendered pixels"
+        );
+
+        // Frame 2: zero-instance commit must clear the previously rendered panel cleanly to the
+        // panel's clear color (transparent black [0, 0, 0, 0]).
+        let commit_empty = FrameCommitMeta {
+            slot_idx: 1,
+            frame_seq: 2,
+            instance_count: 0,
+            atlas_dirty_y_start: 0,
+            atlas_dirty_y_end: 0,
+            atlas_width: ATLAS_SIZE,
+            atlas_height: commit_1.atlas_height,
+            glass: PanelGlassSpec::default(),
+            wants_next_frame: false,
+        };
+        assert!(
+            host.ingest_commit(id, &commit_empty)
+                .expect("render zero-instance frame 2")
+        );
+        let rgba_2 = host
+            .panel(id)
+            .and_then(|p| p.output())
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("frame 2 pixels");
+        assert_eq!(rgba_2.len(), (width * height * 4) as usize);
+        assert!(
+            rgba_2.iter().all(|&b| b == 0),
+            "zero-instance commit must clear all pixels to transparent black"
+        );
     }
 }

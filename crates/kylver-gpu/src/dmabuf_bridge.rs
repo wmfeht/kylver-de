@@ -36,6 +36,26 @@ pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 /// Invalid / implicit DRM format modifier sentinel (`DRM_FORMAT_MOD_INVALID`).
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
+/// Maps a `wgpu::TextureFormat` used by Rune offscreen targets to its matching Vulkan `vk::Format`
+/// and Linux DRM FourCC.
+///
+/// # Errors
+/// Returns [`GpuError::DmabufExport`] if `format` is not one of the supported 8-bit RGBA/BGRA
+/// formats for DMA-BUF export.
+pub fn wgpu_format_to_vk_and_drm(
+    format: wgpu::TextureFormat,
+) -> Result<(vk::Format, u32), GpuError> {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm => Ok((vk::Format::R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888)),
+        wgpu::TextureFormat::Rgba8UnormSrgb => Ok((vk::Format::R8G8B8A8_SRGB, DRM_FORMAT_ABGR8888)),
+        wgpu::TextureFormat::Bgra8Unorm => Ok((vk::Format::B8G8R8A8_UNORM, DRM_FORMAT_ARGB8888)),
+        wgpu::TextureFormat::Bgra8UnormSrgb => Ok((vk::Format::B8G8R8A8_SRGB, DRM_FORMAT_ARGB8888)),
+        other => Err(GpuError::DmabufExport(format!(
+            "unsupported texture format {other:?} for DMA-BUF export"
+        ))),
+    }
+}
+
 /// Exported Linux DMA-BUF handle and plane-0 metadata suitable for `GlesRenderer::import_dmabuf`.
 #[derive(Debug)]
 pub struct ExportedDmabuf {
@@ -163,13 +183,14 @@ impl std::fmt::Debug for DmabufPanelTarget {
 }
 
 impl DmabufPanelTarget {
-    /// Allocates an exportable `Rgba8Unorm` Vulkan image + dedicated DMA-BUF memory, wraps it as a
-    /// `wgpu::Texture` on `ctx`, and exports its Linux DMA-BUF FD and plane layout.
+    /// Allocates an exportable Vulkan image matching [`rune::render::OFFSCREEN_FORMAT`] +
+    /// dedicated DMA-BUF memory, wraps it as a `wgpu::Texture` on `ctx`, and exports its Linux
+    /// DMA-BUF FD and plane layout.
     ///
     /// # Errors
     /// Returns [`GpuError::InvalidDimensions`] if `width == 0 || height == 0`, or
     /// [`GpuError::DmabufExport`] if the active context or Vulkan driver does not support
-    /// DMA-BUF export for `Rgba8Unorm` render targets.
+    /// DMA-BUF export for [`rune::render::OFFSCREEN_FORMAT`] render targets.
     #[expect(
         unsafe_code,
         reason = "Vulkan external-memory DMA-BUF allocation, FD export, and wgpu-hal texture wrapping require unsafe ash and wgpu-hal calls"
@@ -186,8 +207,10 @@ impl DmabufPanelTarget {
         let interop = ctx.interop().ok_or_else(|| {
             GpuError::DmabufExport("Vulkan interop handles are unavailable".to_owned())
         })?;
+        let (vk_format, fourcc) = wgpu_format_to_vk_and_drm(OFFSCREEN_FORMAT)?;
 
-        let (vk_image, used_drm_modifier) = create_exportable_image(interop, width, height)?;
+        let (vk_image, used_drm_modifier) =
+            create_exportable_image(interop, width, height, vk_format)?;
 
         // Declare `memory_guard` BEFORE `image_guard` so on any error unwind `image_guard`
         // destroys `VkImage` before `memory_guard` frees `VkDeviceMemory` (Vulkan spec order).
@@ -351,7 +374,8 @@ impl DmabufPanelTarget {
 
         // SAFETY:
         // - `owned_image` and `owned_memory` were created on this exact Vulkan device and bound
-        //   together with format `R8G8B8A8_UNORM` and usages matching `hal_desc`.
+        //   together with `vk_format` (derived directly from `OFFSCREEN_FORMAT`) and usages
+        //   matching `hal_desc`.
         // - Passing `None` for `drop_callback` and `TextureMemory::Dedicated(owned_memory)` hands
         //   cleanup ownership of both `vk_image` and `vk_memory` to `wgpu-hal::vulkan::Device::destroy_texture`.
         let hal_texture = unsafe {
@@ -382,7 +406,7 @@ impl DmabufPanelTarget {
             height,
             stride,
             offset,
-            fourcc: DRM_FORMAT_ABGR8888,
+            fourcc,
             modifier,
         };
 
@@ -582,6 +606,7 @@ fn create_exportable_image(
     interop: &VulkanInteropHandles,
     width: u32,
     height: u32,
+    vk_format: vk::Format,
 ) -> Result<(vk::Image, bool), GpuError> {
     let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
         | vk::ImageUsageFlags::TRANSFER_SRC
@@ -600,7 +625,7 @@ fn create_exportable_image(
             vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
         let create_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(vk_format)
             .extent(extent)
             .mip_levels(1)
             .array_layers(1)
@@ -623,7 +648,7 @@ fn create_exportable_image(
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let create_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
-        .format(vk::Format::R8G8B8A8_UNORM)
+        .format(vk_format)
         .extent(extent)
         .mip_levels(1)
         .array_layers(1)
