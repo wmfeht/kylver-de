@@ -11,3 +11,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+kylver-kit.workspace = true
+kylver-protocol = { workspace = true, features = ["client"] }
+kylver-services.workspace = true
+kylver-shell-core.workspace = true
+kylver-tokens.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
