@@ -321,7 +321,7 @@ impl XwmHandler for KylverState {
                     id: win_id,
                     size: kylver_core::Size::new(req_w, req_h),
                 });
-            } else if let Some(pose) = self.core.window(win_id).map(|w| w.desired_pose) {
+            } else if let Some(pose) = self.core.window(win_id).map(|w| &w.desired_pose) {
                 // Keep compositor's authoritative tiled geometry so Steam menus align properly.
                 let rect = Rectangle::new(
                     (pose.rect.x.round() as i32, pose.rect.y.round() as i32).into(),
@@ -592,7 +592,7 @@ impl KylverState {
             let Some(ManagedWindow::X11(x11)) = self.windows.get(&win.id) else {
                 continue;
             };
-            let pose = win.desired_pose;
+            let pose = &win.desired_pose;
             let rect = Rectangle::new(
                 (pose.rect.x.round() as i32, pose.rect.y.round() as i32).into(),
                 (
