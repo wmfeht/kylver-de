@@ -353,6 +353,24 @@ fn layout_icon_el(icon: &str, scale: f32, font_fallback: TextStyle, color: Color
             .child(el().w(2.0 * s).h(8.0 * s).radius(r * 0.7).fill(dim))
             .child(el().w(7.0 * s).h(11.0 * s).radius(r).fill(color))
             .child(el().w(2.0 * s).h(8.0 * s).radius(r * 0.7).fill(dim)),
+        "layout-floating" => el()
+            .key("bar-icon-floating")
+            .w(14.0 * s)
+            .h(11.0 * s)
+            .child(
+                el().pin(Some(0.0), None, None, Some(0.0))
+                    .w(8.5 * s)
+                    .h(7.0 * s)
+                    .radius(r)
+                    .border(1.25 * s, dim),
+            )
+            .child(
+                el().pin(None, Some(0.0), Some(0.0), None)
+                    .w(8.5 * s)
+                    .h(7.0 * s)
+                    .radius(r)
+                    .fill(color),
+            ),
         custom => text(custom.to_owned()).font(font_fallback).color(color),
     }
 }

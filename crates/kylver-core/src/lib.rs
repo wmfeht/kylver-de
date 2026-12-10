@@ -317,6 +317,8 @@ pub const MIN_MASTER_RATIO: f32 = 0.20;
 pub const MAX_MASTER_RATIO: f32 = 0.80;
 /// Default master layout plugin identifier.
 pub const DEFAULT_LAYOUT_ID: &str = "kylver.master";
+/// Bundled free-floating layout plugin identifier.
+pub const FLOATING_LAYOUT_ID: &str = "kylver.floating";
 /// Default master split ratio.
 pub const DEFAULT_MASTER_RATIO: f32 = 0.55;
 /// Minimum floating window width in logical pixels.
@@ -494,6 +496,12 @@ impl CompositorState {
     #[must_use]
     pub fn active_layout_id(&self) -> &str {
         self.workspace_layout_id(self.active_workspace)
+    }
+
+    /// Returns `true` when the active workspace is using the free-floating layout plugin.
+    #[must_use]
+    pub fn is_floating_layout(&self) -> bool {
+        self.active_layout_id() == FLOATING_LAYOUT_ID
     }
 
     /// Returns the ordered list of layout plugin IDs available for per-workspace cycling.
@@ -1116,7 +1124,7 @@ pub fn reduce_with_layout(
         Action::BeginMove { window, pointer } => {
             if let Some(win) = state.windows.get(&window) {
                 let start_rect = win.desired_pose.rect;
-                let was_floating = win.floating;
+                let was_floating = win.floating || state.is_floating_layout();
                 state.focused = Some(window);
                 state.active_grab = Some(ActiveGrab::Move {
                     window,
@@ -1132,7 +1140,9 @@ pub fn reduce_with_layout(
         Action::BeginResize { window, pointer } => {
             if let Some(win) = state.windows.get(&window) {
                 let start_rect = win.desired_pose.rect;
-                let floating_mode = win.floating || state.tiled_window_count() <= 1;
+                let floating_layout = state.is_floating_layout();
+                let floating_mode =
+                    win.floating || floating_layout || state.tiled_window_count() <= 1;
                 let stack_divider = if floating_mode {
                     None
                 } else {
@@ -1140,7 +1150,9 @@ pub fn reduce_with_layout(
                 };
                 state.focused = Some(window);
                 if floating_mode && let Some(win_mut) = state.windows.get_mut(&window) {
-                    win_mut.floating = true;
+                    if !floating_layout {
+                        win_mut.floating = true;
+                    }
                     win_mut.floating_rect = Some(start_rect);
                 }
                 state.active_grab = Some(ActiveGrab::Resize {
@@ -1194,8 +1206,11 @@ pub fn reduce_with_layout(
                             (start_rect.width + dx).max(MIN_WINDOW_WIDTH),
                             (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
                         );
+                        let keep_tiled_membership = state.is_floating_layout();
                         if let Some(win) = state.windows.get_mut(&window) {
-                            win.floating = true;
+                            if !keep_tiled_membership {
+                                win.floating = true;
+                            }
                             win.floating_rect = Some(new_rect);
                             win.desired_pose.rect = new_rect;
                             win.desired_pose.decorations = DecorationStyle::FloatingTitlebar;
@@ -1322,12 +1337,13 @@ pub fn reduce_with_layout(
     }
 
     if configure_dirty {
+        let is_floating_layout = state.is_floating_layout();
         for &id in &state.order {
             if let Some(win) = state.windows.get_mut(&id)
                 && win.workspace == state.active_workspace
             {
                 let should_activate = state.focused == Some(id);
-                let should_tile = !win.floating && !win.fullscreen;
+                let should_tile = !win.floating && !win.fullscreen && !is_floating_layout;
                 let should_fullscreen = win.fullscreen;
                 let target_size = Size::new(
                     (win.desired_pose.rect.width.round() as i32).max(1),
@@ -1384,12 +1400,21 @@ fn apply_layout(state: &mut CompositorState, engine: Option<&mut dyn LayoutEngin
         MasterFallbackLayout.compute(&input).unwrap_or_default()
     };
 
-    for (id, pose) in tiled_poses {
+    let is_floating_ws = state.is_floating_layout();
+    for (id, mut pose) in tiled_poses {
         if let Some(win) = state.windows.get_mut(&id)
             && !win.floating
         {
-            win.tiled_rect = pose.rect;
-            win.desired_pose = pose;
+            if is_floating_ws {
+                // Preserve user-dragged/resized floating bounds while honoring floating z-order.
+                if let Some(saved) = win.floating_rect {
+                    pose.rect = saved;
+                }
+                win.desired_pose = pose;
+            } else {
+                win.tiled_rect = pose.rect;
+                win.desired_pose = pose;
+            }
         }
     }
 
@@ -1488,7 +1513,7 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy:
     };
     let start_rect = win.desired_pose.rect;
 
-    if win.floating {
+    if win.floating || state.is_floating_layout() {
         let new_rect = Rect::new(
             start_rect.x,
             start_rect.y,

@@ -25,11 +25,14 @@ pub const DEFAULT_MASTER_LAYOUT_ID: &str = "kylver.master";
 pub const DEFAULT_DWINDLE_LAYOUT_ID: &str = "kylver.dwindle";
 /// Default bundled scrolling strip layout plugin identifier.
 pub const DEFAULT_SCROLL_LAYOUT_ID: &str = "kylver.scroll";
+/// Default bundled free-floating layout plugin identifier.
+pub const DEFAULT_FLOATING_LAYOUT_ID: &str = "kylver.floating";
 
-const CANONICAL_LAYOUT_ORDER: [&str; 3] = [
+const CANONICAL_LAYOUT_ORDER: [&str; 4] = [
     DEFAULT_MASTER_LAYOUT_ID,
     DEFAULT_DWINDLE_LAYOUT_ID,
     DEFAULT_SCROLL_LAYOUT_ID,
+    DEFAULT_FLOATING_LAYOUT_ID,
 ];
 
 const MODULE_KEY: &str = "__kylver_layout_module";

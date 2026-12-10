@@ -185,6 +185,16 @@ mod tests {
             bar.element_center("bar-icon-scroll").is_some(),
             "active workspace pill must swap to the scroll layout icon"
         );
+
+        let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
+        bar.update_state(|s| {
+            s.sync_snapshot(summaries, "kylver.floating", Some("layout-floating"), false)
+        });
+        assert!(bar.render_if_needed().is_some());
+        assert!(
+            bar.element_center("bar-icon-floating").is_some(),
+            "active workspace pill must swap to the floating layout icon"
+        );
     }
 
     #[test]

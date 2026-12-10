@@ -10,8 +10,8 @@ pub mod workflow;
 
 pub use error::LuauError;
 pub use layout::{
-    DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID, DEFAULT_SCROLL_LAYOUT_ID,
-    LayoutPluginRegistry, LuauLayoutPlugin,
+    DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
+    DEFAULT_SCROLL_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin,
 };
 pub use manifest::{Capability, DefaultValue, PluginKind, PluginManifest};
 pub use sandbox::DEFAULT_LAYOUT_BUDGET;
@@ -100,6 +100,7 @@ mod tests {
                 DEFAULT_MASTER_LAYOUT_ID.to_owned(),
                 DEFAULT_DWINDLE_LAYOUT_ID.to_owned(),
                 DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+                DEFAULT_FLOATING_LAYOUT_ID.to_owned(),
             ]
         );
         assert_eq!(
@@ -113,6 +114,10 @@ mod tests {
         assert_eq!(
             reg.icon_for(DEFAULT_SCROLL_LAYOUT_ID),
             Some("layout-scroll")
+        );
+        assert_eq!(
+            reg.icon_for(DEFAULT_FLOATING_LAYOUT_ID),
+            Some("layout-floating")
         );
 
         // Dwindle with 4 windows splits vertically, then horizontally, then vertically again.
@@ -151,6 +156,22 @@ mod tests {
             s_last[&WindowId(3)].rect.x < x3_when_first,
             "camera must scroll left to bring focused window 3 into view"
         );
+
+        // Floating cascades windows diagonally and raises the focused window above peers.
+        let mut float_input = sample_input(3, 0.55);
+        float_input.layout_id = DEFAULT_FLOATING_LAYOUT_ID.to_owned();
+        float_input.focused = Some(WindowId(2));
+        for w in &mut float_input.windows {
+            w.focused = w.id == WindowId(2);
+        }
+        let f_poses = reg.compute(&float_input).expect("compute floating");
+        let f1 = f_poses[&WindowId(1)];
+        let f2 = f_poses[&WindowId(2)];
+        let f3 = f_poses[&WindowId(3)];
+        assert_eq!(f1.decorations, DecorationStyle::FloatingTitlebar);
+        assert!(f2.rect.x > f1.rect.x && f2.rect.y > f1.rect.y);
+        assert!(f3.rect.x > f2.rect.x && f3.rect.y > f2.rect.y);
+        assert!(f2.z_index > f1.z_index && f2.z_index > f3.z_index);
     }
 
     #[test]

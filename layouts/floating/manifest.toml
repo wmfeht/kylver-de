@@ -1,0 +1,12 @@
+id = "kylver.floating"
+name = "Floating"
+version = "0.1.0"
+kind = "layout"
+entry = "layout.luau"
+icon = "layout-floating"
+description = "Free-floating cascaded window layout with per-window position/size memory and focus raise."
+
+[defaults]
+width_ratio = 0.68
+height_ratio = 0.72
+cascade_step_px = 36
