@@ -1,18 +1,16 @@
 //! Shared 1:1 native-pixel scene construction, clip/pad geometry, zero-copy resize crossfade,
-//! top bar buffer synchronization, and software cursor sprite generation used by both the nested
-//! (`winit`) and bare-metal TTY (`drm`) backends.
+//! out-of-process `kylver-shell` panel synchronization (`MemfdPanelHost`), and software cursor
+//! sprite generation used by both the nested (`winit`) and bare-metal TTY (`drm`) backends.
 
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
-use kylver_core::{Action, Size, WindowId};
+use kylver_core::{Size, WindowId};
 use kylver_gpu::{
-    ExportedDmabuf, GpuError, MemfdPanelHost, PanelId, PanelRenderOutput, RunePanelRenderer,
-    VulkanHostContext,
+    ExportedDmabuf, GpuError, MemfdPanelHost, PanelId, PanelRenderOutput, VulkanHostContext,
 };
-use kylver_kit::top_bar::{MIN_WORKSPACE_SLOTS, TopBarState};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_tokens::SemanticTokens;
 use smithay::{
@@ -45,7 +43,6 @@ use smithay::{
 use tracing::warn;
 
 use crate::{
-    backend::launcher::LauncherRenderRef,
     state::{KylverState, window_geometry_offset},
     xwayland::ManagedWindow,
 };
@@ -71,7 +68,7 @@ pub const CURSOR_HEIGHT: i32 = 22;
 render_elements! {
     /// Unified front-to-back render element enum consumed by `DrmCompositor` and nested drawing.
     pub KylverRenderElement<R> where R: ImportAll + ImportMem, R::TextureId: Texture + Clone + 'static;
-    /// Software cursor overlay or RGBA8 panel buffer (legacy or out-of-process fallback).
+    /// Software cursor overlay or RGBA8 panel buffer (out-of-process fallback).
     Memory = MemoryRenderBufferRenderElement<R>,
     /// Zero-copy imported DMA-BUF texture from `MemfdPanelHost` (`kylver-shell` panels).
     Texture = TextureRenderElement<R::TextureId>,
@@ -115,7 +112,6 @@ const LAUNCHER_SCRIM_COLOR: Color32F = Color32F::new(0.02, 0.03, 0.05, 0.58);
 pub struct SceneRenderState {
     border_ids: HashMap<WindowId, [Id; 4]>,
     pad_ids: HashMap<WindowId, [Id; 2]>,
-    scrim_id: Id,
     shell_scrim_id: Id,
     snapshots: HashMap<WindowId, WindowSnapshot>,
     crossfades: HashMap<WindowId, ResizeCrossfade>,
@@ -135,7 +131,6 @@ impl SceneRenderState {
         Self {
             border_ids: HashMap::new(),
             pad_ids: HashMap::new(),
-            scrim_id: Id::new(),
             shell_scrim_id: Id::new(),
             snapshots: HashMap::new(),
             crossfades: HashMap::new(),
@@ -341,59 +336,6 @@ pub fn compute_pad_strips(
 fn pad_canvas_color() -> Color32F {
     let c = SemanticTokens::dark_default().surface.base;
     Color32F::new(c.r, c.g, c.b, c.a)
-}
-
-/// Synchronizes compositor workspace/layout snapshot into Rune, re-renders the top bar only when
-/// dirty or animating, uploads new RGBA8 pixels into `bar_buffer`, and drains any deferred bar
-/// workspace switch action.
-pub fn sync_top_bar(
-    state: &mut KylverState,
-    bar_renderer: &mut RunePanelRenderer<TopBarState>,
-    bar_buffer: &mut MemoryRenderBuffer,
-) -> bool {
-    let workspaces = state.core.workspace_summaries(MIN_WORKSPACE_SLOTS);
-    let active_layout = state.core.active_layout_id().to_owned();
-    let active_layout_icon = state
-        .layout_registry
-        .icon_for(&active_layout)
-        .map(str::to_owned);
-    let focused_floating = state
-        .core
-        .focused_window()
-        .and_then(|id| state.core.window(id))
-        .is_some_and(|w| w.floating);
-    bar_renderer.update_state(|s| {
-        s.sync_snapshot(
-            workspaces,
-            &active_layout,
-            active_layout_icon.as_deref(),
-            focused_floating,
-        )
-    });
-
-    let bw = bar_renderer.width() as i32;
-    let bh = bar_renderer.height() as i32;
-    let mut updated = false;
-    if let Some(rgba) = bar_renderer.render_if_needed() {
-        let mut ctx = bar_buffer.render();
-        let _ = ctx.draw(
-            |dst| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
-                let len = dst.len().min(rgba.len());
-                dst[..len].copy_from_slice(&rgba[..len]);
-                Ok(vec![Rectangle::from_size((bw, bh).into())])
-            },
-        );
-        updated = true;
-    }
-
-    if let Some(ws_id) = bar_renderer.inspect_state(TopBarState::take_workspace_switch) {
-        state.dispatch(Action::SwitchWorkspace(ws_id));
-    }
-    if bar_renderer.inspect_state(TopBarState::take_launcher_toggle) {
-        state.dispatch(Action::ToggleLauncher);
-    }
-
-    updated
 }
 
 /// Synchronizes pending out-of-process `kylver-shell` panel registrations, ring attachments,
@@ -731,15 +673,12 @@ fn push_shell_panel_elements_for_layer(
 /// crossfaded across newly committed resize frames.
 ///
 /// # Errors
-/// Returns an error if Smithay fails to upload the bar, shell panel, or cursor memory render
-/// buffer.
+/// Returns an error if Smithay fails to upload a shell panel or cursor memory render buffer.
 pub fn build_scene_elements(
     renderer: &mut GlesRenderer,
     state: &KylverState,
     scene: &mut SceneRenderState,
-    bar_buffer: Option<&MemoryRenderBuffer>,
     cursor_buffer: Option<&MemoryRenderBuffer>,
-    launcher: Option<LauncherRenderRef<'_>>,
 ) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
     let now = Instant::now();
     let mut elements = Vec::new();
@@ -749,8 +688,7 @@ pub fn build_scene_elements(
     // hidden cursors (e.g. fullscreen YouTube), and active FPS pointer locks while keeping our
     // software cursor visible over the Start Menu or exclusive shell overlay.
     if let Some(cursor) = cursor_buffer {
-        let force_default_cursor =
-            launcher.is_some() || state.shell.has_visible_overlay_or_launcher();
+        let force_default_cursor = state.shell.has_visible_overlay_or_launcher();
         let locked_hidden = !force_default_cursor && state.is_pointer_locked();
         match &state.cursor_status {
             _ if locked_hidden => {}
@@ -838,37 +776,6 @@ pub fn build_scene_elements(
         PanelLayer::Overlay,
         &mut emitted_shell_launcher_scrim,
     )?;
-
-    // 2b. Legacy in-process Rune Start Menu overlay + translucent dark scrim (when `--no-shell`).
-    if let Some(launcher) = launcher {
-        let panel_elem = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            (f64::from(launcher.origin.0), f64::from(launcher.origin.1)),
-            launcher.buffer,
-            None,
-            None,
-            None,
-            Kind::Unspecified,
-        )
-        .map_err(|err| anyhow::anyhow!("failed to prepare Start Menu render element: {err}"))?;
-        elements.push(KylverRenderElement::Memory(panel_elem));
-
-        let scrim_rect = Rectangle::<i32, Physical>::new(
-            (0, 0).into(),
-            (
-                launcher.output_size.width.max(1),
-                launcher.output_size.height.max(1),
-            )
-                .into(),
-        );
-        elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
-            scene.scrim_id.clone(),
-            scrim_rect,
-            CommitCounter::default(),
-            LAUNCHER_SCRIM_COLOR,
-            Kind::Unspecified,
-        )));
-    }
 
     let has_fullscreen = state.core.has_active_fullscreen();
 
@@ -958,8 +865,8 @@ pub fn build_scene_elements(
         }
     }
 
-    // 4. Docked status bar (out-of-process `kylver-shell` Bar layer panels, or legacy fallback
-    // bar when `--no-shell` / before `kylver-shell` mounts panels). Hidden while fullscreen.
+    // 4. Docked status bar (out-of-process `kylver-shell` Bar layer panels). Hidden while
+    // fullscreen.
     if !has_fullscreen {
         push_shell_panel_elements_for_layer(
             &mut elements,
@@ -969,19 +876,6 @@ pub fn build_scene_elements(
             PanelLayer::Bar,
             &mut emitted_shell_launcher_scrim,
         )?;
-        if let Some(bar_buffer) = bar_buffer {
-            let bar_elem = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                (0.0, 0.0),
-                bar_buffer,
-                None,
-                None,
-                None,
-                Kind::Unspecified,
-            )
-            .map_err(|err| anyhow::anyhow!("failed to prepare top bar render element: {err}"))?;
-            elements.push(KylverRenderElement::Memory(bar_elem));
-        }
     }
 
     // 5. Managed windows in front-to-back order.

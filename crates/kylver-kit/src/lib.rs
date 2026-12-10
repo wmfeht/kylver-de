@@ -8,15 +8,12 @@
 //! - [`panel_ui`]: Reusable WCAG-contrast-checked panel cards, heroes, rows, toggles, sliders,
 //!   segmented controls, and action buttons.
 //! - [`fonts`]: Dynamic system Nerd Font discovery and Rune runtime font registration.
-//! - [`top_bar`] and [`start_menu`]: Temporary prototype chrome kept compiling until cutover.
 
 pub mod fonts;
 pub mod icons;
 pub mod look;
 pub mod panel_ui;
 pub mod scrollbar;
-pub mod start_menu;
-pub mod top_bar;
 
 pub use fonts::{
     DEFAULT_MONO_FONT_FAMILY, DEFAULT_NERD_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontCandidate,

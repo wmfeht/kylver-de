@@ -18,7 +18,7 @@ use anyhow::Context;
 use kylver_core::Size;
 use tracing::{info, warn};
 
-pub use backend::headless::{HeadlessHandle, spawn_headless};
+pub use backend::headless::{HeadlessHandle, HeadlessPanelInfo, spawn_headless};
 
 /// Compositor execution backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,75 +136,7 @@ pub(crate) fn spawn_initial_command(cmd: &[String], socket_name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use kylver_core::{Action, CompositorState, Size, reduce};
-    use kylver_gpu::RunePanelRenderer;
-    use kylver_kit::top_bar::{BAR_HEIGHT, MIN_WORKSPACE_SLOTS, TopBarState, view};
-
-    #[test]
-    fn top_bar_workspace_click_drives_core_workspace_switch() {
-        let mut core = CompositorState::new(Size::new(1000, 600));
-        let _ = reduce(&mut core, Action::SetTopInset(BAR_HEIGHT as i32));
-        let w1 = core.allocate_window_id();
-        let _ = reduce(&mut core, Action::WindowAdded { id: w1 });
-
-        let mut bar = RunePanelRenderer::new(TopBarState::default(), view, 1000, BAR_HEIGHT as u32);
-        let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
-        bar.update_state(|s| {
-            s.sync_snapshot(summaries, "kylver.master", Some("layout-master"), false)
-        });
-
-        let rgba = bar.render_if_needed().expect("top bar initial render");
-        assert_eq!(rgba.len(), 1000 * (BAR_HEIGHT as usize) * 4);
-        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
-
-        // Clicking workspace 3 via raw pointer_move/down/up must immediately trigger the switch
-        // without needing a second click or waiting for a render pass.
-        let (x3, y3) = bar
-            .element_center("bar-ws-3")
-            .expect("workspace 3 pill bounds");
-        bar.pointer_move(x3, y3);
-        bar.pointer_down(x3, y3);
-        bar.pointer_up(x3, y3);
-        let target_ws = bar
-            .inspect_state(TopBarState::take_workspace_switch)
-            .expect("pending workspace switch immediately after pointer_up");
-        assert_eq!(target_ws, 3);
-
-        let _ = reduce(&mut core, Action::SwitchWorkspace(target_ws));
-        assert_eq!(core.active_workspace(), 3);
-        assert!(core.windows_back_to_front().is_empty());
-
-        // Switching to the already-active workspace cycles its layout icon in the top bar.
-        let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
-        bar.update_state(|s| {
-            s.sync_snapshot(summaries, "kylver.dwindle", Some("layout-dwindle"), false)
-        });
-        assert!(bar.render_if_needed().is_some());
-        assert!(
-            bar.element_center("bar-icon-dwindle").is_some(),
-            "active workspace pill must render the active layout's icon"
-        );
-
-        let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
-        bar.update_state(|s| {
-            s.sync_snapshot(summaries, "kylver.scroll", Some("layout-scroll"), false)
-        });
-        assert!(bar.render_if_needed().is_some());
-        assert!(
-            bar.element_center("bar-icon-scroll").is_some(),
-            "active workspace pill must swap to the scroll layout icon"
-        );
-
-        let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
-        bar.update_state(|s| {
-            s.sync_snapshot(summaries, "kylver.floating", Some("layout-floating"), false)
-        });
-        assert!(bar.render_if_needed().is_some());
-        assert!(
-            bar.element_center("bar-icon-floating").is_some(),
-            "active workspace pill must swap to the floating layout icon"
-        );
-    }
+    use kylver_core::Size;
 
     #[test]
     fn backend_auto_detection_prefers_drm_on_bare_tty() {
@@ -320,61 +252,6 @@ mod tests {
         assert!((mid - 0.25).abs() < 1e-5);
         assert_eq!(crossfade_old_alpha(dur, dur), 0.0);
         assert_eq!(crossfade_old_alpha(Duration::from_millis(200), dur), 0.0);
-    }
-
-    #[test]
-    fn start_menu_renders_offscreen_and_launches_on_click() {
-        use kylver_kit::start_menu::{
-            AppBadge, DesktopApp, START_MENU_HEIGHT, START_MENU_WIDTH, StartMenuState,
-            view as start_menu_view,
-        };
-
-        let apps = vec![
-            DesktopApp {
-                id: "foot".to_owned(),
-                name: "Foot".to_owned(),
-                description: "Wayland terminal".to_owned(),
-                exec_program: "foot".to_owned(),
-                exec_args: Vec::new(),
-                terminal: false,
-                badge: AppBadge::None,
-                keywords: vec!["terminal".to_owned()],
-            },
-            DesktopApp {
-                id: "chromium".to_owned(),
-                name: "Chromium".to_owned(),
-                description: "Web Browser".to_owned(),
-                exec_program: "chromium".to_owned(),
-                exec_args: Vec::new(),
-                terminal: false,
-                badge: AppBadge::None,
-                keywords: vec!["browser".to_owned()],
-            },
-        ];
-
-        let mut panel = RunePanelRenderer::new(
-            StartMenuState::from_apps(apps),
-            start_menu_view,
-            START_MENU_WIDTH as u32,
-            START_MENU_HEIGHT as u32,
-        );
-        let rgba = panel.render_if_needed().expect("start menu initial render");
-        assert_eq!(
-            rgba.len(),
-            (START_MENU_WIDTH as usize) * (START_MENU_HEIGHT as usize) * 4
-        );
-
-        let (px, py) = panel
-            .element_center("startmenu-pin-chromium")
-            .expect("pinned chromium tile bounds");
-        panel.pointer_move(px, py);
-        panel.pointer_down(px, py);
-        panel.pointer_up(px, py);
-
-        let launched = panel
-            .inspect_state(StartMenuState::take_launch)
-            .expect("clicked pinned tile must queue immediate launch");
-        assert_eq!(launched.id, "chromium");
     }
 
     #[test]
