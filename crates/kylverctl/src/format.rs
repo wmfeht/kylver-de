@@ -1,0 +1,901 @@
+//! Human-readable table/summary and structured JSON formatters for `kylverctl` responses.
+
+use std::fmt::Write as _;
+
+use anyhow::{Context, Result};
+use kylver_protocol::ipc::{
+    BarAction, CompositorSnapshot, ControlRequest, ControlResponse, IpcError, LauncherAction,
+    OutputSummary, PanelSummary, ThemeCommand, WindowSummary, WorkspaceSnapshot,
+};
+use kylver_tokens::SemanticTokens;
+use serde_json::Value;
+
+/// Formats a [`ControlResponse`] for stdout according to the requested output mode.
+///
+/// When `json` is `true`, the full [`ControlResponse`] is pretty-printed as JSON. Otherwise a
+/// concise human-readable table, summary, or single-line confirmation is produced.
+///
+/// # Errors
+/// Returns an error if JSON serialization fails.
+pub fn format_response(
+    request: &ControlRequest,
+    response: &ControlResponse,
+    json: bool,
+) -> Result<String> {
+    if json {
+        return serde_json::to_string_pretty(response)
+            .context("failed to serialize control response as JSON");
+    }
+
+    let ControlResponse::Ok { message, data } = response else {
+        return Ok(format_error_response(response, false));
+    };
+
+    let formatted = match request {
+        ControlRequest::Status => format_status(message.as_deref(), data.as_ref()),
+        ControlRequest::WindowList => format_window_list(message.as_deref(), data.as_ref()),
+        ControlRequest::LayoutList => format_layout_list(message.as_deref(), data.as_ref()),
+        ControlRequest::LayoutGet => format_layout_get(message.as_deref(), data.as_ref()),
+        ControlRequest::ShellList => format_shell_list(message.as_deref(), data.as_ref()),
+        ControlRequest::Theme {
+            command: ThemeCommand::Get,
+        } => format_theme_get(message.as_deref(), data.as_ref()),
+        _ => format_action_confirmation(request, message.as_deref(), data.as_ref()),
+    };
+
+    Ok(formatted)
+}
+
+/// Formats an error [`ControlResponse`] for stderr.
+#[must_use]
+pub fn format_error_response(response: &ControlResponse, json: bool) -> String {
+    if json {
+        return serde_json::to_string_pretty(response).unwrap_or_else(|_| {
+            r#"{"status":"err","message":"failed to encode error response"}"#.to_owned()
+        });
+    }
+
+    match response {
+        ControlResponse::Err { message } => format!("error: {message}"),
+        ControlResponse::Ok { message, .. } => message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map_or_else(|| "ok".to_owned(), |m| m.trim().to_owned()),
+    }
+}
+
+/// Formats a socket transport or framing [`IpcError`] for stderr.
+#[must_use]
+pub fn format_transport_error(err: &IpcError, json: bool) -> String {
+    if json {
+        let payload = ControlResponse::err(err.to_string());
+        return format_error_response(&payload, true);
+    }
+    format!("error: {err}")
+}
+
+fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(snapshot) = data.and_then(|v| {
+        let obj = v.as_object()?;
+        let looks_like_snapshot = [
+            "wayland_display",
+            "active_workspace",
+            "active_layout",
+            "workspaces",
+            "windows",
+            "outputs",
+            "panels",
+        ]
+        .iter()
+        .any(|key| obj.contains_key(*key));
+        if !looks_like_snapshot {
+            return None;
+        }
+        serde_json::from_value::<CompositorSnapshot>(v.clone()).ok()
+    }) else {
+        return fallback_text(message, data, "ok");
+    };
+
+    let mut out = String::new();
+    let display = non_empty_or(&snapshot.wayland_display, "none");
+    let _ = writeln!(out, "Display:    {display}");
+
+    if snapshot.active_layout.trim().is_empty() {
+        let _ = writeln!(out, "Workspace:  {}", snapshot.active_workspace);
+    } else {
+        let _ = writeln!(
+            out,
+            "Workspace:  {} (layout: {})",
+            snapshot.active_workspace, snapshot.active_layout
+        );
+    }
+
+    if !snapshot.available_layouts.is_empty() {
+        let _ = writeln!(out, "Layouts:    {}", snapshot.available_layouts.join(", "));
+    }
+
+    let focused_str = format_focused_window(snapshot.focused_window_id, &snapshot.windows);
+    let _ = writeln!(out, "Focused:    {focused_str}");
+
+    let shell_state = if snapshot.shell_connected {
+        "connected"
+    } else {
+        "disconnected"
+    };
+    if snapshot.panels.is_empty() {
+        let _ = writeln!(out, "Shell:      {shell_state}");
+    } else {
+        let noun = if snapshot.panels.len() == 1 {
+            "panel"
+        } else {
+            "panels"
+        };
+        let _ = writeln!(
+            out,
+            "Shell:      {shell_state} ({} {noun})",
+            snapshot.panels.len()
+        );
+    }
+
+    let theme_name = non_empty_or(&snapshot.theme_name, "default");
+    let _ = writeln!(
+        out,
+        "Theme:      {theme_name} (roundness: {}%)",
+        snapshot.roundness_percent
+    );
+
+    let _ = writeln!(out, "Outputs:    {}", snapshot.outputs.len());
+    if !snapshot.outputs.is_empty() {
+        append_indented(&mut out, &render_outputs_table(&snapshot.outputs));
+    }
+
+    let _ = writeln!(out, "Workspaces: {}", snapshot.workspaces.len());
+    if !snapshot.workspaces.is_empty() {
+        append_indented(&mut out, &render_workspaces_table(&snapshot.workspaces));
+    }
+
+    let _ = writeln!(out, "Windows:    {}", snapshot.windows.len());
+    if !snapshot.windows.is_empty() {
+        append_indented(&mut out, &render_windows_table(&snapshot.windows));
+    }
+
+    if !snapshot.panels.is_empty() {
+        let _ = writeln!(out, "Panels:     {}", snapshot.panels.len());
+        append_indented(&mut out, &render_panels_table(&snapshot.panels));
+    }
+
+    out.trim_end().to_owned()
+}
+
+fn format_window_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(windows) = extract_windows(data) else {
+        return fallback_text(message, data, "No open windows.");
+    };
+
+    if windows.is_empty() {
+        return "No open windows.".to_owned();
+    }
+
+    render_windows_table(&windows)
+}
+
+fn format_layout_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some((layouts, active)) = extract_layouts(data) else {
+        return fallback_text(message, data, "No layouts registered.");
+    };
+
+    if layouts.is_empty() {
+        return "No layouts registered.".to_owned();
+    }
+
+    if let Some(active_id) = active {
+        let rows: Vec<Vec<String>> = layouts
+            .into_iter()
+            .map(|id| {
+                let state = if id == active_id { "active" } else { "-" };
+                vec![id, state.to_owned()]
+            })
+            .collect();
+        format_table(&["LAYOUT", "STATE"], &rows)
+    } else {
+        let rows: Vec<Vec<String>> = layouts.into_iter().map(|id| vec![id]).collect();
+        format_table(&["LAYOUT"], &rows)
+    }
+}
+
+fn format_layout_get(message: Option<&str>, data: Option<&Value>) -> String {
+    if let Some(value) = data {
+        if let Some(id) = value.as_str().filter(|s| !s.trim().is_empty()) {
+            return id.trim().to_owned();
+        }
+        if let Some(obj) = value.as_object() {
+            for key in ["active_layout", "layout", "id"] {
+                if let Some(id) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return id.trim().to_owned();
+                }
+            }
+        }
+    }
+
+    fallback_text(message, data, "unknown")
+}
+
+fn format_shell_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(panels) = extract_panels(data) else {
+        return fallback_text(message, data, "No shell panels registered.");
+    };
+
+    if panels.is_empty() {
+        return "No shell panels registered.".to_owned();
+    }
+
+    render_panels_table(&panels)
+}
+
+fn format_theme_get(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(value) = data else {
+        return fallback_text(message, None, "ok");
+    };
+
+    if let Some(obj) = value.as_object() {
+        if let Some(tokens_val) = obj.get("tokens")
+            && looks_like_semantic_tokens(tokens_val)
+            && let Ok(tokens) = serde_json::from_value::<SemanticTokens>(tokens_val.clone())
+        {
+            let preset = obj
+                .get("active_preset")
+                .or_else(|| obj.get("preset"))
+                .and_then(Value::as_str);
+            let revision = obj.get("revision").and_then(Value::as_u64);
+            return render_semantic_tokens(&tokens, preset, revision);
+        }
+
+        if looks_like_semantic_tokens(value)
+            && let Ok(tokens) = serde_json::from_value::<SemanticTokens>(value.clone())
+        {
+            return render_semantic_tokens(&tokens, None, None);
+        }
+
+        if let Some(summary) = render_theme_summary_object(obj) {
+            return summary;
+        }
+    }
+
+    fallback_text(message, data, "ok")
+}
+
+fn looks_like_semantic_tokens(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        obj.contains_key("surface") && obj.contains_key("text") && obj.contains_key("border")
+    })
+}
+
+fn render_semantic_tokens(
+    tokens: &SemanticTokens,
+    preset: Option<&str>,
+    revision: Option<u64>,
+) -> String {
+    let mut out = String::new();
+    let polarity = if tokens.is_light { "light" } else { "dark" };
+    let _ = writeln!(out, "Theme:       {} ({polarity})", tokens.name);
+
+    if let Some(active_preset) = preset.filter(|p| !p.trim().is_empty() && *p != tokens.name) {
+        let _ = writeln!(out, "Preset:      {active_preset}");
+    }
+    if let Some(rev) = revision {
+        let _ = writeln!(out, "Revision:    {rev}");
+    }
+
+    let roundness_pct = (tokens.roundness * 100.0).round();
+    let _ = writeln!(
+        out,
+        "Roundness:   {roundness_pct:.0}% ({:.2}x, base radius {:.1}px)",
+        tokens.roundness, tokens.base_radius
+    );
+    let _ = writeln!(
+        out,
+        "Surfaces:    base {}  raised {}  bar {}  accent {}",
+        tokens.surface.base, tokens.surface.raised, tokens.surface.bar, tokens.surface.accent
+    );
+    let _ = writeln!(
+        out,
+        "Text:        strong {}  base {}  muted {}  accent {}",
+        tokens.text.strong, tokens.text.base, tokens.text.muted, tokens.text.accent
+    );
+    let _ = writeln!(
+        out,
+        "Typography:  sans \"{}\", mono \"{}\" ({:.1}px)",
+        tokens.typography.sans, tokens.typography.mono, tokens.typography.base_size
+    );
+    let glass_mode = if tokens.transparency.frosted_glass {
+        "frosted"
+    } else {
+        "solid"
+    };
+    let opacity_pct = (tokens.transparency.surface_opacity * 100.0).round();
+    let _ = writeln!(
+        out,
+        "Glass:       {glass_mode} (opacity {opacity_pct:.0}%, blur {:.1}px)",
+        tokens.transparency.backdrop_blur
+    );
+    let motion_state = if tokens.motion.animations_enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let _ = write!(
+        out,
+        "Motion:      {motion_state} (stiffness {:.1}, damping {:.1})",
+        tokens.motion.spring_stiffness, tokens.motion.spring_damping
+    );
+
+    out
+}
+
+fn render_theme_summary_object(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let name = obj
+        .get("name")
+        .or_else(|| obj.get("theme_name"))
+        .or_else(|| obj.get("active_preset"))
+        .or_else(|| obj.get("preset"))
+        .and_then(Value::as_str)?;
+
+    let mut out = String::new();
+    match obj.get("is_light").and_then(Value::as_bool) {
+        Some(true) => {
+            let _ = writeln!(out, "Theme:       {name} (light)");
+        }
+        Some(false) => {
+            let _ = writeln!(out, "Theme:       {name} (dark)");
+        }
+        None => {
+            let _ = writeln!(out, "Theme:       {name}");
+        }
+    }
+
+    if let Some(rev) = obj.get("revision").and_then(Value::as_u64) {
+        let _ = writeln!(out, "Revision:    {rev}");
+    }
+
+    if let Some(percent) = obj
+        .get("roundness_percent")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+    {
+        let mult = SemanticTokens::roundness_from_percent(percent);
+        let _ = writeln!(out, "Roundness:   {percent}% ({mult:.2}x)");
+    } else if let Some(mult) = obj.get("roundness").and_then(Value::as_f64) {
+        let pct = (mult * 100.0).round();
+        let _ = writeln!(out, "Roundness:   {pct:.0}% ({mult:.2}x)");
+    }
+
+    Some(out.trim_end().to_owned())
+}
+
+fn format_action_confirmation(
+    request: &ControlRequest,
+    message: Option<&str>,
+    data: Option<&Value>,
+) -> String {
+    if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+        return msg.trim().to_owned();
+    }
+    if let Some(s) = data
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return s.trim().to_owned();
+    }
+
+    default_action_confirmation(request)
+}
+
+fn default_action_confirmation(request: &ControlRequest) -> String {
+    match request {
+        ControlRequest::Ping => "pong".to_owned(),
+        ControlRequest::Status => "status ok".to_owned(),
+        ControlRequest::SwitchWorkspace { id } => format!("Switched to workspace {id}"),
+        ControlRequest::LayoutList => "No layouts registered.".to_owned(),
+        ControlRequest::LayoutGet => "unknown".to_owned(),
+        ControlRequest::LayoutSet { id } => format!("Layout set to {id}"),
+        ControlRequest::LayoutCycle => "Cycled active layout".to_owned(),
+        ControlRequest::WindowList => "No open windows.".to_owned(),
+        ControlRequest::WindowFocus { id } => format!("Focused window {id}"),
+        ControlRequest::WindowClose { id: Some(id) } => format!("Closed window {id}"),
+        ControlRequest::WindowClose { id: None } => "Closed focused window".to_owned(),
+        ControlRequest::WindowToggleFloat { id: Some(id) } => {
+            format!("Toggled floating state for window {id}")
+        }
+        ControlRequest::WindowToggleFloat { id: None } => {
+            "Toggled floating state for focused window".to_owned()
+        }
+        ControlRequest::Launcher {
+            action,
+            route,
+            item_id,
+        } => match action {
+            LauncherAction::Toggle => match route {
+                Some(r) => format!("Toggled launcher ({r})"),
+                None => "Toggled launcher".to_owned(),
+            },
+            LauncherAction::Show => match route {
+                Some(r) => format!("Shown launcher ({r})"),
+                None => "Shown launcher".to_owned(),
+            },
+            LauncherAction::Close => "Closed launcher".to_owned(),
+            LauncherAction::Refresh => "Refreshed launcher".to_owned(),
+            LauncherAction::Pin => format!("Pinned {}", item_id.as_deref().unwrap_or("item")),
+            LauncherAction::Unpin => format!("Unpinned {}", item_id.as_deref().unwrap_or("item")),
+        },
+        ControlRequest::Bar { action } => match action {
+            BarAction::Show => "Status bar shown".to_owned(),
+            BarAction::Hide => "Status bar hidden".to_owned(),
+            BarAction::Toggle => "Toggled status bar".to_owned(),
+        },
+        ControlRequest::Theme { command } => match command {
+            ThemeCommand::Get => "ok".to_owned(),
+            ThemeCommand::Reload => "Theme reloaded".to_owned(),
+            ThemeCommand::Set { name } => format!("Theme set to {name}"),
+            ThemeCommand::Roundness { percent } => format!("Theme roundness set to {percent}%"),
+        },
+        ControlRequest::ShellList => "No shell panels registered.".to_owned(),
+        ControlRequest::ShellShow { id } => format!("Shown panel {id}"),
+        ControlRequest::ShellHide { id } => format!("Hidden panel {id}"),
+        ControlRequest::ShellToggle { id } => format!("Toggled panel {id}"),
+        ControlRequest::ShellDispatch { target, action, .. } => {
+            format!("Dispatched {target}.{action}")
+        }
+        ControlRequest::ShellReload => "Shell reloaded".to_owned(),
+        ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
+    }
+}
+
+fn format_focused_window(focused_id: Option<u64>, windows: &[WindowSummary]) -> String {
+    let Some(id) = focused_id else {
+        return "none".to_owned();
+    };
+
+    if let Some(win) = windows.iter().find(|w| w.id == id) {
+        let app = win.app_id.trim();
+        let title = win.title.trim();
+        return match (app.is_empty(), title.is_empty()) {
+            (false, false) => format!("{id} ({app} - {title})"),
+            (false, true) => format!("{id} ({app})"),
+            (true, false) => format!("{id} ({title})"),
+            (true, true) => id.to_string(),
+        };
+    }
+
+    id.to_string()
+}
+
+fn render_outputs_table(outputs: &[OutputSummary]) -> String {
+    let rows: Vec<Vec<String>> = outputs
+        .iter()
+        .map(|o| {
+            let mode = if o.refresh_mhz > 0 {
+                format!(
+                    "{}x{} @ {:.2}Hz",
+                    o.width,
+                    o.height,
+                    f64::from(o.refresh_mhz) / 1000.0
+                )
+            } else {
+                format!("{}x{}", o.width, o.height)
+            };
+            let scale = format!("{:.2}x", f64::from(o.scale_120) / 120.0);
+            let focus = if o.focused { "*" } else { "-" };
+            vec![o.name.clone(), mode, scale, focus.to_owned()]
+        })
+        .collect();
+    format_table(&["NAME", "MODE", "SCALE", "FOCUS"], &rows)
+}
+
+fn render_workspaces_table(workspaces: &[WorkspaceSnapshot]) -> String {
+    let rows: Vec<Vec<String>> = workspaces
+        .iter()
+        .map(|ws| {
+            let mut flags = Vec::new();
+            if ws.active {
+                flags.push("active");
+            }
+            if ws.urgent {
+                flags.push("urgent");
+            }
+            let state = if flags.is_empty() {
+                "-".to_owned()
+            } else {
+                flags.join(",")
+            };
+            vec![
+                ws.id.to_string(),
+                non_empty_or(&ws.name, "-").to_owned(),
+                non_empty_or(&ws.layout_id, "-").to_owned(),
+                ws.window_count.to_string(),
+                state,
+            ]
+        })
+        .collect();
+    format_table(&["ID", "NAME", "LAYOUT", "WINDOWS", "STATE"], &rows)
+}
+
+fn render_windows_table(windows: &[WindowSummary]) -> String {
+    let rows: Vec<Vec<String>> = windows
+        .iter()
+        .map(|w| {
+            let mut flags = Vec::new();
+            if w.focused {
+                flags.push("focused");
+            }
+            if w.floating {
+                flags.push("floating");
+            }
+            if w.fullscreen {
+                flags.push("fullscreen");
+            }
+            let state = if flags.is_empty() {
+                "-".to_owned()
+            } else {
+                flags.join(",")
+            };
+            vec![
+                w.id.to_string(),
+                w.workspace_id.to_string(),
+                non_empty_or(&w.app_id, "-").to_owned(),
+                state,
+                non_empty_or(&w.title, "-").to_owned(),
+            ]
+        })
+        .collect();
+    format_table(&["ID", "WS", "APP_ID", "STATE", "TITLE"], &rows)
+}
+
+fn render_panels_table(panels: &[PanelSummary]) -> String {
+    let rows: Vec<Vec<String>> = panels
+        .iter()
+        .map(|p| {
+            let output = p
+                .output_name
+                .as_deref()
+                .filter(|o| !o.trim().is_empty())
+                .unwrap_or("-");
+            let visible = if p.visible { "yes" } else { "no" };
+            let size = format!("{}x{}", p.width, p.height);
+            vec![
+                p.panel_id.clone(),
+                p.role.clone(),
+                p.layer.clone(),
+                output.to_owned(),
+                visible.to_owned(),
+                size,
+            ]
+        })
+        .collect();
+    format_table(&["ID", "ROLE", "LAYER", "OUTPUT", "VISIBLE", "SIZE"], &rows)
+}
+
+fn extract_windows(data: Option<&Value>) -> Option<Vec<WindowSummary>> {
+    let value = data?;
+    if let Ok(list) = serde_json::from_value::<Vec<WindowSummary>>(value.clone()) {
+        return Some(list);
+    }
+    let nested = value.get("windows")?;
+    serde_json::from_value::<Vec<WindowSummary>>(nested.clone()).ok()
+}
+
+fn extract_panels(data: Option<&Value>) -> Option<Vec<PanelSummary>> {
+    let value = data?;
+    if let Ok(list) = serde_json::from_value::<Vec<PanelSummary>>(value.clone()) {
+        return Some(list);
+    }
+    let nested = value.get("panels")?;
+    serde_json::from_value::<Vec<PanelSummary>>(nested.clone()).ok()
+}
+
+fn extract_layouts(data: Option<&Value>) -> Option<(Vec<String>, Option<String>)> {
+    let value = data?;
+    if let Ok(list) = serde_json::from_value::<Vec<String>>(value.clone()) {
+        return Some((list, None));
+    }
+    let obj = value.as_object()?;
+    let list_val = obj
+        .get("layouts")
+        .or_else(|| obj.get("available_layouts"))?;
+    let list = serde_json::from_value::<Vec<String>>(list_val.clone()).ok()?;
+    let active = obj
+        .get("active")
+        .or_else(|| obj.get("active_layout"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    Some((list, active))
+}
+
+fn fallback_text(message: Option<&str>, data: Option<&Value>, default_text: &str) -> String {
+    if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+        return msg.trim().to_owned();
+    }
+    if let Some(val) = data
+        && let Ok(pretty) = serde_json::to_string_pretty(val)
+    {
+        return pretty;
+    }
+    default_text.to_owned()
+}
+
+fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    }
+}
+
+fn append_indented(out: &mut String, block: &str) {
+    for line in block.lines() {
+        let _ = writeln!(out, "  {line}");
+    }
+}
+
+/// Renders an aligned plain-text table with 2-space column gutters and no trailing whitespace.
+fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let cols = headers.len();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (idx, cell) in row.iter().take(cols).enumerate() {
+            widths[idx] = widths[idx].max(cell.chars().count());
+        }
+    }
+
+    let mut out = String::new();
+    append_table_row(&mut out, headers.iter().copied(), &widths);
+    for row in rows {
+        out.push('\n');
+        append_table_row(&mut out, row.iter().map(String::as_str), &widths);
+    }
+    out
+}
+
+fn append_table_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>, widths: &[usize]) {
+    let last_idx = widths.len().saturating_sub(1);
+    for (idx, cell) in cells.take(widths.len()).enumerate() {
+        if idx > 0 {
+            out.push_str("  ");
+        }
+        out.push_str(cell);
+        if idx < last_idx {
+            let pad = widths[idx].saturating_sub(cell.chars().count());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn sample_snapshot() -> CompositorSnapshot {
+        CompositorSnapshot {
+            wayland_display: "wayland-1".to_owned(),
+            active_workspace: 2,
+            active_layout: "master".to_owned(),
+            available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
+            focused_window_id: Some(1001),
+            shell_connected: true,
+            theme_name: "kylver-dark".to_owned(),
+            roundness_percent: 120,
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    name: "1".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 0,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 2,
+                    name: "2".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 1,
+                    active: true,
+                    urgent: false,
+                },
+            ],
+            windows: vec![WindowSummary {
+                id: 1001,
+                app_id: "foot".to_owned(),
+                title: "Terminal".to_owned(),
+                workspace_id: 2,
+                focused: true,
+                floating: false,
+                fullscreen: false,
+            }],
+            outputs: vec![OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 240_000,
+                scale_120: 120,
+                focused: true,
+            }],
+            panels: vec![PanelSummary {
+                panel_id: "bar:DP-1".to_owned(),
+                role: "bar".to_owned(),
+                layer: "bar".to_owned(),
+                output_name: Some("DP-1".to_owned()),
+                visible: true,
+                width: 2560,
+                height: 30,
+            }],
+        }
+    }
+
+    #[test]
+    fn formats_status_snapshot_for_humans_and_json() {
+        let snapshot = sample_snapshot();
+        let resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize snapshot"),
+        );
+
+        let human = format_response(&ControlRequest::Status, &resp, false).expect("human status");
+        assert!(human.contains("Display:    wayland-1"));
+        assert!(human.contains("Workspace:  2 (layout: master)"));
+        assert!(human.contains("Layouts:    master, dwindle"));
+        assert!(human.contains("Focused:    1001 (foot - Terminal)"));
+        assert!(human.contains("Shell:      connected (1 panel)"));
+        assert!(human.contains("Theme:      kylver-dark (roundness: 120%)"));
+        assert!(human.contains("DP-1"));
+        assert!(human.contains("2560x1440 @ 240.00Hz"));
+        assert!(human.contains("bar:DP-1"));
+
+        let json_out = format_response(&ControlRequest::Status, &resp, true).expect("json status");
+        let decoded: ControlResponse =
+            serde_json::from_str(&json_out).expect("round-trip JSON response");
+        assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn formats_window_layout_and_shell_tables() {
+        let windows = vec![
+            WindowSummary {
+                id: 10,
+                app_id: "foot".to_owned(),
+                title: "Shell".to_owned(),
+                workspace_id: 1,
+                focused: true,
+                floating: false,
+                fullscreen: false,
+            },
+            WindowSummary {
+                id: 22,
+                app_id: "firefox".to_owned(),
+                title: "Docs".to_owned(),
+                workspace_id: 2,
+                focused: false,
+                floating: true,
+                fullscreen: false,
+            },
+        ];
+        let win_resp = ControlResponse::ok_data(
+            "windows",
+            serde_json::to_value(&windows).expect("serialize windows"),
+        );
+        let win_table =
+            format_response(&ControlRequest::WindowList, &win_resp, false).expect("window table");
+        assert!(win_table.starts_with("ID  WS  APP_ID   STATE     TITLE\n"));
+        assert!(win_table.contains("10  1   foot     focused   Shell"));
+        assert!(win_table.contains("22  2   firefox  floating  Docs"));
+
+        let empty_win = ControlResponse::ok_data("windows", json!([]));
+        assert_eq!(
+            format_response(&ControlRequest::WindowList, &empty_win, false).expect("empty windows"),
+            "No open windows."
+        );
+
+        let layout_resp = ControlResponse::ok_data(
+            "layouts",
+            json!({ "layouts": ["master", "dwindle", "floating"], "active": "dwindle" }),
+        );
+        let layout_table =
+            format_response(&ControlRequest::LayoutList, &layout_resp, false).expect("layout list");
+        assert!(layout_table.contains("LAYOUT    STATE"));
+        assert!(layout_table.contains("dwindle   active"));
+
+        let panels = vec![PanelSummary {
+            panel_id: "launcher".to_owned(),
+            role: "launcher".to_owned(),
+            layer: "overlay".to_owned(),
+            output_name: None,
+            visible: false,
+            width: 640,
+            height: 520,
+        }];
+        let shell_resp = ControlResponse::ok_data("panels", json!({ "panels": panels }));
+        let shell_table =
+            format_response(&ControlRequest::ShellList, &shell_resp, false).expect("shell list");
+        assert!(shell_table.contains("ID        ROLE      LAYER    OUTPUT  VISIBLE  SIZE"));
+        assert!(shell_table.contains("launcher  launcher  overlay  -       no       640x520"));
+    }
+
+    #[test]
+    fn formats_theme_get_from_tokens_and_summary() {
+        let tokens = kylver_tokens::tokyo_night();
+        let req = ControlRequest::Theme {
+            command: ThemeCommand::Get,
+        };
+        let resp = ControlResponse::ok_data(
+            "theme",
+            json!({
+                "active_preset": "tokyo-night",
+                "revision": 4,
+                "tokens": tokens,
+            }),
+        );
+        let rendered = format_response(&req, &resp, false).expect("theme get");
+        assert!(rendered.contains("Theme:       tokyo-night (dark)"));
+        assert!(rendered.contains("Revision:    4"));
+        assert!(rendered.contains("Roundness:   100% (1.00x, base radius"));
+        assert!(rendered.contains("Surfaces:"));
+        assert!(rendered.contains("Typography:"));
+
+        let direct_resp = ControlResponse::ok_data(
+            "theme",
+            serde_json::to_value(&tokens).expect("serialize tokens directly"),
+        );
+        let rendered_direct = format_response(&req, &direct_resp, false).expect("direct theme");
+        assert!(rendered_direct.contains("Theme:       tokyo-night (dark)"));
+        assert!(rendered_direct.contains("Glass:       frosted"));
+
+        let summary_resp = ControlResponse::ok_data(
+            "theme",
+            json!({ "name": "nord", "is_light": false, "roundness_percent": 150 }),
+        );
+        let rendered_summary = format_response(&req, &summary_resp, false).expect("theme summary");
+        assert!(rendered_summary.contains("Theme:       nord (dark)"));
+        assert!(rendered_summary.contains("Roundness:   150% (1.50x)"));
+    }
+
+    #[test]
+    fn formats_action_confirmations_and_errors() {
+        let ping_resp = ControlResponse::ok("pong");
+        assert_eq!(
+            format_response(&ControlRequest::Ping, &ping_resp, false).expect("ping"),
+            "pong"
+        );
+
+        let empty_msg = ControlResponse::Ok {
+            message: None,
+            data: None,
+        };
+        assert_eq!(
+            format_response(
+                &ControlRequest::SwitchWorkspace { id: 5 },
+                &empty_msg,
+                false
+            )
+            .expect("workspace confirmation"),
+            "Switched to workspace 5"
+        );
+
+        let err_resp = ControlResponse::err("unknown layout `grid`");
+        assert_eq!(
+            format_error_response(&err_resp, false),
+            "error: unknown layout `grid`"
+        );
+        let err_json = format_error_response(&err_resp, true);
+        let parsed: ControlResponse =
+            serde_json::from_str(&err_json).expect("valid error response JSON");
+        assert_eq!(parsed, err_resp);
+    }
+}

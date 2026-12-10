@@ -1,6 +1,6 @@
 [package]
 name = "kylverctl"
-description = "Native Rust control CLI for kylver-de (D-Bus, IPC, atomic TOML theme reloads)"
+description = "Native Rust control CLI for kylver-de (Unix IPC, workspaces, layouts, shell, themes)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+kylver-protocol = { workspace = true, default-features = false }
+kylver-tokens.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

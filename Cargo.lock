@@ -1618,6 +1618,14 @@ dependencies = [
 [[package]]
 name = "kylverctl"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "kylver-protocol",
+ "kylver-tokens",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "lazy_static"
