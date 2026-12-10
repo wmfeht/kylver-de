@@ -1572,6 +1572,18 @@ dependencies = [
 [[package]]
 name = "kylver-protocol"
 version = "0.1.0"
+dependencies = [
+ "kylver-tokens",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-scanner",
+ "wayland-server",
+]
 
 [[package]]
 name = "kylver-services"
