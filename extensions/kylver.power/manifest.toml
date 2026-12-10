@@ -1,0 +1,17 @@
+id = "kylver.power"
+name = "Power & Battery"
+version = "1.0.0"
+description = "Battery telemetry, 24-hour usage chart, charge limit controls, and power profile selector"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["power", "config", "ui", "ipc"]
+
+[defaults]
+show_percentage = true
+
+[[settings_schema]]
+key = "show_percentage"
+label = "Show battery percentage"
+description = "Display inline battery percentage next to the bar icon"
+section = "Bar"
+type = "bool"

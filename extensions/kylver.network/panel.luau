@@ -1,0 +1,663 @@
+--!strict
+-- kylver.network/panel.luau
+-- NetworkManager connectivity indicator and Wi-Fi panel ViewNode builders.
+
+export type AccessPoint = {
+	ssid: string,
+	bssid: string,
+	strength: number,
+	frequency_mhz: number,
+	band: string,
+	secured: boolean,
+	active: boolean,
+	known: boolean?,
+	eap: boolean?,
+}
+
+export type NetStats = {
+	iface: string,
+	rx_bytes: number,
+	tx_bytes: number,
+	rx_bytes_per_sec: number,
+	tx_bytes_per_sec: number,
+}
+
+export type NetworkState = {
+	config: { [string]: any },
+	show_ssid: boolean,
+	available: boolean,
+	wireless_enabled: boolean,
+	connectivity: string,
+	active_kind: string,
+	active_iface: string?,
+	active_ssid: string?,
+	signal_strength: number,
+	ethernet_speed_mbps: number?,
+	ipv4_address: string?,
+	gateway: string?,
+	devices: { any },
+	access_points: { AccessPoint },
+	known_ssids: { [string]: boolean },
+	stats: NetStats?,
+	selected_band: string,
+	meta_index: number,
+	copied_field: string?,
+	scanning: boolean,
+	panel_open: boolean,
+	panel_open_by_monitor: { [string]: boolean },
+	focused_ap_index: number,
+	prompt_ssid: string?,
+	prompt_bssid: string?,
+	prompt_eap: boolean,
+	prompt_identity: string,
+	prompt_password: string,
+	show_password: boolean,
+	status_message: string?,
+	stats_timer_id: string?,
+	copied_timer_id: string?,
+}
+
+local Panel = {}
+
+local BAND_OPTIONS: { { value: string, label: string } } = {
+	{ value = "auto", label = "Auto" },
+	{ value = "2.4ghz", label = "2.4 GHz" },
+	{ value = "5ghz", label = "5 GHz" },
+	{ value = "6ghz", label = "6 GHz" },
+}
+
+local function format_bytes(bytes: number?): string
+	local b = bytes or 0
+	if b < 0 then
+		b = 0
+	end
+	if b >= 1073741824 then
+		return string.format("%.1f GB", b / 1073741824)
+	elseif b >= 1048576 then
+		return string.format("%.1f MB", b / 1048576)
+	elseif b >= 1024 then
+		return string.format("%.1f KB", b / 1024)
+	end
+	return string.format("%d B", math.floor(b))
+end
+
+local function format_rate(bps: number?): string
+	return format_bytes(bps) .. "/s"
+end
+
+function Panel.wifi_glyph(strength: number, restricted: boolean): string
+	if restricted then
+		return "󰤩"
+	end
+	if strength <= 20 then
+		return "󰤯"
+	elseif strength <= 40 then
+		return "󰤟"
+	elseif strength <= 60 then
+		return "󰤢"
+	elseif strength <= 80 then
+		return "󰤥"
+	end
+	return "󰤨"
+end
+
+function Panel.is_restricted(connectivity: string): boolean
+	return connectivity == "portal" or connectivity == "limited"
+end
+
+function Panel.status_glyph(state: NetworkState): (string, string?, number?)
+	local restricted = Panel.is_restricted(state.connectivity)
+	if state.active_kind == "ethernet" then
+		if restricted then
+			return "󰈂", "urgent", 1.0
+		end
+		return "󰈀", nil, 1.0
+	elseif state.active_kind == "wifi" then
+		local glyph = Panel.wifi_glyph(state.signal_strength, restricted)
+		if restricted then
+			return glyph, "urgent", 1.0
+		end
+		return glyph, nil, 1.0
+	end
+	return "󰤮", nil, 0.6
+end
+
+function Panel.bar_tooltip(state: NetworkState): string
+	if state.connectivity == "portal" then
+		return "Sign in to network"
+	elseif state.connectivity == "limited" then
+		return "Limited access"
+	end
+	if state.active_kind == "ethernet" then
+		if state.ethernet_speed_mbps and state.ethernet_speed_mbps > 0 then
+			return string.format("Ethernet · %d Mbps", state.ethernet_speed_mbps)
+		end
+		return "Ethernet"
+	elseif state.active_kind == "wifi" then
+		local ssid = state.active_ssid or "Wi-Fi"
+		return string.format("%s · %d%%", ssid, math.floor(state.signal_strength))
+	end
+	return "Disconnected"
+end
+
+function Panel.hero_title(state: NetworkState): string
+	if state.active_kind == "ethernet" then
+		if state.ethernet_speed_mbps and state.ethernet_speed_mbps > 0 then
+			return string.format("Ethernet · %d Mbps", state.ethernet_speed_mbps)
+		end
+		return "Ethernet"
+	elseif state.active_kind == "wifi" then
+		return state.active_ssid or "Wi-Fi"
+	end
+	return "Disconnected"
+end
+
+function Panel.cycling_subtitle(state: NetworkState): string
+	if state.status_message and state.status_message ~= "" then
+		return state.status_message
+	end
+	local phrases: { string } = {}
+	if state.connectivity == "portal" then
+		table.insert(phrases, "Sign in to network")
+	elseif state.connectivity == "limited" then
+		table.insert(phrases, "Limited access")
+	elseif state.active_kind == "wifi" then
+		table.insert(phrases, string.format("Signal %d%%", math.floor(state.signal_strength)))
+	elseif state.active_kind == "ethernet" then
+		table.insert(phrases, "Wired connection")
+	else
+		table.insert(phrases, if state.wireless_enabled then "Not connected" else "Wi-Fi off")
+	end
+
+	if state.ipv4_address and state.ipv4_address ~= "" then
+		table.insert(phrases, state.ipv4_address)
+	end
+	if state.active_iface and state.active_iface ~= "" then
+		table.insert(phrases, "Interface " .. state.active_iface)
+	end
+
+	local count = #phrases
+	if count == 0 then
+		return "Network"
+	end
+	local idx = (state.meta_index % count) + 1
+	return phrases[idx]
+end
+
+local function is_ap_known(state: NetworkState, ap: AccessPoint): boolean
+	if ap.active or ap.known then
+		return true
+	end
+	return state.known_ssids[ap.ssid] == true
+end
+
+function Panel.ordered_access_points(state: NetworkState): ({ AccessPoint }, { AccessPoint })
+	local known: { AccessPoint } = {}
+	local other: { AccessPoint } = {}
+	for _, ap in ipairs(state.access_points) do
+		if is_ap_known(state, ap) then
+			table.insert(known, ap)
+		else
+			table.insert(other, ap)
+		end
+	end
+	return known, other
+end
+
+local function stat_card(
+	key_suffix: string,
+	title: string,
+	primary: string,
+	secondary: string?,
+	card_w: number
+): ViewNode
+	local children: { ViewNode } = {
+		ui.text(title, { font_size = 10, color = "text.muted", ellipsize = true }),
+		ui.text(primary, {
+			key = "stat_value:" .. key_suffix,
+			font_size = 12,
+			font_weight = "semibold",
+			color = "text.strong",
+			ellipsize = true,
+		}),
+	}
+	if secondary and secondary ~= "" then
+		table.insert(children, ui.text(secondary, { font_size = 10, color = "text.muted", ellipsize = true }))
+	end
+	return ui.col({
+		key = "stat:" .. key_suffix,
+		width = card_w,
+		min_height = 54,
+		padding = { v = 8, h = 10 },
+		gap = 2,
+		bg = "surface.raised",
+		border_color = "border.muted",
+		border_width = 1,
+		radius = 6,
+	}, children)
+end
+
+local function build_ap_row(
+	state: NetworkState,
+	ap: AccessPoint,
+	flat_idx: number,
+	known: boolean,
+	row_w: number
+): ViewNode
+	local focused = (state.focused_ap_index == flat_idx)
+	local glyph = Panel.wifi_glyph(ap.strength, false)
+	local lock_suffix = if ap.secured then " 󰌾" else ""
+	local band_label = if ap.band ~= "" then ap.band else "wifi"
+	local meta = string.format("%d%% · %s%s", math.floor(ap.strength), band_label, lock_suffix)
+
+	local row_children: { ViewNode } = {
+		ui.icon({ glyph = glyph, size = 14, color = if ap.active then "accent.fg" else nil }),
+		ui.col({ flex = 1, min_width = 0, gap = 1 }, {
+			ui.text(ap.ssid, {
+				font_size = 12,
+				font_weight = if ap.active then "semibold" else "normal",
+				color = if ap.active then "accent.fg" else nil,
+				ellipsize = true,
+			}),
+			ui.text(meta, { font_size = 10, color = "text.muted", ellipsize = true }),
+		}),
+	}
+
+	if ap.active then
+		table.insert(
+			row_children,
+			ui.button({
+				key = "disconnect:" .. ap.ssid,
+				label = "Disconnect",
+				variant = "ghost",
+				padding = { h = 8 },
+				on_press = ui.action("disconnect", { iface = state.active_iface }),
+			})
+		)
+	else
+		table.insert(
+			row_children,
+			ui.button({
+				key = "connect:" .. ap.ssid,
+				label = "Connect",
+				variant = "ghost",
+				padding = { h = 8 },
+				on_press = ui.action("select_ap", {
+					ssid = ap.ssid,
+					bssid = ap.bssid,
+					secured = ap.secured,
+					known = known,
+					eap = ap.eap == true,
+				}),
+			})
+		)
+	end
+
+	if known then
+		table.insert(
+			row_children,
+			ui.button({
+				key = "forget:" .. ap.ssid,
+				label = "",
+				icon = "󰅙",
+				variant = "ghost",
+				width = 28,
+				height = 28,
+				tooltip = "Forget " .. ap.ssid,
+				on_press = ui.action("forget_wifi", { ssid = ap.ssid }),
+			})
+		)
+	end
+
+	return ui.row({
+		key = "ap:" .. ap.ssid,
+		width = row_w,
+		align = "center",
+		gap = 8,
+		padding = { v = 7, h = 10 },
+		bg = if ap.active then "accent.bg" else "surface.raised",
+		border_color = if ap.active or focused then "accent" else "border.muted",
+		border_width = 1,
+		radius = 6,
+		on_press = ui.action("select_ap", {
+			ssid = ap.ssid,
+			bssid = ap.bssid,
+			secured = ap.secured,
+			known = known,
+			eap = ap.eap == true,
+		}),
+	}, row_children)
+end
+
+local function build_passphrase_prompt(state: NetworkState, inner_w: number): ViewNode
+	local ssid = state.prompt_ssid or ""
+	local children: { ViewNode } = {
+		ui.row({ align = "center", justify = "space-between" }, {
+			ui.text("Connect to " .. ssid, { font_size = 12, font_weight = "semibold" }),
+			ui.button({
+				key = "prompt_eap_toggle",
+				label = if state.prompt_eap then "WPA" else "EAP",
+				variant = "ghost",
+				on_press = "toggle_prompt_eap",
+			}),
+		}),
+	}
+
+	if state.prompt_eap then
+		table.insert(
+			children,
+			ui.text_field({
+				key = "wifi_eap_identity",
+				value = state.prompt_identity,
+				placeholder = "Username / Identity",
+				on_change = "identity_change",
+			})
+		)
+	end
+
+	table.insert(
+		children,
+		ui.row({ align = "center", gap = 6 }, {
+			ui.text_field({
+				key = "wifi_passphrase",
+				flex = 1,
+				value = state.prompt_password,
+				placeholder = "Passphrase",
+				secret = not state.show_password,
+				autofocus = true,
+				on_change = "password_change",
+				on_submit = "password_submit",
+			}),
+			ui.button({
+				key = "toggle_password_eye",
+				label = "",
+				icon = if state.show_password then "󰈉" else "󰈈",
+				variant = "ghost",
+				width = 28,
+				height = 28,
+				tooltip = if state.show_password then "Hide passphrase" else "Show passphrase",
+				on_press = "toggle_password_visibility",
+			}),
+		})
+	)
+
+	table.insert(
+		children,
+		ui.row({ justify = "end", gap = 6 }, {
+			ui.button({
+				key = "prompt_cancel",
+				label = "Cancel",
+				variant = "ghost",
+				on_press = "password_cancel",
+			}),
+			ui.button({
+				key = "prompt_connect",
+				label = "Connect",
+				variant = "primary",
+				on_press = "password_submit",
+			}),
+		})
+	)
+
+	return ui.col({
+		key = "passphrase_prompt",
+		width = inner_w,
+		padding = 10,
+		gap = 8,
+		bg = "surface.raised",
+		border_color = "accent",
+		border_width = 1,
+		radius = 6,
+	}, children)
+end
+
+function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
+	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
+	local inner_width = math.max(220, raw_width)
+	local glyph, glyph_color = Panel.status_glyph(state)
+
+	local root_children: { ViewNode } = {
+		ui.row({
+			key = "network_hero",
+			width = inner_width,
+			align = "center",
+			gap = 8,
+			on_press = "cycle_meta",
+		}, {
+			ui.box({
+				key = "network_hero_badge",
+				width = 38,
+				height = 38,
+				align = "center",
+				justify = "center",
+				radius = 6,
+				bg = if glyph_color == "urgent" then "urgent.bg" else "accent.bg",
+				border_color = glyph_color or "accent",
+				border_width = 1,
+			}, {
+				ui.icon({
+					glyph = glyph,
+					size = 18,
+					color = glyph_color or "accent.fg",
+				}),
+			}),
+			ui.col({ flex = 1, min_width = 0, gap = 2 }, {
+				ui.text(Panel.hero_title(state), {
+					key = "network_hero_title",
+					font_size = 14,
+					font_weight = "semibold",
+					color = "text.strong",
+					ellipsize = true,
+				}),
+				ui.text(Panel.cycling_subtitle(state), {
+					key = "network_hero_subtitle",
+					font_size = 11,
+					color = "text.muted",
+					ellipsize = true,
+				}),
+			}),
+			ui.toggle({
+				key = "wifi_radio_toggle",
+				label = "Wi-Fi",
+				width = 96,
+				padding = { h = 6 },
+				gap = 4,
+				checked = state.wireless_enabled,
+				on_change = "toggle_radio",
+			}),
+		}),
+	}
+
+	if state.connectivity == "portal" then
+		table.insert(
+			root_children,
+			ui.row({
+				key = "captive_portal_banner",
+				width = inner_width,
+				align = "center",
+				justify = "space-between",
+				gap = 8,
+				padding = { v = 8, h = 10 },
+				bg = "urgent.bg",
+				border_color = "urgent",
+				border_width = 1,
+				radius = 6,
+			}, {
+				ui.text("Captive portal detected — sign in required", {
+					flex = 1,
+					min_width = 0,
+					font_size = 11,
+					font_weight = "semibold",
+					ellipsize = true,
+				}),
+				ui.button({
+					key = "open_captive_portal_btn",
+					label = "Sign in",
+					variant = "primary",
+					on_press = "open_captive_portal",
+				}),
+			})
+		)
+	end
+
+	-- 2-column RX / TX live throughput cards
+	local rx_rate = if state.stats then format_rate(state.stats.rx_bytes_per_sec) else "--"
+	local rx_total = if state.stats then format_bytes(state.stats.rx_bytes) else nil
+	local tx_rate = if state.stats then format_rate(state.stats.tx_bytes_per_sec) else "--"
+	local tx_total = if state.stats then format_bytes(state.stats.tx_bytes) else nil
+
+	local stat_gap = 6
+	local stat_w = (inner_width - stat_gap) / 2
+	table.insert(
+		root_children,
+		ui.grid({
+			key = "network_stats_grid",
+			width = inner_width,
+			columns = 2,
+			col_gap = stat_gap,
+			row_gap = stat_gap,
+		}, {
+			stat_card("rx", "Download (RX)", rx_rate, rx_total, stat_w),
+			stat_card("tx", "Upload (TX)", tx_rate, tx_total, stat_w),
+		})
+	)
+
+	-- Click-to-copy IP & Gateway row
+	local addr_entries: { { key: string, label: string, tooltip: string, field: string, text: string } } = {}
+	if state.ipv4_address and state.ipv4_address ~= "" then
+		table.insert(addr_entries, {
+			key = "copy_ip_btn",
+			label = if state.copied_field == "ip" then "IP Copied!" else ("IP " .. state.ipv4_address),
+			tooltip = "Copy IP address",
+			field = "ip",
+			text = state.ipv4_address,
+		})
+	end
+	if state.gateway and state.gateway ~= "" then
+		table.insert(addr_entries, {
+			key = "copy_gateway_btn",
+			label = if state.copied_field == "gateway" then "Gateway Copied!" else ("GW " .. state.gateway),
+			tooltip = "Copy gateway address",
+			field = "gateway",
+			text = state.gateway,
+		})
+	end
+	if #addr_entries > 0 then
+		local addr_gap = 6
+		local addr_w = (inner_width - addr_gap * (#addr_entries - 1)) / #addr_entries
+		local addr_items: { ViewNode } = {}
+		for _, entry in ipairs(addr_entries) do
+			table.insert(
+				addr_items,
+				ui.button({
+					key = entry.key,
+					label = entry.label,
+					variant = "pill",
+					width = addr_w,
+					font_size = 11,
+					padding = { h = 8 },
+					tooltip = entry.tooltip,
+					on_press = ui.action("copy_text", { field = entry.field, text = entry.text }),
+				})
+			)
+		end
+		table.insert(root_children, ui.row({ key = "network_addr_row", width = inner_width, gap = addr_gap }, addr_items))
+	end
+
+	-- Wi-Fi Band preference pills
+	local band_gap = 6
+	local band_w = (inner_width - band_gap * (#BAND_OPTIONS - 1)) / #BAND_OPTIONS
+	local band_buttons: { ViewNode } = {}
+	for _, opt in ipairs(BAND_OPTIONS) do
+		table.insert(
+			band_buttons,
+			ui.button({
+				key = "band:" .. opt.value,
+				label = opt.label,
+				variant = "pill",
+				width = band_w,
+				font_size = 11,
+				padding = { h = 6 },
+				active = (state.selected_band == opt.value),
+				on_press = ui.action("set_band", { band = opt.value }),
+			})
+		)
+	end
+	table.insert(root_children, ui.section_header({ width = inner_width, title = "Wi-Fi Band" }))
+	table.insert(root_children, ui.row({ key = "wifi_band_pills", width = inner_width, gap = band_gap }, band_buttons))
+
+	if state.prompt_ssid ~= nil then
+		table.insert(root_children, build_passphrase_prompt(state, inner_width))
+	end
+
+	table.insert(
+		root_children,
+		ui.section_header({
+			width = inner_width,
+			title = "Wi-Fi Networks",
+			trailing = ui.button({
+				key = "wifi_scan_btn",
+				label = if state.scanning then "Scanning..." else "Scan",
+				variant = "ghost",
+				padding = { h = 8 },
+				on_press = "scan_wifi",
+			}),
+		})
+	)
+
+	local known, other = Panel.ordered_access_points(state)
+	local list_children: { ViewNode } = {}
+	local flat_idx = 0
+	local ap_row_width = math.max(120, inner_width - 10)
+
+	if #known > 0 then
+		table.insert(list_children, ui.text("KNOWN", { font_size = 10, font_weight = "semibold", color = "text.muted" }))
+		for _, ap in ipairs(known) do
+			flat_idx += 1
+			table.insert(list_children, build_ap_row(state, ap, flat_idx, true, ap_row_width))
+		end
+	end
+
+	if #other > 0 then
+		table.insert(
+			list_children,
+			ui.text("AVAILABLE", {
+				font_size = 10,
+				font_weight = "semibold",
+				color = "text.muted",
+				margin = if #known > 0 then { top = 6 } else nil,
+			})
+		)
+		for _, ap in ipairs(other) do
+			flat_idx += 1
+			table.insert(list_children, build_ap_row(state, ap, flat_idx, false, ap_row_width))
+		end
+	end
+
+	if #list_children == 0 then
+		local empty_msg = if state.wireless_enabled then "No Wi-Fi networks found" else "Wi-Fi radio is turned off"
+		table.insert(list_children, ui.text(empty_msg, { font_size = 11, color = "text.muted" }))
+	end
+
+	table.insert(
+		root_children,
+		ui.scroll({
+			key = "wifi_list_scroll",
+			width = inner_width,
+			axis = "vertical",
+			max_height = 220,
+			clip = true,
+			padding = { right = 10, bottom = 4 },
+			gap = 4,
+		}, list_children)
+	)
+
+	return ui.col({
+		key = "network_panel_root",
+		width = inner_width,
+		gap = 10,
+		on_key = "panel_key",
+	}, root_children)
+end
+
+return Panel

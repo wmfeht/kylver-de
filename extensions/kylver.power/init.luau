@@ -1,0 +1,355 @@
+--!strict
+-- kylver.power
+-- Battery indicator, 24h usage chart, charge limit controls, and power profile selector.
+
+local Panel = require("panel")
+
+type PowerState = Panel.PowerState
+
+local EXT_ID = "kylver.power"
+local PROFILE_ORDER = { "power-saver", "balanced", "performance" }
+
+local M = {}
+
+local function apply_power_snapshot(state: PowerState, snap: any)
+	if type(snap) ~= "table" then
+		return
+	end
+	if snap.available ~= nil then
+		state.available = snap.available == true
+	end
+	if snap.on_battery ~= nil then
+		state.on_battery = snap.on_battery == true
+	end
+
+	local b = if type(snap.battery) == "table" then snap.battery else snap
+	if b.is_present ~= nil then
+		state.battery.is_present = b.is_present == true
+	end
+	if type(b.percentage) == "number" then
+		state.battery.percentage = b.percentage
+	end
+	if type(b.state) == "string" then
+		state.battery.state = string.lower(b.state)
+		if
+			state.battery.state == "fully-charged"
+			or state.battery.state == "discharging"
+			or state.battery.state == "pending-discharge"
+			or state.battery.state == "empty"
+		then
+			state.top_up_once = false
+		end
+	end
+	if type(b.time_to_empty) == "number" then
+		state.battery.time_to_empty = b.time_to_empty
+	end
+	if type(b.time_to_full) == "number" then
+		state.battery.time_to_full = b.time_to_full
+	end
+	if type(b.energy) == "number" then
+		state.battery.energy = b.energy
+	end
+	if type(b.energy_rate) == "number" then
+		state.battery.energy_rate = b.energy_rate
+	end
+	if type(b.energy_full) == "number" then
+		state.battery.energy_full = b.energy_full
+	end
+	if type(b.energy_full_design) == "number" then
+		state.battery.energy_full_design = b.energy_full_design
+	end
+	if type(b.capacity) == "number" then
+		state.battery.capacity = b.capacity
+	end
+
+	if snap.charge_limit_enabled ~= nil then
+		state.charge_limit_enabled = snap.charge_limit_enabled == true
+	end
+	if type(snap.charge_limit_percent) == "number" and snap.charge_limit_percent > 0 then
+		state.charge_limit_percent = snap.charge_limit_percent
+	end
+	if type(snap.usage_24h) == "table" and #snap.usage_24h > 0 then
+		state.usage_24h = snap.usage_24h
+	end
+	if type(snap.power_profiles) == "table" then
+		if snap.power_profiles.available ~= nil then
+			state.profiles_available = snap.power_profiles.available == true
+		end
+		if type(snap.power_profiles.active_profile) == "string" and snap.power_profiles.active_profile ~= "" then
+			state.active_profile = snap.power_profiles.active_profile
+		end
+		if type(snap.power_profiles.profiles) == "table" and #snap.power_profiles.profiles > 0 then
+			state.profiles = snap.power_profiles.profiles
+		end
+	end
+end
+
+local function refresh_power(state: PowerState)
+	local ok_state, snap = pcall(shell.power.state)
+	if ok_state and type(snap) == "table" then
+		apply_power_snapshot(state, snap)
+	end
+
+	local ok_act, active = pcall(shell.power.active_profile)
+	if ok_act and type(active) == "string" and active ~= "" then
+		state.active_profile = active
+		state.profiles_available = true
+	end
+
+	local ok_list, list = pcall(shell.power.profiles)
+	if ok_list and type(list) == "table" and #list > 0 then
+		state.profiles = list
+		state.profiles_available = true
+	end
+end
+
+local function set_profile(state: PowerState, profile: string)
+	if profile == "" then
+		return
+	end
+	state.active_profile = profile
+	pcall(shell.power.set_profile, profile)
+end
+
+function M.init(ctx: InitCtx): PowerState
+	local cfg = ctx.config or {}
+	local state: PowerState = {
+		config = cfg,
+		show_percentage = cfg.show_percentage ~= false,
+		available = false,
+		on_battery = false,
+		battery = {
+			is_present = false,
+			percentage = 0,
+			state = "unknown",
+			time_to_empty = 0,
+			time_to_full = 0,
+			energy = 0,
+			energy_rate = 0,
+			energy_full = 0,
+			energy_full_design = 0,
+			capacity = 100,
+		},
+		profiles_available = false,
+		active_profile = "balanced",
+		profiles = { "power-saver", "balanced", "performance" },
+		charge_limit_enabled = false,
+		charge_limit_percent = 80,
+		top_up_once = false,
+		usage_24h = {},
+		hovered_bucket_idx = nil,
+		panel_open = false,
+		panel_open_by_monitor = {},
+	}
+
+	pcall(shell.power.on_change)
+	pcall(shell.ipc.register, EXT_ID)
+	refresh_power(state)
+	return state
+end
+
+function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
+	if not state.battery.is_present and not state.profiles_available then
+		return nil
+	end
+
+	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+		then monitor_ctx.monitor_name
+		else "primary"
+	local mon_open = monitor_ctx.panel_open == true
+	state.panel_open_by_monitor[mon] = mon_open
+	local any_open = false
+	for _, open in pairs(state.panel_open_by_monitor) do
+		if open then
+			any_open = true
+			break
+		end
+	end
+	state.panel_open = any_open
+
+	if not state.battery.is_present then
+		return ui.bar_icon_button({
+			key = "power_bar_btn",
+			glyph = Panel.profile_glyph(state.active_profile),
+			slot = "icon",
+			active = mon_open,
+			tooltip = Panel.bar_tooltip(state),
+			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
+		})
+	end
+
+	local pct = math.clamp(state.battery.percentage or 0, 0, 100)
+	local rounded = math.floor(pct + 0.5)
+	local low = (state.battery.state == "discharging" and pct <= 10)
+	local label: string? = if state.show_percentage then string.format("%d%%", rounded) else nil
+
+	return ui.bar_icon_button({
+		key = "power_bar_btn",
+		glyph = Panel.battery_glyph(state.battery),
+		label = label,
+		slot = "icon",
+		active = mon_open,
+		color = if low then "urgent" else nil,
+		tooltip = Panel.bar_tooltip(state),
+		on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
+		on_secondary_press = "toggle_show_percentage",
+	})
+end
+
+function M.render_panel(state: PowerState, panel_ctx: PanelCtx): ViewNode
+	return Panel.render(state, panel_ctx)
+end
+
+function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
+	local p: { [string]: any } = if type(payload) == "table" then payload :: { [string]: any } else {}
+
+	if action_id == "toggle_panel" then
+		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= "" then p.monitor else nil
+		if state.panel_open then
+			state.panel_open = false
+			state.panel_open_by_monitor = {}
+		else
+			state.panel_open = true
+			state.panel_open_by_monitor[monitor or "primary"] = true
+		end
+		pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+		if state.panel_open then
+			refresh_power(state)
+		end
+	elseif action_id == "toggle_show_percentage" then
+		state.show_percentage = not state.show_percentage
+		local ok, updated = pcall(shell.config.update_self, { show_percentage = state.show_percentage })
+		if ok and type(updated) == "table" then
+			state.config = updated
+		end
+	elseif action_id == "toggle_charge_limit" then
+		local next_enabled = not state.charge_limit_enabled
+		if type(payload) == "boolean" then
+			next_enabled = payload
+		elseif type(p.checked) == "boolean" then
+			next_enabled = p.checked
+		end
+		state.charge_limit_enabled = next_enabled
+		if not next_enabled then
+			state.top_up_once = false
+		end
+		pcall(shell.power.set_charge_limit, next_enabled, state.charge_limit_percent)
+	elseif action_id == "top_up_once" then
+		local desired = true
+		if type(payload) == "boolean" then
+			desired = payload
+		elseif type(p.checked) == "boolean" then
+			desired = p.checked
+		end
+		if desired then
+			state.top_up_once = true
+			pcall(shell.power.top_up_once)
+		else
+			state.top_up_once = false
+			if state.charge_limit_enabled then
+				pcall(shell.power.set_charge_limit, true, state.charge_limit_percent)
+			end
+		end
+	elseif action_id == "set_power_profile" then
+		local prof = if type(payload) == "table" then (p.value or p.selected or p.profile) else payload
+		if type(prof) == "string" and prof ~= "" then
+			set_profile(state, prof)
+		end
+	elseif action_id == "chart_hover" then
+		if type(p.index) == "number" then
+			state.hovered_bucket_idx = p.index
+		else
+			state.hovered_bucket_idx = nil
+		end
+	elseif action_id == "panel_key" or action_id == "key" then
+		local key = if type(payload) == "table" then tostring(p.key or "") else tostring(payload or "")
+		local list = if #state.profiles > 0 then state.profiles else PROFILE_ORDER
+		if key == "h" or key == "Left" then
+			local idx = 1
+			for i, prof in ipairs(list) do
+				if prof == state.active_profile then
+					idx = i
+					break
+				end
+			end
+			set_profile(state, list[if idx <= 1 then #list else idx - 1])
+		elseif key == "l" or key == "Right" then
+			local idx = 1
+			for i, prof in ipairs(list) do
+				if prof == state.active_profile then
+					idx = i
+					break
+				end
+			end
+			set_profile(state, list[if idx >= #list then 1 else idx + 1])
+		elseif key == "1" then
+			set_profile(state, "power-saver")
+		elseif key == "2" then
+			set_profile(state, "balanced")
+		elseif key == "3" then
+			set_profile(state, "performance")
+		elseif key == "Escape" then
+			state.panel_open = false
+			state.panel_open_by_monitor = {}
+			pcall(shell.ui.close_panel, EXT_ID)
+		end
+	end
+end
+
+function M.on_event(state: PowerState, topic: string, payload: JsonValue): boolean?
+	if string.sub(topic, 1, 5) == "power" then
+		if type(payload) == "table" then
+			apply_power_snapshot(state, payload)
+		else
+			refresh_power(state)
+		end
+		return true
+	end
+	return false
+end
+
+function M.on_ipc(state: PowerState, action: string, args: { JsonValue }): JsonValue
+	if action == "status" then
+		return {
+			is_present = state.battery.is_present,
+			percentage = state.battery.percentage,
+			state = state.battery.state,
+			on_battery = state.on_battery,
+			active_profile = state.active_profile,
+			charge_limit_enabled = state.charge_limit_enabled,
+			charge_limit_percent = state.charge_limit_percent,
+			show_percentage = state.show_percentage,
+		}
+	elseif action == "toggle" then
+		if state.panel_open then
+			state.panel_open = false
+			state.panel_open_by_monitor = {}
+		else
+			state.panel_open = true
+			state.panel_open_by_monitor["primary"] = true
+		end
+		pcall(shell.ui.toggle_panel, EXT_ID)
+		if state.panel_open then
+			refresh_power(state)
+		end
+		return { open = state.panel_open }
+	elseif action == "profile" and type(args[1]) == "string" then
+		set_profile(state, args[1])
+		return { active_profile = state.active_profile }
+	elseif action == "charge_limit" then
+		local enabled = if type(args[1]) == "boolean" then args[1] else not state.charge_limit_enabled
+		local pct = if type(args[2]) == "number" then args[2] else state.charge_limit_percent
+		state.charge_limit_enabled = enabled
+		state.charge_limit_percent = pct
+		pcall(shell.power.set_charge_limit, enabled, pct)
+		return { charge_limit_enabled = state.charge_limit_enabled, charge_limit_percent = state.charge_limit_percent }
+	end
+	return { ok = false, error = "unknown action: " .. tostring(action) }
+end
+
+function M.on_config_changed(state: PowerState, new_config: JsonObject)
+	state.config = new_config or {}
+	state.show_percentage = state.config.show_percentage ~= false
+end
+
+return M

@@ -1,0 +1,34 @@
+id = "kylver.clock"
+name = "Clock"
+version = "1.0.0"
+description = "Formatted wall-clock readout powered by Kylver's native clock service"
+entry = "init.luau"
+kinds = ["bar"]
+capabilities = ["clock", "config", "timer", "ipc"]
+
+[defaults]
+show_date = true
+show_seconds = false
+format = ""
+
+[[settings_schema]]
+key = "show_date"
+label = "Show date"
+description = "Display the local weekday and date alongside the time"
+section = "Display"
+type = "bool"
+
+[[settings_schema]]
+key = "show_seconds"
+label = "Show seconds"
+description = "Include seconds in the bar clock readout"
+section = "Display"
+type = "bool"
+
+[[settings_schema]]
+key = "format"
+label = "Custom strftime format"
+description = "Optional custom format string passed to shell.clock.format (leave blank for built-in presets)"
+section = "Display"
+type = "string"
+placeholder = "%a %b %-d %H:%M"

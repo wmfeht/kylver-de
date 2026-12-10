@@ -1,0 +1,467 @@
+--!strict
+-- kylver.workspaces
+-- Native Kylver workspace strip and active layout indicator.
+
+type WorkspaceEntry = {
+	id: number,
+	name: string,
+	layout_id: string,
+	window_count: number,
+	active: boolean,
+	urgent: boolean,
+}
+
+type DisplaySlot = {
+	id: number,
+	label: string,
+	layout_id: string,
+	occupied: boolean,
+	active: boolean,
+	urgent: boolean,
+}
+
+type WorkspacesConfig = {
+	min_slots: number,
+	show_layout_badge: boolean,
+}
+
+type WorkspacesState = {
+	config: WorkspacesConfig,
+	active_workspace: number,
+	active_layout: string,
+	available_layouts: { string },
+	workspaces_by_id: { [number]: WorkspaceEntry },
+	workspaces_list: { WorkspaceEntry },
+}
+
+local EXT_ID = "kylver.workspaces"
+local DEFAULT_LAYOUT = "master"
+
+local LAYOUT_GLYPHS: { [string]: string } = {
+	master = "󰯌",
+	dwindle = "󱓻",
+	scroll = "󰝥",
+	floating = "󰔶",
+}
+
+local LAYOUT_LABELS: { [string]: string } = {
+	master = "Master",
+	dwindle = "Dwindle",
+	scroll = "Scroll",
+	floating = "Floating",
+}
+
+local M = {}
+
+local function normalize_config(raw: any): WorkspacesConfig
+	local cfg = if type(raw) == "table" then raw else {}
+	local min_slots = if type(cfg.min_slots) == "number"
+		then math.clamp(math.floor(cfg.min_slots + 0.5), 1, 10)
+		else 5
+	local show_layout_badge = cfg.show_layout_badge ~= false
+	return {
+		min_slots = min_slots,
+		show_layout_badge = show_layout_badge,
+	}
+end
+
+local function layout_glyph(layout_id: string): string
+	local key = string.lower(layout_id)
+	return LAYOUT_GLYPHS[key] or "󰕮"
+end
+
+local function layout_label(layout_id: string): string
+	local key = string.lower(layout_id)
+	return LAYOUT_LABELS[key] or (if layout_id ~= "" then layout_id else "Master")
+end
+
+local function apply_workspaces_list(state: WorkspacesState, raw_list: any)
+	if type(raw_list) ~= "table" then
+		return
+	end
+	local by_id: { [number]: WorkspaceEntry } = {}
+	local list: { WorkspaceEntry } = {}
+	for _, item in ipairs(raw_list) do
+		if type(item) == "table" and type(item.id) == "number" then
+			local id = math.floor(item.id)
+			local entry: WorkspaceEntry = {
+				id = id,
+				name = if type(item.name) == "string" and item.name ~= "" then item.name else tostring(id),
+				layout_id = if type(item.layout_id) == "string" and item.layout_id ~= ""
+					then item.layout_id
+					else state.active_layout,
+				window_count = if type(item.window_count) == "number" then math.max(0, math.floor(item.window_count)) else 0,
+				active = item.active == true,
+				urgent = item.urgent == true,
+			}
+			by_id[id] = entry
+			table.insert(list, entry)
+			if entry.active then
+				state.active_workspace = id
+				if entry.layout_id ~= "" then
+					state.active_layout = entry.layout_id
+				end
+			end
+		end
+	end
+	table.sort(list, function(a: WorkspaceEntry, b: WorkspaceEntry): boolean
+		return a.id < b.id
+	end)
+	state.workspaces_by_id = by_id
+	state.workspaces_list = list
+end
+
+local function apply_snapshot(state: WorkspacesState, snap: any)
+	if type(snap) ~= "table" then
+		return
+	end
+	if type(snap.active_workspace) == "number" and snap.active_workspace > 0 then
+		state.active_workspace = math.floor(snap.active_workspace)
+	end
+	if type(snap.active_layout) == "string" and snap.active_layout ~= "" then
+		state.active_layout = snap.active_layout
+	end
+	if type(snap.available_layouts) == "table" then
+		local layouts: { string } = {}
+		for _, item in ipairs(snap.available_layouts) do
+			if type(item) == "string" and item ~= "" then
+				table.insert(layouts, item)
+			end
+		end
+		if #layouts > 0 then
+			state.available_layouts = layouts
+		end
+	end
+	if type(snap.workspaces) == "table" then
+		apply_workspaces_list(state, snap.workspaces)
+	end
+end
+
+local function refresh_compositor(state: WorkspacesState)
+	local ok_snap, snap = pcall(shell.compositor.snapshot)
+	if ok_snap and type(snap) == "table" then
+		apply_snapshot(state, snap)
+		return
+	end
+
+	local ok_layout, active_layout = pcall(shell.compositor.active_layout)
+	if ok_layout and type(active_layout) == "string" and active_layout ~= "" then
+		state.active_layout = active_layout
+	end
+
+	local ok_ws, ws_list = pcall(shell.compositor.workspaces)
+	if ok_ws and type(ws_list) == "table" then
+		apply_workspaces_list(state, ws_list)
+	end
+end
+
+local function compute_display_slots(state: WorkspacesState): { DisplaySlot }
+	local slots: { DisplaySlot } = {}
+	local seen: { [number]: boolean } = {}
+	local active_id = state.active_workspace
+
+	for id = 1, state.config.min_slots do
+		local ws = state.workspaces_by_id[id]
+		local is_active = (active_id == id) or (ws ~= nil and ws.active)
+		local occupied = ws ~= nil and ws.window_count > 0
+		local urgent = ws ~= nil and ws.urgent
+		local ws_layout = if ws ~= nil and ws.layout_id ~= "" then ws.layout_id else state.active_layout
+		seen[id] = true
+		table.insert(slots, {
+			id = id,
+			label = if ws ~= nil and ws.name ~= "" then ws.name else tostring(id),
+			layout_id = ws_layout,
+			occupied = occupied,
+			active = is_active,
+			urgent = urgent,
+		})
+	end
+
+	for _, ws in ipairs(state.workspaces_list) do
+		if not seen[ws.id] and (ws.window_count > 0 or ws.active or ws.urgent or ws.id == active_id) then
+			seen[ws.id] = true
+			table.insert(slots, {
+				id = ws.id,
+				label = if ws.name ~= "" then ws.name else tostring(ws.id),
+				layout_id = if ws.layout_id ~= "" then ws.layout_id else state.active_layout,
+				occupied = ws.window_count > 0,
+				active = ws.active or ws.id == active_id,
+				urgent = ws.urgent,
+			})
+		end
+	end
+
+	table.sort(slots, function(a: DisplaySlot, b: DisplaySlot): boolean
+		return a.id < b.id
+	end)
+
+	return slots
+end
+
+local function extract_wheel_delta(payload: any): number
+	if type(payload) == "number" then
+		return payload
+	end
+	if type(payload) == "table" then
+		if type(payload.delta_y) == "number" then
+			return payload.delta_y
+		end
+		if type(payload.delta) == "number" then
+			return payload.delta
+		end
+		if type(payload.step_y) == "number" then
+			return payload.step_y
+		end
+		if type(payload.steps) == "number" then
+			return payload.steps
+		end
+	end
+	return 0
+end
+
+local function next_layout_id(state: WorkspacesState): string
+	local list = state.available_layouts
+	if #list == 0 then
+		return DEFAULT_LAYOUT
+	end
+	for idx, name in ipairs(list) do
+		if name == state.active_layout then
+			return list[(idx % #list) + 1]
+		end
+	end
+	return list[1]
+end
+
+local function switch_to_workspace(state: WorkspacesState, ws_id: number)
+	local normalized = math.max(1, math.floor(ws_id))
+	local ok, res = pcall(shell.compositor.switch_workspace, normalized)
+	if ok and type(res) == "table" and type(res.workspaces) == "table" then
+		apply_snapshot(state, res)
+		return
+	end
+	state.active_workspace = normalized
+	for _, ws in ipairs(state.workspaces_list) do
+		ws.active = (ws.id == normalized)
+		if ws.active and ws.layout_id ~= "" then
+			state.active_layout = ws.layout_id
+		end
+	end
+	refresh_compositor(state)
+end
+
+local function cycle_active_layout(state: WorkspacesState)
+	local prev_layout = state.active_layout
+	local ok, res = pcall(shell.compositor.cycle_layout)
+	if ok and type(res) == "table" then
+		if type(res.workspaces) == "table" or type(res.active_layout) == "string" then
+			apply_snapshot(state, res)
+			return
+		end
+	elseif ok and type(res) == "string" and res ~= "" then
+		state.active_layout = res
+		return
+	end
+	local fallback_next = next_layout_id(state)
+	refresh_compositor(state)
+	if state.active_layout == prev_layout then
+		state.active_layout = fallback_next
+		local active_ws = state.workspaces_by_id[state.active_workspace]
+		if active_ws ~= nil then
+			active_ws.layout_id = fallback_next
+		end
+	end
+end
+
+function M.init(ctx: InitCtx): WorkspacesState
+	local state: WorkspacesState = {
+		config = normalize_config(ctx.config),
+		active_workspace = 1,
+		active_layout = DEFAULT_LAYOUT,
+		available_layouts = { "master", "dwindle", "scroll", "floating" },
+		workspaces_by_id = {},
+		workspaces_list = {},
+	}
+
+	pcall(shell.compositor.on_change)
+	pcall(shell.ipc.register, EXT_ID)
+	refresh_compositor(state)
+	return state
+end
+
+local function render_slot(slot: DisplaySlot, vertical: boolean, bar_thickness: number): ViewNode
+	local width = if vertical then bar_thickness else 22
+	local height = if vertical then 22 else bar_thickness
+
+	if slot.active then
+		local glyph = layout_glyph(slot.layout_id)
+		return ui.bar_icon_button({
+			key = "ws-" .. tostring(slot.id),
+			glyph = glyph,
+			slot = "status",
+			active = true,
+			opacity = 1.0,
+			color = "accent",
+			width = width,
+			height = height,
+			tooltip = string.format("Workspace %s (%s) — click to cycle layout", slot.label, layout_label(slot.layout_id)),
+			on_press = ui.action("cycle_layout", { id = slot.id }),
+		})
+	end
+
+	return ui.bar_icon_button({
+		key = "ws-" .. tostring(slot.id),
+		label = slot.label,
+		slot = "status",
+		active = false,
+		opacity = if slot.occupied or slot.urgent then 1.0 else 0.55,
+		color = if slot.urgent then "urgent" else nil,
+		width = width,
+		height = height,
+		tooltip = "Switch to workspace " .. slot.label,
+		on_press = ui.action("switch_workspace", { id = slot.id }),
+	})
+end
+
+function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
+	local monitor_name = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+		then monitor_ctx.monitor_name
+		else "primary"
+	local vertical = monitor_ctx.vertical == true
+	local bar_thickness = if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
+		then monitor_ctx.bar_thickness
+		else 28
+
+	local slots = compute_display_slots(state)
+	local children: { ViewNode } = {}
+
+	for _, slot in ipairs(slots) do
+		table.insert(children, render_slot(slot, vertical, bar_thickness))
+	end
+
+	if state.config.show_layout_badge then
+		local active_layout = state.active_layout
+		table.insert(
+			children,
+			ui.bar_icon_button({
+				key = "ws-layout-badge",
+				glyph = layout_glyph(active_layout),
+				label = if vertical then nil else layout_label(active_layout),
+				slot = "status",
+				active = false,
+				opacity = 0.85,
+				tooltip = "Active layout: " .. layout_label(active_layout) .. " (click to cycle)",
+				on_press = ui.action("cycle_layout"),
+			})
+		)
+	end
+
+	local container_props: ContainerProps = {
+		key = EXT_ID .. "." .. monitor_name,
+		gap = 2,
+		align = "center",
+		on_wheel = ui.action("wheel_step", { monitor = monitor_name }),
+	}
+
+	if vertical then
+		return ui.col(container_props, children)
+	end
+	return ui.row(container_props, children)
+end
+
+function M.on_action(state: WorkspacesState, action_id: string, payload: JsonValue)
+	local data: { [string]: any } = if type(payload) == "table" then payload :: { [string]: any } else {}
+
+	if action_id == "switch_workspace" then
+		local raw_id = if type(data.id) == "number" then data.id elseif type(payload) == "number" then payload else nil
+		if raw_id ~= nil then
+			switch_to_workspace(state, raw_id)
+		end
+	elseif action_id == "cycle_layout" then
+		cycle_active_layout(state)
+	elseif action_id == "set_layout" then
+		local layout_id = if type(data.layout_id) == "string"
+			then data.layout_id
+			elseif type(payload) == "string" then payload
+			else nil
+		if layout_id ~= nil and layout_id ~= "" then
+			pcall(shell.compositor.set_layout, layout_id)
+			state.active_layout = layout_id
+			refresh_compositor(state)
+		end
+	elseif action_id == "wheel_step" then
+		local delta = extract_wheel_delta(payload)
+		if delta == 0 then
+			return
+		end
+		local slots = compute_display_slots(state)
+		if #slots == 0 then
+			return
+		end
+		local current_idx = 1
+		for idx, slot in ipairs(slots) do
+			if slot.active or slot.id == state.active_workspace then
+				current_idx = idx
+				break
+			end
+		end
+		local step = if delta > 0 then 1 else -1
+		local target_idx = math.clamp(current_idx + step, 1, #slots)
+		local target = slots[target_idx]
+		if target ~= nil and target.id ~= state.active_workspace then
+			switch_to_workspace(state, target.id)
+		end
+	end
+end
+
+function M.on_event(state: WorkspacesState, topic: string, payload: JsonValue): boolean?
+	if string.sub(topic, 1, 10) == "compositor" then
+		if type(payload) == "table" then
+			apply_snapshot(state, payload)
+		else
+			refresh_compositor(state)
+		end
+		return true
+	end
+	return false
+end
+
+function M.on_config_changed(state: WorkspacesState, new_config: JsonObject)
+	state.config = normalize_config(new_config)
+end
+
+function M.on_ipc(state: WorkspacesState, action: string, args: { JsonValue }): JsonValue
+	if action == "refresh" then
+		refresh_compositor(state)
+		return {
+			ok = true,
+			active_workspace = state.active_workspace,
+			active_layout = state.active_layout,
+			workspace_count = #state.workspaces_list,
+		}
+	elseif action == "switch" then
+		local target = tonumber(args[1])
+		if target == nil then
+			return { ok = false, error = "expected numeric workspace id" }
+		end
+		switch_to_workspace(state, target)
+		return {
+			ok = true,
+			active_workspace = state.active_workspace,
+		}
+	elseif action == "cycle_layout" then
+		cycle_active_layout(state)
+		return {
+			ok = true,
+			active_layout = state.active_layout,
+		}
+	elseif action == "status" then
+		return {
+			active_workspace = state.active_workspace,
+			active_layout = state.active_layout,
+			workspace_count = #state.workspaces_list,
+		}
+	end
+	return { ok = false, error = "unknown action: " .. tostring(action) }
+end
+
+return M
