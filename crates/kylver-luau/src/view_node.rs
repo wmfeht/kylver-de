@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LuauError;
 
+/// Maximum allowed nesting depth when lowering a Luau table into a [`ViewNode`] tree.
+///
+/// Prevents cyclic or maliciously deep Luau tables from overflowing the host stack.
+pub const MAX_VIEW_NODE_DEPTH: usize = 64;
+
+/// Maximum total number of [`ViewNode`] instances allowed in a single lowered tree.
+///
+/// Prevents exponential DAG fan-out tables from exhausting host memory.
+pub const MAX_VIEW_NODES: usize = 16_384;
+
 /// Declarative action reference attached to interactive [`ViewNode`] events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionRef {
@@ -1349,10 +1359,15 @@ impl ViewNode {
 
     /// Lowers a Luau value produced by `ui.*` (or a plain declarative table) into a [`ViewNode`].
     ///
+    /// Enforces [`MAX_VIEW_NODE_DEPTH`] and [`MAX_VIEW_NODES`] using an explicit heap work stack
+    /// so cyclic, over-deep, or exponentially fanning Luau tables cannot stack-overflow or
+    /// exhaust host memory.
+    ///
     /// # Errors
-    /// Returns [`LuauError::ViewNodeLowering`] if the value is not a valid `ViewNode` table.
+    /// Returns [`LuauError::ViewNodeLowering`] if the value is not a valid `ViewNode` table or
+    /// exceeds depth/node limits.
     pub fn from_lua_value(lua: &Lua, value: Value) -> Result<Self, LuauError> {
-        lower_node(lua, value, "root")
+        lower_node_tree(lua, value, "root")
     }
 }
 
@@ -1564,7 +1579,220 @@ fn err(path: &str, message: impl Into<String>) -> LuauError {
     }
 }
 
-fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError> {
+struct LoweringBudget {
+    remaining_nodes: usize,
+}
+
+impl LoweringBudget {
+    fn take_node(&mut self, path: &str) -> Result<(), LuauError> {
+        if self.remaining_nodes == 0 {
+            return Err(err(
+                path,
+                format!("ViewNode tree exceeds maximum node count ({MAX_VIEW_NODES})"),
+            ));
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
+    }
+}
+
+enum PendingParent {
+    Row {
+        props: NodeProps,
+        children: Vec<ViewNode>,
+    },
+    Col {
+        props: NodeProps,
+        children: Vec<ViewNode>,
+    },
+    Stack {
+        props: NodeProps,
+        children: Vec<ViewNode>,
+    },
+    Box {
+        props: NodeProps,
+        children: Vec<ViewNode>,
+    },
+    Scroll {
+        props: NodeProps,
+        axis: ScrollAxis,
+        children: Vec<ViewNode>,
+    },
+    Grid {
+        props: NodeProps,
+        columns: u32,
+        row_gap: Option<f32>,
+        col_gap: Option<f32>,
+        children: Vec<ViewNode>,
+    },
+    PanelHero {
+        props: NodeProps,
+        icon: Option<String>,
+        icon_font_family: Option<String>,
+        icon_size: Option<f32>,
+        title: String,
+        subtitle: Option<String>,
+        trailing: Option<Box<ViewNode>>,
+    },
+    SectionHeader {
+        props: NodeProps,
+        title: String,
+        trailing: Option<Box<ViewNode>>,
+    },
+}
+
+impl PendingParent {
+    fn push_child(&mut self, child: ViewNode) {
+        match self {
+            Self::Row { children, .. }
+            | Self::Col { children, .. }
+            | Self::Stack { children, .. }
+            | Self::Box { children, .. }
+            | Self::Scroll { children, .. }
+            | Self::Grid { children, .. } => children.push(child),
+            Self::PanelHero { trailing, .. } | Self::SectionHeader { trailing, .. } => {
+                *trailing = Some(Box::new(child));
+            }
+        }
+    }
+
+    fn finish(self) -> ViewNode {
+        match self {
+            Self::Row { props, children } => ViewNode::Row { props, children },
+            Self::Col { props, children } => ViewNode::Col { props, children },
+            Self::Stack { props, children } => ViewNode::Stack { props, children },
+            Self::Box { props, children } => ViewNode::Box { props, children },
+            Self::Scroll {
+                props,
+                axis,
+                children,
+            } => ViewNode::Scroll {
+                props,
+                axis,
+                children,
+            },
+            Self::Grid {
+                props,
+                columns,
+                row_gap,
+                col_gap,
+                children,
+            } => ViewNode::Grid {
+                props,
+                columns,
+                row_gap,
+                col_gap,
+                children,
+            },
+            Self::PanelHero {
+                props,
+                icon,
+                icon_font_family,
+                icon_size,
+                title,
+                subtitle,
+                trailing,
+            } => ViewNode::PanelHero {
+                props,
+                icon,
+                icon_font_family,
+                icon_size,
+                title,
+                subtitle,
+                trailing,
+            },
+            Self::SectionHeader {
+                props,
+                title,
+                trailing,
+            } => ViewNode::SectionHeader {
+                props,
+                title,
+                trailing,
+            },
+        }
+    }
+}
+
+struct LowerFrame {
+    parent: PendingParent,
+    /// Remaining child `(value, path)` pairs in reverse order so `.pop()` yields children in order.
+    remaining_children: Vec<(Value, String)>,
+}
+
+enum LoweredStep {
+    Leaf(ViewNode),
+    Parent(LowerFrame),
+}
+
+/// Iteratively lowers a Luau `ViewNode` tree using an explicit heap stack so cyclic, deep, or
+/// wide DAG tables never overflow the Rust call stack or exhaust memory.
+fn lower_node_tree(lua: &Lua, root_value: Value, root_path: &str) -> Result<ViewNode, LuauError> {
+    let mut budget = LoweringBudget {
+        remaining_nodes: MAX_VIEW_NODES,
+    };
+    let mut stack: Vec<LowerFrame> = Vec::new();
+    let mut current: Option<(Value, String)> = Some((root_value, root_path.to_owned()));
+
+    loop {
+        if let Some((value, path)) = current.take() {
+            if stack.len() > MAX_VIEW_NODE_DEPTH {
+                return Err(err(
+                    &path,
+                    format!("ViewNode tree exceeds maximum nesting depth ({MAX_VIEW_NODE_DEPTH})"),
+                ));
+            }
+            budget.take_node(&path)?;
+
+            match lower_single_step(lua, value, &path, &budget)? {
+                LoweredStep::Parent(mut frame) => {
+                    if let Some(next_child) = frame.remaining_children.pop() {
+                        stack.push(frame);
+                        current = Some(next_child);
+                        continue;
+                    }
+                    let completed = frame.parent.finish();
+                    if let Some(node) = attach_and_unwind(&mut stack, completed, &mut current) {
+                        return Ok(node);
+                    }
+                }
+                LoweredStep::Leaf(completed) => {
+                    if let Some(node) = attach_and_unwind(&mut stack, completed, &mut current) {
+                        return Ok(node);
+                    }
+                }
+            }
+        } else {
+            return Err(err(root_path, "internal ViewNode lowering state error"));
+        }
+    }
+}
+
+fn attach_and_unwind(
+    stack: &mut Vec<LowerFrame>,
+    mut completed: ViewNode,
+    next_work: &mut Option<(Value, String)>,
+) -> Option<ViewNode> {
+    loop {
+        let Some(top) = stack.last_mut() else {
+            return Some(completed);
+        };
+        top.parent.push_child(completed);
+        if let Some(next_child) = top.remaining_children.pop() {
+            *next_work = Some(next_child);
+            return None;
+        }
+        let finished_frame = stack.pop()?;
+        completed = finished_frame.parent.finish();
+    }
+}
+
+fn lower_single_step(
+    lua: &Lua,
+    value: Value,
+    path: &str,
+    budget: &LoweringBudget,
+) -> Result<LoweredStep, LuauError> {
     let table = match value {
         Value::Table(t) => t,
         other => {
@@ -1589,26 +1817,32 @@ fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError
     let props = lower_props(lua, &table, &node_path, kind.as_str())?;
 
     match kind.as_str() {
-        "row" => Ok(ViewNode::Row {
-            props,
-            children: lower_children(lua, &table, &node_path)?,
-        }),
-        "col" => Ok(ViewNode::Col {
-            props,
-            children: lower_children(lua, &table, &node_path)?,
-        }),
-        "stack" => Ok(ViewNode::Stack {
-            props,
-            children: lower_children(lua, &table, &node_path)?,
-        }),
-        "box" => Ok(ViewNode::Box {
-            props,
-            children: lower_children(lua, &table, &node_path)?,
-        }),
-        "spacer" => Ok(ViewNode::Spacer {
-            flex: get_opt_f32(&table, "flex", &node_path)?.unwrap_or(1.0),
-            props,
-        }),
+        "row" | "col" | "stack" | "box" => {
+            let remaining_children =
+                extract_child_values(&table, &node_path, budget.remaining_nodes)?;
+            let parent = match kind.as_str() {
+                "row" => PendingParent::Row {
+                    props,
+                    children: Vec::with_capacity(remaining_children.len()),
+                },
+                "col" => PendingParent::Col {
+                    props,
+                    children: Vec::with_capacity(remaining_children.len()),
+                },
+                "stack" => PendingParent::Stack {
+                    props,
+                    children: Vec::with_capacity(remaining_children.len()),
+                },
+                _ => PendingParent::Box {
+                    props,
+                    children: Vec::with_capacity(remaining_children.len()),
+                },
+            };
+            Ok(LoweredStep::Parent(LowerFrame {
+                parent,
+                remaining_children,
+            }))
+        }
         "scroll" => {
             let axis = match get_opt_string(&table, "axis", &node_path)?.as_deref() {
                 None | Some("vertical") => ScrollAxis::Vertical,
@@ -1621,27 +1855,81 @@ fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError
                     ));
                 }
             };
-            Ok(ViewNode::Scroll {
-                props,
-                axis,
-                children: lower_children(lua, &table, &node_path)?,
-            })
+            let remaining_children =
+                extract_child_values(&table, &node_path, budget.remaining_nodes)?;
+            Ok(LoweredStep::Parent(LowerFrame {
+                parent: PendingParent::Scroll {
+                    props,
+                    axis,
+                    children: Vec::with_capacity(remaining_children.len()),
+                },
+                remaining_children,
+            }))
         }
         "grid" => {
             let columns = get_opt_u32(&table, "columns", &node_path)?.unwrap_or(2);
             if columns == 0 {
                 return Err(err(&format!("{node_path}.columns"), "columns must be >= 1"));
             }
-            Ok(ViewNode::Grid {
-                props,
-                columns,
-                row_gap: get_opt_f32(&table, "row_gap", &node_path)?,
-                col_gap: get_opt_f32(&table, "col_gap", &node_path)?,
-                children: lower_children(lua, &table, &node_path)?,
-            })
+            let remaining_children =
+                extract_child_values(&table, &node_path, budget.remaining_nodes)?;
+            Ok(LoweredStep::Parent(LowerFrame {
+                parent: PendingParent::Grid {
+                    props,
+                    columns,
+                    row_gap: get_opt_f32(&table, "row_gap", &node_path)?,
+                    col_gap: get_opt_f32(&table, "col_gap", &node_path)?,
+                    children: Vec::with_capacity(remaining_children.len()),
+                },
+                remaining_children,
+            }))
         }
+        "panel_hero" => {
+            let remaining_children = extract_opt_child_value(&table, "trailing", &node_path)?;
+            Ok(LoweredStep::Parent(LowerFrame {
+                parent: PendingParent::PanelHero {
+                    props,
+                    icon: get_opt_string(&table, "icon", &node_path)?,
+                    icon_font_family: get_opt_string(&table, "icon_font_family", &node_path)?,
+                    icon_size: get_opt_f32(&table, "icon_size", &node_path)?,
+                    title: get_req_string(&table, "title", &node_path)?,
+                    subtitle: get_opt_string(&table, "subtitle", &node_path)?,
+                    trailing: None,
+                },
+                remaining_children,
+            }))
+        }
+        "section_header" => {
+            let remaining_children = extract_opt_child_value(&table, "trailing", &node_path)?;
+            Ok(LoweredStep::Parent(LowerFrame {
+                parent: PendingParent::SectionHeader {
+                    props,
+                    title: get_req_string(&table, "title", &node_path)?,
+                    trailing: None,
+                },
+                remaining_children,
+            }))
+        }
+        _ => lower_leaf_node(lua, &table, kind.as_str(), props, path, &node_path)
+            .map(LoweredStep::Leaf),
+    }
+}
+
+fn lower_leaf_node(
+    lua: &Lua,
+    table: &Table,
+    kind: &str,
+    props: NodeProps,
+    path: &str,
+    node_path: &str,
+) -> Result<ViewNode, LuauError> {
+    match kind {
+        "spacer" => Ok(ViewNode::Spacer {
+            flex: get_opt_f32(table, "flex", node_path)?.unwrap_or(1.0),
+            props,
+        }),
         "bar_icon_button" => {
-            let slot = match get_opt_string(&table, "slot", &node_path)?.as_deref() {
+            let slot = match get_opt_string(table, "slot", node_path)?.as_deref() {
                 None | Some("icon") => BarSlotKind::Icon,
                 Some("status") => BarSlotKind::Status,
                 Some(other) => {
@@ -1651,59 +1939,59 @@ fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError
                     ));
                 }
             };
-            let opacity = get_opt_f32(&table, "opacity", &node_path)?;
-            let color = get_opt_string(&table, "color", &node_path)?;
+            let opacity = get_opt_f32(table, "opacity", node_path)?;
+            let color = get_opt_string(table, "color", node_path)?;
             Ok(ViewNode::BarIconButton {
                 props,
-                glyph: get_opt_string(&table, "glyph", &node_path)?,
-                svg: get_opt_string(&table, "svg", &node_path)?,
-                font_family: get_opt_string(&table, "font_family", &node_path)?,
+                glyph: get_opt_string(table, "glyph", node_path)?,
+                svg: get_opt_string(table, "svg", node_path)?,
+                font_family: get_opt_string(table, "font_family", node_path)?,
                 slot,
-                active: get_opt_bool(&table, "active", &node_path)?.unwrap_or(false),
+                active: get_opt_bool(table, "active", node_path)?.unwrap_or(false),
                 opacity,
                 color,
-                label: get_opt_string(&table, "label", &node_path)?,
+                label: get_opt_string(table, "label", node_path)?,
             })
         }
         "text" => {
-            let text = get_req_string(&table, "text", &node_path)?;
+            let text = get_req_string(table, "text", node_path)?;
             let align = parse_text_align(
-                get_opt_string(&table, "align", &node_path)?.as_deref(),
+                get_opt_string(table, "align", node_path)?.as_deref(),
                 &format!("{node_path}.align"),
             )?;
             Ok(ViewNode::Text { props, text, align })
         }
         "icon" => {
-            let source = if let Some(glyph) = get_opt_string(&table, "glyph", &node_path)? {
+            let source = if let Some(glyph) = get_opt_string(table, "glyph", node_path)? {
                 IconSource::Glyph(glyph)
-            } else if let Some(svg) = get_opt_string(&table, "svg", &node_path)? {
+            } else if let Some(svg) = get_opt_string(table, "svg", node_path)? {
                 IconSource::Svg(svg)
-            } else if let Some(named) = get_opt_string(&table, "name", &node_path)? {
+            } else if let Some(named) = get_opt_string(table, "name", node_path)? {
                 IconSource::Named(named)
             } else {
                 return Err(err(
-                    &node_path,
+                    node_path,
                     "icon requires one of 'glyph', 'svg', or 'name'",
                 ));
             };
             Ok(ViewNode::Icon {
                 props,
                 source,
-                size: get_opt_f32(&table, "size", &node_path)?,
-                font_family: get_opt_string(&table, "font_family", &node_path)?,
-                color: get_opt_string(&table, "color", &node_path)?,
+                size: get_opt_f32(table, "size", node_path)?,
+                font_family: get_opt_string(table, "font_family", node_path)?,
+                color: get_opt_string(table, "color", node_path)?,
             })
         }
         "marquee" => Ok(ViewNode::Marquee {
             props,
-            text: get_req_string(&table, "text", &node_path)?,
-            max_width: get_opt_f32(&table, "max_width", &node_path)?,
-            speed_px_per_sec: get_opt_f32(&table, "speed_px_per_sec", &node_path)?,
-            paused: get_opt_bool(&table, "paused", &node_path)?.unwrap_or(false),
-            gap: get_opt_f32(&table, "gap", &node_path)?,
+            text: get_req_string(table, "text", node_path)?,
+            max_width: get_opt_f32(table, "max_width", node_path)?,
+            speed_px_per_sec: get_opt_f32(table, "speed_px_per_sec", node_path)?,
+            paused: get_opt_bool(table, "paused", node_path)?.unwrap_or(false),
+            gap: get_opt_f32(table, "gap", node_path)?,
         }),
         "image" => {
-            let fit = match get_opt_string(&table, "fit", &node_path)?.as_deref() {
+            let fit = match get_opt_string(table, "fit", node_path)?.as_deref() {
                 None | Some("contain") => ImageFit::Contain,
                 Some("cover") => ImageFit::Cover,
                 Some("fill") => ImageFit::Fill,
@@ -1717,26 +2005,26 @@ fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError
             };
             Ok(ViewNode::Image {
                 props,
-                source: get_req_string(&table, "source", &node_path)?,
-                width: get_opt_f32(&table, "width", &node_path)?,
-                height: get_opt_f32(&table, "height", &node_path)?,
-                symbolic_tint: get_opt_bool(&table, "symbolic_tint", &node_path)?.unwrap_or(false),
+                source: get_req_string(table, "source", node_path)?,
+                width: get_opt_f32(table, "width", node_path)?,
+                height: get_opt_f32(table, "height", node_path)?,
+                symbolic_tint: get_opt_bool(table, "symbolic_tint", node_path)?.unwrap_or(false),
                 fit,
-                decode_width: get_opt_pos_f32(&table, "decode_width", &node_path)?,
-                decode_height: get_opt_pos_f32(&table, "decode_height", &node_path)?,
-                placeholder_bg: get_opt_string(&table, "placeholder_bg", &node_path)?,
-                anchor: lower_opt_image_anchor(&table, "anchor", &node_path)?,
+                decode_width: get_opt_pos_f32(table, "decode_width", node_path)?,
+                decode_height: get_opt_pos_f32(table, "decode_height", node_path)?,
+                placeholder_bg: get_opt_string(table, "placeholder_bg", node_path)?,
+                anchor: lower_opt_image_anchor(table, "anchor", node_path)?,
             })
         }
         "dot" => Ok(ViewNode::Dot {
             props,
-            diameter: get_opt_f32(&table, "diameter", &node_path)?.unwrap_or(10.0),
-            fill: get_opt_string(&table, "fill", &node_path)?,
-            border_color: get_opt_string(&table, "border_color", &node_path)?,
-            border_width: get_opt_f32(&table, "border_width", &node_path)?,
+            diameter: get_opt_f32(table, "diameter", node_path)?.unwrap_or(10.0),
+            fill: get_opt_string(table, "fill", node_path)?,
+            border_color: get_opt_string(table, "border_color", node_path)?,
+            border_width: get_opt_f32(table, "border_width", node_path)?,
         }),
         "button" => {
-            let variant = match get_opt_string(&table, "variant", &node_path)?.as_deref() {
+            let variant = match get_opt_string(table, "variant", node_path)?.as_deref() {
                 None | Some("default") => ButtonVariant::Default,
                 Some("primary") => ButtonVariant::Primary,
                 Some("ghost") => ButtonVariant::Ghost,
@@ -1751,134 +2039,114 @@ fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError
             };
             Ok(ViewNode::Button {
                 props,
-                label: get_req_string(&table, "label", &node_path)?,
-                icon: get_opt_string(&table, "icon", &node_path)?,
+                label: get_req_string(table, "label", node_path)?,
+                icon: get_opt_string(table, "icon", node_path)?,
                 variant,
-                disabled: get_opt_bool(&table, "disabled", &node_path)?.unwrap_or(false),
-                active: get_opt_bool(&table, "active", &node_path)?.unwrap_or(false),
+                disabled: get_opt_bool(table, "disabled", node_path)?.unwrap_or(false),
+                active: get_opt_bool(table, "active", node_path)?.unwrap_or(false),
             })
         }
         "toggle" => Ok(ViewNode::Toggle {
             props,
-            label: get_req_string(&table, "label", &node_path)?,
-            description: get_opt_string(&table, "description", &node_path)?,
-            checked: get_opt_bool(&table, "checked", &node_path)?.unwrap_or(false),
-            disabled: get_opt_bool(&table, "disabled", &node_path)?.unwrap_or(false),
-            on_change: lower_opt_action(lua, &table, "on_change", &node_path)?,
+            label: get_req_string(table, "label", node_path)?,
+            description: get_opt_string(table, "description", node_path)?,
+            checked: get_opt_bool(table, "checked", node_path)?.unwrap_or(false),
+            disabled: get_opt_bool(table, "disabled", node_path)?.unwrap_or(false),
+            on_change: lower_opt_action(lua, table, "on_change", node_path)?,
         }),
         "slider" => {
-            let min = get_opt_f64(&table, "min", &node_path)?.unwrap_or(0.0);
-            let max = get_opt_f64(&table, "max", &node_path)?.unwrap_or(100.0);
+            let min = get_opt_f64(table, "min", node_path)?.unwrap_or(0.0);
+            let max = get_opt_f64(table, "max", node_path)?.unwrap_or(100.0);
             if min > max {
                 return Err(err(
-                    &node_path,
+                    node_path,
                     format!("slider min ({min}) must be <= max ({max})"),
                 ));
             }
-            let value = get_opt_f64(&table, "value", &node_path)?.unwrap_or(min);
-            let ticks = lower_slider_ticks(&table, &node_path)?;
+            let value = get_opt_f64(table, "value", node_path)?.unwrap_or(min);
+            let ticks = lower_slider_ticks(table, node_path)?;
             Ok(ViewNode::Slider {
                 props,
-                label: get_opt_string(&table, "label", &node_path)?,
+                label: get_opt_string(table, "label", node_path)?,
                 min,
                 max,
-                step: get_opt_f64(&table, "step", &node_path)?,
+                step: get_opt_f64(table, "step", node_path)?,
                 value,
-                unit: get_opt_string(&table, "unit", &node_path)?,
+                unit: get_opt_string(table, "unit", node_path)?,
                 ticks,
-                disabled: get_opt_bool(&table, "disabled", &node_path)?.unwrap_or(false),
-                on_change: lower_opt_action(lua, &table, "on_change", &node_path)?,
-                on_commit: lower_opt_action(lua, &table, "on_commit", &node_path)?,
+                disabled: get_opt_bool(table, "disabled", node_path)?.unwrap_or(false),
+                on_change: lower_opt_action(lua, table, "on_change", node_path)?,
+                on_commit: lower_opt_action(lua, table, "on_commit", node_path)?,
             })
         }
         "dropdown" => Ok(ViewNode::Dropdown {
             props,
-            label: get_opt_string(&table, "label", &node_path)?,
-            selected: get_opt_string(&table, "selected", &node_path)?,
-            options: lower_choice_options(&table, &node_path)?,
-            placeholder: get_opt_string(&table, "placeholder", &node_path)?,
-            disabled: get_opt_bool(&table, "disabled", &node_path)?.unwrap_or(false),
-            on_change: lower_opt_action(lua, &table, "on_change", &node_path)?,
+            label: get_opt_string(table, "label", node_path)?,
+            selected: get_opt_string(table, "selected", node_path)?,
+            options: lower_choice_options(table, node_path)?,
+            placeholder: get_opt_string(table, "placeholder", node_path)?,
+            disabled: get_opt_bool(table, "disabled", node_path)?.unwrap_or(false),
+            on_change: lower_opt_action(lua, table, "on_change", node_path)?,
         }),
         "segmented" => Ok(ViewNode::Segmented {
             props,
-            selected: get_opt_string(&table, "selected", &node_path)?,
-            options: lower_choice_options(&table, &node_path)?,
-            disabled: get_opt_bool(&table, "disabled", &node_path)?.unwrap_or(false),
-            on_change: lower_opt_action(lua, &table, "on_change", &node_path)?,
+            selected: get_opt_string(table, "selected", node_path)?,
+            options: lower_choice_options(table, node_path)?,
+            disabled: get_opt_bool(table, "disabled", node_path)?.unwrap_or(false),
+            on_change: lower_opt_action(lua, table, "on_change", node_path)?,
         }),
         "text_field" => Ok(ViewNode::TextField {
             props,
-            value: get_opt_string(&table, "value", &node_path)?.unwrap_or_default(),
-            placeholder: get_opt_string(&table, "placeholder", &node_path)?,
-            secret: get_opt_bool(&table, "secret", &node_path)?.unwrap_or(false),
-            autofocus: get_opt_bool(&table, "autofocus", &node_path)?.unwrap_or(false),
-            disabled: get_opt_bool(&table, "disabled", &node_path)?.unwrap_or(false),
-            on_change: lower_opt_action(lua, &table, "on_change", &node_path)?,
-            on_submit: lower_opt_action(lua, &table, "on_submit", &node_path)?,
+            value: get_opt_string(table, "value", node_path)?.unwrap_or_default(),
+            placeholder: get_opt_string(table, "placeholder", node_path)?,
+            secret: get_opt_bool(table, "secret", node_path)?.unwrap_or(false),
+            autofocus: get_opt_bool(table, "autofocus", node_path)?.unwrap_or(false),
+            disabled: get_opt_bool(table, "disabled", node_path)?.unwrap_or(false),
+            on_change: lower_opt_action(lua, table, "on_change", node_path)?,
+            on_submit: lower_opt_action(lua, table, "on_submit", node_path)?,
         }),
         "number_field" => Ok(ViewNode::NumberField {
             props,
-            label: get_opt_string(&table, "label", &node_path)?,
-            value: get_opt_f64(&table, "value", &node_path)?.unwrap_or(0.0),
-            min: get_opt_f64(&table, "min", &node_path)?,
-            max: get_opt_f64(&table, "max", &node_path)?,
-            step: get_opt_f64(&table, "step", &node_path)?,
-            unit: get_opt_string(&table, "unit", &node_path)?,
-            disabled: get_opt_bool(&table, "disabled", &node_path)?.unwrap_or(false),
-            on_change: lower_opt_action(lua, &table, "on_change", &node_path)?,
-            on_commit: lower_opt_action(lua, &table, "on_commit", &node_path)?,
+            label: get_opt_string(table, "label", node_path)?,
+            value: get_opt_f64(table, "value", node_path)?.unwrap_or(0.0),
+            min: get_opt_f64(table, "min", node_path)?,
+            max: get_opt_f64(table, "max", node_path)?,
+            step: get_opt_f64(table, "step", node_path)?,
+            unit: get_opt_string(table, "unit", node_path)?,
+            disabled: get_opt_bool(table, "disabled", node_path)?.unwrap_or(false),
+            on_change: lower_opt_action(lua, table, "on_change", node_path)?,
+            on_commit: lower_opt_action(lua, table, "on_commit", node_path)?,
         }),
         "progress" => Ok(ViewNode::Progress {
             props,
-            fraction: get_opt_f32(&table, "fraction", &node_path)?
+            fraction: get_opt_f32(table, "fraction", node_path)?
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0),
-            tick: get_opt_f32(&table, "tick", &node_path)?,
-            pulsing: get_opt_bool(&table, "pulsing", &node_path)?.unwrap_or(false),
-            height: get_opt_f32(&table, "height", &node_path)?,
-            color: get_opt_string(&table, "color", &node_path)?,
-            track_color: get_opt_string(&table, "track_color", &node_path)?,
+            tick: get_opt_f32(table, "tick", node_path)?,
+            pulsing: get_opt_bool(table, "pulsing", node_path)?.unwrap_or(false),
+            height: get_opt_f32(table, "height", node_path)?,
+            color: get_opt_string(table, "color", node_path)?,
+            track_color: get_opt_string(table, "track_color", node_path)?,
         }),
-        "panel_hero" => {
-            let trailing = lower_opt_child(lua, &table, "trailing", &node_path)?;
-            Ok(ViewNode::PanelHero {
-                props,
-                icon: get_opt_string(&table, "icon", &node_path)?,
-                icon_font_family: get_opt_string(&table, "icon_font_family", &node_path)?,
-                icon_size: get_opt_f32(&table, "icon_size", &node_path)?,
-                title: get_req_string(&table, "title", &node_path)?,
-                subtitle: get_opt_string(&table, "subtitle", &node_path)?,
-                trailing: trailing.map(Box::new),
-            })
-        }
-        "section_header" => {
-            let trailing = lower_opt_child(lua, &table, "trailing", &node_path)?;
-            Ok(ViewNode::SectionHeader {
-                props,
-                title: get_req_string(&table, "title", &node_path)?,
-                trailing: trailing.map(Box::new),
-            })
-        }
         "separator" => Ok(ViewNode::Separator {
             props,
-            vertical: get_opt_bool(&table, "vertical", &node_path)?.unwrap_or(false),
+            vertical: get_opt_bool(table, "vertical", node_path)?.unwrap_or(false),
         }),
         "menu_row" => Ok(ViewNode::MenuRow {
             props,
-            label: get_req_string(&table, "label", &node_path)?,
-            subtitle: get_opt_string(&table, "subtitle", &node_path)?,
-            icon: get_opt_string(&table, "icon", &node_path)?,
-            trailing_text: get_opt_string(&table, "trailing_text", &node_path)?,
-            checked: get_opt_bool(&table, "checked", &node_path)?.unwrap_or(false),
-            has_submenu: get_opt_bool(&table, "has_submenu", &node_path)?.unwrap_or(false),
-            disabled: get_opt_bool(&table, "disabled", &node_path)?.unwrap_or(false),
-            danger: get_opt_bool(&table, "danger", &node_path)?.unwrap_or(false),
+            label: get_req_string(table, "label", node_path)?,
+            subtitle: get_opt_string(table, "subtitle", node_path)?,
+            icon: get_opt_string(table, "icon", node_path)?,
+            trailing_text: get_opt_string(table, "trailing_text", node_path)?,
+            checked: get_opt_bool(table, "checked", node_path)?.unwrap_or(false),
+            has_submenu: get_opt_bool(table, "has_submenu", node_path)?.unwrap_or(false),
+            disabled: get_opt_bool(table, "disabled", node_path)?.unwrap_or(false),
+            danger: get_opt_bool(table, "danger", node_path)?.unwrap_or(false),
         }),
         "canvas" => {
-            let width = get_req_f32(&table, "width", &node_path)?;
-            let height = get_req_f32(&table, "height", &node_path)?;
-            let ops = lower_canvas_ops(&table, &node_path)?;
+            let width = get_req_f32(table, "width", node_path)?;
+            let height = get_req_f32(table, "height", node_path)?;
+            let ops = lower_canvas_ops(table, node_path)?;
             Ok(ViewNode::Canvas {
                 props,
                 width,
@@ -1979,24 +2247,32 @@ fn lower_props(lua: &Lua, table: &Table, path: &str, kind: &str) -> Result<NodeP
     Ok(NodeProps { style, events })
 }
 
-fn lower_children(lua: &Lua, table: &Table, path: &str) -> Result<Vec<ViewNode>, LuauError> {
+fn extract_child_values(
+    table: &Table,
+    path: &str,
+    max_remaining_nodes: usize,
+) -> Result<Vec<(Value, String)>, LuauError> {
     let mut out = Vec::new();
     match get_raw(table, "children", path)? {
         Value::Table(list) => {
             let len = list.raw_len();
             for i in 1..=len {
+                let child_path = format!("{path}.children[{i}]");
                 let child_val: Value = list
                     .raw_get(i)
-                    .map_err(|e| err(&format!("{path}.children[{i}]"), e.to_string()))?;
+                    .map_err(|e| err(&child_path, e.to_string()))?;
                 if matches!(child_val, Value::Nil) {
                     continue;
                 }
-                out.push(lower_node(
-                    lua,
-                    child_val,
-                    &format!("{path}.children[{i}]"),
-                )?);
+                if out.len() >= max_remaining_nodes {
+                    return Err(err(
+                        &child_path,
+                        format!("ViewNode tree exceeds maximum node count ({MAX_VIEW_NODES})"),
+                    ));
+                }
+                out.push((child_val, child_path));
             }
+            out.reverse();
             return Ok(out);
         }
         Value::Nil => {}
@@ -2009,33 +2285,40 @@ fn lower_children(lua: &Lua, table: &Table, path: &str) -> Result<Vec<ViewNode>,
     }
 
     // Fallback: check single `child` field or positional array entries 1..=#table
-    if let Some(child) = lower_opt_child(lua, table, "child", path)? {
-        out.push(child);
-        return Ok(out);
+    let single = extract_opt_child_value(table, "child", path)?;
+    if !single.is_empty() {
+        return Ok(single);
     }
 
     let len = table.raw_len();
     for i in 1..=len {
+        let child_path = format!("{path}[{i}]");
         let child_val: Value = table
             .raw_get(i)
-            .map_err(|e| err(&format!("{path}[{i}]"), e.to_string()))?;
+            .map_err(|e| err(&child_path, e.to_string()))?;
         if matches!(child_val, Value::Nil) {
             continue;
         }
-        out.push(lower_node(lua, child_val, &format!("{path}[{i}]"))?);
+        if out.len() >= max_remaining_nodes {
+            return Err(err(
+                &child_path,
+                format!("ViewNode tree exceeds maximum node count ({MAX_VIEW_NODES})"),
+            ));
+        }
+        out.push((child_val, child_path));
     }
+    out.reverse();
     Ok(out)
 }
 
-fn lower_opt_child(
-    lua: &Lua,
+fn extract_opt_child_value(
     table: &Table,
     key: &str,
     path: &str,
-) -> Result<Option<ViewNode>, LuauError> {
+) -> Result<Vec<(Value, String)>, LuauError> {
     match get_raw(table, key, path)? {
-        Value::Nil => Ok(None),
-        val => lower_node(lua, val, &format!("{path}.{key}")).map(Some),
+        Value::Nil => Ok(Vec::new()),
+        val => Ok(vec![(val, format!("{path}.{key}"))]),
     }
 }
 

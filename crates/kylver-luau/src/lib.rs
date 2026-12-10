@@ -41,8 +41,9 @@ pub use view_node::{
     ActionBinding, ActionRef, Align, BarSlotKind, BoxShadowSpec, ButtonVariant, CanvasOp,
     CanvasPoint, ChoiceOption, EdgeInsets, EffectSequencePreset, EffectSequenceSpec, FontWeight,
     IconSource, ImageAnchor, ImageFit, Justify, LinearGradientSpec, LinearGradientStop,
-    LoopOpacitySpec, LoopRotateSpec, NodeProps, NodeStyle, ScrollAxis, SliderTick, SpringSpec,
-    SurfaceEffectsRole, TextAlign, TransitionSpec, ViewNode, register_ui_module,
+    LoopOpacitySpec, LoopRotateSpec, MAX_VIEW_NODE_DEPTH, MAX_VIEW_NODES, NodeProps, NodeStyle,
+    ScrollAxis, SliderTick, SpringSpec, SurfaceEffectsRole, TextAlign, TransitionSpec, ViewNode,
+    register_ui_module,
 };
 pub use watcher::{PluginWatcher, ReloadEvent};
 pub use workflow::{
@@ -1293,5 +1294,240 @@ commands = ["picker"]
             ViewNode::from_lua_value(&lua, bad_pixels),
             Err(LuauError::ViewNodeLowering { .. })
         ));
+    }
+
+    #[test]
+    fn cyclic_deep_and_dag_view_node_tables_fail_cleanly_without_crash() {
+        let lua = mlua::Lua::new();
+        let ui = register_ui_module(&lua).expect("register ui");
+        lua.globals().set("ui", ui).expect("set ui");
+
+        // Cyclic table: t.children = { t }
+        let cyclic: mlua::Value = lua
+            .load(
+                r#"
+local t = ui.box({})
+t.children = { t }
+return t
+"#,
+            )
+            .eval()
+            .expect("eval cyclic");
+        let err = ViewNode::from_lua_value(&lua, cyclic).expect_err("cyclic table must fail");
+        assert!(
+            matches!(&err, LuauError::ViewNodeLowering { message, .. } if message.contains("depth")),
+            "expected depth lowering error, got {err:?}"
+        );
+
+        // Over-deep linear chain (> MAX_VIEW_NODE_DEPTH)
+        let deep: mlua::Value = lua
+            .load(format!(
+                r#"
+local node = ui.text("leaf")
+for _ = 1, {} do
+    node = ui.box({{}}, {{ node }})
+end
+return node
+"#,
+                MAX_VIEW_NODE_DEPTH + 2
+            ))
+            .eval()
+            .expect("eval deep");
+        let err = ViewNode::from_lua_value(&lua, deep).expect_err("over-deep tree must fail");
+        assert!(
+            matches!(&err, LuauError::ViewNodeLowering { message, .. } if message.contains("depth")),
+            "expected depth lowering error, got {err:?}"
+        );
+
+        // Exponential DAG bomb: depth 18 (< 64) but 2^18 - 1 > MAX_VIEW_NODES
+        let dag: mlua::Value = lua
+            .load(
+                r#"
+local node = ui.text("leaf")
+for _ = 1, 18 do
+    node = ui.row({}, { node, node })
+end
+return node
+"#,
+            )
+            .eval()
+            .expect("eval dag");
+        let err = ViewNode::from_lua_value(&lua, dag).expect_err("DAG bomb must fail");
+        assert!(
+            matches!(&err, LuauError::ViewNodeLowering { message, .. } if message.contains("node count")),
+            "expected node count lowering error, got {err:?}"
+        );
+
+        // Inside ExtensionManager::render_bar, a cyclic table is isolated into an error badge.
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("cyclic_ext");
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.cyclic"
+name = "Cyclic"
+version = "0.1.0"
+kinds = ["bar"]
+"#,
+            r#"
+local M = {}
+function M.render_bar()
+    local t = ui.box({})
+    t.children = { t }
+    return t
+end
+return M
+"#,
+        );
+        let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+            .expect("load cyclic ext");
+        let badge = mgr
+            .render_bar("kylver.cyclic", &MonitorCtx::default())
+            .expect("isolated error badge");
+        assert!(matches!(
+            badge,
+            ViewNode::BarIconButton {
+                slot: BarSlotKind::Status,
+                color: Some(ref c),
+                ..
+            } if c == "urgent"
+        ));
+        assert!(matches!(
+            mgr.extension_status("kylver.cyclic"),
+            Some(ExtensionStatus::Error { .. })
+        ));
+    }
+
+    #[test]
+    fn capability_gating_denies_config_write_and_sensitive_host_apis() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("no_caps");
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.no-caps"
+name = "No Caps"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = []
+"#,
+            r#"
+local M = {}
+function M.on_action(_state, action_id)
+    if action_id == "config_update" then
+        shell.config.update_self({ foo = "bar" })
+    elseif action_id == "http_get" then
+        shell.http.get("https://example.com")
+    elseif action_id == "process_run" then
+        shell.process.run("echo", { "hi" })
+    elseif action_id == "timer_after" then
+        shell.timer.after_ms(50, "t")
+    elseif action_id == "clipboard_copy" then
+        shell.clipboard.copy("secret")
+    elseif action_id == "notifications_status" then
+        shell.notifications.status()
+    elseif action_id == "ui_toggle" then
+        shell.ui.toggle_panel("kylver.no-caps")
+    end
+end
+return M
+"#,
+        );
+
+        let mut mgr = ExtensionManager::new(Arc::new(MockHostBridge::default()));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+            .expect("load no_caps");
+
+        for (action_id, expected_cap) in [
+            ("config_update", "config"),
+            ("http_get", "http"),
+            ("process_run", "process"),
+            ("timer_after", "timer"),
+            ("clipboard_copy", "clipboard"),
+            ("notifications_status", "notifications"),
+            ("ui_toggle", "ui"),
+        ] {
+            let err = mgr
+                .dispatch_action("kylver.no-caps", action_id, serde_json::Value::Null)
+                .expect_err("undeclared capability must be denied");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("capability denied") && msg.contains(expected_cap),
+                "action `{action_id}` expected capability `{expected_cap}` denial, got: {msg}"
+            );
+            mgr.reload_extension("kylver.no-caps")
+                .expect("reload to reset Active status");
+        }
+    }
+
+    #[test]
+    fn require_rejects_absolute_paths_and_symlink_escapes_and_pcall_cannot_bypass_timeout() {
+        let tmp = TempDir::new().expect("tempdir");
+        let outside_secret = tmp.path().join("outside_secret.luau");
+        std::fs::write(&outside_secret, "return 'escaped'").expect("write outside secret");
+
+        let ext_dir = tmp.path().join("escape_ext");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext_dir");
+        std::os::unix::fs::symlink(&outside_secret, ext_dir.join("escape_link.luau"))
+            .expect("create escape symlink");
+
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.escape"
+name = "Escape"
+version = "0.1.0"
+kinds = ["bar"]
+"#,
+            r#"
+local M = {}
+function M.on_action(_state, action_id)
+    if action_id == "abs" then
+        return require("/etc/passwd")
+    elseif action_id == "symlink" then
+        return require("escape_link")
+    elseif action_id == "pcall_spin" then
+        pcall(function()
+            while true do end
+        end)
+    end
+end
+return M
+"#,
+        );
+
+        let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge))
+            .with_interrupt_budget(Duration::from_millis(15));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+            .expect("load escape_ext");
+
+        let abs_err = mgr
+            .dispatch_action("kylver.escape", "abs", serde_json::Value::Null)
+            .expect_err("absolute path in require() must be denied");
+        assert!(
+            abs_err.to_string().contains("denied"),
+            "unexpected error for absolute require: {abs_err}"
+        );
+
+        mgr.reload_extension("kylver.escape")
+            .expect("reload after abs");
+        let sym_err = mgr
+            .dispatch_action("kylver.escape", "symlink", serde_json::Value::Null)
+            .expect_err("symlink escaping extension dir must be denied");
+        assert!(
+            sym_err.to_string().contains("symlink"),
+            "unexpected error for symlink escape: {sym_err}"
+        );
+
+        mgr.reload_extension("kylver.escape")
+            .expect("reload after symlink");
+        let timeout_err = mgr
+            .dispatch_action("kylver.escape", "pcall_spin", serde_json::Value::Null)
+            .expect_err("pcall must not swallow interrupt timeout");
+        assert!(
+            matches!(timeout_err, LuauError::InterruptTimeout { .. }),
+            "expected InterruptTimeout, got {timeout_err:?}"
+        );
     }
 }

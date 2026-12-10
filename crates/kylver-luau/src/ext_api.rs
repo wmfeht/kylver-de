@@ -431,6 +431,7 @@ fn build_config_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         t.set(
             "update_self",
             lua.create_function(move |lua, patch: Value| {
+                c.require_cap(ExtensionCapability::Config, "shell.config.update_self")?;
                 let json_patch = from_lua_json(lua, patch)?;
                 let updated = c
                     .with_host_io(|| c.host.config_update_self(&c.ext_id, json_patch))
