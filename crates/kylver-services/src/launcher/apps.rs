@@ -209,25 +209,145 @@ pub fn classify_app_badge(
     AppBadge::None
 }
 
-/// Strips Freedesktop `Exec=` field codes (`%u`, `%U`, `%f`, `%F`, `%i`, `%c`, `%k`, etc.),
-/// unescaping literal `%%` into `%`.
+/// Returns `true` when `code` is a Freedesktop Desktop Entry `Exec=` field code letter.
+const fn is_desktop_field_code(code: char) -> bool {
+    matches!(
+        code,
+        'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm'
+    )
+}
+
+/// Strips Freedesktop `Exec=` field codes (`%f`, `%F`, `%u`, `%U`, `%d`, `%D`, `%n`, `%N`, `%i`,
+/// `%c`, `%k`, `%v`, `%m`), unescapes literal `%%` into `%`, preserves unrelated percent
+/// sequences (such as `%20` in URLs) and internal spaces inside quoted arguments, and drops
+/// tokens that consisted solely of stripped field codes (such as `"%u"` or `'%F'`).
 #[must_use]
 pub fn strip_desktop_field_codes(exec: &str) -> String {
-    let mut out = String::with_capacity(exec.len());
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut saw_field_code = false;
+    let mut has_non_quote_content = false;
     let mut chars = exec.chars().peekable();
+
+    let flush_token = |tokens: &mut Vec<String>,
+                       current: &mut String,
+                       in_token: &mut bool,
+                       saw_field_code: &mut bool,
+                       has_non_quote_content: &mut bool| {
+        if *in_token {
+            let tok = std::mem::take(current);
+            // Drop tokens whose entire payload came from stripped field codes (e.g. `%u`, `"%F"`).
+            if !(*saw_field_code && !*has_non_quote_content) {
+                tokens.push(tok);
+            }
+            *in_token = false;
+            *saw_field_code = false;
+            *has_non_quote_content = false;
+        }
+    };
+
     while let Some(ch) = chars.next() {
-        if ch == '%'
-            && let Some(&next) = chars.peek()
-        {
-            chars.next();
-            if next == '%' {
-                out.push('%');
+        if ch == '%' {
+            if let Some(&next) = chars.peek() {
+                if next == '%' {
+                    chars.next();
+                    current.push('%');
+                    in_token = true;
+                    has_non_quote_content = true;
+                    continue;
+                }
+                if is_desktop_field_code(next) {
+                    chars.next();
+                    in_token = true;
+                    saw_field_code = true;
+                    continue;
+                }
+            }
+            current.push('%');
+            in_token = true;
+            has_non_quote_content = true;
+            continue;
+        }
+
+        if in_single {
+            current.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                has_non_quote_content = true;
             }
             continue;
         }
-        out.push(ch);
+
+        if in_double {
+            match ch {
+                '"' => {
+                    current.push('"');
+                    in_double = false;
+                }
+                '\\' => {
+                    current.push('\\');
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        has_non_quote_content = true;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    has_non_quote_content = true;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+                current.push('\'');
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+                current.push('"');
+            }
+            '\\' => {
+                in_token = true;
+                current.push('\\');
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    has_non_quote_content = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                flush_token(
+                    &mut tokens,
+                    &mut current,
+                    &mut in_token,
+                    &mut saw_field_code,
+                    &mut has_non_quote_content,
+                );
+            }
+            _ => {
+                in_token = true;
+                has_non_quote_content = true;
+                current.push(ch);
+            }
+        }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+
+    flush_token(
+        &mut tokens,
+        &mut current,
+        &mut in_token,
+        &mut saw_field_code,
+        &mut has_non_quote_content,
+    );
+
+    tokens.join(" ")
 }
 
 /// Returns the standard XDG application directories ordered from highest to lowest priority.
@@ -368,5 +488,25 @@ mod tests {
         assert_eq!(by_id.get("apps.grafana"), Some(&AppBadge::WebApp));
         assert_eq!(by_id.get("apps.chat"), Some(&AppBadge::WebApp));
         assert_eq!(by_id.get("apps.btop"), Some(&AppBadge::Tui));
+    }
+
+    #[test]
+    fn strip_desktop_field_codes_preserves_quotes_urls_and_drops_quoted_field_codes() {
+        assert_eq!(
+            strip_desktop_field_codes(r#"app --title "My   Cool   App" "%F" '%u' %U %%"#),
+            r#"app --title "My   Cool   App" %"#
+        );
+        assert_eq!(
+            strip_desktop_field_codes(
+                r#"chromium --app="https://example.com/my%20app?q=100%%" "%u""#
+            ),
+            r#"chromium --app="https://example.com/my%20app?q=100%""#
+        );
+        // Verify cleaned exec round-trips through parse_exec_argv preserving multi-space quoted arg.
+        let cleaned = strip_desktop_field_codes(r#"editor --name "Two  Spaces" "%F""#);
+        assert_eq!(
+            crate::launcher::actions::parse_exec_argv(&cleaned),
+            vec!["editor", "--name", "Two  Spaces"]
+        );
     }
 }

@@ -19,7 +19,8 @@ use crate::theme::bundled_preset_names;
 
 pub use actions::{
     build_desktop_app_command, build_exec_command, build_open_file_command,
-    detect_terminal_command, open_recent_file, parse_exec_argv, spawn_desktop_app, spawn_exec,
+    detect_terminal_command, open_recent_file, parse_exec_argv, reap_exited_children,
+    spawn_desktop_app, spawn_exec,
 };
 pub use apps::{
     classify_app_badge, load_desktop_apps, load_desktop_apps_from, parse_desktop_file, slugify,

@@ -40,9 +40,10 @@ pub use fs_watch::{
     spawn_debounced_watcher,
 };
 pub use icon_lookup::{
-    DEFAULT_ICON_CACHE_CAPACITY, RasterIcon, XdgIconCache, default_xdg_icon_dirs,
-    detect_active_icon_themes, detect_active_icon_themes_from, is_symbolic_icon, load_raster_icon,
-    resolve_xdg_icon, resolve_xdg_icon_with_themes,
+    DEFAULT_ICON_CACHE_CAPACITY, MAX_RASTER_ICON_ALLOC_BYTES, MAX_RASTER_ICON_DIMENSION,
+    RasterIcon, XdgIconCache, default_xdg_icon_dirs, detect_active_icon_themes,
+    detect_active_icon_themes_from, is_symbolic_icon, load_raster_icon, resolve_xdg_icon,
+    resolve_xdg_icon_with_themes,
 };
 pub use launcher::{
     AppBadge, BuiltInMenuRoute, DesktopApp, DisplayRow, LauncherActionKind, LauncherSnapshot,
@@ -386,17 +387,30 @@ impl ServiceHubInner {
     }
 
     fn mutate_slice(&self, slice: ServiceSlice, update: impl FnOnce(&mut ShellSnapshot) -> bool) {
-        let updated = {
+        self.mutate_slices(|snap| {
+            if update(snap) {
+                vec![slice]
+            } else {
+                Vec::new()
+            }
+        });
+    }
+
+    fn mutate_slices(&self, update: impl FnOnce(&mut ShellSnapshot) -> Vec<ServiceSlice>) {
+        let (updated, changed_slices) = {
             let mut guard = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !update(&mut guard) {
+            let changed = update(&mut guard);
+            if changed.is_empty() {
                 return;
             }
-            guard.slices.bump(slice);
+            for &slice in &changed {
+                guard.slices.bump(slice);
+            }
             guard.revision = guard.revision.saturating_add(1);
-            guard.clone()
+            (guard.clone(), changed)
         };
 
         let listeners: Vec<Subscriber> = self
@@ -404,7 +418,11 @@ impl ServiceHubInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .filter(|entry| entry.interest.is_none_or(|wanted| wanted.contains(&slice)))
+            .filter(|entry| {
+                entry
+                    .interest
+                    .is_none_or(|wanted| changed_slices.iter().any(|s| wanted.contains(s)))
+            })
             .map(|entry| Arc::clone(&entry.listener))
             .collect();
         for listener in listeners {
@@ -486,16 +504,24 @@ impl ServiceHubInner {
     }
 
     fn refresh_launcher(&self) {
-        let current = self.snapshot();
-        let next = LauncherSnapshot::load_from(
+        let max_recent = self.snapshot().config.launcher.max_recent;
+        let mut next = LauncherSnapshot::load_from(
             &self.paths.app_dirs,
             self.paths.pins.as_deref(),
             self.paths.recent_xbel.as_deref(),
-            current.config.launcher.max_recent,
-            current.compositor.open_windows(),
+            max_recent,
+            &[],
             Some(&self.icon_cache),
         );
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
+            // Sync open_windows from the live compositor snapshot under the write lock so
+            // concurrent compositor updates during disk scanning are never clobbered.
+            next.open_windows = snap
+                .compositor
+                .open_windows()
+                .iter()
+                .map(OpenWindowEntry::from)
+                .collect();
             if snap.launcher != next {
                 snap.launcher = next;
                 true
@@ -667,21 +693,31 @@ impl ServiceHub {
     }
 
     /// Updates compositor state from a `kylver_shell_v1.state_snapshot` payload, bumping
-    /// [`ServiceSlice::Compositor`] when state changes and keeping open windows in sync.
+    /// [`ServiceSlice::Compositor`] when compositor state changes and also bumping
+    /// [`ServiceSlice::Launcher`] when open windows change (notifying each matching subscriber
+    /// at most once).
     pub fn update_compositor_snapshot(&self, snapshot: CompositorSnapshot) {
         let next = KylverCompositorSnapshot::from_protocol(snapshot);
-        self.inner.mutate_slice(ServiceSlice::Compositor, |snap| {
-            if snap.compositor != next {
-                snap.launcher.open_windows = next
-                    .open_windows()
-                    .iter()
-                    .map(OpenWindowEntry::from)
-                    .collect();
-                snap.compositor = next;
-                true
-            } else {
-                false
+        self.inner.mutate_slices(|snap| {
+            if snap.compositor == next {
+                return Vec::new();
             }
+            let next_windows: Vec<OpenWindowEntry> = next
+                .open_windows()
+                .iter()
+                .map(OpenWindowEntry::from)
+                .collect();
+            let windows_changed = snap.launcher.open_windows != next_windows;
+            if windows_changed {
+                snap.launcher.open_windows = next_windows;
+            }
+            snap.compositor = next;
+
+            let mut changed = vec![ServiceSlice::Compositor];
+            if windows_changed {
+                changed.push(ServiceSlice::Launcher);
+            }
+            changed
         });
     }
 
@@ -774,17 +810,26 @@ impl ServiceHub {
     }
 
     /// Toggles pin state for `item_id`, persists `pins.toml` when configured, and returns whether
-    /// `item_id` is now pinned.
+    /// `item_id` is now pinned. Invalid IDs (empty or `"root"`) are ignored as no-ops.
     ///
     /// # Errors
     /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn toggle_pin(&self, item_id: &str) -> Result<bool, ServiceError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() || trimmed == "root" {
+            return Ok(false);
+        }
         let mut now_pinned = false;
         let mut store_to_save = None;
         self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
-            now_pinned = snap.launcher.pins.toggle(item_id);
-            store_to_save = Some(snap.launcher.pins.clone());
-            true
+            let before = snap.launcher.pins.is_pinned(trimmed);
+            now_pinned = snap.launcher.pins.toggle(trimmed);
+            if now_pinned != before {
+                store_to_save = Some(snap.launcher.pins.clone());
+                true
+            } else {
+                false
+            }
         });
         if let (Some(store), Some(path)) = (store_to_save, self.inner.paths.pins.as_deref()) {
             store.save(path)?;
@@ -946,6 +991,8 @@ mod tests {
     fn service_hub_selective_slice_wakeups_and_compositor_updates() {
         let hub = ServiceHub::offline();
         let comp_hits = Arc::new(AtomicUsize::new(0));
+        let launcher_hits = Arc::new(AtomicUsize::new(0));
+        let comp_and_launcher_hits = Arc::new(AtomicUsize::new(0));
         let theme_hits = Arc::new(AtomicUsize::new(0));
         let all_hits = Arc::new(AtomicUsize::new(0));
 
@@ -953,6 +1000,19 @@ mod tests {
         hub.subscribe_slices(&[ServiceSlice::Compositor], move |_| {
             c_cb.fetch_add(1, Ordering::AcqRel);
         });
+
+        let l_cb = Arc::clone(&launcher_hits);
+        hub.subscribe_slices(&[ServiceSlice::Launcher], move |_| {
+            l_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let cl_cb = Arc::clone(&comp_and_launcher_hits);
+        hub.subscribe_slices(
+            &[ServiceSlice::Compositor, ServiceSlice::Launcher],
+            move |_| {
+                cl_cb.fetch_add(1, Ordering::AcqRel);
+            },
+        );
 
         let t_cb = Arc::clone(&theme_hits);
         hub.subscribe_slices(&[ServiceSlice::Theme], move |_| {
@@ -964,7 +1024,7 @@ mod tests {
             a_cb.fetch_add(1, Ordering::AcqRel);
         });
 
-        let proto = CompositorSnapshot {
+        let mut proto = CompositorSnapshot {
             wayland_display: "wayland-1".to_owned(),
             active_workspace: 2,
             active_layout: "master".to_owned(),
@@ -994,29 +1054,49 @@ mod tests {
             panels: Vec::new(),
         };
 
+        // Window list changed from empty -> 1 window: both Compositor and Launcher slices bump,
+        // while dual/all subscribers fire exactly once (no double notification).
         hub.update_compositor_snapshot(proto.clone());
         assert_eq!(comp_hits.load(Ordering::Acquire), 1);
+        assert_eq!(launcher_hits.load(Ordering::Acquire), 1);
+        assert_eq!(comp_and_launcher_hits.load(Ordering::Acquire), 1);
         assert_eq!(theme_hits.load(Ordering::Acquire), 0);
         assert_eq!(all_hits.load(Ordering::Acquire), 1);
 
         // Identical compositor snapshot must not spuriously notify.
-        hub.update_compositor_snapshot(proto);
+        hub.update_compositor_snapshot(proto.clone());
         assert_eq!(comp_hits.load(Ordering::Acquire), 1);
+        assert_eq!(launcher_hits.load(Ordering::Acquire), 1);
+
+        // Layout-only change with identical open windows wakes Compositor, NOT Launcher.
+        proto.active_layout = "dwindle".to_owned();
+        hub.update_compositor_snapshot(proto);
+        assert_eq!(comp_hits.load(Ordering::Acquire), 2);
+        assert_eq!(launcher_hits.load(Ordering::Acquire), 1);
+        assert_eq!(comp_and_launcher_hits.load(Ordering::Acquire), 2);
+        assert_eq!(all_hits.load(Ordering::Acquire), 2);
 
         let snap = hub.snapshot();
         assert_eq!(snap.compositor.active_workspace_id(), 2);
-        assert_eq!(snap.compositor.active_layout_icon(), "layout-panel-left");
+        assert_eq!(snap.compositor.active_layout_icon(), "layout-grid");
         assert_eq!(snap.launcher.open_windows.len(), 1);
         assert_eq!(snap.launcher.open_windows[0].window_id, 55);
 
-        // Theme TOML update wakes Theme subscriber only, not Compositor subscriber.
+        // Theme TOML update wakes Theme subscriber only, not Compositor or Launcher.
         let updated_theme = hub
             .apply_theme_toml("preset = \"tokyo-night\"\nroundness = 140\n")
             .expect("apply theme toml");
         assert_eq!(updated_theme.active_preset, "tokyo-night");
-        assert_eq!(comp_hits.load(Ordering::Acquire), 1);
+        assert_eq!(comp_hits.load(Ordering::Acquire), 2);
+        assert_eq!(launcher_hits.load(Ordering::Acquire), 1);
         assert_eq!(theme_hits.load(Ordering::Acquire), 1);
-        assert_eq!(all_hits.load(Ordering::Acquire), 2);
+        assert_eq!(all_hits.load(Ordering::Acquire), 3);
+
+        // Invalid toggle_pin IDs must be no-ops without bumping Launcher.
+        assert!(!hub.toggle_pin("").expect("empty toggle_pin"));
+        assert!(!hub.toggle_pin("   ").expect("blank toggle_pin"));
+        assert!(!hub.toggle_pin("root").expect("root toggle_pin"));
+        assert_eq!(launcher_hits.load(Ordering::Acquire), 1);
     }
 
     #[test]

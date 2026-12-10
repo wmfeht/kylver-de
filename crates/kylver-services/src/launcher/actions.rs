@@ -2,10 +2,33 @@
 //! cleanly in 100% safe Rust.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 
 use crate::ServiceError;
 use crate::launcher::model::DesktopApp;
+
+static SPAWNED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+/// Non-blockingly reaps any previously spawned detached child processes that have already exited,
+/// returning the number of reaped children so long-lived `kylver-shell` processes do not
+/// accumulate `<defunct>` zombies.
+pub fn reap_exited_children() -> usize {
+    let mut guard = SPAWNED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = guard.len();
+    guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    before.saturating_sub(guard.len())
+}
+
+fn track_spawned_child(child: Child) {
+    let mut guard = SPAWNED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain_mut(|existing| matches!(existing.try_wait(), Ok(None)));
+    guard.push(child);
+}
 
 const FALLBACK_TERMINALS: &[(&str, &[&str])] = &[
     ("foot", &[]),
@@ -135,6 +158,11 @@ pub fn build_exec_command(
             "desktop application has an empty Exec command".to_owned(),
         ));
     };
+    if program.trim().is_empty() {
+        return Err(ServiceError::Launcher(
+            "desktop application has an empty Exec program".to_owned(),
+        ));
+    }
 
     let mut cmd = if terminal {
         let (term_bin, term_args) = match terminal_override {
@@ -220,10 +248,11 @@ pub fn spawn_exec(
     activation_token: Option<&str>,
 ) -> Result<(), ServiceError> {
     let mut cmd = build_exec_command(exec, terminal, activation_token, None)?;
-    cmd.spawn().map_err(|source| ServiceError::Spawn {
+    let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
         command: exec.trim().to_owned(),
         source,
     })?;
+    track_spawned_child(child);
     Ok(())
 }
 
@@ -252,10 +281,11 @@ pub fn open_recent_file(path: &Path, activation_token: Option<&str>) -> Result<(
         )));
     }
     let mut cmd = build_open_file_command(path, activation_token)?;
-    cmd.spawn().map_err(|source| ServiceError::Spawn {
+    let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
         command: format!("xdg-open {}", path.display()),
         source,
     })?;
+    track_spawned_child(child);
     Ok(())
 }
 
@@ -327,5 +357,21 @@ mod tests {
         let missing = Path::new("/nonexistent/kylver-test-file-does-not-exist");
         assert!(open_recent_file(missing, None).is_err());
         assert!(build_exec_command("   ", false, None, None).is_err());
+        assert!(build_exec_command(r#""""#, false, None, None).is_err());
+        assert!(build_exec_command(r#"'' --flag"#, false, None, None).is_err());
+    }
+
+    #[test]
+    fn spawned_short_lived_child_is_reaped_non_blockingly() {
+        spawn_exec("true", false, None).expect("spawn true");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut reaped = 0;
+        while reaped == 0 && std::time::Instant::now() < deadline {
+            reaped += reap_exited_children();
+            if reaped == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(reaped >= 1, "exited child should be reaped cleanly");
     }
 }

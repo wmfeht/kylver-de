@@ -136,13 +136,58 @@ fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Single-pass XML entity decoder supporting standard named entities and decimal/hex numeric
+/// character references without double-unescaping (e.g. `&amp;lt;` decodes to literal `&lt;`).
 fn unescape_xml(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&apos;", "'")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let search_end = (i + 16).min(bytes.len());
+            if let Some(rel_semi) = bytes[i + 1..search_end].iter().position(|&b| b == b';') {
+                let semi = i + 1 + rel_semi;
+                let entity = &input[i + 1..semi];
+                if let Some(decoded) = decode_xml_entity(entity) {
+                    out.push(decoded);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_xml_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "apos" => Some('\''),
+        "quot" => Some('"'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        _ => {
+            let numeric = entity.strip_prefix('#')?;
+            let code_point = if let Some(hex) = numeric
+                .strip_prefix('x')
+                .or_else(|| numeric.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                numeric.parse::<u32>().ok()?
+            };
+            if code_point == 0 {
+                return None;
+            }
+            char::from_u32(code_point)
+        }
+    }
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
@@ -339,5 +384,16 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, existing);
         assert_eq!(files[0].name, "notes & plan.md");
+    }
+
+    #[test]
+    fn unescape_xml_decodes_single_pass_and_numeric_entities() {
+        assert_eq!(unescape_xml("&amp;lt;"), "&lt;");
+        assert_eq!(
+            unescape_xml("Alice&#39;s &amp; Bob&#x27;s"),
+            "Alice's & Bob's"
+        );
+        assert_eq!(unescape_xml("&amp;#39;"), "&#39;");
+        assert_eq!(unescape_xml("&unknown; &"), "&unknown; &");
     }
 }

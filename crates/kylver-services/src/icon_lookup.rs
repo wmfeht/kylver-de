@@ -10,6 +10,14 @@ use crate::ServiceError;
 /// Default maximum number of cached icon lookup results retained by [`XdgIconCache`].
 pub const DEFAULT_ICON_CACHE_CAPACITY: usize = 128;
 
+/// Maximum permitted raster icon dimension (width or height in pixels) enforced by
+/// [`load_raster_icon`] to guard against decompression bombs.
+pub const MAX_RASTER_ICON_DIMENSION: u32 = 2048;
+
+/// Maximum permitted allocation budget in bytes when decoding a raster icon via
+/// [`load_raster_icon`].
+pub const MAX_RASTER_ICON_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
+
 const ICON_EXTENSIONS: &[&str] = &["svg", "png", "xpm"];
 
 const THEME_SUBDIRS: &[&str] = &[
@@ -82,13 +90,42 @@ pub struct RasterIcon {
     pub rgba: Vec<u8>,
 }
 
-/// Decodes a raster icon file (PNG, JPEG, WebP, BMP, or GIF) into tightly packed RGBA8 pixels.
+/// Decodes a raster icon file (PNG, JPEG, WebP, BMP, or GIF) into tightly packed RGBA8 pixels
+/// with strict dimension (`<= 2048×2048`) and allocation (`<= 32 MiB`) limits.
 ///
 /// # Errors
-/// Returns [`ServiceError::Image`] if the file cannot be read or decoded as a supported raster
-/// image format.
+/// Returns [`ServiceError::Image`] if the file cannot be read, exceeds dimension/allocation
+/// limits, has zero dimensions, or cannot be decoded as a supported raster image format.
 pub fn load_raster_icon(path: &Path) -> Result<RasterIcon, ServiceError> {
-    let img = image::open(path).map_err(|err| ServiceError::Image(err.to_string()))?;
+    use image::ImageDecoder;
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_RASTER_ICON_DIMENSION);
+    limits.max_image_height = Some(MAX_RASTER_ICON_DIMENSION);
+    limits.max_alloc = Some(MAX_RASTER_ICON_ALLOC_BYTES);
+
+    let mut reader =
+        image::ImageReader::open(path).map_err(|err| ServiceError::Image(err.to_string()))?;
+    reader.limits(limits);
+    let reader = reader
+        .with_guessed_format()
+        .map_err(|err| ServiceError::Image(err.to_string()))?;
+    let decoder = reader
+        .into_decoder()
+        .map_err(|err| ServiceError::Image(err.to_string()))?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(ServiceError::Image(
+            "raster icon has zero width or height".to_owned(),
+        ));
+    }
+    if width > MAX_RASTER_ICON_DIMENSION || height > MAX_RASTER_ICON_DIMENSION {
+        return Err(ServiceError::Image(format!(
+            "raster icon dimensions {width}x{height} exceed maximum {MAX_RASTER_ICON_DIMENSION}x{MAX_RASTER_ICON_DIMENSION}"
+        )));
+    }
+    let img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|err| ServiceError::Image(err.to_string()))?;
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(RasterIcon {
@@ -550,6 +587,7 @@ struct CacheKey {
 
 struct IconCacheInner {
     capacity: usize,
+    generation: u64,
     entries: HashMap<CacheKey, Option<PathBuf>>,
     order: VecDeque<CacheKey>,
     active_themes: Option<Vec<String>>,
@@ -583,6 +621,7 @@ impl XdgIconCache {
             explicit_themes,
             inner: Mutex::new(IconCacheInner {
                 capacity: capacity.max(1),
+                generation: 0,
                 entries: HashMap::new(),
                 order: VecDeque::new(),
                 active_themes: None,
@@ -596,6 +635,7 @@ impl XdgIconCache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.generation = guard.generation.wrapping_add(1);
         guard.entries.clear();
         guard.order.clear();
         guard.active_themes = None;
@@ -632,7 +672,7 @@ impl XdgIconCache {
                 .map(str::to_owned),
         };
 
-        let themes = {
+        let (themes, lookup_gen) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -640,7 +680,7 @@ impl XdgIconCache {
             if let Some(hit) = guard.entries.get(&key) {
                 return hit.clone();
             }
-            if let Some(ref cached_themes) = guard.active_themes {
+            let themes = if let Some(ref cached_themes) = guard.active_themes {
                 cached_themes.clone()
             } else {
                 let detected = self
@@ -649,7 +689,8 @@ impl XdgIconCache {
                     .unwrap_or_else(detect_active_icon_themes);
                 guard.active_themes = Some(detected.clone());
                 detected
-            }
+            };
+            (themes, guard.generation)
         };
 
         let resolved = resolve_xdg_icon_with_themes(trimmed, icon_theme_path, &self.roots, &themes);
@@ -658,7 +699,7 @@ impl XdgIconCache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.entries.contains_key(&key) {
+        if guard.generation == lookup_gen && !guard.entries.contains_key(&key) {
             while guard.entries.len() >= guard.capacity {
                 if let Some(oldest) = guard.order.pop_front() {
                     guard.entries.remove(&oldest);
@@ -766,5 +807,16 @@ mod tests {
         assert_eq!(decoded.height, 2);
         assert_eq!(decoded.rgba.len(), 16);
         assert_eq!(&decoded.rgba[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rejects_oversized_raster_icon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let oversized_path = dir.path().join("oversized.png");
+        let img = image::RgbaImage::new(MAX_RASTER_ICON_DIMENSION + 1, 1);
+        img.save(&oversized_path).expect("save oversized png");
+
+        let err = load_raster_icon(&oversized_path).expect_err("oversized icon must fail");
+        assert!(matches!(err, ServiceError::Image(_)));
     }
 }
