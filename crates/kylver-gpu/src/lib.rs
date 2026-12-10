@@ -32,5 +32,32 @@ mod tests {
 
         panel.try_click("btn").expect("click test button");
         assert_eq!(panel.inspect_state(|s| s.clicks), 1);
+
+        // Drain any remaining animation/dirty state so we can test raw pointer events directly.
+        for _ in 0..8 {
+            if panel.render_if_needed().is_none() {
+                break;
+            }
+        }
+
+        // Raw pointer_move -> pointer_down -> pointer_up must flush on_press immediately without
+        // waiting for a subsequent render pass or a second click.
+        let (cx, cy) = panel.element_center("btn").expect("btn layout rect");
+        panel.pointer_move(cx, cy);
+        let _ = panel.render_if_needed();
+        // Moving within the same hovered element must not re-dirty the panel.
+        panel.pointer_move(cx + 1.0, cy);
+        assert!(
+            panel.render_if_needed().is_none(),
+            "same-element pointer motion should not trigger redundant GPU readback"
+        );
+
+        panel.pointer_down(cx, cy);
+        panel.pointer_up(cx, cy);
+        assert_eq!(
+            panel.inspect_state(|s| s.clicks),
+            2,
+            "pointer_up must flush on_press immediately"
+        );
     }
 }

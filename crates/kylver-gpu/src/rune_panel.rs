@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use rune::{
-    Cx, El, Env, Runtime,
+    Cx, El, Env, Picked, Runtime,
     render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer},
 };
 
@@ -18,6 +18,7 @@ pub struct RunePanelRenderer<S: 'static> {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    last_hover: Option<Picked>,
     dirty: bool,
     animating: bool,
     last_frame: Instant,
@@ -43,6 +44,7 @@ impl<S: 'static> RunePanelRenderer<S> {
             width: w,
             height: h,
             pixels: Vec::new(),
+            last_hover: None,
             dirty: true,
             animating: true,
             last_frame: Instant::now(),
@@ -96,28 +98,53 @@ impl<S: 'static> RunePanelRenderer<S> {
         out.expect("update_if closure always executes")
     }
 
-    /// Forwards a panel-local pointer motion event into Rune.
+    /// Returns whether Rune currently holds an active pointer press capture.
+    #[must_use]
+    pub fn is_pressing(&self) -> bool {
+        self.runtime.pressing()
+    }
+
+    /// Returns the center `(x, y)` in panel-local coordinates of the mounted element with `key`,
+    /// if present in the last laid-out frame.
+    #[must_use]
+    pub fn element_center(&self, key: &str) -> Option<(f32, f32)> {
+        let ([x, y, w, h], _opacity) = self.runtime.presented(key)?;
+        Some((x + w * 0.5, y + h * 0.5))
+    }
+
+    /// Forwards a panel-local pointer motion event into Rune, marking the panel dirty only when
+    /// the hovered element changes or an active pointer press is held.
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.runtime.pointer_move(x, y);
-        self.dirty = true;
+        let next_hover = self.runtime.element_at(x, y);
+        if next_hover != self.last_hover || self.runtime.pressing() {
+            self.last_hover = next_hover;
+            self.dirty = true;
+        }
     }
 
-    /// Forwards a panel-local primary pointer press into Rune.
+    /// Forwards a panel-local primary pointer press into Rune and flushes queued input handlers
+    /// immediately so press callbacks take effect on the same event.
     pub fn pointer_down(&mut self, x: f32, y: f32) {
         self.runtime.pointer_down(x, y);
+        self.animating |= self.runtime.frame(0.0);
         self.dirty = true;
     }
 
-    /// Forwards a panel-local primary pointer release into Rune.
+    /// Forwards a panel-local primary pointer release into Rune and flushes queued click/press
+    /// handlers immediately so `on_press` state changes are visible without waiting for a render.
     pub fn pointer_up(&mut self, x: f32, y: f32) {
         self.runtime.pointer_up(x, y);
+        self.animating |= self.runtime.frame(0.0);
         self.dirty = true;
     }
 
     /// Notifies Rune that the pointer left this panel.
     pub fn pointer_leave(&mut self) {
         self.runtime.pointer_leave();
-        self.dirty = true;
+        if self.last_hover.take().is_some() || self.runtime.pressing() {
+            self.dirty = true;
+        }
     }
 
     /// Programmatically clicks a keyed Rune element (useful in tests and automation).

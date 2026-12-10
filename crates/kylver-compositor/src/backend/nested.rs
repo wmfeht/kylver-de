@@ -157,7 +157,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 InputEvent::PointerMotionAbsolute { event } => {
                     let out_size = state.core.output_size();
                     let pos = event.position_transformed((out_size.width, out_size.height).into());
-                    if state.core.active_grab().is_none() && pos.y < f64::from(BAR_HEIGHT) {
+                    if state.core.active_grab().is_none()
+                        && (pos.y < f64::from(BAR_HEIGHT) || bar_renderer.is_pressing())
+                    {
                         state.pointer_location = pos;
                         bar_hovered = true;
                         bar_renderer.pointer_move(pos.x as f32, pos.y as f32);
@@ -174,7 +176,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 InputEvent::PointerButton { event } => {
                     const BTN_LEFT: u32 = 0x110;
                     if state.core.active_grab().is_none()
-                        && state.pointer_location.y < f64::from(BAR_HEIGHT)
+                        && (state.pointer_location.y < f64::from(BAR_HEIGHT)
+                            || bar_renderer.is_pressing())
                     {
                         if event.button_code() == BTN_LEFT {
                             let px = state.pointer_location.x as f32;
@@ -245,6 +248,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     Ok(vec![Rectangle::from_size((bw, bh).into())])
                 },
             );
+        }
+        // Drain any deferred bar action triggered during Rune's frame step (defense-in-depth).
+        if let Some(ws_id) = bar_renderer.inspect_state(TopBarState::take_workspace_switch) {
+            state.dispatch(Action::SwitchWorkspace(ws_id));
         }
 
         let size = backend.window_size();

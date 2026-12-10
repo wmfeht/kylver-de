@@ -119,11 +119,17 @@ mod tests {
         assert_eq!(rgba.len(), 1000 * (BAR_HEIGHT as usize) * 4);
         assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
 
-        // Clicking workspace 3 switches compositor state to workspace 3 and hides ws-1 window.
-        bar.try_click("bar-ws-3").expect("click workspace 3");
+        // Clicking workspace 3 via raw pointer_move/down/up must immediately trigger the switch
+        // without needing a second click or waiting for a render pass.
+        let (x3, y3) = bar
+            .element_center("bar-ws-3")
+            .expect("workspace 3 pill bounds");
+        bar.pointer_move(x3, y3);
+        bar.pointer_down(x3, y3);
+        bar.pointer_up(x3, y3);
         let target_ws = bar
             .inspect_state(TopBarState::take_workspace_switch)
-            .expect("pending workspace switch");
+            .expect("pending workspace switch immediately after pointer_up");
         assert_eq!(target_ws, 3);
 
         let _ = reduce(&mut core, Action::SwitchWorkspace(target_ws));
