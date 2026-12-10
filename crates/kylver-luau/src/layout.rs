@@ -41,12 +41,21 @@ const CANONICAL_LAYOUT_ORDER: [&str; 4] = [
     DEFAULT_FLOATING_LAYOUT_ID,
 ];
 
-const MODULE_KEY: &str = "__kylver_layout_module";
 /// Tighter per-invocation CPU budget (4 ms) for high-frequency pointer/gesture events.
 const HIGH_FREQ_LAYOUT_BUDGET: Duration = Duration::from_millis(4);
 /// Maximum serialized JSON snapshot size per workspace preserved across hot-reloads (256 KiB).
 const MAX_WORKSPACE_SNAPSHOT_BYTES: usize = 256 * 1024;
 const MAX_VALUE_DEPTH: usize = 32;
+
+/// Pre-resolved Luau module hook functions stored in the Lua registry at plugin load time.
+struct LayoutHooks {
+    compute: RegistryKey,
+    on_event: Option<RegistryKey>,
+    on_command: Option<RegistryKey>,
+    overview_order: Option<RegistryKey>,
+    init_workspace: Option<RegistryKey>,
+    migrate_workspace: Option<RegistryKey>,
+}
 
 /// A loaded, sandboxed `.luau` compositor layout plugin with optional per-workspace state.
 pub struct LuauLayoutPlugin {
@@ -54,6 +63,9 @@ pub struct LuauLayoutPlugin {
     plugin_dir: PathBuf,
     lua: Lua,
     budget: Duration,
+    hooks: LayoutHooks,
+    defaults_key: RegistryKey,
+    cached_ctx: Option<(LayoutInput, RegistryKey)>,
     workspace_states: BTreeMap<u32, RegistryKey>,
     pending_snapshots: BTreeMap<u32, serde_json::Value>,
 }
@@ -102,25 +114,54 @@ impl LuauLayoutPlugin {
             }
         })?;
 
-        // Verify `compute` function exists up front.
-        let _: Function = module
+        // Verify `compute` function exists up front and pre-resolve all hooks into registry keys.
+        let compute: Function = module
             .get("compute")
             .map_err(|_| LuauError::InvalidOutput {
                 plugin_id: manifest.id.clone(),
                 message: "layout module must export a `compute(ctx)` function".to_owned(),
             })?;
+        let compute_key =
+            lua.create_registry_value(compute)
+                .map_err(|source| LuauError::Runtime {
+                    plugin_id: manifest.id.clone(),
+                    source,
+                })?;
+        let hooks = LayoutHooks {
+            compute: compute_key,
+            on_event: resolve_optional_hook(&lua, &module, &manifest.id, "on_event")?,
+            on_command: resolve_optional_hook(&lua, &module, &manifest.id, "on_command")?,
+            overview_order: resolve_optional_hook(&lua, &module, &manifest.id, "overview_order")?,
+            init_workspace: resolve_optional_hook(&lua, &module, &manifest.id, "init_workspace")?,
+            migrate_workspace: resolve_optional_hook(
+                &lua,
+                &module,
+                &manifest.id,
+                "migrate_workspace",
+            )?,
+        };
 
-        lua.set_named_registry_value(MODULE_KEY, module)
-            .map_err(|source| LuauError::Runtime {
+        let defaults_tbl = build_defaults_table(&lua, &manifest.defaults).map_err(|source| {
+            LuauError::Runtime {
                 plugin_id: manifest.id.clone(),
                 source,
-            })?;
+            }
+        })?;
+        let defaults_key =
+            lua.create_registry_value(defaults_tbl)
+                .map_err(|source| LuauError::Runtime {
+                    plugin_id: manifest.id.clone(),
+                    source,
+                })?;
 
         Ok(Self {
             manifest,
             plugin_dir: plugin_dir.to_path_buf(),
             lua,
             budget,
+            hooks,
+            defaults_key,
+            cached_ctx: None,
             workspace_states: BTreeMap::new(),
             pending_snapshots: BTreeMap::new(),
         })
@@ -192,30 +233,31 @@ impl LuauLayoutPlugin {
     /// # Errors
     /// Returns [`LuauError`] if execution fails, times out, or returns malformed pose data.
     pub fn compute_poses(&mut self, input: &LayoutInput) -> Result<LayoutOutput, LuauError> {
-        let plugin_id = self.manifest.id.clone();
-        let defaults = self.manifest.defaults.clone();
+        let plugin_id = self.manifest.id.as_str();
         let workspace = input.workspace.max(1);
         let budget = self.budget;
 
         let lua = &self.lua;
+        let hooks = &self.hooks;
+        let defaults_key = &self.defaults_key;
+        let cached_ctx = &mut self.cached_ctx;
         let workspace_states = &mut self.workspace_states;
         let pending_snapshots = &mut self.pending_snapshots;
 
-        run_with_budget(lua, &plugin_id, budget, || {
-            let module: Table = lua.named_registry_value(MODULE_KEY)?;
-            let compute: Function = module.get("compute")?;
-            let ctx = build_layout_ctx(lua, input, &defaults)?;
+        run_with_budget(lua, plugin_id, budget, || {
+            let compute: Function = lua.registry_value(&hooks.compute)?;
+            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_ctx)?;
             let state_val = ensure_workspace_state(
                 lua,
-                &plugin_id,
-                &module,
+                plugin_id,
+                hooks,
                 workspace,
                 &ctx,
                 workspace_states,
                 pending_snapshots,
             )?;
             let raw_poses: Table = compute.call((ctx, state_val))?;
-            parse_layout_output(&plugin_id, &raw_poses, input)
+            parse_layout_output(plugin_id, &raw_poses, input)
         })
     }
 
@@ -231,8 +273,11 @@ impl LuauLayoutPlugin {
         event: &LayoutEvent,
         input: &LayoutInput,
     ) -> Result<LayoutEffects, LuauError> {
-        let plugin_id = self.manifest.id.clone();
-        let defaults = self.manifest.defaults.clone();
+        let Some(on_event_key) = self.hooks.on_event.as_ref() else {
+            return Ok(LayoutEffects::default());
+        };
+
+        let plugin_id = self.manifest.id.as_str();
         let workspace = workspace.max(1);
         let budget = match event {
             LayoutEvent::DragUpdate { .. } | LayoutEvent::GestureSwipe { .. } => {
@@ -242,19 +287,19 @@ impl LuauLayoutPlugin {
         };
 
         let lua = &self.lua;
+        let hooks = &self.hooks;
+        let defaults_key = &self.defaults_key;
+        let cached_ctx = &mut self.cached_ctx;
         let workspace_states = &mut self.workspace_states;
         let pending_snapshots = &mut self.pending_snapshots;
 
-        run_with_budget(lua, &plugin_id, budget, || {
-            let module: Table = lua.named_registry_value(MODULE_KEY)?;
-            let Some(on_event) = module.get::<Option<Function>>("on_event")? else {
-                return Ok(LayoutEffects::default());
-            };
-            let ctx = build_layout_ctx(lua, input, &defaults)?;
+        run_with_budget(lua, plugin_id, budget, || {
+            let on_event: Function = lua.registry_value(on_event_key)?;
+            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_ctx)?;
             let state_val = ensure_workspace_state(
                 lua,
-                &plugin_id,
-                &module,
+                plugin_id,
+                hooks,
                 workspace,
                 &ctx,
                 workspace_states,
@@ -269,7 +314,7 @@ impl LuauLayoutPlugin {
             if !matches!(next_state, Value::Nil) {
                 store_workspace_state(lua, workspace, next_state, workspace_states)?;
             }
-            parse_layout_effects(&plugin_id, effects_val)
+            parse_layout_effects(plugin_id, effects_val)
         })
     }
 
@@ -284,31 +329,34 @@ impl LuauLayoutPlugin {
         args: &BTreeMap<String, LayoutValue>,
         input: &LayoutInput,
     ) -> Result<LayoutEffects, LuauError> {
-        let plugin_id = self.manifest.id.clone();
-        let defaults = self.manifest.defaults.clone();
+        let Some(on_command_key) = self.hooks.on_command.as_ref() else {
+            return Ok(LayoutEffects::default());
+        };
+
+        let plugin_id = self.manifest.id.as_str();
         let workspace = workspace.max(1);
         let budget = self.budget;
 
         let lua = &self.lua;
+        let hooks = &self.hooks;
+        let defaults_key = &self.defaults_key;
+        let cached_ctx = &mut self.cached_ctx;
         let workspace_states = &mut self.workspace_states;
         let pending_snapshots = &mut self.pending_snapshots;
 
-        run_with_budget(lua, &plugin_id, budget, || {
-            let module: Table = lua.named_registry_value(MODULE_KEY)?;
-            let Some(on_command) = module.get::<Option<Function>>("on_command")? else {
-                return Ok(LayoutEffects::default());
-            };
-            let ctx = build_layout_ctx(lua, input, &defaults)?;
+        run_with_budget(lua, plugin_id, budget, || {
+            let on_command: Function = lua.registry_value(on_command_key)?;
+            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_ctx)?;
             let state_val = ensure_workspace_state(
                 lua,
-                &plugin_id,
-                &module,
+                plugin_id,
+                hooks,
                 workspace,
                 &ctx,
                 workspace_states,
                 pending_snapshots,
             )?;
-            let args_tbl = lua.create_table()?;
+            let args_tbl = lua.create_table_with_capacity(0, args.len())?;
             for (k, v) in args {
                 args_tbl.set(k.as_str(), layout_value_to_lua(lua, v)?)?;
             }
@@ -320,7 +368,7 @@ impl LuauLayoutPlugin {
             if !matches!(next_state, Value::Nil) {
                 store_workspace_state(lua, workspace, next_state, workspace_states)?;
             }
-            parse_layout_effects(&plugin_id, effects_val)
+            parse_layout_effects(plugin_id, effects_val)
         })
     }
 
@@ -334,25 +382,28 @@ impl LuauLayoutPlugin {
         workspace: u32,
         input: &LayoutInput,
     ) -> Result<Option<Vec<WindowId>>, LuauError> {
-        let plugin_id = self.manifest.id.clone();
-        let defaults = self.manifest.defaults.clone();
+        let Some(overview_order_key) = self.hooks.overview_order.as_ref() else {
+            return Ok(None);
+        };
+
+        let plugin_id = self.manifest.id.as_str();
         let workspace = workspace.max(1);
         let budget = self.budget;
 
         let lua = &self.lua;
+        let hooks = &self.hooks;
+        let defaults_key = &self.defaults_key;
+        let cached_ctx = &mut self.cached_ctx;
         let workspace_states = &mut self.workspace_states;
         let pending_snapshots = &mut self.pending_snapshots;
 
-        run_with_budget(lua, &plugin_id, budget, || {
-            let module: Table = lua.named_registry_value(MODULE_KEY)?;
-            let Some(hook) = module.get::<Option<Function>>("overview_order")? else {
-                return Ok(None);
-            };
-            let ctx = build_layout_ctx(lua, input, &defaults)?;
+        run_with_budget(lua, plugin_id, budget, || {
+            let hook: Function = lua.registry_value(overview_order_key)?;
+            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_ctx)?;
             let state_val = ensure_workspace_state(
                 lua,
-                &plugin_id,
-                &module,
+                plugin_id,
+                hooks,
                 workspace,
                 &ctx,
                 workspace_states,
@@ -382,6 +433,12 @@ impl LuauLayoutPlugin {
             let _ = self.lua.remove_registry_value(key);
         }
         self.pending_snapshots.remove(&workspace);
+        if self.cached_ctx.as_ref().is_some_and(|(cached_input, _)| {
+            cached_input.workspace == workspace || cached_input.workspace.max(1) == workspace
+        }) && let Some((_, old_key)) = self.cached_ctx.take()
+        {
+            let _ = self.lua.remove_registry_value(old_key);
+        }
     }
 }
 
@@ -665,23 +722,22 @@ impl LayoutPluginRegistry {
         }
     }
 
-    fn resolve_target_id<'a>(&'a mut self, input: &'a LayoutInput) -> &'a str {
+    fn sync_active_id(&mut self, input: &LayoutInput) {
         if !input.layout_id.is_empty() && input.layout_id != self.active_id {
-            self.active_id = input.layout_id.clone();
+            self.active_id.clone_from(&input.layout_id);
         }
-        &self.active_id
     }
 }
 
 impl LayoutEngine for LayoutPluginRegistry {
     fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
-        let target_id = self.resolve_target_id(input).to_owned();
-        if let Some(plugin) = self.loaded.get_mut(&target_id) {
+        self.sync_active_id(input);
+        if let Some(plugin) = self.loaded.get_mut(&self.active_id) {
             match plugin.compute_poses(input) {
                 Ok(poses) => return Ok(poses),
                 Err(err) => {
                     warn!(
-                        plugin_id = %target_id,
+                        plugin_id = %self.active_id,
                         error = %err,
                         "Luau layout plugin runtime error; falling back to built-in master layout"
                     );
@@ -697,13 +753,13 @@ impl LayoutEngine for LayoutPluginRegistry {
         event: &LayoutEvent,
         input: &LayoutInput,
     ) -> Result<LayoutEffects, String> {
-        let target_id = self.resolve_target_id(input).to_owned();
-        if let Some(plugin) = self.loaded.get_mut(&target_id) {
+        self.sync_active_id(input);
+        if let Some(plugin) = self.loaded.get_mut(&self.active_id) {
             match plugin.handle_event(workspace, event, input) {
                 Ok(fx) => return Ok(fx),
                 Err(err) => {
                     warn!(
-                        plugin_id = %target_id,
+                        plugin_id = %self.active_id,
                         workspace,
                         error = %err,
                         "Luau layout plugin on_event runtime error"
@@ -721,13 +777,13 @@ impl LayoutEngine for LayoutPluginRegistry {
         args: &BTreeMap<String, LayoutValue>,
         input: &LayoutInput,
     ) -> Result<LayoutEffects, String> {
-        let target_id = self.resolve_target_id(input).to_owned();
-        if let Some(plugin) = self.loaded.get_mut(&target_id) {
+        self.sync_active_id(input);
+        if let Some(plugin) = self.loaded.get_mut(&self.active_id) {
             match plugin.handle_command(workspace, command, args, input) {
                 Ok(fx) => return Ok(fx),
                 Err(err) => {
                     warn!(
-                        plugin_id = %target_id,
+                        plugin_id = %self.active_id,
                         workspace,
                         command,
                         error = %err,
@@ -740,9 +796,9 @@ impl LayoutEngine for LayoutPluginRegistry {
     }
 
     fn overview_order(&mut self, workspace: u32, input: &LayoutInput) -> Option<Vec<WindowId>> {
-        let target_id = self.resolve_target_id(input).to_owned();
+        self.sync_active_id(input);
         self.loaded
-            .get_mut(&target_id)
+            .get_mut(&self.active_id)
             .and_then(|plugin| plugin.overview_order(workspace, input))
     }
 
@@ -756,10 +812,34 @@ impl LayoutEngine for LayoutPluginRegistry {
     }
 }
 
+fn resolve_optional_hook(
+    lua: &Lua,
+    module: &Table,
+    plugin_id: &str,
+    hook_name: &str,
+) -> Result<Option<RegistryKey>, LuauError> {
+    let maybe_fn: Option<Function> =
+        module.get(hook_name).map_err(|source| LuauError::Runtime {
+            plugin_id: plugin_id.to_owned(),
+            source,
+        })?;
+    match maybe_fn {
+        Some(func) => {
+            lua.create_registry_value(func)
+                .map(Some)
+                .map_err(|source| LuauError::Runtime {
+                    plugin_id: plugin_id.to_owned(),
+                    source,
+                })
+        }
+        None => Ok(None),
+    }
+}
+
 fn ensure_workspace_state(
     lua: &Lua,
     plugin_id: &str,
-    module: &Table,
+    hooks: &LayoutHooks,
     workspace: u32,
     ctx: &Table,
     workspace_states: &mut BTreeMap<u32, RegistryKey>,
@@ -771,7 +851,8 @@ fn ensure_workspace_state(
 
     if let Some(saved_json) = pending_snapshots.remove(&workspace) {
         let saved_val = lua.to_value(&saved_json)?;
-        let restored = if let Some(migrate) = module.get::<Option<Function>>("migrate_workspace")? {
+        let restored = if let Some(migrate_key) = hooks.migrate_workspace.as_ref() {
+            let migrate: Function = lua.registry_value(migrate_key)?;
             match migrate.call::<Value>((saved_val, ctx.clone())) {
                 Ok(v) if !matches!(v, Value::Nil) => Some(v),
                 Ok(_) => None,
@@ -795,7 +876,8 @@ fn ensure_workspace_state(
         }
     }
 
-    if let Some(init_ws) = module.get::<Option<Function>>("init_workspace")? {
+    if let Some(init_key) = hooks.init_workspace.as_ref() {
+        let init_ws: Function = lua.registry_value(init_key)?;
         let initial: Value = init_ws.call(ctx.clone())?;
         if !matches!(initial, Value::Nil) {
             store_workspace_state(lua, workspace, initial.clone(), workspace_states)?;
@@ -957,23 +1039,59 @@ fn user_layouts_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/kylver/layouts"))
 }
 
-fn build_layout_ctx(
+fn build_defaults_table(
     lua: &Lua,
-    input: &LayoutInput,
     defaults: &BTreeMap<String, DefaultValue>,
 ) -> mlua::Result<Table> {
-    let ctx = lua.create_table()?;
+    let defaults_tbl = lua.create_table_with_capacity(0, defaults.len())?;
+    for (k, v) in defaults {
+        match v {
+            DefaultValue::Bool(b) => defaults_tbl.set(k.as_str(), *b)?,
+            DefaultValue::Int(i) => defaults_tbl.set(k.as_str(), *i)?,
+            DefaultValue::Float(f) => defaults_tbl.set(k.as_str(), *f)?,
+            DefaultValue::String(s) => defaults_tbl.set(k.as_str(), s.as_str())?,
+        }
+    }
+    defaults_tbl.set_readonly(true);
+    Ok(defaults_tbl)
+}
+
+fn get_or_build_layout_ctx(
+    lua: &Lua,
+    input: &LayoutInput,
+    defaults_key: &RegistryKey,
+    cached_ctx: &mut Option<(LayoutInput, RegistryKey)>,
+) -> mlua::Result<Table> {
+    if let Some((cached_input, key)) = cached_ctx.as_ref()
+        && cached_input == input
+    {
+        return lua.registry_value::<Table>(key);
+    }
+
+    let defaults_tbl: Table = lua.registry_value(defaults_key)?;
+    let ctx = build_layout_ctx(lua, input, defaults_tbl)?;
+    let key = lua.create_registry_value(ctx.clone())?;
+    if let Some((_, old_key)) = cached_ctx.replace((input.clone(), key)) {
+        let _ = lua.remove_registry_value(old_key);
+    }
+    Ok(ctx)
+}
+
+fn build_layout_ctx(lua: &Lua, input: &LayoutInput, defaults_tbl: Table) -> mlua::Result<Table> {
+    let ctx = lua.create_table_with_capacity(0, 7)?;
     ctx.set("workspace", input.workspace.max(1))?;
 
-    let output = lua.create_table()?;
+    let output = lua.create_table_with_capacity(0, 2)?;
     output.set("width", input.output_size.width)?;
     output.set("height", input.output_size.height)?;
+    output.set_readonly(true);
     ctx.set("output", output)?;
 
-    let gaps = lua.create_table()?;
+    let gaps = lua.create_table_with_capacity(0, 3)?;
     gaps.set("outer", input.outer_gap)?;
     gaps.set("inner", input.inner_gap)?;
     gaps.set("top_inset", input.top_inset)?;
+    gaps.set_readonly(true);
     ctx.set("gaps", gaps)?;
 
     ctx.set("master_ratio", f64::from(input.master_ratio))?;
@@ -984,7 +1102,7 @@ fn build_layout_ctx(
 
     let windows = lua.create_table_with_capacity(input.windows.len(), 0)?;
     for (idx, win) in input.windows.iter().enumerate() {
-        let entry = lua.create_table()?;
+        let entry = lua.create_table_with_capacity(0, 9)?;
         entry.set("id", win.id.0)?;
         entry.set("order", idx + 1)?; // 1-based for idiomatic Luau
         entry.set("focused", win.focused)?;
@@ -994,25 +1112,20 @@ fn build_layout_ctx(
         entry.set("floating", win.floating)?;
         entry.set("fullscreen", win.fullscreen)?;
 
-        let committed = lua.create_table()?;
+        let committed = lua.create_table_with_capacity(0, 2)?;
         committed.set("width", win.committed_size.width)?;
         committed.set("height", win.committed_size.height)?;
+        committed.set_readonly(true);
         entry.set("committed", committed)?;
 
+        entry.set_readonly(true);
         windows.set(idx + 1, entry)?;
     }
+    windows.set_readonly(true);
     ctx.set("windows", windows)?;
 
-    let defaults_tbl = lua.create_table()?;
-    for (k, v) in defaults {
-        match v {
-            DefaultValue::Bool(b) => defaults_tbl.set(k.as_str(), *b)?,
-            DefaultValue::Int(i) => defaults_tbl.set(k.as_str(), *i)?,
-            DefaultValue::Float(f) => defaults_tbl.set(k.as_str(), *f)?,
-            DefaultValue::String(s) => defaults_tbl.set(k.as_str(), s.as_str())?,
-        }
-    }
     ctx.set("defaults", defaults_tbl)?;
+    ctx.set_readonly(true);
 
     Ok(ctx)
 }
@@ -1374,4 +1487,549 @@ fn read_opt_f32(table: &Table, key: &str, default: f32) -> mlua::Result<f32> {
         return Ok(default);
     }
     Ok(val as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use kylver_core::{Direction, LayoutEvent, LayoutInput, LayoutWindow, Size};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn write_inline_plugin(
+        dir: &Path,
+        id: &str,
+        defaults_toml: &str,
+        script: &str,
+    ) -> LuauLayoutPlugin {
+        std::fs::create_dir_all(dir).expect("create plugin dir");
+        let manifest = format!(
+            "id = \"{id}\"\nname = \"Test\"\nkind = \"layout\"\nentry = \"layout.luau\"\n{defaults_toml}\n"
+        );
+        std::fs::write(dir.join("manifest.toml"), manifest).expect("write manifest");
+        std::fs::write(dir.join("layout.luau"), script).expect("write layout.luau");
+        LuauLayoutPlugin::load_dir(dir).expect("load inline layout plugin")
+    }
+
+    fn base_input() -> LayoutInput {
+        LayoutInput {
+            workspace: 1,
+            layout_id: "test.cache".to_owned(),
+            output_size: Size::new(1920, 1080),
+            top_inset: 32,
+            outer_gap: 12,
+            inner_gap: 8,
+            master_ratio: 0.55,
+            focused: Some(WindowId(1)),
+            windows: vec![
+                LayoutWindow {
+                    id: WindowId(1),
+                    order: 0,
+                    focused: true,
+                    weight: 1.0,
+                    committed_size: Size::new(800, 600),
+                    app_id: "foot".to_owned(),
+                    title: "terminal".to_owned(),
+                    floating: false,
+                    fullscreen: false,
+                },
+                LayoutWindow {
+                    id: WindowId(2),
+                    order: 1,
+                    focused: false,
+                    weight: 1.5,
+                    committed_size: Size::new(900, 700),
+                    app_id: "firefox".to_owned(),
+                    title: "browser".to_owned(),
+                    floating: false,
+                    fullscreen: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn ctx_and_defaults_are_cached_by_reference_across_hooks_and_evicted_on_drop_workspace() {
+        let tmp = TempDir::new().expect("tempdir");
+        let script = r#"
+local prev_ctx = nil
+local prev_defaults = nil
+local M = {}
+
+local function record(ctx)
+    local same_ctx = (ctx == prev_ctx)
+    local same_defaults = (ctx.defaults == prev_defaults)
+    prev_ctx = ctx
+    prev_defaults = ctx.defaults
+    return same_ctx, same_defaults
+end
+
+function M.init_workspace(ctx)
+    local same_ctx, same_defaults = record(ctx)
+    return {
+        init_same_ctx = same_ctx,
+        init_same_defaults = same_defaults,
+        last_same_ctx = false,
+        last_same_defaults = false,
+        event_hits = 0,
+        command_hits = 0,
+        overview_hits = 0,
+        compute_hits = 0,
+        defaults_hits = 0,
+    }
+end
+
+function M.on_event(state, _event, ctx)
+    local same_ctx, same_defaults = record(ctx)
+    state.last_same_ctx = same_ctx
+    state.last_same_defaults = same_defaults
+    if same_ctx then state.event_hits += 1 end
+    if same_defaults then state.defaults_hits += 1 end
+    return state, { handled = true }
+end
+
+function M.on_command(state, _command, _args, ctx)
+    local same_ctx, same_defaults = record(ctx)
+    state.last_same_ctx = same_ctx
+    state.last_same_defaults = same_defaults
+    if same_ctx then state.command_hits += 1 end
+    if same_defaults then state.defaults_hits += 1 end
+    return state, { handled = true }
+end
+
+function M.overview_order(state, ctx)
+    local same_ctx, same_defaults = record(ctx)
+    state.last_same_ctx = same_ctx
+    state.last_same_defaults = same_defaults
+    if same_ctx then state.overview_hits += 1 end
+    if same_defaults then state.defaults_hits += 1 end
+    local ids = {}
+    for i = 1, #ctx.windows do
+        ids[i] = ctx.windows[i].id
+    end
+    return ids
+end
+
+function M.compute(ctx, state)
+    local same_ctx, same_defaults = record(ctx)
+    state.last_same_ctx = same_ctx
+    state.last_same_defaults = same_defaults
+    if same_ctx then state.compute_hits += 1 end
+    if same_defaults then state.defaults_hits += 1 end
+    local out = {}
+    for i, w in ipairs(ctx.windows) do
+        out[w.id] = {
+            rect = {
+                x = if same_ctx then 1 else 0,
+                y = if same_defaults then 1 else 0,
+                width = 400 + i * 10,
+                height = 300 + ctx.defaults.extra_height,
+            },
+            z_index = state.compute_hits * 100 + state.event_hits * 10 + state.command_hits + state.overview_hits,
+        }
+    end
+    return out
+end
+
+return M
+"#;
+        let mut plugin = write_inline_plugin(
+            &tmp.path().join("cache_ref"),
+            "test.cache",
+            "[defaults]\nextra_height = 42\nlabel = \"scroll\"",
+            script,
+        );
+        let input = base_input();
+
+        // 1. handle_event builds ctx once (init_workspace runs first on the same ctx, then on_event).
+        let fx = plugin
+            .handle_event(
+                1,
+                &LayoutEvent::FocusDirection {
+                    dir: Direction::Right,
+                },
+                &input,
+            )
+            .expect("handle_event");
+        assert!(fx.handled);
+
+        // 2. Immediate compute_poses with identical LayoutInput must reuse the exact ctx reference.
+        let poses_1 = plugin.compute_poses(&input).expect("compute 1");
+        assert_eq!(
+            poses_1[&WindowId(1)].rect.x,
+            1.0,
+            "compute 1 must hit ctx cache"
+        );
+        assert_eq!(poses_1[&WindowId(1)].rect.y, 1.0, "defaults must be reused");
+        assert_eq!(poses_1[&WindowId(1)].rect.height, 342.0);
+
+        // 3. Repeated compute_poses with identical input produces identical poses and hits cache.
+        let poses_2 = plugin.compute_poses(&input).expect("compute 2");
+        assert_eq!(poses_2[&WindowId(1)].rect, poses_1[&WindowId(1)].rect);
+        assert_eq!(poses_2[&WindowId(2)].rect, poses_1[&WindowId(2)].rect);
+
+        // 4. on_command and overview_order with identical input also reuse the exact cached ctx.
+        let cmd_fx = plugin
+            .handle_command(1, "noop", &BTreeMap::new(), &input)
+            .expect("handle_command");
+        assert!(cmd_fx.handled);
+        let order = plugin
+            .query_overview_order(1, &input)
+            .expect("query_overview_order");
+        assert_eq!(order, Some(vec![WindowId(1), WindowId(2)]));
+
+        let poses_3 = plugin.compute_poses(&input).expect("compute 3");
+        // compute_hits = 3, event_hits = 1 (same ctx as init_workspace), command_hits = 1, overview_hits = 1
+        assert_eq!(poses_3[&WindowId(1)].z_index, 3 * 100 + 10 + 1 + 1);
+
+        // 5. Dropping an unrelated workspace must NOT evict workspace 1's cached ctx.
+        plugin.drop_workspace(2);
+        let poses_after_other_drop = plugin
+            .compute_poses(&input)
+            .expect("compute after ws2 drop");
+        assert_eq!(
+            poses_after_other_drop[&WindowId(1)].rect.x,
+            1.0,
+            "dropping workspace 2 must keep workspace 1 cached ctx"
+        );
+
+        // 6. Dropping workspace 1 evicts its cached ctx, while defaults stays cached by reference.
+        plugin.drop_workspace(1);
+        assert!(plugin.cached_ctx.is_none());
+        let poses_after_ws1_drop = plugin
+            .compute_poses(&input)
+            .expect("compute after ws1 drop");
+        // Note: init_workspace runs on the newly built ctx (setting prev_ctx), then compute runs on
+        // that same newly built ctx, so check init_same_ctx == false via workspace snapshot!
+        let snaps = plugin.export_workspace_snapshots();
+        let ws1_state = snaps.get(&1).expect("ws1 state snapshot");
+        assert_eq!(
+            ws1_state
+                .get("init_same_ctx")
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "dropping workspace 1 must rebuild a fresh ctx table"
+        );
+        assert_eq!(
+            ws1_state
+                .get("init_same_defaults")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "defaults table must remain the exact same cached reference across ctx rebuilds"
+        );
+        assert_eq!(poses_after_ws1_drop[&WindowId(1)].rect.height, 342.0);
+    }
+
+    #[test]
+    fn ctx_cache_invalidates_on_any_layout_input_change() {
+        let tmp = TempDir::new().expect("tempdir");
+        let script = r#"
+local prev_ctx = nil
+local prev_defaults = nil
+local M = {}
+
+function M.compute(ctx)
+    local same_ctx = (ctx == prev_ctx)
+    local same_defaults = (ctx.defaults == prev_defaults)
+    prev_ctx = ctx
+    prev_defaults = ctx.defaults
+
+    local w1 = ctx.windows[1]
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = {
+            rect = {
+                x = if same_ctx then 1 else 0,
+                y = if same_defaults then 1 else 0,
+                width = ctx.output.width,
+                height = w1.committed.height,
+            },
+            z_index = #ctx.windows * 1000
+                + ctx.workspace * 100
+                + ctx.gaps.outer
+                + ctx.gaps.inner
+                + ctx.gaps.top_inset
+                + #w1.title
+                + #w1.app_id
+                + (if w1.focused then 1 else 0)
+                + (if w1.floating then 2 else 0)
+                + (if w1.fullscreen then 4 else 0)
+                + (ctx.focused_id or 0),
+            scale = math.clamp(ctx.master_ratio + w1.weight * 0.1, 0.05, 4.0),
+        }
+    end
+    return out
+end
+
+return M
+"#;
+        let mut plugin = write_inline_plugin(
+            &tmp.path().join("cache_invalidation"),
+            "test.invalidate",
+            "[defaults]\nalpha = 1",
+            script,
+        );
+
+        let mut input = base_input();
+        let initial = plugin.compute_poses(&input).expect("initial compute");
+        assert_eq!(initial[&WindowId(1)].rect.x, 0.0, "first call builds ctx");
+        assert_eq!(
+            initial[&WindowId(1)].rect.y,
+            0.0,
+            "first call records defaults"
+        );
+
+        // Immediate repeat hits cache.
+        let hit = plugin.compute_poses(&input).expect("repeat compute");
+        assert_eq!(hit[&WindowId(1)].rect.x, 1.0);
+        assert_eq!(hit[&WindowId(1)].rect.y, 1.0);
+
+        type InputMutation = (&'static str, fn(&mut LayoutInput));
+        let mutations: [InputMutation; 15] = [
+            ("workspace", |i| i.workspace = 2),
+            ("output_size", |i| i.output_size = Size::new(2560, 1440)),
+            ("top_inset", |i| i.top_inset = 40),
+            ("outer_gap", |i| i.outer_gap = 24),
+            ("inner_gap", |i| i.inner_gap = 16),
+            ("master_ratio", |i| i.master_ratio = 0.65),
+            ("focused", |i| i.focused = Some(WindowId(2))),
+            ("committed_size", |i| {
+                i.windows[0].committed_size = Size::new(1024, 768);
+            }),
+            ("weight", |i| i.windows[0].weight = 2.0),
+            ("title", |i| {
+                i.windows[0].title = "updated-title".to_owned();
+            }),
+            ("app_id", |i| i.windows[0].app_id = "alacritty".to_owned()),
+            ("win_focused", |i| i.windows[0].focused = false),
+            ("floating", |i| i.windows[0].floating = true),
+            ("fullscreen", |i| i.windows[0].fullscreen = true),
+            ("windows_len", |i| {
+                i.windows.push(LayoutWindow {
+                    id: WindowId(3),
+                    order: 2,
+                    focused: false,
+                    weight: 1.0,
+                    committed_size: Size::new(640, 480),
+                    app_id: "kitty".to_owned(),
+                    title: "extra".to_owned(),
+                    floating: false,
+                    fullscreen: false,
+                });
+            }),
+        ];
+
+        for (label, mutate) in mutations {
+            mutate(&mut input);
+            let fresh = plugin
+                .compute_poses(&input)
+                .expect("compute after mutation");
+            assert_eq!(
+                fresh[&WindowId(1)].rect.x,
+                0.0,
+                "mutating `{label}` must invalidate cached ctx"
+            );
+            assert_eq!(
+                fresh[&WindowId(1)].rect.y,
+                1.0,
+                "mutating `{label}` must keep cached defaults reference"
+            );
+
+            // Next call with the same mutated input must hit the updated cache and match values.
+            let cached = plugin.compute_poses(&input).expect("cached compute");
+            assert_eq!(
+                cached[&WindowId(1)].rect.x,
+                1.0,
+                "repeat after `{label}` must hit cached ctx"
+            );
+            assert_eq!(
+                cached[&WindowId(1)].rect.width,
+                fresh[&WindowId(1)].rect.width
+            );
+            assert_eq!(
+                cached[&WindowId(1)].rect.height,
+                fresh[&WindowId(1)].rect.height
+            );
+            assert_eq!(cached[&WindowId(1)].z_index, fresh[&WindowId(1)].z_index);
+            assert_eq!(cached[&WindowId(1)].scale, fresh[&WindowId(1)].scale);
+        }
+
+        // Verify the plugin observed the final mutated values.
+        let final_poses = plugin.compute_poses(&input).expect("final compute");
+        assert_eq!(final_poses.len(), 3);
+        assert_eq!(final_poses[&WindowId(1)].rect.width, 2560.0);
+        assert_eq!(final_poses[&WindowId(1)].rect.height, 768.0);
+    }
+
+    #[test]
+    fn cached_ctx_and_nested_tables_are_readonly() {
+        let tmp = TempDir::new().expect("tempdir");
+        let script = r#"
+local M = {}
+
+function M.on_command(_state, command, _args, ctx)
+    if command == "ctx" then
+        ctx.master_ratio = 0.99
+    elseif command == "output" then
+        ctx.output.width = 1
+    elseif command == "gaps" then
+        ctx.gaps.inner = 999
+    elseif command == "windows" then
+        ctx.windows[3] = {}
+    elseif command == "window_entry" then
+        ctx.windows[1].weight = 99
+    elseif command == "committed" then
+        ctx.windows[1].committed.width = 1
+    elseif command == "defaults" then
+        ctx.defaults.preset = "mutated"
+    end
+    return nil, { handled = true }
+end
+
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = {
+            rect = {
+                x = ctx.gaps.inner,
+                y = ctx.defaults.value,
+                width = ctx.output.width,
+                height = w.committed.height,
+            },
+        }
+    end
+    return out
+end
+
+return M
+"#;
+        let mut plugin = write_inline_plugin(
+            &tmp.path().join("readonly_ctx"),
+            "test.readonly",
+            "[defaults]\nvalue = 17\npreset = \"orig\"",
+            script,
+        );
+        let input = base_input();
+
+        // Populate cache first.
+        let before = plugin.compute_poses(&input).expect("initial compute");
+        assert_eq!(before[&WindowId(1)].rect.x, 8.0);
+        assert_eq!(before[&WindowId(1)].rect.y, 17.0);
+
+        for target in [
+            "ctx",
+            "output",
+            "gaps",
+            "windows",
+            "window_entry",
+            "committed",
+            "defaults",
+        ] {
+            let err = plugin
+                .handle_command(1, target, &BTreeMap::new(), &input)
+                .expect_err("mutating readonly ctx table must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("readonly"),
+                "expected readonly error when mutating `{target}`, got: {msg}"
+            );
+        }
+
+        // Cached ctx must remain completely uncorrupted.
+        let after = plugin
+            .compute_poses(&input)
+            .expect("compute after failed mutations");
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn stateless_plugin_fast_paths_missing_hooks_without_building_ctx() {
+        let tmp = TempDir::new().expect("tempdir");
+        let script = r#"
+local M = {}
+
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = {
+            rect = { x = 0, y = 0, width = ctx.output.width, height = ctx.output.height },
+        }
+    end
+    return out
+end
+
+return M
+"#;
+        let mut plugin = write_inline_plugin(
+            &tmp.path().join("stateless_fast_path"),
+            "test.stateless",
+            "",
+            script,
+        );
+        assert!(plugin.hooks.on_event.is_none());
+        assert!(plugin.hooks.on_command.is_none());
+        assert!(plugin.hooks.overview_order.is_none());
+        assert!(plugin.hooks.init_workspace.is_none());
+        assert!(plugin.hooks.migrate_workspace.is_none());
+
+        let input = base_input();
+        let ev_fx = plugin
+            .handle_event(
+                1,
+                &LayoutEvent::FocusDirection {
+                    dir: Direction::Left,
+                },
+                &input,
+            )
+            .expect("stateless handle_event");
+        assert_eq!(ev_fx, LayoutEffects::default());
+
+        let cmd_fx = plugin
+            .handle_command(1, "anything", &BTreeMap::new(), &input)
+            .expect("stateless handle_command");
+        assert_eq!(cmd_fx, LayoutEffects::default());
+
+        let order = plugin
+            .query_overview_order(1, &input)
+            .expect("stateless overview_order");
+        assert_eq!(order, None);
+
+        // None of the missing-hook calls should have built or cached a ctx table.
+        assert!(
+            plugin.cached_ctx.is_none(),
+            "missing hooks must short-circuit before building ctx or entering VM"
+        );
+
+        // Bundled stateless layouts also return defaults/None cleanly.
+        for name in ["master", "dwindle", "floating"] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../layouts")
+                .join(name);
+            let mut bundled = LuauLayoutPlugin::load_dir(&dir).expect("load bundled layout");
+            assert_eq!(
+                bundled
+                    .handle_event(1, &LayoutEvent::WorkspaceActivated, &input)
+                    .expect("bundled handle_event"),
+                LayoutEffects::default()
+            );
+            assert_eq!(
+                bundled
+                    .handle_command(1, "noop", &BTreeMap::new(), &input)
+                    .expect("bundled handle_command"),
+                LayoutEffects::default()
+            );
+            assert_eq!(
+                bundled
+                    .query_overview_order(1, &input)
+                    .expect("bundled overview_order"),
+                None
+            );
+            assert!(bundled.cached_ctx.is_none());
+            let poses = bundled.compute_poses(&input).expect("bundled compute");
+            assert_eq!(poses.len(), input.windows.len());
+            assert!(bundled.cached_ctx.is_some());
+        }
+    }
 }
