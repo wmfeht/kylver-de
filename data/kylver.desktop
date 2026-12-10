@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Kylver
+Comment=Kylver Wayland Desktop Environment
+Exec=/usr/bin/kylver
+TryExec=/usr/bin/kylver
+Type=Application
+DesktopNames=kylver

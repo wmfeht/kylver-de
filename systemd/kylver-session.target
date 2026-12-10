@@ -1,0 +1,6 @@
+[Unit]
+Description=Kylver Wayland Desktop Session
+Documentation=https://github.com/wmfeht/kylver-de
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target kylver.service kylver-shell.service
+After=graphical-session-pre.target

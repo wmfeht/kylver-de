@@ -3,6 +3,7 @@
 //! server (`kylver-protocol`), and the single-pass Vulkan/`wgpu` pipeline (`kylver-gpu`).
 
 pub mod backend;
+pub mod dbus;
 pub mod focus;
 pub mod ipc;
 pub mod shell_protocol;
@@ -104,6 +105,21 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         BackendKind::Drm => backend::drm::run(config),
         BackendKind::Nested => backend::nested::run(config),
         BackendKind::Headless => backend::headless::run(config),
+    }
+}
+
+pub(crate) struct SdNotifyGuard;
+
+impl SdNotifyGuard {
+    pub(crate) fn notify_ready(status: &str) -> Self {
+        kylver_protocol::ipc::sd_notify_ready(status);
+        Self
+    }
+}
+
+impl Drop for SdNotifyGuard {
+    fn drop(&mut self) {
+        kylver_protocol::ipc::sd_notify_stopping();
     }
 }
 

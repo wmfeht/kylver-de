@@ -25,8 +25,9 @@ use smithay::{
 use tracing::{info, warn};
 
 use crate::{
-    CompositorConfig,
+    CompositorConfig, SdNotifyGuard,
     backend::render::{BG_COLOR, SceneRenderState, build_scene_elements, sync_memfd_panels},
+    dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
     shell_protocol::spawn_trusted_shell,
     state::{ClientState, KylverState},
@@ -123,6 +124,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
     };
 
+    let mut dbus_bridge = DbusBridge::try_start(&state);
+
     if let Some(path) = config.ready_file.as_deref() {
         write_ready_file(path, &socket_name)?;
     }
@@ -154,6 +157,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         "kylver nested dev compositor started (Mod+Return: terminal, Mod+W: close, Mod+Arrows/Mod+Shift+HJKL: resize, Mod+LeftDrag: move/swap, Mod+RightDrag: resize, Mod+F: float, Mod+Tab: focus, Mod+Shift+E: quit)"
     );
     crate::spawn_initial_command(&config.spawn_command, &socket_name);
+    let _sd_notify = SdNotifyGuard::notify_ready(&format!(
+        "kylver nested compositor listening on {socket_name}"
+    ));
 
     let mut clients = Vec::new();
     let mut scene = SceneRenderState::new();
@@ -207,6 +213,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         if let Some(ref mut srv) = ipc_server
             && srv.poll(&mut state)
         {
+            needs_redraw = true;
+        }
+
+        if dbus_bridge.poll(&mut state) {
             needs_redraw = true;
         }
 
