@@ -69,7 +69,7 @@ impl Rgba {
         let Some(hex) = trimmed.strip_prefix('#') else {
             return Err(TokenError::InvalidHexColor(raw.to_owned()));
         };
-        if !hex.is_ascii() {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(TokenError::InvalidHexColor(raw.to_owned()));
         }
 

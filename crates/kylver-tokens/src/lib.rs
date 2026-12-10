@@ -84,6 +84,8 @@ mod tests {
             "#123456789",
             "#gggggg",
             "#12345z",
+            "#+a+b+c",
+            "#+1+2+3+4",
             "#🔥12345",
         ] {
             let err = Rgba::from_hex(invalid).expect_err("malformed hex must fail");
@@ -274,6 +276,11 @@ animations_enabled = false
             ("roundness = 2.0", 2.0),
             ("roundness = 3.5", 2.0),
             ("roundness = -0.5", 0.0),
+            ("roundness = nan", 1.0),
+            ("roundness = inf", 1.0),
+            ("roundness = -inf", 1.0),
+            ("roundness = 1e300", 2.0),
+            ("roundness = -1e300", 0.0),
             ("roundness = 0", 0.0),
             ("roundness = 1", 1.0),
             ("roundness = 2", 2.0),
@@ -340,6 +347,19 @@ animations_enabled = false
         assert_eq!(third.revision, 3);
         assert_eq!(third.tokens.roundness, 0.0);
         assert_eq!(store.revision(), 3);
+
+        // Replacing with a custom (non-bundled) theme name preserves the active_preset invariant.
+        let mut custom = SemanticTokens::dark_default();
+        custom.name = "custom-studio".to_owned();
+        let fourth = store.replace(custom);
+        assert_eq!(fourth.revision, 4);
+        assert_eq!(fourth.tokens.name, "custom-studio");
+        assert_eq!(fourth.active_preset, DEFAULT_PRESET_NAME);
+
+        // Replacing with a recognized bundled preset updates active_preset to its canonical slug.
+        let fifth = store.replace(tokyo_night());
+        assert_eq!(fifth.revision, 5);
+        assert_eq!(fifth.active_preset, "tokyo-night");
     }
 
     #[test]

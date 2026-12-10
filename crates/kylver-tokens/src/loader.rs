@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::color::Rgba;
 use crate::error::TokenError;
 use crate::presets::{DEFAULT_PRESET_NAME, preset_by_name};
-use crate::tokens::{SemanticTokens, clamp_roundness};
+use crate::tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
 
 /// Immutable distribution-level theme override file path.
 pub const SYSTEM_THEME_PATH: &str = "/usr/share/kylver/theme.toml";
@@ -610,7 +610,7 @@ impl ThemeStore {
     pub fn replace(&self, tokens: SemanticTokens) -> Arc<ThemeSnapshot> {
         let normalized = tokens.normalized();
         let active_preset = preset_by_name(&normalized.name)
-            .map_or_else(|| normalized.name.clone(), |preset| preset.name);
+            .map_or_else(|| DEFAULT_PRESET_NAME.to_owned(), |preset| preset.name);
         let mut guard = self
             .snapshot
             .write()
@@ -666,7 +666,8 @@ where
             if !value.is_finite() {
                 return Ok(Some(1.0));
             }
-            Ok(Some(clamp_roundness(value as f32)))
+            let clamped = value.clamp(f64::from(MIN_ROUNDNESS), f64::from(MAX_ROUNDNESS)) as f32;
+            Ok(Some(clamped))
         }
     }
 
