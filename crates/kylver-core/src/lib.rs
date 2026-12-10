@@ -1151,6 +1151,8 @@ pub enum Action {
     },
     /// Explicitly cycle the active workspace's layout to the next registered layout plugin.
     CycleWorkspaceLayout,
+    /// Directly set the active workspace's layout to a registered layout plugin ID.
+    SetWorkspaceLayout(String),
     /// Float a window at an explicit logical rectangle (e.g. X11 dialogs/splashes or Steam popups).
     SetFloatingRect {
         /// Target window ID.
@@ -1386,6 +1388,17 @@ pub fn reduce_with_layout(
         Action::CycleWorkspaceLayout => {
             if state.available_layouts.len() > 1 {
                 cycle_active_workspace_layout(state);
+                layout_dirty = true;
+            }
+        }
+        Action::SetWorkspaceLayout(layout_id) => {
+            if !layout_id.is_empty()
+                && state.available_layouts.iter().any(|id| id == &layout_id)
+                && state.active_layout_id() != layout_id
+            {
+                state
+                    .workspace_layouts
+                    .insert(state.active_workspace, layout_id);
                 layout_dirty = true;
             }
         }
@@ -4108,5 +4121,109 @@ mod tests {
             Some(&mut engine),
         );
         assert!(!state.snap_tiled_springs());
+    }
+
+    #[test]
+    fn set_workspace_layout_switches_directly_without_computing_intermediate_layouts() {
+        struct RecordingLayout {
+            computed_layouts: Vec<String>,
+        }
+
+        impl LayoutEngine for RecordingLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                self.computed_layouts.push(input.layout_id.clone());
+                MasterFallbackLayout.compute(input)
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = RecordingLayout {
+            computed_layouts: Vec::new(),
+        };
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec![
+                    "kylver.master".to_owned(),
+                    "kylver.dwindle".to_owned(),
+                    "kylver.scroll".to_owned(),
+                    "kylver.floating".to_owned(),
+                ],
+                default_layout: "kylver.master".to_owned(),
+            },
+            Some(&mut engine),
+        );
+        let w1 = state.allocate_window_id();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+
+        // Move to `kylver.dwindle` first so switching back to `kylver.master` would have cycled
+        // through `kylver.scroll` and `kylver.floating` under the old CycleWorkspaceLayout loop.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.dwindle".to_owned()),
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_layout_id(), "kylver.dwindle");
+
+        // Direct switch dwindle -> master must invoke compute() exactly once for master only.
+        engine.computed_layouts.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.master".to_owned()),
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_layout_id(), "kylver.master");
+        assert_eq!(engine.computed_layouts, vec!["kylver.master".to_owned()]);
+
+        // Setting the already-active layout is a no-op (0 compute() calls, 0 effects).
+        engine.computed_layouts.clear();
+        let noop_effects = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.master".to_owned()),
+            Some(&mut engine),
+        );
+        assert!(engine.computed_layouts.is_empty());
+        assert!(noop_effects.is_empty());
+        assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // Unknown and empty layout IDs are ignored without changing state or recomputing.
+        let unknown_effects = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.nonexistent".to_owned()),
+            Some(&mut engine),
+        );
+        let empty_effects = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout(String::new()),
+            Some(&mut engine),
+        );
+        assert!(engine.computed_layouts.is_empty());
+        assert!(unknown_effects.is_empty());
+        assert!(empty_effects.is_empty());
+        assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // Per-workspace isolation: changing workspace 2 does not alter workspace 1.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.dwindle".to_owned()),
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        engine.computed_layouts.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.scroll".to_owned()),
+            Some(&mut engine),
+        );
+        assert_eq!(engine.computed_layouts, vec!["kylver.scroll".to_owned()]);
+        assert_eq!(state.workspace_layout_id(2), "kylver.scroll");
+        assert_eq!(state.workspace_layout_id(1), "kylver.dwindle");
+
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        assert_eq!(state.active_layout_id(), "kylver.dwindle");
     }
 }
