@@ -360,17 +360,17 @@ enum ZenithCrossing {
 fn hour_angle_secs_for_zenith(lat_rad: f64, dec_rad: f64, zenith_deg: f64) -> ZenithCrossing {
     let denom = lat_rad.cos() * dec_rad.cos();
     let cos_z = zenith_deg.to_radians().cos();
-    let numer = cos_z - lat_rad.sin() * dec_rad.sin();
+    let numerator = cos_z - lat_rad.sin() * dec_rad.sin();
 
     if denom.abs() < 1e-12 {
-        return if numer <= 0.0 {
+        return if numerator <= 0.0 {
             ZenithCrossing::AlwaysAbove
         } else {
             ZenithCrossing::AlwaysBelow
         };
     }
 
-    let cos_ha = numer / denom;
+    let cos_ha = numerator / denom;
     if cos_ha < -1.0 {
         ZenithCrossing::AlwaysAbove
     } else if cos_ha > 1.0 {

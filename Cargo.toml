@@ -42,7 +42,6 @@ kylver-core = { version = "0.1.0", path = "crates/kylver-core" }
 kylver-luau = { version = "0.1.0", path = "crates/kylver-luau" }
 kylver-kit = { version = "0.1.0", path = "crates/kylver-kit" }
 kylver-gpu = { version = "0.1.0", path = "crates/kylver-gpu" }
-kylver-ssd = { version = "0.1.0", path = "crates/kylver-ssd" }
 kylver-compositor = { version = "0.1.0", path = "crates/kylver-compositor" }
 kylver-services = { version = "0.1.0", path = "crates/kylver-services" }
 kylver-shell-core = { version = "0.1.0", path = "crates/kylver-shell-core" }
@@ -94,10 +93,6 @@ wgpu = { version = "30.0", default-features = false }
 wgpu-hal = { version = "30.0", default-features = false }
 xkbcommon = "0.8"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-
-# Shared workspace dependencies are pre-aligned across Waves 1–7 so parallel workstreams stay in lockstep.
-[workspace.lints.cargo]
-unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
 missing_docs = "warn"

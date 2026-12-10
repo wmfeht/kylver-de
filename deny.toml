@@ -4,8 +4,13 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [advisories]
 ignore = [
-  # Unmaintained advisory (no vulnerability); required transitively by smithay 0.7.0.
+  # Unmaintained advisories (no vulnerability); required by smithay / chrono / zbus dependencies.
   { id = "RUSTSEC-2026-0196", reason = "cgmath 0.18.0 is required transitively by smithay 0.7.0" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant 5.x unmaintained advisory; required transitively by zbus 5" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.x unmaintained advisory; required transitively by zbus 5" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.x unmaintained advisory; required transitively by zbus 5" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.x unmaintained advisory; used by kylver-services clock/tz" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.x unmaintained advisory; used by kylver-services tz" },
 ]
 
 [licenses]
@@ -45,7 +50,7 @@ deny = [
   { crate = "kylver-gpu", wrappers = ["kylver-compositor"] },
   { crate = "kylver-ssd", wrappers = ["kylver-compositor"] },
   { crate = "kylver-compositor", wrappers = ["kylver"] },
-  { crate = "kylver-kit", wrappers = ["kylver-ssd", "kylver-shell-ui", "kylver-compositor"] },
+  { crate = "kylver-kit", wrappers = ["kylver-ssd", "kylver-shell-ui"] },
   { crate = "kylver-services", wrappers = ["kylver-shell-core", "kylver-shell-ui", "kylver-shell"] },
   { crate = "kylver-shell-core", wrappers = ["kylver-shell-ui", "kylver-shell"] },
   { crate = "kylver-shell-ui", wrappers = ["kylver-shell"] },
