@@ -1,6 +1,6 @@
 [package]
 name = "kylver-kit"
-description = "Self-contained Kylver UI kit on rune-kit: semantic token mapping, icons, density, and fonts"
+description = "Self-contained Kylver UI kit on Rune: semantic token mapping, bar chrome, and workspace switcher"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+kylver-core.workspace = true
+kylver-tokens.workspace = true
+rune.workspace = true

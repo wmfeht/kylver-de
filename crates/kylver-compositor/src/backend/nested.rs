@@ -7,14 +7,19 @@
 use std::{collections::HashMap, os::unix::fs::MetadataExt, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use kylver_core::{Size, WindowId};
+use kylver_core::{Action, Size, WindowId};
+use kylver_gpu::RunePanelRenderer;
+use kylver_kit::top_bar::{BAR_HEIGHT, MIN_WORKSPACE_SLOTS, TopBarState};
 use smithay::{
     backend::{
+        allocator::Fourcc,
         egl::EGLDevice,
+        input::{AbsolutePositionEvent, ButtonState, InputEvent, PointerButtonEvent},
         renderer::{
             Color32F, Frame, ImportDma, Renderer,
             element::{
                 Id, Kind,
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::SolidColorRenderElement,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
                 utils::RescaleRenderElement,
@@ -22,13 +27,13 @@ use smithay::{
             gles::GlesRenderer,
             utils::{CommitCounter, draw_render_elements},
         },
-        winit::{self, WinitEvent},
+        winit::{self, WinitEvent, WinitInput},
     },
     reexports::{
         wayland_server::Display,
         winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::WindowAttributes},
     },
-    utils::{Physical, Rectangle, Scale, Transform},
+    utils::{Buffer as BufferCoord, Physical, Rectangle, Scale, Transform},
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::{info, warn};
@@ -84,6 +89,24 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.active_layout.as_deref(),
     )?;
 
+    let bar_height_px = BAR_HEIGHT.round() as i32;
+    state.dispatch(Action::SetTopInset(bar_height_px));
+
+    let mut bar_renderer = RunePanelRenderer::new(
+        TopBarState::default(),
+        kylver_kit::top_bar::view,
+        initial_size.width.max(1) as u32,
+        bar_height_px.max(1) as u32,
+    );
+    let mut bar_buffer = MemoryRenderBuffer::new(
+        Fourcc::Abgr8888,
+        (initial_size.width.max(1), bar_height_px.max(1)),
+        1,
+        Transform::Normal,
+        None,
+    );
+    let mut bar_hovered = false;
+
     // Advertise zwp_linux_dmabuf_v1 (with default DRM render-node feedback when available) so
     // hardware-accelerated Wayland clients (Ghostty, Kitty, Strata, browsers) render cleanly.
     let dmabuf_formats = backend.renderer().dmabuf_formats();
@@ -126,10 +149,52 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         let status = winit.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
                 state.resize_output(Size::new(size.w, size.h));
+                let w = size.w.max(1);
+                bar_renderer.resize(w as u32, bar_height_px.max(1) as u32);
+                bar_buffer.render().resize((w, bar_height_px.max(1)));
             }
-            WinitEvent::Input(input) => {
-                state.handle_input_event(input);
-            }
+            WinitEvent::Input(input) => match input {
+                InputEvent::PointerMotionAbsolute { event } => {
+                    let out_size = state.core.output_size();
+                    let pos = event.position_transformed((out_size.width, out_size.height).into());
+                    if state.core.active_grab().is_none() && pos.y < f64::from(BAR_HEIGHT) {
+                        state.pointer_location = pos;
+                        bar_hovered = true;
+                        bar_renderer.pointer_move(pos.x as f32, pos.y as f32);
+                    } else {
+                        if bar_hovered {
+                            bar_renderer.pointer_leave();
+                            bar_hovered = false;
+                        }
+                        state.handle_input_event::<WinitInput>(InputEvent::PointerMotionAbsolute {
+                            event,
+                        });
+                    }
+                }
+                InputEvent::PointerButton { event } => {
+                    const BTN_LEFT: u32 = 0x110;
+                    if state.core.active_grab().is_none()
+                        && state.pointer_location.y < f64::from(BAR_HEIGHT)
+                    {
+                        if event.button_code() == BTN_LEFT {
+                            let px = state.pointer_location.x as f32;
+                            let py = state.pointer_location.y as f32;
+                            match event.state() {
+                                ButtonState::Pressed => bar_renderer.pointer_down(px, py),
+                                ButtonState::Released => bar_renderer.pointer_up(px, py),
+                            }
+                            if let Some(ws_id) =
+                                bar_renderer.inspect_state(TopBarState::take_workspace_switch)
+                            {
+                                state.dispatch(Action::SwitchWorkspace(ws_id));
+                            }
+                        }
+                    } else {
+                        state.handle_input_event::<WinitInput>(InputEvent::PointerButton { event });
+                    }
+                }
+                other => state.handle_input_event(other),
+            },
             WinitEvent::CloseRequested => {
                 state.should_quit = true;
             }
@@ -158,6 +223,29 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .context("Wayland client dispatch failed")?;
 
         let _animating = state.tick_animations();
+
+        // Sync top bar workspace & layout state into Rune and re-render only when dirty/animating.
+        let workspaces = state.core.workspace_summaries(MIN_WORKSPACE_SLOTS);
+        let active_layout = state.layout_registry.active_id().to_owned();
+        let focused_floating = state
+            .core
+            .focused_window()
+            .and_then(|id| state.core.window(id))
+            .is_some_and(|w| w.floating);
+        bar_renderer
+            .update_state(|s| s.sync_snapshot(workspaces, &active_layout, focused_floating));
+        let bw = bar_renderer.width() as i32;
+        let bh = bar_renderer.height() as i32;
+        if let Some(rgba) = bar_renderer.render_if_needed() {
+            let mut ctx = bar_buffer.render();
+            let _ = ctx.draw(
+                |dst| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                    let len = dst.len().min(rgba.len());
+                    dst[..len].copy_from_slice(&rgba[..len]);
+                    Ok(vec![Rectangle::from_size((bw, bh).into())])
+                },
+            );
+        }
 
         let size = backend.window_size();
         let damage = Rectangle::from_size(size);
@@ -293,6 +381,17 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 per_window.push((border_edges, surfaces));
             }
 
+            let bar_elem = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (0.0, 0.0),
+                &bar_buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            )
+            .map_err(|err| anyhow::anyhow!("failed to prepare top bar render element: {err}"))?;
+
             let mut frame = renderer
                 .render(&mut framebuffer, size, Transform::Flipped180)
                 .map_err(|err| anyhow::anyhow!("failed to start frame: {err}"))?;
@@ -310,6 +409,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 )
                 .map_err(|err| anyhow::anyhow!("failed to draw border: {err}"))?;
             }
+            draw_render_elements::<GlesRenderer, _, _>(
+                &mut frame,
+                1.0,
+                std::slice::from_ref(&bar_elem),
+                &[damage],
+            )
+            .map_err(|err| anyhow::anyhow!("failed to draw Rune top bar: {err}"))?;
             let _ = frame
                 .finish()
                 .map_err(|err| anyhow::anyhow!("failed to finish frame: {err}"))?;

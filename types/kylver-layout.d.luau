@@ -43,6 +43,7 @@ export type LayoutContext = {
 	gaps: {
 		outer: number,
 		inner: number,
+		top_inset: number?,
 	},
 	master_ratio: number,
 	focused_id: number?,

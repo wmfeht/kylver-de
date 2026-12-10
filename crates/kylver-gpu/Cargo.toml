@@ -1,6 +1,6 @@
 [package]
 name = "kylver-gpu"
-description = "Vulkan (ash) + wgpu-hal device bridge, DMA-BUF explicit sync, Rune renderer host, and Direct Scanout"
+description = "Vulkan (ash) + wgpu-hal device bridge, Rune renderer host, and Direct Scanout"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+rune.workspace = true

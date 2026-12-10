@@ -97,3 +97,37 @@ pub(crate) fn spawn_initial_command(cmd: &[String], socket_name: &str) {
         warn!(program, error = %err, "failed to spawn startup command");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kylver_core::{Action, CompositorState, Size, reduce};
+    use kylver_gpu::RunePanelRenderer;
+    use kylver_kit::top_bar::{BAR_HEIGHT, MIN_WORKSPACE_SLOTS, TopBarState, view};
+
+    #[test]
+    fn top_bar_workspace_click_drives_core_workspace_switch() {
+        let mut core = CompositorState::new(Size::new(1000, 600));
+        let _ = reduce(&mut core, Action::SetTopInset(BAR_HEIGHT as i32));
+        let w1 = core.allocate_window_id();
+        let _ = reduce(&mut core, Action::WindowAdded { id: w1 });
+
+        let mut bar = RunePanelRenderer::new(TopBarState::default(), view, 1000, BAR_HEIGHT as u32);
+        let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
+        bar.update_state(|s| s.sync_snapshot(summaries, "kylver.master", false));
+
+        let rgba = bar.render_if_needed().expect("top bar initial render");
+        assert_eq!(rgba.len(), 1000 * (BAR_HEIGHT as usize) * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
+
+        // Clicking workspace 3 switches compositor state to workspace 3 and hides ws-1 window.
+        bar.try_click("bar-ws-3").expect("click workspace 3");
+        let target_ws = bar
+            .inspect_state(TopBarState::take_workspace_switch)
+            .expect("pending workspace switch");
+        assert_eq!(target_ws, 3);
+
+        let _ = reduce(&mut core, Action::SwitchWorkspace(target_ws));
+        assert_eq!(core.active_workspace(), 3);
+        assert!(core.windows_back_to_front().is_empty());
+    }
+}

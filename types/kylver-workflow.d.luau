@@ -23,6 +23,8 @@ export type KylverActions = {
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,
+	switch_workspace: (workspace: number) -> ActionSpec,
+	move_to_workspace: (workspace: number) -> ActionSpec,
 	spawn: (program: string, args: { string }?) -> ActionSpec,
 }
 

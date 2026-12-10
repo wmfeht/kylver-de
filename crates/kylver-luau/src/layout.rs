@@ -333,6 +333,7 @@ fn build_layout_ctx(
     let gaps = lua.create_table()?;
     gaps.set("outer", input.outer_gap)?;
     gaps.set("inner", input.inner_gap)?;
+    gaps.set("top_inset", input.top_inset)?;
     ctx.set("gaps", gaps)?;
 
     ctx.set("master_ratio", f64::from(input.master_ratio))?;

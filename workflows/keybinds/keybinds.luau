@@ -24,6 +24,8 @@ type KylverActions = {
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,
+	switch_workspace: (workspace: number) -> ActionSpec,
+	move_to_workspace: (workspace: number) -> ActionSpec,
 	spawn: (program: string, args: { string }?) -> ActionSpec,
 }
 
@@ -91,6 +93,14 @@ function Keybinds.setup(kylver: KylverApi)
 	kylver.bind("Mod+F", function(_ctx)
 		return { kylver.action.toggle_floating() }
 	end)
+	for ws = 1, 5 do
+		kylver.bind("Mod+" .. tostring(ws), function(_ctx)
+			return { kylver.action.switch_workspace(ws) }
+		end)
+		kylver.bind("Mod+Shift+" .. tostring(ws), function(_ctx)
+			return { kylver.action.move_to_workspace(ws) }
+		end)
+	end
 	kylver.bind("Mod+Shift+E", function(_ctx)
 		return { kylver.action.quit() }
 	end)

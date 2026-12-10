@@ -345,6 +345,16 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (true, "tab") => Some(vec![Action::FocusPrev]),
         (false, "f") => Some(vec![Action::ToggleFocusedFloating]),
         (true, "return") => Some(vec![Action::SwapMaster]),
+        (false, "1") => Some(vec![Action::SwitchWorkspace(1)]),
+        (false, "2") => Some(vec![Action::SwitchWorkspace(2)]),
+        (false, "3") => Some(vec![Action::SwitchWorkspace(3)]),
+        (false, "4") => Some(vec![Action::SwitchWorkspace(4)]),
+        (false, "5") => Some(vec![Action::SwitchWorkspace(5)]),
+        (true, "1") => Some(vec![Action::MoveFocusedToWorkspace(1)]),
+        (true, "2") => Some(vec![Action::MoveFocusedToWorkspace(2)]),
+        (true, "3") => Some(vec![Action::MoveFocusedToWorkspace(3)]),
+        (true, "4") => Some(vec![Action::MoveFocusedToWorkspace(4)]),
+        (true, "5") => Some(vec![Action::MoveFocusedToWorkspace(5)]),
         (true, "e") => Some(vec![Action::Quit]),
         _ => None,
     }
@@ -428,6 +438,24 @@ fn build_kylver_api(
             let tbl = lua_ctx.create_table()?;
             tbl.set("type", "resize_master")?;
             tbl.set("delta", delta)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "switch_workspace",
+        lua.create_function(|lua_ctx, ws: u32| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "switch_workspace")?;
+            tbl.set("workspace", ws)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "move_to_workspace",
+        lua.create_function(|lua_ctx, ws: u32| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "move_to_workspace")?;
+            tbl.set("workspace", ws)?;
             Ok(tbl)
         })?,
     )?;
@@ -530,6 +558,14 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
         "resize_master" => {
             let delta = read_finite_f32(tbl, "delta", 0.0)?;
             Ok(Action::ResizeMaster { delta })
+        }
+        "switch_workspace" => {
+            let ws: u32 = tbl.get("workspace")?;
+            Ok(Action::SwitchWorkspace(ws.max(1)))
+        }
+        "move_to_workspace" => {
+            let ws: u32 = tbl.get("workspace")?;
+            Ok(Action::MoveFocusedToWorkspace(ws.max(1)))
         }
         "spawn" => {
             let program: String = tbl.get("program")?;

@@ -27,7 +27,7 @@ if [[ ${#term_cmd[@]} -gt 0 ]]; then
   echo "    Auto-spawning: ${term_cmd[*]}"
 fi
 echo "    Plugins: layouts/master/layout.luau & workflows/keybinds/keybinds.luau (live hot-reload!)"
-echo "    Shortcuts (Mod = Alt): Mod+Return (terminal) | Mod+W (close) | Mod+Arrows / Mod+Shift+HJKL (resize) | Mod+LeftDrag (move/swap) | Mod+RightDrag (resize) | Mod+F (float) | Mod+Tab (focus) | Mod+Shift+E (quit)"
+echo "    Shortcuts (Mod = Alt): Mod+Return (terminal) | Mod+W (close) | Mod+1..5 (workspaces) | Mod+Arrows / Mod+Shift+HJKL (resize) | Mod+LeftDrag (move/swap) | Mod+RightDrag (resize) | Mod+F (float) | Mod+Shift+E (quit)"
 
 if [[ ${#term_cmd[@]} -gt 0 ]]; then
   exec cargo run -p kylver -- \

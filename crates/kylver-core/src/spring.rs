@@ -274,11 +274,12 @@ impl SpringReconciler {
     /// Returns `true` if any spring remains in motion after this step.
     pub fn reconcile(&mut self, state: &CompositorState, dt_secs: f32) -> bool {
         let clamped_dt = dt_secs.clamp(0.0, 0.05);
-        let live_ids: BTreeSet<WindowId> = state.window_order().iter().copied().collect();
+        let visible_order = state.active_workspace_window_order();
+        let live_ids: BTreeSet<WindowId> = visible_order.iter().copied().collect();
         self.windows.retain(|id, _| live_ids.contains(id));
 
         let mut any_active = false;
-        for &id in state.window_order() {
+        for &id in &visible_order {
             let Some(win) = state.window(id) else {
                 continue;
             };

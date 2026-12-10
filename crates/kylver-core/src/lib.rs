@@ -172,11 +172,24 @@ pub struct LayoutWindow {
     pub committed_size: Size,
 }
 
+/// Summary of a single workspace shown in the top-bar workspace switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceSummary {
+    /// 1-based workspace number.
+    pub id: u32,
+    /// Number of windows currently placed on this workspace.
+    pub window_count: usize,
+    /// Whether this workspace is currently active.
+    pub active: bool,
+}
+
 /// Pure input snapshot provided to a [`LayoutEngine`] (Rust fallback or Luau plugin).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutInput {
     /// Output logical dimensions.
     pub output_size: Size,
+    /// Reserved top inset (e.g. top status bar height in logical pixels).
+    pub top_inset: i32,
     /// Outer margin around the usable workspace area.
     pub outer_gap: i32,
     /// Gap between adjacent tiled windows.
@@ -213,16 +226,23 @@ impl LayoutEngine for MasterFallbackLayout {
             return Ok(poses);
         }
 
+        let top_inset = input.top_inset.max(0);
         let outer = input.outer_gap.max(0);
         let inner = input.inner_gap.max(0);
+        let origin_y = top_inset + outer;
         let usable_w = (input.output_size.width - outer * 2).max(1);
-        let usable_h = (input.output_size.height - outer * 2).max(1);
+        let usable_h = (input.output_size.height - top_inset - outer * 2).max(1);
 
         if count == 1 {
             poses.insert(
                 input.windows[0].id,
                 WindowPose {
-                    rect: Rect::new(outer as f32, outer as f32, usable_w as f32, usable_h as f32),
+                    rect: Rect::new(
+                        outer as f32,
+                        origin_y as f32,
+                        usable_w as f32,
+                        usable_h as f32,
+                    ),
                     z_index: 0,
                     decorations: DecorationStyle::TilingBorder,
                     ..WindowPose::default()
@@ -240,7 +260,12 @@ impl LayoutEngine for MasterFallbackLayout {
         poses.insert(
             input.windows[0].id,
             WindowPose {
-                rect: Rect::new(outer as f32, outer as f32, master_w as f32, usable_h as f32),
+                rect: Rect::new(
+                    outer as f32,
+                    origin_y as f32,
+                    master_w as f32,
+                    usable_h as f32,
+                ),
                 z_index: 0,
                 decorations: DecorationStyle::TilingBorder,
                 ..WindowPose::default()
@@ -258,11 +283,11 @@ impl LayoutEngine for MasterFallbackLayout {
             .sum::<f32>()
             .max(0.1);
 
-        let mut cur_y = outer;
+        let mut cur_y = origin_y;
         for (idx, win) in stack.iter().enumerate() {
             let idx_i32 = i32::try_from(idx).unwrap_or(0);
             let h = if idx + 1 == stack_count {
-                (outer + usable_h - cur_y).max(1)
+                (origin_y + usable_h - cur_y).max(1)
             } else {
                 let frac = win.weight.max(0.1) / total_weight;
                 ((avail_h as f32 * frac).round() as i32).max(1)
@@ -357,6 +382,8 @@ pub enum ActiveGrab {
 pub struct WindowState {
     /// Unique identifier.
     pub id: WindowId,
+    /// 1-based workspace ID owning this window.
+    pub workspace: u32,
     /// Last logical size requested via `xdg_toplevel::configure`.
     pub configured_size: Size,
     /// Last buffer size actually committed by the Wayland client.
@@ -381,9 +408,11 @@ pub struct WindowState {
 #[derive(Debug, Clone)]
 pub struct CompositorState {
     output_size: Size,
+    top_inset: i32,
     outer_gap: i32,
     inner_gap: i32,
     master_ratio: f32,
+    active_workspace: u32,
     next_id: u64,
     order: Vec<WindowId>,
     windows: BTreeMap<WindowId, WindowState>,
@@ -397,9 +426,11 @@ impl CompositorState {
     pub const fn new(output_size: Size) -> Self {
         Self {
             output_size,
+            top_inset: 0,
             outer_gap: 12,
             inner_gap: 10,
             master_ratio: DEFAULT_MASTER_RATIO,
+            active_workspace: 1,
             next_id: 1,
             order: Vec::new(),
             windows: BTreeMap::new(),
@@ -419,6 +450,40 @@ impl CompositorState {
     #[must_use]
     pub const fn output_size(&self) -> Size {
         self.output_size
+    }
+
+    /// Returns the reserved top strut height (e.g. top status bar) in logical pixels.
+    #[must_use]
+    pub const fn top_inset(&self) -> i32 {
+        self.top_inset
+    }
+
+    /// Returns the currently active 1-based workspace ID.
+    #[must_use]
+    pub const fn active_workspace(&self) -> u32 {
+        self.active_workspace
+    }
+
+    /// Returns ordered summaries of workspaces `1..=min_slots` plus any higher occupied/active
+    /// workspaces.
+    #[must_use]
+    pub fn workspace_summaries(&self, min_slots: u32) -> Vec<WorkspaceSummary> {
+        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for id in 1..=min_slots.max(1) {
+            counts.insert(id, 0);
+        }
+        counts.entry(self.active_workspace).or_insert(0);
+        for win in self.windows.values() {
+            *counts.entry(win.workspace).or_insert(0) += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(id, window_count)| WorkspaceSummary {
+                id,
+                window_count,
+                active: id == self.active_workspace,
+            })
+            .collect()
     }
 
     /// Returns the current master split ratio.
@@ -471,20 +536,38 @@ impl CompositorState {
         self.windows.get(&id)
     }
 
-    /// Returns all windows ordered by ascending `z_index` (back-to-front for rendering).
+    /// Returns all windows on the active workspace ordered by ascending `z_index`
+    /// (back-to-front for rendering).
     #[must_use]
     pub fn windows_back_to_front(&self) -> Vec<&WindowState> {
-        let mut list: Vec<&WindowState> = self.windows.values().collect();
+        let mut list: Vec<&WindowState> = self
+            .windows
+            .values()
+            .filter(|w| w.workspace == self.active_workspace)
+            .collect();
         list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
         list
     }
 
-    /// Hit-tests all windows front-to-back against a logical pointer position.
+    /// Returns ordered window IDs belonging to the currently active workspace.
+    #[must_use]
+    pub fn active_workspace_window_order(&self) -> Vec<WindowId> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.windows
+                    .get(id)
+                    .is_some_and(|w| w.workspace == self.active_workspace)
+            })
+            .collect()
+    }
+
+    /// Hit-tests active-workspace windows front-to-back against a logical pointer position.
     #[must_use]
     pub fn window_at(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
-        let mut list: Vec<&WindowState> = self.windows.values().collect();
-        list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
-        for win in list.into_iter().rev() {
+        let mut list = self.windows_back_to_front();
+        for win in list.drain(..).rev() {
             if let Some((lx, ly)) = win.desired_pose.hit_test_local(px, py) {
                 return Some((win.id, lx, ly));
             }
@@ -492,12 +575,13 @@ impl CompositorState {
         None
     }
 
-    /// Builds a [`LayoutInput`] snapshot for all currently tiled windows.
+    /// Builds a [`LayoutInput`] snapshot for all currently tiled windows on the active workspace.
     #[must_use]
     pub fn layout_input(&self) -> LayoutInput {
         let mut windows = Vec::new();
         for &id in &self.order {
             if let Some(win) = self.windows.get(&id)
+                && win.workspace == self.active_workspace
                 && !win.floating
             {
                 let order = windows.len();
@@ -512,6 +596,7 @@ impl CompositorState {
         }
         LayoutInput {
             output_size: self.output_size,
+            top_inset: self.top_inset,
             outer_gap: self.outer_gap,
             inner_gap: self.inner_gap,
             master_ratio: self.master_ratio,
@@ -521,7 +606,10 @@ impl CompositorState {
     }
 
     fn tiled_window_count(&self) -> usize {
-        self.windows.values().filter(|w| !w.floating).count()
+        self.windows
+            .values()
+            .filter(|w| w.workspace == self.active_workspace && !w.floating)
+            .count()
     }
 
     fn tiled_slot_at(&self, px: f32, py: f32, exclude: WindowId) -> Option<WindowId> {
@@ -530,6 +618,7 @@ impl CompositorState {
                 continue;
             }
             if let Some(win) = self.windows.get(&id)
+                && win.workspace == self.active_workspace
                 && !win.floating
                 && win.tiled_rect.contains(px, py)
             {
@@ -619,6 +708,12 @@ fn canonicalize_key_name(raw: &str) -> String {
 pub enum Action {
     /// Output dimensions changed (e.g. nested window resize or DRM mode change).
     OutputResized(Size),
+    /// Reserved top bar height changed (logical pixels).
+    SetTopInset(i32),
+    /// Switch to the given 1-based workspace ID.
+    SwitchWorkspace(u32),
+    /// Move the currently focused window to the given 1-based workspace ID.
+    MoveFocusedToWorkspace(u32),
     /// A new toplevel window was created and needs initial placement & configure.
     WindowAdded {
         /// Newly allocated window ID.
@@ -763,6 +858,36 @@ pub fn reduce_with_layout(
                 layout_dirty = true;
             }
         }
+        Action::SetTopInset(inset) => {
+            let clamped = inset.max(0);
+            if state.top_inset != clamped {
+                state.top_inset = clamped;
+                layout_dirty = true;
+            }
+        }
+        Action::SwitchWorkspace(ws) => {
+            let target_ws = ws.max(1);
+            if state.active_workspace != target_ws {
+                state.active_grab = None;
+                state.active_workspace = target_ws;
+                state.focused = state.active_workspace_window_order().last().copied();
+                layout_dirty = true;
+            }
+        }
+        Action::MoveFocusedToWorkspace(ws) => {
+            let target_ws = ws.max(1);
+            if let Some(focused_id) = state.focused
+                && let Some(win) = state.windows.get_mut(&focused_id)
+                && win.workspace != target_ws
+            {
+                win.workspace = target_ws;
+                if state.grabbed_window() == Some(focused_id) {
+                    state.active_grab = None;
+                }
+                state.focused = state.active_workspace_window_order().last().copied();
+                layout_dirty = true;
+            }
+        }
         Action::WindowAdded { id } => {
             if !state.windows.contains_key(&id) {
                 state.order.push(id);
@@ -770,6 +895,7 @@ pub fn reduce_with_layout(
                     id,
                     WindowState {
                         id,
+                        workspace: state.active_workspace,
                         configured_size: Size::default(),
                         committed_size: Size::default(),
                         desired_pose: WindowPose::default(),
@@ -792,7 +918,7 @@ pub fn reduce_with_layout(
                     state.active_grab = None;
                 }
                 if state.focused == Some(id) {
-                    state.focused = state.order.last().copied();
+                    state.focused = state.active_workspace_window_order().last().copied();
                 }
                 layout_dirty = true;
             }
@@ -808,22 +934,24 @@ pub fn reduce_with_layout(
             }
         }
         Action::FocusNext => {
-            if !state.order.is_empty() {
+            let visible = state.active_workspace_window_order();
+            if !visible.is_empty() {
                 let next_idx = state
                     .focused
-                    .and_then(|cur| state.order.iter().position(|id| *id == cur))
-                    .map_or(0, |idx| (idx + 1) % state.order.len());
-                state.focused = Some(state.order[next_idx]);
+                    .and_then(|cur| visible.iter().position(|id| *id == cur))
+                    .map_or(0, |idx| (idx + 1) % visible.len());
+                state.focused = Some(visible[next_idx]);
             }
         }
         Action::FocusPrev => {
-            if !state.order.is_empty() {
-                let len = state.order.len();
+            let visible = state.active_workspace_window_order();
+            if !visible.is_empty() {
+                let len = visible.len();
                 let prev_idx = state
                     .focused
-                    .and_then(|cur| state.order.iter().position(|id| *id == cur))
+                    .and_then(|cur| visible.iter().position(|id| *id == cur))
                     .map_or(0, |idx| (idx + len - 1) % len);
-                state.focused = Some(state.order[prev_idx]);
+                state.focused = Some(visible[prev_idx]);
             }
         }
         Action::SwapMaster => {
@@ -982,7 +1110,9 @@ pub fn reduce_with_layout(
                         // stack windows sharing the moved horizontal divider so `total_weight`
                         // stays constant and the divider tracks `dy` 1:1 in both directions.
                         if let Some(div) = stack_divider {
-                            let usable_h = (state.output_size.height - state.outer_gap * 2).max(1);
+                            let usable_h =
+                                (state.output_size.height - state.top_inset - state.outer_gap * 2)
+                                    .max(1);
                             let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
                             let inner_total = state
                                 .inner_gap
@@ -1072,7 +1202,9 @@ pub fn reduce_with_layout(
 
     if configure_dirty {
         for &id in &state.order {
-            if let Some(win) = state.windows.get_mut(&id) {
+            if let Some(win) = state.windows.get_mut(&id)
+                && win.workspace == state.active_workspace
+            {
                 let should_activate = state.focused == Some(id);
                 let should_tile = !win.floating;
                 let target_size = Size::new(
@@ -1120,10 +1252,11 @@ fn apply_layout(state: &mut CompositorState, engine: Option<&mut dyn LayoutEngin
         }
     }
 
-    // Position floating windows above tiled windows.
+    // Position floating windows on the active workspace above tiled windows.
     let mut floating_z = FLOATING_BASE_Z;
     for &id in &state.order {
         if let Some(win) = state.windows.get_mut(&id)
+            && win.workspace == state.active_workspace
             && win.floating
         {
             let rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
@@ -1225,7 +1358,7 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy:
             start_rect.y + start_rect.height * 0.75,
         )
     {
-        let usable_h = (state.output_size.height - state.outer_gap * 2).max(1);
+        let usable_h = (state.output_size.height - state.top_inset - state.outer_gap * 2).max(1);
         let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
         let inner_total = state
             .inner_gap

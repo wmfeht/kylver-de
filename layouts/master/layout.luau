@@ -65,10 +65,14 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 		return poses
 	end
 
+	local top_inset = if type(ctx.gaps.top_inset) == "number"
+		then math.max(0, ctx.gaps.top_inset)
+		else 0
 	local outer = math.max(0, ctx.gaps.outer)
 	local inner = math.max(0, ctx.gaps.inner)
+	local origin_y = top_inset + outer
 	local usable_w = math.max(1, ctx.output.width - outer * 2)
-	local usable_h = math.max(1, ctx.output.height - outer * 2)
+	local usable_h = math.max(1, ctx.output.height - top_inset - outer * 2)
 
 	-- Single window fills the usable workspace area.
 	if count == 1 then
@@ -76,7 +80,7 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 		poses[only.id] = {
 			rect = {
 				x = outer,
-				y = outer,
+				y = origin_y,
 				width = usable_w,
 				height = usable_h,
 			},
@@ -108,7 +112,7 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 	poses[master.id] = {
 		rect = {
 			x = outer,
-			y = outer,
+			y = origin_y,
 			width = master_w,
 			height = usable_h,
 		},
@@ -131,13 +135,13 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 	end
 	total_weight = math.max(0.1, total_weight)
 
-	local cur_y = outer
+	local cur_y = origin_y
 	for i = 2, count do
 		local win = ctx.windows[i]
 		local is_last = (i == count)
 		local h: number
 		if is_last then
-			h = math.max(1, outer + usable_h - cur_y)
+			h = math.max(1, origin_y + usable_h - cur_y)
 		else
 			local frac = math.max(0.1, win.weight) / total_weight
 			h = math.max(1, round(avail_h * frac))

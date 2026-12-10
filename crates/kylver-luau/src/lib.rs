@@ -40,6 +40,7 @@ mod tests {
             .collect();
         LayoutInput {
             output_size: Size::new(1000, 600),
+            top_inset: 0,
             outer_gap: 12,
             inner_gap: 10,
             master_ratio,
