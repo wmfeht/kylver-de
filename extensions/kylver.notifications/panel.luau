@@ -1,0 +1,868 @@
+--!strict
+-- kylver.notifications/panel.luau
+-- Notification Center bar widget and history panel ViewNode builders.
+
+export type NotificationActionEntry = {
+	key: string,
+	label: string,
+	icon_name: string?,
+}
+
+export type NotificationEntry = {
+	id: number,
+	app_name: string,
+	desktop_entry: string?,
+	source_origin: string?,
+	category: string?,
+	app_icon: string?,
+	app_icon_path: string?,
+	app_icon_symbolic: boolean,
+	image_path: string?,
+	summary: string,
+	body_plain: string,
+	urgency: string,
+	actions: { NotificationActionEntry },
+	glyph: string?,
+	created_at_ms: number,
+	silenced: boolean,
+	read: boolean,
+	is_active: boolean,
+}
+
+export type NotificationsState = {
+	config: { [string]: any },
+	show_unread_count: boolean,
+	group_by_app: boolean,
+	view_mode: string,
+	view_mode_overridden: boolean,
+	owned_dbus: boolean,
+	owner_name: string?,
+	dnd: boolean,
+	active_count: number,
+	unread_count: number,
+	active_ids: { [number]: boolean },
+	muted_apps: { [string]: boolean },
+	history: { NotificationEntry },
+	collapsed_groups: { [string]: boolean },
+	panel_open: boolean,
+	panel_open_by_monitor: { [string]: boolean },
+	fingerprint: string,
+	destroyed: boolean,
+}
+
+type AppGroup = {
+	key: string,
+	label: string,
+	app_name: string,
+	glyph: string,
+	items: { NotificationEntry },
+	ids: { number },
+	unread_count: number,
+}
+
+local Panel = {}
+
+local MAX_VISIBLE_ACTIONS = 3
+local MAX_SUMMARY_CHARS = 96
+local MAX_BODY_PREVIEW_CHARS = 140
+
+local function is_ascii_space(b: number?): boolean
+	return b == 32 or (b ~= nil and b >= 9 and b <= 13)
+end
+
+local function trim(s: string): string
+	local len = #s
+	if len == 0 then
+		return ""
+	end
+	local first = string.find(s, "%S")
+	if first == nil then
+		return ""
+	end
+	local last = len
+	if is_ascii_space(string.byte(s, len)) then
+		local rev_first = string.find(string.reverse(s), "%S")
+		if rev_first == nil then
+			return ""
+		end
+		last = len - rev_first + 1
+	end
+	if first == 1 and last == len then
+		return s
+	end
+	return string.sub(s, first, last)
+end
+
+local function truncate_utf8_chars(text: string, max_chars: number): string
+	if text == "" or max_chars <= 0 then
+		return ""
+	end
+	local char_len = utf8.len(text)
+	if char_len == nil then
+		if #text <= max_chars then
+			return text
+		end
+		return string.sub(text, 1, max_chars) .. "…"
+	end
+	if char_len <= max_chars then
+		return text
+	end
+	local cutoff = utf8.offset(text, max_chars + 1)
+	if cutoff == nil then
+		return text
+	end
+	return trim(string.sub(text, 1, cutoff - 1)) .. "…"
+end
+
+local function collapse_whitespace(text: string): string
+	local collapsed = string.gsub(text, "[%c%s]+", " ")
+	return trim(collapsed)
+end
+
+function Panel.display_source(item: NotificationEntry): string
+	if type(item.source_origin) == "string" and item.source_origin ~= "" then
+		local s = trim(item.source_origin)
+		if s ~= "" then
+			return s
+		end
+	end
+	if type(item.app_name) == "string" and item.app_name ~= "" then
+		local s = trim(item.app_name)
+		if s ~= "" then
+			return s
+		end
+	end
+	if type(item.desktop_entry) == "string" and item.desktop_entry ~= "" then
+		local s = trim(item.desktop_entry)
+		if s ~= "" then
+			return s
+		end
+	end
+	return "Notification"
+end
+
+function Panel.mute_target_app(item: NotificationEntry): string
+	if type(item.app_name) == "string" and item.app_name ~= "" then
+		local s = trim(item.app_name)
+		if s ~= "" then
+			return s
+		end
+	end
+	return Panel.display_source(item)
+end
+
+function Panel.app_glyph(item: NotificationEntry): string
+	if type(item.glyph) == "string" and item.glyph ~= "" then
+		return item.glyph
+	end
+	if item.urgency == "critical" then
+		return "󰀦"
+	end
+	local haystack = string.lower(
+		(item.app_name or "")
+			.. " "
+			.. (item.desktop_entry or "")
+			.. " "
+			.. (item.category or "")
+			.. " "
+			.. (item.app_icon or "")
+	)
+	if string.find(haystack, "mail", 1, true) ~= nil or string.find(haystack, "email", 1, true) ~= nil then
+		return "󰇮"
+	elseif
+		string.find(haystack, "im.", 1, true) ~= nil
+		or string.find(haystack, "chat", 1, true) ~= nil
+		or string.find(haystack, "slack", 1, true) ~= nil
+		or string.find(haystack, "signal", 1, true) ~= nil
+	then
+		return "󰍡"
+	elseif
+		string.find(haystack, "browser", 1, true) ~= nil
+		or string.find(haystack, "firefox", 1, true) ~= nil
+		or string.find(haystack, "chromium", 1, true) ~= nil
+	then
+		return "󰈹"
+	elseif string.find(haystack, "terminal", 1, true) ~= nil or string.find(haystack, "foot", 1, true) ~= nil then
+		return "󰆍"
+	elseif string.find(haystack, "music", 1, true) ~= nil or string.find(haystack, "media", 1, true) ~= nil then
+		return "󰎆"
+	elseif string.find(haystack, "battery", 1, true) ~= nil or string.find(haystack, "power", 1, true) ~= nil then
+		return "󰁹"
+	elseif string.find(haystack, "network", 1, true) ~= nil or string.find(haystack, "wifi", 1, true) ~= nil then
+		return "󰤨"
+	elseif string.find(haystack, "bluetooth", 1, true) ~= nil then
+		return "󰂯"
+	elseif string.find(haystack, "calendar", 1, true) ~= nil then
+		return "󰃭"
+	end
+	return "󰂚"
+end
+
+function Panel.format_unread_badge(count: number, show_count: boolean): string?
+	if count <= 0 then
+		return nil
+	end
+	if not show_count then
+		return "•"
+	end
+	if count > 99 then
+		return "99+"
+	end
+	return tostring(count)
+end
+
+function Panel.format_relative_time(created_at_ms: number, now_ms: number): string
+	if type(created_at_ms) ~= "number" or created_at_ms <= 0 then
+		return ""
+	end
+	local diff_secs = math.max(0, math.floor((now_ms - created_at_ms) / 1000))
+	if diff_secs < 45 then
+		return "now"
+	elseif diff_secs < 3600 then
+		return string.format("%dm", math.max(1, math.floor(diff_secs / 60)))
+	elseif diff_secs < 86400 then
+		return string.format("%dh", math.floor(diff_secs / 3600))
+	end
+	return string.format("%dd", math.floor(diff_secs / 86400))
+end
+
+function Panel.bar_tooltip(state: NotificationsState): string
+	if state.dnd then
+		if state.unread_count > 0 then
+			return string.format("Do Not Disturb: On (%d unread)", state.unread_count)
+		end
+		return "Do Not Disturb: On"
+	end
+	if state.unread_count > 0 then
+		return string.format("Notifications · %d unread", state.unread_count)
+	end
+	return "Notifications · All caught up"
+end
+
+function Panel.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): ViewNode
+	local monitor_name = monitor_ctx.monitor_name
+	local active_on_monitor = monitor_ctx.panel_open == true
+	local glyph = if state.dnd then "󰂛" else "󰂚"
+	local label = Panel.format_unread_badge(state.unread_count, state.show_unread_count)
+
+	local color: string? = nil
+	if state.dnd then
+		color = "urgent"
+	elseif state.unread_count > 0 then
+		color = "accent"
+	end
+
+	return ui.bar_icon_button({
+		key = "notif_bar_btn",
+		glyph = glyph,
+		label = label,
+		slot = "status",
+		active = active_on_monitor or state.dnd,
+		color = color,
+		tooltip = Panel.bar_tooltip(state),
+		on_press = ui.action("toggle_panel", { monitor = monitor_name }),
+		on_secondary_press = "toggle_dnd",
+		on_middle_press = "toggle_dnd",
+	})
+end
+
+local function is_app_muted(state: NotificationsState, app_name: string): boolean
+	local key = string.lower(trim(app_name))
+	if key == "" then
+		return false
+	end
+	return state.muted_apps[key] == true
+end
+
+local function visible_actions(item: NotificationEntry): { NotificationActionEntry }
+	local out: { NotificationActionEntry } = {}
+	for _, act in ipairs(item.actions) do
+		if act.key ~= "default" and trim(act.label) ~= "" then
+			table.insert(out, act)
+			if #out >= MAX_VISIBLE_ACTIONS then
+				break
+			end
+		end
+	end
+	return out
+end
+
+local function build_notification_card(
+	state: NotificationsState,
+	item: NotificationEntry,
+	row_w: number,
+	now_ms: number
+): ViewNode
+	local source = Panel.display_source(item)
+	local mute_app = Panel.mute_target_app(item)
+	local muted = is_app_muted(state, mute_app)
+	local is_critical = item.urgency == "critical"
+	local is_unread = not item.read
+	local rel_time = Panel.format_relative_time(item.created_at_ms, now_ms)
+	local inner_card_w = math.max(120, row_w - 22)
+
+	local icon_node: ViewNode
+	if type(item.app_icon_path) == "string" and item.app_icon_path ~= "" then
+		icon_node = ui.image({
+			key = "notif_icon_img:" .. tostring(item.id),
+			source = item.app_icon_path,
+			width = 16,
+			height = 16,
+			decode_width = 32,
+			decode_height = 32,
+			fit = "contain",
+			symbolic_tint = item.app_icon_symbolic,
+		})
+	else
+		icon_node = ui.icon({
+			key = "notif_icon:" .. tostring(item.id),
+			glyph = Panel.app_glyph(item),
+			size = 14,
+			color = if is_critical then "urgent" elseif is_unread then "accent.fg" else "text.muted",
+		})
+	end
+
+	local meta_children: { ViewNode } = {
+		icon_node,
+		ui.col({ flex = 1, min_width = 0 }, {
+			ui.text(string.upper(source), {
+				key = "notif_source:" .. tostring(item.id),
+				font_size = 10,
+				font_weight = "semibold",
+				color = if is_critical then "urgent" else "accent.fg",
+				ellipsize = true,
+			}),
+		}),
+	}
+
+	if rel_time ~= "" then
+		table.insert(
+			meta_children,
+			ui.text(rel_time, {
+				key = "notif_time:" .. tostring(item.id),
+				font_size = 10,
+				color = "text.muted",
+			})
+		)
+	end
+
+	table.insert(
+		meta_children,
+		ui.button({
+			key = "notif_mute_app:" .. tostring(item.id),
+			label = "",
+			icon = if muted then "󰂚" else "󰂛",
+			variant = if muted then "danger" else "ghost",
+			width = 24,
+			height = 24,
+			padding = 0,
+			gap = 0,
+			tooltip = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app),
+			on_press = ui.action("toggle_app_muted", {
+				app_name = mute_app,
+				muted = not muted,
+			}),
+		})
+	)
+
+	table.insert(
+		meta_children,
+		ui.button({
+			key = "notif_remove:" .. tostring(item.id),
+			label = "",
+			icon = "󰅖",
+			variant = "ghost",
+			width = 24,
+			height = 24,
+			padding = 0,
+			gap = 0,
+			tooltip = "Remove notification",
+			on_press = ui.action("remove_history", { id = item.id }),
+		})
+	)
+
+	local summary_text = truncate_utf8_chars(collapse_whitespace(item.summary), MAX_SUMMARY_CHARS)
+	if summary_text == "" then
+		summary_text = source
+	end
+
+	local card_children: { ViewNode } = {
+		ui.row({
+			key = "notif_card_meta:" .. tostring(item.id),
+			width = inner_card_w,
+			align = "center",
+			gap = 6,
+		}, meta_children),
+		ui.col({ width = inner_card_w, min_width = 0, gap = 2 }, {
+			ui.text(summary_text, {
+				key = "notif_summary:" .. tostring(item.id),
+				font_size = 12.5,
+				font_weight = "bold",
+				color = "text.strong",
+				wrap = true,
+			}),
+		}),
+	}
+
+	local body_preview = truncate_utf8_chars(collapse_whitespace(item.body_plain), MAX_BODY_PREVIEW_CHARS)
+	if body_preview ~= "" then
+		table.insert(
+			card_children,
+			ui.col({ width = inner_card_w, min_width = 0 }, {
+				ui.text(body_preview, {
+					key = "notif_body:" .. tostring(item.id),
+					font_size = 11.5,
+					color = "text.muted",
+					wrap = true,
+				}),
+			})
+		)
+	end
+
+	local actions = visible_actions(item)
+	if #actions > 0 then
+		local action_gap = 6
+		local action_max_w = math.max(48, math.floor((inner_card_w - action_gap * (#actions - 1)) / #actions))
+		local action_buttons: { ViewNode } = {}
+		for _, act in ipairs(actions) do
+			table.insert(
+				action_buttons,
+				ui.button({
+					key = "notif_action:" .. tostring(item.id) .. ":" .. act.key,
+					label = truncate_utf8_chars(act.label, 24),
+					variant = "pill",
+					flex = if #actions > 1 then 1 else nil,
+					min_width = if #actions > 1 then 0 else nil,
+					max_width = action_max_w,
+					ellipsize = true,
+					padding = { h = 8, v = 3 },
+					on_press = ui.action("invoke_action", {
+						id = item.id,
+						key = act.key,
+					}),
+				})
+			)
+		end
+		table.insert(
+			card_children,
+			ui.row({
+				key = "notif_actions:" .. tostring(item.id),
+				width = inner_card_w,
+				clip = true,
+				align = "center",
+				gap = action_gap,
+				padding = { top = 2 },
+			}, action_buttons)
+		)
+	end
+
+	local bg = "surface.raised"
+	local border_color = "border.muted"
+	if is_critical then
+		bg = "urgent.bg"
+		border_color = "urgent"
+	elseif is_unread then
+		bg = "accent.bg"
+		border_color = "accent"
+	end
+
+	return ui.col({
+		key = "notif_card:" .. tostring(item.id),
+		width = row_w,
+		padding = { v = 8, h = 10 },
+		gap = 4,
+		bg = bg,
+		border_color = border_color,
+		border_width = 1,
+		radius = 6,
+		hover_bg = "hover",
+		on_press = ui.action("invoke_notification", { id = item.id }),
+	}, card_children)
+end
+
+function Panel.group_history(items: { NotificationEntry }): { AppGroup }
+	local groups: { AppGroup } = {}
+	local by_key: { [string]: AppGroup } = {}
+
+	for _, item in ipairs(items) do
+		local label = Panel.display_source(item)
+		local key = string.lower(label)
+		local group = by_key[key]
+		if group == nil then
+			group = {
+				key = key,
+				label = label,
+				app_name = Panel.mute_target_app(item),
+				glyph = Panel.app_glyph(item),
+				items = {},
+				ids = {},
+				unread_count = 0,
+			}
+			by_key[key] = group
+			table.insert(groups, group)
+		end
+		table.insert(group.items, item)
+		table.insert(group.ids, item.id)
+		if not item.read then
+			group.unread_count += 1
+		end
+	end
+
+	return groups
+end
+
+local function build_group_header(state: NotificationsState, group: AppGroup, row_w: number): ViewNode
+	local collapsed = state.collapsed_groups[group.key] == true
+	local chevron = if collapsed then "󰅂" else "󰅀"
+
+	return ui.row({
+		key = "notif_group_header:" .. group.key,
+		width = row_w,
+		align = "center",
+		gap = 6,
+		padding = { v = 6, h = 8 },
+		bg = "surface.raised",
+		border_color = "border.muted",
+		border_width = 1,
+		radius = 6,
+		hover_bg = "hover",
+		on_press = ui.action("toggle_group", { group = group.key }),
+	}, {
+		ui.icon({
+			key = "notif_group_chevron:" .. group.key,
+			glyph = chevron,
+			size = 13,
+			color = "text.muted",
+		}),
+		ui.icon({
+			glyph = group.glyph,
+			size = 14,
+			color = if group.unread_count > 0 then "accent.fg" else "text.muted",
+		}),
+		ui.col({ flex = 1, min_width = 0 }, {
+			ui.text(group.label, {
+				key = "notif_group_title:" .. group.key,
+				font_size = 12,
+				font_weight = "semibold",
+				color = "text.strong",
+				ellipsize = true,
+			}),
+		}),
+		ui.box({
+			key = "notif_group_count:" .. group.key,
+			padding = { h = 6, v = 1 },
+			radius = 999,
+			bg = if group.unread_count > 0 then "accent" else "surface.raised",
+			border_color = if group.unread_count > 0 then "accent" else "border.muted",
+			border_width = 1,
+		}, {
+			ui.text(tostring(#group.items), {
+				font_size = 10,
+				font_weight = "semibold",
+				color = if group.unread_count > 0 then "text.inverse" else "text.muted",
+			}),
+		}),
+		ui.button({
+			key = "notif_group_dismiss:" .. group.key,
+			label = "",
+			icon = "󰅖",
+			variant = "ghost",
+			width = 24,
+			height = 24,
+			padding = 0,
+			gap = 0,
+			tooltip = "Dismiss " .. group.label .. " notifications",
+			on_press = ui.action("dismiss_group", {
+				group = group.key,
+				ids = group.ids,
+			}),
+		}),
+	})
+end
+
+function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_override: number?): ViewNode
+	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
+	local inner_width = math.max(240, raw_width)
+	local raw_max_h = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
+		then panel_ctx.max_height
+		else 560
+	local chrome_h = if state.owned_dbus then 164 else 216
+	local scroll_max_h = math.max(120, raw_max_h - chrome_h)
+	local row_width = math.max(180, inner_width - 16)
+	local now_ms = if type(now_ms_override) == "number" then now_ms_override else os.time() * 1000
+
+	local history_count = #state.history
+	local hero_subtitle: string
+	if state.dnd then
+		hero_subtitle = "Do Not Disturb"
+	elseif history_count > 0 then
+		hero_subtitle = string.format("%d recent", history_count)
+	else
+		hero_subtitle = "All caught up"
+	end
+
+	local trailing_controls: { ViewNode } = {}
+	if history_count > 0 then
+		table.insert(
+			trailing_controls,
+			ui.button({
+				key = "notif_clear_btn",
+				label = "Clear",
+				variant = "ghost",
+				padding = { h = 8 },
+				tooltip = "Clear notification history",
+				on_press = "clear_history",
+			})
+		)
+	end
+	table.insert(
+		trailing_controls,
+		ui.toggle({
+			key = "notif_dnd_toggle",
+			label = "DND",
+			width = 76,
+			padding = { h = 4 },
+			gap = 4,
+			tooltip = "Toggle Do Not Disturb",
+			checked = state.dnd,
+			on_change = "toggle_dnd",
+		})
+	)
+
+	local hero_row = ui.row({
+		key = "notif_hero",
+		width = inner_width,
+		align = "center",
+		gap = 8,
+	}, {
+		ui.box({
+			key = "notif_hero_badge",
+			width = 38,
+			height = 38,
+			align = "center",
+			justify = "center",
+			radius = 6,
+			bg = if state.dnd then "urgent.bg" elseif state.unread_count > 0 then "accent.bg" else "surface.raised",
+			border_color = if state.dnd then "urgent" elseif state.unread_count > 0 then "accent" else "border.muted",
+			border_width = 1,
+		}, {
+			ui.icon({
+				glyph = if state.dnd then "󰂛" else "󰂚",
+				size = 18,
+				color = if state.dnd then "urgent" elseif state.unread_count > 0 then "accent.fg" else "text.muted",
+			}),
+		}),
+		ui.col({ flex = 1, min_width = 0, gap = 2 }, {
+			ui.text("Notifications", {
+				key = "notif_hero_title",
+				font_size = 14,
+				font_weight = "semibold",
+				color = "text.strong",
+				ellipsize = true,
+			}),
+			ui.text(hero_subtitle, {
+				key = "notif_hero_subtitle",
+				font_size = 11,
+				color = if state.dnd then "urgent" else "text.muted",
+				ellipsize = true,
+			}),
+		}),
+		ui.row({ align = "center", gap = 4 }, trailing_controls),
+	})
+
+	local root_children: { ViewNode } = {
+		hero_row,
+		ui.separator({ width = inner_width }),
+	}
+
+	if history_count == 0 then
+		table.insert(
+			root_children,
+			ui.col({
+				key = "notif_empty_state",
+				width = inner_width,
+				align = "center",
+				justify = "center",
+				padding = { v = 24, h = 16 },
+				gap = 8,
+				bg = "surface.raised",
+				border_color = "border.muted",
+				border_width = 1,
+				radius = 6,
+			}, {
+				ui.icon({
+					glyph = if state.dnd then "󰂛" else "󰂚",
+					size = 24,
+					color = if state.dnd then "urgent" else "text.muted",
+				}),
+				ui.text(if state.dnd then "Do Not Disturb is enabled" else "All caught up", {
+					key = "notif_empty_title",
+					font_size = 13,
+					font_weight = "semibold",
+					color = "text.strong",
+					align = "center",
+				}),
+				ui.text(
+					if state.dnd
+						then "Incoming notifications are silenced and saved here."
+						else "New notifications will appear here.",
+					{
+						font_size = 11,
+						color = "text.muted",
+						wrap = true,
+						align = "center",
+					}
+				),
+				ui.button({
+					key = "notif_send_test_btn",
+					label = "Send test",
+					icon = "󰂚",
+					variant = "ghost",
+					padding = { h = 10, v = 4 },
+					tooltip = "Send a local test notification",
+					on_press = "send_test",
+				}),
+			})
+		)
+	else
+		table.insert(
+			root_children,
+			ui.segmented({
+				key = "notif_view_filter",
+				width = inner_width,
+				selected = state.view_mode,
+				options = {
+					{ value = "all", label = "All" },
+					{ value = "unread", label = "Unread" },
+					{ value = "grouped", label = "Grouped" },
+				},
+				on_change = "set_view_mode",
+			})
+		)
+
+		local list_children: { ViewNode } = {}
+		if state.view_mode == "grouped" then
+			local groups = Panel.group_history(state.history)
+			for _, group in ipairs(groups) do
+				local group_nodes: { ViewNode } = {
+					build_group_header(state, group, row_width),
+				}
+				if state.collapsed_groups[group.key] ~= true then
+					for _, item in ipairs(group.items) do
+						table.insert(group_nodes, build_notification_card(state, item, row_width, now_ms))
+					end
+				end
+				table.insert(
+					list_children,
+					ui.col({
+						key = "notif_group:" .. group.key,
+						width = row_width,
+						gap = 6,
+					}, group_nodes)
+				)
+			end
+		else
+			local filtered: { NotificationEntry } = {}
+			for _, item in ipairs(state.history) do
+				if state.view_mode ~= "unread" or not item.read then
+					table.insert(filtered, item)
+				end
+			end
+
+			if #filtered == 0 then
+				table.insert(
+					list_children,
+					ui.col({
+						key = "notif_unread_empty",
+						width = row_width,
+						align = "center",
+						justify = "center",
+						padding = { v = 20, h = 12 },
+						gap = 6,
+						bg = "surface.raised",
+						border_color = "border.muted",
+						border_width = 1,
+						radius = 6,
+					}, {
+						ui.icon({ glyph = "󰂚", size = 20, color = "text.muted" }),
+						ui.text("No unread notifications", {
+							font_size = 12,
+							font_weight = "semibold",
+							color = "text.strong",
+						}),
+					})
+				)
+			else
+				for _, item in ipairs(filtered) do
+					table.insert(list_children, build_notification_card(state, item, row_width, now_ms))
+				end
+			end
+		end
+
+		table.insert(
+			root_children,
+			ui.scroll({
+				key = "notif_panel_scroll",
+				width = inner_width,
+				axis = "vertical",
+				max_height = scroll_max_h,
+				clip = true,
+				padding = { right = 16, bottom = 4 },
+				gap = 8,
+			}, list_children)
+		)
+	end
+
+	if not state.owned_dbus then
+		local standby_msg = if type(state.owner_name) == "string" and trim(state.owner_name) ~= ""
+			then string.format("Standby · %s owns org.freedesktop.Notifications", trim(state.owner_name))
+			else "Standby · Another daemon owns org.freedesktop.Notifications"
+		table.insert(
+			root_children,
+			ui.row({
+				key = "notif_standby_banner",
+				width = inner_width,
+				align = "center",
+				gap = 6,
+				padding = { v = 6, h = 10 },
+				bg = "urgent.bg",
+				border_color = "urgent",
+				border_width = 1,
+				radius = 6,
+			}, {
+				ui.icon({ glyph = "󰀦", size = 14, color = "urgent" }),
+				ui.col({ flex = 1, min_width = 0 }, {
+					ui.text(standby_msg, {
+						key = "notif_standby_text",
+						font_size = 11,
+						color = "urgent",
+						wrap = true,
+					}),
+				}),
+			})
+		)
+	end
+
+	table.insert(root_children, ui.separator({ width = inner_width }))
+	table.insert(
+		root_children,
+		ui.button({
+			key = "notif_settings_btn",
+			width = inner_width,
+			label = "Notification settings",
+			icon = "󰒓",
+			variant = "ghost",
+			tooltip = "Open Kylver notification settings",
+			on_press = "open_settings",
+		})
+	)
+
+	return ui.col({
+		key = "notif_panel_root",
+		width = inner_width,
+		gap = 10,
+		on_key = "panel_key",
+	}, root_children)
+end
+
+return Panel

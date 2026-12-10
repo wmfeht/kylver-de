@@ -1,0 +1,17 @@
+id = "kylver.network"
+name = "Network"
+version = "1.0.0"
+description = "NetworkManager connectivity indicator and Wi-Fi management panel"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["network", "ui", "clipboard", "timer", "ipc"]
+
+[defaults]
+show_ssid = false
+
+[[settings_schema]]
+key = "show_ssid"
+label = "Show Wi-Fi SSID on bar"
+description = "Display the active Wi-Fi network name next to the bar signal icon"
+section = "Bar"
+type = "bool"

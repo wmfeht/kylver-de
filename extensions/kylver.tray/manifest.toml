@@ -1,0 +1,33 @@
+id = "kylver.tray"
+name = "System Tray"
+version = "1.0.0"
+description = "StatusNotifierItem system tray strip with collapsible drawer, DBusMenu dropdown, and pin/hide manager"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["tray", "ui", "config"]
+
+[defaults]
+pinned = []
+hidden = []
+hide_shell_owned = true
+
+[[settings_schema]]
+key = "pinned"
+label = "Pinned tray items"
+description = "Tray application IDs always visible outside the collapsible drawer"
+section = "Visibility"
+type = "string_list"
+
+[[settings_schema]]
+key = "hidden"
+label = "Hidden tray items"
+description = "Tray application IDs hidden from the bar"
+section = "Visibility"
+type = "string_list"
+
+[[settings_schema]]
+key = "hide_shell_owned"
+label = "Hide shell-owned tray duplicates"
+description = "Hide tray icons already represented by native Kylver indicators (nm-applet, blueman)"
+section = "Filtering"
+type = "bool"

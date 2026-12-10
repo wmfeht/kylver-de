@@ -1,0 +1,33 @@
+id = "kylver.osd"
+name = "On-Screen Display"
+version = "1.0.0"
+description = "Transient bottom-center HUD pill for volume, brightness, and system feedback"
+entry = "init.luau"
+kinds = ["hud"]
+capabilities = ["ui", "ipc", "timer", "pipewire"]
+
+[defaults]
+timeout_ms = 1500
+bottom_margin = 67
+
+[[settings_schema]]
+key = "timeout_ms"
+label = "Auto-dismiss timeout"
+description = "How long the OSD pill stays visible after the last update"
+section = "Behavior"
+type = "int"
+min = 200
+max = 10000
+step = 100
+unit = "ms"
+
+[[settings_schema]]
+key = "bottom_margin"
+label = "Bottom margin"
+description = "Distance from the bottom edge of the monitor"
+section = "Layout"
+type = "int"
+min = 12
+max = 300
+step = 4
+unit = "px"

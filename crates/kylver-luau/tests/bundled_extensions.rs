@@ -1,0 +1,1152 @@
+//! Integration tests validating all 8 bundled `--!strict` `.luau` shell extensions under
+//! `extensions/` against a realistic Kylver mock [`HostBridge`].
+
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use kylver_luau::{
+    ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostResult, ManifestSource,
+    MonitorCtx, OverlayCtx, PanelCtx, ServiceDomain, UiCommand, ViewNode,
+};
+use serde_json::{Value, json};
+
+const BUNDLED_EXTENSION_IDS: [&str; 8] = [
+    "kylver.audio",
+    "kylver.clock",
+    "kylver.network",
+    "kylver.notifications",
+    "kylver.osd",
+    "kylver.power",
+    "kylver.tray",
+    "kylver.workspaces",
+];
+
+#[derive(Debug)]
+struct MockHostState {
+    active_workspace: u32,
+    active_layout: String,
+    available_layouts: Vec<String>,
+    clock_time_short: String,
+    clock_time_seconds: String,
+    clock_date_short: String,
+    clock_date_iso: String,
+    sink_volume: f64,
+    sink_muted: bool,
+    default_sink_id: u32,
+    wireless_enabled: bool,
+    active_profile: String,
+    charge_limit_enabled: bool,
+    charge_limit_percent: u32,
+    dnd: bool,
+    unread_count: u32,
+    history: Vec<Value>,
+    configs: BTreeMap<String, Value>,
+    service_calls: Vec<(String, ServiceDomain, String, Value)>,
+    ui_commands: Vec<(String, UiCommand)>,
+    notification_calls: Vec<(String, String)>,
+}
+
+impl Default for MockHostState {
+    fn default() -> Self {
+        Self {
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            available_layouts: vec![
+                "master".to_owned(),
+                "dwindle".to_owned(),
+                "scroll".to_owned(),
+                "floating".to_owned(),
+            ],
+            clock_time_short: "09:42".to_owned(),
+            clock_time_seconds: "09:42:15".to_owned(),
+            clock_date_short: "Thu Dec 10".to_owned(),
+            clock_date_iso: "2026-12-10".to_owned(),
+            sink_volume: 0.65,
+            sink_muted: false,
+            default_sink_id: 42,
+            wireless_enabled: true,
+            active_profile: "balanced".to_owned(),
+            charge_limit_enabled: true,
+            charge_limit_percent: 80,
+            dnd: false,
+            unread_count: 2,
+            history: vec![
+                json!({
+                    "id": 101,
+                    "app_name": "Kylver Mail",
+                    "summary": "Build succeeded",
+                    "body_plain": "All workspace crates compiled cleanly.",
+                    "urgency": "normal",
+                    "actions": [
+                        { "key": "open", "label": "Open" },
+                        { "key": "reply", "label": "Reply" }
+                    ],
+                    "created_at_ms": 1_765_350_000_000_u64,
+                    "silenced": false,
+                    "read": false,
+                    "is_active": true
+                }),
+                json!({
+                    "id": 102,
+                    "app_name": "System",
+                    "summary": "Low disk space",
+                    "body_plain": "/home has less than 10% free space.",
+                    "urgency": "critical",
+                    "actions": [],
+                    "created_at_ms": 1_765_349_500_000_u64,
+                    "silenced": false,
+                    "read": false,
+                    "is_active": false
+                }),
+            ],
+            configs: BTreeMap::new(),
+            service_calls: Vec::new(),
+            ui_commands: Vec::new(),
+            notification_calls: Vec::new(),
+        }
+    }
+}
+
+impl MockHostState {
+    fn compositor_snapshot(&self) -> Value {
+        json!({
+            "wayland_display": "wayland-test",
+            "active_workspace": self.active_workspace,
+            "active_layout": self.active_layout,
+            "available_layouts": self.available_layouts,
+            "focused_window_id": 1,
+            "shell_connected": true,
+            "theme_name": "kylver-dark",
+            "roundness_percent": 100,
+            "workspaces": [
+                {
+                    "id": 1,
+                    "name": "1",
+                    "layout_id": if self.active_workspace == 1 { self.active_layout.as_str() } else { "master" },
+                    "window_count": 2,
+                    "active": self.active_workspace == 1,
+                    "urgent": false
+                },
+                {
+                    "id": 2,
+                    "name": "2",
+                    "layout_id": if self.active_workspace == 2 { self.active_layout.as_str() } else { "dwindle" },
+                    "window_count": 1,
+                    "active": self.active_workspace == 2,
+                    "urgent": false
+                },
+                {
+                    "id": 6,
+                    "name": "6",
+                    "layout_id": "scroll",
+                    "window_count": 1,
+                    "active": self.active_workspace == 6,
+                    "urgent": true
+                }
+            ],
+            "windows": [
+                {
+                    "id": 1,
+                    "app_id": "foot",
+                    "title": "Terminal",
+                    "workspace_id": self.active_workspace,
+                    "focused": true,
+                    "floating": false,
+                    "fullscreen": false
+                }
+            ],
+            "outputs": [
+                {
+                    "name": "DP-1",
+                    "width": 2560,
+                    "height": 1440,
+                    "refresh_mhz": 144_000,
+                    "scale_120": 120,
+                    "focused": true
+                }
+            ],
+            "panels": []
+        })
+    }
+
+    fn pipewire_snapshot(&self) -> Value {
+        let pct = (self.sink_volume * 100.0).round() as u32;
+        json!({
+            "available": true,
+            "nodes": [],
+            "active_playback_apps": ["Firefox"],
+            "mic_peak": {
+                "active": false,
+                "dbfs": -96.0,
+                "normalized": 0.0
+            },
+            "default_sink_id": self.default_sink_id,
+            "default_source_id": 88,
+            "sinks": [
+                {
+                    "id": 42,
+                    "name": "alsa_output.pci.analog-stereo",
+                    "description": "Built-in Speakers",
+                    "volume": self.sink_volume,
+                    "volume_pct": pct,
+                    "muted": self.sink_muted,
+                    "is_default": self.default_sink_id == 42,
+                    "active_port": "Speaker",
+                    "state": "running"
+                },
+                {
+                    "id": 43,
+                    "name": "bluez_output.headphones",
+                    "description": "Studio Headphones",
+                    "volume": 0.80,
+                    "volume_pct": 80,
+                    "muted": false,
+                    "is_default": self.default_sink_id == 43,
+                    "active_port": "Headphones",
+                    "state": "idle"
+                }
+            ],
+            "sources": [
+                {
+                    "id": 88,
+                    "name": "alsa_input.pci.analog-stereo",
+                    "description": "Internal Microphone",
+                    "volume": 0.75,
+                    "volume_pct": 75,
+                    "muted": false,
+                    "is_default": true,
+                    "active_port": "Internal Mic",
+                    "state": "idle"
+                }
+            ],
+            "streams": [
+                {
+                    "id": 201,
+                    "name": "firefox-audio",
+                    "description": "YouTube Music",
+                    "app_name": "Firefox",
+                    "direction": "playback",
+                    "volume": 0.90,
+                    "volume_pct": 90,
+                    "muted": false,
+                    "state": "running"
+                }
+            ]
+        })
+    }
+
+    fn network_snapshot(&self) -> Value {
+        json!({
+            "available": true,
+            "wireless_enabled": self.wireless_enabled,
+            "connectivity": if self.wireless_enabled { "full" } else { "none" },
+            "active_kind": if self.wireless_enabled { "wifi" } else { "disconnected" },
+            "active_iface": if self.wireless_enabled { Value::String("wlan0".to_owned()) } else { Value::Null },
+            "active_ssid": if self.wireless_enabled { Value::String("KylverLab-5G".to_owned()) } else { Value::Null },
+            "signal_strength": if self.wireless_enabled { 84 } else { 0 },
+            "ipv4_address": "192.168.1.42",
+            "gateway": "192.168.1.1",
+            "devices": [
+                {
+                    "object_path": "/org/freedesktop/NetworkManager/Devices/1",
+                    "iface": "wlan0",
+                    "kind": "wifi",
+                    "state": if self.wireless_enabled { 100 } else { 20 },
+                    "connected": self.wireless_enabled,
+                    "ipv4_address": "192.168.1.42",
+                    "gateway": "192.168.1.1"
+                }
+            ],
+            "access_points": [
+                {
+                    "ssid": "KylverLab-5G",
+                    "bssid": "AA:BB:CC:DD:EE:01",
+                    "strength": 84,
+                    "frequency_mhz": 5180,
+                    "band": "5ghz",
+                    "secured": true,
+                    "active": self.wireless_enabled,
+                    "known": true
+                },
+                {
+                    "ssid": "CoffeeShop-Guest",
+                    "bssid": "AA:BB:CC:DD:EE:02",
+                    "strength": 62,
+                    "frequency_mhz": 2437,
+                    "band": "2.4ghz",
+                    "secured": true,
+                    "active": false,
+                    "known": false
+                }
+            ],
+            "stats": {
+                "iface": "wlan0",
+                "rx_bytes": 12_582_912,
+                "tx_bytes": 3_145_728,
+                "rx_bytes_per_sec": 245_760.0,
+                "tx_bytes_per_sec": 65_536.0
+            }
+        })
+    }
+
+    fn power_snapshot(&self) -> Value {
+        json!({
+            "available": true,
+            "on_battery": true,
+            "battery": {
+                "is_present": true,
+                "percentage": 78.0,
+                "state": "discharging",
+                "time_to_empty": 14_400,
+                "time_to_full": 0,
+                "energy": 46.8,
+                "energy_rate": 11.7,
+                "energy_full": 60.0,
+                "energy_full_design": 62.5,
+                "capacity": 96.0
+            },
+            "power_profiles": {
+                "available": true,
+                "active_profile": self.active_profile,
+                "profiles": ["power-saver", "balanced", "performance"]
+            },
+            "charge_limit_enabled": self.charge_limit_enabled,
+            "charge_limit_percent": self.charge_limit_percent,
+            "usage_24h": [
+                {
+                    "hour_epoch": 1_765_340_400,
+                    "avg_percentage": 92.0,
+                    "min_percentage": 90.0,
+                    "max_percentage": 95.0,
+                    "charging": true,
+                    "sample_count": 4
+                },
+                {
+                    "hour_epoch": 1_765_344_000,
+                    "avg_percentage": 85.0,
+                    "min_percentage": 82.0,
+                    "max_percentage": 89.0,
+                    "charging": false,
+                    "sample_count": 6
+                },
+                {
+                    "hour_epoch": 1_765_347_600,
+                    "avg_percentage": 78.0,
+                    "min_percentage": 76.0,
+                    "max_percentage": 81.0,
+                    "charging": false,
+                    "sample_count": 5
+                }
+            ]
+        })
+    }
+}
+
+#[derive(Default)]
+struct RealisticMockHostBridge {
+    state: Mutex<MockHostState>,
+}
+
+impl RealisticMockHostBridge {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, MockHostState> {
+        self.state.lock().expect("lock mock host state")
+    }
+}
+
+impl HostBridge for RealisticMockHostBridge {
+    fn config_get(&self, ext_id: &str) -> HostResult<Value> {
+        let s = self.lock_state();
+        Ok(s.configs.get(ext_id).cloned().unwrap_or_else(|| json!({})))
+    }
+
+    fn config_update_self(&self, ext_id: &str, patch: Value) -> HostResult<Value> {
+        let mut s = self.lock_state();
+        let entry = s
+            .configs
+            .entry(ext_id.to_owned())
+            .or_insert_with(|| json!({}));
+        if let (Some(base_obj), Some(patch_obj)) = (entry.as_object_mut(), patch.as_object()) {
+            for (k, v) in patch_obj {
+                base_obj.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(entry.clone())
+    }
+
+    fn ui_command(&self, ext_id: &str, command: UiCommand) -> HostResult<Value> {
+        self.lock_state()
+            .ui_commands
+            .push((ext_id.to_owned(), command));
+        Ok(json!({ "ok": true }))
+    }
+
+    fn service_call(
+        &self,
+        ext_id: &str,
+        domain: ServiceDomain,
+        method: &str,
+        params: Value,
+    ) -> HostResult<Value> {
+        let mut s = self.lock_state();
+        s.service_calls
+            .push((ext_id.to_owned(), domain, method.to_owned(), params.clone()));
+
+        match (domain, method) {
+            (ServiceDomain::Compositor, "snapshot") => Ok(s.compositor_snapshot()),
+            (ServiceDomain::Compositor, "workspaces") => {
+                Ok(s.compositor_snapshot()["workspaces"].clone())
+            }
+            (ServiceDomain::Compositor, "active_layout") => {
+                Ok(Value::String(s.active_layout.clone()))
+            }
+            (ServiceDomain::Compositor, "switch_workspace") => {
+                if let Some(id) = params.as_u64() {
+                    s.active_workspace = id as u32;
+                }
+                Ok(s.compositor_snapshot())
+            }
+            (ServiceDomain::Compositor, "cycle_layout") => {
+                let idx = s
+                    .available_layouts
+                    .iter()
+                    .position(|l| l == &s.active_layout)
+                    .unwrap_or(0);
+                let next = (idx + 1) % s.available_layouts.len();
+                s.active_layout = s.available_layouts[next].clone();
+                Ok(s.compositor_snapshot())
+            }
+            (ServiceDomain::Compositor, "set_layout") => {
+                if let Some(layout) = params.as_str() {
+                    s.active_layout = layout.to_owned();
+                }
+                Ok(s.compositor_snapshot())
+            }
+
+            (ServiceDomain::Clock, "now") => Ok(json!({
+                "time_short": s.clock_time_short,
+                "time_seconds": s.clock_time_seconds,
+                "date_short": s.clock_date_short,
+                "date_iso": s.clock_date_iso,
+                "unix_seconds": 1_765_359_735_i64
+            })),
+            (ServiceDomain::Clock, "format") => Ok(Value::String(format!(
+                "{} {}",
+                s.clock_date_short, s.clock_time_short
+            ))),
+
+            (ServiceDomain::Tray, "items") => Ok(json!([
+                {
+                    "service_key": ":1.42/StatusNotifierItem",
+                    "bus_name": ":1.42",
+                    "object_path": "/StatusNotifierItem",
+                    "id": "discord",
+                    "title": "Discord",
+                    "status": "active",
+                    "icon_name": "discord",
+                    "is_symbolic": false,
+                    "tooltip_title": "Discord",
+                    "item_is_menu": false,
+                    "menu_path": "/MenuBar"
+                },
+                {
+                    "service_key": ":1.99/StatusNotifierItem",
+                    "bus_name": ":1.99",
+                    "object_path": "/StatusNotifierItem",
+                    "id": "nm-applet",
+                    "title": "NetworkManager",
+                    "status": "active",
+                    "icon_name": "network-wireless-symbolic",
+                    "is_symbolic": true,
+                    "item_is_menu": false
+                }
+            ])),
+            (ServiceDomain::Tray, "open_dbusmenu") => Ok(json!({
+                "id": 0,
+                "children": [
+                    {
+                        "id": 1,
+                        "label": "_Open Discord",
+                        "enabled": true,
+                        "visible": true,
+                        "is_separator": false
+                    },
+                    {
+                        "id": 2,
+                        "label": "",
+                        "enabled": true,
+                        "visible": true,
+                        "is_separator": true
+                    },
+                    {
+                        "id": 3,
+                        "label": "_Quit",
+                        "enabled": true,
+                        "visible": true,
+                        "is_separator": false
+                    }
+                ]
+            })),
+            (
+                ServiceDomain::Tray,
+                "activate"
+                | "secondary_activate"
+                | "scroll"
+                | "click_menu_item"
+                | "context_menu_fallback",
+            ) => Ok(json!({ "ok": true })),
+
+            (ServiceDomain::PipeWire, "audio_status" | "snapshot" | "state") => {
+                Ok(s.pipewire_snapshot())
+            }
+            (ServiceDomain::PipeWire, "toggle_mute") => {
+                s.sink_muted = !s.sink_muted;
+                Ok(s.pipewire_snapshot())
+            }
+            (ServiceDomain::PipeWire, "set_volume") => {
+                if let Some(arr) = params.as_array()
+                    && let Some(vol) = arr.get(1).and_then(Value::as_f64)
+                {
+                    s.sink_volume = vol.clamp(0.0, 1.5);
+                }
+                Ok(s.pipewire_snapshot())
+            }
+            (ServiceDomain::PipeWire, "set_default_sink") => {
+                if let Some(id) = params.as_u64() {
+                    s.default_sink_id = id as u32;
+                }
+                Ok(s.pipewire_snapshot())
+            }
+            (ServiceDomain::PipeWire, _) => Ok(s.pipewire_snapshot()),
+
+            (ServiceDomain::Network, "status") => Ok(s.network_snapshot()),
+            (ServiceDomain::Network, "wifi_list") => {
+                Ok(s.network_snapshot()["access_points"].clone())
+            }
+            (ServiceDomain::Network, "stats") => Ok(s.network_snapshot()["stats"].clone()),
+            (ServiceDomain::Network, "set_radio") => {
+                if let Some(enabled) = params.as_bool() {
+                    s.wireless_enabled = enabled;
+                }
+                Ok(s.network_snapshot())
+            }
+            (ServiceDomain::Network, "scan" | "connect" | "disconnect" | "forget") => {
+                Ok(json!({ "ok": true }))
+            }
+
+            (ServiceDomain::Power, "state") => Ok(s.power_snapshot()),
+            (ServiceDomain::Power, "profiles") => {
+                Ok(json!(["power-saver", "balanced", "performance"]))
+            }
+            (ServiceDomain::Power, "active_profile") => Ok(Value::String(s.active_profile.clone())),
+            (ServiceDomain::Power, "set_profile") => {
+                if let Some(prof) = params.as_str() {
+                    s.active_profile = prof.to_owned();
+                }
+                Ok(json!({ "ok": true, "active_profile": s.active_profile }))
+            }
+            (ServiceDomain::Power, "set_charge_limit") => {
+                if let Some(arr) = params.as_array() {
+                    if let Some(enabled) = arr.first().and_then(Value::as_bool) {
+                        s.charge_limit_enabled = enabled;
+                    }
+                    if let Some(pct) = arr.get(1).and_then(Value::as_u64) {
+                        s.charge_limit_percent = pct as u32;
+                    }
+                }
+                Ok(json!({ "ok": true }))
+            }
+            (ServiceDomain::Power, "top_up_once") => Ok(json!({ "ok": true })),
+
+            _ => Ok(json!({ "ok": true })),
+        }
+    }
+
+    fn notifications_status(&self, ext_id: &str) -> HostResult<Value> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), "status".to_owned()));
+        Ok(json!({
+            "owned_dbus": true,
+            "dnd": s.dnd,
+            "active_count": 1,
+            "history_count": s.history.len(),
+            "unread_count": s.unread_count,
+            "muted_apps": []
+        }))
+    }
+
+    fn notifications_list_active(&self, ext_id: &str) -> HostResult<Value> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), "list_active".to_owned()));
+        let active: Vec<Value> = s
+            .history
+            .iter()
+            .filter(|item| item["is_active"].as_bool().unwrap_or(false))
+            .cloned()
+            .collect();
+        Ok(Value::Array(active))
+    }
+
+    fn notifications_list_history(&self, ext_id: &str, _limit: Option<usize>) -> HostResult<Value> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), "list_history".to_owned()));
+        Ok(Value::Array(s.history.clone()))
+    }
+
+    fn notifications_is_dnd(&self, ext_id: &str) -> HostResult<bool> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), "is_dnd".to_owned()));
+        Ok(s.dnd)
+    }
+
+    fn notifications_set_dnd(&self, ext_id: &str, enabled: bool) -> HostResult<bool> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), "set_dnd".to_owned()));
+        s.dnd = enabled;
+        Ok(s.dnd)
+    }
+
+    fn notifications_toggle_dnd(&self, ext_id: &str) -> HostResult<bool> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), "toggle_dnd".to_owned()));
+        s.dnd = !s.dnd;
+        Ok(s.dnd)
+    }
+
+    fn notifications_mark_all_read(&self, ext_id: &str) -> HostResult<()> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), "mark_all_read".to_owned()));
+        s.unread_count = 0;
+        for item in &mut s.history {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("read".to_owned(), Value::Bool(true));
+            }
+        }
+        Ok(())
+    }
+
+    fn notifications_remove_history(&self, ext_id: &str, id: u32) -> HostResult<bool> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), format!("remove_history:{id}")));
+        let before = s.history.len();
+        s.history
+            .retain(|item| item["id"].as_u64() != Some(u64::from(id)));
+        Ok(s.history.len() != before)
+    }
+
+    fn notifications_clear_history(&self, ext_id: &str) -> HostResult<()> {
+        let mut s = self.lock_state();
+        s.notification_calls
+            .push((ext_id.to_owned(), "clear_history".to_owned()));
+        s.history.clear();
+        s.unread_count = 0;
+        Ok(())
+    }
+
+    fn notifications_set_app_muted(
+        &self,
+        ext_id: &str,
+        app_name: &str,
+        muted: bool,
+    ) -> HostResult<()> {
+        self.lock_state().notification_calls.push((
+            ext_id.to_owned(),
+            format!("set_app_muted:{app_name}:{muted}"),
+        ));
+        Ok(())
+    }
+
+    fn notifications_invoke(&self, ext_id: &str, id: Option<u32>) -> HostResult<bool> {
+        self.lock_state()
+            .notification_calls
+            .push((ext_id.to_owned(), format!("invoke:{id:?}")));
+        Ok(true)
+    }
+
+    fn notifications_invoke_action(&self, ext_id: &str, id: u32, key: &str) -> HostResult<bool> {
+        self.lock_state()
+            .notification_calls
+            .push((ext_id.to_owned(), format!("invoke_action:{id}:{key}")));
+        Ok(true)
+    }
+
+    fn notifications_send_test(&self, ext_id: &str) -> HostResult<u32> {
+        self.lock_state()
+            .notification_calls
+            .push((ext_id.to_owned(), "send_test".to_owned()));
+        Ok(999)
+    }
+}
+
+fn bundled_extensions_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")
+}
+
+fn assert_not_error_badge(ext_id: &str, node: &ViewNode) {
+    if let ViewNode::BarIconButton { props, .. } = node
+        && let Some(key) = &props.events.key
+    {
+        assert!(
+            !key.starts_with("error:"),
+            "extension '{ext_id}' rendered an isolated error badge: {node:?}"
+        );
+    }
+}
+
+fn count_nodes(node: &ViewNode) -> usize {
+    match node {
+        ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Scroll { children, .. }
+        | ViewNode::Grid { children, .. }
+        | ViewNode::Box { children, .. } => 1 + children.iter().map(count_nodes).sum::<usize>(),
+        ViewNode::PanelHero { trailing, .. } | ViewNode::SectionHeader { trailing, .. } => {
+            1 + trailing.as_deref().map_or(0, count_nodes)
+        }
+        _ => 1,
+    }
+}
+
+fn collect_texts<'a>(node: &'a ViewNode, out: &mut Vec<&'a str>) {
+    match node {
+        ViewNode::Text { text, .. } => out.push(text.as_str()),
+        ViewNode::BarIconButton {
+            label: Some(lbl), ..
+        } => {
+            out.push(lbl.as_str());
+        }
+        ViewNode::Button { label, .. } => out.push(label.as_str()),
+        ViewNode::Toggle { label, .. } => out.push(label.as_str()),
+        ViewNode::PanelHero {
+            title,
+            subtitle,
+            trailing,
+            ..
+        } => {
+            out.push(title.as_str());
+            if let Some(sub) = subtitle {
+                out.push(sub.as_str());
+            }
+            if let Some(tr) = trailing {
+                collect_texts(tr, out);
+            }
+        }
+        ViewNode::SectionHeader {
+            title, trailing, ..
+        } => {
+            out.push(title.as_str());
+            if let Some(tr) = trailing {
+                collect_texts(tr, out);
+            }
+        }
+        ViewNode::MenuRow { label, .. } => out.push(label.as_str()),
+        ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Scroll { children, .. }
+        | ViewNode::Grid { children, .. }
+        | ViewNode::Box { children, .. } => {
+            for child in children {
+                collect_texts(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn all_bundled_extensions_discover_load_render_and_handle_actions_cleanly() {
+    let host = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(bundled_extensions_dir()), None);
+
+    let load_errors = mgr.discover_and_load();
+    assert!(
+        load_errors.is_empty(),
+        "expected ZERO load errors across all bundled extensions, got: {load_errors:?}"
+    );
+
+    let summaries = mgr.list_extensions();
+    let loaded_ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(loaded_ids, BUNDLED_EXTENSION_IDS);
+
+    for summary in &summaries {
+        assert_eq!(summary.source, ManifestSource::Bundled);
+        assert_eq!(
+            summary.status,
+            ExtensionStatus::Active,
+            "extension '{}' failed to activate",
+            summary.id
+        );
+    }
+
+    let monitor_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..MonitorCtx::default()
+    };
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..PanelCtx::default()
+    };
+    let overlay_ctx = OverlayCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..OverlayCtx::default()
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. kylver.workspaces (bar)
+    // -------------------------------------------------------------------------
+    assert!(
+        mgr.extension_manifest("kylver.workspaces")
+            .expect("workspaces manifest")
+            .has_kind(ExtensionKind::Bar)
+    );
+    let ws_bar = mgr
+        .render_bar("kylver.workspaces", &monitor_ctx)
+        .expect("kylver.workspaces must render bar ViewNode");
+    assert_not_error_badge("kylver.workspaces", &ws_bar);
+    assert!(
+        count_nodes(&ws_bar) >= 7,
+        "expected >= 5 slots + occupied ws 6 + layout badge"
+    );
+    let mut ws_texts = Vec::new();
+    collect_texts(&ws_bar, &mut ws_texts);
+    assert!(
+        ws_texts.contains(&"Master"),
+        "expected Master badge, got {ws_texts:?}"
+    );
+
+    mgr.dispatch_action("kylver.workspaces", "switch_workspace", json!({ "id": 2 }))
+        .expect("switch_workspace action");
+    mgr.dispatch_action("kylver.workspaces", "cycle_layout", Value::Null)
+        .expect("cycle_layout action");
+    let ws_bar_after = mgr
+        .render_bar("kylver.workspaces", &monitor_ctx)
+        .expect("workspaces rerender");
+    assert_not_error_badge("kylver.workspaces", &ws_bar_after);
+    let mut ws_texts_after = Vec::new();
+    collect_texts(&ws_bar_after, &mut ws_texts_after);
+    assert!(
+        ws_texts_after.contains(&"Dwindle"),
+        "expected cycled Dwindle badge, got {ws_texts_after:?}"
+    );
+    assert_eq!(host.lock_state().active_workspace, 2);
+    assert_eq!(host.lock_state().active_layout, "dwindle");
+
+    // -------------------------------------------------------------------------
+    // 2. kylver.clock (bar)
+    // -------------------------------------------------------------------------
+    let clock_bar = mgr
+        .render_bar("kylver.clock", &monitor_ctx)
+        .expect("kylver.clock must render bar ViewNode");
+    assert_not_error_badge("kylver.clock", &clock_bar);
+    let mut clock_texts = Vec::new();
+    collect_texts(&clock_bar, &mut clock_texts);
+    assert!(
+        clock_texts.iter().any(|t| t.contains("09:42")),
+        "expected formatted clock time, got {clock_texts:?}"
+    );
+
+    mgr.dispatch_action("kylver.clock", "toggle_seconds", Value::Null)
+        .expect("toggle_seconds action");
+    mgr.dispatch_action("kylver.clock", "cycle_mode", Value::Null)
+        .expect("cycle_mode action");
+    let clock_bar_after = mgr
+        .render_bar("kylver.clock", &monitor_ctx)
+        .expect("clock rerender");
+    let mut clock_texts_after = Vec::new();
+    collect_texts(&clock_bar_after, &mut clock_texts_after);
+    assert!(
+        clock_texts_after.iter().any(|t| t.contains("09:42:15")),
+        "expected seconds after toggle_seconds, got {clock_texts_after:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. kylver.tray (bar + panel)
+    // -------------------------------------------------------------------------
+    let tray_bar = mgr
+        .render_bar("kylver.tray", &monitor_ctx)
+        .expect("kylver.tray must render bar ViewNode");
+    assert_not_error_badge("kylver.tray", &tray_bar);
+    assert!(count_nodes(&tray_bar) >= 3);
+
+    let tray_manage = mgr
+        .render_panel("kylver.tray", &panel_ctx)
+        .expect("kylver.tray must render manage panel ViewNode");
+    assert_not_error_badge("kylver.tray", &tray_manage);
+    let mut tray_texts = Vec::new();
+    collect_texts(&tray_manage, &mut tray_texts);
+    assert!(
+        tray_texts.contains(&"Discord"),
+        "expected Discord tray item in Manage Tray panel, got {tray_texts:?}"
+    );
+    assert!(
+        !tray_texts.contains(&"NetworkManager"),
+        "shell-owned nm-applet should be filtered out by default"
+    );
+
+    mgr.dispatch_action(
+        "kylver.tray",
+        "manage_toggle_pin",
+        json!({ "id": "discord" }),
+    )
+    .expect("manage_toggle_pin");
+    mgr.dispatch_action(
+        "kylver.tray",
+        "item_context_menu",
+        json!({
+            "id": ":1.42/StatusNotifierItem",
+            "item_id": "discord",
+            "title": "Discord",
+            "has_menu": true
+        }),
+    )
+    .expect("item_context_menu");
+    let tray_menu = mgr
+        .render_panel("kylver.tray", &panel_ctx)
+        .expect("kylver.tray must render DBusMenu ViewNode");
+    assert_not_error_badge("kylver.tray", &tray_menu);
+    let mut menu_texts = Vec::new();
+    collect_texts(&tray_menu, &mut menu_texts);
+    assert!(
+        menu_texts.contains(&"Open Discord") && menu_texts.contains(&"Quit"),
+        "expected cleaned DBusMenu entries, got {menu_texts:?}"
+    );
+    mgr.dispatch_action("kylver.tray", "menu_click_item", json!({ "menu_id": 1 }))
+        .expect("menu_click_item");
+
+    // -------------------------------------------------------------------------
+    // 4. kylver.audio (bar + panel)
+    // -------------------------------------------------------------------------
+    let audio_bar = mgr
+        .render_bar("kylver.audio", &monitor_ctx)
+        .expect("kylver.audio must render bar ViewNode");
+    assert_not_error_badge("kylver.audio", &audio_bar);
+
+    let audio_panel = mgr
+        .render_panel("kylver.audio", &panel_ctx)
+        .expect("kylver.audio must render panel ViewNode");
+    assert_not_error_badge("kylver.audio", &audio_panel);
+    let mut audio_texts = Vec::new();
+    collect_texts(&audio_panel, &mut audio_texts);
+    assert!(
+        audio_texts.contains(&"Built-in Speakers")
+            && audio_texts.contains(&"Studio Headphones")
+            && audio_texts.contains(&"Firefox"),
+        "expected sinks and app stream in audio panel, got {audio_texts:?}"
+    );
+
+    mgr.dispatch_action("kylver.audio", "toggle_output_mute", Value::Null)
+        .expect("toggle_output_mute");
+    assert!(host.lock_state().sink_muted);
+    mgr.dispatch_action(
+        "kylver.audio",
+        "output_volume_change",
+        json!({ "value": 85 }),
+    )
+    .expect("output_volume_change");
+    assert!((host.lock_state().sink_volume - 0.85).abs() < 1e-6);
+    mgr.dispatch_action("kylver.audio", "set_default_sink", json!({ "id": 43 }))
+        .expect("set_default_sink");
+    assert_eq!(host.lock_state().default_sink_id, 43);
+
+    // -------------------------------------------------------------------------
+    // 5. kylver.network (bar + panel)
+    // -------------------------------------------------------------------------
+    let net_bar = mgr
+        .render_bar("kylver.network", &monitor_ctx)
+        .expect("kylver.network must render bar ViewNode");
+    assert_not_error_badge("kylver.network", &net_bar);
+
+    let net_panel = mgr
+        .render_panel("kylver.network", &panel_ctx)
+        .expect("kylver.network must render panel ViewNode");
+    assert_not_error_badge("kylver.network", &net_panel);
+    let mut net_texts = Vec::new();
+    collect_texts(&net_panel, &mut net_texts);
+    assert!(
+        net_texts.contains(&"KylverLab-5G") && net_texts.contains(&"CoffeeShop-Guest"),
+        "expected Wi-Fi SSIDs in network panel, got {net_texts:?}"
+    );
+
+    mgr.dispatch_action(
+        "kylver.network",
+        "select_ap",
+        json!({
+            "ssid": "CoffeeShop-Guest",
+            "bssid": "AA:BB:CC:DD:EE:02",
+            "secured": true,
+            "known": false
+        }),
+    )
+    .expect("select_ap opens passphrase prompt");
+    let net_panel_prompt = mgr
+        .render_panel("kylver.network", &panel_ctx)
+        .expect("network panel with prompt");
+    let mut prompt_texts = Vec::new();
+    collect_texts(&net_panel_prompt, &mut prompt_texts);
+    assert!(
+        prompt_texts.contains(&"Connect to CoffeeShop-Guest"),
+        "expected inline passphrase prompt, got {prompt_texts:?}"
+    );
+    mgr.dispatch_action(
+        "kylver.network",
+        "password_submit",
+        json!({ "value": "secret-pass" }),
+    )
+    .expect("password_submit");
+    mgr.dispatch_action(
+        "kylver.network",
+        "toggle_radio",
+        json!({ "checked": false }),
+    )
+    .expect("toggle_radio");
+    assert!(!host.lock_state().wireless_enabled);
+
+    // -------------------------------------------------------------------------
+    // 6. kylver.power (bar + panel)
+    // -------------------------------------------------------------------------
+    let power_bar = mgr
+        .render_bar("kylver.power", &monitor_ctx)
+        .expect("kylver.power must render bar ViewNode");
+    assert_not_error_badge("kylver.power", &power_bar);
+    let mut power_bar_texts = Vec::new();
+    collect_texts(&power_bar, &mut power_bar_texts);
+    assert!(
+        power_bar_texts.contains(&"78%"),
+        "expected battery percentage label, got {power_bar_texts:?}"
+    );
+
+    let power_panel = mgr
+        .render_panel("kylver.power", &panel_ctx)
+        .expect("kylver.power must render panel ViewNode");
+    assert_not_error_badge("kylver.power", &power_panel);
+    assert!(count_nodes(&power_panel) >= 12);
+
+    mgr.dispatch_action(
+        "kylver.power",
+        "set_power_profile",
+        json!({ "value": "performance" }),
+    )
+    .expect("set_power_profile");
+    assert_eq!(host.lock_state().active_profile, "performance");
+    mgr.dispatch_action(
+        "kylver.power",
+        "toggle_charge_limit",
+        json!({ "checked": false }),
+    )
+    .expect("toggle_charge_limit");
+    assert!(!host.lock_state().charge_limit_enabled);
+
+    // -------------------------------------------------------------------------
+    // 7. kylver.notifications (bar + panel)
+    // -------------------------------------------------------------------------
+    let notif_bar = mgr
+        .render_bar("kylver.notifications", &monitor_ctx)
+        .expect("kylver.notifications must render bar ViewNode");
+    assert_not_error_badge("kylver.notifications", &notif_bar);
+    let mut notif_bar_texts = Vec::new();
+    collect_texts(&notif_bar, &mut notif_bar_texts);
+    assert!(
+        notif_bar_texts.contains(&"2"),
+        "expected unread badge '2', got {notif_bar_texts:?}"
+    );
+
+    let notif_panel = mgr
+        .render_panel("kylver.notifications", &panel_ctx)
+        .expect("kylver.notifications must render panel ViewNode");
+    assert_not_error_badge("kylver.notifications", &notif_panel);
+    let mut notif_panel_texts = Vec::new();
+    collect_texts(&notif_panel, &mut notif_panel_texts);
+    assert!(
+        notif_panel_texts.contains(&"Build succeeded")
+            && notif_panel_texts.contains(&"Low disk space"),
+        "expected notification entries in panel, got {notif_panel_texts:?}"
+    );
+
+    mgr.dispatch_action("kylver.notifications", "toggle_dnd", Value::Null)
+        .expect("toggle_dnd");
+    assert!(host.lock_state().dnd);
+    mgr.dispatch_action("kylver.notifications", "clear_history", Value::Null)
+        .expect("clear_history");
+    assert!(host.lock_state().history.is_empty());
+
+    // -------------------------------------------------------------------------
+    // 8. kylver.osd (hud)
+    // -------------------------------------------------------------------------
+    assert!(
+        mgr.extension_manifest("kylver.osd")
+            .expect("osd manifest")
+            .has_kind(ExtensionKind::Hud)
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", &overlay_ctx).is_none(),
+        "kylver.osd must return None when inactive for zero idle HUD overhead"
+    );
+
+    let notified_brightness = mgr.deliver_event(
+        "osd.brightness",
+        json!({ "label": "Brightness", "percent": 72, "timeout_ms": 200 }),
+    );
+    assert!(
+        notified_brightness.iter().any(|id| id == "kylver.osd"),
+        "kylver.osd must subscribe to osd.brightness"
+    );
+    let osd_hud = mgr
+        .render_hud("kylver.osd", &overlay_ctx)
+        .expect("kylver.osd must render HUD pill after osd.brightness event");
+    assert_not_error_badge("kylver.osd", &osd_hud);
+    let mut osd_texts = Vec::new();
+    collect_texts(&osd_hud, &mut osd_texts);
+    assert!(
+        osd_texts.contains(&"Brightness") && osd_texts.contains(&"72%"),
+        "expected Brightness 72% OSD pill, got {osd_texts:?}"
+    );
+
+    // Auto-dismiss timer hides OSD pill cleanly.
+    let fired = mgr.tick_timers(Instant::now() + Duration::from_millis(500));
+    assert!(
+        fired.iter().any(|id| id == "kylver.osd"),
+        "expected OSD dismiss timer to fire"
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", &overlay_ctx).is_none(),
+        "OSD pill should hide after dismiss timer fires"
+    );
+
+    // Reactive PipeWire volume change also triggers the OSD pill.
+    let updated_pw = host.lock_state().pipewire_snapshot();
+    let notified_pw = mgr.deliver_event("pipewire.changed", updated_pw);
+    assert!(notified_pw.iter().any(|id| id == "kylver.osd"));
+    let vol_hud = mgr
+        .render_hud("kylver.osd", &overlay_ctx)
+        .expect("kylver.osd must render volume HUD pill after pipewire.changed");
+    assert_not_error_badge("kylver.osd", &vol_hud);
+
+    // -------------------------------------------------------------------------
+    // Final invariant: ZERO extensions entered Error status during full run.
+    // -------------------------------------------------------------------------
+    for id in BUNDLED_EXTENSION_IDS {
+        assert_eq!(
+            mgr.extension_status(id),
+            Some(&ExtensionStatus::Active),
+            "extension '{id}' entered non-Active status"
+        );
+        let diag = mgr.diagnostics(id).expect("extension diagnostics");
+        assert_eq!(
+            diag.errors, 0,
+            "extension '{id}' recorded runtime errors: {diag:?}"
+        );
+    }
+}

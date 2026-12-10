@@ -1,0 +1,17 @@
+id = "kylver.audio"
+name = "Audio"
+version = "1.0.0"
+description = "PipeWire volume indicator and mixer panel for outputs, microphones, and per-app streams"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["pipewire", "ui", "ipc"]
+
+[defaults]
+show_percentage = false
+
+[[settings_schema]]
+key = "show_percentage"
+label = "Show volume percentage"
+description = "Display the active output volume percentage next to the bar icon"
+section = "Bar"
+type = "bool"

@@ -1,0 +1,28 @@
+id = "kylver.workspaces"
+name = "Workspaces"
+version = "1.0.0"
+description = "Interactive workspace strip and active layout indicator powered by Kylver's native compositor snapshots"
+entry = "init.luau"
+kinds = ["bar"]
+capabilities = ["compositor", "ipc"]
+
+[defaults]
+min_slots = 5
+show_layout_badge = true
+
+[[settings_schema]]
+key = "min_slots"
+label = "Minimum visible workspaces"
+description = "Number of workspace slots always shown on the bar even when empty"
+section = "Bar"
+type = "int"
+min = 1
+max = 10
+step = 1
+
+[[settings_schema]]
+key = "show_layout_badge"
+label = "Show active layout indicator"
+description = "Display a clickable layout badge next to the workspace strip"
+section = "Bar"
+type = "bool"

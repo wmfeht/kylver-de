@@ -1,0 +1,25 @@
+id = "kylver.notifications"
+name = "Notifications"
+version = "1.0.0"
+description = "Notification Center bar indicator, history panel, per-app grouping, and Do Not Disturb toggle"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["notifications", "ui", "ipc"]
+
+[defaults]
+show_unread_count = true
+group_by_app = true
+
+[[settings_schema]]
+key = "show_unread_count"
+label = "Show unread count"
+description = "Display the unread notification count next to the bar bell icon"
+section = "Bar"
+type = "bool"
+
+[[settings_schema]]
+key = "group_by_app"
+label = "Group by application"
+description = "Default Notification Center view to collapsible per-application groups"
+section = "Panel"
+type = "bool"
