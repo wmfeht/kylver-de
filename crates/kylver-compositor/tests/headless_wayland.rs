@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::Write,
+    io::{Read, Write},
     os::fd::AsFd,
     os::unix::net::UnixStream,
     path::Path,
@@ -15,9 +15,11 @@ use kylver_core::{KeyChord, Size};
 use rustix::fs::MemfdFlags;
 use tempfile::TempDir;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle,
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
     protocol::{
-        wl_buffer, wl_compositor, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+        wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+        wl_data_source, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface,
     },
 };
 use wayland_protocols::xdg::{
@@ -89,6 +91,20 @@ struct TestClient {
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    seat: Option<wl_seat::WlSeat>,
+    data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    pointer: Option<wl_pointer::WlPointer>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    last_button_press_serial: Option<u32>,
+    dnd_offers: Vec<String>,
+    active_offer: Option<wl_data_offer::WlDataOffer>,
+    dnd_entered: bool,
+    dnd_motion_count: usize,
+    dnd_dropped: bool,
+    dnd_payload_to_send: Option<String>,
+    dnd_drop_performed: bool,
+    dnd_finished: bool,
+    dnd_cancelled: bool,
     windows: HashMap<u32, WindowEvents>,
     popups: HashMap<u32, PopupEvents>,
     pending_serials: HashMap<u32, u32>,
@@ -229,7 +245,18 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                     );
                 }
                 "wl_seat" => {
-                    let _ = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ());
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ()));
+                }
+                "wl_data_device_manager" => {
+                    state.data_device_manager = Some(
+                        registry.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ),
+                    );
                 }
                 "wl_output" => {
                     let _ =
@@ -334,7 +361,113 @@ wayland_client::delegate_noop!(TestClient: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(TestClient: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(TestClient: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(TestClient: ignore wl_output::WlOutput);
+wayland_client::delegate_noop!(TestClient: ignore wl_data_device_manager::WlDataDeviceManager);
 wayland_client::delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+
+impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+        {
+            state.last_button_press_serial = Some(serial);
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                state.active_offer = Some(id);
+            }
+            wl_data_device::Event::Enter { serial, id, .. } => {
+                state.dnd_entered = true;
+                if let Some(offer) = id {
+                    offer.accept(serial, Some("text/uri-list".to_owned()));
+                    offer.set_actions(
+                        wl_data_device_manager::DndAction::Copy
+                            | wl_data_device_manager::DndAction::Move,
+                        wl_data_device_manager::DndAction::Copy,
+                    );
+                    state.active_offer = Some(offer);
+                }
+            }
+            wl_data_device::Event::Motion { .. } => {
+                state.dnd_motion_count += 1;
+            }
+            wl_data_device::Event::Drop => {
+                state.dnd_dropped = true;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(TestClient, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            state.dnd_offers.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                if let Some(ref payload) = state.dnd_payload_to_send {
+                    let mut file = File::from(fd);
+                    let _ = file.write_all(payload.as_bytes());
+                }
+            }
+            wl_data_source::Event::DndDropPerformed => {
+                state.dnd_drop_performed = true;
+            }
+            wl_data_source::Event::DndFinished => {
+                state.dnd_finished = true;
+            }
+            wl_data_source::Event::Cancelled => {
+                state.dnd_cancelled = true;
+            }
+            _ => {}
+        }
+    }
+}
 
 #[test]
 fn advertises_core_protocols_and_prunes_wlr_layer_shell() {
@@ -577,6 +710,165 @@ fn chromium_protocols_xdg_popup_unconstraining_reposition_and_fullscreen() {
 
     w1.destroy();
     let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn drag_and_drop_transfers_file_uri_between_two_clients() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    // Bind wl_pointer and wl_data_device on both clients.
+    state_a.pointer = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_pointer(&qh_a, ()),
+    );
+    state_a.data_device = Some(
+        state_a
+            .data_device_manager
+            .as_ref()
+            .expect("ddm A")
+            .get_data_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.pointer = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_pointer(&qh_b, ()),
+    );
+    state_b.data_device = Some(
+        state_b
+            .data_device_manager
+            .as_ref()
+            .expect("ddm B")
+            .get_data_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    // Map Window A (left master: x=12..543) and Window B (right stack: x=553..988).
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    queue_a.roundtrip(&mut state_a).expect("roundtrip A");
+
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    queue_b.roundtrip(&mut state_b).expect("roundtrip B");
+    queue_a.roundtrip(&mut state_a).expect("roundtrip A split");
+
+    // Press left mouse button over Window A to establish an implicit pointer grab serial.
+    harness
+        .handle
+        .send_pointer_motion(200.0, 300.0)
+        .expect("move pointer over A");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("press left button on A");
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.last_button_press_serial.is_some()
+    });
+    let press_serial = state_a.last_button_press_serial.expect("press serial");
+
+    // Client A starts a file URI drag with a preview icon surface.
+    let expected_uri = "file:///home/user/report.pdf\r\n";
+    state_a.dnd_payload_to_send = Some(expected_uri.to_owned());
+    let source = state_a
+        .data_device_manager
+        .as_ref()
+        .expect("ddm A")
+        .create_data_source(&qh_a, ());
+    source.offer("text/uri-list".to_owned());
+    source.set_actions(
+        wl_data_device_manager::DndAction::Copy | wl_data_device_manager::DndAction::Move,
+    );
+    let drag_icon = state_a
+        .compositor
+        .as_ref()
+        .expect("compositor A")
+        .create_surface(&qh_a, ());
+    drag_icon.commit();
+    state_a.data_device.as_ref().expect("dd A").start_drag(
+        Some(&source),
+        &win_a.surface,
+        Some(&drag_icon),
+        press_serial,
+    );
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("start_drag roundtrip");
+
+    // Drag pointer across onto Window B and move slightly inside it.
+    harness
+        .handle
+        .send_pointer_motion(760.0, 300.0)
+        .expect("drag over B");
+    harness
+        .handle
+        .send_pointer_motion(775.0, 310.0)
+        .expect("drag motion inside B");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.dnd_entered
+            && s.dnd_motion_count >= 1
+            && s.dnd_offers.iter().any(|m| m == "text/uri-list")
+    });
+    // Flush B's accept + set_actions to the compositor before dropping.
+    queue_b.roundtrip(&mut state_b).expect("roundtrip B accept");
+
+    // Release button over Window B to perform the drop.
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release button over B");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.dnd_dropped
+    });
+
+    // Client B receives the file URI payload over a Unix pipe and marks the drop finished.
+    let (read_fd, write_fd) = rustix::pipe::pipe().expect("create DnD pipe");
+    let offer = state_b
+        .active_offer
+        .clone()
+        .expect("active data offer on B");
+    offer.receive("text/uri-list".to_owned(), write_fd.as_fd());
+    drop(write_fd);
+    queue_b.roundtrip(&mut state_b).expect("flush receive on B");
+
+    // Pump Client A so it handles `wl_data_source::send` and writes the URI to the pipe.
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.dnd_drop_performed
+    });
+
+    let mut received = String::new();
+    File::from(read_fd)
+        .read_to_string(&mut received)
+        .expect("read file URI from DnD pipe");
+    assert_eq!(received, expected_uri);
+
+    offer.finish();
+    queue_b.roundtrip(&mut state_b).expect("flush finish on B");
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.dnd_finished
+    });
+    assert!(!state_a.dnd_cancelled);
+
+    drag_icon.destroy();
+    source.destroy();
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_a, &mut state_a);
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
     harness.handle.stop().expect("clean headless shutdown");
 }
 

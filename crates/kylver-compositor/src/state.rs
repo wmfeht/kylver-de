@@ -51,7 +51,10 @@ use smithay::{
         wayland_server::{
             Client, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
-            protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
+            protocol::{
+                wl_buffer, wl_data_device_manager::DndAction, wl_data_source::WlDataSource,
+                wl_output, wl_seat, wl_surface::WlSurface,
+            },
         },
     },
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform},
@@ -77,7 +80,7 @@ use smithay::{
             SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-                set_data_device_focus,
+                default_action_chooser, set_data_device_focus,
             },
             primary_selection::{
                 PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
@@ -103,6 +106,15 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{focus::FocusTarget, xwayland::ManagedWindow};
+
+/// Active client-supplied drag-and-drop preview surface and accumulated hotspot offset.
+#[derive(Debug, Clone)]
+pub struct DndIcon {
+    /// Drag preview `wl_surface` supplied to `wl_data_device::start_drag`.
+    pub surface: WlSurface,
+    /// Accumulated surface attach/offset delta relative to the pointer hotspot.
+    pub offset: Point<i32, Logical>,
+}
 
 /// Per-client Wayland state attached to each connected client.
 #[derive(Default)]
@@ -197,6 +209,10 @@ pub struct KylverState {
     pub pointer: PointerHandle<Self>,
     /// Current client-requested cursor image status (`Default`, `Named`, `Surface`, `Hidden`).
     pub cursor_status: CursorImageStatus,
+    /// Whether a client-initiated Wayland drag-and-drop grab is currently active.
+    pub dnd_active: bool,
+    /// Active drag-and-drop preview icon surface (if supplied by the drag source client).
+    pub dnd_icon: Option<DndIcon>,
     /// Primary virtual or nested output.
     pub output: Output,
     /// Map of managed [`WindowId`] to either a Wayland `xdg_toplevel` or X11 `X11Surface`.
@@ -356,6 +372,8 @@ impl KylverState {
             keyboard,
             pointer,
             cursor_status: CursorImageStatus::default_named(),
+            dnd_active: false,
+            dnd_icon: None,
             output,
             windows: HashMap::new(),
             surface_to_window: HashMap::new(),
@@ -1072,6 +1090,9 @@ impl KylverState {
         if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status {
             send_frames_surface_tree(cursor_surface, time_ms);
         }
+        if let Some(ref dnd_icon) = self.dnd_icon {
+            send_frames_surface_tree(&dnd_icon.surface, time_ms);
+        }
     }
 
     /// Returns whether the Wayland seat pointer currently holds an active grab (e.g. a Chromium
@@ -1079,6 +1100,126 @@ impl KylverState {
     #[must_use]
     pub fn has_popup_grab(&self) -> bool {
         self.pointer.is_grabbed()
+    }
+
+    /// Refreshes pointer focus (or active `DnDGrab` target surface) at the current pointer
+    /// coordinates without moving the cursor (used after DnD drops and cross-workspace drags).
+    pub fn refresh_pointer_focus(&mut self, time_msec: u32) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = self.surface_under_pointer();
+        let pointer = self.pointer.clone();
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: self.pointer_location,
+                serial,
+                time: time_msec,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    /// Cancels an active client-initiated drag-and-drop session (e.g. when pressing `Escape`),
+    /// sending `wl_data_source::cancelled` and restoring pointer focus cleanly.
+    pub fn cancel_dnd(&mut self, serial: Serial, time_msec: u32) {
+        if !self.dnd_active {
+            return;
+        }
+        let pointer = self.pointer.clone();
+        // Clear the DnD hover focus first so `DnDGrab::unset` treats the release as cancelled
+        // rather than a validated drop on the surface under the cursor.
+        pointer.motion(
+            self,
+            None,
+            &MotionEvent {
+                location: self.pointer_location,
+                serial,
+                time: time_msec,
+            },
+        );
+        pointer.unset_grab(self, serial, time_msec);
+        pointer.frame(self);
+        self.dnd_active = false;
+        self.dnd_icon = None;
+        self.refresh_pointer_focus(time_msec);
+        self.needs_redraw = true;
+    }
+
+    /// Handles a pointer button press/release (shared between live backends and headless tests).
+    pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
+        const BTN_LEFT: u32 = 0x110;
+        const BTN_RIGHT: u32 = 0x111;
+
+        let serial = SERIAL_COUNTER.next_serial();
+        let px = self.pointer_location.x as f32;
+        let py = self.pointer_location.y as f32;
+
+        if state == ButtonState::Released && self.core.active_grab().is_some() {
+            self.dispatch(Action::EndGrab);
+            return;
+        }
+
+        // When an xdg_popup or DnD grab is active, deliver button events directly to Smithay's
+        // grab without starting window move/resize grabs or stealing focus mid-drag.
+        if !self.pointer.is_grabbed() {
+            if state == ButtonState::Pressed
+                && self.is_mod_held()
+                && (button == BTN_LEFT || button == BTN_RIGHT)
+                && let Some((win_id, _, _)) = self.window_at_visual(px, py)
+            {
+                if button == BTN_LEFT {
+                    self.dispatch(Action::BeginMove {
+                        window: win_id,
+                        pointer: (px, py),
+                    });
+                } else {
+                    self.dispatch(Action::BeginResize {
+                        window: win_id,
+                        pointer: (px, py),
+                    });
+                }
+                return;
+            }
+
+            if state == ButtonState::Pressed
+                && self.popup_surface_under_pointer().is_none()
+                && let Some((win_id, _, _)) = self.window_at_visual(px, py)
+            {
+                self.dispatch(Action::FocusWindow { id: win_id });
+                // Clicking an already-focused X11 window (e.g. a Proton game after an
+                // internal popup closes) should also re-assert X11 `SetInputFocus` if the
+                // keyboard focus drifted away.
+                if let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id).cloned()
+                    && x11.wl_surface().is_some()
+                {
+                    let expected = Some(FocusTarget::X11(x11.clone()));
+                    if self.keyboard.current_focus() != expected {
+                        let keyboard = self.keyboard.clone();
+                        keyboard.set_focus(self, expected, serial);
+                    }
+                }
+            }
+        }
+
+        let was_dnd = self.dnd_active;
+        let pointer = self.pointer.clone();
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button,
+                state,
+                serial,
+                time: time_msec,
+            },
+        );
+        pointer.frame(self);
+
+        // Immediately snap normal pointer focus onto the drop target after a DnD release so hover
+        // and subsequent clicks work without requiring extra mouse movement.
+        if was_dnd && !self.dnd_active {
+            self.refresh_pointer_focus(time_msec);
+        }
     }
 
     /// Processes a backend input event (keyboard shortcuts, pointer focus, and forwarding).
@@ -1089,6 +1230,7 @@ impl KylverState {
                 let time = Event::time_msec(&event);
                 let key_state = event.state();
                 let keyboard = self.keyboard.clone();
+                let mut cancel_dnd = false;
 
                 let intercepted_actions = keyboard.input::<Vec<Action>, _>(
                     self,
@@ -1108,6 +1250,10 @@ impl KylverState {
                                 .first()
                                 .copied()
                                 .unwrap_or_else(|| keysym_handle.modified_sym());
+                            if state.dnd_active && sym.raw() == xkb::keysyms::KEY_Escape {
+                                cancel_dnd = true;
+                                return FilterResult::Intercept(Vec::new());
+                            }
                             let key_name = xkb::keysym_get_name(sym);
                             if !key_name.is_empty() {
                                 // Keep `Super` (`Logo`) active everywhere, but stop stealing `Alt`
@@ -1134,9 +1280,17 @@ impl KylverState {
                     },
                 );
 
-                if let Some(actions) = intercepted_actions {
+                if cancel_dnd {
+                    self.cancel_dnd(serial, time);
+                } else if let Some(actions) = intercepted_actions {
                     for action in actions {
                         self.dispatch(action);
+                    }
+                    // If the user switched workspaces mid-drag (e.g. `Mod+2` while dragging a
+                    // file), immediately deliver `wl_data_device::enter` to the newly visible
+                    // window under the pointer.
+                    if self.dnd_active {
+                        self.refresh_pointer_focus(time);
                     }
                 }
             }
@@ -1154,74 +1308,7 @@ impl KylverState {
                 self.apply_pointer_motion(pos, event.time_msec());
             }
             InputEvent::PointerButton { event } => {
-                const BTN_LEFT: u32 = 0x110;
-                const BTN_RIGHT: u32 = 0x111;
-
-                let serial = SERIAL_COUNTER.next_serial();
-                let button = event.button_code();
-                let state = event.state();
-                let px = self.pointer_location.x as f32;
-                let py = self.pointer_location.y as f32;
-
-                if state == ButtonState::Released && self.core.active_grab().is_some() {
-                    self.dispatch(Action::EndGrab);
-                    return;
-                }
-
-                // When an xdg_popup grab (e.g. Chromium menu/dropdown) is active, deliver button
-                // events directly to Smithay's PopupPointerGrab so clicks outside dismiss it and
-                // clicks inside activate menu items cleanly without stealing focus.
-                if !self.pointer.is_grabbed() {
-                    if state == ButtonState::Pressed
-                        && self.is_mod_held()
-                        && (button == BTN_LEFT || button == BTN_RIGHT)
-                        && let Some((win_id, _, _)) = self.window_at_visual(px, py)
-                    {
-                        if button == BTN_LEFT {
-                            self.dispatch(Action::BeginMove {
-                                window: win_id,
-                                pointer: (px, py),
-                            });
-                        } else {
-                            self.dispatch(Action::BeginResize {
-                                window: win_id,
-                                pointer: (px, py),
-                            });
-                        }
-                        return;
-                    }
-
-                    if state == ButtonState::Pressed
-                        && self.popup_surface_under_pointer().is_none()
-                        && let Some((win_id, _, _)) = self.window_at_visual(px, py)
-                    {
-                        self.dispatch(Action::FocusWindow { id: win_id });
-                        // Clicking an already-focused X11 window (e.g. a Proton game after an
-                        // internal popup closes) should also re-assert X11 `SetInputFocus` if the
-                        // keyboard focus drifted away.
-                        if let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id).cloned()
-                            && x11.wl_surface().is_some()
-                        {
-                            let expected = Some(FocusTarget::X11(x11.clone()));
-                            if self.keyboard.current_focus() != expected {
-                                let keyboard = self.keyboard.clone();
-                                keyboard.set_focus(self, expected, serial);
-                            }
-                        }
-                    }
-                }
-
-                let pointer = self.pointer.clone();
-                pointer.button(
-                    self,
-                    &ButtonEvent {
-                        button,
-                        state,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
+                self.apply_pointer_button(event.button_code(), event.state(), event.time_msec());
             }
             InputEvent::PointerAxis { event } => {
                 let source = event.source();
@@ -1469,21 +1556,32 @@ impl CompositorHandler for KylverState {
 
     fn commit(&mut self, surface: &WlSurface) {
         self.needs_redraw = true;
-        // Read committed logical buffer dimensions BEFORE `on_commit_buffer_handler` takes the
-        // buffer assignment out of `SurfaceAttributes`.
-        let committed_size = smithay::wayland::compositor::with_states(surface, |states| {
-            let mut guard = states.cached_state.get::<SurfaceAttributes>();
-            let attrs = guard.current();
-            let scale = attrs.buffer_scale.max(1);
-            attrs.buffer.as_ref().and_then(|assignment| {
-                if let smithay::wayland::compositor::BufferAssignment::NewBuffer(buf) = assignment {
-                    smithay::backend::renderer::buffer_dimensions(buf)
-                        .map(|dims| Size::new((dims.w / scale).max(1), (dims.h / scale).max(1)))
-                } else {
-                    None
-                }
-            })
-        });
+        // Read committed logical buffer dimensions and surface delta BEFORE
+        // `on_commit_buffer_handler` takes the buffer assignment out of `SurfaceAttributes`.
+        let (committed_size, buffer_delta) =
+            smithay::wayland::compositor::with_states(surface, |states| {
+                let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                let attrs = guard.current();
+                let scale = attrs.buffer_scale.max(1);
+                let size = attrs.buffer.as_ref().and_then(|assignment| {
+                    if let smithay::wayland::compositor::BufferAssignment::NewBuffer(buf) =
+                        assignment
+                    {
+                        smithay::backend::renderer::buffer_dimensions(buf)
+                            .map(|dims| Size::new((dims.w / scale).max(1), (dims.h / scale).max(1)))
+                    } else {
+                        None
+                    }
+                });
+                (size, attrs.buffer_delta)
+            });
+
+        if let Some(delta) = buffer_delta
+            && let Some(ref mut dnd_icon) = self.dnd_icon
+            && dnd_icon.surface == *surface
+        {
+            dnd_icon.offset += delta;
+        }
 
         if self.track_renderer_buffers {
             on_commit_buffer_handler::<Self>(surface);
@@ -1808,6 +1906,16 @@ impl DataDeviceHandler for KylverState {
     fn data_device_state(&self) -> &DataDeviceState {
         &self.data_device_state
     }
+
+    fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
+        if self.modifiers.ctrl && available.contains(DndAction::Copy) {
+            return DndAction::Copy;
+        }
+        if self.modifiers.shift && available.contains(DndAction::Move) {
+            return DndAction::Move;
+        }
+        default_action_chooser(available, preferred)
+    }
 }
 
 impl PrimarySelectionHandler for KylverState {
@@ -1816,7 +1924,36 @@ impl PrimarySelectionHandler for KylverState {
     }
 }
 
-impl ClientDndGrabHandler for KylverState {}
+impl ClientDndGrabHandler for KylverState {
+    fn started(
+        &mut self,
+        _source: Option<WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
+        self.deactivate_pointer_constraint();
+        self.dnd_active = true;
+        self.dnd_icon = icon.map(|surface| {
+            self.output.enter(&surface);
+            DndIcon {
+                surface,
+                offset: (0, 0).into(),
+            }
+        });
+        self.needs_redraw = true;
+        debug!(
+            has_icon = self.dnd_icon.is_some(),
+            "started Wayland DnD grab"
+        );
+    }
+
+    fn dropped(&mut self, _target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
+        self.dnd_active = false;
+        self.dnd_icon = None;
+        self.needs_redraw = true;
+        debug!(validated, "finished Wayland DnD grab");
+    }
+}
 
 impl ServerDndGrabHandler for KylverState {
     fn send(&mut self, _mime_type: String, _fd: OwnedFd, _seat: Seat<Self>) {}

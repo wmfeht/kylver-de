@@ -31,7 +31,7 @@ use smithay::{
     desktop::PopupManager,
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     render_elements,
-    utils::{Buffer as BufferCoord, Physical, Rectangle, Scale, Transform},
+    utils::{Buffer as BufferCoord, IsAlive, Physical, Rectangle, Scale, Transform},
     wayland::compositor::with_states,
 };
 
@@ -390,6 +390,27 @@ pub fn build_scene_elements(
                 .map_err(|err| anyhow::anyhow!("failed to prepare cursor render element: {err}"))?;
                 elements.push(KylverRenderElement::Memory(cursor_elem));
             }
+        }
+    }
+
+    // 1b. Client-supplied drag-and-drop preview icon (file thumbnail, Chrome tab, text snippet)
+    // drawn right beneath the cursor sprite and above all windows, popups, and bars.
+    if let Some(ref dnd_icon) = state.dnd_icon
+        && dnd_icon.surface.alive()
+    {
+        let icon_x = state.pointer_location.x.round() as i32 + dnd_icon.offset.x;
+        let icon_y = state.pointer_location.y.round() as i32 + dnd_icon.offset.y;
+        let dnd_elems =
+            render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
+                renderer,
+                &dnd_icon.surface,
+                (icon_x, icon_y),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            );
+        for elem in dnd_elems {
+            elements.push(KylverRenderElement::Popup(elem));
         }
     }
 

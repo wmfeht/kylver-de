@@ -12,13 +12,16 @@ use std::{
 
 use anyhow::Context;
 use kylver_core::KeyChord;
-use smithay::reexports::{
-    calloop::{
-        EventLoop, Interest, Mode, PostAction, channel,
-        generic::Generic,
-        timer::{TimeoutAction, Timer},
+use smithay::{
+    backend::input::ButtonState,
+    reexports::{
+        calloop::{
+            EventLoop, Interest, Mode, PostAction, channel,
+            generic::Generic,
+            timer::{TimeoutAction, Timer},
+        },
+        wayland_server::{Display, ListeningSocket},
     },
-    wayland_server::{Display, ListeningSocket},
 };
 use tracing::{info, warn};
 
@@ -30,6 +33,8 @@ use crate::{
 
 enum HeadlessControl {
     KeyChord(KeyChord),
+    PointerMotion(f64, f64),
+    PointerButton(u32, ButtonState),
     Stop,
 }
 
@@ -61,6 +66,32 @@ impl HeadlessHandle {
     pub fn send_key_chord(&self, chord: KeyChord) -> anyhow::Result<()> {
         self.control_tx
             .send(HeadlessControl::KeyChord(chord))
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
+    }
+
+    /// Moves the headless compositor pointer to logical `(x, y)` coordinates.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn send_pointer_motion(&self, x: f64, y: f64) -> anyhow::Result<()> {
+        self.control_tx
+            .send(HeadlessControl::PointerMotion(x, y))
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
+    }
+
+    /// Sends a pointer button press or release (`button`: Linux input code, e.g. `0x110` for
+    /// `BTN_LEFT`) to the headless compositor.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn send_pointer_button(&self, button: u32, pressed: bool) -> anyhow::Result<()> {
+        let state = if pressed {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        };
+        self.control_tx
+            .send(HeadlessControl::PointerButton(button, state))
             .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
     }
 
@@ -224,6 +255,16 @@ fn run_loop(
                 .insert_source(rx, |event, _, data: &mut LoopData| match event {
                     channel::Event::Msg(HeadlessControl::KeyChord(chord)) => {
                         let _ = data.state.trigger_key_chord(&chord);
+                    }
+                    channel::Event::Msg(HeadlessControl::PointerMotion(x, y)) => {
+                        let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
+                            .unwrap_or(u32::MAX);
+                        data.state.apply_pointer_motion((x, y).into(), time_ms);
+                    }
+                    channel::Event::Msg(HeadlessControl::PointerButton(button, state)) => {
+                        let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
+                            .unwrap_or(u32::MAX);
+                        data.state.apply_pointer_button(button, state, time_ms);
                     }
                     channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
                         data.state.should_quit = true;
