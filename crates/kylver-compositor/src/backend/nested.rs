@@ -40,8 +40,11 @@ use crate::{
 
 const BG_COLOR: Color32F = Color32F::new(0.067, 0.075, 0.094, 1.0);
 const FOCUSED_BORDER_COLOR: Color32F = Color32F::new(0.369, 0.612, 1.0, 1.0);
+const GRABBED_BORDER_COLOR: Color32F = Color32F::new(0.55, 0.76, 1.0, 1.0);
+const DROP_TARGET_BORDER_COLOR: Color32F = Color32F::new(0.24, 0.84, 0.55, 1.0);
 const UNFOCUSED_BORDER_COLOR: Color32F = Color32F::new(0.18, 0.21, 0.27, 1.0);
 const BORDER_PX: i32 = 2;
+const ACTIVE_BORDER_PX: i32 = 3;
 
 /// Runs the nested winit development compositor on the current thread.
 ///
@@ -68,7 +71,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let initial_phys = backend.window_size();
     let initial_size = Size::new(initial_phys.w, initial_phys.h);
 
-    let mut state = KylverState::new(display_handle, socket_name.clone(), initial_size, true)?;
+    let mut state = KylverState::new(
+        display_handle,
+        socket_name.clone(),
+        initial_size,
+        true,
+        config.layouts_dir.as_deref(),
+        config.active_layout.as_deref(),
+    )?;
 
     // Advertise zwp_linux_dmabuf_v1 (with default DRM render-node feedback when available) so
     // hardware-accelerated Wayland clients (Ghostty, Kitty, Strata, browsers) render cleanly.
@@ -98,7 +108,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         width = initial_size.width,
         height = initial_size.height,
         dmabuf_feedback = default_feedback.is_some(),
-        "kylver nested dev compositor started (Alt+Return: terminal, Alt+Tab: focus, Alt+Q: close, Alt+Shift+E: quit)"
+        active_layout = %state.layout_registry.active_id(),
+        luau_loaded = state.layout_registry.is_plugin_loaded(),
+        "kylver nested dev compositor started (Alt+Return: terminal, Alt+LeftDrag: move/swap, Alt+RightDrag: resize, Alt+F: float, Alt+Tab: focus, Alt+Q: close, Alt+Shift+E: quit)"
     );
     crate::spawn_initial_command(&config.spawn_command, &socket_name);
 
@@ -122,6 +134,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         if matches!(status, PumpStatus::Exit(_)) || state.should_quit {
             break;
         }
+
+        state.poll_plugin_reloads();
 
         // Accept any pending Wayland client connections.
         while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
@@ -148,51 +162,65 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             let ordered = state.core.windows_back_to_front();
             let focused_id = state.core.focused_window();
+            let grabbed_id = state.core.grabbed_window();
+            let drop_target_id = state.core.active_drop_target();
 
-            let mut border_elements: Vec<SolidColorRenderElement> =
-                Vec::with_capacity(ordered.len());
-            let mut surface_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+            let mut per_window: Vec<(
+                SolidColorRenderElement,
+                Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
+            )> = Vec::with_capacity(ordered.len());
 
-            // Smithay's `draw_render_elements` expects front-to-back order.
-            for win in ordered.iter().rev() {
+            // Build window draw batches in back-to-front order so floating/dragged windows
+            // cleanly draw both their border and surface above tiled neighbors.
+            for win in &ordered {
                 let rect = win.desired_pose.rect;
                 let x = rect.x.round() as i32;
                 let y = rect.y.round() as i32;
                 let w = (rect.width.round() as i32).max(1);
                 let h = (rect.height.round() as i32).max(1);
 
-                let border_color = if focused_id == Some(win.id) {
-                    FOCUSED_BORDER_COLOR
+                let (border_color, border_px) = if grabbed_id == Some(win.id) {
+                    (GRABBED_BORDER_COLOR, ACTIVE_BORDER_PX)
+                } else if drop_target_id == Some(win.id) {
+                    (DROP_TARGET_BORDER_COLOR, ACTIVE_BORDER_PX)
+                } else if focused_id == Some(win.id) {
+                    (FOCUSED_BORDER_COLOR, BORDER_PX)
                 } else {
-                    UNFOCUSED_BORDER_COLOR
+                    (UNFOCUSED_BORDER_COLOR, BORDER_PX)
                 };
+
                 let border_rect: Rectangle<i32, Physical> = Rectangle::new(
-                    (x - BORDER_PX, y - BORDER_PX).into(),
-                    (w + BORDER_PX * 2, h + BORDER_PX * 2).into(),
+                    (x - border_px, y - border_px).into(),
+                    (w + border_px * 2, h + border_px * 2).into(),
                 );
                 let win_border_id = border_ids.entry(win.id).or_insert_with(Id::new).clone();
-                border_elements.push(SolidColorRenderElement::new(
+                let border_elem = SolidColorRenderElement::new(
                     win_border_id,
                     border_rect,
                     CommitCounter::default(),
                     border_color,
                     Kind::Unspecified,
-                ));
+                );
 
-                if let Some(toplevel) = state.windows.get(&win.id) {
-                    let elems = render_elements_from_surface_tree::<
-                        _,
-                        WaylandSurfaceRenderElement<GlesRenderer>,
-                    >(
-                        renderer,
-                        toplevel.wl_surface(),
-                        (x, y),
-                        1.0,
-                        win.desired_pose.opacity,
-                        Kind::Unspecified,
-                    );
-                    surface_elements.extend(elems);
-                }
+                let surfaces = state
+                    .windows
+                    .get(&win.id)
+                    .map(|toplevel| {
+                        render_elements_from_surface_tree::<
+                            _,
+                            WaylandSurfaceRenderElement<GlesRenderer>,
+                        >(
+                            renderer,
+                            toplevel.wl_surface(),
+                            (x, y),
+                            1.0,
+                            win.desired_pose.opacity,
+                            Kind::Unspecified,
+                        )
+                    })
+                    .unwrap_or_default();
+
+                per_window.push((border_elem, surfaces));
             }
 
             let mut frame = renderer
@@ -201,20 +229,17 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             frame
                 .clear(BG_COLOR, &[damage])
                 .map_err(|err| anyhow::anyhow!("failed to clear frame: {err}"))?;
-            draw_render_elements::<GlesRenderer, _, _>(
-                &mut frame,
-                1.0,
-                &border_elements,
-                &[damage],
-            )
-            .map_err(|err| anyhow::anyhow!("failed to draw borders: {err}"))?;
-            draw_render_elements::<GlesRenderer, _, _>(
-                &mut frame,
-                1.0,
-                &surface_elements,
-                &[damage],
-            )
-            .map_err(|err| anyhow::anyhow!("failed to draw surfaces: {err}"))?;
+            for (border_elem, surfaces) in &per_window {
+                draw_render_elements::<GlesRenderer, _, _>(
+                    &mut frame,
+                    1.0,
+                    std::slice::from_ref(border_elem),
+                    &[damage],
+                )
+                .map_err(|err| anyhow::anyhow!("failed to draw border: {err}"))?;
+                draw_render_elements::<GlesRenderer, _, _>(&mut frame, 1.0, surfaces, &[damage])
+                    .map_err(|err| anyhow::anyhow!("failed to draw surface: {err}"))?;
+            }
             let _ = frame
                 .finish()
                 .map_err(|err| anyhow::anyhow!("failed to finish frame: {err}"))?;

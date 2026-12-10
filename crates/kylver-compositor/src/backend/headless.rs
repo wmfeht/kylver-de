@@ -165,6 +165,8 @@ fn run_loop(
             socket_name.clone(),
             config.initial_size,
             false,
+            config.layouts_dir.as_deref(),
+            config.active_layout.as_deref(),
         )?;
 
         event_loop
@@ -191,6 +193,7 @@ fn run_loop(
             .insert_source(
                 Timer::from_duration(Duration::from_millis(8)),
                 |_, _, data: &mut LoopData| {
+                    data.state.poll_plugin_reloads();
                     data.state.send_frame_callbacks();
                     TimeoutAction::ToDuration(Duration::from_millis(16))
                 },

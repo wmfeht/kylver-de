@@ -38,6 +38,10 @@ pub struct CompositorConfig {
     pub spawn_command: Vec<String>,
     /// Optional path where the bound `WAYLAND_DISPLAY` socket name is written on readiness.
     pub ready_file: Option<PathBuf>,
+    /// Optional explicit directory searched for `.luau` layout plugins.
+    pub layouts_dir: Option<PathBuf>,
+    /// Active layout plugin ID (defaults to `"kylver.master"`).
+    pub active_layout: Option<String>,
 }
 
 impl Default for CompositorConfig {
@@ -48,6 +52,8 @@ impl Default for CompositorConfig {
             initial_size: Size::new(1440, 900),
             spawn_command: Vec::new(),
             ready_file: None,
+            layouts_dir: None,
+            active_layout: None,
         }
     }
 }

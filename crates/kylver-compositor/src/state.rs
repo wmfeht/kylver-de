@@ -1,8 +1,11 @@
 //! Shared Smithay Wayland protocol state wired to [`kylver_core`].
 
-use std::{collections::HashMap, os::unix::io::OwnedFd, process::Command, time::Instant};
+use std::{
+    collections::HashMap, os::unix::io::OwnedFd, path::Path, process::Command, time::Instant,
+};
 
 use kylver_core::{Action, CompositorState as CoreState, Effect, Size, WindowId};
+use kylver_luau::{LayoutPluginRegistry, PluginWatcher};
 use smithay::{
     backend::{
         allocator::{Format, dmabuf::Dmabuf},
@@ -76,6 +79,12 @@ impl ClientData for ClientState {
 pub struct KylverState {
     /// Pure Elm compositor model.
     pub core: CoreState,
+    /// Sandboxed Luau layout plugin registry (active plugin defaults to `kylver.master`).
+    pub layout_registry: LayoutPluginRegistry,
+    /// Live `notify` filesystem watcher for `.luau` layout hot-reloads.
+    pub layout_watcher: Option<PluginWatcher>,
+    /// Latest keyboard modifier state (used for `Mod+LeftClick` / `Mod+RightClick` grabs).
+    pub modifiers: ModifiersState,
     /// Wayland display handle for flushing and globals.
     pub display_handle: DisplayHandle,
     /// Socket name (`WAYLAND_DISPLAY`) bound by this compositor instance.
@@ -130,7 +139,19 @@ impl KylverState {
         socket_name: String,
         initial_size: Size,
         track_renderer_buffers: bool,
+        layouts_dir: Option<&Path>,
+        active_layout: Option<&str>,
     ) -> anyhow::Result<Self> {
+        let layout_roots = LayoutPluginRegistry::default_roots(layouts_dir);
+        let layout_registry = LayoutPluginRegistry::discover(layout_roots, active_layout);
+        let layout_watcher = match PluginWatcher::new(layout_registry.roots().iter().cloned()) {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                warn!(error = %err, "failed to initialize Luau layout hot-reload watcher");
+                None
+            }
+        };
+
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
@@ -173,6 +194,9 @@ impl KylverState {
 
         Ok(Self {
             core: CoreState::new(initial_size),
+            layout_registry,
+            layout_watcher,
+            modifiers: ModifiersState::default(),
             display_handle,
             socket_name,
             compositor_state,
@@ -214,12 +238,37 @@ impl KylverState {
         }
     }
 
-    /// Dispatches an [`Action`] through [`kylver_core::reduce`] and executes emitted [`Effect`]s.
+    /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
+    /// layout plugin and executes emitted [`Effect`]s.
     pub fn dispatch(&mut self, action: Action) {
-        let effects = kylver_core::reduce(&mut self.core, action);
+        let effects = kylver_core::reduce_with_layout(
+            &mut self.core,
+            action,
+            Some(&mut self.layout_registry),
+        );
         for effect in effects {
             self.execute_effect(effect);
         }
+    }
+
+    /// Polls the filesystem watcher and live-reloads `.luau` layout plugins when edited on disk.
+    pub fn poll_plugin_reloads(&mut self) {
+        let changed = self
+            .layout_watcher
+            .as_ref()
+            .is_some_and(PluginWatcher::poll_changed);
+        if changed {
+            info!(
+                active_layout = %self.layout_registry.active_id(),
+                "detected Luau layout change; reloading"
+            );
+            self.layout_registry.rescan_and_reload();
+            self.dispatch(Action::Relayout);
+        }
+    }
+
+    fn is_mod_held(&self) -> bool {
+        self.modifiers.alt || self.modifiers.logo
     }
 
     fn execute_effect(&mut self, effect: Effect) {
@@ -293,7 +342,8 @@ impl KylverState {
                     key_state,
                     serial,
                     time,
-                    |_, modifiers, keysym_handle| {
+                    |state, modifiers, keysym_handle| {
+                        state.modifiers = *modifiers;
                         if key_state == KeyState::Pressed {
                             let sym = keysym_handle.modified_sym();
                             if let Some(action) = match_dev_shortcut(*modifiers, sym) {
@@ -312,6 +362,14 @@ impl KylverState {
                 let out_size = self.core.output_size();
                 let pos = event.position_transformed((out_size.width, out_size.height).into());
                 self.pointer_location = pos;
+
+                if self.core.active_grab().is_some() {
+                    self.dispatch(Action::UpdateGrab {
+                        pointer: (pos.x as f32, pos.y as f32),
+                    });
+                    return;
+                }
+
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = self.surface_under_pointer();
                 let pointer = self.pointer.clone();
@@ -327,15 +385,41 @@ impl KylverState {
                 pointer.frame(self);
             }
             InputEvent::PointerButton { event } => {
+                const BTN_LEFT: u32 = 0x110;
+                const BTN_RIGHT: u32 = 0x111;
+
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let state = event.state();
+                let px = self.pointer_location.x as f32;
+                let py = self.pointer_location.y as f32;
+
+                if state == ButtonState::Released && self.core.active_grab().is_some() {
+                    self.dispatch(Action::EndGrab);
+                    return;
+                }
 
                 if state == ButtonState::Pressed
-                    && let Some((win_id, _, _)) = self.core.window_at(
-                        self.pointer_location.x as f32,
-                        self.pointer_location.y as f32,
-                    )
+                    && self.is_mod_held()
+                    && (button == BTN_LEFT || button == BTN_RIGHT)
+                    && let Some((win_id, _, _)) = self.core.window_at(px, py)
+                {
+                    if button == BTN_LEFT {
+                        self.dispatch(Action::BeginMove {
+                            window: win_id,
+                            pointer: (px, py),
+                        });
+                    } else {
+                        self.dispatch(Action::BeginResize {
+                            window: win_id,
+                            pointer: (px, py),
+                        });
+                    }
+                    return;
+                }
+
+                if state == ButtonState::Pressed
+                    && let Some((win_id, _, _)) = self.core.window_at(px, py)
                 {
                     self.dispatch(Action::FocusWindow { id: win_id });
                 }
@@ -425,6 +509,11 @@ impl KylverState {
             }
             ShortcutAction::CloseFocused => self.dispatch(Action::CloseFocused),
             ShortcutAction::FocusNext => self.dispatch(Action::FocusNext),
+            ShortcutAction::ToggleFloating => {
+                if let Some(id) = self.core.focused_window() {
+                    self.dispatch(Action::ToggleFloating { id });
+                }
+            }
             ShortcutAction::Quit => {
                 info!("quit shortcut triggered");
                 self.should_quit = true;
@@ -438,6 +527,7 @@ enum ShortcutAction {
     SpawnTerminal,
     CloseFocused,
     FocusNext,
+    ToggleFloating,
     Quit,
 }
 
@@ -449,6 +539,7 @@ fn match_dev_shortcut(modifiers: ModifiersState, sym: Keysym) -> Option<Shortcut
         keysyms::KEY_Return => Some(ShortcutAction::SpawnTerminal),
         keysyms::KEY_q | keysyms::KEY_Q => Some(ShortcutAction::CloseFocused),
         keysyms::KEY_Tab => Some(ShortcutAction::FocusNext),
+        keysyms::KEY_f | keysyms::KEY_F => Some(ShortcutAction::ToggleFloating),
         keysyms::KEY_E | keysyms::KEY_e if modifiers.shift => Some(ShortcutAction::Quit),
         _ => None,
     }

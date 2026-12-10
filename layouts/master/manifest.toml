@@ -1,0 +1,10 @@
+id = "kylver.master"
+name = "Master Stack"
+version = "0.1.0"
+kind = "layout"
+entry = "layout.luau"
+description = "Default master-stack tiling layout emitting transform-rich WindowPose tables."
+
+[defaults]
+min_master_ratio = 0.20
+max_master_ratio = 0.80

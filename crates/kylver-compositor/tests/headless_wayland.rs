@@ -6,6 +6,7 @@ use std::{
     io::Write,
     os::fd::AsFd,
     os::unix::net::UnixStream,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -33,10 +34,12 @@ impl TestHarness {
     fn start(size: Size) -> Self {
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
         let sock = tmp.path().join("kylver-test.sock");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
         let config = CompositorConfig {
             backend: BackendKind::Headless,
             socket_name: Some(sock.to_string_lossy().into_owned()),
             initial_size: size,
+            layouts_dir: Some(layouts_dir),
             ..CompositorConfig::default()
         };
         let handle = spawn_headless(config).expect("spawn headless compositor");
@@ -360,17 +363,18 @@ fn tiles_two_real_xdg_toplevels_and_negotiates_ssd() {
         .roundtrip(&mut state)
         .expect("roundtrip after w1 attach");
 
-    // Window 2 opens -> master-stack 50/50 split (483x576 each); w2 focused, w1 deactivated.
+    // Window 2 opens -> Luau `kylver.master` split at default 0.55 ratio (531 + 435);
+    // w2 focused, w1 deactivated.
     let w2 = ManagedTestWindow::create(2, &mut state, &qh);
     pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
         let ok1 = s
             .windows
             .get(&1)
-            .is_some_and(|w| w.last_size == Some((483, 576)) && !w.activated);
+            .is_some_and(|w| w.last_size == Some((531, 576)) && !w.activated);
         let ok2 = s
             .windows
             .get(&2)
-            .is_some_and(|w| w.last_size == Some((483, 576)) && w.activated);
+            .is_some_and(|w| w.last_size == Some((435, 576)) && w.activated);
         ok1 && ok2
     });
     w1.ack_and_attach(&mut state);

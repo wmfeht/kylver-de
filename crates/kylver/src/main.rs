@@ -47,6 +47,14 @@ struct Cli {
     #[arg(long)]
     ready_file: Option<PathBuf>,
 
+    /// Explicit directory containing `.luau` layout plugins.
+    #[arg(long)]
+    layouts_dir: Option<PathBuf>,
+
+    /// Active layout plugin ID (defaults to `kylver.master`).
+    #[arg(long)]
+    layout: Option<String>,
+
     /// Optional command (and arguments) to spawn inside the compositor once ready.
     #[arg(last = true)]
     spawn: Vec<String>,
@@ -54,10 +62,9 @@ struct Cli {
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("kylver=info,kylver_compositor=info")),
-        )
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            EnvFilter::new("kylver=info,kylver_compositor=info,kylver_luau=info")
+        }))
         .init();
 
     let cli = Cli::parse();
@@ -67,6 +74,8 @@ fn main() -> anyhow::Result<()> {
         initial_size: Size::new(cli.width, cli.height),
         spawn_command: cli.spawn,
         ready_file: cli.ready_file,
+        layouts_dir: cli.layouts_dir,
+        active_layout: cli.layout,
     };
 
     kylver_compositor::run(config)

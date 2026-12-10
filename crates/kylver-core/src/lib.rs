@@ -1,6 +1,6 @@
 //! Pure Elm-style `(State, Action) -> (DesiredState, Effects[])` compositor core, three-geometry
-//! window model (configured, committed, visual [`WindowPose`]), inverse hit-testing, and built-in
-//! Rust fallback tiling layout.
+//! window model (configured, committed, visual [`WindowPose`]), inverse hit-testing, interactive
+//! move/resize grab state machines, and pluggable [`LayoutEngine`] support.
 
 use std::collections::BTreeMap;
 
@@ -152,6 +152,184 @@ impl WindowPose {
     }
 }
 
+/// Snapshot of a single tiled window passed into a [`LayoutEngine`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutWindow {
+    /// Window identifier.
+    pub id: WindowId,
+    /// Zero-based slot index in the tiled order (`0` is master in master-stack layouts).
+    pub order: usize,
+    /// Whether this window currently has focus.
+    pub focused: bool,
+    /// Relative size weight within its group (e.g. stack height weight, default `1.0`).
+    pub weight: f32,
+    /// Last buffer size actually committed by the Wayland client.
+    pub committed_size: Size,
+}
+
+/// Pure input snapshot provided to a [`LayoutEngine`] (Rust fallback or Luau plugin).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutInput {
+    /// Output logical dimensions.
+    pub output_size: Size,
+    /// Outer margin around the usable workspace area.
+    pub outer_gap: i32,
+    /// Gap between adjacent tiled windows.
+    pub inner_gap: i32,
+    /// Primary split fraction in `[0.2, 0.8]` (e.g. master column width ratio).
+    pub master_ratio: f32,
+    /// Currently focused window, if any.
+    pub focused: Option<WindowId>,
+    /// Ordered list of tiled windows to arrange.
+    pub windows: Vec<LayoutWindow>,
+}
+
+/// Output poses produced by a [`LayoutEngine`].
+pub type LayoutOutput = BTreeMap<WindowId, WindowPose>;
+
+/// Pluggable layout engine contract shared by built-in Rust layouts and sandboxed Luau plugins.
+pub trait LayoutEngine {
+    /// Computes target [`WindowPose`]s for the given [`LayoutInput`].
+    ///
+    /// # Errors
+    /// Returns a human-readable error description if layout evaluation fails.
+    fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String>;
+}
+
+/// Built-in Rust fallback master-stack tiling layout used when no plugin is active or on error.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MasterFallbackLayout;
+
+impl LayoutEngine for MasterFallbackLayout {
+    fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+        let mut poses = LayoutOutput::new();
+        let count = input.windows.len();
+        if count == 0 {
+            return Ok(poses);
+        }
+
+        let outer = input.outer_gap.max(0);
+        let inner = input.inner_gap.max(0);
+        let usable_w = (input.output_size.width - outer * 2).max(1);
+        let usable_h = (input.output_size.height - outer * 2).max(1);
+
+        if count == 1 {
+            poses.insert(
+                input.windows[0].id,
+                WindowPose {
+                    rect: Rect::new(outer as f32, outer as f32, usable_w as f32, usable_h as f32),
+                    z_index: 0,
+                    decorations: DecorationStyle::TilingBorder,
+                    ..WindowPose::default()
+                },
+            );
+            return Ok(poses);
+        }
+
+        let ratio = input.master_ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        let avail_w = (usable_w - inner).max(2);
+        let master_w = ((avail_w as f32 * ratio).round() as i32).clamp(1, avail_w - 1);
+        let stack_w = (avail_w - master_w).max(1);
+        let stack_x = outer + master_w + inner;
+
+        poses.insert(
+            input.windows[0].id,
+            WindowPose {
+                rect: Rect::new(outer as f32, outer as f32, master_w as f32, usable_h as f32),
+                z_index: 0,
+                decorations: DecorationStyle::TilingBorder,
+                ..WindowPose::default()
+            },
+        );
+
+        let stack = &input.windows[1..];
+        let stack_count = stack.len();
+        let stack_count_i32 = i32::try_from(stack_count).unwrap_or(i32::MAX);
+        let total_inner = inner.saturating_mul(stack_count_i32.saturating_sub(1));
+        let avail_h = (usable_h - total_inner).max(stack_count_i32);
+        let total_weight: f32 = stack
+            .iter()
+            .map(|w| w.weight.max(0.1))
+            .sum::<f32>()
+            .max(0.1);
+
+        let mut cur_y = outer;
+        for (idx, win) in stack.iter().enumerate() {
+            let idx_i32 = i32::try_from(idx).unwrap_or(0);
+            let h = if idx + 1 == stack_count {
+                (outer + usable_h - cur_y).max(1)
+            } else {
+                let frac = win.weight.max(0.1) / total_weight;
+                ((avail_h as f32 * frac).round() as i32).max(1)
+            };
+            poses.insert(
+                win.id,
+                WindowPose {
+                    rect: Rect::new(stack_x as f32, cur_y as f32, stack_w as f32, h as f32),
+                    z_index: idx_i32.saturating_add(1),
+                    decorations: DecorationStyle::TilingBorder,
+                    ..WindowPose::default()
+                },
+            );
+            cur_y = cur_y.saturating_add(h).saturating_add(inner);
+        }
+
+        Ok(poses)
+    }
+}
+
+/// Minimum allowed master split ratio.
+pub const MIN_MASTER_RATIO: f32 = 0.20;
+/// Maximum allowed master split ratio.
+pub const MAX_MASTER_RATIO: f32 = 0.80;
+/// Default master split ratio.
+pub const DEFAULT_MASTER_RATIO: f32 = 0.55;
+/// Minimum floating window width in logical pixels.
+pub const MIN_WINDOW_WIDTH: f32 = 160.0;
+/// Minimum floating window height in logical pixels.
+pub const MIN_WINDOW_HEIGHT: f32 = 100.0;
+/// Drag distance threshold (in logical pixels) before a lone tiled window detaches into floating.
+const DETACH_DRAG_THRESHOLD_PX: f32 = 8.0;
+/// Elevated `z_index` for floating windows.
+const FLOATING_BASE_Z: i32 = 100;
+/// Elevated `z_index` for the actively dragged window.
+const DRAG_ACTIVE_Z: i32 = 1000;
+
+/// Active interactive pointer grab state (`Mod+LeftClick-drag` or `Mod+RightClick-drag`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActiveGrab {
+    /// Interactive window reposition (`Mod+LeftClick-drag`).
+    Move {
+        /// Grabbed window ID.
+        window: WindowId,
+        /// Pointer coordinates when the drag began.
+        start_pointer: (f32, f32),
+        /// Window rect when the drag began.
+        start_rect: Rect,
+        /// Latest pointer coordinates.
+        current_pointer: (f32, f32),
+        /// Tiled window currently hovered as a swap target, if any.
+        hovered_target: Option<WindowId>,
+        /// Whether the window was already floating when the drag started.
+        was_floating: bool,
+    },
+    /// Interactive window resize (`Mod+RightClick-drag`).
+    Resize {
+        /// Grabbed window ID.
+        window: WindowId,
+        /// Pointer coordinates when the resize began.
+        start_pointer: (f32, f32),
+        /// Window rect when the resize began.
+        start_rect: Rect,
+        /// `master_ratio` when the resize began.
+        start_master_ratio: f32,
+        /// Grabbed window's weight when the resize began.
+        start_weight: f32,
+        /// Whether the resize operates in free-floating mode vs tiled layout parameters.
+        floating_mode: bool,
+    },
+}
+
 /// Three-geometry state tracked per managed toplevel window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowState {
@@ -161,22 +339,32 @@ pub struct WindowState {
     pub configured_size: Size,
     /// Last buffer size actually committed by the Wayland client.
     pub committed_size: Size,
-    /// Target visual pose computed by the active layout engine.
+    /// Target visual pose computed by the active layout engine or interactive grab.
     pub desired_pose: WindowPose,
+    /// Last layout-computed tiled rect (used for drop-target hit testing during drags).
+    pub tiled_rect: Rect,
+    /// Whether the window is currently floating rather than tiled.
+    pub floating: bool,
+    /// Explicit floating bounds when `floating == true`.
+    pub floating_rect: Option<Rect>,
+    /// Relative layout weight (e.g. stack height weight, default `1.0`).
+    pub weight: f32,
     /// Whether the window is currently activated/focused.
     pub activated: bool,
 }
 
-/// Pure compositor model driven by [`reduce`].
+/// Pure compositor model driven by [`reduce`] / [`reduce_with_layout`].
 #[derive(Debug, Clone)]
 pub struct CompositorState {
     output_size: Size,
     outer_gap: i32,
     inner_gap: i32,
+    master_ratio: f32,
     next_id: u64,
     order: Vec<WindowId>,
     windows: BTreeMap<WindowId, WindowState>,
     focused: Option<WindowId>,
+    active_grab: Option<ActiveGrab>,
 }
 
 impl CompositorState {
@@ -187,10 +375,12 @@ impl CompositorState {
             output_size,
             outer_gap: 12,
             inner_gap: 10,
+            master_ratio: DEFAULT_MASTER_RATIO,
             next_id: 1,
             order: Vec::new(),
             windows: BTreeMap::new(),
             focused: None,
+            active_grab: None,
         }
     }
 
@@ -207,10 +397,48 @@ impl CompositorState {
         self.output_size
     }
 
+    /// Returns the current master split ratio.
+    #[must_use]
+    pub const fn master_ratio(&self) -> f32 {
+        self.master_ratio
+    }
+
     /// Returns the currently focused window, if any.
     #[must_use]
     pub const fn focused_window(&self) -> Option<WindowId> {
         self.focused
+    }
+
+    /// Returns the active interactive pointer grab, if any.
+    #[must_use]
+    pub const fn active_grab(&self) -> Option<&ActiveGrab> {
+        self.active_grab.as_ref()
+    }
+
+    /// Returns the currently grabbed window ID, if an interactive drag or resize is in progress.
+    #[must_use]
+    pub const fn grabbed_window(&self) -> Option<WindowId> {
+        match &self.active_grab {
+            Some(ActiveGrab::Move { window, .. } | ActiveGrab::Resize { window, .. }) => {
+                Some(*window)
+            }
+            None => None,
+        }
+    }
+
+    /// Returns the hovered drop-target tiled window during a live tiled move drag, if any.
+    #[must_use]
+    pub const fn active_drop_target(&self) -> Option<WindowId> {
+        match &self.active_grab {
+            Some(ActiveGrab::Move { hovered_target, .. }) => *hovered_target,
+            _ => None,
+        }
+    }
+
+    /// Returns the ordered list of managed window IDs.
+    #[must_use]
+    pub fn window_order(&self) -> &[WindowId] {
+        &self.order
     }
 
     /// Returns the state of a specific window.
@@ -235,6 +463,53 @@ impl CompositorState {
         for win in list.into_iter().rev() {
             if let Some((lx, ly)) = win.desired_pose.hit_test_local(px, py) {
                 return Some((win.id, lx, ly));
+            }
+        }
+        None
+    }
+
+    /// Builds a [`LayoutInput`] snapshot for all currently tiled windows.
+    #[must_use]
+    pub fn layout_input(&self) -> LayoutInput {
+        let mut windows = Vec::new();
+        for &id in &self.order {
+            if let Some(win) = self.windows.get(&id)
+                && !win.floating
+            {
+                let order = windows.len();
+                windows.push(LayoutWindow {
+                    id,
+                    order,
+                    focused: self.focused == Some(id),
+                    weight: win.weight,
+                    committed_size: win.committed_size,
+                });
+            }
+        }
+        LayoutInput {
+            output_size: self.output_size,
+            outer_gap: self.outer_gap,
+            inner_gap: self.inner_gap,
+            master_ratio: self.master_ratio,
+            focused: self.focused,
+            windows,
+        }
+    }
+
+    fn tiled_window_count(&self) -> usize {
+        self.windows.values().filter(|w| !w.floating).count()
+    }
+
+    fn tiled_slot_at(&self, px: f32, py: f32, exclude: WindowId) -> Option<WindowId> {
+        for &id in &self.order {
+            if id == exclude {
+                continue;
+            }
+            if let Some(win) = self.windows.get(&id)
+                && !win.floating
+                && win.tiled_rect.contains(px, py)
+            {
+                return Some(id);
             }
         }
         None
@@ -272,9 +547,37 @@ pub enum Action {
     FocusNext,
     /// Request graceful close of the currently focused window.
     CloseFocused,
+    /// Toggle a window between tiled and floating placement.
+    ToggleFloating {
+        /// Target window ID.
+        id: WindowId,
+    },
+    /// Begin an interactive reposition grab (`Mod+LeftClick-drag`).
+    BeginMove {
+        /// Grabbed window ID.
+        window: WindowId,
+        /// Pointer coordinates at grab start.
+        pointer: (f32, f32),
+    },
+    /// Begin an interactive resize grab (`Mod+RightClick-drag`).
+    BeginResize {
+        /// Grabbed window ID.
+        window: WindowId,
+        /// Pointer coordinates at grab start.
+        pointer: (f32, f32),
+    },
+    /// Update an active move or resize grab with new pointer coordinates.
+    UpdateGrab {
+        /// Current pointer coordinates in logical output space.
+        pointer: (f32, f32),
+    },
+    /// Complete and release the active move or resize grab.
+    EndGrab,
+    /// Force layout recomputation (e.g. after switching or hot-reloading a `.luau` layout plugin).
+    Relayout,
 }
 
-/// Side effects emitted by [`reduce`] for the host compositor to execute.
+/// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Send `xdg_toplevel::configure` with the requested logical size and activation state.
@@ -298,11 +601,23 @@ pub enum Effect {
     },
 }
 
-/// Pure Elm-style compositor reducer: applies `action` to `state` and returns side [`Effect`]s.
+/// Pure Elm-style reducer using the built-in [`MasterFallbackLayout`].
 #[must_use]
 pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
+    reduce_with_layout(state, action, None)
+}
+
+/// Pure Elm-style reducer using an optional pluggable [`LayoutEngine`] (falling back to
+/// [`MasterFallbackLayout`] if `layout` is `None` or returns an error).
+#[must_use]
+pub fn reduce_with_layout(
+    state: &mut CompositorState,
+    action: Action,
+    layout: Option<&mut dyn LayoutEngine>,
+) -> Vec<Effect> {
     let mut effects = Vec::new();
     let mut layout_dirty = false;
+    let mut configure_dirty = false;
     let prev_focus = state.focused;
 
     match action {
@@ -322,6 +637,10 @@ pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
                         configured_size: Size::default(),
                         committed_size: Size::default(),
                         desired_pose: WindowPose::default(),
+                        tiled_rect: Rect::default(),
+                        floating: false,
+                        floating_rect: None,
+                        weight: 1.0,
                         activated: false,
                     },
                 );
@@ -332,6 +651,9 @@ pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
         Action::WindowRemoved { id } => {
             if state.windows.remove(&id).is_some() {
                 state.order.retain(|w| *w != id);
+                if state.grabbed_window() == Some(id) {
+                    state.active_grab = None;
+                }
                 if state.focused == Some(id) {
                     state.focused = state.order.last().copied();
                 }
@@ -362,18 +684,196 @@ pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
                 effects.push(Effect::CloseWindow { id });
             }
         }
+        Action::ToggleFloating { id } => {
+            if let Some(win) = state.windows.get_mut(&id) {
+                win.floating = !win.floating;
+                if win.floating {
+                    let cur = win.desired_pose.rect;
+                    let rect = win.floating_rect.unwrap_or_else(|| {
+                        let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
+                        let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
+                        let x = cur.x + (cur.width - w) * 0.5;
+                        let y = cur.y + (cur.height - h) * 0.5;
+                        Rect::new(x, y, w, h)
+                    });
+                    win.floating_rect = Some(rect);
+                }
+                layout_dirty = true;
+            }
+        }
+        Action::BeginMove { window, pointer } => {
+            if let Some(win) = state.windows.get(&window) {
+                let start_rect = win.desired_pose.rect;
+                let was_floating = win.floating;
+                state.focused = Some(window);
+                state.active_grab = Some(ActiveGrab::Move {
+                    window,
+                    start_pointer: pointer,
+                    start_rect,
+                    current_pointer: pointer,
+                    hovered_target: None,
+                    was_floating,
+                });
+                apply_active_move_pose(state);
+            }
+        }
+        Action::BeginResize { window, pointer } => {
+            if let Some(win) = state.windows.get(&window) {
+                let start_rect = win.desired_pose.rect;
+                let start_weight = win.weight;
+                let floating_mode = win.floating || state.tiled_window_count() <= 1;
+                state.focused = Some(window);
+                if floating_mode && let Some(win_mut) = state.windows.get_mut(&window) {
+                    win_mut.floating = true;
+                    win_mut.floating_rect = Some(start_rect);
+                }
+                state.active_grab = Some(ActiveGrab::Resize {
+                    window,
+                    start_pointer: pointer,
+                    start_rect,
+                    start_master_ratio: state.master_ratio,
+                    start_weight,
+                    floating_mode,
+                });
+            }
+        }
+        Action::UpdateGrab { pointer } => {
+            match state.active_grab.clone() {
+                Some(ActiveGrab::Move {
+                    window,
+                    start_pointer,
+                    start_rect,
+                    was_floating,
+                    ..
+                }) => {
+                    let hovered_target = if was_floating {
+                        None
+                    } else {
+                        state.tiled_slot_at(pointer.0, pointer.1, window)
+                    };
+                    state.active_grab = Some(ActiveGrab::Move {
+                        window,
+                        start_pointer,
+                        start_rect,
+                        current_pointer: pointer,
+                        hovered_target,
+                        was_floating,
+                    });
+                    apply_active_move_pose(state);
+                }
+                Some(ActiveGrab::Resize {
+                    window,
+                    start_pointer,
+                    start_rect,
+                    start_master_ratio,
+                    start_weight,
+                    floating_mode,
+                }) => {
+                    let dx = pointer.0 - start_pointer.0;
+                    let dy = pointer.1 - start_pointer.1;
+                    if floating_mode {
+                        let new_rect = Rect::new(
+                            start_rect.x,
+                            start_rect.y,
+                            (start_rect.width + dx).max(MIN_WINDOW_WIDTH),
+                            (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
+                        );
+                        if let Some(win) = state.windows.get_mut(&window) {
+                            win.floating = true;
+                            win.floating_rect = Some(new_rect);
+                            win.desired_pose.rect = new_rect;
+                            win.desired_pose.decorations = DecorationStyle::FloatingTitlebar;
+                        }
+                        configure_dirty = true;
+                    } else {
+                        // Tiled resize: horizontal delta adjusts master split ratio;
+                        // vertical delta adjusts stack window relative weight.
+                        let usable_w =
+                            (state.output_size.width - state.outer_gap * 2).max(1) as f32;
+                        state.master_ratio = (start_master_ratio + dx / usable_w)
+                            .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+
+                        let is_stack_window = state
+                            .layout_input()
+                            .windows
+                            .iter()
+                            .find(|w| w.id == window)
+                            .is_some_and(|w| w.order > 0);
+                        if is_stack_window {
+                            let usable_h =
+                                (state.output_size.height - state.outer_gap * 2).max(1) as f32;
+                            let new_weight =
+                                (start_weight + (dy / usable_h) * 2.0).clamp(0.25, 4.0);
+                            if let Some(win) = state.windows.get_mut(&window) {
+                                win.weight = new_weight;
+                            }
+                        }
+                        layout_dirty = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        Action::EndGrab => {
+            if let Some(grab) = state.active_grab.take() {
+                match grab {
+                    ActiveGrab::Move {
+                        window,
+                        start_pointer,
+                        start_rect,
+                        current_pointer,
+                        hovered_target,
+                        was_floating,
+                    } => {
+                        let dx = current_pointer.0 - start_pointer.0;
+                        let dy = current_pointer.1 - start_pointer.1;
+                        let moved_rect = Rect::new(
+                            start_rect.x + dx,
+                            start_rect.y + dy,
+                            start_rect.width,
+                            start_rect.height,
+                        );
+
+                        if was_floating {
+                            if let Some(win) = state.windows.get_mut(&window) {
+                                win.floating_rect = Some(moved_rect);
+                            }
+                        } else if let Some(target) = hovered_target {
+                            swap_window_order(&mut state.order, window, target);
+                        } else if state.tiled_window_count() <= 1
+                            && dx.hypot(dy) >= DETACH_DRAG_THRESHOLD_PX
+                            && let Some(win) = state.windows.get_mut(&window)
+                        {
+                            win.floating = true;
+                            win.floating_rect = Some(moved_rect);
+                        }
+                        layout_dirty = true;
+                    }
+                    ActiveGrab::Resize { .. } => {
+                        layout_dirty = true;
+                    }
+                }
+            }
+        }
+        Action::Relayout => {
+            layout_dirty = true;
+        }
     }
 
     if layout_dirty {
-        recompute_master_stack_layout(state);
+        apply_layout(state, layout);
+        // If a move grab is still active while a relayout occurred, keep the grabbed window 1:1.
+        apply_active_move_pose(state);
+        configure_dirty = true;
     }
 
     let focus_changed = state.focused != prev_focus;
     if focus_changed {
         effects.push(Effect::SetKeyboardFocus { id: state.focused });
+        configure_dirty = true;
     }
 
-    if layout_dirty || focus_changed {
+    if configure_dirty {
         for &id in &state.order {
             if let Some(win) = state.windows.get_mut(&id) {
                 let should_activate = state.focused == Some(id);
@@ -397,64 +897,80 @@ pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
     effects
 }
 
-/// Built-in Rust fallback master-stack tiling layout.
-fn recompute_master_stack_layout(state: &mut CompositorState) {
-    let count = state.order.len();
-    if count == 0 {
-        return;
+fn apply_layout(state: &mut CompositorState, engine: Option<&mut dyn LayoutEngine>) {
+    let input = state.layout_input();
+    let tiled_poses = if let Some(engine) = engine {
+        match engine.compute(&input) {
+            Ok(poses) => poses,
+            Err(_) => MasterFallbackLayout.compute(&input).unwrap_or_default(),
+        }
+    } else {
+        MasterFallbackLayout.compute(&input).unwrap_or_default()
+    };
+
+    for (id, pose) in tiled_poses {
+        if let Some(win) = state.windows.get_mut(&id)
+            && !win.floating
+        {
+            win.tiled_rect = pose.rect;
+            win.desired_pose = pose;
+        }
     }
 
-    let outer = state.outer_gap.max(0);
-    let inner = state.inner_gap.max(0);
-    let usable_w = (state.output_size.width - outer * 2).max(1);
-    let usable_h = (state.output_size.height - outer * 2).max(1);
-
-    if count == 1 {
-        let id = state.order[0];
-        if let Some(win) = state.windows.get_mut(&id) {
+    // Position floating windows above tiled windows.
+    let mut floating_z = FLOATING_BASE_Z;
+    for &id in &state.order {
+        if let Some(win) = state.windows.get_mut(&id)
+            && win.floating
+        {
+            let rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
+            let z = if state.focused == Some(id) {
+                floating_z + 50
+            } else {
+                floating_z
+            };
             win.desired_pose = WindowPose {
-                rect: Rect::new(outer as f32, outer as f32, usable_w as f32, usable_h as f32),
-                z_index: 0,
+                rect,
+                z_index: z,
+                decorations: DecorationStyle::FloatingTitlebar,
                 ..WindowPose::default()
             };
+            floating_z += 1;
         }
+    }
+}
+
+fn apply_active_move_pose(state: &mut CompositorState) {
+    let Some(ActiveGrab::Move {
+        window,
+        start_pointer,
+        start_rect,
+        current_pointer,
+        ..
+    }) = state.active_grab
+    else {
         return;
+    };
+
+    if let Some(win) = state.windows.get_mut(&window) {
+        let dx = current_pointer.0 - start_pointer.0;
+        let dy = current_pointer.1 - start_pointer.1;
+        win.desired_pose.rect = Rect::new(
+            start_rect.x + dx,
+            start_rect.y + dy,
+            start_rect.width,
+            start_rect.height,
+        );
+        win.desired_pose.z_index = DRAG_ACTIVE_Z;
+        win.desired_pose.opacity = 0.94;
     }
+}
 
-    // Master window occupies left half; remaining windows stack vertically on the right half.
-    let master_w = ((usable_w - inner) / 2).max(1);
-    let stack_w = (usable_w - inner - master_w).max(1);
-    let stack_x = outer + master_w + inner;
-
-    let master_id = state.order[0];
-    if let Some(win) = state.windows.get_mut(&master_id) {
-        win.desired_pose = WindowPose {
-            rect: Rect::new(outer as f32, outer as f32, master_w as f32, usable_h as f32),
-            z_index: 0,
-            ..WindowPose::default()
-        };
-    }
-
-    let stack_count = count - 1;
-    let stack_count_i32 = i32::try_from(stack_count).unwrap_or(i32::MAX);
-    let total_inner = inner.saturating_mul(stack_count_i32.saturating_sub(1));
-    let base_h = ((usable_h - total_inner) / stack_count_i32).max(1);
-
-    for (idx, &id) in state.order[1..].iter().enumerate() {
-        let idx_i32 = i32::try_from(idx).unwrap_or(0);
-        let y = outer + idx_i32.saturating_mul(base_h + inner);
-        let h = if idx + 1 == stack_count {
-            (outer + usable_h - y).max(1)
-        } else {
-            base_h
-        };
-        if let Some(win) = state.windows.get_mut(&id) {
-            win.desired_pose = WindowPose {
-                rect: Rect::new(stack_x as f32, y as f32, stack_w as f32, h as f32),
-                z_index: idx_i32.saturating_add(1),
-                ..WindowPose::default()
-            };
-        }
+fn swap_window_order(order: &mut [WindowId], a: WindowId, b: WindowId) {
+    let pos_a = order.iter().position(|id| *id == a);
+    let pos_b = order.iter().position(|id| *id == b);
+    if let (Some(ia), Some(ib)) = (pos_a, pos_b) {
+        order.swap(ia, ib);
     }
 }
 
@@ -487,15 +1003,16 @@ mod tests {
         let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
         let effects = reduce(&mut state, Action::WindowAdded { id: w2 });
 
+        // usable_w = 976, inner = 10 -> avail_w = 966. At default 0.55: master = 531, stack = 435.
         assert_eq!(state.focused_window(), Some(w2));
         assert!(effects.contains(&Effect::ConfigureWindow {
             id: w1,
-            size: Size::new(483, 576),
+            size: Size::new(531, 576),
             activated: false,
         }));
         assert!(effects.contains(&Effect::ConfigureWindow {
             id: w2,
-            size: Size::new(483, 576),
+            size: Size::new(435, 576),
             activated: true,
         }));
 
@@ -524,6 +1041,120 @@ mod tests {
     }
 
     #[test]
+    fn tiled_move_drag_swaps_stack_window_into_master_slot() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        // Grab w2 (stack on right) and drag over w1 (master on left).
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w2,
+                pointer: (700.0, 300.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (200.0, 300.0),
+            },
+        );
+        assert_eq!(state.active_drop_target(), Some(w1));
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.z_index,
+            DRAG_ACTIVE_Z
+        );
+
+        let effects = reduce(&mut state, Action::EndGrab);
+        assert_eq!(state.window_order(), &[w2, w1]);
+        assert_eq!(state.active_drop_target(), None);
+        assert!(effects.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: Size::new(531, 576),
+            activated: true,
+        }));
+    }
+
+    #[test]
+    fn tiled_resize_drag_adjusts_master_ratio_live() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let initial_ratio = state.master_ratio();
+
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (400.0, 300.0),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (550.0, 300.0),
+            },
+        );
+        assert!(state.master_ratio() > initial_ratio);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == w1))
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+    }
+
+    #[test]
+    fn floating_move_and_resize_update_bounds_one_to_one() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::ToggleFloating { id: w1 });
+        let start = state.window(w1).expect("w1").desired_pose.rect;
+
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (200.0, 200.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (260.0, 240.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let moved = state.window(w1).expect("w1").desired_pose.rect;
+        assert!((moved.x - (start.x + 60.0)).abs() < 0.01);
+        assert!((moved.y - (start.y + 40.0)).abs() < 0.01);
+
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (300.0, 300.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (380.0, 350.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let resized = state.window(w1).expect("w1").desired_pose.rect;
+        assert!((resized.width - (moved.width + 80.0)).abs() < 0.01);
+        assert!((resized.height - (moved.height + 50.0)).abs() < 0.01);
+    }
+
+    #[test]
     fn window_pose_hit_test_inverts_scale_around_anchor() {
         let pose = WindowPose {
             rect: Rect::new(100.0, 100.0, 200.0, 100.0),
@@ -531,7 +1162,6 @@ mod tests {
             anchor: Anchor { x: 0.5, y: 0.5 },
             ..WindowPose::default()
         };
-        // Center of rect is (200, 150). Scaled by 0.5, visible span is x=[150, 250), y=[125, 175).
         assert_eq!(pose.hit_test_local(200.0, 150.0), Some((100.0, 50.0)));
         assert_eq!(pose.hit_test_local(150.0, 125.0), Some((0.0, 0.0)));
         assert_eq!(pose.hit_test_local(149.0, 150.0), None);
