@@ -640,6 +640,19 @@ pub enum ShellAction {
     UnpinItem(String),
     /// Apply a named bundled theme preset locally in `ServiceHub`.
     ApplyThemePreset(String),
+    /// Dismiss the currently active anchored popup/panel and clear its bar owner highlight.
+    DismissPopout,
+    /// Display a shell tooltip for `owner`.
+    ShowTooltip {
+        /// Owning widget or extension identifier.
+        owner: String,
+        /// Tooltip text to display.
+        text: String,
+    },
+    /// Hide any active shell tooltip.
+    HideTooltip,
+    /// Request an immediate redraw of mounted visible surfaces (e.g. after Luau state or timer updates).
+    RequestRedraw,
     /// Gracefully shut down the `kylver-shell` daemon.
     Quit,
 }

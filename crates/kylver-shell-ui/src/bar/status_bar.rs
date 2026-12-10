@@ -872,9 +872,24 @@ impl ShellComponent for StatusBar {
 /// Returns [`PanelRuntimeError`] if creating the panel's `memfd` ring fails.
 pub fn status_bar_driver(
     output: &OutputInfo,
+    dispatcher: ShellDispatcher,
+    initial_snapshot: Option<Arc<ShellSnapshot>>,
+    cutouts: Option<&DisplayCutouts>,
+) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
+    status_bar_driver_with_indicators(output, dispatcher, initial_snapshot, cutouts, None)
+}
+
+/// Builds a [`PanelDriver`] for a per-output status bar with an optional right-zone indicators
+/// hook (e.g. [`crate::LuauBarExtensions::right_indicators_hook`]).
+///
+/// # Errors
+/// Returns [`PanelRuntimeError`] if creating the panel's `memfd` ring fails.
+pub fn status_bar_driver_with_indicators(
+    output: &OutputInfo,
     _dispatcher: ShellDispatcher,
     initial_snapshot: Option<Arc<ShellSnapshot>>,
     cutouts: Option<&DisplayCutouts>,
+    right_indicators: Option<RightIndicatorsHook>,
 ) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
     let snapshot = initial_snapshot.unwrap_or_else(|| Arc::new(ServiceHub::offline().snapshot()));
     let notch = cutouts.and_then(|c| c.get(&output.connector_name)).cloned();
@@ -902,9 +917,11 @@ pub fn status_bar_driver(
         true,
     );
 
-    StatusBar::for_output(output)
-        .with_notch(notch)
-        .into_driver(ctx)
+    let mut bar = StatusBar::for_output(output).with_notch(notch);
+    if let Some(hook) = right_indicators {
+        bar = bar.with_right_indicators(hook);
+    }
+    bar.into_driver(ctx)
 }
 
 /// Builds a [`kylver_shell_core::BarDriverFactory`]-compatible closure wired to `hub` and
@@ -914,9 +931,26 @@ pub fn status_bar_factory(
     cutouts: DisplayCutouts,
 ) -> impl Fn(&OutputInfo, ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> + 'static
 {
+    status_bar_factory_with_indicators(hub, cutouts, None)
+}
+
+/// Builds a [`kylver_shell_core::BarDriverFactory`]-compatible closure wired to `hub`, `cutouts`,
+/// and an optional [`RightIndicatorsHook`] (such as [`crate::LuauBarExtensions::right_indicators_hook`]).
+pub fn status_bar_factory_with_indicators(
+    hub: ServiceHub,
+    cutouts: DisplayCutouts,
+    right_indicators: Option<RightIndicatorsHook>,
+) -> impl Fn(&OutputInfo, ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> + 'static
+{
     move |output, dispatcher| {
         let snapshot = Arc::new(hub.snapshot());
-        status_bar_driver(output, dispatcher, Some(snapshot), Some(&cutouts))
+        status_bar_driver_with_indicators(
+            output,
+            dispatcher,
+            Some(snapshot),
+            Some(&cutouts),
+            right_indicators.clone(),
+        )
     }
 }
 

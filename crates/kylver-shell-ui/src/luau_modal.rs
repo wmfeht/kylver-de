@@ -1,0 +1,401 @@
+//! Standalone Luau modal overlay surface ([`LuauModalSurface`]) with [`KeyboardMode::Exclusive`],
+//! dimmed backdrop scrim, outside-click and Escape dismissal, [`ModalPlacement`] geometry, and
+//! [`ModalChrome`] framing.
+
+use std::sync::{Arc, Mutex};
+
+use kylver_kit::look::KylverLook;
+use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
+use kylver_luau::{ExtensionManager, ModalChrome, ModalCtx, ModalPlacement, ModalSpec};
+use kylver_services::ServiceSlice;
+use kylver_shell_core::{
+    ActiveModalState, ComponentHost, KeyboardMode, LUAU_MODAL_SURFACE_ID, LogicalRect, PanelRole,
+    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement,
+    SurfaceSpec,
+};
+use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
+
+use crate::luau_renderer::{
+    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, default_image_cache,
+    key_event_to_json, render_view_node,
+};
+
+/// Slices subscribed to by [`LuauModalSurface`].
+pub const LUAU_MODAL_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
+
+/// Computes the output-local modal frame rectangle for `spec` on `output_size`.
+#[must_use]
+pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalRect {
+    let mon_w = output_size.0.max(320.0);
+    let mon_h = output_size.1.max(240.0);
+    let max_w = (mon_w * spec.max_width_fraction.clamp(0.1, 1.0)).max(240.0);
+    let max_h = (mon_h * spec.max_height_fraction.clamp(0.1, 1.0)).max(160.0);
+
+    match spec.placement {
+        ModalPlacement::Fullscreen => LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: mon_w,
+            height: mon_h,
+        },
+        ModalPlacement::Center => {
+            let w = spec.width.unwrap_or(560.0).clamp(240.0, max_w);
+            let h = spec.height.unwrap_or(420.0).clamp(160.0, max_h);
+            LogicalRect {
+                x: ((mon_w - w) * 0.5).max(0.0),
+                y: ((mon_h - h) * 0.5).max(0.0),
+                width: w,
+                height: h,
+            }
+        }
+        ModalPlacement::TopDock => {
+            let w = spec.width.unwrap_or(620.0).clamp(240.0, max_w);
+            let h = spec.height.unwrap_or(360.0).clamp(160.0, max_h);
+            LogicalRect {
+                x: ((mon_w - w) * 0.5).max(0.0),
+                y: 44.0_f32.min((mon_h - h).max(0.0)),
+                width: w,
+                height: h,
+            }
+        }
+        ModalPlacement::BottomDock => {
+            let w = spec.width.unwrap_or(620.0).clamp(240.0, max_w);
+            let h = spec.height.unwrap_or(320.0).clamp(160.0, max_h);
+            LogicalRect {
+                x: ((mon_w - w) * 0.5).max(0.0),
+                y: (mon_h - h - 24.0).max(0.0),
+                width: w,
+                height: h,
+            }
+        }
+    }
+}
+
+/// Exclusive-keyboard modal overlay surface (`panel_id = "luau-modal"`) rendering the currently
+/// active [`kylver_luau::ExtensionKind::Modal`] extension.
+pub struct LuauModalSurface {
+    extensions: Arc<Mutex<ExtensionManager>>,
+    active_modal: ActiveModalState,
+    image_pool: Arc<ScaledImagePool>,
+    dispatcher: ShellDispatcher,
+    open_generation: u64,
+}
+
+impl std::fmt::Debug for LuauModalSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LuauModalSurface")
+            .field("is_open", &self.active_modal.is_open())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LuauModalSurface {
+    /// Creates a new [`LuauModalSurface`] wired to shared extension and modal state.
+    #[must_use]
+    pub fn new(
+        extensions: Arc<Mutex<ExtensionManager>>,
+        active_modal: ActiveModalState,
+        dispatcher: ShellDispatcher,
+    ) -> Self {
+        Self {
+            extensions,
+            active_modal,
+            image_pool: default_image_cache(),
+            dispatcher,
+            open_generation: 0,
+        }
+    }
+
+    fn dismiss_active(&self, reason: &str, dispatcher: &ShellDispatcher) {
+        if let Some(closed) = self.active_modal.clear() {
+            let mut mgr = self
+                .extensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.on_modal_close(&closed.ext_id, reason);
+            drop(mgr);
+            self.image_pool.clear();
+            dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+            dispatcher.dispatch(ShellAction::RequestRedraw);
+        }
+    }
+}
+
+impl ShellComponent for LuauModalSurface {
+    fn spec(&self) -> SurfaceSpec {
+        SurfaceSpec {
+            panel_id: LUAU_MODAL_SURFACE_ID.to_owned(),
+            role: PanelRole::Modal,
+            layer: SurfaceLayer::Overlay,
+            placement: SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::Exclusive,
+            initially_visible: false,
+            glass_blur_px: 18,
+            glass_opacity_u8: 238,
+        }
+    }
+
+    fn interested_slices(&self) -> &'static [ServiceSlice] {
+        LUAU_MODAL_SLICES
+    }
+
+    fn on_show(&mut self) {
+        self.open_generation = self.open_generation.saturating_add(1);
+    }
+
+    fn on_hide(&mut self) {
+        self.image_pool.clear();
+    }
+
+    fn on_key(
+        &mut self,
+        _ctx: &SurfaceContext,
+        key: &KeyEvent,
+        _tx: &mut Tx,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
+        let Some(modal) = self.active_modal.get() else {
+            return false;
+        };
+
+        let handled = {
+            let mut mgr = self
+                .extensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.on_modal_key(&modal.ext_id, key_event_to_json(key))
+        };
+        if handled {
+            dispatcher.dispatch(ShellAction::RequestRedraw);
+            return true;
+        }
+
+        if key.key == Key::Escape && modal.spec.dismiss_on_escape {
+            self.dismiss_active("escape", dispatcher);
+            return true;
+        }
+        false
+    }
+
+    fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
+        let Some(modal) = self.active_modal.get() else {
+            return el().w_full().h_full();
+        };
+
+        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let panel_style = PanelStyle::from_look(&look);
+        let output_size = ctx.output_size();
+        let rect = resolve_modal_rect(&modal.spec, output_size);
+
+        let modal_ctx = ModalCtx {
+            monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
+            monitor_width: output_size.0.round().max(1.0) as u32,
+            monitor_height: output_size.1.round().max(1.0) as u32,
+            scale: ctx.scale as f64,
+            font_scale: panel_style.font_scale,
+            corner_radius: panel_style.corner_radius,
+            reduce_motion: !look.animations,
+            is_light: ctx.snapshot.theme.tokens.is_light,
+            args: modal.args.clone(),
+            open_generation: self.open_generation,
+        };
+
+        let maybe_node = {
+            let mut mgr = self
+                .extensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.render_modal(&modal.ext_id, &modal_ctx)
+        };
+
+        let Some(view_node) = maybe_node else {
+            return el().w_full().h_full();
+        };
+
+        let action_sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
+            Arc::clone(&self.extensions),
+            self.dispatcher.clone(),
+        ));
+        let render_ctx = RenderViewCtx::panel(&look, modal.ext_id.clone(), action_sink)
+            .with_image_pool(Arc::clone(&self.image_pool))
+            .with_panel_style(panel_style);
+
+        let body = render_view_node(&view_node, &render_ctx);
+        let framed = match modal.spec.chrome {
+            ModalChrome::Card => panel_card_frame_with_effects(
+                &format!("luau-modal-card:{}", modal.ext_id),
+                &modal.ext_id,
+                rect.width,
+                panel_style.corner_radius,
+                1.0,
+                &look,
+                Some(&look.effects),
+                [body],
+            ),
+            ModalChrome::Frameless => el()
+                .key(format!("luau-modal-frameless:{}", modal.ext_id))
+                .w(rect.width)
+                .max_h(rect.height)
+                .child(body),
+        };
+
+        let scrim_color = if modal.spec.backdrop_dim {
+            look.fill.panel_scrim
+        } else {
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        };
+
+        let mut backdrop = el()
+            .key("luau-modal-backdrop")
+            .w_full()
+            .h_full()
+            .fill(scrim_color);
+
+        if modal.spec.dismiss_on_outside_click {
+            let modal_state = self.active_modal.clone();
+            let exts = Arc::clone(&self.extensions);
+            let pool = Arc::clone(&self.image_pool);
+            backdrop = backdrop.on_press(move |host: &mut ComponentHost| {
+                if let Some(closed) = modal_state.clear() {
+                    let mut mgr = exts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    mgr.on_modal_close(&closed.ext_id, "outside_click");
+                    drop(mgr);
+                    pool.clear();
+                    host.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                    host.dispatch(ShellAction::RequestRedraw);
+                }
+            });
+        }
+
+        el().key("luau-modal-root")
+            .w_full()
+            .h_full()
+            .child(backdrop)
+            .child(
+                el().key(format!("luau-modal-pos:{}", modal.ext_id))
+                    .absolute(rect.x, rect.y)
+                    .child(framed),
+            )
+    }
+}
+
+impl Drop for LuauModalSurface {
+    fn drop(&mut self) {
+        self.image_pool.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use kylver_luau::NoopHostBridge;
+    use kylver_services::ServiceHub;
+    use kylver_shell_core::{ActiveModal, ComponentPanelDriver, PanelDriver};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn luau_modal_surface_renders_with_exclusive_keys_and_dismisses_on_escape() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("theme-picker");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.picker"
+name = "Picker"
+version = "0.1.0"
+kinds = ["modal"]
+
+[modal]
+placement = "center"
+width = 480
+height = 360
+chrome = "card"
+dismiss_on_escape = true
+dismiss_on_outside_click = true
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.render_modal(_state, _ctx)
+    return ui.col({
+        ui.panel_hero({ title = "Theme Picker" }),
+        ui.text("Select a preset")
+    })
+end
+return ext
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+        let spec = mgr.modal_spec("test.picker").expect("modal spec");
+
+        let active_modal = ActiveModalState::new();
+        active_modal.set(ActiveModal {
+            ext_id: "test.picker".to_owned(),
+            args: json!({}),
+            monitor: None,
+            spec,
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let surface = LuauModalSurface::new(
+            Arc::new(Mutex::new(mgr)),
+            active_modal.clone(),
+            dispatcher.clone(),
+        );
+        assert_eq!(surface.spec().keyboard_mode, KeyboardMode::Exclusive);
+        assert_eq!(surface.spec().role, PanelRole::Modal);
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            snap,
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        let mut driver = ComponentPanelDriver::new(Box::new(surface), ctx, dispatcher.clone())
+            .expect("create modal driver");
+        let meta = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step modal")
+            .expect("commit");
+        assert!(meta.instance_count > 0);
+
+        driver.on_keyboard_enter();
+        assert!(driver.on_key(KeyEvent::from(Key::Escape), true, false, &dispatcher));
+        let _ = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step after escape");
+        assert!(!active_modal.is_open());
+        assert_eq!(
+            rx.try_recv().expect("hide modal"),
+            ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned())
+        );
+    }
+}

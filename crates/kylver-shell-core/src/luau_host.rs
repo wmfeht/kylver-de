@@ -1,0 +1,2973 @@
+//! Real [`HostBridge`] implementation connecting sandboxed Luau shell extensions to Kylver's
+//! [`ServiceHub`], [`ShellDispatcher`], [`PopupCoordinator`], [`ActiveModalState`], and OS I/O.
+//!
+//! Also provides extension directory discovery (`discover_bundled_extensions_dir`,
+//! `discover_user_extensions_dir`) and RAII lifecycle guards ([`ExtensionEventGuard`],
+//! [`ExtensionHotReloadGuard`]) wiring reactive service snapshots and filesystem hot-reloads into
+//! an [`ExtensionManager`].
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use kylver_luau::{
+    ExtensionManager, ExtensionWatcher, HostBridge, HostError, HostResult, HttpRequest,
+    HttpResponse, LuauError, MAX_TIMERS_PER_EXT, ModalCtx, ModalSpec, OverlayInputMode,
+    ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand,
+    XdgPaths,
+};
+use kylver_services::io_host::{
+    self, HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec, TcpSocketManager, UnixSocketManager,
+};
+use kylver_services::notifications::{IncomingNotification, InvokeTarget, NotificationUrgency};
+use kylver_services::{
+    ServiceError, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions, ThemeService, tz,
+};
+use serde_json::{Value, json};
+use tokio::task::JoinHandle as TokioJoinHandle;
+
+use crate::overlay_host::{
+    BarAnchorRegistry, BarSection, LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec,
+    PopupCoordinator, fallback_anchor_for_section,
+};
+use crate::surface::{
+    BarEdge, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, ShellAction, ShellDispatcher,
+};
+
+/// Canonical panel surface ID for the Luau anchored popup panel overlay.
+pub const LUAU_PANEL_SURFACE_ID: &str = "luau-panel";
+
+/// Canonical panel surface ID for the Luau modal dialog overlay.
+pub const LUAU_MODAL_SURFACE_ID: &str = "luau-modal";
+
+/// Canonical panel surface ID for the Luau HUD / OSD overlay.
+pub const LUAU_HUD_SURFACE_ID: &str = "luau-hud";
+
+/// Canonical panel surface ID for the live notification toast overlay.
+pub const NOTIFICATION_TOAST_SURFACE_ID: &str = "notifications-toast";
+
+/// Every [`ServiceSlice`] forwarded to Luau extensions via [`wire_service_events_to_extensions`].
+pub const EXTENSION_EVENT_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
+
+/// Maximum UTF-8 or raw byte file size readable via `shell.fs.read*` (2 MiB).
+const MAX_FS_READ_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum payload size writable via `shell.fs.write_atomic` (2 MiB).
+const MAX_FS_WRITE_BYTES: usize = 2 * 1024 * 1024;
+/// Default anchored popup panel card size when an extension manifest omits explicit hints.
+const DEFAULT_LUAU_PANEL_SIZE: (f32, f32) = (360.0, 420.0);
+
+/// Active standalone modal descriptor shared between [`RealHostBridge`], [`crate::ShellHost`],
+/// and the modal overlay surface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveModal {
+    /// Extension ID owning the modal.
+    pub ext_id: String,
+    /// Structured JSON arguments passed to `on_open` / `render_modal`.
+    pub args: Value,
+    /// Optional target output connector name.
+    pub monitor: Option<String>,
+    /// Modal presentation specification from the extension manifest.
+    pub spec: ModalSpec,
+}
+
+/// Thread-safe handle storing the single currently active Luau modal (if any).
+#[derive(Clone, Debug, Default)]
+pub struct ActiveModalState {
+    inner: Arc<Mutex<Option<ActiveModal>>>,
+}
+
+impl ActiveModalState {
+    /// Creates an empty [`ActiveModalState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a clone of the currently active modal, if any.
+    #[must_use]
+    pub fn get(&self) -> Option<ActiveModal> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sets the currently active modal, returning the previously active one if replaced.
+    pub fn set(&self, modal: ActiveModal) -> Option<ActiveModal> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(modal)
+    }
+
+    /// Clears the active modal, returning it if one was open.
+    pub fn clear(&self) -> Option<ActiveModal> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Clears the active modal only when owned by `ext_id`, returning `true` if cleared.
+    pub fn clear_if_ext(&self, ext_id: &str) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|m| m.ext_id == ext_id) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if a modal is currently active.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Returns `true` if `ext_id` owns the currently active modal.
+    #[must_use]
+    pub fn is_active(&self, ext_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|m| m.ext_id == ext_id)
+    }
+}
+
+/// Discovers the bundled Kylver extensions directory using the canonical lookup order:
+///
+/// 1. `KYLVER_EXTENSIONS_DIR` environment variable
+/// 2. `<exe_dir>/../share/kylver/extensions`
+/// 3. `./extensions`
+/// 4. `<exe_dir>/../../extensions`
+#[must_use]
+pub fn discover_bundled_extensions_dir() -> Option<PathBuf> {
+    let env_override = std::env::var_os("KYLVER_EXTENSIONS_DIR").map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    discover_bundled_extensions_dir_with(env_override, exe_dir.as_deref(), cwd.as_deref())
+}
+
+/// Deterministic helper backing [`discover_bundled_extensions_dir`] for isolated unit tests.
+#[must_use]
+pub fn discover_bundled_extensions_dir_with(
+    env_override: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(env_dir) = env_override
+        && !env_dir.as_os_str().is_empty()
+    {
+        candidates.push(env_dir);
+    }
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("../share/kylver/extensions"));
+    }
+    if let Some(dir) = cwd {
+        candidates.push(dir.join("extensions"));
+    }
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("../../extensions"));
+    }
+    candidates.into_iter().find(|path| path.is_dir())
+}
+
+/// Discovers the per-user Kylver extensions directory (`$XDG_CONFIG_HOME/kylver/extensions` or
+/// `~/.config/kylver/extensions`).
+#[must_use]
+pub fn discover_user_extensions_dir() -> Option<PathBuf> {
+    let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    discover_user_extensions_dir_with(xdg_config.as_deref(), home.as_deref())
+}
+
+/// Deterministic helper backing [`discover_user_extensions_dir`] for isolated unit tests.
+#[must_use]
+pub fn discover_user_extensions_dir_with(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home
+        && !xdg.as_os_str().is_empty()
+    {
+        return Some(xdg.join("kylver/extensions"));
+    }
+    home.filter(|h| !h.as_os_str().is_empty())
+        .map(|h| h.join(".config/kylver/extensions"))
+}
+
+struct ActiveTimer {
+    ext_id: String,
+    handle: TokioJoinHandle<()>,
+}
+
+/// Production [`HostBridge`] connecting [`ExtensionManager`] to [`ServiceHub`],
+/// [`ShellDispatcher`], [`PopupCoordinator`], [`ActiveModalState`], and OS I/O helpers.
+pub struct RealHostBridge {
+    hub: ServiceHub,
+    dispatcher: ShellDispatcher,
+    popups: Arc<Mutex<PopupCoordinator>>,
+    active_modal: ActiveModalState,
+    bar_anchors: Arc<BarAnchorRegistry>,
+    extensions: Mutex<Option<Weak<Mutex<ExtensionManager>>>>,
+    ipc_owners: Mutex<HashMap<String, String>>,
+    ext_configs: Mutex<HashMap<String, serde_json::Map<String, Value>>>,
+    timers: Mutex<HashMap<String, ActiveTimer>>,
+    next_timer_id: AtomicU64,
+    hud_input_mode: Mutex<OverlayInputMode>,
+    tcp_pool: TcpSocketManager,
+    unix_pool: UnixSocketManager,
+    xdg: XdgPaths,
+    cache_dir: PathBuf,
+    offline_io_sandbox: bool,
+}
+
+impl std::fmt::Debug for RealHostBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealHostBridge")
+            .field("offline_io_sandbox", &self.offline_io_sandbox)
+            .field("cache_dir", &self.cache_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RealHostBridge {
+    /// Creates a new [`RealHostBridge`] wired to `hub`, `dispatcher`, and `popups`.
+    #[must_use]
+    pub fn new(
+        hub: ServiceHub,
+        dispatcher: ShellDispatcher,
+        popups: Arc<Mutex<PopupCoordinator>>,
+    ) -> Self {
+        let rt_handle = hub.runtime_handle();
+        let xdg = resolve_host_xdg_paths();
+        let cache_dir = if xdg.cache_home.is_empty() {
+            std::env::temp_dir().join("kylver-luau-cache")
+        } else {
+            PathBuf::from(&xdg.cache_home).join("kylver/extensions")
+        };
+        Self {
+            hub,
+            dispatcher,
+            popups,
+            active_modal: ActiveModalState::new(),
+            bar_anchors: Arc::new(BarAnchorRegistry::new()),
+            extensions: Mutex::new(None),
+            ipc_owners: Mutex::new(HashMap::new()),
+            ext_configs: Mutex::new(HashMap::new()),
+            timers: Mutex::new(HashMap::new()),
+            next_timer_id: AtomicU64::new(1),
+            hud_input_mode: Mutex::new(OverlayInputMode::None),
+            tcp_pool: TcpSocketManager::new(rt_handle.clone()),
+            unix_pool: UnixSocketManager::new(rt_handle),
+            xdg,
+            cache_dir,
+            offline_io_sandbox: false,
+        }
+    }
+
+    /// Shares an explicit [`ActiveModalState`] with [`crate::ShellHost`] and the modal surface.
+    #[must_use]
+    pub fn with_active_modal(mut self, active_modal: ActiveModalState) -> Self {
+        self.active_modal = active_modal;
+        self
+    }
+
+    /// Shares an explicit [`BarAnchorRegistry`] for anchored popup placement.
+    #[must_use]
+    pub fn with_bar_anchors(mut self, bar_anchors: Arc<BarAnchorRegistry>) -> Self {
+        self.bar_anchors = bar_anchors;
+        self
+    }
+
+    /// Enables or disables offline I/O sandboxing (when `true`, outbound HTTP/process/socket I/O
+    /// and host clipboard commands return clean errors instead of touching host processes).
+    #[must_use]
+    pub const fn with_offline_io_sandbox(mut self, offline: bool) -> Self {
+        self.offline_io_sandbox = offline;
+        self
+    }
+
+    /// Overrides the reported [`XdgPaths`] (ideal for isolated tests).
+    #[must_use]
+    pub fn with_xdg_paths(mut self, xdg: XdgPaths) -> Self {
+        self.xdg = xdg;
+        self
+    }
+
+    /// Overrides the HTTP download cache directory (ideal for isolated tests).
+    #[must_use]
+    pub fn with_cache_dir(mut self, cache_dir: PathBuf) -> Self {
+        self.cache_dir = cache_dir;
+        self
+    }
+
+    /// Attaches a weak reference to the owning [`ExtensionManager`] so async timers, IPC calls,
+    /// and modal open/close hooks can re-enter extension scripts safely without reference cycles.
+    pub fn attach_extensions(&self, manager: &Arc<Mutex<ExtensionManager>>) {
+        *self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(manager));
+    }
+
+    /// Returns the shared [`ServiceHub`] handle.
+    #[must_use]
+    pub const fn service_hub(&self) -> &ServiceHub {
+        &self.hub
+    }
+
+    /// Returns the shared [`ShellDispatcher`].
+    #[must_use]
+    pub const fn dispatcher(&self) -> &ShellDispatcher {
+        &self.dispatcher
+    }
+
+    /// Returns the shared [`PopupCoordinator`].
+    #[must_use]
+    pub const fn popups(&self) -> &Arc<Mutex<PopupCoordinator>> {
+        &self.popups
+    }
+
+    /// Returns the shared [`ActiveModalState`].
+    #[must_use]
+    pub const fn active_modal(&self) -> &ActiveModalState {
+        &self.active_modal
+    }
+
+    /// Returns the last requested HUD [`OverlayInputMode`].
+    #[must_use]
+    pub fn hud_input_mode(&self) -> OverlayInputMode {
+        *self
+            .hud_input_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns a JSON snapshot for any [`ServiceDomain`].
+    ///
+    /// # Errors
+    /// Returns [`HostError`] if serializing the requested service snapshot fails.
+    pub fn service_read(&self, domain: ServiceDomain) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        snapshot_domain_to_json(&snap, domain)
+    }
+
+    fn upgrade_extensions(&self) -> Option<Arc<Mutex<ExtensionManager>>> {
+        self.extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    fn block_on<F>(&self, fut: F) -> F::Output
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        let handle = self.hub.runtime_handle();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            thread::scope(|scope| {
+                scope
+                    .spawn(move || handle.block_on(fut))
+                    .join()
+                    .unwrap_or_else(|_| std::process::abort())
+            })
+        } else {
+            handle.block_on(fut)
+        }
+    }
+
+    fn open_or_toggle_panel(
+        &self,
+        ext_id: &str,
+        panel_id: Option<String>,
+        monitor: Option<String>,
+        toggle: bool,
+    ) -> HostResult<Value> {
+        let owner = panel_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| ext_id.to_owned());
+
+        let (anchor_rect, monitor_size, monitor_global_id, section, bar_edge, bar_thickness) =
+            self.resolve_panel_anchor(&owner, monitor.as_deref());
+
+        let spec = PopupCardSpec {
+            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+            owner_id: owner.clone(),
+            section,
+            anchor_rect,
+            size: DEFAULT_LUAU_PANEL_SIZE,
+            max_height: None,
+            bar_edge,
+            bar_thickness,
+            gaps_out: 8.0,
+            monitor_size,
+            monitor_global_id,
+            outside_click_dismiss: true,
+        };
+
+        let transition = {
+            let mut popups = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            popups.request_popout(PopoutKind::Card(spec), toggle, Instant::now())
+        };
+
+        let visible = !matches!(transition, PopoutTransition::ToggledOff { .. });
+        if visible {
+            self.dispatcher
+                .dispatch(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+        } else {
+            self.dispatcher
+                .dispatch(ShellAction::HidePanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+        }
+        self.dispatcher.dispatch(ShellAction::RequestRedraw);
+
+        Ok(json!({
+            "panel_id": owner,
+            "visible": visible,
+        }))
+    }
+
+    fn resolve_panel_anchor(
+        &self,
+        owner: &str,
+        monitor: Option<&str>,
+    ) -> (
+        LogicalRect,
+        (f32, f32),
+        Option<u32>,
+        BarSection,
+        BarEdge,
+        f32,
+    ) {
+        let snap = self.hub.snapshot();
+        let bar_edge = snap.config.bar.position;
+        let bar_thickness =
+            (snap.theme.tokens.space.bar_height * snap.config.bar.bar_height_scale).max(24.0);
+        let default_monitor = snap
+            .compositor
+            .focused_output()
+            .or_else(|| snap.compositor.outputs().first())
+            .map(|o| {
+                let scale = if o.scale_120 > 0 {
+                    (o.scale_120 as f32) / 120.0
+                } else {
+                    1.0
+                };
+                (
+                    (o.width as f32 / scale).max(320.0),
+                    (o.height as f32 / scale).max(240.0),
+                )
+            })
+            .unwrap_or((DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT));
+
+        let found_anchor = monitor
+            .and_then(|m| self.bar_anchors.get(Some(m), None, owner))
+            .or_else(|| self.bar_anchors.any_for_owner(owner));
+
+        if let Some(anchor) = found_anchor {
+            (
+                anchor.rect,
+                default_monitor,
+                anchor.monitor_global_id,
+                anchor.section,
+                bar_edge,
+                bar_thickness,
+            )
+        } else {
+            let floating_margins = snap.config.bar.floating.then_some((8.0, 6.0));
+            let fallback = fallback_anchor_for_section(
+                BarSection::Right,
+                bar_edge,
+                bar_thickness,
+                floating_margins,
+                8.0,
+                default_monitor,
+            );
+            (
+                fallback,
+                default_monitor,
+                None,
+                BarSection::Right,
+                bar_edge,
+                bar_thickness,
+            )
+        }
+    }
+
+    fn close_panel_cmd(&self, panel_id: Option<&str>) -> HostResult<Value> {
+        let closed = {
+            let mut popups = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match panel_id.filter(|id| !id.trim().is_empty()) {
+                Some(id) => popups.dismiss_if_owner(id),
+                None => popups.dismiss().is_some(),
+            }
+        };
+        if closed {
+            self.dispatcher
+                .dispatch(ShellAction::HidePanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+            self.dispatcher.dispatch(ShellAction::RequestRedraw);
+        }
+        Ok(json!({ "closed": closed }))
+    }
+
+    fn open_or_toggle_modal(
+        &self,
+        modal_id: &str,
+        args: Value,
+        monitor: Option<String>,
+        toggle: bool,
+    ) -> HostResult<Value> {
+        let (resolved_id, spec) = if let Some(mgr_arc) = self.upgrade_extensions() {
+            let mgr = mgr_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = mgr
+                .resolve_modal_id(modal_id)
+                .unwrap_or_else(|| modal_id.to_owned());
+            let spec = mgr.modal_spec(&id).unwrap_or_default();
+            (id, spec)
+        } else {
+            (modal_id.to_owned(), ModalSpec::default())
+        };
+
+        if toggle && self.active_modal.is_active(&resolved_id) {
+            return self.close_modal_cmd(Some(&resolved_id), Some("toggle"));
+        }
+
+        let previous = self.active_modal.set(ActiveModal {
+            ext_id: resolved_id.clone(),
+            args: args.clone(),
+            monitor: monitor.clone(),
+            spec,
+        });
+
+        if let Some(mgr_arc) = self.upgrade_extensions()
+            && let Ok(mut mgr) = mgr_arc.try_lock()
+        {
+            if let Some(prev) = previous
+                && prev.ext_id != resolved_id
+            {
+                mgr.on_modal_close(&prev.ext_id, "replaced");
+            }
+            let snap = self.hub.snapshot();
+            let modal_ctx = ModalCtx {
+                monitor_name: monitor.clone().unwrap_or_default(),
+                monitor_width: DEFAULT_OUTPUT_WIDTH as u32,
+                monitor_height: DEFAULT_OUTPUT_HEIGHT as u32,
+                scale: 1.0,
+                font_scale: 1.0,
+                corner_radius: snap.theme.tokens.base_radius,
+                reduce_motion: false,
+                is_light: snap.theme.tokens.is_light,
+                args: args.clone(),
+                open_generation: 1,
+            };
+            let _ = mgr.on_modal_open(&resolved_id, args, &modal_ctx);
+        }
+
+        self.dispatcher
+            .dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+        self.dispatcher.dispatch(ShellAction::RequestRedraw);
+
+        Ok(json!({
+            "modal_id": resolved_id,
+            "visible": true,
+        }))
+    }
+
+    fn close_modal_cmd(&self, modal_id: Option<&str>, reason: Option<&str>) -> HostResult<Value> {
+        let closed_modal = match modal_id.filter(|id| !id.trim().is_empty()) {
+            Some(id) => {
+                if self.active_modal.clear_if_ext(id) {
+                    Some(id.to_owned())
+                } else {
+                    None
+                }
+            }
+            None => self.active_modal.clear().map(|m| m.ext_id),
+        };
+
+        if let Some(closed_id) = &closed_modal {
+            if let Some(mgr_arc) = self.upgrade_extensions()
+                && let Ok(mut mgr) = mgr_arc.try_lock()
+            {
+                mgr.on_modal_close(closed_id, reason.unwrap_or("closed"));
+            }
+            self.dispatcher
+                .dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+            self.dispatcher.dispatch(ShellAction::RequestRedraw);
+        }
+
+        Ok(json!({
+            "closed": closed_modal.is_some(),
+            "modal_id": closed_modal,
+        }))
+    }
+
+    fn handle_compositor_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Compositor)
+            }
+            "workspaces" => serialize_json(snap.compositor.workspaces()),
+            "outputs" => serialize_json(snap.compositor.outputs()),
+            "windows" => serialize_json(snap.compositor.open_windows()),
+            "active_window" => serialize_json(&snap.compositor.focused_window()),
+            "active_layout" => Ok(json!(snap.compositor.active_layout())),
+            "switch_workspace" => {
+                let ws_id = extract_u64(&params, &["workspace", "workspace_id", "id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "switch_workspace requires workspace id".to_owned(),
+                        )
+                    })?;
+                self.dispatcher
+                    .dispatch(ShellAction::SwitchWorkspace(ws_id));
+                Ok(json!({ "ok": true, "workspace": ws_id }))
+            }
+            "cycle_layout" => {
+                self.dispatcher.dispatch(ShellAction::CycleLayout);
+                Ok(json!({ "ok": true }))
+            }
+            "set_layout" => {
+                let layout = extract_str(&params, &["layout", "layout_id", "name", "id"])
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("set_layout requires layout name".to_owned())
+                    })?;
+                self.dispatcher
+                    .dispatch(ShellAction::SetLayout(layout.to_owned()));
+                Ok(json!({ "ok": true, "layout": layout }))
+            }
+            "focus_window" => {
+                let win_id = extract_u64(&params, &["window_id", "id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("focus_window requires window_id".to_owned())
+                })?;
+                self.dispatcher.dispatch(ShellAction::FocusWindow(win_id));
+                Ok(json!({ "ok": true, "window_id": win_id }))
+            }
+            "close_window" => {
+                let win_id = extract_u64(&params, &["window_id", "id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("close_window requires window_id".to_owned())
+                })?;
+                self.dispatcher.dispatch(ShellAction::CloseWindow(win_id));
+                Ok(json!({ "ok": true, "window_id": win_id }))
+            }
+            "toggle_float" => {
+                let win_id = extract_u64(&params, &["window_id", "id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("toggle_float requires window_id".to_owned())
+                })?;
+                self.dispatcher.dispatch(ShellAction::ToggleFloat(win_id));
+                Ok(json!({ "ok": true, "window_id": win_id }))
+            }
+            other => Err(HostError::Unsupported(format!(
+                "service.compositor.{other}"
+            ))),
+        }
+    }
+
+    fn handle_theme_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" => snapshot_domain_to_json(&snap, ServiceDomain::Theme),
+            "list" => Ok(json!(ThemeService::available_presets())),
+            "current" => Ok(json!(snap.theme.active_preset)),
+            "reload" => {
+                self.dispatcher.dispatch(ShellAction::ReloadTheme);
+                let next = self.hub.reload_theme();
+                Ok(json!({ "ok": true, "preset": next.active_preset }))
+            }
+            "apply" | "preset" => {
+                let preset =
+                    extract_str(&params, &["preset", "name", "theme"]).ok_or_else(|| {
+                        HostError::InvalidArgument("theme.apply requires preset name".to_owned())
+                    })?;
+                let next = self
+                    .hub
+                    .apply_theme_preset(preset)
+                    .map_err(service_err_to_host)?;
+                self.dispatcher
+                    .dispatch(ShellAction::ApplyThemePreset(preset.to_owned()));
+                Ok(json!({ "ok": true, "preset": next.active_preset }))
+            }
+            "preview_colors" => self.theme_tokens(),
+            "backgrounds" => Ok(json!([])),
+            "current_background" => Ok(Value::Null),
+            "prefetch_thumbnails" => Ok(json!({ "ok": true, "queued": 0 })),
+            other => Err(HostError::Unsupported(format!("service.theme.{other}"))),
+        }
+    }
+
+    fn handle_clock_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" | "now" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Clock)
+            }
+            "format" => {
+                let fmt = extract_str(&params, &["format", "fmt"]).unwrap_or("%H:%M");
+                let now = chrono::Local::now();
+                Ok(json!(now.format(fmt).to_string()))
+            }
+            other => Err(HostError::Unsupported(format!("service.clock.{other}"))),
+        }
+    }
+
+    fn handle_config_call(&self, method: &str, _params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" | "get" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Config)
+            }
+            "reload" => {
+                let cfg = self.hub.reload_config();
+                serialize_json(&cfg)
+            }
+            other => Err(HostError::Unsupported(format!("service.config.{other}"))),
+        }
+    }
+
+    fn handle_launcher_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Launcher)
+            }
+            "toggle" => {
+                let route = extract_str(&params, &["route"]).map(str::to_owned);
+                self.dispatcher.dispatch(ShellAction::ToggleLauncher(route));
+                Ok(json!({ "ok": true }))
+            }
+            "show" | "summon" => {
+                let route = extract_str(&params, &["route"]).map(str::to_owned);
+                self.dispatcher.dispatch(ShellAction::ShowLauncher(route));
+                Ok(json!({ "ok": true }))
+            }
+            "close" | "hide" => {
+                self.dispatcher.dispatch(ShellAction::HideLauncher);
+                Ok(json!({ "ok": true }))
+            }
+            "settings" => {
+                self.dispatcher
+                    .dispatch(ShellAction::ShowLauncher(Some("settings".to_owned())));
+                Ok(json!({ "ok": true }))
+            }
+            "is_visible" => {
+                let visible = self
+                    .popups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active_popout_owner()
+                    == Some(crate::host::DEFAULT_LAUNCHER_PANEL_ID);
+                Ok(json!(visible))
+            }
+            other => Err(HostError::Unsupported(format!("service.launcher.{other}"))),
+        }
+    }
+
+    fn handle_tray_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" => snapshot_domain_to_json(&snap, ServiceDomain::Tray),
+            "items" => Ok(snap.tray.items_json()),
+            "activate" => {
+                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tray.activate requires id".to_owned())
+                })?;
+                let x = extract_i64(&params, &["x"]).unwrap_or(0) as i32;
+                let y = extract_i64(&params, &["y"]).unwrap_or(0) as i32;
+                self.block_on(self.hub.tray().activate(id, x, y))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "secondary_activate" => {
+                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tray.secondary_activate requires id".to_owned())
+                })?;
+                let x = extract_i64(&params, &["x"]).unwrap_or(0) as i32;
+                let y = extract_i64(&params, &["y"]).unwrap_or(0) as i32;
+                self.block_on(self.hub.tray().secondary_activate(id, x, y))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "scroll" => {
+                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tray.scroll requires id".to_owned())
+                })?;
+                let delta = extract_i64(&params, &["delta"]).unwrap_or(0) as i32;
+                let orientation = extract_str(&params, &["orientation"]).unwrap_or("vertical");
+                self.block_on(self.hub.tray().scroll(id, delta, orientation))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "open_dbusmenu" => {
+                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tray.open_dbusmenu requires id".to_owned())
+                })?;
+                let menu = self
+                    .block_on(self.hub.tray().open_dbusmenu(id))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&menu)
+            }
+            "click_menu_item" => {
+                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tray.click_menu_item requires id".to_owned())
+                })?;
+                let menu_id = extract_i64(&params, &["menu_id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tray.click_menu_item requires menu_id".to_owned())
+                })? as i32;
+                self.block_on(self.hub.tray().click_menu_item(id, menu_id))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "context_menu_fallback" => {
+                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tray.context_menu_fallback requires id".to_owned())
+                })?;
+                let x = extract_i64(&params, &["x"]).unwrap_or(0) as i32;
+                let y = extract_i64(&params, &["y"]).unwrap_or(0) as i32;
+                self.block_on(self.hub.tray().context_menu_fallback(id, x, y))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            other => Err(HostError::Unsupported(format!("service.tray.{other}"))),
+        }
+    }
+
+    fn handle_media_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" => snapshot_domain_to_json(&snap, ServiceDomain::Media),
+            "players" => serialize_json(&snap.media.players),
+            "active" => serialize_json(&snap.media.active),
+            "select" => {
+                let key =
+                    extract_str(&params, &["key", "bus_name", "name", "id"]).ok_or_else(|| {
+                        HostError::InvalidArgument("media.select requires player key".to_owned())
+                    })?;
+                let next = self
+                    .hub
+                    .media()
+                    .select_player(key)
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            "play_pause" => {
+                self.block_on(self.hub.media().play_pause())
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "play" => {
+                self.block_on(self.hub.media().play())
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "pause" => {
+                self.block_on(self.hub.media().pause())
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "next" => {
+                self.block_on(self.hub.media().next())
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "previous" => {
+                self.block_on(self.hub.media().previous())
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            other => Err(HostError::Unsupported(format!("service.media.{other}"))),
+        }
+    }
+
+    fn handle_network_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Network)
+            }
+            "wifi_list" => serialize_json(&snap.network.access_points),
+            "stats" => {
+                let iface = extract_str(&params, &["iface", "interface"]);
+                let stats = self
+                    .hub
+                    .network()
+                    .sample_stats(iface)
+                    .map_err(service_err_to_host)?;
+                serialize_json(&stats)
+            }
+            "scan" => {
+                self.block_on(self.hub.network().request_scan())
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "set_radio" => {
+                let enabled = extract_bool(&params, &["enabled", "value"]).ok_or_else(|| {
+                    HostError::InvalidArgument("network.set_radio requires enabled bool".to_owned())
+                })?;
+                self.block_on(self.hub.network().set_wireless_enabled(enabled))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true, "enabled": enabled }))
+            }
+            "connect" => {
+                let ssid = extract_str(&params, &["ssid"]).ok_or_else(|| {
+                    HostError::InvalidArgument("network.connect requires ssid".to_owned())
+                })?;
+                let password = extract_str(&params, &["password"]);
+                self.block_on(self.hub.network().wifi_connect(ssid, password))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "disconnect" => {
+                let iface = extract_str(&params, &["iface", "interface"]);
+                self.block_on(self.hub.network().disconnect(iface))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "forget" => {
+                let ssid = extract_str(&params, &["ssid"]).ok_or_else(|| {
+                    HostError::InvalidArgument("network.forget requires ssid".to_owned())
+                })?;
+                let out = self
+                    .block_on(self.hub.network().wifi_forget(ssid))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true, "output": out }))
+            }
+            other => Err(HostError::Unsupported(format!("service.network.{other}"))),
+        }
+    }
+
+    fn handle_power_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" | "state" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Power)
+            }
+            "profiles" => serialize_json(&snap.power.power_profiles.profiles),
+            "active_profile" => Ok(json!(snap.power.power_profiles.active_profile)),
+            "set_profile" => {
+                let profile = extract_str(&params, &["profile", "name"]).ok_or_else(|| {
+                    HostError::InvalidArgument("power.set_profile requires profile name".to_owned())
+                })?;
+                self.block_on(self.hub.power().set_power_profile(profile))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true, "profile": profile }))
+            }
+            other => Err(HostError::Unsupported(format!("service.power.{other}"))),
+        }
+    }
+
+    fn handle_pipewire_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" | "state" | "audio_status" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::PipeWire)
+            }
+            "nodes" => serialize_json(&snap.pipewire.nodes),
+            "sinks" => serialize_json(&snap.pipewire.sinks),
+            "sources" => serialize_json(&snap.pipewire.sources),
+            "streams" => serialize_json(&snap.pipewire.streams),
+            "peak_level" => serialize_json(&snap.pipewire.mic_peak),
+            "set_default_sink" => {
+                let id = extract_u64(&params, &["id", "node_id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "pipewire.set_default_sink requires id".to_owned(),
+                        )
+                    })?;
+                let next = self
+                    .block_on(self.hub.pipewire().set_default_sink(id))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            "set_default_source" => {
+                let id = extract_u64(&params, &["id", "node_id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "pipewire.set_default_source requires id".to_owned(),
+                        )
+                    })?;
+                let next = self
+                    .block_on(self.hub.pipewire().set_default_source(id))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            "set_volume" => {
+                let id = extract_u64(&params, &["id", "node_id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "pipewire.set_volume requires node id".to_owned(),
+                        )
+                    })?;
+                let volume = extract_f64(&params, &["volume", "value"]).ok_or_else(|| {
+                    HostError::InvalidArgument("pipewire.set_volume requires volume".to_owned())
+                })?;
+                let next = self
+                    .block_on(self.hub.pipewire().set_volume(id, volume))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            "set_muted" => {
+                let id = extract_u64(&params, &["id", "node_id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("pipewire.set_muted requires node id".to_owned())
+                    })?;
+                let muted = extract_bool(&params, &["muted", "value"]).ok_or_else(|| {
+                    HostError::InvalidArgument("pipewire.set_muted requires muted bool".to_owned())
+                })?;
+                let next = self
+                    .block_on(self.hub.pipewire().set_muted(id, muted))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            "toggle_mute" => {
+                let id = extract_u64(&params, &["id", "node_id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "pipewire.toggle_mute requires node id".to_owned(),
+                        )
+                    })?;
+                let next = self
+                    .block_on(self.hub.pipewire().toggle_mute(id))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            "set_stream_volume" => {
+                let id = extract_u64(&params, &["id", "stream_id", "node_id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "pipewire.set_stream_volume requires stream id".to_owned(),
+                        )
+                    })?;
+                let volume = extract_f64(&params, &["volume", "value"]).ok_or_else(|| {
+                    HostError::InvalidArgument(
+                        "pipewire.set_stream_volume requires volume".to_owned(),
+                    )
+                })?;
+                let next = self
+                    .block_on(self.hub.pipewire().set_stream_volume(id, volume))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            "set_stream_muted" => {
+                let id = extract_u64(&params, &["id", "stream_id", "node_id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "pipewire.set_stream_muted requires stream id".to_owned(),
+                        )
+                    })?;
+                let muted = extract_bool(&params, &["muted", "value"]).ok_or_else(|| {
+                    HostError::InvalidArgument(
+                        "pipewire.set_stream_muted requires muted bool".to_owned(),
+                    )
+                })?;
+                let next = self
+                    .block_on(self.hub.pipewire().set_stream_muted(id, muted))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            other => Err(HostError::Unsupported(format!("service.pipewire.{other}"))),
+        }
+    }
+
+    fn handle_idle_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" | "monitor_status" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Idle)
+            }
+            "is_inhibited" => Ok(json!(snap.idle.is_inhibited())),
+            "set_inhibited" | "set_stay_awake" | "set_enabled" => {
+                let enabled = extract_bool(&params, &["inhibited", "enabled", "value"])
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("idle.set_inhibited requires boolean".to_owned())
+                    })?;
+                let next = self
+                    .block_on(self.hub.idle().set_inhibited(enabled))
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            "toggle" | "toggle_stay_awake" | "toggle_enabled" => {
+                let next = self
+                    .block_on(self.hub.idle().toggle())
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            other => Err(HostError::Unsupported(format!("service.idle.{other}"))),
+        }
+    }
+
+    fn handle_fcitx5_call(&self, method: &str, _params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" | "state" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Fcitx5)
+            }
+            "cycle" => {
+                let next = self
+                    .block_on(self.hub.fcitx5().next_input_method())
+                    .map_err(service_err_to_host)?;
+                serialize_json(&next)
+            }
+            other => Err(HostError::Unsupported(format!("service.fcitx5.{other}"))),
+        }
+    }
+
+    fn handle_bluetooth_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        match method {
+            "snapshot" | "status" | "read" => {
+                snapshot_domain_to_json(&snap, ServiceDomain::Bluetooth)
+            }
+            "set_powered" => {
+                let powered =
+                    extract_bool(&params, &["powered", "enabled", "value"]).ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "bluetooth.set_powered requires powered bool".to_owned(),
+                        )
+                    })?;
+                self.block_on(self.hub.bluetooth().set_powered(powered))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true, "powered": powered }))
+            }
+            "set_discovery" => {
+                let discovering = extract_bool(&params, &["discovering", "enabled", "value"])
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "bluetooth.set_discovery requires discovering bool".to_owned(),
+                        )
+                    })?;
+                self.block_on(self.hub.bluetooth().set_discovery(discovering))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true, "discovering": discovering }))
+            }
+            "connect" => {
+                let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
+                    HostError::InvalidArgument("bluetooth.connect requires address".to_owned())
+                })?;
+                self.block_on(self.hub.bluetooth().connect(address))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "disconnect" => {
+                let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
+                    HostError::InvalidArgument("bluetooth.disconnect requires address".to_owned())
+                })?;
+                self.block_on(self.hub.bluetooth().disconnect(address))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "pair" => {
+                let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
+                    HostError::InvalidArgument("bluetooth.pair requires address".to_owned())
+                })?;
+                self.block_on(self.hub.bluetooth().pair(address))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "remove" => {
+                let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
+                    HostError::InvalidArgument("bluetooth.remove requires address".to_owned())
+                })?;
+                self.block_on(self.hub.bluetooth().remove(address))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            "set_trusted" => {
+                let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
+                    HostError::InvalidArgument("bluetooth.set_trusted requires address".to_owned())
+                })?;
+                let trusted = extract_bool(&params, &["trusted", "value"]).ok_or_else(|| {
+                    HostError::InvalidArgument(
+                        "bluetooth.set_trusted requires trusted bool".to_owned(),
+                    )
+                })?;
+                self.block_on(self.hub.bluetooth().set_trusted(address, trusted))
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            other => Err(HostError::Unsupported(format!("service.bluetooth.{other}"))),
+        }
+    }
+
+    fn handle_clipboard_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        match method {
+            "snapshot" | "status" | "read" => {
+                let snap = self.hub.snapshot();
+                snapshot_domain_to_json(&snap, ServiceDomain::Clipboard)
+            }
+            "list" => serialize_json(&self.hub.clipboard().list()),
+            "copy" => {
+                if let Some(id) = extract_str(&params, &["id", "entry_id"]) {
+                    if self.offline_io_sandbox {
+                        let exists = self.hub.clipboard().list().iter().any(|e| e.id == id);
+                        return Ok(json!({ "ok": exists, "id": id }));
+                    }
+                    self.hub
+                        .clipboard()
+                        .copy_entry(id)
+                        .map_err(service_err_to_host)?;
+                    Ok(json!({ "ok": true, "id": id }))
+                } else if let Some(text) = extract_str(&params, &["text", "content"]) {
+                    self.copy_clipboard_text(text)?;
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(HostError::InvalidArgument(
+                        "clipboard.copy requires `id` or `text`".to_owned(),
+                    ))
+                }
+            }
+            "delete" => {
+                let id = extract_str(&params, &["id", "entry_id"]).ok_or_else(|| {
+                    HostError::InvalidArgument("clipboard.delete requires id".to_owned())
+                })?;
+                let removed = self
+                    .hub
+                    .clipboard()
+                    .delete_entry(id)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": removed, "deleted": removed }))
+            }
+            "clear" => {
+                self.hub.clipboard().clear().map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true }))
+            }
+            other => Err(HostError::Unsupported(format!("service.clipboard.{other}"))),
+        }
+    }
+
+    fn handle_notifications_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: Value,
+    ) -> HostResult<Value> {
+        match method {
+            "snapshot" | "read" => {
+                let snap = self.hub.snapshot();
+                snapshot_domain_to_json(&snap, ServiceDomain::Notifications)
+            }
+            "status" => self.notifications_status(ext_id),
+            "list_active" => self.notifications_list_active(ext_id),
+            "list_history" => {
+                let limit = extract_u64(&params, &["limit"]).map(|v| v as usize);
+                self.notifications_list_history(ext_id, limit)
+            }
+            "is_dnd" => Ok(json!(self.notifications_is_dnd(ext_id)?)),
+            "set_dnd" => {
+                let enabled =
+                    extract_bool(&params, &["enabled", "dnd", "value"]).ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "notifications.set_dnd requires boolean".to_owned(),
+                        )
+                    })?;
+                Ok(json!(self.notifications_set_dnd(ext_id, enabled)?))
+            }
+            "toggle_dnd" => Ok(json!(self.notifications_toggle_dnd(ext_id)?)),
+            "dismiss" => {
+                let id = extract_u64(&params, &["id"]).and_then(|v| u32::try_from(v).ok());
+                Ok(json!(self.notifications_dismiss(ext_id, id)?))
+            }
+            "dismiss_all" => Ok(json!(self.notifications_dismiss_all(ext_id)?)),
+            "invoke" => {
+                let id = extract_u64(&params, &["id"]).and_then(|v| u32::try_from(v).ok());
+                Ok(json!(self.notifications_invoke(ext_id, id)?))
+            }
+            "invoke_action" => {
+                let id = extract_u64(&params, &["id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "notifications.invoke_action requires id".to_owned(),
+                        )
+                    })?;
+                let key =
+                    extract_str(&params, &["key", "action", "action_key"]).ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "notifications.invoke_action requires action key".to_owned(),
+                        )
+                    })?;
+                Ok(json!(self.notifications_invoke_action(ext_id, id, key)?))
+            }
+            "mark_all_read" => {
+                self.notifications_mark_all_read(ext_id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "remove_history" => {
+                let id = extract_u64(&params, &["id"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "notifications.remove_history requires id".to_owned(),
+                        )
+                    })?;
+                Ok(json!(self.notifications_remove_history(ext_id, id)?))
+            }
+            "clear_history" => {
+                self.notifications_clear_history(ext_id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "set_app_muted" => {
+                let app_name = extract_str(&params, &["app_name", "app"]).ok_or_else(|| {
+                    HostError::InvalidArgument(
+                        "notifications.set_app_muted requires app_name".to_owned(),
+                    )
+                })?;
+                let muted = extract_bool(&params, &["muted", "value"]).ok_or_else(|| {
+                    HostError::InvalidArgument(
+                        "notifications.set_app_muted requires muted".to_owned(),
+                    )
+                })?;
+                self.notifications_set_app_muted(ext_id, app_name, muted)?;
+                Ok(json!({ "ok": true }))
+            }
+            "send_test" => Ok(json!(self.notifications_send_test(ext_id)?)),
+            other => Err(HostError::Unsupported(format!(
+                "service.notifications.{other}"
+            ))),
+        }
+    }
+
+    fn copy_clipboard_text(&self, text: &str) -> HostResult<()> {
+        let _ = self.hub.clipboard().record_text(text, &["text/plain"]);
+        if self.offline_io_sandbox {
+            return Ok(());
+        }
+        let owned = text.to_owned();
+        self.block_on(async move { io_host::clipboard_copy(&owned).await })
+            .map_err(service_err_to_host)
+    }
+
+    fn focus_notification_sender(&self, target: &InvokeTarget) {
+        let snap = self.hub.snapshot();
+        if let Some(window_id) = kylver_services::notifications::match_notification_window_id(
+            snap.compositor.open_windows(),
+            target.desktop_entry.as_deref(),
+            &target.app_name,
+        ) {
+            self.dispatcher
+                .dispatch(ShellAction::FocusWindow(window_id));
+        }
+    }
+
+    fn validate_fs_path(&self, raw: &str) -> HostResult<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(HostError::InvalidArgument(
+                "path must not be empty".to_owned(),
+            ));
+        }
+        let expanded = expand_tilde(trimmed, &self.xdg.home);
+        if expanded
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(HostError::InvalidArgument(
+                "parent directory traversal (`..`) is not permitted".to_owned(),
+            ));
+        }
+        Ok(expanded)
+    }
+}
+
+impl HostBridge for RealHostBridge {
+    fn config_get(&self, ext_id: &str) -> HostResult<Value> {
+        let mut merged = serde_json::Map::new();
+        if let Ok(Value::Object(shell_cfg)) = serde_json::to_value(&self.hub.snapshot().config) {
+            merged.insert("shell".to_owned(), Value::Object(shell_cfg));
+        }
+        if let Some(ext_map) = self
+            .ext_configs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(ext_id)
+        {
+            for (k, v) in ext_map {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Value::Object(merged))
+    }
+
+    fn config_update_self(&self, ext_id: &str, patch: Value) -> HostResult<Value> {
+        let Value::Object(patch_map) = patch else {
+            return Err(HostError::InvalidArgument(
+                "config_update_self expects a JSON object".to_owned(),
+            ));
+        };
+        let mut guard = self
+            .ext_configs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(ext_id.to_owned()).or_default();
+        for (k, v) in patch_map {
+            entry.insert(k, v);
+        }
+        let updated = Value::Object(entry.clone());
+        drop(guard);
+        self.dispatcher.dispatch(ShellAction::RequestRedraw);
+        Ok(updated)
+    }
+
+    fn theme_tokens(&self) -> HostResult<Value> {
+        let snap = self.hub.snapshot();
+        serialize_json(&snap.theme.tokens)
+    }
+
+    fn ui_command(&self, ext_id: &str, command: UiCommand) -> HostResult<Value> {
+        match command {
+            UiCommand::TogglePanel { panel_id, monitor } => {
+                self.open_or_toggle_panel(ext_id, panel_id, monitor, true)
+            }
+            UiCommand::OpenPanel { panel_id, monitor } => {
+                self.open_or_toggle_panel(ext_id, panel_id, monitor, false)
+            }
+            UiCommand::ClosePanel { panel_id } => self.close_panel_cmd(panel_id.as_deref()),
+            UiCommand::TogglePopup { popup_id, monitor } => {
+                self.open_or_toggle_panel(ext_id, popup_id, monitor, true)
+            }
+            UiCommand::OpenPopup { popup_id, monitor } => {
+                self.open_or_toggle_panel(ext_id, popup_id, monitor, false)
+            }
+            UiCommand::ClosePopup { popup_id } => self.close_panel_cmd(popup_id.as_deref()),
+            UiCommand::OpenModal {
+                modal_id,
+                args,
+                monitor,
+            } => self.open_or_toggle_modal(&modal_id, args, monitor, false),
+            UiCommand::ToggleModal {
+                modal_id,
+                args,
+                monitor,
+            } => self.open_or_toggle_modal(&modal_id, args, monitor, true),
+            UiCommand::CloseModal { modal_id, reason } => {
+                self.close_modal_cmd(modal_id.as_deref(), reason.as_deref())
+            }
+            UiCommand::SetOverlay { visible, .. } => {
+                self.dispatcher.dispatch(ShellAction::SetPanelVisibility {
+                    id: LUAU_HUD_SURFACE_ID.to_owned(),
+                    visible,
+                });
+                self.dispatcher.dispatch(ShellAction::RequestRedraw);
+                Ok(json!({ "visible": visible }))
+            }
+            UiCommand::SetInputMode { mode } => {
+                *self
+                    .hud_input_mode
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+                self.dispatcher.dispatch(ShellAction::RequestRedraw);
+                Ok(json!({ "ok": true }))
+            }
+            UiCommand::ClipboardCopy { text } => {
+                self.copy_clipboard_text(&text)?;
+                Ok(json!({ "ok": true }))
+            }
+            UiCommand::ClipboardRead => {
+                if self.offline_io_sandbox {
+                    let latest = self
+                        .hub
+                        .clipboard()
+                        .list()
+                        .into_iter()
+                        .find_map(|entry| entry.text)
+                        .unwrap_or_default();
+                    return Ok(json!(latest));
+                }
+                let text = self
+                    .block_on(io_host::clipboard_read())
+                    .map_err(service_err_to_host)?;
+                Ok(json!(text))
+            }
+            UiCommand::ShowTooltip { text } => {
+                self.dispatcher.dispatch(ShellAction::ShowTooltip {
+                    owner: ext_id.to_owned(),
+                    text,
+                });
+                Ok(json!({ "ok": true }))
+            }
+            UiCommand::HideTooltip => {
+                self.dispatcher.dispatch(ShellAction::HideTooltip);
+                Ok(json!({ "ok": true }))
+            }
+            UiCommand::Custom { name, payload } => match name.as_str() {
+                "request_redraw" => {
+                    self.dispatcher.dispatch(ShellAction::RequestRedraw);
+                    Ok(json!({ "ok": true }))
+                }
+                "show_toast" | "toast" => {
+                    let summary = extract_str(&payload, &["summary", "title", "message"])
+                        .unwrap_or("Kylver")
+                        .to_owned();
+                    let body = extract_str(&payload, &["body", "detail"])
+                        .unwrap_or("")
+                        .to_owned();
+                    let app_name = extract_str(&payload, &["app_name", "app"])
+                        .unwrap_or(ext_id)
+                        .to_owned();
+                    let urgency = match extract_str(&payload, &["urgency"]).unwrap_or("normal") {
+                        "low" => NotificationUrgency::Low,
+                        "critical" => NotificationUrgency::Critical,
+                        _ => NotificationUrgency::Normal,
+                    };
+                    let incoming = IncomingNotification {
+                        app_name,
+                        summary,
+                        body,
+                        urgency,
+                        expire_timeout: -1,
+                        ..IncomingNotification::default()
+                    };
+                    let outcome = self.hub.notifications().ingest(incoming);
+                    self.dispatcher.dispatch(ShellAction::RequestRedraw);
+                    Ok(json!({ "ok": true, "id": outcome.id }))
+                }
+                _ => Ok(json!({ "ok": true, "custom": name })),
+            },
+        }
+    }
+
+    fn ipc_register(&self, ext_id: &str, target: &str) -> HostResult<()> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(HostError::InvalidArgument(
+                "ipc target must not be empty".to_owned(),
+            ));
+        }
+        self.ipc_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(trimmed.to_owned(), ext_id.to_owned());
+        Ok(())
+    }
+
+    fn ipc_call(
+        &self,
+        _ext_id: &str,
+        target: &str,
+        action: &str,
+        args: Vec<Value>,
+    ) -> HostResult<Value> {
+        let owner = self
+            .ipc_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| target.to_owned());
+        let Some(mgr_arc) = self.upgrade_extensions() else {
+            return Err(HostError::OperationFailed(
+                "ExtensionManager not attached to RealHostBridge".to_owned(),
+            ));
+        };
+        let mut mgr = mgr_arc
+            .try_lock()
+            .map_err(|_| HostError::OperationFailed("re-entrant IPC call blocked".to_owned()))?;
+        let res = mgr
+            .on_ipc(&owner, action, args)
+            .map_err(|err| HostError::OperationFailed(err.to_string()))?;
+        self.dispatcher.dispatch(ShellAction::RequestRedraw);
+        Ok(res)
+    }
+
+    fn timer_schedule(&self, ext_id: &str, spec: TimerSpec) -> HostResult<String> {
+        let Some(weak_mgr) = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            // Fall back to ExtensionManager's deterministic internal timer queue when not attached.
+            return Err(HostError::Unsupported("timer_schedule".to_owned()));
+        };
+
+        let clamped = spec.clamp_with_warn(ext_id);
+        let mut timers = self
+            .timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let existing_for_ext = timers.values().filter(|t| t.ext_id == ext_id).count();
+        if existing_for_ext >= MAX_TIMERS_PER_EXT {
+            return Err(HostError::InvalidArgument(format!(
+                "extension `{ext_id}` exceeded max timers ({MAX_TIMERS_PER_EXT})"
+            )));
+        }
+
+        let seq = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
+        let timer_id = format!("timer:{ext_id}:{seq}");
+        let topic = clamped.topic().to_owned();
+        let dispatcher = self.dispatcher.clone();
+        let timer_id_clone = timer_id.clone();
+
+        let join = self.hub.spawn_task(async move {
+            match clamped {
+                TimerSpec::AfterMs { delay_ms, .. } => {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    deliver_timer_topic(&weak_mgr, &topic, &timer_id_clone, &dispatcher);
+                }
+                TimerSpec::EveryMs { interval_ms, .. } => {
+                    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let _ = ticker.tick().await;
+                    loop {
+                        let _ = ticker.tick().await;
+                        if !deliver_timer_topic(&weak_mgr, &topic, &timer_id_clone, &dispatcher) {
+                            break;
+                        }
+                    }
+                }
+                TimerSpec::WallClock { step_ms, .. } => {
+                    let step = step_ms.max(1);
+                    loop {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        let rem = now_ms % step;
+                        let wait = if rem == 0 { step } else { step - rem };
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        if !deliver_timer_topic(&weak_mgr, &topic, &timer_id_clone, &dispatcher) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        timers.insert(
+            timer_id.clone(),
+            ActiveTimer {
+                ext_id: ext_id.to_owned(),
+                handle: join,
+            },
+        );
+        Ok(timer_id)
+    }
+
+    fn timer_cancel(&self, ext_id: &str, timer_id: &str) -> HostResult<bool> {
+        let mut timers = self
+            .timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = timers.get(timer_id)
+            && entry.ext_id != ext_id
+        {
+            return Ok(false);
+        }
+        if let Some(removed) = timers.remove(timer_id) {
+            removed.handle.abort();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn timer_cancel_all(&self, ext_id: &str) -> HostResult<usize> {
+        let mut timers = self
+            .timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let doomed: Vec<String> = timers
+            .iter()
+            .filter(|(_, t)| t.ext_id == ext_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = doomed.len();
+        for key in doomed {
+            if let Some(removed) = timers.remove(&key) {
+                removed.handle.abort();
+            }
+        }
+        Ok(count)
+    }
+
+    fn fs_read(&self, ext_id: &str, path: &str) -> HostResult<String> {
+        let bytes = self.fs_read_bytes(ext_id, path)?;
+        String::from_utf8(bytes)
+            .map_err(|err| HostError::OperationFailed(format!("non-UTF-8 file: {err}")))
+    }
+
+    fn fs_read_bytes(&self, _ext_id: &str, path: &str) -> HostResult<Vec<u8>> {
+        let target = self.validate_fs_path(path)?;
+        let meta = std::fs::metadata(&target).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HostError::NotFound(target.display().to_string())
+            } else {
+                HostError::OperationFailed(format!("stat {}: {err}", target.display()))
+            }
+        })?;
+        if meta.len() > MAX_FS_READ_BYTES {
+            return Err(HostError::InvalidArgument(format!(
+                "file {} exceeds {MAX_FS_READ_BYTES} byte read limit",
+                target.display()
+            )));
+        }
+        std::fs::read(&target)
+            .map_err(|err| HostError::OperationFailed(format!("read {}: {err}", target.display())))
+    }
+
+    fn fs_write_atomic(&self, _ext_id: &str, path: &str, data: &[u8]) -> HostResult<()> {
+        if data.len() > MAX_FS_WRITE_BYTES {
+            return Err(HostError::InvalidArgument(format!(
+                "write payload exceeds {MAX_FS_WRITE_BYTES} byte limit"
+            )));
+        }
+        let target = self.validate_fs_path(path)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                HostError::OperationFailed(format!("mkdir {}: {err}", parent.display()))
+            })?;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = target.with_extension(format!("tmp.{}.{stamp}", std::process::id()));
+        std::fs::write(&tmp, data)
+            .map_err(|err| HostError::OperationFailed(format!("write {}: {err}", tmp.display())))?;
+        std::fs::rename(&tmp, &target).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            HostError::OperationFailed(format!("rename {}: {err}", target.display()))
+        })
+    }
+
+    fn fs_exists(&self, _ext_id: &str, path: &str) -> HostResult<bool> {
+        let target = self.validate_fs_path(path)?;
+        Ok(target.exists())
+    }
+
+    fn xdg_paths(&self) -> HostResult<XdgPaths> {
+        Ok(self.xdg.clone())
+    }
+
+    fn process_run(
+        &self,
+        _ext_id: &str,
+        request: ProcessRunRequest,
+    ) -> HostResult<ProcessRunOutput> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "process_run disabled in offline sandbox".to_owned(),
+            ));
+        }
+        let spec = ProcessRunSpec {
+            program: request.program,
+            args: request.args,
+            stdin: request.stdin,
+            timeout_ms: request.timeout_ms,
+            cwd: request.cwd,
+            env: request.env,
+        };
+        let result = self
+            .block_on(io_host::process_run(spec))
+            .map_err(service_err_to_host)?;
+        Ok(ProcessRunOutput {
+            exit_code: result.exit_code,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            timed_out: result.timed_out,
+        })
+    }
+
+    fn process_spawn(&self, _ext_id: &str, request: ProcessSpawnRequest) -> HostResult<u32> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "process_spawn disabled in offline sandbox".to_owned(),
+            ));
+        }
+        let spec = ProcessSpawnSpec {
+            program: request.program,
+            args: request.args,
+            cwd: request.cwd,
+            env: request.env,
+        };
+        io_host::process_spawn_detached(&spec).map_err(service_err_to_host)
+    }
+
+    fn http_get(&self, _ext_id: &str, request: HttpRequest) -> HostResult<HttpResponse> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "http_get disabled in offline sandbox".to_owned(),
+            ));
+        }
+        let rt = self.hub.runtime_handle();
+        let req = HttpHostRequest {
+            url: request.url,
+            headers: request.headers,
+            timeout_ms: request.timeout_ms,
+        };
+        let resp = self
+            .block_on(async move { io_host::http_get(&rt, req).await })
+            .map_err(service_err_to_host)?;
+        Ok(HttpResponse {
+            status: resp.status,
+            body: resp.body,
+            headers: resp.headers,
+        })
+    }
+
+    fn http_download_cached(&self, _ext_id: &str, url: &str, ttl_secs: u64) -> HostResult<String> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "http_download_cached disabled in offline sandbox".to_owned(),
+            ));
+        }
+        let rt = self.hub.runtime_handle();
+        let cache_dir = self.cache_dir.clone();
+        let url_owned = url.to_owned();
+        let path = self
+            .block_on(async move {
+                io_host::http_download_cached(&rt, &cache_dir, &url_owned, ttl_secs).await
+            })
+            .map_err(service_err_to_host)?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    fn socket_tcp_connect(
+        &self,
+        _ext_id: &str,
+        host: &str,
+        port: u16,
+        nodelay: bool,
+    ) -> HostResult<String> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "socket_tcp_connect disabled in offline sandbox".to_owned(),
+            ));
+        }
+        self.block_on(self.tcp_pool.connect(host, port, nodelay))
+            .map_err(service_err_to_host)
+    }
+
+    fn socket_tcp_send_bytes(
+        &self,
+        _ext_id: &str,
+        handle: &str,
+        bytes: &[u8],
+    ) -> HostResult<usize> {
+        self.block_on(self.tcp_pool.send_bytes(handle, bytes))
+            .map_err(service_err_to_host)
+    }
+
+    fn socket_tcp_recv_bytes(
+        &self,
+        _ext_id: &str,
+        handle: &str,
+        max_bytes: usize,
+        timeout_ms: Option<u64>,
+    ) -> HostResult<Vec<u8>> {
+        self.block_on(self.tcp_pool.recv_bytes(handle, max_bytes, timeout_ms))
+            .map_err(service_err_to_host)
+    }
+
+    fn socket_tcp_close(&self, _ext_id: &str, handle: &str) -> HostResult<()> {
+        self.tcp_pool.close(handle).map_err(service_err_to_host)
+    }
+
+    fn socket_unix_connect(&self, _ext_id: &str, path: &str) -> HostResult<String> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "socket_unix_connect disabled in offline sandbox".to_owned(),
+            ));
+        }
+        let target = self.validate_fs_path(path)?;
+        self.block_on(self.unix_pool.connect(&target))
+            .map_err(service_err_to_host)
+    }
+
+    fn socket_unix_send_bytes(
+        &self,
+        _ext_id: &str,
+        handle: &str,
+        bytes: &[u8],
+    ) -> HostResult<usize> {
+        self.block_on(self.unix_pool.send_bytes(handle, bytes))
+            .map_err(service_err_to_host)
+    }
+
+    fn socket_unix_recv_bytes(
+        &self,
+        _ext_id: &str,
+        handle: &str,
+        max_bytes: usize,
+        timeout_ms: Option<u64>,
+    ) -> HostResult<Vec<u8>> {
+        self.block_on(self.unix_pool.recv_bytes(handle, max_bytes, timeout_ms))
+            .map_err(service_err_to_host)
+    }
+
+    fn socket_unix_close(&self, _ext_id: &str, handle: &str) -> HostResult<()> {
+        self.unix_pool.close(handle).map_err(service_err_to_host)
+    }
+
+    fn tz_query(&self, _ext_id: &str, action: &str, params: Value) -> HostResult<Value> {
+        let now_secs = extract_i64(&params, &["unix_secs", "timestamp"])
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        match action {
+            "list" | "list_zones" => Ok(json!(tz::list_zones())),
+            "info" | "zone_info" => {
+                let iana = extract_str(&params, &["zone", "iana", "tz"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tz.info requires `zone`".to_owned())
+                })?;
+                let info = tz::zone_info_at(iana, now_secs).ok_or_else(|| {
+                    HostError::InvalidArgument(format!("unknown timezone `{iana}`"))
+                })?;
+                serialize_json(&info)
+            }
+            "offset" | "offset_secs" => {
+                let iana = extract_str(&params, &["zone", "iana", "tz"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tz.offset requires `zone`".to_owned())
+                })?;
+                let offset = tz::zone_offset_secs(iana, now_secs).ok_or_else(|| {
+                    HostError::InvalidArgument(format!("unknown timezone `{iana}`"))
+                })?;
+                Ok(json!(offset))
+            }
+            "format" => {
+                let iana = extract_str(&params, &["zone", "iana", "tz"]).ok_or_else(|| {
+                    HostError::InvalidArgument("tz.format requires `zone`".to_owned())
+                })?;
+                let fmt = extract_str(&params, &["format", "fmt"]).unwrap_or("%H:%M");
+                let formatted = tz::format_in_zone(iana, now_secs, fmt).ok_or_else(|| {
+                    HostError::InvalidArgument(format!("unknown timezone `{iana}`"))
+                })?;
+                Ok(json!(formatted))
+            }
+            "solar" | "solar_position" => {
+                let lat = extract_f64(&params, &["lat", "latitude"]).unwrap_or(0.0);
+                let lon = extract_f64(&params, &["lon", "longitude"]).unwrap_or(0.0);
+                serialize_json(&tz::solar_position(now_secs, lat, lon))
+            }
+            "daylight" | "daylight_times" => {
+                let lat = extract_f64(&params, &["lat", "latitude"]).unwrap_or(0.0);
+                let lon = extract_f64(&params, &["lon", "longitude"]).unwrap_or(0.0);
+                serialize_json(&tz::daylight_times(now_secs, lat, lon))
+            }
+            "lunar" | "lunar_phase" => serialize_json(&tz::lunar_phase(now_secs)),
+            other => Err(HostError::Unsupported(format!("tz_query({other})"))),
+        }
+    }
+
+    fn service_call(
+        &self,
+        ext_id: &str,
+        domain: ServiceDomain,
+        method: &str,
+        params: Value,
+    ) -> HostResult<Value> {
+        match domain {
+            ServiceDomain::Compositor => self.handle_compositor_call(method, params),
+            ServiceDomain::Theme => self.handle_theme_call(method, params),
+            ServiceDomain::Clock => self.handle_clock_call(method, params),
+            ServiceDomain::Config => self.handle_config_call(method, params),
+            ServiceDomain::Launcher => self.handle_launcher_call(method, params),
+            ServiceDomain::Tray => self.handle_tray_call(method, params),
+            ServiceDomain::Media => self.handle_media_call(method, params),
+            ServiceDomain::Network => self.handle_network_call(method, params),
+            ServiceDomain::Power => self.handle_power_call(method, params),
+            ServiceDomain::PipeWire => self.handle_pipewire_call(method, params),
+            ServiceDomain::Idle => self.handle_idle_call(method, params),
+            ServiceDomain::Fcitx5 => self.handle_fcitx5_call(method, params),
+            ServiceDomain::Bluetooth => self.handle_bluetooth_call(method, params),
+            ServiceDomain::Clipboard => self.handle_clipboard_call(method, params),
+            ServiceDomain::Notifications => self.handle_notifications_call(ext_id, method, params),
+        }
+    }
+
+    fn notifications_status(&self, _ext_id: &str) -> HostResult<Value> {
+        let snap = self.hub.notifications().snapshot();
+        Ok(json!({
+            "owned_dbus": snap.dbus_owned,
+            "owner_name": snap.owner_name,
+            "dnd": snap.dnd,
+            "active_count": snap.active_toasts.len(),
+            "history_count": snap.history.len(),
+            "unread_count": snap.unread_count,
+            "muted_apps": snap.muted_apps,
+        }))
+    }
+
+    fn notifications_list_active(&self, _ext_id: &str) -> HostResult<Value> {
+        serialize_json(&self.hub.notifications().snapshot().active_toasts)
+    }
+
+    fn notifications_list_history(&self, _ext_id: &str, limit: Option<usize>) -> HostResult<Value> {
+        let history = self.hub.notifications().snapshot().history;
+        match limit {
+            Some(cap) => serialize_json(&history.into_iter().take(cap).collect::<Vec<_>>()),
+            None => serialize_json(&history),
+        }
+    }
+
+    fn notifications_is_dnd(&self, _ext_id: &str) -> HostResult<bool> {
+        Ok(self.hub.notifications().is_dnd())
+    }
+
+    fn notifications_set_dnd(&self, _ext_id: &str, enabled: bool) -> HostResult<bool> {
+        Ok(self.hub.notifications().set_dnd(enabled))
+    }
+
+    fn notifications_toggle_dnd(&self, _ext_id: &str) -> HostResult<bool> {
+        Ok(self.hub.notifications().toggle_dnd())
+    }
+
+    fn notifications_dismiss(&self, _ext_id: &str, id: Option<u32>) -> HostResult<bool> {
+        let dismissed = match id {
+            Some(nid) => self.hub.notifications().dismiss(nid),
+            None => self.hub.notifications().dismiss_newest().is_some(),
+        };
+        Ok(dismissed)
+    }
+
+    fn notifications_dismiss_all(&self, _ext_id: &str) -> HostResult<usize> {
+        Ok(self.hub.notifications().dismiss_all().len())
+    }
+
+    fn notifications_invoke(&self, _ext_id: &str, id: Option<u32>) -> HostResult<bool> {
+        if let Some(target) = self.hub.notifications().invoke(id, None) {
+            self.focus_notification_sender(&target);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn notifications_invoke_action(&self, _ext_id: &str, id: u32, key: &str) -> HostResult<bool> {
+        if let Some(target) = self.hub.notifications().invoke_action(id, key, None) {
+            self.focus_notification_sender(&target);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn notifications_mark_all_read(&self, _ext_id: &str) -> HostResult<()> {
+        self.hub.notifications().mark_all_read();
+        Ok(())
+    }
+
+    fn notifications_remove_history(&self, _ext_id: &str, id: u32) -> HostResult<bool> {
+        Ok(self.hub.notifications().remove_history(id))
+    }
+
+    fn notifications_clear_history(&self, _ext_id: &str) -> HostResult<()> {
+        self.hub.notifications().clear_history();
+        Ok(())
+    }
+
+    fn notifications_set_app_muted(
+        &self,
+        _ext_id: &str,
+        app_name: &str,
+        muted: bool,
+    ) -> HostResult<()> {
+        let _ = self.hub.notifications().set_app_muted(app_name, muted);
+        Ok(())
+    }
+
+    fn notifications_send_test(&self, _ext_id: &str) -> HostResult<u32> {
+        Ok(self.hub.notifications().send_test())
+    }
+}
+
+impl Drop for RealHostBridge {
+    fn drop(&mut self) {
+        let timers = std::mem::take(
+            &mut *self
+                .timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (_, timer) in timers {
+            timer.handle.abort();
+        }
+        self.tcp_pool.close_all();
+        self.unix_pool.close_all();
+    }
+}
+
+/// RAII guard stopping [`ServiceHub`] -> [`ExtensionManager`] event forwarding when dropped.
+pub struct ExtensionEventGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for ExtensionEventGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionEventGuard")
+            .field("active", &self.active.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Drop for ExtensionEventGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Subscribes to [`ServiceHub`] slice updates and forwards changed domains to `extensions`
+/// via [`ExtensionManager::deliver_event`], requesting a shell redraw whenever any extension
+/// handles an event.
+#[must_use]
+pub fn wire_service_events_to_extensions(
+    hub: &ServiceHub,
+    extensions: Arc<Mutex<ExtensionManager>>,
+    dispatcher: ShellDispatcher,
+) -> ExtensionEventGuard {
+    let active = Arc::new(AtomicBool::new(true));
+    let active_clone = Arc::clone(&active);
+    let last_slices = Arc::new(Mutex::new(hub.snapshot().slices));
+    let weak_ext = Arc::downgrade(&extensions);
+
+    hub.subscribe_slices(EXTENSION_EVENT_SLICES, move |snap| {
+        if !active_clone.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(ext_arc) = weak_ext.upgrade() else {
+            return;
+        };
+
+        let changed = {
+            let mut prev = last_slices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let diff = snap.slices.changed_slices(&prev);
+            *prev = snap.slices;
+            diff
+        };
+        if changed.is_empty() {
+            return;
+        }
+
+        let mut any_delivered = false;
+        let mut mgr = ext_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slice in changed {
+            let domain = slice_to_domain(slice);
+            let topic = service_event_topic(slice);
+            if let Ok(payload) = snapshot_domain_to_json(snap, domain) {
+                let touched = mgr.deliver_event(topic, payload);
+                if !touched.is_empty() {
+                    any_delivered = true;
+                }
+            }
+            if slice == ServiceSlice::Theme {
+                mgr.invalidate_all_bar_caches();
+                any_delivered = true;
+            }
+        }
+        drop(mgr);
+
+        if any_delivered {
+            dispatcher.dispatch(ShellAction::RequestRedraw);
+        }
+    });
+
+    ExtensionEventGuard { active }
+}
+
+/// RAII guard owning the background [`ExtensionWatcher`] hot-reload thread.
+pub struct ExtensionHotReloadGuard {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for ExtensionHotReloadGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionHotReloadGuard")
+            .field("running", &!self.stop.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Drop for ExtensionHotReloadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawns a lightweight background thread watching `roots` with [`ExtensionWatcher`] and applying
+/// hot-reloads into `extensions`, requesting a shell redraw whenever an extension reloads.
+///
+/// # Errors
+/// Returns [`LuauError`] if initializing [`ExtensionWatcher`] fails.
+pub fn spawn_extension_hot_reload(
+    extensions: Arc<Mutex<ExtensionManager>>,
+    roots: Vec<PathBuf>,
+    dispatcher: ShellDispatcher,
+) -> Result<ExtensionHotReloadGuard, LuauError> {
+    let watcher = ExtensionWatcher::new(roots)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let weak_ext = Arc::downgrade(&extensions);
+
+    let handle = thread::Builder::new()
+        .name("kylver-ext-watch".to_owned())
+        .spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                let Some(event) = watcher.recv_timeout(Duration::from_millis(200)) else {
+                    continue;
+                };
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(ext_arc) = weak_ext.upgrade() else {
+                    break;
+                };
+
+                let mut pending = vec![event];
+                pending.extend(watcher.drain_events());
+                let mut mgr = ext_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut reloaded_any = false;
+                for ev in pending {
+                    if let Some(ext_id) = mgr.extension_id_for_path(&ev.path) {
+                        match mgr.reload_extension(&ext_id) {
+                            Ok(()) => {
+                                tracing::info!(extension = %ext_id, "hot-reloaded Luau extension");
+                                reloaded_any = true;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    extension = %ext_id,
+                                    error = %err,
+                                    "hot-reload failed for Luau extension"
+                                );
+                            }
+                        }
+                    } else {
+                        let errs = mgr.discover_and_load();
+                        for err in errs {
+                            tracing::warn!(error = %err, "extension rediscovery error");
+                        }
+                        reloaded_any = true;
+                    }
+                }
+                drop(mgr);
+
+                if reloaded_any {
+                    dispatcher.dispatch(ShellAction::RequestRedraw);
+                }
+            }
+        })
+        .map_err(|err| LuauError::Watcher(err.to_string()))?;
+
+    Ok(ExtensionHotReloadGuard {
+        stop,
+        thread: Some(handle),
+    })
+}
+
+fn deliver_timer_topic(
+    weak_mgr: &Weak<Mutex<ExtensionManager>>,
+    topic: &str,
+    timer_id: &str,
+    dispatcher: &ShellDispatcher,
+) -> bool {
+    let Some(mgr_arc) = weak_mgr.upgrade() else {
+        return false;
+    };
+    let touched = {
+        let mut mgr = mgr_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mgr.deliver_event(topic, json!({ "timer_id": timer_id, "topic": topic }))
+    };
+    if !touched.is_empty() {
+        dispatcher.dispatch(ShellAction::RequestRedraw);
+    }
+    true
+}
+
+/// Converts a [`ServiceSlice`] into its matching [`ServiceDomain`].
+#[must_use]
+pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
+    match slice {
+        ServiceSlice::Compositor => ServiceDomain::Compositor,
+        ServiceSlice::Theme => ServiceDomain::Theme,
+        ServiceSlice::Clock => ServiceDomain::Clock,
+        ServiceSlice::Config => ServiceDomain::Config,
+        ServiceSlice::Launcher => ServiceDomain::Launcher,
+        ServiceSlice::Tray => ServiceDomain::Tray,
+        ServiceSlice::Media => ServiceDomain::Media,
+        ServiceSlice::Network => ServiceDomain::Network,
+        ServiceSlice::Power => ServiceDomain::Power,
+        ServiceSlice::PipeWire => ServiceDomain::PipeWire,
+        ServiceSlice::Idle => ServiceDomain::Idle,
+        ServiceSlice::Fcitx5 => ServiceDomain::Fcitx5,
+        ServiceSlice::Bluetooth => ServiceDomain::Bluetooth,
+        ServiceSlice::Clipboard => ServiceDomain::Clipboard,
+        ServiceSlice::Notifications => ServiceDomain::Notifications,
+    }
+}
+
+/// Returns the canonical Luau event topic emitted when `slice` changes.
+#[must_use]
+pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
+    match slice {
+        ServiceSlice::Compositor => "compositor.changed",
+        ServiceSlice::Theme => "theme.changed",
+        ServiceSlice::Clock => "clock.tick",
+        ServiceSlice::Config => "config.changed",
+        ServiceSlice::Launcher => "launcher.changed",
+        ServiceSlice::Tray => "tray.changed",
+        ServiceSlice::Media => "media.changed",
+        ServiceSlice::Network => "network.changed",
+        ServiceSlice::Power => "power.changed",
+        ServiceSlice::PipeWire => "pipewire.changed",
+        ServiceSlice::Idle => "idle.changed",
+        ServiceSlice::Fcitx5 => "fcitx5.changed",
+        ServiceSlice::Bluetooth => "bluetooth.changed",
+        ServiceSlice::Clipboard => "clipboard.changed",
+        ServiceSlice::Notifications => "notifications.changed",
+    }
+}
+
+/// Serializes one [`ServiceDomain`] from `snap` into a Luau-friendly JSON snapshot.
+///
+/// # Errors
+/// Returns [`HostError`] if JSON serialization fails.
+pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> HostResult<Value> {
+    match domain {
+        ServiceDomain::Compositor => Ok(json!({
+            "connected": snap.compositor.is_connected(),
+            "wayland_display": snap.compositor.wayland_display(),
+            "workspaces": snap.compositor.workspaces(),
+            "active_workspace": snap.compositor.active_workspace(),
+            "outputs": snap.compositor.outputs(),
+            "focused_output": snap.compositor.focused_output(),
+            "windows": snap.compositor.open_windows(),
+            "active_window": snap.compositor.focused_window(),
+            "active_layout": snap.compositor.active_layout(),
+            "active_layout_icon": snap.compositor.active_layout_icon(),
+            "available_layouts": snap.compositor.available_layouts(),
+            "panels": snap.compositor.panels(),
+            "theme_name": snap.compositor.theme_name(),
+        })),
+        ServiceDomain::Theme => Ok(json!({
+            "preset": snap.theme.active_preset,
+            "revision": snap.theme.revision,
+            "tokens": snap.theme.tokens,
+            "available_presets": ThemeService::available_presets(),
+        })),
+        ServiceDomain::Clock => Ok(json!({
+            "time_short": snap.clock.time_short,
+            "time_seconds": snap.clock.time_seconds,
+            "date_short": snap.clock.date_short,
+            "date_iso": snap.clock.date_iso,
+            "unix_seconds": snap.clock.unix_seconds,
+        })),
+        ServiceDomain::Config => serialize_json(&snap.config),
+        ServiceDomain::Launcher => {
+            let apps: Vec<Value> = snap
+                .launcher
+                .apps
+                .iter()
+                .map(|app| {
+                    json!({
+                        "id": app.id,
+                        "desktop_id": app.desktop_id,
+                        "name": app.name,
+                        "generic_name": app.generic_name,
+                        "comment": app.comment,
+                        "exec": app.exec,
+                        "icon_name": app.icon_name,
+                        "icon_path": app.icon_path,
+                        "terminal": app.terminal,
+                        "categories": app.categories,
+                    })
+                })
+                .collect();
+            let open_windows: Vec<Value> = snap
+                .launcher
+                .open_windows
+                .iter()
+                .map(|w| {
+                    json!({
+                        "window_id": w.window_id,
+                        "app_id": w.app_id,
+                        "title": w.title,
+                        "workspace_id": w.workspace_id,
+                        "focused": w.focused,
+                        "floating": w.floating,
+                    })
+                })
+                .collect();
+            let recent_files: Vec<Value> = snap
+                .launcher
+                .recent_files
+                .iter()
+                .map(|r| {
+                    json!({
+                        "name": r.name,
+                        "path": r.path,
+                        "parent_display": r.parent_display,
+                        "is_dir": r.is_dir,
+                        "modified_unix": r.modified_unix,
+                        "relative_time": r.relative_time,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "apps": apps,
+                "open_windows": open_windows,
+                "recent_files": recent_files,
+                "pins": snap.launcher.pins.ids(),
+            }))
+        }
+        ServiceDomain::Tray => Ok(json!({
+            "items": snap.tray.items_json(),
+            "count": snap.tray.items.len(),
+            "available": snap.tray.available,
+        })),
+        ServiceDomain::Media => serialize_json(&snap.media),
+        ServiceDomain::Network => serialize_json(&snap.network),
+        ServiceDomain::Power => serialize_json(&snap.power),
+        ServiceDomain::PipeWire => serialize_json(&snap.pipewire),
+        ServiceDomain::Idle => serialize_json(&snap.idle),
+        ServiceDomain::Fcitx5 => serialize_json(&snap.fcitx5),
+        ServiceDomain::Bluetooth => serialize_json(&snap.bluetooth),
+        ServiceDomain::Clipboard => Ok(json!({
+            "entries": snap.clipboard,
+            "count": snap.clipboard.len(),
+        })),
+        ServiceDomain::Notifications => serialize_json(&snap.notifications),
+    }
+}
+
+fn serialize_json<T: serde::Serialize + ?Sized>(val: &T) -> HostResult<Value> {
+    serde_json::to_value(val).map_err(|err| HostError::OperationFailed(err.to_string()))
+}
+
+fn service_err_to_host(err: ServiceError) -> HostError {
+    match err {
+        ServiceError::Io(io_err) => HostError::OperationFailed(io_err.to_string()),
+        ServiceError::InvalidArgs(msg) => HostError::InvalidArgument(msg),
+        other => HostError::OperationFailed(other.to_string()),
+    }
+}
+
+fn resolve_host_xdg_paths() -> XdgPaths {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let config_home = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if home.is_empty() {
+                String::new()
+            } else {
+                format!("{home}/.config")
+            }
+        });
+    let state_home = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if home.is_empty() {
+                String::new()
+            } else {
+                format!("{home}/.local/state")
+            }
+        });
+    let cache_home = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if home.is_empty() {
+                String::new()
+            } else {
+                format!("{home}/.cache")
+            }
+        });
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if home.is_empty() {
+                String::new()
+            } else {
+                format!("{home}/.local/share")
+            }
+        });
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    XdgPaths {
+        home,
+        config_home,
+        state_home,
+        cache_home,
+        data_home,
+        runtime_dir,
+    }
+}
+
+fn expand_tilde(raw: &str, home: &str) -> PathBuf {
+    if raw == "~" && !home.is_empty() {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn extract_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    if let Some(s) = params.as_str() {
+        return Some(s);
+    }
+    if let Some(obj) = params.as_object() {
+        for key in keys {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                return Some(s);
+            }
+        }
+    }
+    if let Some(arr) = params.as_array()
+        && let Some(s) = arr.first().and_then(Value::as_str)
+    {
+        return Some(s);
+    }
+    None
+}
+
+fn extract_u64(params: &Value, keys: &[&str]) -> Option<u64> {
+    if let Some(v) = params.as_u64() {
+        return Some(v);
+    }
+    if let Some(obj) = params.as_object() {
+        for key in keys {
+            if let Some(v) = obj.get(*key).and_then(Value::as_u64) {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(arr) = params.as_array()
+        && let Some(v) = arr.first().and_then(Value::as_u64)
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn extract_i64(params: &Value, keys: &[&str]) -> Option<i64> {
+    if let Some(v) = params.as_i64() {
+        return Some(v);
+    }
+    if let Some(obj) = params.as_object() {
+        for key in keys {
+            if let Some(v) = obj.get(*key).and_then(Value::as_i64) {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(arr) = params.as_array()
+        && let Some(v) = arr.first().and_then(Value::as_i64)
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn extract_f64(params: &Value, keys: &[&str]) -> Option<f64> {
+    if let Some(v) = params.as_f64() {
+        return Some(v);
+    }
+    if let Some(obj) = params.as_object() {
+        for key in keys {
+            if let Some(v) = obj.get(*key).and_then(Value::as_f64) {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(arr) = params.as_array()
+        && let Some(v) = arr.first().and_then(Value::as_f64)
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn extract_bool(params: &Value, keys: &[&str]) -> Option<bool> {
+    if let Some(v) = params.as_bool() {
+        return Some(v);
+    }
+    if let Some(obj) = params.as_object() {
+        for key in keys {
+            if let Some(v) = obj.get(*key).and_then(Value::as_bool) {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(arr) = params.as_array()
+        && let Some(v) = arr.first().and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    None
+}
+
+/// Checks whether any [`ServiceSlice`] revision changed between `prev` and `next`.
+#[must_use]
+pub fn slices_changed(prev: &SliceRevisions, next: &SliceRevisions) -> bool {
+    !next.changed_slices(prev).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use kylver_services::ServiceHub;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn make_bridge() -> (RealHostBridge, ServiceHub, mpsc::Receiver<ShellAction>) {
+        let hub = ServiceHub::offline();
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge =
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true);
+        (bridge, hub, rx)
+    }
+
+    #[test]
+    fn service_read_covers_all_fifteen_domains() {
+        let (bridge, _hub, _rx) = make_bridge();
+        let domains = [
+            ServiceDomain::Compositor,
+            ServiceDomain::Theme,
+            ServiceDomain::Clock,
+            ServiceDomain::Config,
+            ServiceDomain::Launcher,
+            ServiceDomain::Tray,
+            ServiceDomain::Media,
+            ServiceDomain::Network,
+            ServiceDomain::Power,
+            ServiceDomain::PipeWire,
+            ServiceDomain::Idle,
+            ServiceDomain::Fcitx5,
+            ServiceDomain::Bluetooth,
+            ServiceDomain::Clipboard,
+            ServiceDomain::Notifications,
+        ];
+        for domain in domains {
+            let val = bridge
+                .service_read(domain)
+                .unwrap_or_else(|e| panic!("service_read({domain:?}) failed: {e}"));
+            assert!(
+                val.is_object(),
+                "expected JSON object for domain {domain:?}, got {val:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_call_routes_compositor_launcher_and_theme_to_dispatcher() {
+        let (bridge, _hub, rx) = make_bridge();
+
+        bridge
+            .service_call(
+                "test-ext",
+                ServiceDomain::Compositor,
+                "switch_workspace",
+                json!({ "workspace": 3 }),
+            )
+            .expect("switch_workspace");
+        assert_eq!(
+            rx.try_recv().expect("ws action"),
+            ShellAction::SwitchWorkspace(3)
+        );
+
+        bridge
+            .service_call(
+                "test-ext",
+                ServiceDomain::Compositor,
+                "cycle_layout",
+                json!({}),
+            )
+            .expect("cycle_layout");
+        assert_eq!(
+            rx.try_recv().expect("layout action"),
+            ShellAction::CycleLayout
+        );
+
+        bridge
+            .service_call(
+                "test-ext",
+                ServiceDomain::Compositor,
+                "focus_window",
+                json!({ "window_id": 42 }),
+            )
+            .expect("focus_window");
+        assert_eq!(
+            rx.try_recv().expect("focus action"),
+            ShellAction::FocusWindow(42)
+        );
+
+        bridge
+            .service_call(
+                "test-ext",
+                ServiceDomain::Launcher,
+                "show",
+                json!({ "route": "apps" }),
+            )
+            .expect("launcher show");
+        assert_eq!(
+            rx.try_recv().expect("launcher action"),
+            ShellAction::ShowLauncher(Some("apps".to_owned()))
+        );
+
+        bridge
+            .service_call("test-ext", ServiceDomain::Theme, "reload", json!({}))
+            .expect("theme reload");
+        assert_eq!(
+            rx.try_recv().expect("reload action"),
+            ShellAction::ReloadTheme
+        );
+    }
+
+    #[test]
+    fn service_call_routes_notifications_and_clipboard_to_offline_hub() {
+        let (bridge, hub, _rx) = make_bridge();
+
+        let id = bridge
+            .notifications_send_test("notif-ext")
+            .expect("send_test");
+        assert!(id > 0);
+
+        let dnd_after = bridge
+            .service_call(
+                "notif-ext",
+                ServiceDomain::Notifications,
+                "toggle_dnd",
+                json!({}),
+            )
+            .expect("toggle_dnd");
+        assert_eq!(dnd_after, json!(true));
+        assert!(hub.notifications().is_dnd());
+
+        let dismissed = bridge
+            .service_call(
+                "notif-ext",
+                ServiceDomain::Notifications,
+                "dismiss",
+                json!({ "id": id }),
+            )
+            .expect("dismiss");
+        assert_eq!(dismissed, json!(true));
+
+        bridge
+            .service_call(
+                "clip-ext",
+                ServiceDomain::Clipboard,
+                "copy",
+                json!({ "text": "hello kylver" }),
+            )
+            .expect("clipboard copy");
+        let list = bridge
+            .service_call("clip-ext", ServiceDomain::Clipboard, "list", json!({}))
+            .expect("clipboard list");
+        assert!(
+            list.as_array()
+                .is_some_and(|arr| arr.iter().any(|e| e["text"] == "hello kylver"))
+        );
+    }
+
+    #[test]
+    fn ui_commands_toggle_panel_modal_hud_and_toast() {
+        let (bridge, hub, rx) = make_bridge();
+
+        let open_res = bridge
+            .ui_command(
+                "clock",
+                UiCommand::TogglePanel {
+                    panel_id: Some("clock".to_owned()),
+                    monitor: None,
+                },
+            )
+            .expect("open panel");
+        assert_eq!(open_res["visible"], json!(true));
+        assert_eq!(
+            bridge
+                .popups()
+                .lock()
+                .expect("popups lock")
+                .active_popout_owner(),
+            Some("clock")
+        );
+        assert_eq!(
+            rx.try_recv().expect("show panel"),
+            ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned())
+        );
+        assert_eq!(rx.try_recv().expect("redraw"), ShellAction::RequestRedraw);
+
+        let close_res = bridge
+            .ui_command(
+                "clock",
+                UiCommand::TogglePanel {
+                    panel_id: Some("clock".to_owned()),
+                    monitor: None,
+                },
+            )
+            .expect("toggle off panel");
+        assert_eq!(close_res["visible"], json!(false));
+        assert_eq!(
+            rx.try_recv().expect("hide panel"),
+            ShellAction::HidePanel(LUAU_PANEL_SURFACE_ID.to_owned())
+        );
+        assert_eq!(rx.try_recv().expect("redraw"), ShellAction::RequestRedraw);
+
+        bridge
+            .ui_command(
+                "picker",
+                UiCommand::OpenModal {
+                    modal_id: "picker".to_owned(),
+                    args: json!({ "query": "nord" }),
+                    monitor: None,
+                },
+            )
+            .expect("open modal");
+        assert!(bridge.active_modal().is_active("picker"));
+        assert_eq!(
+            rx.try_recv().expect("show modal"),
+            ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned())
+        );
+        assert_eq!(rx.try_recv().expect("redraw"), ShellAction::RequestRedraw);
+
+        bridge
+            .ui_command(
+                "picker",
+                UiCommand::CloseModal {
+                    modal_id: Some("picker".to_owned()),
+                    reason: Some("escape".to_owned()),
+                },
+            )
+            .expect("close modal");
+        assert!(!bridge.active_modal().is_open());
+        assert_eq!(
+            rx.try_recv().expect("hide modal"),
+            ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned())
+        );
+        assert_eq!(rx.try_recv().expect("redraw"), ShellAction::RequestRedraw);
+
+        bridge
+            .ui_command(
+                "osd",
+                UiCommand::Custom {
+                    name: "show_toast".to_owned(),
+                    payload: json!({ "summary": "Volume", "body": "80%" }),
+                },
+            )
+            .expect("show toast");
+        assert_eq!(hub.notifications().snapshot().active_toasts.len(), 1);
+    }
+
+    #[test]
+    fn discovery_helpers_follow_precedence_rules() {
+        let tmp = TempDir::new().expect("tempdir");
+        let env_dir = tmp.path().join("from-env");
+        let share_dir = tmp.path().join("usr/share/kylver/extensions");
+        let cwd_dir = tmp.path().join("repo/extensions");
+        let exe_dir = tmp.path().join("usr/bin");
+        std::fs::create_dir_all(&env_dir).expect("mkdir env");
+        std::fs::create_dir_all(&share_dir).expect("mkdir share");
+        std::fs::create_dir_all(&cwd_dir).expect("mkdir cwd");
+        std::fs::create_dir_all(&exe_dir).expect("mkdir exe");
+
+        assert_eq!(
+            discover_bundled_extensions_dir_with(
+                Some(env_dir.clone()),
+                Some(&exe_dir),
+                Some(&tmp.path().join("repo")),
+            ),
+            Some(env_dir)
+        );
+        assert_eq!(
+            discover_bundled_extensions_dir_with(
+                None,
+                Some(&exe_dir),
+                Some(&tmp.path().join("repo")),
+            ),
+            Some(exe_dir.join("../share/kylver/extensions"))
+        );
+        assert_eq!(
+            discover_bundled_extensions_dir_with(None, None, Some(&tmp.path().join("repo"))),
+            Some(cwd_dir)
+        );
+
+        assert_eq!(
+            discover_user_extensions_dir_with(
+                Some(Path::new("/tmp/xdg-cfg")),
+                Some(Path::new("/tmp/home")),
+            ),
+            Some(PathBuf::from("/tmp/xdg-cfg/kylver/extensions"))
+        );
+        assert_eq!(
+            discover_user_extensions_dir_with(None, Some(Path::new("/tmp/home"))),
+            Some(PathBuf::from("/tmp/home/.config/kylver/extensions"))
+        );
+    }
+
+    #[test]
+    fn fs_helpers_enforce_path_safety_and_roundtrip() {
+        let (bridge, _hub, _rx) = make_bridge();
+        let tmp = TempDir::new().expect("tempdir");
+        let file_path = tmp.path().join("data.txt");
+        let path_str = file_path.to_string_lossy().into_owned();
+
+        bridge
+            .fs_write_atomic("test", &path_str, b"kylver-luau")
+            .expect("write atomic");
+        assert!(bridge.fs_exists("test", &path_str).expect("exists"));
+        assert_eq!(
+            bridge.fs_read("test", &path_str).expect("read"),
+            "kylver-luau"
+        );
+
+        let traversal = bridge.fs_read("test", "/tmp/../etc/passwd");
+        assert!(matches!(traversal, Err(HostError::InvalidArgument(_))));
+    }
+}
