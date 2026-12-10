@@ -34,24 +34,38 @@ rust-version = "1.100.1"
 license = "MIT"
 publish = false
 
-# Add internal crates and shared external dependencies here as crates begin using them
-# (Cargo warns on unused `[workspace.dependencies]` entries).
+# Internal workspace crates and shared external dependencies (kept in lockstep with Cargo.lock).
 [workspace.dependencies]
 kylver-tokens = { version = "0.1.0", path = "crates/kylver-tokens" }
+kylver-protocol = { version = "0.1.0", path = "crates/kylver-protocol" }
 kylver-core = { version = "0.1.0", path = "crates/kylver-core" }
 kylver-luau = { version = "0.1.0", path = "crates/kylver-luau" }
 kylver-kit = { version = "0.1.0", path = "crates/kylver-kit" }
 kylver-gpu = { version = "0.1.0", path = "crates/kylver-gpu" }
+kylver-ssd = { version = "0.1.0", path = "crates/kylver-ssd" }
 kylver-compositor = { version = "0.1.0", path = "crates/kylver-compositor" }
+kylver-services = { version = "0.1.0", path = "crates/kylver-services" }
+kylver-shell-core = { version = "0.1.0", path = "crates/kylver-shell-core" }
+kylver-shell-ui = { version = "0.1.0", path = "crates/kylver-shell-ui" }
 
 anyhow = "1.0"
+ash = "0.38"
+bytemuck = { version = "1.25", features = ["derive"] }
+calloop = "0.13"
+calloop-wayland-source = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 mlua = { version = "0.11", features = ["luau", "vendored", "serialize", "send"] }
 notify = "8.2"
 # Rune is pinned to one git rev across the workspace alongside its required [patch.crates-io] below.
-rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297", default-features = false, features = ["embedded-fonts"] }
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297", default-features = false, features = ["embedded-fonts", "svg"] }
+rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
 rustix = { version = "1.1", default-features = false, features = ["fs"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
     "desktop",
@@ -66,11 +80,24 @@ smithay = { version = "0.7", default-features = false, features = [
 ] }
 tempfile = "3"
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "process", "io-util", "macros"] }
 toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", features = ["json"] }
+wayland-backend = "0.3"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-scanner = "0.31"
+wayland-server = "0.31"
+wgpu = { version = "30.0", default-features = false }
+wgpu-hal = { version = "30.0", default-features = false }
+xkbcommon = "0.8"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+# Shared workspace dependencies are pre-aligned across Waves 1–7 so parallel workstreams stay in lockstep.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
 missing_docs = "warn"
