@@ -1,0 +1,618 @@
+//! Self-contained Lucide SVG vector icon catalog, optical stroke-weight scaling, and application /
+//! layout icon resolvers for `kylver-kit`.
+//!
+//! Every [`IconName`] variant maps to a standalone 24×24 SVG string ([`lucide`]) backed by a
+//! static [`rune::Icon`] ([`icon`]) that rasterizes crisply via Rune's built-in SVG renderer.
+
+use rune::{Color, El, Icon, icon as rune_icon};
+
+/// Visual context controlling optical stroke-weight compensation for vector icons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IconStrokeContext {
+    /// Lists, bars, menus, and panel chrome (`1.0×` base weight, thinned above 64 logical pt).
+    #[default]
+    Interface,
+    /// Large icon-grid tiles (`0.5×` base weight, thinned above 64 logical pt).
+    Grid,
+}
+
+/// Computes the optical [`El::icon_stroke_scale`] multiplier for a 24×24 Lucide icon drawn at
+/// `points` in `context`.
+///
+/// Sizes above 64 logical points thin gently by `(64 / points)^0.35` so oversized icons do not
+/// appear heavy.
+#[must_use]
+pub fn stroke_scale(points: f32, context: IconStrokeContext) -> f32 {
+    let base = match context {
+        IconStrokeContext::Interface => 1.0_f32,
+        IconStrokeContext::Grid => 0.5_f32,
+    };
+    let large = if points.is_finite() && points > 64.0 {
+        (64.0_f32 / points).powf(0.35)
+    } else {
+        1.0
+    };
+    base * large
+}
+
+macro_rules! lucide_svg {
+    ($body:literal) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#,
+            $body,
+            r#"</g></svg>"#
+        )
+    };
+}
+
+macro_rules! define_icons {
+    ($( $(#[$doc:meta])* $variant:ident = $id:literal => $svg:expr, )*) => {
+        /// Semantic Lucide SVG icon identifiers bundled directly in `kylver-kit`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[non_exhaustive]
+        pub enum IconName {
+            $( $(#[$doc])* $variant, )*
+        }
+
+        impl IconName {
+            /// Every bundled icon variant in declaration order.
+            pub const ALL: &'static [IconName] = &[$(IconName::$variant),*];
+
+            /// Canonical kebab-case identifier for this icon (e.g. `"layout-master"`, `"volume-mute"`).
+            #[must_use]
+            pub const fn id(self) -> &'static str {
+                match self {
+                    $(IconName::$variant => $id,)*
+                }
+            }
+
+            /// Resolves a canonical kebab-case or snake_case identifier back to an [`IconName`].
+            #[must_use]
+            pub fn from_id(raw: &str) -> Option<Self> {
+                let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+                let lookup = |key: &str| match key {
+                    $($id => Some(IconName::$variant),)*
+                    _ => None,
+                };
+                lookup(&normalized)
+                    .or_else(|| normalized.strip_prefix("kylver-").and_then(lookup))
+            }
+        }
+
+        static LUCIDE_SVGS: [&str; IconName::ALL.len()] = [
+            $($svg,)*
+        ];
+
+        static LUCIDE_ICONS: [Icon; IconName::ALL.len()] = [
+            $(Icon::svg(concat!("kylver-", $id), $svg),)*
+        ];
+    };
+}
+
+define_icons! {
+    // Brand, shell, bar & launcher
+    /// Kylver geometric brand mark.
+    KylverLogo = "kylver-logo" => lucide_svg!(r#"<polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/><path d="M9 8v8"/><path d="m15 8-6 4 6 4"/>"#),
+    /// Application launcher grid.
+    Launcher = "launcher" => lucide_svg!(r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>"#),
+    /// Hamburger menu trigger.
+    Menu = "menu" => lucide_svg!(r#"<line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/>"#),
+    /// Search magnifying glass.
+    Search = "search" => lucide_svg!(r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#),
+    /// Settings gear.
+    Settings = "settings" => lucide_svg!(r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>"#),
+    /// Horizontal tuning sliders.
+    Sliders = "sliders" => lucide_svg!(r#"<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>"#),
+    /// Appearance & theme palette.
+    Palette = "palette" => lucide_svg!(r#"<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>"#),
+    /// Active notifications bell.
+    Bell = "bell" => lucide_svg!(r#"<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>"#),
+    /// Do-not-disturb muted bell.
+    BellOff = "bell-off" => lucide_svg!(r#"<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/>"#),
+    /// Clock / recent items.
+    Clock = "clock" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#),
+    /// Calendar / date picker.
+    Calendar = "calendar" => lucide_svg!(r#"<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>"#),
+    /// Terminal prompt.
+    Terminal = "terminal" => lucide_svg!(r#"<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>"#),
+    /// Browser / web application globe.
+    Globe = "globe" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#),
+    /// Code editor angle brackets.
+    Code = "code" => lucide_svg!(r#"<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>"#),
+    /// Keyboard shortcuts / input.
+    Keyboard = "keyboard" => lucide_svg!(r#"<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.001"/><path d="M10 8h.001"/><path d="M14 8h.001"/><path d="M18 8h.001"/><path d="M8 12h.001"/><path d="M12 12h.001"/><path d="M16 12h.001"/><path d="M7 16h10"/>"#),
+    /// Display / monitor.
+    Monitor = "monitor" => lucide_svg!(r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#),
+    /// System activity / monitor pulse.
+    Activity = "activity" => lucide_svg!(r#"<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>"#),
+    /// Server / infrastructure rack.
+    Server = "server" => lucide_svg!(r#"<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>"#),
+    /// Information circle.
+    Info = "info" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>"#),
+    /// Help question circle.
+    Help = "help" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#),
+    /// Warning triangle.
+    Warning = "warning" => lucide_svg!(r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>"#),
+    /// Error / danger circle-x.
+    Error = "error" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>"#),
+    /// Success circle-check.
+    Success = "success" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>"#),
+
+    // Power & session
+    /// Power / shutdown.
+    Power = "power" => lucide_svg!(r#"<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>"#),
+    /// Screen lock.
+    Lock = "lock" => lucide_svg!(r#"<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>"#),
+    /// Unlocked padlock.
+    Unlock = "unlock" => lucide_svg!(r#"<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>"#),
+    /// Suspend / sleep moon.
+    Moon = "moon" => lucide_svg!(r#"<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>"#),
+    /// Session logout.
+    LogOut = "log-out" => lucide_svg!(r#"<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>"#),
+    /// Refresh / reboot / reload.
+    Refresh = "refresh" => lucide_svg!(r#"<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>"#),
+
+    // Audio
+    /// Full / medium speaker volume.
+    Volume = "volume" => lucide_svg!(r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>"#),
+    /// Low speaker volume.
+    VolumeLow = "volume-low" => lucide_svg!(r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>"#),
+    /// Muted speaker volume.
+    VolumeMute = "volume-mute" => lucide_svg!(r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/>"#),
+    /// Active microphone.
+    Mic = "mic" => lucide_svg!(r#"<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/>"#),
+    /// Muted microphone.
+    MicOff = "mic-off" => lucide_svg!(r#"<line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/>"#),
+
+    // Network & Bluetooth
+    /// Connected Wi-Fi signal.
+    Wifi = "wifi" => lucide_svg!(r#"<path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/>"#),
+    /// Disconnected Wi-Fi.
+    WifiOff = "wifi-off" => lucide_svg!(r#"<path d="M12 20h.01"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/><path d="M5 12.859a10 10 0 0 1 5.17-2.69"/><path d="M19 12.859a10 10 0 0 0-2.007-1.523"/><path d="M2 8.82a15 15 0 0 1 4.177-2.643"/><path d="M22 8.82a15 15 0 0 0-11.288-3.764"/><path d="m2 2 20 20"/>"#),
+    /// Wired Ethernet port.
+    Ethernet = "ethernet" => lucide_svg!(r#"<path d="m15 20 3-3h2a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2l3 3z"/><path d="M6 8v1"/><path d="M10 8v1"/><path d="M14 8v1"/><path d="M18 8v1"/>"#),
+    /// Generic network nodes.
+    Network = "network" => lucide_svg!(r#"<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>"#),
+    /// Bluetooth active.
+    Bluetooth = "bluetooth" => lucide_svg!(r#"<path d="m7 7 10 10-5 5V2l5 5L7 17"/>"#),
+    /// Bluetooth disabled.
+    BluetoothOff = "bluetooth-off" => lucide_svg!(r#"<path d="m17 17-5 5V12l-5 5"/><path d="m2 2 20 20"/><path d="M14.5 9.5 17 7l-5-5v4.5"/>"#),
+
+    // Battery
+    /// Battery standard level.
+    Battery = "battery" => lucide_svg!(r#"<rect width="16" height="10" x="2" y="7" rx="2" ry="2"/><line x1="22" x2="22" y1="11" y2="13"/><line x1="6" x2="6" y1="11" y2="13"/><line x1="10" x2="10" y1="11" y2="13"/><line x1="14" x2="14" y1="11" y2="13"/>"#),
+    /// Battery charging bolt.
+    BatteryCharging = "battery-charging" => lucide_svg!(r#"<path d="M15 7h1a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-2"/><path d="M6 7H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h1"/><path d="m11 7-3 5h4l-3 5"/><line x1="22" x2="22" y1="11" y2="13"/>"#),
+    /// Battery low level.
+    BatteryLow = "battery-low" => lucide_svg!(r#"<rect width="16" height="10" x="2" y="7" rx="2" ry="2"/><line x1="22" x2="22" y1="11" y2="13"/><line x1="6" x2="6" y1="11" y2="13"/>"#),
+
+    // Media
+    /// Play media.
+    Play = "play" => lucide_svg!(r#"<polygon points="6 3 20 12 6 21 6 3"/>"#),
+    /// Pause media.
+    Pause = "pause" => lucide_svg!(r#"<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>"#),
+    /// Previous track.
+    SkipBack = "skip-back" => lucide_svg!(r#"<polygon points="19 20 9 12 19 4 19 20"/><line x1="5" x2="5" y1="19" y2="5"/>"#),
+    /// Next track.
+    SkipForward = "skip-forward" => lucide_svg!(r#"<polygon points="5 4 15 12 5 20 5 4"/><line x1="19" x2="19" y1="5" y2="19"/>"#),
+    /// Music note.
+    Music = "music" => lucide_svg!(r#"<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>"#),
+    /// Video camera / player.
+    Video = "video" => lucide_svg!(r#"<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/>"#),
+    /// Picture / image.
+    Image = "image" => lucide_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>"#),
+
+    // Window & chrome
+    /// Generic application window.
+    AppWindow = "app-window" => lucide_svg!(r#"<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4"/><path d="M2 8h20"/><path d="M6 4v4"/>"#),
+    /// Minimize window.
+    Minimize = "minimize" => lucide_svg!(r#"<line x1="5" x2="19" y1="12" y2="12"/>"#),
+    /// Maximize window.
+    Maximize = "maximize" => lucide_svg!(r#"<rect width="16" height="16" x="4" y="4" rx="2"/>"#),
+    /// Restore maximized window.
+    Restore = "restore" => lucide_svg!(r#"<rect width="12" height="12" x="4" y="8" rx="1.5"/><path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2"/>"#),
+    /// Close / dismiss cross.
+    Close = "close" => lucide_svg!(r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#),
+    /// Fullscreen corners.
+    Fullscreen = "fullscreen" => lucide_svg!(r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#),
+
+    // Pin, files, folders & apps
+    /// Pin shortcut.
+    Pin = "pin" => lucide_svg!(r#"<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>"#),
+    /// Unpin shortcut.
+    PinOff = "pin-off" => lucide_svg!(r#"<path d="M12 17v5"/><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/><path d="m2 2 20 20"/><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/>"#),
+    /// Closed folder.
+    Folder = "folder" => lucide_svg!(r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#),
+    /// Open folder.
+    FolderOpen = "folder-open" => lucide_svg!(r#"<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>"#),
+    /// Generic file.
+    File = "file" => lucide_svg!(r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>"#),
+    /// Text document file.
+    FileText = "file-text" => lucide_svg!(r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>"#),
+    /// Source code file.
+    FileCode = "file-code" => lucide_svg!(r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m10 13-2 2 2 2"/><path d="m14 17 2-2-2-2"/>"#),
+    /// Home directory.
+    Home = "home" => lucide_svg!(r#"<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#),
+    /// Downloads arrow.
+    Download = "download" => lucide_svg!(r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>"#),
+    /// Trash / remove.
+    Trash = "trash" => lucide_svg!(r#"<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>"#),
+    /// Copy to clipboard.
+    Copy = "copy" => lucide_svg!(r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#),
+    /// Clipboard history.
+    Clipboard = "clipboard" => lucide_svg!(r#"<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>"#),
+    /// Open external link.
+    ExternalLink = "external-link" => lucide_svg!(r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#),
+    /// Applications / packages blocks.
+    Apps = "apps" => lucide_svg!(r#"<rect width="7" height="7" x="14" y="3" rx="1"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"/>"#),
+    /// Chat / communications bubble.
+    MessageSquare = "message-square" => lucide_svg!(r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#),
+    /// Calculator utility.
+    Calculator = "calculator" => lucide_svg!(r#"<rect width="16" height="20" x="4" y="2" rx="2"/><line x1="8" x2="16" y1="6" y2="6"/><line x1="16" x2="16" y1="14" y2="18"/><path d="M16 10h.01"/><path d="M12 10h.01"/><path d="M8 10h.01"/><path d="M12 14h.01"/><path d="M8 14h.01"/><path d="M12 18h.01"/><path d="M8 18h.01"/>"#),
+    /// Version control git branch.
+    GitBranch = "git-branch" => lucide_svg!(r#"<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#),
+
+    // UI controls & navigation
+    /// Checkmark.
+    Check = "check" => lucide_svg!(r#"<path d="M20 6 9 17l-5-5"/>"#),
+    /// Plus / add.
+    Plus = "plus" => lucide_svg!(r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#),
+    /// Minus / subtract.
+    Minus = "minus" => lucide_svg!(r#"<path d="M5 12h14"/>"#),
+    /// Left chevron.
+    ChevronLeft = "chevron-left" => lucide_svg!(r#"<path d="m15 18-6-6 6-6"/>"#),
+    /// Right chevron.
+    ChevronRight = "chevron-right" => lucide_svg!(r#"<path d="m9 18 6-6-6-6"/>"#),
+    /// Up chevron.
+    ChevronUp = "chevron-up" => lucide_svg!(r#"<path d="m18 15-6-6-6 6"/>"#),
+    /// Down chevron.
+    ChevronDown = "chevron-down" => lucide_svg!(r#"<path d="m6 9 6 6 6-6"/>"#),
+    /// Back / left arrow.
+    ArrowLeft = "arrow-left" => lucide_svg!(r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#),
+    /// Forward / right arrow.
+    ArrowRight = "arrow-right" => lucide_svg!(r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#),
+    /// Overflow horizontal ellipsis.
+    MoreHorizontal = "more-horizontal" => lucide_svg!(r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#),
+
+    // Compositor workspace layout icons
+    /// Master-stack tiling layout (one primary column on left, stacked column on right).
+    LayoutMaster = "layout-master" => lucide_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/><path d="M12 12h9"/>"#),
+    /// Binary dwindle spiral tiling layout.
+    LayoutDwindle = "layout-dwindle" => lucide_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/><path d="M12 12h9"/><path d="M16.5 12v9"/>"#),
+    /// Scrolling strip layout (centered focal viewport flanked by edge columns).
+    LayoutScroll = "layout-scroll" => lucide_svg!(r#"<rect width="10" height="18" x="7" y="3" rx="2"/><path d="M3 6v12"/><path d="M21 6v12"/>"#),
+    /// Floating overlapping windows layout.
+    LayoutFloating = "layout-floating" => lucide_svg!(r#"<rect width="12" height="10" x="3" y="4" rx="2"/><rect width="12" height="10" x="9" y="10" rx="2"/>"#),
+    /// Symmetric grid tiling layout.
+    LayoutGrid = "layout-grid" => lucide_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/><path d="M12 3v18"/>"#),
+}
+
+/// Returns the standalone 24×24 Lucide SVG source string for `name`.
+#[must_use]
+pub const fn lucide(name: IconName) -> &'static str {
+    LUCIDE_SVGS[name as usize]
+}
+
+/// Returns the static [`rune::Icon`] descriptor for `name`.
+#[must_use]
+pub const fn icon(name: IconName) -> &'static Icon {
+    &LUCIDE_ICONS[name as usize]
+}
+
+/// Renders a Lucide [`IconName`] as a Rune [`El`] with optical interface stroke-weight scaling.
+#[must_use]
+pub fn icon_el(name: IconName, size: f32, color: Color) -> El {
+    render_icon(icon(name), size, color)
+}
+
+/// Renders any static [`rune::Icon`] with optical interface stroke-weight scaling.
+#[must_use]
+pub fn render_icon(art: &'static Icon, size: f32, color: Color) -> El {
+    let safe_size = if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        16.0
+    };
+    rune_icon(art, safe_size)
+        .icon_stroke_scale(stroke_scale(safe_size, IconStrokeContext::Interface))
+        .color(color)
+        .a11y_hidden()
+}
+
+/// Resolves a Kylver layout plugin identifier (e.g. `"layout-master"`, `"kylver.dwindle"`,
+/// `"scroll"`, `"floating"`) to its vector [`IconName`].
+#[must_use]
+pub fn resolve_layout_icon(layout_id: &str) -> Option<IconName> {
+    let lower = layout_id.trim().to_ascii_lowercase();
+    let short = lower.rsplit('.').next().unwrap_or(&lower);
+    let slug = short.strip_prefix("layout-").unwrap_or(short);
+    match slug {
+        "master" | "tall" | "tile" => Some(IconName::LayoutMaster),
+        "dwindle" | "bsp" | "spiral" => Some(IconName::LayoutDwindle),
+        "scroll" | "scrolling" | "niri" => Some(IconName::LayoutScroll),
+        "floating" | "float" => Some(IconName::LayoutFloating),
+        "grid" | "columns" => Some(IconName::LayoutGrid),
+        _ => None,
+    }
+}
+
+/// Visual icon specification for an application, launcher row, or system action.
+#[derive(Clone, Copy, Debug)]
+pub struct AppIconSpec {
+    /// Resolved semantic [`IconName`].
+    pub name: IconName,
+    /// Static [`rune::Icon`] matching [`Self::name`].
+    pub art: &'static Icon,
+    /// When `true` (e.g. Kylver's own brand mark), renders on an inverted accent badge tile.
+    pub branded_tile: bool,
+}
+
+impl AppIconSpec {
+    /// Creates a standard non-branded [`AppIconSpec`] for `name`.
+    #[must_use]
+    pub const fn new(name: IconName) -> Self {
+        Self {
+            name,
+            art: icon(name),
+            branded_tile: false,
+        }
+    }
+
+    /// Creates a branded-tile [`AppIconSpec`] for `name`.
+    #[must_use]
+    pub const fn branded(name: IconName) -> Self {
+        Self {
+            name,
+            art: icon(name),
+            branded_tile: true,
+        }
+    }
+}
+
+/// Resolves a desktop application or launcher menu item to a consistent Lucide [`AppIconSpec`].
+#[must_use]
+pub fn resolve_app_icon(
+    item_id: &str,
+    app_id: &str,
+    label: &str,
+    is_container: bool,
+    is_tui: bool,
+    is_web_app: bool,
+) -> AppIconSpec {
+    let haystack = format!("{item_id} {app_id} {label}").to_ascii_lowercase();
+
+    if haystack.contains("kylver") {
+        return AppIconSpec::branded(IconName::KylverLogo);
+    }
+
+    let name = if contains_any(
+        &haystack,
+        &[
+            "terminal",
+            "ghostty",
+            "alacritty",
+            "kitty",
+            "foot",
+            "wezterm",
+            "tmux",
+            "shell",
+            "bash",
+        ],
+    ) {
+        IconName::Terminal
+    } else if contains_any(&haystack, &["keybinding", "keyboard", "hotkey"]) {
+        IconName::Keyboard
+    } else if contains_any(&haystack, &["about", "info", "manual"]) {
+        IconName::Info
+    } else if contains_any(&haystack, &["help", "learn"]) && is_container {
+        IconName::Help
+    } else if contains_any(&haystack, &["trigger", "toggle", "slider"]) && is_container {
+        IconName::Sliders
+    } else if contains_any(&haystack, &["remove", "uninstall", "trash"]) {
+        IconName::Trash
+    } else if contains_any(&haystack, &["clock", "time", "date", "recent"]) {
+        IconName::Clock
+    } else if contains_any(&haystack, &["wifi", "wi-fi", "wireless"]) {
+        IconName::Wifi
+    } else if contains_any(&haystack, &["bluetooth", "bluez"]) {
+        IconName::Bluetooth
+    } else if contains_any(&haystack, &["network", "vpn", "dns", "ethernet"]) {
+        IconName::Network
+    } else if contains_any(
+        &haystack,
+        &["display", "monitor", "screen", "top-bar", "bar"],
+    ) {
+        IconName::Monitor
+    } else if contains_any(&haystack, &["audio", "volume", "sound", "pipewire"]) {
+        IconName::Volume
+    } else if contains_any(&haystack, &["k9s", "kubernetes", "kubectl", "server"]) {
+        IconName::Server
+    } else if contains_any(&haystack, &["docker", "lazydocker", "podman", "container"]) {
+        IconName::Apps
+    } else if contains_any(&haystack, &["btop", "htop", "activity", "system monitor"]) {
+        IconName::Activity
+    } else if contains_any(&haystack, &["notify", "notification", "alert"]) {
+        IconName::Bell
+    } else if contains_any(
+        &haystack,
+        &[
+            "firefox", "chromium", "chrome", "brave", "browser", "zen", "vivaldi",
+        ],
+    ) {
+        IconName::Globe
+    } else if contains_any(
+        &haystack,
+        &[
+            "neovim", "nvim", "vim", "vscode", "code", "zed", "cursor", "opencode", "helix",
+            "emacs", "ide",
+        ],
+    ) {
+        IconName::Code
+    } else if contains_any(
+        &haystack,
+        &["obsidian", "notes", "markdown", "notion", "docs"],
+    ) {
+        IconName::FileText
+    } else if contains_any(&haystack, &["calendar", "schedule"]) {
+        IconName::Calendar
+    } else if contains_any(&haystack, &["calculator", "calc", "qalculate"]) {
+        IconName::Calculator
+    } else if contains_any(
+        &haystack,
+        &[
+            "discord",
+            "slack",
+            "signal",
+            "whatsapp",
+            "telegram",
+            "messages",
+            "comms",
+            "mail",
+            "thunderbird",
+        ],
+    ) {
+        IconName::MessageSquare
+    } else if contains_any(&haystack, &["spotify", "music", "cider", "mpd"]) {
+        IconName::Music
+    } else if contains_any(&haystack, &["youtube", "mpv", "vlc", "video", "obs"]) {
+        IconName::Video
+    } else if contains_any(
+        &haystack,
+        &["photos", "imv", "gimp", "image", "screenshot", "wallpaper"],
+    ) {
+        IconName::Image
+    } else if contains_any(&haystack, &["lock"]) {
+        IconName::Lock
+    } else if contains_any(&haystack, &["suspend", "sleep", "hibernate"]) {
+        IconName::Moon
+    } else if contains_any(&haystack, &["logout", "log out"]) {
+        IconName::LogOut
+    } else if contains_any(&haystack, &["reboot", "restart", "reload"]) {
+        IconName::Refresh
+    } else if contains_any(&haystack, &["shutdown", "power"]) {
+        IconName::Power
+    } else if contains_any(&haystack, &["appearance", "theme", "style"]) {
+        IconName::Palette
+    } else if contains_any(&haystack, &["setup", "config", "settings"]) {
+        IconName::Settings
+    } else if contains_any(&haystack, &["git", "lazygit", "github"]) {
+        IconName::GitBranch
+    } else if is_container
+        || contains_any(
+            &haystack,
+            &["files", "strata", "nautilus", "dolphin", "thunar"],
+        )
+    {
+        IconName::Folder
+    } else if is_web_app {
+        IconName::Globe
+    } else if is_tui {
+        IconName::Terminal
+    } else {
+        IconName::AppWindow
+    };
+
+    AppIconSpec::new(name)
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use rune::{Cx, Env, Runtime, col};
+
+    use super::*;
+
+    #[test]
+    fn every_icon_name_produces_valid_svg_and_rasterizes_in_rune() {
+        let mut ids = HashSet::new();
+        for &name in IconName::ALL {
+            let id = name.id();
+            assert!(ids.insert(id), "duplicate IconName id `{id}` for {name:?}");
+            assert_eq!(IconName::from_id(id), Some(name));
+            assert_eq!(
+                IconName::from_id(&format!("kylver-{}", id.replace('-', "_"))),
+                Some(name)
+            );
+
+            let svg = lucide(name);
+            assert!(
+                svg.starts_with("<svg ") && svg.ends_with("</svg>"),
+                "icon `{id}` must be a complete SVG element"
+            );
+            assert!(
+                svg.contains(r#"viewBox="0 0 24 24""#),
+                "icon `{id}` must declare a 24x24 viewBox"
+            );
+
+            let art = icon(name);
+            assert_eq!(
+                art.view_box(),
+                Some([0.0, 0.0, 24.0, 24.0]),
+                "Rune failed to parse viewBox for `{id}`"
+            );
+
+            let cov = rune::text::icon_coverage(art, 24);
+            assert!(
+                cov.iter().any(|&px| px > 0),
+                "icon `{id}` rasterized to completely empty coverage"
+            );
+        }
+    }
+
+    #[test]
+    fn every_icon_el_builds_and_lays_out_in_rune_runtime() {
+        fn view(_state: &(), _cx: &mut Cx<()>) -> El {
+            let mut root = col().w(120.0).gap(2.0);
+            for &name in IconName::ALL {
+                root = root.child(icon_el(name, 16.0, Color::WHITE));
+            }
+            root
+        }
+
+        let mut rt = Runtime::new((), view, (200.0, 2000.0), Env::new(false, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.instances.len() >= IconName::ALL.len());
+    }
+
+    #[test]
+    fn resolves_layout_and_app_icons() {
+        assert_eq!(
+            resolve_layout_icon("layout-master"),
+            Some(IconName::LayoutMaster)
+        );
+        assert_eq!(
+            resolve_layout_icon("kylver.dwindle"),
+            Some(IconName::LayoutDwindle)
+        );
+        assert_eq!(resolve_layout_icon("scroll"), Some(IconName::LayoutScroll));
+        assert_eq!(
+            resolve_layout_icon("floating"),
+            Some(IconName::LayoutFloating)
+        );
+        assert_eq!(resolve_layout_icon("unknown-custom"), None);
+
+        let kylver = resolve_app_icon("kylver.settings", "kylver", "Kylver", false, false, false);
+        assert!(kylver.branded_tile);
+        assert_eq!(kylver.name, IconName::KylverLogo);
+
+        let term = resolve_app_icon("apps.foot", "foot", "Foot Terminal", false, false, false);
+        assert!(!term.branded_tile);
+        assert_eq!(term.name, IconName::Terminal);
+
+        let web = resolve_app_icon("apps.portal", "portal", "Custom Portal", false, false, true);
+        assert_eq!(web.name, IconName::Globe);
+    }
+
+    #[test]
+    fn optical_stroke_scale_thins_large_icons() {
+        assert_eq!(stroke_scale(16.0, IconStrokeContext::Interface), 1.0);
+        assert_eq!(stroke_scale(64.0, IconStrokeContext::Interface), 1.0);
+        assert!(stroke_scale(128.0, IconStrokeContext::Interface) < 1.0);
+        assert_eq!(stroke_scale(32.0, IconStrokeContext::Grid), 0.5);
+    }
+}
