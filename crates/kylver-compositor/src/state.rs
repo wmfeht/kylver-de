@@ -1184,7 +1184,7 @@ impl KylverState {
     /// Returns an error message if no registered layout plugin matches `requested`.
     pub fn set_layout(&mut self, requested: &str) -> Result<String, String> {
         let needle = requested.trim();
-        let available = self.core.available_layouts().to_vec();
+        let available = self.core.available_layouts();
         let resolved = available
             .iter()
             .find(|id| id.eq_ignore_ascii_case(needle))
@@ -1197,11 +1197,8 @@ impl KylverState {
             .cloned()
             .ok_or_else(|| format!("layout `{needle}` is not registered"))?;
 
-        for _ in 0..available.len() {
-            if self.core.active_layout_id() == resolved {
-                break;
-            }
-            self.dispatch(Action::CycleWorkspaceLayout);
+        if self.core.active_layout_id() != resolved {
+            self.dispatch(Action::SetWorkspaceLayout(resolved.clone()));
         }
         Ok(resolved)
     }
@@ -4201,5 +4198,64 @@ pub(crate) fn managed_window_metadata(window: &ManagedWindow) -> (String, String
             )
         }),
         ManagedWindow::X11(x11) => (x11.class(), x11.title()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn set_layout_resolves_short_and_full_ids_and_rejects_unknown() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-state-set-layout-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Full ID (case-insensitive / trimmed)
+        let res = state
+            .set_layout("  kylver.dwindle  ")
+            .expect("set full dwindle id");
+        assert_eq!(res, "kylver.dwindle");
+        assert_eq!(state.core.active_layout_id(), "kylver.dwindle");
+
+        // Direct switch back via short name ("master")
+        let res = state.set_layout("master").expect("set short master id");
+        assert_eq!(res, "kylver.master");
+        assert_eq!(state.core.active_layout_id(), "kylver.master");
+
+        // Short name ("scroll") with uppercase to verify case-insensitive matching
+        let res = state.set_layout("SCROLL").expect("set short scroll id");
+        assert_eq!(res, "kylver.scroll");
+        assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+
+        // Setting the already-active layout succeeds without changing layout or dirtying redraw
+        state.needs_redraw = false;
+        let res = state
+            .set_layout("kylver.scroll")
+            .expect("re-set already active scroll id");
+        assert_eq!(res, "kylver.scroll");
+        assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+        assert!(!state.needs_redraw);
+
+        // Unknown and empty IDs return Err and leave active layout untouched
+        let err = state
+            .set_layout("nonexistent")
+            .expect_err("reject unknown layout");
+        assert!(err.contains("nonexistent"));
+        assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+
+        let empty_err = state.set_layout("   ").expect_err("reject empty layout");
+        assert!(empty_err.contains("not registered"));
+        assert_eq!(state.core.active_layout_id(), "kylver.scroll");
     }
 }
