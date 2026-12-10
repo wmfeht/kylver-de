@@ -1466,7 +1466,9 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
         "Left must move selection back to original card"
     );
 
-    // Move selection away again, send stray letter 'a' (must be swallowed), then Escape to cancel.
+    // Move selection away again, type letter 'a' into live overview filter (must not leak to
+    // clients), then verify two-stage Escape: first clears filter while staying in overview,
+    // second cancels overview and restores original focus.
     harness
         .handle
         .send_key(KEY_RIGHT, true)
@@ -1475,30 +1477,48 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
         .handle
         .send_key(KEY_RIGHT, false)
         .expect("release Right 2");
-    harness.handle.send_key(KEY_A, true).expect("press stray a");
-    harness
-        .handle
-        .send_key(KEY_A, false)
-        .expect("release stray a");
+    harness.handle.send_key(KEY_A, true).expect("type a");
+    harness.handle.send_key(KEY_A, false).expect("release a");
     std::thread::sleep(Duration::from_millis(30));
-    assert!(
-        harness
-            .handle
-            .compositor_snapshot()
-            .expect("snap after stray key")
-            .overview
-            .is_some(),
-        "stray typing must be swallowed while overview stays open"
+    let after_type = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snap after typing filter char")
+        .overview
+        .expect("typing filter char keeps overview open");
+    assert_eq!(
+        after_type.filter_query, "a",
+        "printable letter in overview must append to live filter_query"
     );
 
     harness
         .handle
         .send_key(KEY_ESC, true)
-        .expect("press Escape");
+        .expect("press Escape 1 to clear filter");
     harness
         .handle
         .send_key(KEY_ESC, false)
-        .expect("release Escape");
+        .expect("release Escape 1");
+    std::thread::sleep(Duration::from_millis(30));
+    let after_esc_clear = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snap after first Escape")
+        .overview
+        .expect("first Escape with active filter must stay in overview");
+    assert!(
+        after_esc_clear.filter_query.is_empty(),
+        "first Escape must clear overview filter_query"
+    );
+
+    harness
+        .handle
+        .send_key(KEY_ESC, true)
+        .expect("press Escape 2 to cancel overview");
+    harness
+        .handle
+        .send_key(KEY_ESC, false)
+        .expect("release Escape 2");
     std::thread::sleep(Duration::from_millis(40));
     queue.roundtrip(&mut state).expect("roundtrip after Escape");
     let after_esc = harness
@@ -1507,7 +1527,7 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
         .expect("snap after Escape");
     assert!(
         after_esc.overview.is_none(),
-        "Escape must exit overview mode"
+        "second Escape with empty filter must exit overview mode"
     );
     assert_eq!(
         after_esc.focused_window_id,
@@ -1648,7 +1668,7 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
         "clicking w1's label pill must exit overview and focus w1"
     );
 
-    // 5. Re-enter `Mod+O`, press `w` -> sends `xdg_toplevel::close` to selected window (w1)!
+    // 5. Re-enter `Mod+O`, press `Mod+W` -> sends `xdg_toplevel::close` to selected window (w1)!
     harness
         .handle
         .send_key_chord(KeyChord::parse("Mod+O").expect("parse Mod+O"))
@@ -1658,20 +1678,29 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
         harness
             .handle
             .compositor_snapshot()
-            .expect("snap before w close")
+            .expect("snap before Mod+W close")
             .overview
             .expect("overview active")
             .selected_window_id,
         Some(1)
     );
+    const KEY_LEFTMETA: u32 = 125;
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, true)
+        .expect("press Meta in overview");
     harness
         .handle
         .send_key(KEY_W, true)
-        .expect("press w in overview");
+        .expect("press Mod+W in overview");
     harness
         .handle
         .send_key(KEY_W, false)
-        .expect("release w in overview");
+        .expect("release Mod+W in overview");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, false)
+        .expect("release Meta in overview");
     pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
         s.windows.get(&1).is_some_and(|w| w.closed)
     });
