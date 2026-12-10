@@ -188,7 +188,10 @@ pub fn build_exec_command(
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        // Strip the compositor's private WAYLAND_SOCKET FD used by kylver-shell so launched
+        // applications connect cleanly via WAYLAND_DISPLAY instead of failing with EBADF.
+        .env_remove("WAYLAND_SOCKET");
 
     // Explicitly preserve display variables if present in the shell environment (Command inherits
     // the full environment by default; passing XDG_ACTIVATION_TOKEN focuses the launched surface).
@@ -229,7 +232,8 @@ pub fn build_open_file_command(
     cmd.arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .env_remove("WAYLAND_SOCKET");
     if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
         cmd.env("XDG_ACTIVATION_TOKEN", token);
     }
@@ -341,6 +345,20 @@ mod tests {
         assert!(gui_cmd.get_envs().any(|(k, v)| {
             k == OsStr::new("XDG_ACTIVATION_TOKEN") && v == Some(OsStr::new("tok-123"))
         }));
+        assert!(
+            gui_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("WAYLAND_SOCKET") && v.is_none()),
+            "launched desktop apps must strip kylver-shell's private WAYLAND_SOCKET FD"
+        );
+
+        let open_cmd = build_open_file_command(Path::new("/tmp/doc.pdf"), None).expect("open cmd");
+        assert!(
+            open_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("WAYLAND_SOCKET") && v.is_none()),
+            "xdg-open must strip kylver-shell's private WAYLAND_SOCKET FD"
+        );
 
         let mut tui_app = gui_app;
         tui_app.exec = "btop --utf-force".to_owned();

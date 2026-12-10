@@ -940,6 +940,7 @@ fn run_watcher_loop(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .env_remove("WAYLAND_SOCKET")
             .spawn();
 
         let mut child = match spawn_res {
@@ -1078,6 +1079,7 @@ fn run_wl_paste_bounded(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .env_remove("WAYLAND_SOCKET")
         .spawn()?;
 
     let mut stdout = child
@@ -1129,6 +1131,7 @@ fn run_wl_copy(program: &str, mime: Option<&str>, bytes: &[u8]) -> Result<(), Se
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .env_remove("WAYLAND_SOCKET")
         .spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {

@@ -299,6 +299,7 @@ pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, Servi
         } else {
             Stdio::null()
         })
+        .env_remove("WAYLAND_SOCKET")
         .kill_on_drop(true);
 
     if let Some(cwd) = &spec.cwd
@@ -434,7 +435,8 @@ pub fn process_spawn_detached(spec: &ProcessSpawnSpec) -> Result<u32, ServiceErr
     cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .env_remove("WAYLAND_SOCKET");
     if let Some(cwd) = &spec.cwd
         && !cwd.trim().is_empty()
     {
