@@ -1,0 +1,1876 @@
+//! Kylver-native 5-zone [`StatusBar`] shell component and stateful [`StatusBarState`] runtime.
+//!
+//! Renders an edge-docked or floating 5-zone status bar over `kylver_shell_v1`:
+//! - **Left zone:** Kylver brand/launcher button (`ToggleLauncher(None)`) + interactive workspace
+//!   strip (`1..=5` + any higher active/occupied workspace) showing the active workspace's layout
+//!   vector icon via [`kylver_kit::icons::resolve_layout_icon`]. Clicking an inactive workspace
+//!   dispatches [`ShellAction::SwitchWorkspace`]; clicking the already-active workspace dispatches
+//!   [`ShellAction::CycleLayout`].
+//! - **Center zone:** Optional truncated active window title chip (`center_begin`) + live wall
+//!   clock (`center`) from [`kylver_services::ClockSnapshot`].
+//! - **Right zone:** Interactive active layout chip, floating-window indicator badge, active
+//!   workspace window count pill, and an extensible hook for Slice 2 system indicators.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use kylver_kit::fonts::{
+    DEFAULT_MONO_FONT_FAMILY, DEFAULT_NERD_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, ShellFonts,
+    apply_shell_fonts_to_runtime, register_shell_fonts_on_runtime,
+};
+use kylver_kit::icons::{IconName, icon_el, resolve_layout_icon};
+use kylver_kit::look::KylverLook;
+use kylver_protocol::shm_ring::PanelGlassSpec;
+use kylver_services::{KylverCompositorSnapshot, ServiceHub, ServiceSlice, ShellSnapshot};
+use kylver_shell_core::{
+    BarEdge, ComponentHost, DEFAULT_LAUNCHER_PANEL_ID, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
+    DisplayCutouts, KeyboardMode, LogicalRect, NotchSpec, OutputInfo, PanelDriver, PanelRole,
+    PanelRuntimeError, RunePanelComponent, ShellAction, ShellComponent, ShellDispatcher,
+    SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, compute_bar_bleed_insets,
+};
+use rune::{Cursor, Cx, El, TextStyle, col, el, row, text};
+use serde_json::json;
+
+use crate::bar::chrome::{
+    BarBackgroundMode, BarGlyph, BarIconButtonSpec, BarMetrics, BarSlotKind, FiveZoneBarOptions,
+    FiveZoneSlots, active_indicator_sides, bar_glass_spec, compose_five_zone_bar,
+    cycle_bar_background_mode,
+};
+
+/// Canonical fallback surface and IPC identifier for the status bar.
+pub const STATUS_BAR_ID: &str = "status-bar";
+
+/// Default logical height of a horizontal top/bottom bar at `base_size = 12.0`.
+pub const BAR_HEIGHT: f32 = 30.0;
+
+/// Minimum number of workspace pills (`1..=5`) always displayed in the workspace strip.
+pub const DEFAULT_MIN_WORKSPACES: u32 = 5;
+
+/// Reactive [`ServiceSlice`] domains subscribed to by [`StatusBar`] and [`StatusBarState`].
+pub const STATUS_BAR_SLICES: [ServiceSlice; 4] = [
+    ServiceSlice::Compositor,
+    ServiceSlice::Clock,
+    ServiceSlice::Theme,
+    ServiceSlice::Config,
+];
+
+/// Extension hook producing additional right-zone system indicator elements (e.g. Slice 2 audio,
+/// network, battery, DND, or system tray widgets).
+pub type RightIndicatorsHook =
+    Arc<dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics) -> Vec<El> + Send + Sync>;
+
+/// Returns the canonical per-output status bar panel identifier (`format!("bar:{connector}")`),
+/// falling back to [`STATUS_BAR_ID`] when `connector_name` is empty.
+#[must_use]
+pub fn bar_panel_id(connector_name: &str) -> String {
+    let trimmed = connector_name.trim();
+    if trimmed.is_empty() {
+        STATUS_BAR_ID.to_owned()
+    } else {
+        format!("bar:{trimmed}")
+    }
+}
+
+/// Returns a deterministic embedded [`ShellFonts`] configuration that configures Rune's bundled
+/// font families without invoking host `fc-match` / `fc-list` subprocesses (ideal for isolated
+/// headless tests).
+#[must_use]
+pub const fn embedded_shell_fonts() -> ShellFonts {
+    ShellFonts {
+        nerd_family: DEFAULT_NERD_FONT_FAMILY,
+        nerd_font_path: None,
+        sans: DEFAULT_UI_FONT_FAMILY,
+        mono: DEFAULT_MONO_FONT_FAMILY,
+    }
+}
+
+/// Adapter trait allowing status bar widgets to emit [`ShellAction`]s and report layout anchors
+/// identically when hosted inside either [`ComponentHost`] or [`StatusBarState`].
+pub trait StatusBarActionSink: 'static {
+    /// Queues or immediately dispatches a [`ShellAction`].
+    fn emit_action(&mut self, action: ShellAction);
+
+    /// Records the laid-out panel-local rectangle `[x, y, width, height]` of a keyed widget.
+    fn record_layout(&mut self, _key: &str, _rect: [f32; 4]) {}
+}
+
+impl StatusBarActionSink for ComponentHost {
+    fn emit_action(&mut self, action: ShellAction) {
+        self.dispatch(action);
+    }
+}
+
+impl StatusBarActionSink for StatusBarState {
+    fn emit_action(&mut self, action: ShellAction) {
+        self.queued_actions.push(action);
+    }
+
+    fn record_layout(&mut self, key: &str, rect: [f32; 4]) {
+        self.layout_rects.insert(
+            key.to_owned(),
+            LogicalRect {
+                x: rect[0],
+                y: rect[1],
+                width: rect[2],
+                height: rect[3],
+            },
+        );
+    }
+}
+
+/// Normalized workspace pill model rendered in the status bar's left workspace strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePillItem {
+    /// 1-based workspace identifier.
+    pub id: u32,
+    /// Number of windows currently placed on this workspace.
+    pub window_count: usize,
+    /// `true` when this workspace is currently active on the compositor.
+    pub active: bool,
+    /// `true` when a window on this workspace requests urgent attention.
+    pub urgent: bool,
+    /// Active layout identifier for this workspace (used to resolve the active layout icon).
+    pub layout_id: String,
+}
+
+/// Builds the ordered workspace pill list (`1..=min_workspaces` plus any higher active or occupied
+/// workspaces) from `compositor`.
+#[must_use]
+pub fn build_workspace_slots(
+    compositor: &KylverCompositorSnapshot,
+    min_workspaces: u32,
+) -> Vec<WorkspacePillItem> {
+    let floor = min_workspaces.max(1);
+    let active_id = compositor
+        .active_workspace()
+        .map(|ws| ws.id)
+        .filter(|&id| id > 0)
+        .unwrap_or_else(|| compositor.active_workspace_id());
+
+    let mut slots: BTreeMap<u32, WorkspacePillItem> = BTreeMap::new();
+    for id in 1..=floor {
+        slots.insert(
+            id,
+            WorkspacePillItem {
+                id,
+                window_count: 0,
+                active: id == active_id,
+                urgent: false,
+                layout_id: String::new(),
+            },
+        );
+    }
+
+    for ws in compositor.workspaces() {
+        if ws.id == 0 {
+            continue;
+        }
+        let is_active = ws.active || ws.id == active_id;
+        slots.insert(
+            ws.id,
+            WorkspacePillItem {
+                id: ws.id,
+                window_count: ws.window_count,
+                active: is_active,
+                urgent: ws.urgent,
+                layout_id: ws.layout_id.clone(),
+            },
+        );
+    }
+
+    // Account for any windows reported on workspaces that did not appear in `workspaces`.
+    let mut window_counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for win in compositor.open_windows() {
+        if win.workspace_id > 0 {
+            *window_counts.entry(win.workspace_id).or_insert(0) += 1;
+        }
+    }
+    for (ws_id, count) in window_counts {
+        let entry = slots.entry(ws_id).or_insert_with(|| WorkspacePillItem {
+            id: ws_id,
+            window_count: 0,
+            active: ws_id == active_id,
+            urgent: false,
+            layout_id: String::new(),
+        });
+        entry.window_count = entry.window_count.max(count);
+    }
+
+    if active_id > 0 {
+        let active_entry = slots.entry(active_id).or_insert_with(|| WorkspacePillItem {
+            id: active_id,
+            window_count: 0,
+            active: true,
+            urgent: false,
+            layout_id: String::new(),
+        });
+        active_entry.active = true;
+        if active_entry.layout_id.is_empty() {
+            active_entry.layout_id = compositor.active_layout().to_owned();
+        }
+    }
+
+    slots.into_values().collect()
+}
+
+/// Formats a compositor layout plugin identifier (e.g. `"kylver.dwindle"`, `"layout-master"`)
+/// into a concise human-readable label (`"dwindle"`, `"master"`).
+#[must_use]
+pub fn format_layout_label(layout_id: &str) -> String {
+    let trimmed = layout_id.trim();
+    if trimmed.is_empty() {
+        return "tiling".to_owned();
+    }
+    let short = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    let slug = short.strip_prefix("layout-").unwrap_or(short);
+    if slug.is_empty() {
+        "tiling".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
+/// Returns the display title of the focused window (falling back to `app_id`), if any.
+#[must_use]
+pub fn focused_window_title(compositor: &KylverCompositorSnapshot) -> Option<&str> {
+    let win = compositor.focused_window()?;
+    let title = win.title.trim();
+    if !title.is_empty() {
+        return Some(title);
+    }
+    let app_id = win.app_id.trim();
+    if !app_id.is_empty() {
+        Some(app_id)
+    } else {
+        None
+    }
+}
+
+/// Returns the number of windows on the currently active workspace.
+#[must_use]
+pub fn active_workspace_window_count(compositor: &KylverCompositorSnapshot) -> usize {
+    if let Some(ws) = compositor.active_workspace() {
+        return ws.window_count;
+    }
+    let active_id = compositor.active_workspace_id();
+    if active_id == 0 {
+        return compositor.open_windows().len();
+    }
+    compositor
+        .open_windows()
+        .iter()
+        .filter(|w| w.workspace_id == active_id)
+        .count()
+}
+
+/// Concrete Rune state owned by [`RunePanelComponent<StatusBarState>`] for a mounted status bar.
+pub struct StatusBarState {
+    /// Stable panel identifier (e.g. `"bar:DP-1"` or [`STATUS_BAR_ID`]).
+    pub panel_id: String,
+    /// Latest reactive surface context pushed by `ShellHost`.
+    pub ctx: SurfaceContext,
+    /// Cached [`KylverLook`] rebuilt whenever `theme.revision` advances.
+    pub look: KylverLook,
+    last_theme_revision: u64,
+    edge_override: Option<BarEdge>,
+    background_override: Option<BarBackgroundMode>,
+    notch: Option<NotchSpec>,
+    min_workspaces: u32,
+    visible: bool,
+    /// Pending [`ShellAction`]s queued by Rune button handlers and drained into [`ShellDispatcher`].
+    pub queued_actions: Vec<ShellAction>,
+    right_indicators: Option<RightIndicatorsHook>,
+    layout_rects: HashMap<String, LogicalRect>,
+}
+
+impl std::fmt::Debug for StatusBarState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusBarState")
+            .field("panel_id", &self.panel_id)
+            .field("visible", &self.visible)
+            .field("edge_override", &self.edge_override)
+            .field("background_override", &self.background_override)
+            .field("notch", &self.notch)
+            .field("min_workspaces", &self.min_workspaces)
+            .field("queued_actions", &self.queued_actions)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StatusBarState {
+    /// Creates a new [`StatusBarState`] initialized from `initial_ctx`.
+    #[must_use]
+    pub fn new(initial_ctx: SurfaceContext) -> Self {
+        let panel_id = initial_ctx.panel_id.clone();
+        let look = KylverLook::from_tokens(&initial_ctx.snapshot.theme.tokens);
+        let last_theme_revision = initial_ctx.snapshot.theme.revision;
+        let visible = initial_ctx.visible;
+        Self {
+            panel_id,
+            ctx: initial_ctx,
+            look,
+            last_theme_revision,
+            edge_override: None,
+            background_override: None,
+            notch: None,
+            min_workspaces: DEFAULT_MIN_WORKSPACES,
+            visible,
+            queued_actions: Vec::new(),
+            right_indicators: None,
+            layout_rects: HashMap::new(),
+        }
+    }
+
+    /// Overrides the bar screen edge (when `None`, tracks `snapshot.config.bar.position`).
+    #[must_use]
+    pub const fn with_edge_override(mut self, edge: Option<BarEdge>) -> Self {
+        self.edge_override = edge;
+        self
+    }
+
+    /// Overrides the bar background mode (when `None`, tracks `snapshot.config.bar.background`).
+    #[must_use]
+    pub const fn with_background_override(mut self, mode: Option<BarBackgroundMode>) -> Self {
+        self.background_override = mode;
+        self
+    }
+
+    /// Configures a hardware display cutout [`NotchSpec`] for this output.
+    #[must_use]
+    pub fn with_notch(mut self, notch: Option<NotchSpec>) -> Self {
+        self.notch = notch;
+        self
+    }
+
+    /// Sets the minimum number of workspace pills rendered (`>= 1`, default `5`).
+    #[must_use]
+    pub const fn with_min_workspaces(mut self, min_workspaces: u32) -> Self {
+        self.min_workspaces = if min_workspaces == 0 {
+            1
+        } else {
+            min_workspaces
+        };
+        self
+    }
+
+    /// Attaches a Slice 2 right-zone system indicator hook.
+    #[must_use]
+    pub fn with_right_indicators(mut self, hook: Option<RightIndicatorsHook>) -> Self {
+        self.right_indicators = hook;
+        self
+    }
+
+    /// Updates state from a newly pushed [`SurfaceContext`], refreshing the cached [`KylverLook`]
+    /// when `theme.revision` changes. Returns `true` to trigger a Rune frame rebuild.
+    pub fn sync_context(&mut self, ctx: &SurfaceContext) -> bool {
+        self.panel_id.clone_from(&ctx.panel_id);
+        self.visible = ctx.visible;
+        if ctx.snapshot.theme.revision != self.last_theme_revision {
+            self.look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+            self.last_theme_revision = ctx.snapshot.theme.revision;
+        }
+        self.ctx = ctx.clone();
+        true
+    }
+
+    /// Returns the active [`BarEdge`] (explicit override or `config.bar.position`).
+    #[must_use]
+    pub fn effective_edge(&self) -> BarEdge {
+        self.edge_override
+            .unwrap_or(self.ctx.snapshot.config.bar.position)
+    }
+
+    /// Returns the active [`BarBackgroundMode`] (explicit override or `config.bar.background`).
+    #[must_use]
+    pub fn effective_background(&self) -> BarBackgroundMode {
+        self.background_override
+            .unwrap_or(self.ctx.snapshot.config.bar.background)
+    }
+
+    /// Computes scaled [`BarMetrics`] from the active theme tokens and `bar_height_scale`.
+    #[must_use]
+    pub fn effective_metrics(&self) -> BarMetrics {
+        let mut metrics = BarMetrics::from_look(&self.look)
+            .with_height_scale(self.ctx.snapshot.config.bar.bar_height_scale);
+        metrics.corner_radius = self.look.round(4.0).min(8.0);
+        metrics
+    }
+
+    /// Returns the dynamic [`PanelGlassSpec`] for `kylver_shell_panel_v1.commit_frame`.
+    #[must_use]
+    pub fn glass_spec(&self) -> PanelGlassSpec {
+        bar_glass_spec(self.effective_background(), &self.look)
+    }
+
+    /// Returns `true` when the bar is currently marked visible.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Returns the last recorded panel-local [`LogicalRect`] for widget `key`, if laid out.
+    #[must_use]
+    pub fn layout_rect(&self, key: &str) -> Option<LogicalRect> {
+        self.layout_rects.get(key).copied()
+    }
+
+    /// Drains all queued [`ShellAction`]s into `dispatcher`.
+    pub fn drain_actions(&mut self, dispatcher: &ShellDispatcher) {
+        for action in self.queued_actions.drain(..) {
+            dispatcher.dispatch(action);
+        }
+    }
+
+    /// Handles `bar_command` / `shell_command` IPC actions (`"show"`, `"hide"`, `"toggle"`,
+    /// `"cycle-background"`, `"status"`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error message for unknown actions.
+    pub fn handle_command(
+        &mut self,
+        action: &str,
+        _args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<serde_json::Value, String> {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "show" => {
+                self.visible = true;
+                self.ctx.visible = true;
+                dispatcher.dispatch(ShellAction::ShowPanel(self.panel_id.clone()));
+                Ok(json!({ "panel_id": self.panel_id, "visible": true }))
+            }
+            "hide" => {
+                self.visible = false;
+                self.ctx.visible = false;
+                dispatcher.dispatch(ShellAction::HidePanel(self.panel_id.clone()));
+                Ok(json!({ "panel_id": self.panel_id, "visible": false }))
+            }
+            "toggle" => {
+                self.visible = !self.visible;
+                self.ctx.visible = self.visible;
+                dispatcher.dispatch(ShellAction::TogglePanel(self.panel_id.clone()));
+                Ok(json!({ "panel_id": self.panel_id, "visible": self.visible }))
+            }
+            "cycle-background" => {
+                let next = cycle_bar_background_mode(self.effective_background());
+                self.background_override = Some(next);
+                Ok(json!({
+                    "panel_id": self.panel_id,
+                    "background": next,
+                }))
+            }
+            "status" => Ok(json!({
+                "panel_id": self.panel_id,
+                "visible": self.visible,
+                "edge": self.effective_edge(),
+                "background": self.effective_background(),
+            })),
+            other => Err(format!(
+                "status bar `{}` does not handle command `{other}`",
+                self.panel_id
+            )),
+        }
+    }
+}
+
+/// Rune view function for [`StatusBarState`].
+#[must_use]
+pub fn status_bar_view(state: &StatusBarState, _cx: &mut Cx<StatusBarState>) -> El {
+    let params = RenderBarParams {
+        edge: state.effective_edge(),
+        background: state.effective_background(),
+        metrics: state.effective_metrics(),
+        notch: state.notch.as_ref(),
+        min_workspaces: state.min_workspaces,
+        right_indicators: state.right_indicators.as_ref(),
+    };
+    render_status_bar::<StatusBarState>(&state.ctx, &state.look, &params)
+}
+
+/// Configurable Kylver 5-zone status bar implementing [`ShellComponent`].
+///
+/// Can be mounted directly via [`kylver_shell_core::ComponentPanelDriver`] or converted into a
+/// font-registered, dynamic-glass [`RunePanelComponent<StatusBarState>`] via
+/// [`StatusBar::into_rune_component`] / [`StatusBar::into_driver`].
+pub struct StatusBar {
+    panel_id: String,
+    edge: BarEdge,
+    edge_overridden: bool,
+    background: BarBackgroundMode,
+    background_overridden: bool,
+    metrics: BarMetrics,
+    notch: Option<NotchSpec>,
+    min_workspaces: u32,
+    visible: bool,
+    right_indicators: Option<RightIndicatorsHook>,
+    explicit_fonts: Option<ShellFonts>,
+}
+
+impl std::fmt::Debug for StatusBar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusBar")
+            .field("panel_id", &self.panel_id)
+            .field("edge", &self.edge)
+            .field("background", &self.background)
+            .field("metrics", &self.metrics)
+            .field("notch", &self.notch)
+            .field("min_workspaces", &self.min_workspaces)
+            .field("visible", &self.visible)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for StatusBar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StatusBar {
+    /// Creates a new top-edge [`StatusBar`] with `panel_id = STATUS_BAR_ID`, `1..=5` workspace
+    /// slots, and default `base_size = 12.0` (`30px`) metrics.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            panel_id: STATUS_BAR_ID.to_owned(),
+            edge: BarEdge::Top,
+            edge_overridden: false,
+            background: BarBackgroundMode::Opaque,
+            background_overridden: false,
+            metrics: BarMetrics::default(),
+            notch: None,
+            min_workspaces: DEFAULT_MIN_WORKSPACES,
+            visible: true,
+            right_indicators: None,
+            explicit_fonts: None,
+        }
+    }
+
+    /// Creates a per-output [`StatusBar`] with `panel_id = format!("bar:{}", output.connector_name)`.
+    #[must_use]
+    pub fn for_output(output: &OutputInfo) -> Self {
+        Self::new().with_panel_id(bar_panel_id(&output.connector_name))
+    }
+
+    /// Sets the stable panel identifier.
+    #[must_use]
+    pub fn with_panel_id(mut self, panel_id: impl Into<String>) -> Self {
+        self.panel_id = panel_id.into();
+        self
+    }
+
+    /// Configures an explicit screen edge (`Top`, `Bottom`, `Left`, `Right`).
+    #[must_use]
+    pub const fn with_edge(mut self, edge: BarEdge) -> Self {
+        self.edge = edge;
+        self.edge_overridden = true;
+        self
+    }
+
+    /// Configures an explicit [`BarBackgroundMode`] (`Opaque`, `Glassy`, `Transparent`).
+    #[must_use]
+    pub const fn with_background(mut self, background: BarBackgroundMode) -> Self {
+        self.background = background;
+        self.background_overridden = true;
+        self
+    }
+
+    /// Configures scaled [`BarMetrics`].
+    #[must_use]
+    pub const fn with_metrics(mut self, metrics: BarMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Configures hardware display cutout / notch avoidance from `notch`.
+    #[must_use]
+    pub fn with_notch(mut self, notch: Option<NotchSpec>) -> Self {
+        self.notch = notch;
+        self
+    }
+
+    /// Sets the minimum workspace slot count (`>= 1`, default `5`).
+    #[must_use]
+    pub const fn with_min_workspaces(mut self, min_workspaces: u32) -> Self {
+        self.min_workspaces = if min_workspaces == 0 {
+            1
+        } else {
+            min_workspaces
+        };
+        self
+    }
+
+    /// Attaches a Slice 2 right-zone system indicator hook.
+    #[must_use]
+    pub fn with_right_indicators(mut self, hook: RightIndicatorsHook) -> Self {
+        self.right_indicators = Some(hook);
+        self
+    }
+
+    /// Configures explicit [`ShellFonts`] applied via [`apply_shell_fonts_to_runtime`] instead of
+    /// querying host system fonts (useful for deterministic headless tests).
+    #[must_use]
+    pub fn with_shell_fonts(mut self, fonts: ShellFonts) -> Self {
+        self.explicit_fonts = Some(fonts);
+        self
+    }
+
+    /// Returns this bar's configured panel identifier.
+    #[must_use]
+    pub fn panel_id(&self) -> &str {
+        &self.panel_id
+    }
+
+    /// Builds a [`SurfaceSpec`] incorporating the configured edge, metrics, notch floor, and
+    /// [`PanelGlassSpec`].
+    #[must_use]
+    pub fn build_spec(&self, look: &KylverLook) -> SurfaceSpec {
+        let base_thickness = self.metrics.bar_thickness(self.edge);
+        let thickness = self.notch.as_ref().map_or(base_thickness, |spec| {
+            spec.effective_bar_size(self.edge, base_thickness)
+        });
+        let glass = bar_glass_spec(self.background, look);
+        let mut spec = SurfaceSpec::bar(self.panel_id.clone(), self.edge, thickness);
+        spec.role = PanelRole::Bar;
+        spec.layer = SurfaceLayer::Bar;
+        spec.keyboard_mode = KeyboardMode::None;
+        spec.initially_visible = self.visible;
+        spec.glass_blur_px = glass.blur_px;
+        spec.glass_opacity_u8 = glass.opacity_u8;
+        spec.placement = SurfacePlacement::Bar {
+            edge: self.edge,
+            thickness: thickness.max(1.0),
+            floating_margin_x: 10.0,
+            floating_margin_y: 6.0,
+        };
+        spec
+    }
+
+    /// Converts this [`StatusBar`] into a concrete CPU-only [`RunePanelComponent<StatusBarState>`]
+    /// with shell fonts registered on its [`rune::Runtime`] and dynamic [`PanelGlassSpec`]
+    /// emission.
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
+    pub fn into_rune_component(
+        self,
+        initial_ctx: SurfaceContext,
+    ) -> Result<RunePanelComponent<StatusBarState>, PanelRuntimeError> {
+        let look = KylverLook::from_tokens(&initial_ctx.snapshot.theme.tokens);
+        let effective_edge = if self.edge_overridden {
+            self.edge
+        } else {
+            initial_ctx.snapshot.config.bar.position
+        };
+        let effective_bg = if self.background_overridden {
+            self.background
+        } else {
+            initial_ctx.snapshot.config.bar.background
+        };
+        let metrics = BarMetrics::from_look(&look)
+            .with_height_scale(initial_ctx.snapshot.config.bar.bar_height_scale);
+        let base_thickness = metrics.bar_thickness(effective_edge);
+        let thickness = self.notch.as_ref().map_or(base_thickness, |n| {
+            n.effective_bar_size(effective_edge, base_thickness)
+        });
+        let glass = bar_glass_spec(effective_bg, &look);
+        let mut spec = SurfaceSpec::bar(self.panel_id.clone(), effective_edge, thickness);
+        spec.role = PanelRole::Bar;
+        spec.layer = SurfaceLayer::Bar;
+        spec.keyboard_mode = KeyboardMode::None;
+        spec.initially_visible = self.visible;
+        spec.glass_blur_px = glass.blur_px;
+        spec.glass_opacity_u8 = glass.opacity_u8;
+        spec.placement = SurfacePlacement::Bar {
+            edge: effective_edge,
+            thickness: thickness.max(1.0),
+            floating_margin_x: 10.0,
+            floating_margin_y: 6.0,
+        };
+
+        let logical_size = initial_ctx.logical_size;
+        let scale = initial_ctx.scale;
+        let families = look.families.clone();
+
+        let state = StatusBarState::new(initial_ctx)
+            .with_edge_override(self.edge_overridden.then_some(self.edge))
+            .with_background_override(self.background_overridden.then_some(self.background))
+            .with_notch(self.notch)
+            .with_min_workspaces(self.min_workspaces)
+            .with_right_indicators(self.right_indicators);
+
+        let mut component = RunePanelComponent::new(spec, state, status_bar_view)?
+            .with_interested_slices(&STATUS_BAR_SLICES)
+            .with_on_snapshot(|s, ctx| s.sync_context(ctx))
+            .with_glass_fn(|s, _spec| s.glass_spec())
+            .with_on_show(|s| {
+                s.visible = true;
+                s.ctx.visible = true;
+            })
+            .with_on_hide(|s| {
+                s.visible = false;
+                s.ctx.visible = false;
+            })
+            .with_on_command(|s, action, args, disp| s.handle_command(action, args, disp))
+            .with_on_action_drain(|s, disp| s.drain_actions(disp));
+
+        if logical_size.0.is_finite()
+            && logical_size.0 >= 1.0
+            && logical_size.1.is_finite()
+            && logical_size.1 >= 1.0
+        {
+            component.set_viewport(logical_size, scale);
+        }
+
+        let rt = component.cpu_runtime_mut().runtime_mut();
+        match self.explicit_fonts {
+            Some(fonts) => apply_shell_fonts_to_runtime(rt, &fonts, Some(&families)),
+            None => {
+                let _ = register_shell_fonts_on_runtime(rt, Some(&families));
+            }
+        }
+
+        Ok(component)
+    }
+
+    /// Converts this [`StatusBar`] into a boxed [`PanelDriver`] ready for
+    /// [`kylver_shell_core::ShellHost`].
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
+    pub fn into_driver(
+        self,
+        initial_ctx: SurfaceContext,
+    ) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
+        Ok(Box::new(self.into_rune_component(initial_ctx)?))
+    }
+}
+
+impl ShellComponent for StatusBar {
+    fn spec(&self) -> SurfaceSpec {
+        let look = KylverLook::default();
+        self.build_spec(&look)
+    }
+
+    fn interested_slices(&self) -> &'static [ServiceSlice] {
+        &STATUS_BAR_SLICES
+    }
+
+    fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
+        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let edge = if self.edge_overridden {
+            self.edge
+        } else {
+            ctx.snapshot.config.bar.position
+        };
+        let background = if self.background_overridden {
+            self.background
+        } else {
+            ctx.snapshot.config.bar.background
+        };
+        let mut metrics = BarMetrics::from_look(&look)
+            .with_height_scale(ctx.snapshot.config.bar.bar_height_scale);
+        metrics.corner_radius = look.round(4.0).min(8.0);
+        let params = RenderBarParams {
+            edge,
+            background,
+            metrics,
+            notch: self.notch.as_ref(),
+            min_workspaces: self.min_workspaces,
+            right_indicators: self.right_indicators.as_ref(),
+        };
+        render_status_bar::<ComponentHost>(ctx, &look, &params)
+    }
+
+    fn on_show(&mut self) {
+        self.visible = true;
+    }
+
+    fn on_hide(&mut self) {
+        self.visible = false;
+    }
+
+    fn on_command(
+        &mut self,
+        action: &str,
+        _args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<serde_json::Value, String> {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "show" => {
+                self.visible = true;
+                dispatcher.dispatch(ShellAction::ShowPanel(self.panel_id.clone()));
+                Ok(json!({ "panel_id": self.panel_id, "visible": true }))
+            }
+            "hide" => {
+                self.visible = false;
+                dispatcher.dispatch(ShellAction::HidePanel(self.panel_id.clone()));
+                Ok(json!({ "panel_id": self.panel_id, "visible": false }))
+            }
+            "toggle" => {
+                self.visible = !self.visible;
+                dispatcher.dispatch(ShellAction::TogglePanel(self.panel_id.clone()));
+                Ok(json!({ "panel_id": self.panel_id, "visible": self.visible }))
+            }
+            "cycle-background" => {
+                self.background = cycle_bar_background_mode(self.background);
+                self.background_overridden = true;
+                Ok(json!({
+                    "panel_id": self.panel_id,
+                    "background": self.background,
+                }))
+            }
+            "status" => Ok(json!({
+                "panel_id": self.panel_id,
+                "visible": self.visible,
+                "edge": self.edge,
+                "background": self.background,
+            })),
+            other => Err(format!(
+                "status bar `{}` does not handle command `{other}`",
+                self.panel_id
+            )),
+        }
+    }
+}
+
+/// Creates a per-output status bar [`PanelDriver`] for `output`, resolving any matching hardware
+/// [`NotchSpec`] from `cutouts` and initial theme/config from `initial_snapshot`.
+///
+/// # Errors
+/// Returns [`PanelRuntimeError`] if creating the panel's `memfd` ring fails.
+pub fn status_bar_driver(
+    output: &OutputInfo,
+    _dispatcher: ShellDispatcher,
+    initial_snapshot: Option<Arc<ShellSnapshot>>,
+    cutouts: Option<&DisplayCutouts>,
+) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
+    let snapshot = initial_snapshot.unwrap_or_else(|| Arc::new(ServiceHub::offline().snapshot()));
+    let notch = cutouts.and_then(|c| c.get(&output.connector_name)).cloned();
+    let look = KylverLook::from_tokens(&snapshot.theme.tokens);
+    let edge = snapshot.config.bar.position;
+    let metrics =
+        BarMetrics::from_look(&look).with_height_scale(snapshot.config.bar.bar_height_scale);
+    let thickness = notch.as_ref().map_or_else(
+        || metrics.bar_thickness(edge),
+        |n| n.effective_bar_size(edge, metrics.bar_thickness(edge)),
+    );
+    let logical_size = if edge.is_horizontal() {
+        (output.logical_width.max(1.0), thickness.max(1.0))
+    } else {
+        (thickness.max(1.0), output.logical_height.max(1.0))
+    };
+
+    let panel_id = bar_panel_id(&output.connector_name);
+    let ctx = SurfaceContext::new(
+        panel_id,
+        snapshot,
+        Some(output.clone()),
+        logical_size,
+        output.scale,
+        true,
+    );
+
+    StatusBar::for_output(output)
+        .with_notch(notch)
+        .into_driver(ctx)
+}
+
+/// Builds a [`kylver_shell_core::BarDriverFactory`]-compatible closure wired to `hub` and
+/// `cutouts` for [`kylver_shell_core::ShellHost::with_bar_factory`].
+pub fn status_bar_factory(
+    hub: ServiceHub,
+    cutouts: DisplayCutouts,
+) -> impl Fn(&OutputInfo, ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> + 'static
+{
+    move |output, dispatcher| {
+        let snapshot = Arc::new(hub.snapshot());
+        status_bar_driver(output, dispatcher, Some(snapshot), Some(&cutouts))
+    }
+}
+
+// ============================================================================
+// Shared Generic 5-Zone Status Bar Renderer
+// ============================================================================
+
+struct RenderBarParams<'a> {
+    edge: BarEdge,
+    background: BarBackgroundMode,
+    metrics: BarMetrics,
+    notch: Option<&'a NotchSpec>,
+    min_workspaces: u32,
+    right_indicators: Option<&'a RightIndicatorsHook>,
+}
+
+fn render_status_bar<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    params: &RenderBarParams<'_>,
+) -> El {
+    let floating = ctx.snapshot.config.bar.floating;
+    let bar_cfg = &ctx.snapshot.config.bar;
+
+    let mut center_begin = Vec::new();
+    if params.edge.is_horizontal()
+        && bar_cfg.show_window_title
+        && let Some(chip) = active_window_chip::<S>(ctx, look, params.metrics)
+    {
+        center_begin.push(chip);
+    }
+
+    let mut center = Vec::new();
+    if bar_cfg.show_clock {
+        center.push(clock_chip::<S>(ctx, look, params.edge, params.metrics));
+    }
+
+    let mut right = vec![
+        layout_chip::<S>(ctx, look, params.edge, params.metrics),
+        window_count_pill::<S>(ctx, look, params.edge, params.metrics),
+    ];
+    if let Some(float_badge) = floating_indicator_badge::<S>(ctx, look, params.edge, params.metrics)
+    {
+        right.insert(1, float_badge);
+    }
+    if let Some(hook) = params.right_indicators {
+        right.extend(hook(ctx, look, params.edge, params.metrics));
+    }
+
+    let zones = FiveZoneSlots {
+        left: vec![
+            brand_launcher_button::<S>(ctx, look, params.edge, params.metrics),
+            workspace_strip::<S>(
+                ctx,
+                look,
+                params.edge,
+                params.min_workspaces,
+                params.metrics,
+            ),
+        ],
+        center_begin,
+        center,
+        center_end: Vec::new(),
+        right,
+    };
+
+    let bar_fx = look.effects.for_bar();
+    let shadow_bleed = bar_fx.max_bleed_px();
+    let output_size = ctx.output_size();
+    let bleed_insets = compute_bar_bleed_insets(
+        params.edge,
+        (
+            output_size.0.max(DEFAULT_OUTPUT_WIDTH.min(output_size.0)),
+            output_size.1.max(DEFAULT_OUTPUT_HEIGHT.min(output_size.1)),
+        ),
+        floating.then_some((10.0, 6.0)),
+        shadow_bleed,
+    );
+
+    let options = FiveZoneBarOptions {
+        key: "status-bar-root",
+        edge: params.edge,
+        metrics: params.metrics,
+        background: params.background,
+        floating,
+        center_beside_right: false,
+        notch_floor: None,
+        item_gap: 4.0 * params.metrics.font_scale,
+        effects: Some(bar_fx),
+        shadow_bleed: bleed_insets.inward,
+        shadow_bleed_outer: bleed_insets.outer,
+        shadow_bleed_side: bleed_insets.side,
+        show_border: bar_fx.bar_border,
+    }
+    .with_notch(params.notch);
+
+    compose_five_zone_bar(options, zones, look)
+}
+
+fn brand_launcher_button<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    edge: BarEdge,
+    metrics: BarMetrics,
+) -> El {
+    let launcher_open =
+        ctx.is_popout_owner(DEFAULT_LAUNCHER_PANEL_ID) || ctx.is_popout_owner("launcher");
+
+    crate::bar::chrome::bar_icon_button_el(
+        BarIconButtonSpec {
+            key: "bar-launcher-btn",
+            a11y_label: "Toggle Kylver Start Menu",
+            glyph: BarGlyph::Lucide(IconName::KylverLogo),
+            slot: BarSlotKind::Icon,
+            bar_edge: edge,
+            active: launcher_open,
+            icon_color: Some(look.text_accent),
+            accent_color: Some(look.accent),
+            metrics,
+        },
+        look,
+    )
+    .on_press(|sink: &mut S| {
+        sink.emit_action(ShellAction::ToggleLauncher(None));
+    })
+    .on_layout(|sink: &mut S, rect: [f32; 4]| {
+        sink.record_layout("bar-launcher-btn", rect);
+    })
+}
+
+fn workspace_strip<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    edge: BarEdge,
+    min_workspaces: u32,
+    metrics: BarMetrics,
+) -> El {
+    let kit = &look.kit;
+    let compositor = &ctx.snapshot.compositor;
+    let slots = build_workspace_slots(compositor, min_workspaces);
+    let horizontal = edge.is_horizontal();
+    let thickness = metrics.bar_thickness(edge);
+    let slot_main = 24.0 * metrics.font_scale;
+    let font_ws = TextStyle::new(11.5 * metrics.font_scale, 600.0);
+
+    let mut strip = if horizontal {
+        row()
+            .key("bar-workspaces")
+            .role("tablist")
+            .label("Workspaces")
+            .h(thickness)
+            .gap(2.0)
+            .items_center()
+    } else {
+        col()
+            .key("bar-workspaces")
+            .role("tablist")
+            .label("Workspaces")
+            .w(thickness)
+            .gap(2.0)
+            .items_center()
+    };
+
+    for item in slots {
+        let ws_id = item.id;
+        let active = item.active;
+        let occupied = item.window_count > 0;
+        let key_str = format!("bar-ws-{ws_id}");
+        let key_for_layout = key_str.clone();
+
+        let fill = if active {
+            kit.alpha(look.accent, 0.20)
+        } else if item.urgent {
+            kit.alpha(look.text_warning, 0.16)
+        } else {
+            kit.alpha(look.bg_bar, 0.0)
+        };
+        let ink = if active {
+            look.text_accent
+        } else if item.urgent {
+            look.text_warning
+        } else if occupied {
+            look.text_strong
+        } else {
+            kit.alpha(look.text_muted, 0.72)
+        };
+
+        let content = if active && let Some(layout_icon) = resolve_layout_icon(&item.layout_id) {
+            icon_el(layout_icon, metrics.icon_size, ink)
+        } else {
+            text(ws_id.to_string()).font(font_ws).color(ink)
+        };
+
+        let label = if active {
+            format!(
+                "Workspace {ws_id} ({}) — click to cycle layout",
+                format_layout_label(&item.layout_id)
+            )
+        } else {
+            format!("Workspace {ws_id}")
+        };
+
+        let mut pill = el()
+            .key(key_str)
+            .role("tab")
+            .label(label)
+            .center()
+            .radius(metrics.corner_radius)
+            .fill(fill)
+            .hover_fill(kit.alpha(look.text_strong, 0.08))
+            .press_fill(kit.alpha(look.text_strong, 0.18))
+            .press_scale(0.9)
+            .cursor(Cursor::Pointer)
+            .on_press(move |sink: &mut S| {
+                if active {
+                    sink.emit_action(ShellAction::CycleLayout);
+                } else {
+                    sink.emit_action(ShellAction::SwitchWorkspace(ws_id));
+                }
+            })
+            .on_layout(move |sink: &mut S, rect: [f32; 4]| {
+                sink.record_layout(&key_for_layout, rect);
+            })
+            .child(content);
+
+        pill = if horizontal {
+            pill.w(slot_main).h(thickness)
+        } else {
+            pill.w(thickness).h(slot_main)
+        };
+
+        if active {
+            pill = pill.border_sides(
+                active_indicator_sides(edge, metrics.active_indicator_thickness),
+                look.accent,
+            );
+        } else if occupied {
+            pill = pill.border_sides(
+                active_indicator_sides(edge, 1.5),
+                kit.alpha(look.text_muted, 0.55),
+            );
+        }
+
+        strip = strip.child(pill);
+    }
+
+    strip
+}
+
+fn active_window_chip<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    metrics: BarMetrics,
+) -> Option<El> {
+    let title = focused_window_title(&ctx.snapshot.compositor)?;
+    let font_title = TextStyle::new(11.0 * metrics.font_scale, 400.0);
+
+    Some(
+        row()
+            .key("bar-active-window")
+            .h(metrics.size_horizontal)
+            .max_w(240.0 * metrics.font_scale)
+            .px(6.0 * metrics.font_scale)
+            .items_center()
+            .on_layout(|sink: &mut S, rect: [f32; 4]| {
+                sink.record_layout("bar-active-window", rect);
+            })
+            .child(
+                text(title)
+                    .font(font_title)
+                    .color(look.text_muted)
+                    .truncate(),
+            ),
+    )
+}
+
+fn clock_chip<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    edge: BarEdge,
+    metrics: BarMetrics,
+) -> El {
+    let kit = &look.kit;
+    let clock = &ctx.snapshot.clock;
+    let active = ctx.is_popout_owner("clock");
+    let font_date = TextStyle::new(11.0 * metrics.font_scale, 400.0);
+    let font_time = TextStyle::new(11.5 * metrics.font_scale, 600.0);
+
+    let mut chip = if edge.is_horizontal() {
+        row()
+            .key("bar-clock")
+            .role("status")
+            .label(format!("{} {}", clock.date_short, clock.time_seconds))
+            .h(metrics.size_horizontal)
+            .px(8.0 * metrics.font_scale)
+            .gap(6.0 * metrics.font_scale)
+            .items_center()
+            .radius(metrics.corner_radius)
+            .hover_fill(kit.alpha(look.text_strong, 0.08))
+            .press_fill(kit.alpha(look.text_strong, 0.18))
+            .on_layout(|sink: &mut S, rect: [f32; 4]| {
+                sink.record_layout("bar-clock", rect);
+            })
+            .child(
+                text(&clock.date_short)
+                    .font(font_date)
+                    .color(look.text_muted),
+            )
+            .child(
+                text(&clock.time_seconds)
+                    .font(font_time)
+                    .color(look.text_strong),
+            )
+    } else {
+        let mut parts = clock.time_short.split(':');
+        let hh = parts.next().unwrap_or(&clock.time_short);
+        let mm = parts.next().unwrap_or("");
+        col()
+            .key("bar-clock")
+            .role("status")
+            .label(format!("{} {}", clock.date_short, clock.time_short))
+            .w(metrics.size_vertical)
+            .py(4.0 * metrics.font_scale)
+            .gap(1.0)
+            .items_center()
+            .radius(metrics.corner_radius)
+            .hover_fill(kit.alpha(look.text_strong, 0.08))
+            .on_layout(|sink: &mut S, rect: [f32; 4]| {
+                sink.record_layout("bar-clock", rect);
+            })
+            .child(text(hh).font(font_time).color(look.text_strong))
+            .child(text(mm).font(font_date).color(look.text_muted))
+    };
+
+    if active {
+        chip = chip.border_sides(
+            active_indicator_sides(edge, metrics.active_indicator_thickness),
+            look.accent,
+        );
+    }
+
+    chip
+}
+
+fn layout_chip<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    edge: BarEdge,
+    metrics: BarMetrics,
+) -> El {
+    let kit = &look.kit;
+    let raw_layout = ctx.snapshot.compositor.active_layout();
+    let label_text = format_layout_label(raw_layout);
+    let layout_icon = resolve_layout_icon(raw_layout).unwrap_or(IconName::LayoutMaster);
+    let font_label = TextStyle::new(11.0 * metrics.font_scale, 500.0);
+
+    let chip = if edge.is_horizontal() {
+        row()
+            .key("bar-layout-chip")
+            .role("button")
+            .label(format!("Active layout: {label_text} — click to cycle"))
+            .h((metrics.size_horizontal - 6.0).max(18.0))
+            .px(7.0 * metrics.font_scale)
+            .gap(5.0 * metrics.font_scale)
+            .items_center()
+            .radius(metrics.corner_radius)
+            .fill(kit.alpha(look.bg_elevated, 0.78))
+            .hover_fill(kit.alpha(look.text_strong, 0.10))
+            .press_fill(kit.alpha(look.text_strong, 0.20))
+            .press_scale(0.95)
+            .cursor(Cursor::Pointer)
+            .child(icon_el(
+                layout_icon,
+                12.5 * metrics.font_scale,
+                look.text_accent,
+            ))
+            .child(text(label_text).font(font_label).color(look.text_strong))
+    } else {
+        el().key("bar-layout-chip")
+            .role("button")
+            .label(format!("Active layout: {label_text} — click to cycle"))
+            .w(metrics.size_vertical)
+            .h(metrics.status_slot)
+            .center()
+            .radius(metrics.corner_radius)
+            .hover_fill(kit.alpha(look.text_strong, 0.10))
+            .press_fill(kit.alpha(look.text_strong, 0.20))
+            .press_scale(0.92)
+            .cursor(Cursor::Pointer)
+            .child(icon_el(layout_icon, metrics.icon_size, look.text_accent))
+    };
+
+    chip.on_press(|sink: &mut S| {
+        sink.emit_action(ShellAction::CycleLayout);
+    })
+    .on_layout(|sink: &mut S, rect: [f32; 4]| {
+        sink.record_layout("bar-layout-chip", rect);
+    })
+}
+
+fn floating_indicator_badge<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    edge: BarEdge,
+    metrics: BarMetrics,
+) -> Option<El> {
+    let focused = ctx.snapshot.compositor.focused_window()?;
+    if !focused.floating {
+        return None;
+    }
+    let win_id = focused.id;
+    let kit = &look.kit;
+    let font_badge = TextStyle::new(10.5 * metrics.font_scale, 600.0);
+
+    let badge = if edge.is_horizontal() {
+        row()
+            .key("bar-floating-indicator")
+            .role("button")
+            .label("Focused window is floating — click to tile")
+            .h((metrics.size_horizontal - 6.0).max(18.0))
+            .px(6.0 * metrics.font_scale)
+            .gap(4.0 * metrics.font_scale)
+            .items_center()
+            .radius(metrics.corner_radius)
+            .fill(kit.alpha(look.text_warning, 0.18))
+            .hover_fill(kit.alpha(look.text_warning, 0.28))
+            .press_fill(kit.alpha(look.text_warning, 0.36))
+            .cursor(Cursor::Pointer)
+            .child(icon_el(
+                IconName::LayoutFloating,
+                12.0 * metrics.font_scale,
+                look.text_warning,
+            ))
+            .child(text("FLT").font(font_badge).color(look.text_warning))
+    } else {
+        el().key("bar-floating-indicator")
+            .role("button")
+            .label("Focused window is floating — click to tile")
+            .w(metrics.size_vertical)
+            .h(metrics.status_slot)
+            .center()
+            .radius(metrics.corner_radius)
+            .fill(kit.alpha(look.text_warning, 0.18))
+            .cursor(Cursor::Pointer)
+            .child(icon_el(
+                IconName::LayoutFloating,
+                12.5 * metrics.font_scale,
+                look.text_warning,
+            ))
+    };
+
+    Some(
+        badge
+            .on_press(move |sink: &mut S| {
+                sink.emit_action(ShellAction::ToggleFloat(win_id));
+            })
+            .on_layout(|sink: &mut S, rect: [f32; 4]| {
+                sink.record_layout("bar-floating-indicator", rect);
+            }),
+    )
+}
+
+fn window_count_pill<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    edge: BarEdge,
+    metrics: BarMetrics,
+) -> El {
+    let kit = &look.kit;
+    let count = active_workspace_window_count(&ctx.snapshot.compositor);
+    let font_count = TextStyle::new(11.0 * metrics.font_scale, 500.0);
+    let count_label = match count {
+        0 => "0".to_owned(),
+        1 => "1 win".to_owned(),
+        n => format!("{n} wins"),
+    };
+
+    if edge.is_horizontal() {
+        row()
+            .key("bar-window-count")
+            .role("status")
+            .label(format!("{count} windows on active workspace"))
+            .h((metrics.size_horizontal - 6.0).max(18.0))
+            .px(7.0 * metrics.font_scale)
+            .gap(4.0 * metrics.font_scale)
+            .items_center()
+            .radius(metrics.corner_radius)
+            .fill(kit.alpha(look.bg_elevated, 0.65))
+            .on_layout(|sink: &mut S, rect: [f32; 4]| {
+                sink.record_layout("bar-window-count", rect);
+            })
+            .child(icon_el(
+                IconName::AppWindow,
+                12.0 * metrics.font_scale,
+                look.text_muted,
+            ))
+            .child(text(count_label).font(font_count).color(look.text_muted))
+    } else {
+        col()
+            .key("bar-window-count")
+            .role("status")
+            .label(format!("{count} windows on active workspace"))
+            .w(metrics.size_vertical)
+            .py(3.0 * metrics.font_scale)
+            .gap(2.0)
+            .items_center()
+            .on_layout(|sink: &mut S, rect: [f32; 4]| {
+                sink.record_layout("bar-window-count", rect);
+            })
+            .child(icon_el(
+                IconName::AppWindow,
+                12.0 * metrics.font_scale,
+                look.text_muted,
+            ))
+            .child(
+                text(count.to_string())
+                    .font(font_count)
+                    .color(look.text_muted),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use kylver_protocol::ipc::{
+        CompositorSnapshot, OutputSummary, WindowSummary, WorkspaceSnapshot,
+    };
+    use kylver_protocol::shm_ring::ShmRingReader;
+    use kylver_services::ServiceHub;
+    use rune::{FontSmoothing, PointerButton};
+
+    use super::*;
+
+    fn demo_snapshot(
+        active_ws: u32,
+        floating: bool,
+        background: BarBackgroundMode,
+    ) -> Arc<ShellSnapshot> {
+        let hub = ServiceHub::offline();
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            wayland_display: "wayland-test".to_owned(),
+            active_workspace: active_ws,
+            active_layout: "dwindle".to_owned(),
+            available_layouts: vec![
+                "master".to_owned(),
+                "dwindle".to_owned(),
+                "scroll".to_owned(),
+                "floating".to_owned(),
+            ],
+            focused_window_id: Some(77),
+            shell_connected: true,
+            theme_name: "kylver-dark".to_owned(),
+            roundness_percent: 100,
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    name: "1".to_owned(),
+                    layout_id: "dwindle".to_owned(),
+                    window_count: 2,
+                    active: active_ws == 1,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 3,
+                    name: "3".to_owned(),
+                    layout_id: "scroll".to_owned(),
+                    window_count: 1,
+                    active: active_ws == 3,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 7,
+                    name: "7".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 1,
+                    active: active_ws == 7,
+                    urgent: false,
+                },
+            ],
+            windows: vec![
+                WindowSummary {
+                    id: 77,
+                    app_id: "foot".to_owned(),
+                    title: "cargo test --workspace — ~/dev/kylver-de".to_owned(),
+                    workspace_id: active_ws,
+                    focused: true,
+                    floating,
+                    fullscreen: false,
+                },
+                WindowSummary {
+                    id: 78,
+                    app_id: "firefox".to_owned(),
+                    title: "Documentation".to_owned(),
+                    workspace_id: 1,
+                    focused: false,
+                    floating: false,
+                    fullscreen: false,
+                },
+            ],
+            outputs: vec![OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 1440,
+                height: 900,
+                refresh_mhz: 60_000,
+                scale_120: 120,
+                focused: true,
+            }],
+            panels: Vec::new(),
+        });
+        let mut snap = hub.snapshot();
+        snap.config.bar.background = background;
+        Arc::new(snap)
+    }
+
+    fn make_test_bar(
+        active_ws: u32,
+        floating: bool,
+        background: BarBackgroundMode,
+    ) -> RunePanelComponent<StatusBarState> {
+        let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+        let snap = demo_snapshot(active_ws, floating, background);
+        let ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            snap,
+            Some(output.clone()),
+            (1440.0, 30.0),
+            1.0,
+            true,
+        );
+        StatusBar::for_output(&output)
+            .with_shell_fonts(embedded_shell_fonts())
+            .into_rune_component(ctx)
+            .expect("create status bar rune component")
+    }
+
+    fn click_rect_center(
+        component: &mut RunePanelComponent<StatusBarState>,
+        key: &str,
+        dispatcher: &ShellDispatcher,
+    ) {
+        let rect = component
+            .cpu_runtime()
+            .runtime()
+            .state
+            .layout_rect(key)
+            .unwrap_or_else(|| panic!("expected layout rect for `{key}`"));
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        component.on_pointer_move(cx, cy);
+        component.on_pointer_button(cx, cy, PointerButton::Primary, true);
+        component.on_pointer_button(cx, cy, PointerButton::Primary, false);
+        let _ = component
+            .step_frame(1.0 / 60.0, dispatcher)
+            .expect("step after click");
+    }
+
+    #[test]
+    fn workspace_slots_include_minimum_five_plus_higher_occupied_workspace() {
+        let snap = demo_snapshot(1, false, BarBackgroundMode::Opaque);
+        let slots = build_workspace_slots(&snap.compositor, DEFAULT_MIN_WORKSPACES);
+        let ids: Vec<u32> = slots.iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 7]);
+        assert!(slots[0].active);
+        assert_eq!(slots[0].layout_id, "dwindle");
+        assert_eq!(slots[0].window_count, 2);
+        assert!(!slots[2].active);
+        assert_eq!(slots[2].window_count, 1);
+        assert_eq!(slots[5].id, 7);
+        assert_eq!(slots[5].window_count, 1);
+    }
+
+    #[test]
+    fn clicking_workspace_pills_and_brand_button_dispatches_expected_actions() {
+        let mut bar = make_test_bar(1, true, BarBackgroundMode::Opaque);
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        // Two initial steps lay out elements and deliver `on_layout` rects into StatusBarState.
+        let _ = bar.step_frame(0.0, &dispatcher).expect("frame 1");
+        bar.cpu_runtime_mut().mark_dirty();
+        let _ = bar.step_frame(1.0 / 60.0, &dispatcher).expect("frame 2");
+
+        // 1. Clicking inactive workspace pill 3 queues ShellAction::SwitchWorkspace(3).
+        click_rect_center(&mut bar, "bar-ws-3", &dispatcher);
+        assert_eq!(
+            rx.try_recv().expect("ws-3 click action"),
+            ShellAction::SwitchWorkspace(3)
+        );
+
+        // 2. Clicking already-active workspace pill 1 queues ShellAction::CycleLayout.
+        click_rect_center(&mut bar, "bar-ws-1", &dispatcher);
+        assert_eq!(
+            rx.try_recv().expect("active ws-1 click action"),
+            ShellAction::CycleLayout
+        );
+
+        // 3. Clicking Kylver brand/launcher badge queues ShellAction::ToggleLauncher(None).
+        click_rect_center(&mut bar, "bar-launcher-btn", &dispatcher);
+        assert_eq!(
+            rx.try_recv().expect("launcher click action"),
+            ShellAction::ToggleLauncher(None)
+        );
+
+        // 4. Clicking right-zone layout chip also queues ShellAction::CycleLayout.
+        click_rect_center(&mut bar, "bar-layout-chip", &dispatcher);
+        assert_eq!(
+            rx.try_recv().expect("layout chip click action"),
+            ShellAction::CycleLayout
+        );
+
+        // 5. Clicking floating indicator badge queues ShellAction::ToggleFloat(77).
+        click_rect_center(&mut bar, "bar-floating-indicator", &dispatcher);
+        assert_eq!(
+            rx.try_recv().expect("floating badge click action"),
+            ShellAction::ToggleFloat(77)
+        );
+    }
+
+    #[test]
+    fn cpu_panel_runtime_steps_full_status_bar_into_shm_ring_without_gpu() {
+        let mut bar = make_test_bar(1, false, BarBackgroundMode::Glassy);
+        let dispatcher = ShellDispatcher::noop();
+
+        assert_eq!(bar.spec().panel_id, "bar:DP-1");
+        assert_eq!(bar.spec().role, PanelRole::Bar);
+        assert_eq!(bar.spec().layer, SurfaceLayer::Bar);
+        assert_eq!(bar.spec().keyboard_mode, KeyboardMode::None);
+        assert_eq!(bar.spec().exclusive_zone, Some((BarEdge::Top, 30)));
+        assert_eq!(bar.interested_slices(), &STATUS_BAR_SLICES);
+        assert_eq!(bar.cpu_runtime().font_smoothing(), FontSmoothing::Off);
+
+        let meta = bar
+            .step_frame(0.0, &dispatcher)
+            .expect("step status bar frame")
+            .expect("initial status bar frame must commit");
+        assert!(meta.instance_count > 0, "expected non-empty Rune instances");
+        assert!(
+            meta.atlas_dirty_y_end > meta.atlas_dirty_y_start,
+            "expected non-empty R8 glyph atlas rows"
+        );
+        assert!(
+            meta.glass.blur_px > 0,
+            "Glassy bar must emit non-zero PanelGlassSpec blur_px"
+        );
+        assert!(meta.glass.opacity_u8 > 0 && meta.glass.opacity_u8 < u8::MAX);
+
+        // Verify ShmRingReader reads back valid instances and non-zero R8 glyph atlas coverage.
+        let fd = bar
+            .cpu_runtime()
+            .try_clone_ring_fd()
+            .expect("clone ring fd");
+        let reader =
+            ShmRingReader::from_fd(fd, bar.ring_byte_size() as usize).expect("open ring reader");
+        reader
+            .layout()
+            .validate_commit(&meta)
+            .expect("valid commit metadata");
+
+        let mut instances = Vec::new();
+        reader
+            .read_slot_instances(meta.slot_idx as usize, meta.instance_count, &mut instances)
+            .expect("read instances");
+        assert!(!instances.is_empty());
+
+        let mut atlas_rows = Vec::new();
+        reader
+            .read_slot_atlas_rows(
+                meta.slot_idx as usize,
+                meta.atlas_dirty_y_start,
+                meta.atlas_dirty_y_end,
+                &mut atlas_rows,
+            )
+            .expect("read R8 atlas rows");
+        assert!(
+            atlas_rows.iter().any(|&px| px > 0),
+            "expected non-zero R8 glyph coverage in ShmRing"
+        );
+
+        // Settle any pending animation frames and verify idle suppression returns None.
+        let mut steps = 0;
+        while bar.needs_frame() && steps < 60 {
+            let _ = bar.step_frame(1.0 / 60.0, &dispatcher).expect("settle");
+            steps += 1;
+        }
+        assert!(
+            bar.step_frame(1.0 / 60.0, &dispatcher)
+                .expect("idle step")
+                .is_none(),
+            "settled status bar must emit None when idle"
+        );
+    }
+
+    #[test]
+    fn bar_commands_show_hide_and_toggle_dispatch_and_update_visibility() {
+        let mut bar = make_test_bar(1, false, BarBackgroundMode::Opaque);
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        let hide = bar
+            .on_command("hide", &[], &dispatcher)
+            .expect("hide command succeeds");
+        assert_eq!(hide["visible"], false);
+        assert_eq!(
+            rx.try_recv().expect("hide action"),
+            ShellAction::HidePanel("bar:DP-1".to_owned())
+        );
+
+        let show = bar
+            .on_command("show", &[], &dispatcher)
+            .expect("show command succeeds");
+        assert_eq!(show["visible"], true);
+        assert_eq!(
+            rx.try_recv().expect("show action"),
+            ShellAction::ShowPanel("bar:DP-1".to_owned())
+        );
+
+        let toggle = bar
+            .on_command("toggle", &[], &dispatcher)
+            .expect("toggle command succeeds");
+        assert_eq!(toggle["visible"], false);
+        assert_eq!(
+            rx.try_recv().expect("toggle action"),
+            ShellAction::TogglePanel("bar:DP-1".to_owned())
+        );
+
+        assert!(bar.on_command("unsupported", &[], &dispatcher).is_err());
+    }
+
+    #[test]
+    fn shell_component_trait_impl_supports_vertical_and_right_indicator_hook() {
+        let output = OutputInfo::new(2, "HDMI-A-1", 1920.0, 1080.0, 1.0, 60_000);
+        let hook: RightIndicatorsHook = Arc::new(|_ctx, look, _edge, _metrics| {
+            vec![
+                el().key("slice2-indicator")
+                    .w(16.0)
+                    .h(16.0)
+                    .fill(look.accent),
+            ]
+        });
+        let bar = StatusBar::for_output(&output)
+            .with_edge(BarEdge::Left)
+            .with_background(BarBackgroundMode::Glassy)
+            .with_right_indicators(hook);
+
+        let spec = bar.spec();
+        assert_eq!(spec.panel_id, "bar:HDMI-A-1");
+        assert_eq!(spec.role, PanelRole::Bar);
+        assert_eq!(spec.layer, SurfaceLayer::Bar);
+        assert_eq!(spec.keyboard_mode, KeyboardMode::None);
+        assert_eq!(spec.exclusive_zone, Some((BarEdge::Left, 32)));
+        assert!(spec.glass_blur_px > 0);
+        assert_eq!(bar.interested_slices(), &STATUS_BAR_SLICES);
+
+        let snap = demo_snapshot(3, false, BarBackgroundMode::Glassy);
+        let ctx = SurfaceContext::new(
+            spec.panel_id.clone(),
+            snap,
+            Some(output),
+            (32.0, 1080.0),
+            1.0,
+            true,
+        );
+        let dispatcher = ShellDispatcher::noop();
+        let mut driver =
+            kylver_shell_core::ComponentPanelDriver::new(Box::new(bar), ctx, dispatcher.clone())
+                .expect("mount StatusBar as ComponentPanelDriver");
+
+        let meta = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step vertical bar")
+            .expect("initial vertical frame");
+        assert!(meta.instance_count > 0);
+        assert!(meta.atlas_dirty_y_end > meta.atlas_dirty_y_start);
+    }
+
+    #[test]
+    fn notched_status_bar_raises_exclusive_zone_and_shifts_clock_clear_of_cutout() {
+        let output = OutputInfo::new(1, "eDP-1", 1440.0, 900.0, 1.0, 60_000);
+        let notch = NotchSpec {
+            connector: "eDP-1".to_owned(),
+            height: 37.0,
+            width: 200.0,
+            edge: BarEdge::Top,
+            notch_floor: None,
+        };
+        let snap = demo_snapshot(1, false, BarBackgroundMode::Opaque);
+        let ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            snap,
+            Some(output.clone()),
+            (1440.0, 37.0),
+            1.0,
+            true,
+        );
+        let mut bar = StatusBar::for_output(&output)
+            .with_notch(Some(notch))
+            .with_shell_fonts(embedded_shell_fonts())
+            .into_rune_component(ctx)
+            .expect("create notched bar");
+
+        assert_eq!(bar.spec().exclusive_zone, Some((BarEdge::Top, 37)));
+        let dispatcher = ShellDispatcher::noop();
+        let _ = bar.step_frame(0.0, &dispatcher).expect("frame 1");
+        bar.cpu_runtime_mut().mark_dirty();
+        let _ = bar.step_frame(1.0 / 60.0, &dispatcher).expect("frame 2");
+
+        let clock_rect = bar
+            .cpu_runtime()
+            .runtime()
+            .state
+            .layout_rect("bar-clock")
+            .expect("clock laid out");
+        // Centered 200px notch occupies [620.0, 820.0]; shifted clock must clear x >= 820.0.
+        assert!(
+            clock_rect.x >= 820.0,
+            "expected shifted clock {:?} to clear centered notch [620, 820]",
+            clock_rect
+        );
+    }
+
+    #[test]
+    fn context_update_switches_glass_spec_theme_scale_and_active_workspace_behavior() {
+        let mut bar = make_test_bar(1, false, BarBackgroundMode::Opaque);
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        assert_eq!(bar.glass_spec().blur_px, 0);
+        assert_eq!(bar.glass_spec().opacity_u8, u8::MAX);
+
+        // Push updated context with active workspace 3, Glassy background, and Tokyo Night theme.
+        let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+        let mut next_snap = (*demo_snapshot(3, false, BarBackgroundMode::Glassy)).clone();
+        next_snap.theme.tokens = kylver_tokens::tokyo_night();
+        next_snap.theme.tokens.typography.base_size = 15.0;
+        next_snap.theme.revision += 1;
+        let next_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(next_snap),
+            Some(output),
+            (1440.0, 38.0),
+            1.0,
+            true,
+        );
+
+        bar.on_context(&next_ctx);
+        assert!(
+            bar.glass_spec().blur_px > 0,
+            "glass_spec must update dynamically to Glassy"
+        );
+        assert_eq!(bar.cpu_runtime().runtime().state.look.name, "tokyo-night");
+        assert!(
+            (bar.cpu_runtime()
+                .runtime()
+                .state
+                .effective_metrics()
+                .font_scale
+                - 1.25)
+                .abs()
+                < 1e-5
+        );
+
+        let _ = bar.step_frame(0.0, &dispatcher).expect("frame 1");
+        bar.cpu_runtime_mut().mark_dirty();
+        let _ = bar.step_frame(1.0 / 60.0, &dispatcher).expect("frame 2");
+
+        // Workspace 3 is now active, so clicking it cycles layout; workspace 1 switches to 1.
+        click_rect_center(&mut bar, "bar-ws-3", &dispatcher);
+        assert_eq!(
+            rx.try_recv().expect("active ws-3 action"),
+            ShellAction::CycleLayout
+        );
+        click_rect_center(&mut bar, "bar-ws-1", &dispatcher);
+        assert_eq!(
+            rx.try_recv().expect("inactive ws-1 action"),
+            ShellAction::SwitchWorkspace(1)
+        );
+    }
+
+    #[test]
+    fn status_bar_factory_integrates_with_shell_host_builder() {
+        let hub = ServiceHub::offline();
+        let cutouts = DisplayCutouts::empty();
+        let _host = kylver_shell_core::ShellHost::new(hub.clone())
+            .with_bar_factory(status_bar_factory(hub, cutouts));
+    }
+}
