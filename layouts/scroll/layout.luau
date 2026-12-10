@@ -466,17 +466,55 @@ local function parse_column_display(raw: any): ColumnDisplay
 	return "tiled"
 end
 
-local function read_config(ctx: LayoutContext, state: ScrollWorkspaceState?): ScrollConfig
-	local d = ctx.defaults or {}
-	local default_w = parse_column_width_token(d.default_column_width)
+type CachedConfigEntry = {
+	defaults_ref: { [string]: any },
+	defaults_frozen: boolean,
+	raw_default_column_width: any,
+	raw_preset_column_widths: any,
+	raw_preset_window_heights: any,
+	raw_default_column_display: any,
+	raw_center_focused_column: any,
+	raw_always_center_single_column: any,
+	raw_focus_follows_mouse_max_scroll: any,
+	raw_strut_left: any,
+	raw_strut_right: any,
+	raw_strut_top: any,
+	raw_strut_bottom: any,
+	raw_tab_indicator_position: any,
+	raw_tab_indicator_place_within_column: any,
+	raw_tab_indicator_hide_when_single: any,
+	raw_focus_window_or_workspace_edge: any,
+	base: ScrollConfig,
+	override_configs: { [CenterMode]: ScrollConfig },
+}
+
+local EMPTY_DEFAULTS: { [string]: any } = {}
+table.freeze(EMPTY_DEFAULTS)
+local cached_config_entry: CachedConfigEntry? = nil
+
+local function defaults_match_cache(d: { [string]: any }, cached: CachedConfigEntry): boolean
+	return d.default_column_width == cached.raw_default_column_width
+		and d.preset_column_widths == cached.raw_preset_column_widths
+		and d.preset_window_heights == cached.raw_preset_window_heights
+		and d.default_column_display == cached.raw_default_column_display
+		and d.center_focused_column == cached.raw_center_focused_column
+		and d.always_center_single_column == cached.raw_always_center_single_column
+		and d.focus_follows_mouse_max_scroll == cached.raw_focus_follows_mouse_max_scroll
+		and d.strut_left == cached.raw_strut_left
+		and d.strut_right == cached.raw_strut_right
+		and d.strut_top == cached.raw_strut_top
+		and d.strut_bottom == cached.raw_strut_bottom
+		and d.tab_indicator_position == cached.raw_tab_indicator_position
+		and d.tab_indicator_place_within_column == cached.raw_tab_indicator_place_within_column
+		and d.tab_indicator_hide_when_single == cached.raw_tab_indicator_hide_when_single
+		and d.focus_window_or_workspace_edge == cached.raw_focus_window_or_workspace_edge
+end
+
+local function parse_base_config(d: { [string]: any }): ScrollConfig
+	local default_w: ColumnWidth = parse_column_width_token(d.default_column_width)
 		or { kind = "proportion", value = 0.5 }
 
-	local center_mode: CenterMode = "never"
-	if state ~= nil and state.center_focused_column_override ~= nil then
-		center_mode = state.center_focused_column_override
-	else
-		center_mode = parse_center_mode(d.center_focused_column) or "never"
-	end
+	local center_mode: CenterMode = parse_center_mode(d.center_focused_column) or "never"
 
 	local always_center_single = true
 	if type(d.always_center_single_column) == "boolean" then
@@ -508,10 +546,15 @@ local function read_config(ctx: LayoutContext, state: ScrollWorkspaceState?): Sc
 		focus_edge = d.focus_window_or_workspace_edge
 	end
 
-	return {
+	local preset_widths: { ColumnWidth } = parse_preset_column_widths(d.preset_column_widths)
+	table.freeze(preset_widths)
+	local preset_heights: { WindowHeight } = parse_preset_window_heights(d.preset_window_heights)
+	table.freeze(preset_heights)
+
+	local base: ScrollConfig = {
 		default_column_width = default_w,
-		preset_column_widths = parse_preset_column_widths(d.preset_column_widths),
-		preset_window_heights = parse_preset_window_heights(d.preset_window_heights),
+		preset_column_widths = preset_widths,
+		preset_window_heights = preset_heights,
 		default_column_display = parse_column_display(d.default_column_display),
 		center_focused_column = center_mode,
 		always_center_single_column = always_center_single,
@@ -525,6 +568,89 @@ local function read_config(ctx: LayoutContext, state: ScrollWorkspaceState?): Sc
 		tab_indicator_hide_when_single = hide_single,
 		focus_window_or_workspace_edge = focus_edge,
 	}
+	table.freeze(base)
+	return base
+end
+
+local function with_center_mode(base: ScrollConfig, mode: CenterMode): ScrollConfig
+	local copy: ScrollConfig = {
+		default_column_width = base.default_column_width,
+		preset_column_widths = base.preset_column_widths,
+		preset_window_heights = base.preset_window_heights,
+		default_column_display = base.default_column_display,
+		center_focused_column = mode,
+		always_center_single_column = base.always_center_single_column,
+		focus_follows_mouse_max_scroll = base.focus_follows_mouse_max_scroll,
+		strut_left = base.strut_left,
+		strut_right = base.strut_right,
+		strut_top = base.strut_top,
+		strut_bottom = base.strut_bottom,
+		tab_indicator_position = base.tab_indicator_position,
+		tab_indicator_place_within_column = base.tab_indicator_place_within_column,
+		tab_indicator_hide_when_single = base.tab_indicator_hide_when_single,
+		focus_window_or_workspace_edge = base.focus_window_or_workspace_edge,
+	}
+	table.freeze(copy)
+	return copy
+end
+
+local function get_cached_config_entry(d: { [string]: any }): CachedConfigEntry
+	local cached = cached_config_entry
+	if cached ~= nil then
+		if d == cached.defaults_ref and cached.defaults_frozen then
+			return cached
+		end
+		if defaults_match_cache(d, cached) then
+			cached.defaults_ref = d
+			cached.defaults_frozen = table.isfrozen(d)
+			return cached
+		end
+	end
+
+	local entry: CachedConfigEntry = {
+		defaults_ref = d,
+		defaults_frozen = table.isfrozen(d),
+		raw_default_column_width = d.default_column_width,
+		raw_preset_column_widths = d.preset_column_widths,
+		raw_preset_window_heights = d.preset_window_heights,
+		raw_default_column_display = d.default_column_display,
+		raw_center_focused_column = d.center_focused_column,
+		raw_always_center_single_column = d.always_center_single_column,
+		raw_focus_follows_mouse_max_scroll = d.focus_follows_mouse_max_scroll,
+		raw_strut_left = d.strut_left,
+		raw_strut_right = d.strut_right,
+		raw_strut_top = d.strut_top,
+		raw_strut_bottom = d.strut_bottom,
+		raw_tab_indicator_position = d.tab_indicator_position,
+		raw_tab_indicator_place_within_column = d.tab_indicator_place_within_column,
+		raw_tab_indicator_hide_when_single = d.tab_indicator_hide_when_single,
+		raw_focus_window_or_workspace_edge = d.focus_window_or_workspace_edge,
+		base = parse_base_config(d),
+		override_configs = {},
+	}
+	cached_config_entry = entry
+	return entry
+end
+
+local function read_config(ctx: LayoutContext, state: ScrollWorkspaceState?): ScrollConfig
+	local d = ctx.defaults or EMPTY_DEFAULTS
+	local entry = get_cached_config_entry(d)
+	local base = entry.base
+
+	if state ~= nil then
+		local override = state.center_focused_column_override
+		if override ~= nil and override ~= base.center_focused_column then
+			local overridden = entry.override_configs[override]
+			if overridden == nil then
+				local created = with_center_mode(base, override)
+				entry.override_configs[override] = created
+				return created
+			end
+			return overridden
+		end
+	end
+
+	return base
 end
 
 local function compute_viewport(ctx: LayoutContext, cfg: ScrollConfig): Viewport

@@ -1347,3 +1347,278 @@ fn many_columns_keep_unfocused_z_index_strictly_below_focused_and_maximized() {
         assert!(pose(&state, id).z_index < 40);
     }
 }
+
+#[test]
+fn center_focused_column_override_does_not_bleed_across_workspaces() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    // viewport_w = 1896, inner = 10, col_w = 943, base center_focused_column = "never".
+    let vp_center = 12.0 + 1896.0 * 0.5;
+
+    // Workspace 1: 3 columns, override center_focused_column to "always".
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    add_win(&mut state, &mut reg, 3);
+
+    let mut always_args = BTreeMap::new();
+    always_args.insert("mode".to_owned(), LayoutValue::String("always".to_owned()));
+    cmd(
+        &mut state,
+        &mut reg,
+        "set_center_focused_column",
+        always_args,
+    );
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let ws1_c1_center = pose(&state, 1).rect.x + pose(&state, 1).rect.width * 0.5;
+    assert!(
+        (ws1_c1_center - vp_center).abs() <= 1.0,
+        "workspace 1 with `always` override must center column 1: c1_center={ws1_c1_center}, vp_center={vp_center}"
+    );
+
+    // Workspace 2: NO override -> MUST continue using base `"never"` (cached base untouched!).
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    add_win(&mut state, &mut reg, 10);
+    add_win(&mut state, &mut reg, 11);
+    add_win(&mut state, &mut reg, 12);
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(10) },
+        Some(&mut reg),
+    );
+    assert_eq!(
+        pose(&state, 10).rect.x,
+        12.0,
+        "workspace 2 must stay flush left under base `never` mode (no bleed from workspace 1)"
+    );
+    // Focusing column 2 (already visible) keeps camera_x = 0 under `"never"`.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(11) },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 10).rect.x, 12.0);
+    assert_eq!(pose(&state, 11).rect.x, 12.0 + 943.0 + 10.0);
+
+    // Switch back to workspace 1: its `"always"` override must still be intact.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    let ws1_c2_center = pose(&state, 2).rect.x + pose(&state, 2).rect.width * 0.5;
+    assert!(
+        (ws1_c2_center - vp_center).abs() <= 1.0,
+        "workspace 1 must retain its `always` override after visiting workspace 2"
+    );
+
+    // Switch back to workspace 2 once more to verify base `"never"` still holds.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(10) },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 10).rect.x, 12.0);
+}
+
+#[test]
+fn config_cache_invalidates_when_defaults_change() {
+    // Part A: End-to-end custom manifest defaults + live reload with updated defaults.
+    let tmp = tempfile::tempdir().expect("create temp plugin root");
+    let plugin_dir = tmp.path().join("scroll");
+    std::fs::create_dir_all(&plugin_dir).expect("create scroll override dir");
+    std::fs::copy(
+        layouts_dir().join("scroll/layout.luau"),
+        plugin_dir.join("layout.luau"),
+    )
+    .expect("copy layout.luau");
+    let manifest_path = plugin_dir.join("manifest.toml");
+    std::fs::write(
+        &manifest_path,
+        r#"
+id = "kylver.scroll"
+name = "Scroll"
+version = "0.2.0"
+kind = "layout"
+entry = "layout.luau"
+
+[defaults]
+default_column_width = "600px"
+preset_column_widths = "500px,700px"
+always_center_single_column = false
+"#,
+    )
+    .expect("write initial manifest");
+
+    let mut reg = LayoutPluginRegistry::discover(
+        vec![tmp.path().to_path_buf()],
+        Some(DEFAULT_SCROLL_LAYOUT_ID),
+    );
+    assert!(reg.is_plugin_loaded());
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_SCROLL_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        },
+        Some(&mut reg),
+    );
+
+    add_win(&mut state, &mut reg, 1);
+    assert_eq!(pose(&state, 1).rect.width, 600.0);
+    cmd0(&mut state, &mut reg, "switch_preset_column_width");
+    assert_eq!(pose(&state, 1).rect.width, 700.0);
+
+    // Update manifest defaults on disk and hot-reload.
+    std::fs::write(
+        &manifest_path,
+        r#"
+id = "kylver.scroll"
+name = "Scroll"
+version = "0.2.0"
+kind = "layout"
+entry = "layout.luau"
+
+[defaults]
+default_column_width = "820px"
+preset_column_widths = "450px,950px"
+always_center_single_column = false
+"#,
+    )
+    .expect("write updated manifest");
+    reg.rescan_and_reload();
+    assert!(reg.is_plugin_loaded());
+
+    add_win(&mut state, &mut reg, 2);
+    assert_eq!(
+        pose(&state, 2).rect.width,
+        820.0,
+        "new column must reflect updated default_column_width after reload"
+    );
+    cmd0(&mut state, &mut reg, "switch_preset_column_width");
+    assert_eq!(
+        pose(&state, 2).rect.width,
+        950.0,
+        "preset cycling must reflect updated preset_column_widths after reload"
+    );
+
+    // Part B: Same loaded Luau module instance (single VM) receiving mutated, newly-allocated,
+    // and frozen `ctx.defaults` tables across consecutive calls.
+    let source = std::fs::read_to_string(layouts_dir().join("scroll/layout.luau"))
+        .expect("read scroll layout.luau");
+    let lua = mlua::Lua::new();
+    lua.sandbox(true).expect("enable Luau sandbox");
+    let module: mlua::Table = lua
+        .load(&source)
+        .set_name("@kylver.scroll/layout.luau")
+        .eval()
+        .expect("eval scroll layout module");
+    lua.globals()
+        .set("ScrollLayout", module)
+        .expect("expose ScrollLayout to test driver");
+
+    let driver = r#"
+        local function make_win(id, focused)
+            return {
+                id = id,
+                order = id,
+                focused = focused,
+                weight = 1.0,
+                committed = { width = 0, height = 0 },
+                app_id = "test",
+                title = "test",
+                floating = false,
+                fullscreen = false,
+            }
+        end
+
+        local function make_ctx(ws, wins, focused_id, defaults)
+            return {
+                workspace = ws,
+                output = { width = 1920, height = 1080 },
+                gaps = { outer = 12, inner = 10, top_inset = 0 },
+                master_ratio = 0.5,
+                focused_id = focused_id,
+                windows = wins,
+                defaults = defaults,
+            }
+        end
+
+        -- 1. Initial unfrozen defaults table.
+        local defaults = {
+            default_column_width = "600px",
+            preset_column_widths = "500px,800px",
+            always_center_single_column = false,
+        }
+        local ctx1 = make_ctx(1, { make_win(1, true) }, 1, defaults)
+        local ws1 = ScrollLayout.init_workspace(ctx1)
+        local poses = ScrollLayout.compute(ctx1, ws1)
+        assert(poses[1].rect.width == 600, "initial default_column_width must be 600")
+
+        ws1 = ScrollLayout.on_command(ws1, "switch_preset_column_width", {}, ctx1)
+        poses = ScrollLayout.compute(ctx1, ws1)
+        assert(poses[1].rect.width == 800, "initial preset_column_widths must cycle to 800")
+
+        -- 2. In-place mutation of the SAME unfrozen defaults table must invalidate the cache.
+        defaults.default_column_width = "720px"
+        defaults.preset_column_widths = "400px,1000px"
+        local ctx2 = make_ctx(1, { make_win(1, false), make_win(2, true) }, 2, defaults)
+        poses = ScrollLayout.compute(ctx2, ws1)
+        assert(poses[2].rect.width == 720, "in-place default_column_width mutation must invalidate cache")
+
+        ws1 = ScrollLayout.on_command(ws1, "switch_preset_column_width", {}, ctx2)
+        poses = ScrollLayout.compute(ctx2, ws1)
+        assert(poses[2].rect.width == 1000, "in-place preset_column_widths mutation must invalidate cache")
+
+        -- 3. Mutate the same unfrozen table again and THEN freeze it before calling:
+        -- must NOT falsely hit the frozen fast path with stale cached values!
+        defaults.default_column_width = "640px"
+        table.freeze(defaults)
+        local ctx3 = make_ctx(1, { make_win(1, false), make_win(2, false), make_win(3, true) }, 3, defaults)
+        poses = ScrollLayout.compute(ctx3, ws1)
+        assert(poses[3].rect.width == 640, "mutation before table.freeze must invalidate cache")
+
+        -- Second call with the same frozen table exercises the O(1) frozen fast path.
+        local poses_fast = ScrollLayout.compute(ctx3, ws1)
+        assert(poses_fast[3].rect.width == 640, "frozen fast path must return consistent width")
+
+        -- 4. Workspace override combined with swapping to a DIFFERENT frozen defaults table
+        -- (including new strut_left + new presets) must invalidate both base and override views.
+        local ws_override = ScrollLayout.init_workspace(ctx3)
+        ws_override = ScrollLayout.on_command(ws_override, "set_center_focused_column", { mode = "always" }, ctx3)
+
+        local frozen_v2 = table.freeze({
+            default_column_width = "900px",
+            preset_column_widths = "550px,1100px",
+            strut_left = 40,
+            always_center_single_column = false,
+        })
+        local ctx4 = make_ctx(2, { make_win(10, true), make_win(11, false) }, 10, frozen_v2)
+        poses = ScrollLayout.compute(ctx4, ws_override)
+        assert(poses[10].rect.width == 900, "new frozen defaults must update default_column_width")
+        -- With strut_left = 40, outer = 12 => vp.x0 = 52, vp.w = 1920 - 40 - 24 = 1856.
+        -- Under workspace `always` override, window 10 (width 900) must be centered around 52 + 1856/2 = 980.
+        local expected_center = 52 + 1856 * 0.5
+        local actual_center = poses[10].rect.x + poses[10].rect.width * 0.5
+        assert(
+            math.abs(actual_center - expected_center) <= 1.0,
+            "override config must pick up new strut_left while keeping always-centering"
+        )
+
+        ws_override = ScrollLayout.on_command(ws_override, "switch_preset_column_width", {}, ctx4)
+        poses = ScrollLayout.compute(ctx4, ws_override)
+        assert(poses[10].rect.width == 1100, "new frozen defaults must update preset_column_widths")
+    "#;
+
+    lua.load(driver)
+        .set_name("@scroll_config_cache_test")
+        .exec()
+        .expect("in-VM scroll config cache invalidation checks must pass");
+}
