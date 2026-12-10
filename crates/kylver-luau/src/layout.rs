@@ -455,16 +455,25 @@ impl LuauLayoutPlugin {
         let budget = self.budget;
 
         let lua = &self.lua;
+        let hooks = &self.hooks;
         let defaults_key = &self.defaults_key;
-        let workspace_states = &self.workspace_states;
+        let workspace_states = &mut self.workspace_states;
+        let pending_snapshots = &mut self.pending_snapshots;
 
         run_with_budget(lua, plugin_id, budget, || {
             let hook: Function = lua.registry_value(compute_overview_key)?;
             let defaults_tbl: Table = lua.registry_value(defaults_key)?;
             let ctx = build_overview_ctx(lua, input, defaults_tbl)?;
-            let state_val = match workspace_states.get(&workspace) {
-                Some(reg_key) => lua.registry_value::<Value>(reg_key)?,
-                None => Value::Nil,
+            let state_val = if let Some(reg_key) = workspace_states.get(&workspace) {
+                lua.registry_value::<Value>(reg_key)?
+            } else if hooks.migrate_workspace.is_none()
+                && let Some(saved_json) = pending_snapshots.remove(&workspace)
+            {
+                let saved_val = lua.to_value(&saved_json)?;
+                store_workspace_state(lua, workspace, saved_val.clone(), workspace_states)?;
+                saved_val
+            } else {
+                Value::Nil
             };
             let ret: Value = hook.call((state_val, ctx))?;
             match ret {
@@ -1547,6 +1556,17 @@ fn parse_overview_result(
                 id.0
             )));
         };
+        let rect_tbl: Table = pose_tbl.get("rect")?;
+        let _ = read_strict_finite_f32(plugin_id, &rect_tbl, "x")?;
+        let _ = read_strict_finite_f32(plugin_id, &rect_tbl, "y")?;
+        if let Some(raw_scale) = pose_tbl.get::<Option<f64>>("scale")?
+            && !(raw_scale as f32).is_finite()
+        {
+            return Err(mlua::Error::RuntimeError(format!(
+                "plugin `{plugin_id}` compute_overview returned non-finite `scale` for window {}",
+                id.0
+            )));
+        }
         poses.insert(id, parse_window_pose(plugin_id, &pose_tbl)?);
     }
 
@@ -1648,22 +1668,35 @@ fn parse_tab_strip(plugin_id: &str, tbl: &Table) -> mlua::Result<TabStripSpec> {
     })
 }
 
+fn read_strict_finite_f32(plugin_id: &str, table: &Table, key: &str) -> mlua::Result<f32> {
+    let val: f64 = table.get(key)?;
+    let cast = val as f32;
+    if !cast.is_finite() {
+        return Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}` compute_overview returned non-finite `{key}`"
+        )));
+    }
+    Ok(cast)
+}
+
 fn read_finite_f32(table: &Table, key: &str, fallback: f32) -> mlua::Result<f32> {
     let val: f64 = table.get(key)?;
-    if !val.is_finite() {
+    let cast = val as f32;
+    if !cast.is_finite() {
         return Ok(fallback);
     }
-    Ok(val as f32)
+    Ok(cast)
 }
 
 fn read_opt_f32(table: &Table, key: &str, default: f32) -> mlua::Result<f32> {
     let Some(val) = table.get::<Option<f64>>(key)? else {
         return Ok(default);
     };
-    if !val.is_finite() {
+    let cast = val as f32;
+    if !cast.is_finite() {
         return Ok(default);
     }
-    Ok(val as f32)
+    Ok(cast)
 }
 
 #[cfg(test)]
@@ -2442,12 +2475,152 @@ return M
         );
 
         // Runtime error in `compute_overview` logs warning and falls back to `Ok(None)` in registry.
-        let mut broken_ov = ov_input;
+        let mut broken_ov = ov_input.clone();
         broken_ov.layout_id = "test.broken".to_owned();
         assert!(
             reg.compute_overview(1, &broken_ov)
                 .expect("registry fallback on compute_overview error")
                 .is_none()
         );
+
+        // Hot-reload while in overview hydrates pending workspace snapshots directly when
+        // `migrate_workspace` is absent so preserved state reaches `compute_overview`.
+        reg.rescan_and_reload();
+        let ov_after_reload = reg
+            .compute_overview(1, &ov_input)
+            .expect("compute_overview after hot-reload")
+            .expect("hydrated custom overview after hot-reload");
+        assert_eq!(ov_after_reload.camera_x, 12.5);
+        assert_eq!(ov_after_reload.poses[&WindowId(1)].rect.x, 40.0);
+    }
+
+    #[test]
+    fn compute_overview_rejects_nan_inf_and_f32_overflow_coordinates() {
+        use kylver_core::{OverviewLayoutInput, OverviewWindow};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+
+        let nan_script = r#"
+local M = {}
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = { rect = { x = 0, y = 0, width = 800, height = 600 } }
+    end
+    return out
+end
+function M.compute_overview(_state, ctx)
+    local poses = {}
+    for _, item in ipairs(ctx.items) do
+        poses[item.id] = {
+            rect = { x = 0 / 0, y = 100, width = item.width, height = item.height },
+            scale = 0.5,
+        }
+    end
+    return { poses = poses }
+end
+return M
+"#;
+        let overflow_script = r#"
+local M = {}
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = { rect = { x = 0, y = 0, width = 800, height = 600 } }
+    end
+    return out
+end
+function M.compute_overview(_state, ctx)
+    local poses = {}
+    for _, item in ipairs(ctx.items) do
+        poses[item.id] = {
+            rect = { x = 1e300, y = 100, width = item.width, height = item.height },
+            scale = 0.5,
+        }
+    end
+    return { poses = poses }
+end
+return M
+"#;
+        let inf_scale_script = r#"
+local M = {}
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = { rect = { x = 0, y = 0, width = 800, height = 600 } }
+    end
+    return out
+end
+function M.compute_overview(_state, ctx)
+    local poses = {}
+    for _, item in ipairs(ctx.items) do
+        poses[item.id] = {
+            rect = { x = 100, y = 100, width = item.width, height = item.height },
+            scale = 1e300,
+        }
+    end
+    return { poses = poses }
+end
+return M
+"#;
+        let mut nan_plugin = write_inline_plugin(&root.join("nan"), "test.nan", "", nan_script);
+        let mut overflow_plugin =
+            write_inline_plugin(&root.join("overflow"), "test.overflow", "", overflow_script);
+        let mut inf_scale_plugin = write_inline_plugin(
+            &root.join("infscale"),
+            "test.infscale",
+            "",
+            inf_scale_script,
+        );
+
+        let base_ov = OverviewLayoutInput {
+            workspace: 1,
+            layout_id: "test.nan".to_owned(),
+            output_size: Size::new(1600, 900),
+            top_inset: 0,
+            top_hud_inset: 0.0,
+            items: vec![OverviewWindow {
+                id: WindowId(1),
+                width: 800.0,
+                height: 600.0,
+                selected: true,
+                hovered: false,
+                floating: false,
+                app_id: "foot".to_owned(),
+                title: "term".to_owned(),
+            }],
+            camera_x: 0.0,
+            manual_pan: false,
+            zoom: 0.52,
+            card_gap: 28.0,
+            label_height: 56.0,
+            label_gap: 12.0,
+        };
+
+        assert!(nan_plugin.compute_overview_layout(1, &base_ov).is_err());
+        assert!(
+            overflow_plugin
+                .compute_overview_layout(1, &base_ov)
+                .is_err()
+        );
+        assert!(
+            inf_scale_plugin
+                .compute_overview_layout(1, &base_ov)
+                .is_err()
+        );
+
+        // Registry catches errors and falls back cleanly to Ok(None).
+        let mut reg = LayoutPluginRegistry::discover(vec![root], Some("test.nan"));
+        for id in ["test.nan", "test.overflow", "test.infscale"] {
+            let mut ov = base_ov.clone();
+            ov.layout_id = id.to_owned();
+            assert!(
+                reg.compute_overview(1, &ov)
+                    .expect("registry fallback")
+                    .is_none(),
+                "plugin `{id}` should fall back to Ok(None)"
+            );
+        }
     }
 }

@@ -529,9 +529,10 @@ impl SpringReconciler {
                             slide.slots[existing_pos].in_overview = now_overview;
                             slide.active_slot_index = existing_idx;
                         } else {
-                            // Previously slid completely off-screen: relocate adjacent so it
-                            // enters smoothly in a single viewport stride.
-                            let new_idx = slide.active_slot_index + step;
+                            // Previously slid completely off-screen: relocate strictly off-screen
+                            // relative to `camera_y` so it never collides with an on-screen slot.
+                            let new_idx =
+                                offscreen_entry_slot(slide.camera_y.value, slide.stride, step);
                             slide
                                 .slots
                                 .retain(|s| s.workspace == active_ws || s.slot_index != new_idx);
@@ -544,7 +545,8 @@ impl SpringReconciler {
                             slide.active_slot_index = new_idx;
                         }
                     } else {
-                        let new_idx = slide.active_slot_index + step;
+                        let new_idx =
+                            offscreen_entry_slot(slide.camera_y.value, slide.stride, step);
                         slide.slots.retain(|s| s.slot_index != new_idx);
                         slide.slots.push(TransitionSlot {
                             workspace: active_ws,
@@ -694,6 +696,15 @@ impl SpringReconciler {
             }
         }
         None
+    }
+}
+
+fn offscreen_entry_slot(camera_y: f32, stride: f32, step: i32) -> i32 {
+    let cam_slots = camera_y / stride.max(1.0);
+    if step > 0 {
+        cam_slots.ceil() as i32 + 1
+    } else {
+        cam_slots.floor() as i32 - 1
     }
 }
 
@@ -1277,5 +1288,111 @@ mod tests {
         assert!(!reconciler.is_workspace_sliding());
         assert_eq!(reconciler.visible_windows(&state).len(), 1);
         assert_eq!(reconciler.visible_windows(&state)[0].id, w3);
+    }
+
+    #[test]
+    fn workspace_slide_mid_flight_direction_reversal_never_evicts_visible_slot() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let mut ids = Vec::new();
+        for ws in 1..=4u32 {
+            let _ = reduce(&mut state, Action::SwitchWorkspace(ws));
+            let id = state.allocate_window_id();
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+            ids.push(id);
+        }
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+        let cfg = SpringConfig::default();
+        let stride = 600.0 + cfg.workspace_slide_gap;
+        let mut reconciler = SpringReconciler::new(cfg);
+        settle(&mut reconciler, &state);
+
+        // Case A: `1 -> 2 -> 3` until `camera_y > stride` (WS 1 is off-screen, WS 2 is visible),
+        // then `3 -> 1` (reversal): visible WS 2 must NOT be evicted and WS 1 starts off-screen!
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+        for _ in 0..60 {
+            reconciler.reconcile(&state, 1.0 / 60.0);
+            if reconciler
+                .workspace_slide
+                .as_ref()
+                .is_some_and(|s| s.camera_y.value > stride + 20.0)
+            {
+                break;
+            }
+        }
+        let cam_y_a = reconciler
+            .workspace_slide
+            .as_ref()
+            .expect("sliding in case A")
+            .camera_y
+            .value;
+        assert!(
+            cam_y_a > stride && cam_y_a < 2.0 * stride,
+            "expected camera_y in (stride, 2*stride), got {cam_y_a}"
+        );
+
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        reconciler.reconcile(&state, 0.0);
+        let slide_a = reconciler
+            .workspace_slide
+            .as_ref()
+            .expect("still sliding in case A");
+        assert!(
+            slide_a.slots.iter().any(|s| s.workspace == 2),
+            "visible WS 2 must NOT be evicted on 1 -> 2 -> 3 -> 1"
+        );
+        let ws1_offset_a = reconciler.slot_offset_y(1);
+        assert!(
+            ws1_offset_a <= -stride + 1e-3,
+            "relocated WS 1 must start strictly off-screen above (<= -{stride}), got {ws1_offset_a}"
+        );
+        settle(&mut reconciler, &state);
+
+        // Case B: `1 -> 2 -> 4` until `0.5 * stride < camera_y < stride` (WS 2 visible),
+        // then `4 -> 3` (new workspace entering from above): visible WS 2 must NOT be evicted
+        // and WS 3 must start strictly off-screen (`offset_y <= -stride`)!
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        let _ = reduce(&mut state, Action::SwitchWorkspace(4));
+        for _ in 0..60 {
+            reconciler.reconcile(&state, 1.0 / 60.0);
+            if reconciler
+                .workspace_slide
+                .as_ref()
+                .is_some_and(|s| s.camera_y.value > 0.6 * stride && s.camera_y.value < stride)
+            {
+                break;
+            }
+        }
+        let cam_y_b = reconciler
+            .workspace_slide
+            .as_ref()
+            .expect("sliding in case B")
+            .camera_y
+            .value;
+        assert!(
+            cam_y_b > 0.5 * stride && cam_y_b < stride,
+            "expected camera_y in (0.5*stride, stride), got {cam_y_b}"
+        );
+
+        let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+        reconciler.reconcile(&state, 0.0);
+        let slide_b = reconciler
+            .workspace_slide
+            .as_ref()
+            .expect("still sliding in case B");
+        assert!(
+            slide_b.slots.iter().any(|s| s.workspace == 2),
+            "visible WS 2 must NOT be evicted on 1 -> 2 -> 4 -> 3"
+        );
+        let ws3_offset_b = reconciler.slot_offset_y(3);
+        assert!(
+            ws3_offset_b <= -stride + 1e-3,
+            "incoming WS 3 must start strictly off-screen above (<= -{stride}), got {ws3_offset_b}"
+        );
+        settle(&mut reconciler, &state);
+        assert_eq!(reconciler.visible_windows(&state)[0].id, ids[2]);
     }
 }

@@ -2395,6 +2395,7 @@ pub fn reduce_with_layout(
                 let sanitized: String = query
                     .chars()
                     .filter(|c| !c.is_control())
+                    .skip_while(|c| c.is_whitespace())
                     .take(MAX_OVERVIEW_FILTER_CHARS)
                     .collect();
                 if state.overview.filter_query != sanitized {
@@ -2906,23 +2907,12 @@ fn sanitize_plugin_overview(
     for &id in &overview.items {
         let mut pose = raw.poses.get(&id)?.clone();
         let (orig_w, orig_h) = sizes.get(&id).copied()?;
-        pose.rect.x = if pose.rect.x.is_finite() {
-            pose.rect.x
-        } else {
-            0.0
-        };
-        pose.rect.y = if pose.rect.y.is_finite() {
-            pose.rect.y
-        } else {
-            0.0
-        };
+        if !pose.rect.x.is_finite() || !pose.rect.y.is_finite() || !pose.scale.is_finite() {
+            return None;
+        }
         pose.rect.width = orig_w.max(1.0);
         pose.rect.height = orig_h.max(1.0);
-        pose.scale = if pose.scale.is_finite() {
-            pose.scale.clamp(0.15, 1.0)
-        } else {
-            DEFAULT_OVERVIEW_ZOOM
-        };
+        pose.scale = pose.scale.clamp(0.15, 1.0);
         pose.opacity = if pose.opacity.is_finite() {
             pose.opacity.clamp(0.0, 1.0)
         } else {
@@ -4632,6 +4622,16 @@ mod tests {
         assert_eq!(state.overview().filter_query, "");
         assert_eq!(state.overview().items, vec![w1, w2, w3]);
 
+        // OverviewSetFilter strips leading whitespace & control chars, so whitespace-only IPC
+        // queries normalize to "" without activating the filter HUD.
+        let _ = reduce(&mut state, Action::OverviewSetFilter("   \t ".to_owned()));
+        assert_eq!(state.overview().filter_query, "");
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+
+        let _ = reduce(&mut state, Action::OverviewSetFilter("   code".to_owned()));
+        assert_eq!(state.overview().filter_query, "code");
+        assert_eq!(state.overview().items, vec![w3]);
+
         // OverviewSetFilter strips control chars and caps Unicode scalar count at MAX_OVERVIEW_FILTER_CHARS.
         let long_unicode = format!("\t{}\n", "é".repeat(MAX_OVERVIEW_FILTER_CHARS + 20));
         let fx = reduce(&mut state, Action::OverviewSetFilter(long_unicode));
@@ -4748,6 +4748,8 @@ mod tests {
     fn overview_compute_overview_contract_sanitizes_and_falls_back_cleanly() {
         enum Mode {
             MaliciousCustom,
+            NonFiniteCoords,
+            NonFiniteScale,
             OmitMatched,
             RuntimeError,
         }
@@ -4815,6 +4817,42 @@ mod tests {
                             poses,
                             cards: Vec::new(),
                             camera_x: 77.0,
+                        }))
+                    }
+                    Mode::NonFiniteCoords => {
+                        let mut poses = BTreeMap::new();
+                        for w in &input.items {
+                            poses.insert(
+                                w.id,
+                                WindowPose {
+                                    rect: Rect::new(f32::NAN, f32::INFINITY, w.width, w.height),
+                                    scale: 0.5,
+                                    ..WindowPose::default()
+                                },
+                            );
+                        }
+                        Ok(Some(OverviewLayout {
+                            poses,
+                            cards: Vec::new(),
+                            camera_x: 888.0,
+                        }))
+                    }
+                    Mode::NonFiniteScale => {
+                        let mut poses = BTreeMap::new();
+                        for w in &input.items {
+                            poses.insert(
+                                w.id,
+                                WindowPose {
+                                    rect: Rect::new(100.0, 100.0, w.width, w.height),
+                                    scale: f32::INFINITY,
+                                    ..WindowPose::default()
+                                },
+                            );
+                        }
+                        Ok(Some(OverviewLayout {
+                            poses,
+                            cards: Vec::new(),
+                            camera_x: 889.0,
                         }))
                     }
                     Mode::OmitMatched => Ok(Some(OverviewLayout {
@@ -4890,6 +4928,27 @@ mod tests {
         assert_eq!(p1.rect.height, w1_orig.height);
         assert_eq!(p1.opacity, 0.0);
         assert_eq!(p1.z_index, -10);
+
+        // Non-finite x/y or scale must be rejected and fall back cleanly to built-in strip.
+        engine.mode = Mode::NonFiniteCoords;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_ne!(state.overview().camera_x, 888.0);
+        assert!(
+            state
+                .window(w2)
+                .expect("w2")
+                .desired_pose
+                .rect
+                .x
+                .is_finite()
+        );
+
+        engine.mode = Mode::NonFiniteScale;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_ne!(state.overview().camera_x, 889.0);
+        assert!(state.window(w2).expect("w2").desired_pose.scale < 0.7);
 
         // Missing matched ID falls back cleanly to built-in `compute_overview_poses`.
         engine.mode = Mode::OmitMatched;

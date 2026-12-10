@@ -192,6 +192,6 @@ export type LayoutPlugin<S = any> = {
 	) -> (S, LayoutEffects?))?,
 	commands: { [string]: { description: string } }?,
 	overview_order: ((state: S, ctx: LayoutContext) -> { number })?,
-	compute_overview: ((state: S, ctx: OverviewContext) -> OverviewResult?)?,
+	compute_overview: ((state: S?, ctx: OverviewContext) -> OverviewResult?)?,
 	compute: (ctx: LayoutContext, state: S?) -> { [number]: WindowPose },
 }
