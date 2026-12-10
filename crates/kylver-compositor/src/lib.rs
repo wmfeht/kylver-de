@@ -4,6 +4,8 @@
 
 pub mod backend;
 pub mod focus;
+pub mod ipc;
+pub mod shell_protocol;
 pub mod state;
 pub mod xwayland;
 
@@ -70,6 +72,10 @@ pub struct CompositorConfig {
     pub workflows_dir: Option<PathBuf>,
     /// Active layout plugin ID (defaults to `"kylver.master"`).
     pub active_layout: Option<String>,
+    /// Optional explicit Unix domain socket path for `kylverctl` control IPC.
+    pub control_socket: Option<PathBuf>,
+    /// Whether to automatically spawn the trusted out-of-process `kylver-shell` daemon on startup.
+    pub spawn_shell: bool,
 }
 
 impl Default for CompositorConfig {
@@ -83,6 +89,8 @@ impl Default for CompositorConfig {
             layouts_dir: None,
             workflows_dir: None,
             active_layout: None,
+            control_socket: None,
+            spawn_shell: false,
         }
     }
 }

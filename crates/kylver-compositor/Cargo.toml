@@ -16,11 +16,16 @@ kylver-core.workspace = true
 kylver-gpu.workspace = true
 kylver-kit.workspace = true
 kylver-luau.workspace = true
+kylver-protocol = { workspace = true, features = ["server"] }
 kylver-tokens.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
 smithay.workspace = true
+toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+kylver-protocol = { workspace = true, features = ["client", "server"] }
 rustix.workspace = true
 tempfile.workspace = true
 wayland-client.workspace = true

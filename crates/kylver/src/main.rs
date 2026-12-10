@@ -65,6 +65,14 @@ struct Cli {
     #[arg(long)]
     layout: Option<String>,
 
+    /// Explicit Unix domain socket path for `kylverctl` control IPC.
+    #[arg(long)]
+    control_socket: Option<PathBuf>,
+
+    /// Disable automatic spawning of the out-of-process `kylver-shell` daemon.
+    #[arg(long, default_value_t = false)]
+    no_shell: bool,
+
     /// Optional command (and arguments) to spawn inside the compositor once ready.
     #[arg(last = true)]
     spawn: Vec<String>,
@@ -87,6 +95,8 @@ fn main() -> anyhow::Result<()> {
         layouts_dir: cli.layouts_dir,
         workflows_dir: cli.workflows_dir,
         active_layout: cli.layout,
+        control_socket: cli.control_socket,
+        spawn_shell: !cli.no_shell,
     };
 
     kylver_compositor::run(config)

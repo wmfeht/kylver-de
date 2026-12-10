@@ -5,6 +5,7 @@ use std::{
     os::unix::io::OwnedFd,
     path::Path,
     process::{Command, Stdio},
+    sync::Arc,
     time::Instant,
 };
 
@@ -12,8 +13,17 @@ use kylver_core::{
     Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, Size, SpringConfig,
     SpringReconciler, WindowId, WindowPose,
 };
+use kylver_gpu::PanelId;
 use kylver_kit::start_menu::DesktopApp;
+use kylver_kit::top_bar::MIN_WORKSPACE_SLOTS;
 use kylver_luau::{LayoutPluginRegistry, PluginWatcher, WorkflowContext, WorkflowRegistry};
+use kylver_protocol::{
+    ipc::{CompositorSnapshot, OutputSummary, WindowSummary, WorkspaceSnapshot},
+    wayland::server::kylver_shell_manager_v1::{
+        KeyboardInteractivity, KylverShellManagerV1, PanelLayer,
+    },
+};
+use kylver_tokens::{ThemeOverride, ThemeSnapshot, ThemeStore, preset_by_name};
 use smithay::{
     backend::{
         allocator::{Format, dmabuf::Dmabuf},
@@ -88,7 +98,7 @@ use smithay::{
         },
         shell::xdg::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
-            XdgShellState,
+            XdgShellState, XdgToplevelSurfaceData,
             decoration::{XdgDecorationHandler, XdgDecorationState},
         },
         shm::{ShmHandler, ShmState},
@@ -105,7 +115,11 @@ use smithay::{
 };
 use tracing::{debug, info, warn};
 
-use crate::{focus::FocusTarget, xwayland::ManagedWindow};
+use crate::{
+    focus::FocusTarget,
+    shell_protocol::{ShellProtocolState, panel_layer_rank},
+    xwayland::ManagedWindow,
+};
 
 /// Active client-supplied drag-and-drop preview surface and accumulated hotspot offset.
 #[derive(Debug, Clone)]
@@ -121,6 +135,20 @@ pub struct DndIcon {
 pub struct ClientState {
     /// Smithay compositor state tracked per Wayland client.
     pub compositor_state: CompositorClientState,
+    /// Whether this Wayland client is the privileged out-of-process `kylver-shell` daemon
+    /// allowed to see and bind `kylver_shell_manager_v1`.
+    pub is_trusted_shell: bool,
+}
+
+impl ClientState {
+    /// Constructs a privileged [`ClientState`] for a trusted `kylver-shell` connection.
+    #[must_use]
+    pub fn trusted_shell() -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            is_trusted_shell: true,
+        }
+    }
 }
 
 impl ClientData for ClientState {
@@ -149,6 +177,14 @@ pub struct KylverState {
     pub workflow_registry: WorkflowRegistry,
     /// Live `notify` filesystem watcher for `.luau` layout and workflow hot-reloads.
     pub plugin_watcher: Option<PluginWatcher>,
+    /// Atomic layered TOML theme store shared with control IPC and `kylver_shell_v1`.
+    pub theme_store: ThemeStore,
+    /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
+    pub shell: ShellProtocolState,
+    /// Default top strut inset used when no out-of-process `kylver-shell` panels are mounted.
+    pub default_top_inset: i32,
+    /// Most recent primary output refresh rate in millihertz (for `OutputSummary`).
+    pub last_output_refresh_mhz: i32,
     /// Latest keyboard modifier state (used for `Mod+LeftClick` / `Mod+RightClick` grabs).
     pub modifiers: ModifiersState,
     /// Wayland display handle for flushing and globals.
@@ -289,7 +325,11 @@ impl KylverState {
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
+        let _shell_manager_global =
+            display_handle.create_global::<Self, KylverShellManagerV1, ()>(1, ());
         let popups = PopupManager::default();
+        let theme_store = ThemeStore::load_default();
+        let shell = ShellProtocolState::new();
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
         let keyboard = seat
@@ -342,6 +382,10 @@ impl KylverState {
             layout_registry,
             workflow_registry,
             plugin_watcher,
+            theme_store,
+            shell,
+            default_top_inset: 0,
+            last_output_refresh_mhz: 60_000,
             modifiers: ModifiersState::default(),
             display_handle,
             socket_name,
@@ -410,6 +454,10 @@ impl KylverState {
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted [`Effect`]s.
     pub fn dispatch(&mut self, action: Action) {
+        let should_broadcast = !matches!(
+            action,
+            Action::UpdateGrab { .. } | Action::WindowCommittedSize { .. }
+        );
         let effects = kylver_core::reduce_with_layout(
             &mut self.core,
             action,
@@ -421,7 +469,334 @@ impl KylverState {
         // Keep visual state synchronized immediately for snapped live drags and newly opened windows.
         let _ = self.reconciler.reconcile(&self.core, 0.0);
         self.sync_x11_geometries();
+        if should_broadcast {
+            self.push_shell_state_snapshot();
+        }
         self.needs_redraw = true;
+    }
+
+    /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
+    /// windows, outputs, theme metadata, and mounted `kylver-shell` panels.
+    #[must_use]
+    pub fn compositor_snapshot(&self) -> CompositorSnapshot {
+        let theme = self.theme_store.snapshot();
+        let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
+        let out_size = self.core.output_size();
+
+        let workspaces = self
+            .core
+            .workspace_summaries(MIN_WORKSPACE_SLOTS)
+            .into_iter()
+            .map(|ws| WorkspaceSnapshot {
+                id: ws.id,
+                name: ws.id.to_string(),
+                layout_id: self.core.workspace_layout_id(ws.id).to_owned(),
+                window_count: ws.window_count,
+                active: ws.active,
+                urgent: false,
+            })
+            .collect();
+
+        let outputs = vec![OutputSummary {
+            name: self.output.name(),
+            width: u32::try_from(out_size.width.max(1)).unwrap_or(1),
+            height: u32::try_from(out_size.height.max(1)).unwrap_or(1),
+            refresh_mhz: u32::try_from(self.last_output_refresh_mhz.max(0)).unwrap_or(60_000),
+            scale_120: 120,
+            focused: true,
+        }];
+
+        CompositorSnapshot {
+            wayland_display: self.socket_name.clone(),
+            active_workspace: self.core.active_workspace(),
+            active_layout: self.core.active_layout_id().to_owned(),
+            available_layouts: self.core.available_layouts().to_vec(),
+            focused_window_id: self.core.focused_window().map(|id| id.0),
+            shell_connected: self.shell.is_connected(),
+            theme_name: theme.tokens.name.clone(),
+            roundness_percent,
+            workspaces,
+            windows: self.window_summaries(),
+            outputs,
+            panels: self.shell.panel_summaries(),
+        }
+    }
+
+    /// Returns structured summaries of all managed top-level windows across all workspaces.
+    #[must_use]
+    pub fn window_summaries(&self) -> Vec<WindowSummary> {
+        let focused = self.core.focused_window();
+        self.core
+            .window_order()
+            .iter()
+            .filter_map(|&id| {
+                let win_state = self.core.window(id)?;
+                let (app_id, title) = self
+                    .windows
+                    .get(&id)
+                    .map(managed_window_metadata)
+                    .unwrap_or_default();
+                Some(WindowSummary {
+                    id: id.0,
+                    app_id,
+                    title,
+                    workspace_id: win_state.workspace,
+                    focused: focused == Some(id),
+                    floating: win_state.floating,
+                    fullscreen: win_state.fullscreen,
+                })
+            })
+            .collect()
+    }
+
+    /// Pushes an updated JSON [`CompositorSnapshot`] over `kylver_shell_v1` if any trusted shell
+    /// client is connected and the snapshot changed.
+    pub fn push_shell_state_snapshot(&mut self) {
+        if !self.shell.is_connected() {
+            return;
+        }
+        let snapshot = self.compositor_snapshot();
+        if let Ok(json) = serde_json::to_string(&snapshot) {
+            self.shell.broadcast_state_snapshot(json);
+        }
+    }
+
+    /// Serializes the active [`kylver_tokens::SemanticTokens`] snapshot to TOML for
+    /// `kylver_shell_manager_v1.theme_changed`.
+    #[must_use]
+    pub fn theme_toml_payload(&self) -> String {
+        let snap = self.theme_store.snapshot();
+        toml::to_string_pretty(&snap.tokens).unwrap_or_default()
+    }
+
+    /// Reloads layered system/user theme TOML files and broadcasts `theme_changed` +
+    /// `state_snapshot` to any connected `kylver-shell`.
+    pub fn reload_theme(&mut self) -> Arc<ThemeSnapshot> {
+        let snap = self.theme_store.reload();
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        snap
+    }
+
+    /// Switches the active theme to a recognized bundled preset (e.g. `"nord"`, `"tokyo-night"`)
+    /// and broadcasts `theme_changed` + `state_snapshot`.
+    ///
+    /// # Errors
+    /// Returns an error string if `name` does not match any bundled theme preset.
+    pub fn set_theme_preset(&mut self, name: &str) -> Result<Arc<ThemeSnapshot>, String> {
+        let Some(preset) = preset_by_name(name) else {
+            return Err(format!("unknown theme preset `{name}`"));
+        };
+        let snap = self.theme_store.replace(preset);
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        Ok(snap)
+    }
+
+    /// Updates the `0–200%` parametric roundness multiplier in memory and broadcasts
+    /// `theme_changed` + `state_snapshot`.
+    pub fn set_theme_roundness(&mut self, percent: u16) -> Arc<ThemeSnapshot> {
+        let clamped_pct = percent.min(200);
+        let roundness = f32::from(clamped_pct) / 100.0;
+        let snap = self.theme_store.apply_override(&ThemeOverride {
+            roundness: Some(roundness),
+            ..ThemeOverride::default()
+        });
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        snap
+    }
+
+    /// Activates a named layout plugin on the active workspace (accepting either full plugin IDs
+    /// such as `"kylver.dwindle"` or short suffixes like `"dwindle"`).
+    ///
+    /// # Errors
+    /// Returns an error message if no registered layout plugin matches `requested`.
+    pub fn set_layout(&mut self, requested: &str) -> Result<String, String> {
+        let needle = requested.trim();
+        let available = self.core.available_layouts().to_vec();
+        let resolved = available
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                let prefixed = format!("kylver.{needle}");
+                available
+                    .iter()
+                    .find(|id| id.eq_ignore_ascii_case(&prefixed))
+            })
+            .cloned()
+            .ok_or_else(|| format!("layout `{needle}` is not registered"))?;
+
+        for _ in 0..available.len() {
+            if self.core.active_layout_id() == resolved {
+                break;
+            }
+            self.dispatch(Action::CycleWorkspaceLayout);
+        }
+        Ok(resolved)
+    }
+
+    /// Focuses window `id`, switching to its workspace first if needed. Returns `true` if the
+    /// window exists.
+    pub fn focus_window(&mut self, id: WindowId) -> bool {
+        let Some(workspace) = self.core.window(id).map(|w| w.workspace) else {
+            return false;
+        };
+        if workspace != self.core.active_workspace() {
+            self.dispatch(Action::SwitchWorkspace(workspace));
+        }
+        self.dispatch(Action::FocusWindow { id });
+        true
+    }
+
+    /// Sends a graceful close request to window `id`. Returns `true` if the window exists.
+    pub fn close_window(&mut self, id: WindowId) -> bool {
+        let Some(window) = self.windows.get(&id) else {
+            return false;
+        };
+        match window {
+            ManagedWindow::Wayland(toplevel) => toplevel.send_close(),
+            ManagedWindow::X11(x11) => {
+                let _ = x11.close();
+            }
+        }
+        true
+    }
+
+    /// Removes a destroyed or disconnected shell panel and synchronizes exclusive zones, keyboard
+    /// focus, and state snapshots.
+    pub fn remove_shell_panel(&mut self, id: PanelId) {
+        if self.shell.remove_panel(id).is_some() {
+            self.sync_shell_exclusive_zone();
+            self.sync_shell_keyboard_focus();
+            let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+            self.refresh_pointer_focus(time_ms);
+            self.push_shell_state_snapshot();
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Recomputes the compositor top inset from visible `kylver-shell` panels declaring a top
+    /// exclusive zone (or restores [`Self::default_top_inset`] when no shell panels are mounted).
+    pub fn sync_shell_exclusive_zone(&mut self) {
+        let target_inset = if self.shell.has_mounted_panels() {
+            self.shell.top_exclusive_inset()
+        } else {
+            self.default_top_inset
+        };
+        if self.core.top_inset() != target_inset {
+            self.dispatch(Action::SetTopInset(target_inset));
+        }
+    }
+
+    /// Synchronizes seat keyboard focus with visible `kylver-shell` panels requesting
+    /// [`KeyboardInteractivity::Exclusive`], restoring managed window focus when none are visible.
+    pub fn sync_shell_keyboard_focus(&mut self) {
+        if let Some(exclusive_surface) = self.shell.exclusive_keyboard_surface() {
+            let target = Some(FocusTarget::ShellPanel(exclusive_surface));
+            if self.keyboard.current_focus() != target {
+                self.deactivate_pointer_constraint();
+                let keyboard = self.keyboard.clone();
+                if keyboard.is_grabbed() {
+                    keyboard.unset_grab(self);
+                }
+                let serial = SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(self, target, serial);
+            }
+            return;
+        }
+
+        // If keyboard focus was on a shell panel that is now gone, hidden, or no longer interactive,
+        // restore keyboard focus to the currently focused managed window.
+        let should_restore = match self.keyboard.current_focus() {
+            Some(FocusTarget::ShellPanel(ref surf)) => {
+                self.shell.panel_for_surface(surf).is_none_or(|panel| {
+                    !panel.visible
+                        || panel.keyboard_interactivity != KeyboardInteractivity::OnDemand
+                })
+            }
+            _ => false,
+        };
+        if should_restore {
+            let target = self.focused_window_target();
+            let keyboard = self.keyboard.clone();
+            if keyboard.is_grabbed() && keyboard.current_focus() != target {
+                keyboard.unset_grab(self);
+            }
+            let serial = SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(self, target, serial);
+        }
+    }
+
+    /// Immediately acknowledges any pending `commit_frame`s with `frame_done` when no GPU
+    /// `MemfdPanelHost` is available (headless or fallback mode).
+    pub fn ack_headless_shell_frames(&mut self) {
+        for panel in self.shell.panels_mut() {
+            if let Some(meta) = panel.pending_commit.take() {
+                panel.last_frame_seq = Some(meta.frame_seq);
+                if panel.resource.is_alive() {
+                    panel.resource.frame_done(meta.slot_idx, meta.frame_seq);
+                }
+            }
+        }
+    }
+
+    /// Hit-tests visible `kylver-shell` panels front-to-back (`Overlay` → `Top` → `Bar` →
+    /// `Bottom` → `Background`) at the current logical pointer position.
+    #[must_use]
+    pub fn shell_panel_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        self.shell_panel_under_pointer_in_layers(0, 4)
+    }
+
+    fn shell_panel_under_pointer_in_layers(
+        &self,
+        min_rank: u8,
+        max_rank: u8,
+    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        let px = self.pointer_location.x;
+        let py = self.pointer_location.y;
+        let has_fullscreen = self.core.has_active_fullscreen();
+
+        for panel in self.shell.visible_panels_front_to_back() {
+            let rank = panel_layer_rank(panel.layer);
+            if rank < min_rank || rank > max_rank {
+                continue;
+            }
+            if has_fullscreen && panel.layer != PanelLayer::Overlay {
+                continue;
+            }
+            if panel.geometry.contains(px, py) {
+                let origin: Point<f64, Logical> =
+                    (f64::from(panel.geometry.x), f64::from(panel.geometry.y)).into();
+                return Some((FocusTarget::ShellPanel(panel.surface.clone()), origin));
+            }
+        }
+        None
+    }
+
+    fn focused_window_target(&self) -> Option<FocusTarget> {
+        self.core
+            .focused_window()
+            .and_then(|win_id| self.windows.get(&win_id))
+            .and_then(|win| match win {
+                ManagedWindow::Wayland(toplevel) => {
+                    Some(FocusTarget::Wayland(toplevel.wl_surface().clone()))
+                }
+                ManagedWindow::X11(x11) => x11.wl_surface().map(|_| FocusTarget::X11(x11.clone())),
+            })
+    }
+
+    /// Returns elapsed compositor uptime in milliseconds (clamped to `u32::MAX` for Wayland
+    /// input timestamps).
+    #[must_use]
+    pub fn elapsed_ms(&self) -> u32 {
+        u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX)
     }
 
     /// Consumes the pending redraw flag set by Wayland surface commits or reducer actions.
@@ -569,6 +944,10 @@ impl KylverState {
                 {
                     let _ = xwm.raise_window(&x11);
                 }
+                if self.shell.exclusive_keyboard_surface().is_some() {
+                    self.sync_shell_keyboard_focus();
+                    return;
+                }
                 let target = id
                     .and_then(|win_id| self.windows.get(&win_id))
                     .and_then(|win| match win {
@@ -629,7 +1008,11 @@ impl KylverState {
                 self.should_quit = true;
             }
             Effect::ToggleLauncher => {
-                self.pending_launcher_toggle = true;
+                if self.shell.is_connected() {
+                    self.shell.send_launcher_command("toggle", "");
+                } else {
+                    self.pending_launcher_toggle = true;
+                }
             }
         }
     }
@@ -740,13 +1123,21 @@ impl KylverState {
     /// 120 Hz) and runs [`Action::OutputResized`].
     pub fn resize_output_with_refresh(&mut self, size: Size, refresh_mhz: i32) {
         let clamped = Size::new(size.width.max(1), size.height.max(1));
+        let refresh = refresh_mhz.max(1_000);
+        self.last_output_refresh_mhz = refresh;
         let mode = OutputMode {
             size: (clamped.width, clamped.height).into(),
-            refresh: refresh_mhz.max(1_000),
+            refresh,
         };
         self.output
             .change_current_state(Some(mode), None, None, None);
         self.output.set_preferred(mode);
+        self.shell.configure_all_panels(
+            u32::try_from(clamped.width).unwrap_or(1),
+            u32::try_from(clamped.height).unwrap_or(1),
+            120,
+            &self.output.name(),
+        );
         self.dispatch(Action::OutputResized(clamped));
     }
 
@@ -854,6 +1245,16 @@ impl KylverState {
             return Some(Rectangle::new(
                 (f64::from(geo.loc.x), f64::from(geo.loc.y)).into(),
                 (f64::from(geo.size.w.max(1)), f64::from(geo.size.h.max(1))).into(),
+            ));
+        }
+        if let Some(panel) = self.shell.panel_for_surface(surface) {
+            return Some(Rectangle::new(
+                (f64::from(panel.geometry.x), f64::from(panel.geometry.y)).into(),
+                (
+                    f64::from(panel.geometry.width.max(1)),
+                    f64::from(panel.geometry.height.max(1)),
+                )
+                    .into(),
             ));
         }
         None
@@ -1163,38 +1564,51 @@ impl KylverState {
         // When an xdg_popup or DnD grab is active, deliver button events directly to Smithay's
         // grab without starting window move/resize grabs or stealing focus mid-drag.
         if !self.pointer.is_grabbed() {
-            if state == ButtonState::Pressed
-                && self.is_mod_held()
-                && (button == BTN_LEFT || button == BTN_RIGHT)
-                && let Some((win_id, _, _)) = self.window_at_visual(px, py)
+            if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self.surface_under_pointer()
             {
-                if button == BTN_LEFT {
-                    self.dispatch(Action::BeginMove {
-                        window: win_id,
-                        pointer: (px, py),
-                    });
-                } else {
-                    self.dispatch(Action::BeginResize {
-                        window: win_id,
-                        pointer: (px, py),
-                    });
-                }
-                return;
-            }
-
-            if state == ButtonState::Pressed
-                && self.popup_surface_under_pointer().is_none()
-                && let Some((win_id, _, _)) = self.window_at_visual(px, py)
-            {
-                self.dispatch(Action::FocusWindow { id: win_id });
-                // Clicking an already-focused X11 window (e.g. a Proton game after an
-                // internal popup closes) should also re-assert X11 `SetInputFocus` if the
-                // keyboard focus drifted away.
-                if let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id).cloned()
-                    && x11.wl_surface().is_some()
+                if state == ButtonState::Pressed
+                    && self.shell.exclusive_keyboard_surface().is_none()
+                    && self
+                        .shell
+                        .panel_for_surface(&panel_surface)
+                        .is_some_and(|p| {
+                            p.keyboard_interactivity == KeyboardInteractivity::OnDemand
+                        })
                 {
-                    let expected = Some(FocusTarget::X11(x11.clone()));
-                    if self.keyboard.current_focus() != expected {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(self, Some(FocusTarget::ShellPanel(panel_surface)), serial);
+                }
+            } else {
+                if state == ButtonState::Pressed
+                    && self.is_mod_held()
+                    && (button == BTN_LEFT || button == BTN_RIGHT)
+                    && let Some((win_id, _, _)) = self.window_at_visual(px, py)
+                {
+                    if button == BTN_LEFT {
+                        self.dispatch(Action::BeginMove {
+                            window: win_id,
+                            pointer: (px, py),
+                        });
+                    } else {
+                        self.dispatch(Action::BeginResize {
+                            window: win_id,
+                            pointer: (px, py),
+                        });
+                    }
+                    return;
+                }
+
+                if state == ButtonState::Pressed
+                    && self.popup_surface_under_pointer().is_none()
+                    && let Some((win_id, _, _)) = self.window_at_visual(px, py)
+                {
+                    self.dispatch(Action::FocusWindow { id: win_id });
+                    // Clicking a managed window while an OnDemand shell panel held keyboard focus
+                    // or an X11 window drifted out of focus restores keyboard focus cleanly.
+                    let expected = self.focused_window_target();
+                    if self.shell.exclusive_keyboard_surface().is_none()
+                        && self.keyboard.current_focus() != expected
+                    {
                         let keyboard = self.keyboard.clone();
                         keyboard.set_focus(self, expected, serial);
                     }
@@ -1350,7 +1764,25 @@ impl KylverState {
     }
 
     fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows
+        //    (Top is skipped while a fullscreen window covers the output).
+        if let Some(hit) = self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Top),
+            panel_layer_rank(PanelLayer::Overlay),
+        ) {
+            return Some(hit);
+        }
+
+        // 2. Popups and X11 override-redirect menus sit above regular windows and the bar.
         if let Some(hit) = self.popup_surface_under_pointer() {
+            return Some(hit);
+        }
+
+        // 3. Docked Bar layer panels sit above managed windows (unless fullscreen).
+        if let Some(hit) = self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Bar),
+            panel_layer_rank(PanelLayer::Bar),
+        ) {
             return Some(hit);
         }
 
@@ -1416,7 +1848,11 @@ impl KylverState {
             return Some((FocusTarget::Wayland(wl_surface), surface_origin));
         }
 
-        None
+        // 5. Bottom and Background shell panels sit behind managed windows.
+        self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Background),
+            panel_layer_rank(PanelLayer::Bottom),
+        )
     }
 
     fn popup_surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
@@ -1697,7 +2133,9 @@ impl XdgShellHandler for KylverState {
             .grab_popup(FocusTarget::Wayland(root_surface), kind, &seat, serial)
         {
             Ok(mut grab) => {
-                if let Some(keyboard) = seat.get_keyboard() {
+                if self.shell.exclusive_keyboard_surface().is_none()
+                    && let Some(keyboard) = seat.get_keyboard()
+                {
                     if keyboard.is_grabbed()
                         && !(keyboard.has_grab(serial)
                             || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
@@ -1780,6 +2218,14 @@ impl XdgShellHandler for KylverState {
                 fullscreen: false,
             });
         }
+    }
+
+    fn title_changed(&mut self, _surface: ToplevelSurface) {
+        self.push_shell_state_snapshot();
+    }
+
+    fn app_id_changed(&mut self, _surface: ToplevelSurface) {
+        self.push_shell_state_snapshot();
     }
 }
 
@@ -2070,5 +2516,25 @@ pub const fn vt_switch_target(raw_keysym: u32) -> Option<i32> {
         Some((raw_keysym - XF86_SWITCH_VT_1 + 1) as i32)
     } else {
         None
+    }
+}
+
+fn managed_window_metadata(window: &ManagedWindow) -> (String, String) {
+    match window {
+        ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
+            let data = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|mutex| mutex.lock().ok());
+            (
+                data.as_ref()
+                    .and_then(|d| d.app_id.clone())
+                    .unwrap_or_default(),
+                data.as_ref()
+                    .and_then(|d| d.title.clone())
+                    .unwrap_or_default(),
+            )
+        }),
+        ManagedWindow::X11(x11) => (x11.class(), x11.title()),
     }
 }
