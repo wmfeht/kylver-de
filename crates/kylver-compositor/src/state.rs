@@ -705,7 +705,9 @@ impl KylverState {
                     .get(&id)
                     .map(managed_window_metadata)
                     .unwrap_or_default();
-                let pose = self.visual_pose(id).unwrap_or(win_state.desired_pose);
+                let pose = self
+                    .visual_pose(id)
+                    .unwrap_or_else(|| win_state.desired_pose.clone());
                 let geometry = [
                     pose.rect.x.round() as i32,
                     pose.rect.y.round() as i32,
@@ -1239,6 +1241,11 @@ impl KylverState {
                 }
                 None => (String::new(), String::new(), false),
             };
+            let overview = self.core.overview();
+            let pose = self
+                .reconciler
+                .visual_pose(win.id)
+                .unwrap_or_else(|| win.desired_pose.clone());
             let ctx = WindowDecorationContext {
                 window_id: win.id,
                 focused: focused_id == Some(win.id),
@@ -1255,6 +1262,11 @@ impl KylverState {
                 window_count,
                 app_id,
                 title,
+                in_overview: overview.active,
+                overview_selected: overview.active && overview.selected == Some(win.id),
+                overview_hovered: overview.active && overview.hovered == Some(win.id),
+                scale: pose.scale,
+                tab_strip: win.desired_pose.tab_strip.clone(),
             };
             self.ssd_engine.update_window(
                 &mut self.decoration_registry,
@@ -1273,7 +1285,7 @@ impl KylverState {
     pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
         self.reconciler
             .visual_pose(id)
-            .or_else(|| self.core.window(id).map(|w| w.desired_pose))
+            .or_else(|| self.core.window(id).map(|w| w.desired_pose.clone()))
     }
 
     fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
@@ -1373,6 +1385,8 @@ impl KylverState {
             window_count: self.core.window_order().len(),
             master_ratio: self.core.master_ratio(),
             focused_floating,
+            active_layout: self.core.active_layout_id().to_owned(),
+            overview_active: self.core.is_overview_active(),
         }
     }
 
@@ -1904,7 +1918,9 @@ impl KylverState {
         if let Some(&win_id) = self.surface_to_window.get(&surface.id())
             && let Some(win) = self.core.window(win_id)
         {
-            let pose = self.visual_pose(win_id).unwrap_or(win.desired_pose);
+            let pose = self
+                .visual_pose(win_id)
+                .unwrap_or_else(|| win.desired_pose.clone());
             let vis_w = f64::from((pose.rect.width * pose.scale).max(1.0));
             let vis_h = f64::from((pose.rect.height * pose.scale).max(1.0));
             let vis_x = f64::from(pose.rect.x)
@@ -2575,7 +2591,13 @@ impl KylverState {
             .core
             .windows_back_to_front()
             .into_iter()
-            .map(|w| (w.id, self.visual_pose(w.id).unwrap_or(w.desired_pose)))
+            .map(|w| {
+                (
+                    w.id,
+                    self.visual_pose(w.id)
+                        .unwrap_or_else(|| w.desired_pose.clone()),
+                )
+            })
             .collect();
         ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
         ordered.reverse();
@@ -2661,7 +2683,13 @@ impl KylverState {
             .core
             .windows_back_to_front()
             .into_iter()
-            .map(|w| (w.id, self.visual_pose(w.id).unwrap_or(w.desired_pose)))
+            .map(|w| {
+                (
+                    w.id,
+                    self.visual_pose(w.id)
+                        .unwrap_or_else(|| w.desired_pose.clone()),
+                )
+            })
             .collect();
         ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
         ordered.reverse();

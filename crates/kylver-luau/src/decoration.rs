@@ -500,6 +500,10 @@ fn build_decoration_ctx(
     tbl.set("window_count", ctx.window_count)?;
     tbl.set("app_id", ctx.app_id.as_str())?;
     tbl.set("title", ctx.title.as_str())?;
+    tbl.set("in_overview", ctx.in_overview)?;
+    tbl.set("overview_selected", ctx.overview_selected)?;
+    tbl.set("overview_hovered", ctx.overview_hovered)?;
+    tbl.set("scale", f64::from(ctx.scale))?;
 
     let defaults_tbl = lua.create_table()?;
     for (k, v) in defaults {

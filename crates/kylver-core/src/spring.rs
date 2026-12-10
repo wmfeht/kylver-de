@@ -13,6 +13,9 @@ pub struct SpringConfig {
     pub geometry_omega: f32,
     /// Angular frequency `omega` in rad/s for scale, rotation, and opacity springs.
     pub visual_omega: f32,
+    /// Unified angular frequency `omega` in rad/s used for `x`, `y`, and `scale` during
+    /// overview zoom-in / zoom-out transitions so trajectories stay straight without curved wobble.
+    pub overview_omega: f32,
     /// Position/size settling threshold in logical pixels.
     pub position_epsilon: f32,
     /// Position/size velocity settling threshold in logical pixels/sec.
@@ -28,6 +31,7 @@ impl Default for SpringConfig {
         Self {
             geometry_omega: 28.0,
             visual_omega: 32.0,
+            overview_omega: 30.0,
             position_epsilon: 0.25,
             velocity_epsilon: 1.0,
             scalar_epsilon: 0.001,
@@ -121,8 +125,8 @@ struct AnimatedWindow {
 impl AnimatedWindow {
     /// Initializes a newly opened window at its target rect with a subtle pop-in spring
     /// (scale `0.94 -> target`, opacity `0.0 -> target`) so it never flies in from `(0, 0)`.
-    fn spawn(target: WindowPose) -> Self {
-        let mut initial_pose = target;
+    fn spawn(target: &WindowPose) -> Self {
+        let mut initial_pose = target.clone();
         initial_pose.scale = (target.scale * 0.94).max(0.1);
         initial_pose.opacity = 0.0;
 
@@ -138,7 +142,7 @@ impl AnimatedWindow {
         }
     }
 
-    fn snap(&mut self, target: WindowPose) {
+    fn snap(&mut self, target: &WindowPose) {
         self.x.snap(target.rect.x);
         self.y.snap(target.rect.y);
         self.width.snap(target.rect.width);
@@ -146,21 +150,38 @@ impl AnimatedWindow {
         self.scale.snap(target.scale);
         self.rotation.snap(target.rotation);
         self.opacity.snap(target.opacity);
-        self.pose = target;
+        self.pose = target.clone();
     }
 
-    fn step(&mut self, target: WindowPose, cfg: SpringConfig, dt_secs: f32) -> bool {
+    fn step(
+        &mut self,
+        target: &WindowPose,
+        cfg: SpringConfig,
+        dt_secs: f32,
+        use_overview_omega: bool,
+    ) -> bool {
+        let pos_omega = if use_overview_omega {
+            cfg.overview_omega
+        } else {
+            cfg.geometry_omega
+        };
+        let scale_omega = if use_overview_omega {
+            cfg.overview_omega
+        } else {
+            cfg.visual_omega
+        };
+
         let mut active = false;
         active |= self.x.step(
             target.rect.x,
-            cfg.geometry_omega,
+            pos_omega,
             dt_secs,
             cfg.position_epsilon,
             cfg.velocity_epsilon,
         );
         active |= self.y.step(
             target.rect.y,
-            cfg.geometry_omega,
+            pos_omega,
             dt_secs,
             cfg.position_epsilon,
             cfg.velocity_epsilon,
@@ -181,7 +202,7 @@ impl AnimatedWindow {
         );
         active |= self.scale.step(
             target.scale,
-            cfg.visual_omega,
+            scale_omega,
             dt_secs,
             cfg.scalar_epsilon,
             cfg.scalar_velocity_epsilon,
@@ -214,6 +235,9 @@ impl AnimatedWindow {
             z_index: target.z_index,
             opacity: self.opacity.value.clamp(0.0, 1.0),
             decorations: target.decorations,
+            hidden: target.hidden,
+            hover_focusable: target.hover_focusable,
+            tab_strip: target.tab_strip.clone(),
         };
 
         active
@@ -260,16 +284,22 @@ impl SpringReconciler {
     /// Returns the current reconciled visual [`WindowPose`] for `id`, if tracked.
     #[must_use]
     pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
-        self.windows.get(&id).map(|w| w.pose)
+        self.windows.get(&id).map(|w| w.pose.clone())
     }
 
     /// Advances all window springs by `dt_secs` toward `state`'s desired poses.
     ///
-    /// Windows currently under direct pointer manipulation snap 1:1 with zero spring lag:
+    /// Windows currently under direct pointer manipulation or layout-requested 1:1 snap
+    /// (`state.snap_tiled_springs()`) snap immediately with zero spring lag:
     /// - During [`ActiveGrab::Move`], the grabbed window snaps 1:1 while other windows still spring.
     /// - During [`ActiveGrab::Resize`] in floating mode, the resized window snaps 1:1.
     /// - During [`ActiveGrab::Resize`] in tiled mode, all tiled windows snap 1:1 so dividers stay
     ///   locked to the cursor.
+    /// - When `state.snap_tiled_springs()` is `true` (e.g. during live touchpad swipe or
+    ///   plugin-driven live resize), all tiled windows snap 1:1.
+    /// - When `state.is_overview_active()` or any window's scale differs from `1.0`, `x`, `y`,
+    ///   and `scale` all advance with [`SpringConfig::overview_omega`] uniformly so zoom
+    ///   transitions follow straight, wobble-free paths.
     ///
     /// Returns `true` if any spring remains in motion after this step.
     pub fn reconcile(&mut self, state: &CompositorState, dt_secs: f32) -> bool {
@@ -278,13 +308,25 @@ impl SpringReconciler {
         let live_ids: BTreeSet<WindowId> = visible_order.iter().copied().collect();
         self.windows.retain(|id, _| live_ids.contains(id));
 
+        let use_overview_omega = state.is_overview_active()
+            || visible_order.iter().any(|id| {
+                state
+                    .window(*id)
+                    .is_some_and(|w| (w.desired_pose.scale - 1.0).abs() > 0.005)
+            })
+            || self
+                .windows
+                .values()
+                .any(|w| (w.pose.scale - 1.0).abs() > 0.005);
+
+        let snap_tiled = state.snap_tiled_springs();
         let mut any_active = false;
         for &id in &visible_order {
             let Some(win) = state.window(id) else {
                 continue;
             };
-            let target = win.desired_pose;
-            let snap_now = should_snap_window(state.active_grab(), id, win.floating);
+            let target = &win.desired_pose;
+            let snap_now = should_snap_window(state.active_grab(), id, win.floating, snap_tiled);
 
             let entry = self
                 .windows
@@ -293,7 +335,7 @@ impl SpringReconciler {
 
             if snap_now {
                 entry.snap(target);
-            } else if entry.step(target, self.config, clamped_dt) {
+            } else if entry.step(target, self.config, clamped_dt, use_overview_omega) {
                 any_active = true;
             }
         }
@@ -302,11 +344,16 @@ impl SpringReconciler {
         any_active
     }
 
-    /// Hit-tests reconciled visual poses front-to-back against a logical pointer coordinate.
+    /// Hit-tests reconciled visual poses front-to-back against a logical pointer coordinate,
+    /// skipping hidden windows (e.g. inactive tabs).
     #[must_use]
     pub fn window_at(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
-        let mut list: Vec<(WindowId, WindowPose)> =
-            self.windows.iter().map(|(&id, w)| (id, w.pose)).collect();
+        let mut list: Vec<(WindowId, &WindowPose)> = self
+            .windows
+            .iter()
+            .filter(|(_, w)| !w.pose.hidden)
+            .map(|(&id, w)| (id, &w.pose))
+            .collect();
         list.sort_by_key(|(id, pose)| (pose.z_index, *id));
         for (id, pose) in list.into_iter().rev() {
             if let Some((lx, ly)) = pose.hit_test_local(px, py) {
@@ -317,7 +364,15 @@ impl SpringReconciler {
     }
 }
 
-fn should_snap_window(grab: Option<&ActiveGrab>, id: WindowId, is_floating: bool) -> bool {
+fn should_snap_window(
+    grab: Option<&ActiveGrab>,
+    id: WindowId,
+    is_floating: bool,
+    snap_tiled_springs: bool,
+) -> bool {
+    if snap_tiled_springs && !is_floating {
+        return true;
+    }
     match grab {
         Some(ActiveGrab::Move { window, .. }) => *window == id,
         Some(ActiveGrab::Resize {
@@ -498,5 +553,139 @@ mod tests {
             reconciler.visual_pose(w2).expect("w2").rect,
             state.window(w2).expect("w2").desired_pose.rect
         );
+    }
+
+    #[test]
+    fn overview_transition_uses_unified_overview_omega_without_curved_wobble() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        // Choose distinct geometry_omega and visual_omega so unified overview_omega is verifiable.
+        let cfg = SpringConfig {
+            geometry_omega: 16.0,
+            visual_omega: 48.0,
+            overview_omega: 30.0,
+            ..SpringConfig::default()
+        };
+        let mut reconciler = SpringReconciler::new(cfg);
+        for _ in 0..200 {
+            if !reconciler.reconcile(&state, 1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!reconciler.is_animating());
+
+        let start_pose = reconciler.visual_pose(w1).expect("w1");
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let target_pose = state.window(w1).expect("w1").desired_pose.clone();
+
+        // Advance one frame: x, y, and scale must all cover the exact same normalized progress!
+        assert!(reconciler.reconcile(&state, 1.0 / 60.0));
+        let mid_pose = reconciler.visual_pose(w1).expect("w1");
+
+        let dx = target_pose.rect.x - start_pose.rect.x;
+        let ds = target_pose.scale - start_pose.scale;
+        assert!(dx.abs() > 1.0 && ds.abs() > 0.05);
+        let progress_x = (mid_pose.rect.x - start_pose.rect.x) / dx;
+        let progress_s = (mid_pose.scale - start_pose.scale) / ds;
+        assert!(
+            (progress_x - progress_s).abs() < 1e-4,
+            "x progress ({progress_x}) and scale progress ({progress_s}) must match under unified overview_omega"
+        );
+    }
+
+    #[test]
+    fn reconciler_skips_hidden_windows_in_window_at_and_honors_snap_tiled_springs() {
+        use crate::{LayoutEffects, LayoutEngine, LayoutEvent, LayoutInput, LayoutOutput};
+
+        struct HiddenAndSnapLayout {
+            hidden_w2: bool,
+            offset_x: f32,
+        }
+
+        impl LayoutEngine for HiddenAndSnapLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                let mut out = LayoutOutput::new();
+                for w in &input.windows {
+                    out.insert(
+                        w.id,
+                        WindowPose {
+                            rect: Rect::new(self.offset_x, 0.0, 500.0, 500.0),
+                            z_index: if w.id == WindowId(2) { 10 } else { 1 },
+                            hidden: self.hidden_w2 && w.id == WindowId(2),
+                            ..WindowPose::default()
+                        },
+                    );
+                }
+                Ok(out)
+            }
+
+            fn on_event(
+                &mut self,
+                _workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                if let LayoutEvent::GestureSwipe { dx, .. } = event {
+                    self.offset_x += dx;
+                    return Ok(LayoutEffects {
+                        handled: true,
+                        snap_springs: true,
+                        ..LayoutEffects::default()
+                    });
+                }
+                Ok(LayoutEffects::default())
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let mut engine = HiddenAndSnapLayout {
+            hidden_w2: true,
+            offset_x: 20.0,
+        };
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = crate::reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = crate::reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        for _ in 0..120 {
+            if !reconciler.reconcile(&state, 1.0 / 60.0) {
+                break;
+            }
+        }
+        // w2 has higher z_index (10 > 1) but is hidden -> window_at must hit w1!
+        assert_eq!(
+            reconciler.window_at(100.0, 100.0).map(|(id, _, _)| id),
+            Some(w1)
+        );
+
+        // Live gesture swipe requests snap_springs -> tiled window snaps 1:1 immediately.
+        let _ = crate::reduce_with_layout(
+            &mut state,
+            Action::LayoutGesture {
+                phase: crate::GesturePhase::Update,
+                fingers: 3,
+                dx: 140.0,
+                dy: 0.0,
+                vx: 0.0,
+                vy: 0.0,
+            },
+            Some(&mut engine),
+        );
+        assert!(state.snap_tiled_springs());
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert_eq!(reconciler.visual_pose(w1).expect("w1").rect.x, 160.0);
     }
 }

@@ -873,7 +873,9 @@ pub fn sync_window_decorations(
     let mut next_plans = HashMap::new();
 
     for win in state.core.windows_back_to_front() {
-        let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
+        let pose = state
+            .visual_pose(win.id)
+            .unwrap_or_else(|| win.desired_pose.clone());
         let vis_w = (pose.rect.width * pose.scale).round().max(1.0) as u32;
         let vis_h = (pose.rect.height * pose.scale).round().max(1.0) as u32;
         let compiled = state
@@ -1668,7 +1670,9 @@ pub fn build_scene_elements_with_options(
         .into_iter()
         .filter(|win| options.only_window.is_none_or(|target| win.id == target))
         .map(|win| {
-            let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
+            let pose = state
+                .visual_pose(win.id)
+                .unwrap_or_else(|| win.desired_pose.clone());
             (win.id, pose, win.committed_size, win.fullscreen)
         })
         .collect();
@@ -1703,7 +1707,8 @@ pub fn build_scene_elements_with_options(
 
     // 3b. Active xdg_popup trees (Chromium context menus, tooltips, dropdowns, submenus) rendered
     // ABOVE all windows and the top bar, unclipped by parent window bounds.
-    for &(win_id, pose, _, _) in &ordered {
+    for (win_id, pose, _, _) in &ordered {
+        let win_id = *win_id;
         let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
             continue;
         };

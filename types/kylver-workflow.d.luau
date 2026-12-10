@@ -1,4 +1,9 @@
+--!strict
 -- Strict Luau type definitions for `kylver-de` capability-gated workflow / keybind plugins.
+
+export type LayoutValue = boolean | number | string | { LayoutValue } | { [string]: LayoutValue }
+
+export type Direction = "left" | "right" | "up" | "down"
 
 export type ActionSpec = {
 	type: string,
@@ -11,6 +16,8 @@ export type WorkflowContext = {
 	window_count: number,
 	master_ratio: number,
 	focused_floating: boolean,
+	active_layout: string,
+	overview_active: boolean,
 	defaults: { [string]: boolean | number | string },
 }
 
@@ -21,12 +28,24 @@ export type KylverActions = {
 	swap_master: () -> ActionSpec,
 	toggle_floating: () -> ActionSpec,
 	toggle_launcher: () -> ActionSpec,
+	open_wallpaper_picker: () -> ActionSpec,
+	next_wallpaper: () -> ActionSpec,
+	open_capture_overlay: (mode: string?) -> ActionSpec,
+	toggle_recording: () -> ActionSpec,
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,
 	switch_workspace: (workspace: number) -> ActionSpec,
 	move_to_workspace: (workspace: number) -> ActionSpec,
 	spawn: (program: string, args: { string }?) -> ActionSpec,
+	toggle_overview: () -> ActionSpec,
+	focus_direction: (dir: Direction) -> ActionSpec,
+	move_direction: (dir: Direction) -> ActionSpec,
+	toggle_fullscreen: () -> ActionSpec,
+	switch_focus_floating_tiling: () -> ActionSpec,
+	focus_workspace_delta: (delta: number) -> ActionSpec,
+	focus_workspace_previous: () -> ActionSpec,
+	layout_command: (command: string, args: { [string]: LayoutValue }?) -> ActionSpec,
 }
 
 export type KylverApi = {
