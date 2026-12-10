@@ -211,6 +211,7 @@ fn run_loop(
                 Timer::from_duration(Duration::from_millis(8)),
                 |_, _, data: &mut LoopData| {
                     data.state.poll_plugin_reloads();
+                    let _ = data.state.tick_animations();
                     data.state.send_frame_callbacks();
                     TimeoutAction::ToDuration(Duration::from_millis(16))
                 },

@@ -5,7 +5,8 @@ use std::{
 };
 
 use kylver_core::{
-    Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, Size, WindowId,
+    Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, Size, SpringConfig,
+    SpringReconciler, WindowId, WindowPose,
 };
 use kylver_luau::{LayoutPluginRegistry, PluginWatcher, WorkflowContext, WorkflowRegistry};
 use smithay::{
@@ -81,6 +82,10 @@ impl ClientData for ClientState {
 pub struct KylverState {
     /// Pure Elm compositor model.
     pub core: CoreState,
+    /// Critically damped spring reconciler driving `current_visual_state` toward `DesiredState`.
+    pub reconciler: SpringReconciler,
+    /// Timestamp of the previous animation tick.
+    pub last_tick: Instant,
     /// Sandboxed Luau layout plugin registry (active plugin defaults to `kylver.master`).
     pub layout_registry: LayoutPluginRegistry,
     /// Capability-gated Luau keybind & workflow plugin registry (`kylver.keybinds` by default).
@@ -203,8 +208,11 @@ impl KylverState {
         let terminal_cmd =
             std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
 
+        let now = Instant::now();
         Ok(Self {
             core: CoreState::new(initial_size),
+            reconciler: SpringReconciler::new(SpringConfig::default()),
+            last_tick: now,
             layout_registry,
             workflow_registry,
             plugin_watcher,
@@ -226,7 +234,7 @@ impl KylverState {
             windows: HashMap::new(),
             surface_to_window: HashMap::new(),
             pointer_location: (0.0, 0.0).into(),
-            start_time: Instant::now(),
+            start_time: now,
             should_quit: false,
             track_renderer_buffers,
             terminal_cmd,
@@ -261,6 +269,31 @@ impl KylverState {
         for effect in effects {
             self.execute_effect(effect);
         }
+        // Keep visual state synchronized immediately for snapped live drags and newly opened windows.
+        let _ = self.reconciler.reconcile(&self.core, 0.0);
+    }
+
+    /// Advances critically damped window springs by elapsed frame time. Returns `true` if any
+    /// animation is still in progress.
+    pub fn tick_animations(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        self.reconciler.reconcile(&self.core, dt)
+    }
+
+    /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose.
+    #[must_use]
+    pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
+        self.reconciler
+            .visual_pose(id)
+            .or_else(|| self.core.window(id).map(|w| w.desired_pose))
+    }
+
+    fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
+        self.reconciler
+            .window_at(px, py)
+            .or_else(|| self.core.window_at(px, py))
     }
 
     /// Polls the filesystem watcher and live-reloads `.luau` layout and workflow plugins when
@@ -484,7 +517,7 @@ impl KylverState {
                 if state == ButtonState::Pressed
                     && self.is_mod_held()
                     && (button == BTN_LEFT || button == BTN_RIGHT)
-                    && let Some((win_id, _, _)) = self.core.window_at(px, py)
+                    && let Some((win_id, _, _)) = self.window_at_visual(px, py)
                 {
                     if button == BTN_LEFT {
                         self.dispatch(Action::BeginMove {
@@ -501,7 +534,7 @@ impl KylverState {
                 }
 
                 if state == ButtonState::Pressed
-                    && let Some((win_id, _, _)) = self.core.window_at(px, py)
+                    && let Some((win_id, _, _)) = self.window_at_visual(px, py)
                 {
                     self.dispatch(Action::FocusWindow { id: win_id });
                 }
@@ -558,17 +591,13 @@ impl KylverState {
     }
 
     fn surface_under_pointer(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let (win_id, _, _) = self.core.window_at(
+        let (win_id, _, _) = self.window_at_visual(
             self.pointer_location.x as f32,
             self.pointer_location.y as f32,
         )?;
-        let win_state = self.core.window(win_id)?;
+        let pose = self.visual_pose(win_id)?;
         let toplevel = self.windows.get(&win_id)?;
-        let origin: Point<f64, Logical> = (
-            f64::from(win_state.desired_pose.rect.x),
-            f64::from(win_state.desired_pose.rect.y),
-        )
-            .into();
+        let origin: Point<f64, Logical> = (f64::from(pose.rect.x), f64::from(pose.rect.y)).into();
         Some((toplevel.wl_surface().clone(), origin))
     }
 }

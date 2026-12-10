@@ -1,8 +1,13 @@
 //! Pure Elm-style `(State, Action) -> (DesiredState, Effects[])` compositor core, three-geometry
-//! window model (configured, committed, visual [`WindowPose`]), inverse hit-testing, interactive
-//! move/resize grab state machines, and pluggable [`LayoutEngine`] support.
+//! window model (configured, committed, visual [`WindowPose`]), critically damped spring
+//! reconciliation ([`SpringReconciler`]), inverse hit-testing, interactive move/resize grab state
+//! machines, and pluggable [`LayoutEngine`] support.
+
+pub mod spring;
 
 use std::collections::BTreeMap;
+
+pub use spring::{SpringConfig, SpringReconciler, SpringScalar};
 
 /// Unique compositor-assigned identifier for a managed toplevel window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

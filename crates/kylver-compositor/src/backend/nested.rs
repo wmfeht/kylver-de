@@ -17,6 +17,7 @@ use smithay::{
                 Id, Kind,
                 solid::SolidColorRenderElement,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+                utils::RescaleRenderElement,
             },
             gles::GlesRenderer,
             utils::{CommitCounter, draw_render_elements},
@@ -27,7 +28,7 @@ use smithay::{
         wayland_server::Display,
         winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::WindowAttributes},
     },
-    utils::{Physical, Rectangle, Transform},
+    utils::{Physical, Rectangle, Scale, Transform},
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::{info, warn};
@@ -154,6 +155,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .dispatch_clients(&mut state)
             .context("Wayland client dispatch failed")?;
 
+        let _animating = state.tick_animations();
+
         let size = backend.window_size();
         let damage = Rectangle::from_size(size);
 
@@ -162,30 +165,44 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 .bind()
                 .map_err(|err| anyhow::anyhow!("failed to bind winit framebuffer: {err}"))?;
 
-            let ordered = state.core.windows_back_to_front();
             let focused_id = state.core.focused_window();
             let grabbed_id = state.core.grabbed_window();
             let drop_target_id = state.core.active_drop_target();
 
+            let mut ordered: Vec<(WindowId, kylver_core::WindowPose, kylver_core::Size)> = state
+                .core
+                .windows_back_to_front()
+                .into_iter()
+                .map(|win| {
+                    let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
+                    (win.id, pose, win.committed_size)
+                })
+                .collect();
+            ordered.sort_by_key(|(id, pose, _)| (pose.z_index, *id));
+
             let mut per_window: Vec<(
                 SolidColorRenderElement,
-                Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
+                Vec<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
             )> = Vec::with_capacity(ordered.len());
 
             // Build window draw batches in back-to-front order so floating/dragged windows
             // cleanly draw both their border and surface above tiled neighbors.
-            for win in &ordered {
-                let rect = win.desired_pose.rect;
-                let x = rect.x.round() as i32;
-                let y = rect.y.round() as i32;
-                let w = (rect.width.round() as i32).max(1);
-                let h = (rect.height.round() as i32).max(1);
+            for &(win_id, pose, committed_size) in &ordered {
+                let vis_w = (pose.rect.width * pose.scale).max(1.0);
+                let vis_h = (pose.rect.height * pose.scale).max(1.0);
+                let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+                let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
 
-                let (border_color, border_px) = if grabbed_id == Some(win.id) {
+                let x = vis_x.round() as i32;
+                let y = vis_y.round() as i32;
+                let w = (vis_w.round() as i32).max(1);
+                let h = (vis_h.round() as i32).max(1);
+
+                let (border_color, border_px) = if grabbed_id == Some(win_id) {
                     (GRABBED_BORDER_COLOR, ACTIVE_BORDER_PX)
-                } else if drop_target_id == Some(win.id) {
+                } else if drop_target_id == Some(win_id) {
                     (DROP_TARGET_BORDER_COLOR, ACTIVE_BORDER_PX)
-                } else if focused_id == Some(win.id) {
+                } else if focused_id == Some(win_id) {
                     (FOCUSED_BORDER_COLOR, BORDER_PX)
                 } else {
                     (UNFOCUSED_BORDER_COLOR, BORDER_PX)
@@ -195,7 +212,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     (x - border_px, y - border_px).into(),
                     (w + border_px * 2, h + border_px * 2).into(),
                 );
-                let win_border_id = border_ids.entry(win.id).or_insert_with(Id::new).clone();
+                let win_border_id = border_ids.entry(win_id).or_insert_with(Id::new).clone();
                 let border_elem = SolidColorRenderElement::new(
                     win_border_id,
                     border_rect,
@@ -204,9 +221,19 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     Kind::Unspecified,
                 );
 
+                let (sx, sy) = if committed_size.width > 0 && committed_size.height > 0 {
+                    (
+                        (f64::from(vis_w) / f64::from(committed_size.width)).clamp(0.05, 8.0),
+                        (f64::from(vis_h) / f64::from(committed_size.height)).clamp(0.05, 8.0),
+                    )
+                } else {
+                    (f64::from(pose.scale), f64::from(pose.scale))
+                };
+                let surface_scale = Scale::from((sx, sy));
+
                 let surfaces = state
                     .windows
-                    .get(&win.id)
+                    .get(&win_id)
                     .map(|toplevel| {
                         render_elements_from_surface_tree::<
                             _,
@@ -216,9 +243,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             toplevel.wl_surface(),
                             (x, y),
                             1.0,
-                            win.desired_pose.opacity,
+                            pose.opacity,
                             Kind::Unspecified,
                         )
+                        .into_iter()
+                        .map(|elem| {
+                            RescaleRenderElement::from_element(elem, (x, y).into(), surface_scale)
+                        })
+                        .collect()
                     })
                     .unwrap_or_default();
 
