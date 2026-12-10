@@ -1,25 +1,31 @@
-//! Shared scene element construction, top bar buffer synchronization, and software cursor
-//! sprite generation used by both the nested (`winit`) and bare-metal TTY (`drm`) backends.
+//! Shared 1:1 native-pixel scene construction, clip/pad geometry, zero-copy resize crossfade,
+//! top bar buffer synchronization, and software cursor sprite generation used by both the nested
+//! (`winit`) and bare-metal TTY (`drm`) backends.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
-use kylver_core::{Action, WindowId};
+use kylver_core::{Action, Size, WindowId};
 use kylver_gpu::RunePanelRenderer;
 use kylver_kit::top_bar::{MIN_WORKSPACE_SLOTS, TopBarState};
+use kylver_tokens::SemanticTokens;
 use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Color32F, ImportAll, ImportMem,
+            Color32F, ImportAll, ImportMem, Renderer, Texture,
             element::{
                 Id, Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::SolidColorRenderElement,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
-                utils::RescaleRenderElement,
+                texture::{TextureBuffer, TextureRenderElement},
+                utils::{CropRenderElement, RescaleRenderElement},
             },
-            gles::GlesRenderer,
-            utils::CommitCounter,
+            gles::{GlesRenderer, GlesTexture},
+            utils::{CommitCounter, with_renderer_surface_state},
         },
     },
     render_elements,
@@ -36,6 +42,10 @@ const UNFOCUSED_BORDER: Color32F = Color32F::new(0.22, 0.26, 0.34, 1.0);
 const GRABBED_BORDER: Color32F = Color32F::new(0.98, 0.78, 0.36, 1.0);
 const DROP_TARGET_BORDER: Color32F = Color32F::new(0.38, 0.88, 0.62, 1.0);
 const BORDER_WIDTH_PX: i32 = 2;
+const ACTIVE_BORDER_WIDTH_PX: i32 = 3;
+
+/// Duration of the Niri-style ease-out crossfade when a client commits a newly resized frame.
+const RESIZE_CROSSFADE_DURATION: Duration = Duration::from_millis(120);
 
 /// Software pointer cursor sprite width in pixels.
 pub const CURSOR_WIDTH: i32 = 16;
@@ -44,13 +54,175 @@ pub const CURSOR_HEIGHT: i32 = 22;
 
 render_elements! {
     /// Unified front-to-back render element enum consumed by `DrmCompositor` and nested drawing.
-    pub KylverRenderElement<R> where R: ImportAll + ImportMem;
+    pub KylverRenderElement<R> where R: ImportAll + ImportMem, R::TextureId: Texture + Clone + 'static;
     /// Software cursor overlay or Rune-rendered top status bar.
     Memory = MemoryRenderBufferRenderElement<R>,
-    /// Crisp 4-edge window border strips.
-    Border = SolidColorRenderElement,
-    /// Wayland client window surface (scaled smoothly during spring animations).
-    Surface = RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
+    /// Crisp outer window border strips and exposed grow-pad backdrop strips.
+    Solid = SolidColorRenderElement,
+    /// Fading previous 1:1 client texture shown briefly across resize reflow transitions.
+    Crossfade = CropRenderElement<RescaleRenderElement<TextureRenderElement<R::TextureId>>>,
+    /// Live 1:1 Wayland client surface clipped cleanly to the animated window rect.
+    Surface = CropRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
+}
+
+struct WindowSnapshot {
+    committed_size: Size,
+    buffer: TextureBuffer<GlesTexture>,
+}
+
+struct ResizeCrossfade {
+    old_buffer: TextureBuffer<GlesTexture>,
+    started_at: Instant,
+    duration: Duration,
+}
+
+/// Persistent per-window render bookkeeping shared across frames by both `nested` and `drm`
+/// backends: stable element IDs for borders/pad strips plus zero-copy resize crossfade snapshots.
+#[derive(Default)]
+pub struct SceneRenderState {
+    border_ids: HashMap<WindowId, [Id; 4]>,
+    pad_ids: HashMap<WindowId, [Id; 2]>,
+    snapshots: HashMap<WindowId, WindowSnapshot>,
+    crossfades: HashMap<WindowId, ResizeCrossfade>,
+}
+
+impl SceneRenderState {
+    /// Creates an empty scene render state tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` while any window has an in-flight resize texture crossfade.
+    #[must_use]
+    pub fn has_active_crossfades(&self) -> bool {
+        !self.crossfades.is_empty()
+    }
+
+    fn prune_closed(&mut self, live: &HashSet<WindowId>) {
+        self.border_ids.retain(|id, _| live.contains(id));
+        self.pad_ids.retain(|id, _| live.contains(id));
+        self.snapshots.retain(|id, _| live.contains(id));
+        self.crossfades.retain(|id, _| live.contains(id));
+    }
+
+    fn update_snapshot(
+        &mut self,
+        win_id: WindowId,
+        committed_size: Size,
+        buffer: TextureBuffer<GlesTexture>,
+        now: Instant,
+    ) {
+        if let Some(prev) = self.snapshots.get(&win_id)
+            && prev.committed_size != committed_size
+            && prev.committed_size.width > 0
+            && prev.committed_size.height > 0
+            && committed_size.width > 0
+            && committed_size.height > 0
+        {
+            self.crossfades.insert(
+                win_id,
+                ResizeCrossfade {
+                    old_buffer: prev.buffer.clone(),
+                    started_at: now,
+                    duration: RESIZE_CROSSFADE_DURATION,
+                },
+            );
+        }
+
+        self.snapshots.insert(
+            win_id,
+            WindowSnapshot {
+                committed_size,
+                buffer,
+            },
+        );
+    }
+
+    fn active_crossfade(
+        &mut self,
+        win_id: WindowId,
+        now: Instant,
+    ) -> Option<(&TextureBuffer<GlesTexture>, f32)> {
+        let alpha = {
+            let fade = self.crossfades.get(&win_id)?;
+            crossfade_old_alpha(
+                now.saturating_duration_since(fade.started_at),
+                fade.duration,
+            )
+        };
+        if alpha <= 0.001 {
+            self.crossfades.remove(&win_id);
+            return None;
+        }
+        self.crossfades.get(&win_id).map(|f| (&f.old_buffer, alpha))
+    }
+}
+
+/// Computes the ease-out opacity (`1.0 -> 0.0`) of the previous 1:1 texture during a resize
+/// crossfade transition.
+#[must_use]
+pub fn crossfade_old_alpha(elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() || elapsed >= duration {
+        return 0.0;
+    }
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+    let remaining = 1.0 - t;
+    remaining * remaining
+}
+
+/// Computes up to two non-overlapping exposed backdrop pad rectangles (`[right_strip, bottom_strip]`)
+/// between the 1:1 committed client buffer size and the animated window clip rect.
+///
+/// Shrinking yields `[None, None]` (cropped cleanly with zero pad). Growing yields only the
+/// exposed strip(s) outside the committed client pixels, preserving translucent terminal alpha
+/// over the already-painted region while seamlessly filling growing edges with `surface.canvas`.
+#[must_use]
+pub fn compute_pad_strips(
+    clip: Rectangle<i32, Physical>,
+    committed: Size,
+    pose_scale: f32,
+) -> [Option<Rectangle<i32, Physical>>; 2] {
+    let vis_w = clip.size.w.max(0);
+    let vis_h = clip.size.h.max(0);
+    if vis_w == 0 || vis_h == 0 {
+        return [None, None];
+    }
+
+    if committed.width <= 0 || committed.height <= 0 {
+        return [Some(clip), None];
+    }
+
+    let scale = f64::from(pose_scale.max(0.05));
+    let cw = (f64::from(committed.width) * scale).round() as i32;
+    let ch = (f64::from(committed.height) * scale).round() as i32;
+    let covered_w = cw.clamp(0, vis_w);
+    let covered_h = ch.clamp(0, vis_h);
+
+    let right_strip = if vis_w > covered_w {
+        Some(Rectangle::<i32, Physical>::new(
+            (clip.loc.x + covered_w, clip.loc.y).into(),
+            (vis_w - covered_w, vis_h).into(),
+        ))
+    } else {
+        None
+    };
+
+    let bottom_strip = if vis_h > covered_h && covered_w > 0 {
+        Some(Rectangle::<i32, Physical>::new(
+            (clip.loc.x, clip.loc.y + covered_h).into(),
+            (covered_w, vis_h - covered_h).into(),
+        ))
+    } else {
+        None
+    };
+
+    [right_strip, bottom_strip]
+}
+
+fn pad_canvas_color() -> Color32F {
+    let c = SemanticTokens::dark_default().surface.base;
+    Color32F::new(c.r, c.g, c.b, c.a)
 }
 
 /// Synchronizes compositor workspace/layout snapshot into Rune, re-renders the top bar only when
@@ -93,18 +265,23 @@ pub fn sync_top_bar(
 }
 
 /// Builds the complete scene element list in **front-to-back** order (required by Smithay's
-/// `DrmCompositor` and damage tracker): optional software cursor, Rune top bar, then windows
-/// ordered front-to-back with crisp non-overlapping border edge strips.
+/// `DrmCompositor`; nested `winit` drawing reverses this vector to draw back-to-front).
+///
+/// Client textures are sampled **1:1 native** (only honoring explicit `pose.scale` transforms,
+/// never stretching to fit an in-flight resize rect), clipped cleanly to the animated rect via
+/// [`CropRenderElement`], padded on exposed growing strips with `surface.canvas`, and briefly
+/// crossfaded across newly committed resize frames.
 ///
 /// # Errors
 /// Returns an error if Smithay fails to upload the bar or cursor memory render buffer.
 pub fn build_scene_elements(
     renderer: &mut GlesRenderer,
     state: &KylverState,
-    border_ids: &mut HashMap<WindowId, [Id; 4]>,
+    scene: &mut SceneRenderState,
     bar_buffer: &MemoryRenderBuffer,
     cursor_buffer: Option<&MemoryRenderBuffer>,
 ) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
+    let now = Instant::now();
     let mut elements = Vec::new();
 
     // 1. Software cursor sprite (topmost on bare-metal TTY outputs).
@@ -139,8 +316,12 @@ pub fn build_scene_elements(
     let focused_id = state.core.focused_window();
     let grabbed_id = state.core.grabbed_window();
     let drop_target_id = state.core.active_drop_target();
+    let pad_color = pad_canvas_color();
 
-    let mut ordered: Vec<(WindowId, kylver_core::WindowPose, kylver_core::Size)> = state
+    let live_ids: HashSet<WindowId> = state.windows.keys().copied().collect();
+    scene.prune_closed(&live_ids);
+
+    let mut ordered: Vec<(WindowId, kylver_core::WindowPose, Size)> = state
         .core
         .windows_back_to_front()
         .into_iter()
@@ -149,58 +330,37 @@ pub fn build_scene_elements(
             (win.id, pose, win.committed_size)
         })
         .collect();
-    ordered.sort_by_key(|(_, pose, _)| pose.z_index);
+    ordered.sort_by_key(|(id, pose, _)| (pose.z_index, *id));
     ordered.reverse();
 
     for (win_id, pose, committed_size) in ordered {
-        let vis_w = (pose.rect.width * pose.scale).round().max(1.0) as i32;
-        let vis_h = (pose.rect.height * pose.scale).round().max(1.0) as i32;
-        let x = pose.rect.x.round() as i32;
-        let y = pose.rect.y.round() as i32;
+        let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+        let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+        let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+        let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
 
-        let border_color = if grabbed_id == Some(win_id) {
-            GRABBED_BORDER
+        let x = vis_x_f.round() as i32;
+        let y = vis_y_f.round() as i32;
+        let vis_w = (vis_w_f.round() as i32).max(1);
+        let vis_h = (vis_h_f.round() as i32).max(1);
+        let clip_rect = Rectangle::<i32, Physical>::new((x, y).into(), (vis_w, vis_h).into());
+
+        let (border_color, b) = if grabbed_id == Some(win_id) {
+            (GRABBED_BORDER, ACTIVE_BORDER_WIDTH_PX)
         } else if drop_target_id == Some(win_id) {
-            DROP_TARGET_BORDER
+            (DROP_TARGET_BORDER, ACTIVE_BORDER_WIDTH_PX)
         } else if focused_id == Some(win_id) {
-            FOCUSED_BORDER
+            (FOCUSED_BORDER, BORDER_WIDTH_PX)
         } else {
-            UNFOCUSED_BORDER
+            (UNFOCUSED_BORDER, BORDER_WIDTH_PX)
         };
 
-        let edge_ids = border_ids
+        // 3a. Outer non-overlapping 4-edge border strips (topmost within this window).
+        let edge_ids = scene
+            .border_ids
             .entry(win_id)
             .or_insert_with(|| [Id::new(), Id::new(), Id::new(), Id::new()]);
-        let b = BORDER_WIDTH_PX;
         let outer_w = vis_w + b * 2;
-
-        let (sx, sy) = if committed_size.width > 0 && committed_size.height > 0 {
-            (
-                (f64::from(vis_w) / f64::from(committed_size.width)).clamp(0.05, 8.0),
-                (f64::from(vis_h) / f64::from(committed_size.height)).clamp(0.05, 8.0),
-            )
-        } else {
-            (f64::from(pose.scale), f64::from(pose.scale))
-        };
-        let surface_scale = Scale::from((sx, sy));
-
-        if let Some(toplevel) = state.windows.get(&win_id) {
-            let surfaces =
-                render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
-                    renderer,
-                    toplevel.wl_surface(),
-                    (x, y),
-                    1.0,
-                    pose.opacity,
-                    Kind::Unspecified,
-                );
-            for elem in surfaces {
-                elements.push(KylverRenderElement::Surface(
-                    RescaleRenderElement::from_element(elem, (x, y).into(), surface_scale),
-                ));
-            }
-        }
-
         let border_rects = [
             Rectangle::<i32, Physical>::new((x - b, y - b).into(), (outer_w, b).into()),
             Rectangle::<i32, Physical>::new((x - b, y + vis_h).into(), (outer_w, b).into()),
@@ -208,13 +368,91 @@ pub fn build_scene_elements(
             Rectangle::<i32, Physical>::new((x + vis_w, y).into(), (b, vis_h).into()),
         ];
         for (edge_id, rect) in edge_ids.iter().zip(border_rects) {
-            elements.push(KylverRenderElement::Border(SolidColorRenderElement::new(
+            elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
                 edge_id.clone(),
                 rect,
                 CommitCounter::default(),
                 border_color,
                 Kind::Unspecified,
             )));
+        }
+
+        // 1:1 native pixel sampling: honor only explicit `pose.scale` (1.0 during resizes).
+        let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
+        let surface_scale = Scale::from((pose_scale, pose_scale));
+
+        // 3b. Render live client surface elements first so Smithay uploads any fresh buffer
+        // into `RendererSurfaceState` before we capture/compare its `GlesTexture` snapshot.
+        let mut live_surfaces = Vec::new();
+        if let Some(toplevel) = state.windows.get(&win_id) {
+            let wl_surface = toplevel.wl_surface();
+            let raw_surfaces =
+                render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
+                    renderer,
+                    wl_surface,
+                    (x, y),
+                    1.0,
+                    pose.opacity,
+                    Kind::Unspecified,
+                );
+            for elem in raw_surfaces {
+                let scaled = RescaleRenderElement::from_element(elem, (x, y).into(), surface_scale);
+                if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
+                    live_surfaces.push(KylverRenderElement::Surface(cropped));
+                }
+            }
+
+            // Capture zero-copy Arc<GlesTexture> snapshot of the root surface for resize crossfades.
+            let ctx_id = renderer.context_id();
+            let current_tex = with_renderer_surface_state(wl_surface, |rs| {
+                rs.texture::<GlesTexture>(ctx_id)
+                    .map(|tex| (tex.clone(), rs.buffer_scale().max(1), rs.buffer_transform()))
+            })
+            .flatten();
+            if let Some((tex, buf_scale, buf_transform)) = current_tex {
+                let tex_buf =
+                    TextureBuffer::from_texture(renderer, tex, buf_scale, buf_transform, None);
+                scene.update_snapshot(win_id, committed_size, tex_buf, now);
+            }
+        }
+
+        // 3c. Optional smooth ease-out crossfade of the previous 1:1 texture right over the new
+        // resized frame, clipped to the same animated rect.
+        if let Some((old_buf, old_alpha)) = scene.active_crossfade(win_id, now) {
+            let fade_elem = TextureRenderElement::from_texture_buffer(
+                (f64::from(x), f64::from(y)),
+                old_buf,
+                Some(old_alpha * pose.opacity),
+                None,
+                None,
+                Kind::Unspecified,
+            );
+            let scaled =
+                RescaleRenderElement::from_element(fade_elem, (x, y).into(), surface_scale);
+            if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
+                elements.push(KylverRenderElement::Crossfade(cropped));
+            }
+        }
+
+        // 3d. Live 1:1 cropped client surfaces.
+        elements.extend(live_surfaces);
+
+        // 3e. Exposed growing backdrop pad strips (`surface.canvas`) behind client surfaces.
+        let pad_ids = scene
+            .pad_ids
+            .entry(win_id)
+            .or_insert_with(|| [Id::new(), Id::new()]);
+        let pad_strips = compute_pad_strips(clip_rect, committed_size, pose.scale);
+        for (pad_id, maybe_rect) in pad_ids.iter().zip(pad_strips) {
+            if let Some(rect) = maybe_rect {
+                elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+                    pad_id.clone(),
+                    rect,
+                    CommitCounter::default(),
+                    pad_color,
+                    Kind::Unspecified,
+                )));
+            }
         }
     }
 
@@ -279,13 +517,11 @@ pub fn rasterize_cursor_rgba(pattern: &[&str]) -> Vec<u8> {
     let mut out = vec![0u8; (CURSOR_WIDTH * CURSOR_HEIGHT * 4) as usize];
     for (y, row) in pattern.iter().enumerate() {
         let bytes = row.as_bytes();
-        // Find interior span between first and last 'X' for rows that enclose the arrow body.
         let first_x = bytes.iter().position(|&b| b == b'X');
         let last_x = bytes.iter().rposition(|&b| b == b'X');
         for (x, &ch) in bytes.iter().enumerate() {
             let idx = (y * (CURSOR_WIDTH as usize) + x) * 4;
             if ch == b'X' {
-                // Dark border outline
                 out[idx] = 11;
                 out[idx + 1] = 14;
                 out[idx + 2] = 20;
@@ -295,7 +531,6 @@ pub fn rasterize_cursor_rgba(pattern: &[&str]) -> Vec<u8> {
                 && x < hi
                 && y < 20
             {
-                // Crisp light interior fill (skip the gap between the bottom-left wing and stem).
                 let left_walls = bytes[..x].iter().filter(|&&b| b == b'X').count();
                 let is_gap = (13..=17).contains(&y) && left_walls == 2;
                 let is_single_stem_row = y == 17 && left_walls == 1;

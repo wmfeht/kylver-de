@@ -7,7 +7,6 @@
 //! pause/resume.
 
 use std::{
-    collections::HashMap,
     os::fd::AsFd,
     path::{Path, PathBuf},
     sync::Arc,
@@ -15,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use kylver_core::{Action, Size, WindowId};
+use kylver_core::{Action, Size};
 use kylver_gpu::RunePanelRenderer;
 use kylver_kit::top_bar::{BAR_HEIGHT, TopBarState, view as top_bar_view};
 use smithay::{
@@ -35,11 +34,7 @@ use smithay::{
             PointerMotionEvent,
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{
-            ImportDma,
-            element::{Id, memory::MemoryRenderBuffer},
-            gles::GlesRenderer,
-        },
+        renderer::{ImportDma, element::memory::MemoryRenderBuffer, gles::GlesRenderer},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev,
     },
@@ -62,7 +57,9 @@ use tracing::{debug, info, warn};
 
 use crate::{
     CompositorConfig,
-    backend::render::{BG_COLOR, build_scene_elements, create_cursor_buffer, sync_top_bar},
+    backend::render::{
+        BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer, sync_top_bar,
+    },
     state::{ClientState, KylverState},
 };
 
@@ -88,7 +85,7 @@ struct DrmRuntime {
     bar_renderer: RunePanelRenderer<TopBarState>,
     bar_buffer: MemoryRenderBuffer,
     cursor_buffer: MemoryRenderBuffer,
-    border_ids: HashMap<WindowId, [Id; 4]>,
+    scene: SceneRenderState,
     bar_hovered: bool,
     session_active: bool,
     vblank_pending: bool,
@@ -362,7 +359,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         bar_renderer,
         bar_buffer,
         cursor_buffer,
-        border_ids: HashMap::new(),
+        scene: SceneRenderState::new(),
         bar_hovered: false,
         session_active: true,
         vblank_pending: false,
@@ -409,6 +406,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 || animating
                 || bar_updated
                 || rt.bar_renderer.needs_render()
+                || rt.scene.has_active_crossfades()
                 || rt.first_frame);
 
         if should_render {
@@ -505,7 +503,7 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
     let elements = match build_scene_elements(
         &mut rt.renderer,
         &rt.state,
-        &mut rt.border_ids,
+        &mut rt.scene,
         &rt.bar_buffer,
         Some(&rt.cursor_buffer),
     ) {
