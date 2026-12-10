@@ -552,12 +552,45 @@ impl PanelRenderTarget {
         matches!(self, Self::Dmabuf(_))
     }
 
+    /// Returns a reference to the master [`ExportedDmabuf`] handle when this target is backed by
+    /// Vulkan external-memory DMA-BUF export.
+    #[must_use]
+    pub const fn dmabuf(&self) -> Option<&ExportedDmabuf> {
+        match self {
+            Self::Dmabuf(target) => Some(target.dmabuf()),
+            Self::Offscreen(_) => None,
+        }
+    }
+
     /// Encodes any post-draw copy commands required before submission (no-op for DMA-BUF targets;
     /// copies into the staging readback buffer for [`Self::Offscreen`]).
     pub fn encode_post_draw(&self, encoder: &mut wgpu::CommandEncoder) {
         if let Self::Offscreen(target) = self {
             target.copy(encoder);
         }
+    }
+
+    /// Blocks until the GPU finishes executing `submission` on `ctx` without duplicating any
+    /// DMA-BUF file descriptor.
+    ///
+    /// Used on subsequent frames rendered into an already-exported [`Self::Dmabuf`] target so the
+    /// compositor can safely sample the cached `EGLImage` / `GlesTexture` with zero per-frame FD
+    /// duplication or re-import churn.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::Poll`] if waiting for GPU completion fails.
+    pub fn wait_for_submission(
+        &self,
+        ctx: &VulkanHostContext,
+        submission: wgpu::SubmissionIndex,
+    ) -> Result<(), GpuError> {
+        ctx.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map_err(|err| GpuError::Poll(err.to_string()))?;
+        Ok(())
     }
 
     /// Completes the submitted frame and produces either a zero-copy [`PanelRenderOutput::Dmabuf`]
@@ -573,12 +606,7 @@ impl PanelRenderTarget {
     ) -> Result<PanelRenderOutput, GpuError> {
         match self {
             Self::Dmabuf(target) => {
-                ctx.device()
-                    .poll(wgpu::PollType::Wait {
-                        submission_index: Some(submission),
-                        timeout: None,
-                    })
-                    .map_err(|err| GpuError::Poll(err.to_string()))?;
+                self.wait_for_submission(ctx, submission)?;
                 Ok(PanelRenderOutput::Dmabuf(target.export_dmabuf()?))
             }
             Self::Offscreen(target) => {

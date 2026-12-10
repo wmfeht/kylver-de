@@ -28,7 +28,7 @@ use kylver_shell_core::{
     PanelRuntimeError, RunePanelComponent, ShellAction, ShellComponent, ShellDispatcher,
     SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, compute_bar_bleed_insets,
 };
-use rune::{Cursor, Cx, El, TextStyle, col, el, row, text};
+use rune::{Cursor, Cx, El, Family, TextStyle, col, el, row, text};
 use serde_json::json;
 
 use crate::bar::chrome::{
@@ -1237,7 +1237,9 @@ fn clock_chip<S: StatusBarActionSink>(
     let clock = &ctx.snapshot.clock;
     let active = ctx.is_popout_owner("clock");
     let font_date = TextStyle::new(11.0 * metrics.font_scale, 400.0);
-    let font_time = TextStyle::new(11.5 * metrics.font_scale, 600.0);
+    // Use monospace digits so per-second clock updates never jitter horizontally and trigger
+    // Rune layout spring animations across the 5-zone bar.
+    let font_time = TextStyle::new(11.5 * metrics.font_scale, 600.0).family(Family::Mono);
 
     let mut chip = if edge.is_horizontal() {
         row()
@@ -1251,6 +1253,7 @@ fn clock_chip<S: StatusBarActionSink>(
             .radius(metrics.corner_radius)
             .hover_fill(kit.alpha(look.text_strong, 0.08))
             .press_fill(kit.alpha(look.text_strong, 0.18))
+            .instant_changes()
             .on_layout(|sink: &mut S, rect: [f32; 4]| {
                 sink.record_layout("bar-clock", rect);
             })
@@ -2077,5 +2080,54 @@ mod tests {
         // 7 (occupied), 8 (urgent), and 9 (active) MUST remain.
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 7, 8, 9]);
         assert!(!ids.contains(&6));
+    }
+
+    #[test]
+    fn status_bar_clock_ticks_settle_in_one_frame_without_spring_storms() {
+        let mut bar = make_test_bar(1, false, BarBackgroundMode::Opaque);
+        let dispatcher = ShellDispatcher::noop();
+
+        // Settle initial mount + `on_layout` delivery.
+        let _ = bar.step_frame(0.0, &dispatcher).expect("initial frame");
+        if bar.needs_frame() {
+            let _ = bar
+                .step_frame(1.0 / 60.0, &dispatcher)
+                .expect("layout settle");
+        }
+        assert!(
+            !bar.needs_frame(),
+            "settled idle status bar must not request continuous frames"
+        );
+
+        let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+        for (sec, time_seconds) in ["14:50:11", "14:50:18", "14:50:20", "14:50:49"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut snap = (*demo_snapshot(1, false, BarBackgroundMode::Opaque)).clone();
+            snap.clock.time_seconds = time_seconds.to_owned();
+            snap.clock.unix_seconds += i64::try_from(sec + 1).unwrap_or(1);
+            let ctx = SurfaceContext::new(
+                bar_panel_id(&output.connector_name),
+                Arc::new(snap),
+                Some(output.clone()),
+                (1440.0, 30.0),
+                1.0,
+                true,
+            );
+            bar.on_context(&ctx);
+            let meta = bar
+                .step_frame(1.0 / 60.0, &dispatcher)
+                .expect("clock tick frame")
+                .expect("clock tick must commit one frame");
+            assert!(
+                !meta.wants_next_frame,
+                "clock tick `{time_seconds}` must settle immediately without triggering a multi-frame layout spring"
+            );
+            assert!(
+                !bar.needs_frame(),
+                "status bar must return to idle immediately after clock tick `{time_seconds}`"
+            );
+        }
     }
 }

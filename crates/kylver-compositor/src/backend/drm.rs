@@ -270,6 +270,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.drm.pause();
                 rt.session_active = false;
                 rt.vblank_pending = false;
+                rt.state.shell.flush_frame_dones();
             }
             SessionEvent::ActivateSession => {
                 info!("libseat session activated; resuming DRM and libinput");
@@ -296,6 +297,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 }
                 rt.vblank_pending = false;
                 rt.state.send_frame_callbacks();
+                rt.state.shell.flush_frame_dones();
             }
             DrmEvent::VBlank(_) => {}
             DrmEvent::Error(err) => {
@@ -425,8 +427,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut animating = false;
 
     while !rt.state.should_quit {
-        let has_render_work =
-            rt.needs_redraw || animating || rt.scene.has_active_crossfades() || rt.first_frame;
+        let has_render_work = rt.needs_redraw
+            || animating
+            || rt.scene.has_active_crossfades()
+            || rt.state.shell.has_pending_commits()
+            || rt.first_frame;
         let has_async_wait = rt.state.shell.any_wants_next_frame()
             || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io);
         let wait_timeout = if !rt.session_active {
@@ -487,23 +492,24 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         rt.state.poll_plugin_reloads();
 
-        let panels_updated = if let Some(ref mut host) = rt.panel_host {
-            sync_memfd_panels(&mut rt.state, host, &mut rt.scene, &mut rt.renderer)
-        } else {
-            rt.state.ack_headless_shell_frames();
-            false
-        };
-        if panels_updated {
-            rt.needs_redraw = true;
-        }
-
         if rt.state.take_needs_redraw() {
             rt.needs_redraw = true;
         }
 
-        // Only advance animations when we can actually submit a frame (coalesces 1000 Hz mouse
-        // events while waiting for VBlank).
+        // Gate both panel Vulkan rendering and compositor animations on VBlank availability so
+        // `kylver-shell` animations (`wants_next_frame = true`) are strictly paced to monitor
+        // refresh instead of spinning in an unthrottled commit_frame <-> frame_done loop.
         if rt.session_active && !rt.vblank_pending {
+            let panels_updated = if let Some(ref mut host) = rt.panel_host {
+                sync_memfd_panels(&mut rt.state, host, &mut rt.scene, &mut rt.renderer)
+            } else {
+                rt.state.ack_headless_shell_frames();
+                false
+            };
+            if panels_updated {
+                rt.needs_redraw = true;
+            }
+
             animating = rt.state.tick_animations();
             if rt.state.take_needs_redraw() {
                 rt.needs_redraw = true;
@@ -518,6 +524,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             if should_render {
                 render_drm_frame(&mut rt);
             }
+
+            // If no DRM pageflip was queued (e.g. empty damage or render error), release any
+            // deferred panel `frame_done` acknowledgements immediately so `kylver-shell` never
+            // waits for a VBlank that was not scheduled.
+            if !rt.vblank_pending {
+                rt.state.shell.flush_frame_dones();
+            }
+        } else if !rt.session_active {
+            // While switched away to another VT, never leave `kylver-shell` blocked on pending
+            // commits or deferred `frame_done` acknowledgements.
+            rt.state.ack_headless_shell_frames();
+            rt.state.shell.flush_frame_dones();
         }
 
         display

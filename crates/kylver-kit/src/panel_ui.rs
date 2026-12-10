@@ -417,7 +417,9 @@ pub fn panel_card_frame_with_effects(
     if resolved_border_w > 0.0 {
         card = card.border(resolved_border_w, resolved_border_color);
     }
-    card = look.transparency.apply_backdrop(card);
+    // Compositor-side frosted glass is carried via `PanelGlassSpec`; skip Rune's in-surface
+    // `El::backdrop_blur` on isolated offscreen panel cards to avoid redundant full-surface GPU
+    // blur passes over transparent/scrim pixels.
     card = card.children(children);
 
     if let Some(fx) = effects {

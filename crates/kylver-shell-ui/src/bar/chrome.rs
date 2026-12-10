@@ -798,14 +798,13 @@ pub fn compose_five_zone_bar(
         }
     };
 
-    bar = bar.radius(radius).fill(palette.bg);
-
-    if options.background == BarBackgroundMode::Glassy {
-        let glass = bar_glass_spec(options.background, look);
-        if glass.blur_px > 0 {
-            bar = bar.backdrop_blur(glass.blur_px as f32);
-        }
-    }
+    // Land bar layout shifts (clock ticks, window title changes, workspace badges, output
+    // resizes) in a single frame rather than launching multi-frame layout springs across all 5
+    // zones; hover/press color springs still animate cleanly under `instant_changes()`.
+    // Note: compositor-side frosted glass blur is conveyed via `PanelGlassSpec` (`bar_glass_spec`);
+    // calling Rune `El::backdrop_blur` inside an isolated offscreen panel texture only wastes
+    // multi-pass GPU blur passes over transparent pixels.
+    bar = bar.radius(radius).fill(palette.bg).instant_changes();
 
     let bw = options.metrics.border_width;
     if palette.border.a > 0.0

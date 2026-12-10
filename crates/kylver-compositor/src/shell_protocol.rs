@@ -159,6 +159,7 @@ pub struct ShellProtocolState {
     managers: Vec<(ClientId, KylverShellManagerV1)>,
     panels: BTreeMap<PanelId, ShellPanelRecord>,
     removed_panel_ids: Vec<PanelId>,
+    pending_frame_dones: Vec<(PanelId, u32, u32)>,
     completed_replies: Vec<ShellCommandReply>,
     last_snapshot_json: Option<String>,
 }
@@ -179,6 +180,7 @@ impl ShellProtocolState {
             managers: Vec::new(),
             panels: BTreeMap::new(),
             removed_panel_ids: Vec::new(),
+            pending_frame_dones: Vec::new(),
             completed_replies: Vec::new(),
             last_snapshot_json: None,
         }
@@ -202,6 +204,40 @@ impl ShellProtocolState {
         self.panels
             .values()
             .any(|panel| panel.visible && panel.wants_next_frame)
+    }
+
+    /// Returns `true` if any registered panel has an unconsumed `commit_frame` waiting for GPU
+    /// synchronization.
+    #[must_use]
+    pub fn has_pending_commits(&self) -> bool {
+        self.panels
+            .values()
+            .any(|panel| panel.pending_commit.is_some())
+    }
+
+    /// Queues a `kylver_shell_panel_v1.frame_done(slot_idx, frame_seq)` acknowledgement to be
+    /// emitted once the compositor presents the current frame (VBlank on DRM / submit on nested).
+    pub fn queue_frame_done(&mut self, panel_id: PanelId, slot_idx: u32, frame_seq: u32) {
+        self.pending_frame_dones
+            .push((panel_id, slot_idx, frame_seq));
+    }
+
+    /// Returns `true` if any deferred `frame_done` acknowledgements are awaiting emission.
+    #[must_use]
+    pub fn has_pending_frame_dones(&self) -> bool {
+        !self.pending_frame_dones.is_empty()
+    }
+
+    /// Emits all deferred `kylver_shell_panel_v1.frame_done` acknowledgements for still-alive
+    /// panels and clears the queue.
+    pub fn flush_frame_dones(&mut self) {
+        for (panel_id, slot_idx, frame_seq) in std::mem::take(&mut self.pending_frame_dones) {
+            if let Some(panel) = self.panels.get(&panel_id)
+                && panel.resource.is_alive()
+            {
+                panel.resource.frame_done(slot_idx, frame_seq);
+            }
+        }
     }
 
     /// Returns `true` if any visible panel has role [`PanelRole::Launcher`] or holds exclusive

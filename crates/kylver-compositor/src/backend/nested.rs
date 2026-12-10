@@ -4,7 +4,11 @@
 //! without switching TTYs. Will later be joined by the DRM/KMS + `kylver-gpu` (`ash`/`wgpu`)
 //! production backend.
 
-use std::{os::unix::fs::MetadataExt, sync::Arc, time::Duration};
+use std::{
+    os::unix::fs::MetadataExt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use kylver_core::Size;
@@ -165,7 +169,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut scene = SceneRenderState::new();
     let mut needs_redraw = true;
 
+    const NESTED_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
     while !state.should_quit {
+        let loop_start = Instant::now();
         let status = winit.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
                 let new_size = Size::new(size.w, size.h);
@@ -270,25 +277,24 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             if let Err(err) = backend.submit(Some(&[damage])) {
                 warn!(error = %err, "winit buffer submit failed");
             }
+            state.shell.flush_frame_dones();
             needs_redraw = false;
+        } else {
+            state.shell.flush_frame_dones();
         }
 
         display
             .flush_clients()
             .context("Wayland client flush failed")?;
 
-        let sleep_ms = if animating
-            || panels_updated
-            || state.shell.any_wants_next_frame()
-            || ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
-            || scene.has_active_crossfades()
-            || should_render
-        {
-            4
+        let target_interval = if ipc_server.as_ref().is_some_and(IpcServer::has_active_io) {
+            Duration::from_millis(4)
         } else {
-            16
+            NESTED_FRAME_INTERVAL
         };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+        if let Some(remaining) = target_interval.checked_sub(loop_start.elapsed()) {
+            std::thread::sleep(remaining);
+        }
     }
 
     info!(wayland_display = %socket_name, "kylver nested dev compositor exited");

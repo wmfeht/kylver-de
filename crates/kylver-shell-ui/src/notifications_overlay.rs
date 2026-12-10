@@ -289,7 +289,8 @@ impl NotificationToastSurface {
             );
         }
 
-        card = look.transparency.apply_backdrop(card);
+        // Compositor-side frosted glass is signaled via `PanelGlassSpec`; skip Rune's in-surface
+        // `El::backdrop_blur` on isolated offscreen toast surfaces.
         look.effects.apply_to(card)
     }
 

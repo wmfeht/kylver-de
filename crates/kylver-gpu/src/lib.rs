@@ -484,8 +484,29 @@ mod tests {
             .expect("register");
         host.attach_ring(id, reader).expect("attach");
 
+        let initial_gen = host
+            .panel(id)
+            .expect("panel registered")
+            .target_generation();
+        assert_eq!(initial_gen, 1);
+
         let commit = write_runtime_frame_to_ring(&mut rt, &writer, 0, 1, PanelGlassSpec::default());
         assert!(host.ingest_commit(id, &commit).expect("render frame"));
+
+        // Second commit at identical dimensions must keep the same `target_generation` so the
+        // compositor reuses its cached EGLImage / GlesTexture without re-importing the DMA-BUF.
+        let commit_2 = FrameCommitMeta {
+            frame_seq: 2,
+            atlas_dirty_y_start: 0,
+            atlas_dirty_y_end: 0,
+            ..commit
+        };
+        assert!(host.ingest_commit(id, &commit_2).expect("render frame 2"));
+        assert_eq!(
+            host.panel(id).expect("panel exists").target_generation(),
+            initial_gen,
+            "unchanged target allocation must keep target_generation stable"
+        );
 
         let output = host
             .panel(id)
@@ -511,8 +532,16 @@ mod tests {
             }
         }
 
-        // Exercise resize + clean drop to verify zero FD/Vulkan teardown issues.
+        // Exercise resize + clean drop to verify target_generation advances and zero FD/Vulkan
+        // teardown issues occur.
         host.resize(id, 200, 96).expect("resize panel");
+        assert_eq!(
+            host.panel(id)
+                .expect("panel after resize")
+                .target_generation(),
+            initial_gen + 1,
+            "resize must advance target_generation so compositor re-imports the new DMA-BUF"
+        );
         let _ = host.unregister_panel(id);
     }
 

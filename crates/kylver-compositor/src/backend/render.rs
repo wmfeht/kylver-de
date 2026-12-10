@@ -11,7 +11,7 @@ use kylver_core::{Size, WindowId};
 use kylver_gpu::{
     ExportedDmabuf, GpuError, MemfdPanelHost, PanelId, PanelRenderOutput, VulkanHostContext,
 };
-use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use kylver_tokens::SemanticTokens;
 use smithay::{
     backend::{
@@ -26,7 +26,7 @@ use smithay::{
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::SolidColorRenderElement,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
-                texture::{TextureBuffer, TextureRenderElement},
+                texture::{TextureBuffer, TextureRenderBuffer, TextureRenderElement},
                 utils::{CropRenderElement, RescaleRenderElement},
             },
             gles::{GlesRenderer, GlesTexture},
@@ -83,7 +83,10 @@ render_elements! {
 }
 
 enum ShellPanelBacking {
-    Dmabuf(TextureBuffer<GlesTexture>),
+    Dmabuf {
+        buffer: TextureRenderBuffer<GlesTexture>,
+        target_generation: u64,
+    },
     Memory {
         buffer: MemoryRenderBuffer,
         width: u32,
@@ -103,16 +106,12 @@ struct ResizeCrossfade {
     duration: Duration,
 }
 
-/// Translucent dark scrim drawn behind the centered Start Menu overlay.
-const LAUNCHER_SCRIM_COLOR: Color32F = Color32F::new(0.02, 0.03, 0.05, 0.58);
-
 /// Persistent per-window render bookkeeping shared across frames by both `nested` and `drm`
 /// backends: stable element IDs for borders/pad strips, zero-copy resize crossfade snapshots, and
-/// uploaded DMA-BUF / RGBA8 backings for out-of-process `kylver-shell` panels.
+/// cached DMA-BUF / RGBA8 backings for out-of-process `kylver-shell` panels.
 pub struct SceneRenderState {
     border_ids: HashMap<WindowId, [Id; 4]>,
     pad_ids: HashMap<WindowId, [Id; 2]>,
-    shell_scrim_id: Id,
     snapshots: HashMap<WindowId, WindowSnapshot>,
     crossfades: HashMap<WindowId, ResizeCrossfade>,
     shell_panels: HashMap<PanelId, ShellPanelBacking>,
@@ -131,7 +130,6 @@ impl SceneRenderState {
         Self {
             border_ids: HashMap::new(),
             pad_ids: HashMap::new(),
-            shell_scrim_id: Id::new(),
             snapshots: HashMap::new(),
             crossfades: HashMap::new(),
             shell_panels: HashMap::new(),
@@ -152,9 +150,69 @@ impl SceneRenderState {
         self.shell_panels.contains_key(&id)
     }
 
-    fn set_shell_panel_dmabuf(&mut self, id: PanelId, buffer: TextureBuffer<GlesTexture>) {
-        self.shell_panels
-            .insert(id, ShellPanelBacking::Dmabuf(buffer));
+    fn has_shell_panel_dmabuf_generation(&self, id: PanelId, generation: u64) -> bool {
+        matches!(
+            self.shell_panels.get(&id),
+            Some(ShellPanelBacking::Dmabuf {
+                target_generation,
+                ..
+            }) if *target_generation == generation
+        )
+    }
+
+    fn mark_shell_panel_dmabuf_damaged(&mut self, id: PanelId) -> bool {
+        if let Some(ShellPanelBacking::Dmabuf { buffer, .. }) = self.shell_panels.get_mut(&id) {
+            let mut ctx = buffer.render();
+            let _ = ctx.draw(
+                |tex| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                    Ok(vec![Rectangle::from_size(tex.size())])
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update_shell_panel_dmabuf(
+        &mut self,
+        id: PanelId,
+        target_generation: u64,
+        renderer: &GlesRenderer,
+        texture: GlesTexture,
+    ) {
+        if let Some(ShellPanelBacking::Dmabuf {
+            buffer,
+            target_generation: cur_gen,
+        }) = self.shell_panels.get_mut(&id)
+        {
+            buffer.update_from_texture(renderer, texture, 1, Transform::Normal, None);
+            *cur_gen = target_generation;
+            let mut ctx = buffer.render();
+            let _ = ctx.draw(
+                |tex| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                    Ok(vec![Rectangle::from_size(tex.size())])
+                },
+            );
+        } else {
+            let mut buffer =
+                TextureRenderBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+            {
+                let mut ctx = buffer.render();
+                let _ = ctx.draw(
+                    |tex| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                        Ok(vec![Rectangle::from_size(tex.size())])
+                    },
+                );
+            }
+            self.shell_panels.insert(
+                id,
+                ShellPanelBacking::Dmabuf {
+                    buffer,
+                    target_generation,
+                },
+            );
+        }
     }
 
     fn set_shell_panel_pixels(&mut self, id: PanelId, width: u32, height: u32, rgba: &[u8]) {
@@ -339,9 +397,13 @@ fn pad_canvas_color() -> Color32F {
 }
 
 /// Synchronizes pending out-of-process `kylver-shell` panel registrations, ring attachments,
-/// resizes, and `commit_frame`s into [`MemfdPanelHost`], imports rendered DMA-BUF textures into
-/// `GlesRenderer` (or uploads RGBA8 pixel fallbacks into per-panel [`MemoryRenderBuffer`]s), and
-/// emits `kylver_shell_panel_v1.frame_done` acknowledgements.
+/// resizes, and `commit_frame`s into [`MemfdPanelHost`], caches imported DMA-BUF textures in
+/// `GlesRenderer` across frames (re-importing only when `target_generation` changes on allocation,
+/// resize, or GPU reset), and queues `kylver_shell_panel_v1.frame_done` acknowledgements for the
+/// backend to flush at frame presentation (VBlank on DRM / submit on nested).
+///
+/// Hidden panels with no pending commit are deferred lazily so unused full-screen overlays do not
+/// allocate Vulkan render targets or Rune renderers until first shown.
 ///
 /// Returns `true` if any panel texture was updated or removed.
 pub fn sync_memfd_panels(
@@ -376,7 +438,14 @@ pub fn sync_memfd_panels(
     let mut trigger_gpu_reset = false;
     let mut dmabuf_fallback_retry: Option<(PanelId, kylver_protocol::shm_ring::FrameCommitMeta)> =
         None;
+    let mut deferred_frame_dones: Vec<(PanelId, u32, u32)> = Vec::new();
     for panel in state.shell.panels_mut() {
+        // Defer GPU allocation and resize churn for hidden panels until they become visible or
+        // actually submit a frame.
+        if !panel.visible && panel.pending_commit.is_none() {
+            continue;
+        }
+
         let width = panel.geometry.width.max(1);
         let height = panel.geometry.height.max(1);
 
@@ -419,33 +488,48 @@ pub fn sync_memfd_panels(
             match panel_host.ingest_commit(panel.id, &commit) {
                 Ok(rendered) => {
                     let mut dmabuf_import_failed = false;
-                    if (rendered || !scene.has_shell_panel_backing(panel.id))
-                        && let Some(output) = panel_host.panel(panel.id).and_then(|p| p.output())
-                    {
-                        match output {
-                            PanelRenderOutput::Dmabuf(exported) => {
-                                match import_exported_dmabuf(renderer, exported) {
-                                    Ok(tex_buf) => {
-                                        scene.set_shell_panel_dmabuf(panel.id, tex_buf);
-                                        updated = true;
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            panel = %panel.id,
-                                            error = %err,
-                                            "failed to import panel DMA-BUF into GlesRenderer; falling back to Offscreen RGBA8"
-                                        );
-                                        dmabuf_import_failed = true;
+                    if let Some(surface) = panel_host.panel(panel.id) {
+                        let target_gen = surface.target_generation();
+                        if (rendered || !scene.has_shell_panel_backing(panel.id))
+                            && let Some(output) = surface.output()
+                        {
+                            match output {
+                                PanelRenderOutput::Dmabuf(exported) => {
+                                    if scene.has_shell_panel_dmabuf_generation(panel.id, target_gen)
+                                    {
+                                        // Fast path: the Vulkan DMA-BUF image is unchanged; reuse
+                                        // the cached `EGLImage` / `GlesTexture` and only mark
+                                        // damage in-place (zero FD dups, zero EGL re-imports).
+                                        if scene.mark_shell_panel_dmabuf_damaged(panel.id) {
+                                            updated = true;
+                                        }
+                                    } else {
+                                        match import_exported_dmabuf_texture(renderer, exported) {
+                                            Ok(tex) => {
+                                                scene.update_shell_panel_dmabuf(
+                                                    panel.id, target_gen, renderer, tex,
+                                                );
+                                                updated = true;
+                                            }
+                                            Err(err) => {
+                                                warn!(
+                                                    panel = %panel.id,
+                                                    error = %err,
+                                                    "failed to import panel DMA-BUF into GlesRenderer; falling back to Offscreen RGBA8"
+                                                );
+                                                dmabuf_import_failed = true;
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            PanelRenderOutput::Pixels {
-                                width: pw,
-                                height: ph,
-                                rgba,
-                            } => {
-                                scene.set_shell_panel_pixels(panel.id, *pw, *ph, rgba);
-                                updated = true;
+                                PanelRenderOutput::Pixels {
+                                    width: pw,
+                                    height: ph,
+                                    rgba,
+                                } => {
+                                    scene.set_shell_panel_pixels(panel.id, *pw, *ph, rgba);
+                                    updated = true;
+                                }
                             }
                         }
                     }
@@ -454,7 +538,9 @@ pub fn sync_memfd_panels(
                         break;
                     }
                     panel.last_frame_seq = Some(commit.frame_seq);
-                    if panel.resource.is_alive() {
+                    if panel.visible {
+                        deferred_frame_dones.push((panel.id, commit.slot_idx, commit.frame_seq));
+                    } else if panel.resource.is_alive() {
                         panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                     }
                 }
@@ -477,6 +563,10 @@ pub fn sync_memfd_panels(
                 }
             }
         }
+    }
+
+    for (panel_id, slot_idx, frame_seq) in deferred_frame_dones {
+        state.shell.queue_frame_done(panel_id, slot_idx, frame_seq);
     }
 
     if let Some((retry_id, retry_commit)) = dmabuf_fallback_retry {
@@ -539,6 +629,10 @@ fn switch_panel_host_to_offscreen(
 
     let mut offscreen_host = MemfdPanelHost::new_offscreen(ctx);
     for panel in state.shell.panels_mut() {
+        if !panel.visible && panel.pending_commit.is_none() && panel_host.panel(panel.id).is_none()
+        {
+            continue;
+        }
         let width = panel.geometry.width.max(1);
         let height = panel.geometry.height.max(1);
         if let Err(err) = offscreen_host.register_panel(panel.id, &panel.panel_key, width, height) {
@@ -569,10 +663,10 @@ fn switch_panel_host_to_offscreen(
     true
 }
 
-fn import_exported_dmabuf(
+fn import_exported_dmabuf_texture(
     renderer: &mut GlesRenderer,
     exported: &ExportedDmabuf,
-) -> anyhow::Result<TextureBuffer<GlesTexture>> {
+) -> anyhow::Result<GlesTexture> {
     let cloned = exported
         .try_clone()
         .map_err(|err| anyhow::anyhow!("failed to duplicate exported DMA-BUF fd: {err}"))?;
@@ -586,16 +680,9 @@ fn import_exported_dmabuf(
     let dmabuf = builder
         .build()
         .ok_or_else(|| anyhow::anyhow!("failed to construct Smithay Dmabuf"))?;
-    let tex = renderer
+    renderer
         .import_dmabuf(&dmabuf, None)
-        .map_err(|err| anyhow::anyhow!("GlesRenderer::import_dmabuf failed: {err}"))?;
-    Ok(TextureBuffer::from_texture(
-        renderer,
-        tex,
-        1,
-        Transform::Normal,
-        None,
-    ))
+        .map_err(|err| anyhow::anyhow!("GlesRenderer::import_dmabuf failed: {err}"))
 }
 
 fn push_shell_panel_elements_for_layer(
@@ -604,9 +691,7 @@ fn push_shell_panel_elements_for_layer(
     state: &KylverState,
     scene: &SceneRenderState,
     layer: PanelLayer,
-    emitted_launcher_scrim: &mut bool,
 ) -> anyhow::Result<()> {
-    let out_size = state.core.output_size();
     for panel in state.shell.visible_panels_front_to_back() {
         if panel.layer != layer {
             continue;
@@ -618,10 +703,10 @@ fn push_shell_panel_elements_for_layer(
         let alpha = f32::from(panel.last_glass.opacity_u8) / 255.0;
 
         match backing {
-            ShellPanelBacking::Dmabuf(tex_buf) => {
-                let elem = TextureRenderElement::from_texture_buffer(
+            ShellPanelBacking::Dmabuf { buffer, .. } => {
+                let elem = TextureRenderElement::from_texture_render_buffer(
                     pos,
-                    tex_buf,
+                    buffer,
                     Some(alpha),
                     None,
                     None,
@@ -645,21 +730,6 @@ fn push_shell_panel_elements_for_layer(
                 elements.push(KylverRenderElement::Memory(elem));
             }
         }
-
-        if panel.role == PanelRole::Launcher && !*emitted_launcher_scrim {
-            *emitted_launcher_scrim = true;
-            let scrim_rect = Rectangle::<i32, Physical>::new(
-                (0, 0).into(),
-                (out_size.width.max(1), out_size.height.max(1)).into(),
-            );
-            elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
-                scene.shell_scrim_id.clone(),
-                scrim_rect,
-                CommitCounter::default(),
-                LAUNCHER_SCRIM_COLOR,
-                Kind::Unspecified,
-            )));
-        }
     }
     Ok(())
 }
@@ -682,7 +752,6 @@ pub fn build_scene_elements(
 ) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
     let now = Instant::now();
     let mut elements = Vec::new();
-    let mut emitted_shell_launcher_scrim = false;
 
     // 1. Pointer cursor (topmost on bare-metal TTY outputs). Honors client cursor surfaces,
     // hidden cursors (e.g. fullscreen YouTube), and active FPS pointer locks while keeping our
@@ -767,14 +836,13 @@ pub fn build_scene_elements(
     }
 
     // 2a. Out-of-process `kylver-shell` Overlay panels (e.g. Start Menu, modals, HUDs) above
-    // everything including fullscreen windows, with backdrop scrim for `PanelRole::Launcher`.
+    // everything including fullscreen windows.
     push_shell_panel_elements_for_layer(
         &mut elements,
         renderer,
         state,
         scene,
         PanelLayer::Overlay,
-        &mut emitted_shell_launcher_scrim,
     )?;
 
     let has_fullscreen = state.core.has_active_fullscreen();
@@ -788,7 +856,6 @@ pub fn build_scene_elements(
             state,
             scene,
             PanelLayer::Top,
-            &mut emitted_shell_launcher_scrim,
         )?;
     }
 
@@ -874,7 +941,6 @@ pub fn build_scene_elements(
             state,
             scene,
             PanelLayer::Bar,
-            &mut emitted_shell_launcher_scrim,
         )?;
     }
 
@@ -1028,21 +1094,13 @@ pub fn build_scene_elements(
     }
 
     // 6. Out-of-process `kylver-shell` Bottom & Background layer panels behind managed windows.
-    push_shell_panel_elements_for_layer(
-        &mut elements,
-        renderer,
-        state,
-        scene,
-        PanelLayer::Bottom,
-        &mut emitted_shell_launcher_scrim,
-    )?;
+    push_shell_panel_elements_for_layer(&mut elements, renderer, state, scene, PanelLayer::Bottom)?;
     push_shell_panel_elements_for_layer(
         &mut elements,
         renderer,
         state,
         scene,
         PanelLayer::Background,
-        &mut emitted_shell_launcher_scrim,
     )?;
 
     Ok(elements)

@@ -51,6 +51,7 @@ pub struct MemfdPanelSurface {
     atlas: MirrorAtlas,
     renderer: Renderer,
     target: PanelRenderTarget,
+    target_generation: u64,
     instances: Vec<Instance>,
     last_frame_seq: Option<u32>,
     last_glass: PanelGlassSpec,
@@ -70,6 +71,7 @@ impl fmt::Debug for MemfdPanelSurface {
             .field("has_ring", &self.ring.is_some())
             .field("atlas", &self.atlas)
             .field("target", &self.target)
+            .field("target_generation", &self.target_generation)
             .field("last_frame_seq", &self.last_frame_seq)
             .field("last_glass", &self.last_glass)
             .field("last_wants_next_frame", &self.last_wants_next_frame)
@@ -128,6 +130,17 @@ impl MemfdPanelSurface {
     #[must_use]
     pub const fn is_dmabuf(&self) -> bool {
         self.target.is_dmabuf()
+    }
+
+    /// Returns a monotonic non-zero generation counter that advances only when the underlying GPU
+    /// render target allocation is replaced (on initial registration, resize, or `GPU_LOST`
+    /// recovery).
+    ///
+    /// Compositors can key imported `EGLImage` / `GlesTexture` handles on `(PanelId,
+    /// target_generation)` to avoid per-frame DMA-BUF re-import churn.
+    #[must_use]
+    pub const fn target_generation(&self) -> u64 {
+        self.target_generation
     }
 
     /// Returns the most recently rendered `frame_seq`, if any frame has been rendered.
@@ -259,9 +272,10 @@ impl MemfdPanelHost {
             .map_err(GpuError::RendererInit)?;
         let target = PanelRenderTarget::new(&self.ctx, width, height, self.prefer_dmabuf)?;
 
-        if let Some(old) = self.panels.remove(&id) {
+        let next_generation = self.panels.remove(&id).map_or(1, |old| {
             self.keys.remove(&old.key);
-        }
+            old.target_generation.wrapping_add(1).max(1)
+        });
         if !key.is_empty() {
             self.keys.insert(key.clone(), id);
         }
@@ -276,6 +290,7 @@ impl MemfdPanelHost {
             atlas: MirrorAtlas::new(),
             renderer,
             target,
+            target_generation: next_generation,
             instances: Vec::new(),
             last_frame_seq: None,
             last_glass: PanelGlassSpec::default(),
@@ -359,6 +374,7 @@ impl MemfdPanelHost {
         }
 
         panel.target = PanelRenderTarget::new(&self.ctx, width, height, self.prefer_dmabuf)?;
+        panel.target_generation = panel.target_generation.wrapping_add(1).max(1);
         panel.width = width;
         panel.height = height;
         panel.last_output = None;
@@ -459,9 +475,14 @@ impl MemfdPanelHost {
             .draw(&mut encoder, panel.target.view(), panel.clear_color);
         panel.target.encode_post_draw(&mut encoder);
         let submission = panel.renderer.submit(queue, encoder);
-        let output = panel.target.finish_output(&self.ctx, submission)?;
-
-        panel.last_output = Some(output);
+        if panel.target.is_dmabuf() && panel.last_output.is_some() {
+            // The backing Vulkan DMA-BUF image is unchanged for this `target_generation`; wait for
+            // GPU completion without duplicating the DMA-BUF FD on every frame.
+            panel.target.wait_for_submission(&self.ctx, submission)?;
+        } else {
+            let output = panel.target.finish_output(&self.ctx, submission)?;
+            panel.last_output = Some(output);
+        }
         panel.last_frame_seq = Some(commit.frame_seq);
         panel.last_glass = commit.glass;
         panel.last_wants_next_frame = commit.wants_next_frame;
@@ -511,6 +532,7 @@ impl MemfdPanelHost {
             if let Some(panel) = self.panels.get_mut(&id) {
                 panel.renderer = renderer;
                 panel.target = target;
+                panel.target_generation = panel.target_generation.wrapping_add(1).max(1);
                 panel.atlas.invalidate();
                 panel.last_frame_seq = None;
                 panel.last_output = None;

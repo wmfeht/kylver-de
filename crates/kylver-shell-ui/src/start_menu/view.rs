@@ -74,7 +74,9 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
         panel = panel.child(solid_panel_border(panel_radius, width, color));
     }
 
-    panel = look.transparency.apply_backdrop(panel);
+    // Compositor-side frosted glass is signaled via `StartMenuState::glass_spec`
+    // (`PanelGlassSpec`); avoid Rune's in-surface `El::backdrop_blur`, which would run a
+    // full-screen multi-pass GPU blur solely over the flat `startmenu-scrim` quad.
     panel = look.effects.apply_to(panel);
     panel = panel
         .on_background_press_tx(|_s: &mut StartMenuState, tx: &mut Tx| {
@@ -274,7 +276,9 @@ pub fn component_view(
         .child(footer)
         .child(solid_panel_border(panel_radius, 1.0, border_color));
 
-    panel = look.transparency.apply_backdrop(panel);
+    // Compositor-side frosted glass is signaled via `StartMenuState::glass_spec`
+    // (`PanelGlassSpec`); avoid Rune's in-surface `El::backdrop_blur`, which would run a
+    // full-screen multi-pass GPU blur solely over the flat `startmenu-scrim` quad.
     panel = look.effects.apply_to(panel);
     panel = panel
         .on_background_press(|_host: &mut ComponentHost| {})
