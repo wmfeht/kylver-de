@@ -55,22 +55,29 @@ pub enum DecorationSurfaceId {
         /// Owning compositor window ID.
         window_id: WindowId,
     },
+    /// Singleton in-compositor overview live-filter HUD pill surface.
+    OverviewFilterBar,
+    /// Singleton in-compositor overview empty-state HUD pill surface.
+    OverviewEmptyState,
 }
 
-/// Internal lookup key for per-window bucketed GPU surfaces.
+/// Internal lookup key for bucketed per-window and singleton overview HUD GPU surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WindowSurfaceKey {
     FullFrame { window_id: WindowId, pass_tag: u8 },
     Label { window_id: WindowId },
     TabIndicator { window_id: WindowId },
+    OverviewFilterBar,
+    OverviewEmptyState,
 }
 
 impl WindowSurfaceKey {
-    const fn window_id(self) -> WindowId {
+    const fn window_id(self) -> Option<WindowId> {
         match self {
             Self::FullFrame { window_id, .. }
             | Self::Label { window_id }
-            | Self::TabIndicator { window_id } => window_id,
+            | Self::TabIndicator { window_id } => Some(window_id),
+            Self::OverviewFilterBar | Self::OverviewEmptyState => None,
         }
     }
 
@@ -85,13 +92,18 @@ impl WindowSurfaceKey {
             },
             Self::Label { window_id } => DecorationSurfaceId::WindowLabel { window_id },
             Self::TabIndicator { window_id } => DecorationSurfaceId::TabIndicator { window_id },
+            Self::OverviewFilterBar => DecorationSurfaceId::OverviewFilterBar,
+            Self::OverviewEmptyState => DecorationSurfaceId::OverviewEmptyState,
         }
     }
 
     const fn bucket_step(self) -> u32 {
         match self {
             Self::FullFrame { .. } => BUCKET_STEP_PX,
-            Self::Label { .. } | Self::TabIndicator { .. } => COMPACT_BUCKET_STEP_PX,
+            Self::Label { .. }
+            | Self::TabIndicator { .. }
+            | Self::OverviewFilterBar
+            | Self::OverviewEmptyState => COMPACT_BUCKET_STEP_PX,
         }
     }
 }
@@ -405,16 +417,38 @@ impl DecorationRenderHost {
 
     /// Drops per-window targets (`WindowFullFrame`, `WindowLabel`, and `TabIndicator`) belonging
     /// to closed windows and returns their removed keys.
+    ///
+    /// Singleton overview HUD surfaces (`OverviewFilterBar` and `OverviewEmptyState`) are
+    /// preserved across window pruning; call [`Self::clear_overview_huds`] when overview closes.
     pub fn prune_windows(&mut self, live: &HashSet<WindowId>) -> Vec<DecorationSurfaceId> {
         let mut removed = Vec::new();
         self.window_surfaces.retain(|&key, _| {
-            if live.contains(&key.window_id()) {
+            let Some(window_id) = key.window_id() else {
+                return true;
+            };
+            if live.contains(&window_id) {
                 true
             } else {
                 removed.push(key.to_surface_id());
                 false
             }
         });
+        removed
+    }
+
+    /// Drops any allocated singleton overview HUD surfaces ([`DecorationSurfaceId::OverviewFilterBar`]
+    /// and [`DecorationSurfaceId::OverviewEmptyState`]) and returns their removed IDs so the
+    /// compositor scene can release their GPU backings cleanly when overview closes.
+    pub fn clear_overview_huds(&mut self) -> Vec<DecorationSurfaceId> {
+        let mut removed = Vec::new();
+        for key in [
+            WindowSurfaceKey::OverviewFilterBar,
+            WindowSurfaceKey::OverviewEmptyState,
+        ] {
+            if self.window_surfaces.remove(&key).is_some() {
+                removed.push(key.to_surface_id());
+            }
+        }
         removed
     }
 
@@ -442,6 +476,14 @@ impl DecorationRenderHost {
             DecorationSurfaceId::TabIndicator { window_id } => self
                 .window_surfaces
                 .get(&WindowSurfaceKey::TabIndicator { window_id })
+                .and_then(|s| s.output.as_ref()),
+            DecorationSurfaceId::OverviewFilterBar => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewFilterBar)
+                .and_then(|s| s.output.as_ref()),
+            DecorationSurfaceId::OverviewEmptyState => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewEmptyState)
                 .and_then(|s| s.output.as_ref()),
         }
     }
@@ -661,10 +703,64 @@ impl DecorationRenderHost {
         )
     }
 
+    /// Renders the singleton overview live-filter bar HUD pill into a bucketed GPU target using
+    /// the shared [`rune::text::Atlas`] owned by `kylver-ssd`, skipping all GPU work on
+    /// `cache_key` hits.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    pub fn render_overview_filter_bar(
+        &mut self,
+        ctx: &VulkanHostContext,
+        cache_key: u64,
+        width: u32,
+        height: u32,
+        instances: &[Instance],
+        atlas: &Atlas,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::OverviewFilterBar,
+            cache_key,
+            width,
+            height,
+            instances,
+            &[],
+            Some(atlas),
+        )
+    }
+
+    /// Renders the singleton overview empty-state HUD pill into a bucketed GPU target using the
+    /// shared [`rune::text::Atlas`] owned by `kylver-ssd`, skipping all GPU work on `cache_key`
+    /// hits.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    pub fn render_overview_empty_state(
+        &mut self,
+        ctx: &VulkanHostContext,
+        cache_key: u64,
+        width: u32,
+        height: u32,
+        instances: &[Instance],
+        atlas: &Atlas,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::OverviewEmptyState,
+            cache_key,
+            width,
+            height,
+            instances,
+            &[],
+            Some(atlas),
+        )
+    }
+
     /// Renders any [`DecorationSurfaceId`] (full-frame pass, overview label pill, tab indicator,
-    /// or 9-slice patch) with optional incremental synchronization from an external
-    /// [`rune::text::Atlas`], skipping all GPU work whenever `cache_key` and dimensions match the
-    /// last rendered frame.
+    /// overview HUD pill, or 9-slice patch) with optional incremental synchronization from an
+    /// external [`rune::text::Atlas`], skipping all GPU work whenever `cache_key` and dimensions
+    /// match the last rendered frame.
     ///
     /// # Errors
     /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
@@ -707,6 +803,8 @@ impl DecorationRenderHost {
             DecorationSurfaceId::TabIndicator { window_id } => {
                 WindowSurfaceKey::TabIndicator { window_id }
             }
+            DecorationSurfaceId::OverviewFilterBar => WindowSurfaceKey::OverviewFilterBar,
+            DecorationSurfaceId::OverviewEmptyState => WindowSurfaceKey::OverviewEmptyState,
         };
 
         if ctx.gpu_lost() {
@@ -1395,6 +1493,274 @@ mod tests {
         assert!(
             host.output(DecorationSurfaceId::TabIndicator { window_id: win })
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn decoration_host_renders_overview_huds_caches_preserves_on_prune_clears_and_handles_offscreen_reset()
+     {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host = DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+
+        // Build CPU-only Rune instances + shared glyph atlas.
+        let filter_w = 384_u32;
+        let filter_h = 40_u32;
+        let empty_w = 344_u32;
+        let empty_h = 64_u32;
+
+        let mut rt = Runtime::new(
+            LabelTestState {
+                text: "FILTER: FIREFOX 2 / 7".to_owned(),
+            },
+            label_test_view,
+            (filter_w as f32, filter_h as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+        let filter_instances = rt.instances.clone();
+
+        rt.set_viewport((empty_w as f32, empty_h as f32), 1.0);
+        let _ = rt.update_if(|s, tx| {
+            s.text = "WORKSPACE 2 — EMPTY".to_owned();
+            tx.settle();
+            true
+        });
+        let _ = rt.frame(0.016);
+        let empty_instances = rt.instances.clone();
+        assert!(rt.text.atlas.rasterized() > 0);
+
+        // 1. Render OverviewFilterBar and verify bright text pixels + cache hit.
+        let filter_meta = host
+            .render_overview_filter_bar(
+                &ctx,
+                0xF001,
+                filter_w,
+                filter_h,
+                &filter_instances,
+                &rt.text.atlas,
+            )
+            .expect("render overview filter bar");
+        assert!(filter_meta.rendered);
+        assert_eq!(
+            filter_meta.surface_id,
+            DecorationSurfaceId::OverviewFilterBar
+        );
+        assert_eq!(filter_meta.content_width, filter_w);
+        assert_eq!(filter_meta.content_height, filter_h);
+        assert_eq!(host.render_count(), 1);
+        let filter_rgba = host
+            .output(DecorationSurfaceId::OverviewFilterBar)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("filter bar offscreen pixels");
+        let filter_lit =
+            count_bright_pixels(filter_rgba, filter_meta.target_width, filter_w, filter_h);
+        assert!(
+            filter_lit > 30,
+            "expected bright glyph pixels in overview filter bar, got {filter_lit}"
+        );
+
+        let filter_hit = host
+            .render_overview_filter_bar(
+                &ctx,
+                0xF001,
+                filter_w,
+                filter_h,
+                &filter_instances,
+                &rt.text.atlas,
+            )
+            .expect("filter bar cache hit");
+        assert!(!filter_hit.rendered);
+        assert_eq!(filter_hit.target_generation, filter_meta.target_generation);
+        assert_eq!(host.render_count(), 1);
+
+        // 2. Render OverviewEmptyState and verify bright text pixels + cache hit.
+        let empty_meta = host
+            .render_overview_empty_state(
+                &ctx,
+                0xE001,
+                empty_w,
+                empty_h,
+                &empty_instances,
+                &rt.text.atlas,
+            )
+            .expect("render overview empty state");
+        assert!(empty_meta.rendered);
+        assert_eq!(
+            empty_meta.surface_id,
+            DecorationSurfaceId::OverviewEmptyState
+        );
+        assert_eq!(host.render_count(), 2);
+        let empty_rgba = host
+            .output(DecorationSurfaceId::OverviewEmptyState)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("empty state offscreen pixels");
+        let empty_lit = count_bright_pixels(empty_rgba, empty_meta.target_width, empty_w, empty_h);
+        assert!(
+            empty_lit > 30,
+            "expected bright glyph pixels in overview empty state, got {empty_lit}"
+        );
+
+        let empty_hit = host
+            .render_overview_empty_state(
+                &ctx,
+                0xE001,
+                empty_w,
+                empty_h,
+                &empty_instances,
+                &rt.text.atlas,
+            )
+            .expect("empty state cache hit");
+        assert!(!empty_hit.rendered);
+        assert_eq!(empty_hit.target_generation, empty_meta.target_generation);
+        assert_eq!(host.render_count(), 2);
+
+        // 3. Also render a WindowLabel, then call prune_windows with an EMPTY live set:
+        //    WindowLabel must be evicted, while BOTH singleton overview HUDs are preserved!
+        let win = WindowId(55);
+        let _ = host
+            .render_window_label(
+                &ctx,
+                win,
+                0x5555,
+                filter_w,
+                filter_h,
+                &filter_instances,
+                &rt.text.atlas,
+            )
+            .expect("render window label");
+        assert_eq!(host.window_surface_count(), 3);
+
+        let empty_live: HashSet<WindowId> = HashSet::new();
+        let pruned = host.prune_windows(&empty_live);
+        assert_eq!(
+            pruned,
+            vec![DecorationSurfaceId::WindowLabel { window_id: win }]
+        );
+        assert_eq!(host.window_surface_count(), 2);
+        assert!(
+            host.output(DecorationSurfaceId::OverviewFilterBar)
+                .is_some()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::OverviewEmptyState)
+                .is_some()
+        );
+
+        // 4. Re-add WindowLabel, then call clear_overview_huds: removes only the two HUDs and
+        //    preserves per-window surfaces; a second call is an empty no-op.
+        let _ = host
+            .render_window_label(
+                &ctx,
+                win,
+                0x5555,
+                filter_w,
+                filter_h,
+                &filter_instances,
+                &rt.text.atlas,
+            )
+            .expect("re-render window label");
+        let cleared_huds = host.clear_overview_huds();
+        assert_eq!(
+            cleared_huds,
+            vec![
+                DecorationSurfaceId::OverviewFilterBar,
+                DecorationSurfaceId::OverviewEmptyState,
+            ]
+        );
+        assert!(
+            host.output(DecorationSurfaceId::OverviewFilterBar)
+                .is_none()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::OverviewEmptyState)
+                .is_none()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::WindowLabel { window_id: win })
+                .is_some()
+        );
+        assert!(host.clear_overview_huds().is_empty());
+
+        // 5. Re-render overview HUDs, then verify handle_gpu_reset and switch_to_offscreen drop
+        //    them and subsequent offscreen renders re-upload glyphs identically.
+        let _ = host
+            .render_overview_filter_bar(
+                &ctx,
+                0xF001,
+                filter_w,
+                filter_h,
+                &filter_instances,
+                &rt.text.atlas,
+            )
+            .expect("re-render filter bar");
+        host.handle_gpu_reset(&ctx).expect("gpu reset");
+        assert!(
+            host.output(DecorationSurfaceId::OverviewFilterBar)
+                .is_none()
+        );
+
+        let after_reset = host
+            .render_overview_filter_bar(
+                &ctx,
+                0xF001,
+                filter_w,
+                filter_h,
+                &filter_instances,
+                &rt.text.atlas,
+            )
+            .expect("render filter bar after reset");
+        assert!(after_reset.rendered);
+        let rgba_after_reset = host
+            .output(DecorationSurfaceId::OverviewFilterBar)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("pixels after reset");
+        assert_eq!(
+            count_bright_pixels(
+                rgba_after_reset,
+                after_reset.target_width,
+                filter_w,
+                filter_h
+            ),
+            filter_lit,
+            "overview filter bar glyphs must render identically after GPU reset"
+        );
+
+        host.switch_to_offscreen();
+        assert!(!host.prefers_dmabuf());
+        assert!(
+            host.output(DecorationSurfaceId::OverviewFilterBar)
+                .is_none()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::OverviewEmptyState)
+                .is_none()
+        );
+
+        let after_offscreen = host
+            .render_overview_empty_state(
+                &ctx,
+                0xE001,
+                empty_w,
+                empty_h,
+                &empty_instances,
+                &rt.text.atlas,
+            )
+            .expect("render empty state after switch_to_offscreen");
+        assert!(after_offscreen.rendered);
+        let rgba_after_offscreen = host
+            .output(DecorationSurfaceId::OverviewEmptyState)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("empty state offscreen pixels after switch");
+        assert_eq!(
+            count_bright_pixels(
+                rgba_after_offscreen,
+                after_offscreen.target_width,
+                empty_w,
+                empty_h
+            ),
+            empty_lit,
+            "overview empty state glyphs must render identically after switch_to_offscreen"
         );
     }
 }
