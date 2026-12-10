@@ -844,7 +844,7 @@ pub struct RulePredicate {
 impl RulePredicate {
     /// Evaluates whether this predicate matches `ctx`.
     #[must_use]
-    pub fn matches(&self, ctx: &WindowDecorationContext) -> bool {
+    pub fn matches(&self, ctx: &WindowDecorationContext<'_>) -> bool {
         if self.focused.is_some_and(|v| v != ctx.focused) {
             return false;
         }
@@ -883,17 +883,17 @@ impl RulePredicate {
             return false;
         }
         if let Some(layouts) = &self.layout_ids
-            && !layouts.iter().any(|m| m.matches(&ctx.layout_id))
+            && !layouts.iter().any(|m| m.matches(ctx.layout_id))
         {
             return false;
         }
         if let Some(app_ids) = &self.app_ids
-            && !app_ids.iter().any(|m| m.matches(&ctx.app_id))
+            && !app_ids.iter().any(|m| m.matches(ctx.app_id))
         {
             return false;
         }
         if let Some(titles) = &self.titles
-            && !titles.iter().any(|m| m.matches(&ctx.title))
+            && !titles.iter().any(|m| m.matches(ctx.title))
         {
             return false;
         }
@@ -934,7 +934,7 @@ impl CompiledDecorationSet {
     /// Evaluates `base` plus every matching rule in order for `ctx` and returns a sanitized
     /// [`DecorationSpec`].
     #[must_use]
-    pub fn evaluate(&self, ctx: &WindowDecorationContext) -> DecorationSpec {
+    pub fn evaluate(&self, ctx: &WindowDecorationContext<'_>) -> DecorationSpec {
         let mut spec = self.base.clone();
         for rule in &self.rules {
             if rule.when.matches(ctx) {
@@ -1164,7 +1164,7 @@ impl CompiledDecorationSet {
 /// Snapshot of a managed window's state passed to decoration evaluators (`CompiledDecorationSet`
 /// and optional Luau `resolve(ctx)` hooks).
 #[derive(Debug, Clone, PartialEq)]
-pub struct WindowDecorationContext {
+pub struct WindowDecorationContext<'a> {
     /// Unique compositor window identifier.
     pub window_id: WindowId,
     /// Whether this window currently holds keyboard focus.
@@ -1186,15 +1186,15 @@ pub struct WindowDecorationContext {
     /// Layout-emitted decoration style hint from [`crate::WindowPose::decorations`].
     pub decoration_style: DecorationStyle,
     /// Active workspace's layout plugin ID (e.g. `"kylver.master"`).
-    pub layout_id: String,
+    pub layout_id: &'a str,
     /// 1-based workspace ID owning this window.
     pub workspace: u32,
     /// Total number of visible windows on this window's workspace.
     pub window_count: usize,
     /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
-    pub app_id: String,
+    pub app_id: &'a str,
     /// Window title (empty when unset).
-    pub title: String,
+    pub title: &'a str,
     /// Whether compositor overview mode is currently active.
     pub in_overview: bool,
     /// Whether this window is the currently selected card in overview mode.
@@ -1204,10 +1204,10 @@ pub struct WindowDecorationContext {
     /// Current uniform visual scale applied to this window (`1.0` in normal mode).
     pub scale: f32,
     /// Optional tab indicator strip metadata emitted by a tabbed layout container.
-    pub tab_strip: Option<TabStripSpec>,
+    pub tab_strip: Option<&'a TabStripSpec>,
 }
 
-impl Default for WindowDecorationContext {
+impl Default for WindowDecorationContext<'_> {
     fn default() -> Self {
         Self {
             window_id: WindowId(0),
@@ -1220,11 +1220,11 @@ impl Default for WindowDecorationContext {
             xwayland: false,
             is_light: false,
             decoration_style: DecorationStyle::TilingBorder,
-            layout_id: crate::DEFAULT_LAYOUT_ID.to_owned(),
+            layout_id: crate::DEFAULT_LAYOUT_ID,
             workspace: 1,
             window_count: 1,
-            app_id: String::new(),
-            title: String::new(),
+            app_id: "",
+            title: "",
             in_overview: false,
             overview_selected: false,
             overview_hovered: false,
@@ -1234,7 +1234,7 @@ impl Default for WindowDecorationContext {
     }
 }
 
-impl WindowDecorationContext {
+impl WindowDecorationContext<'_> {
     /// Computes a fast deterministic 64-bit FNV-1a fingerprint of every semantic field in this
     /// context (used to memoize dynamic Luau `resolve(ctx)` calls across frames).
     #[must_use]
@@ -1285,7 +1285,7 @@ impl WindowDecorationContext {
             1000
         };
         mix_u64(&mut h, quantized_scale);
-        if let Some(strip) = &self.tab_strip {
+        if let Some(strip) = self.tab_strip {
             mix_u64(&mut h, 1);
             mix_u64(
                 &mut h,
@@ -1305,9 +1305,9 @@ impl WindowDecorationContext {
         } else {
             mix_u64(&mut h, 0);
         }
-        mix_str(&mut h, &self.layout_id);
-        mix_str(&mut h, &self.app_id);
-        mix_str(&mut h, &self.title);
+        mix_str(&mut h, self.layout_id);
+        mix_str(&mut h, self.app_id);
+        mix_str(&mut h, self.title);
         h
     }
 }
@@ -1316,11 +1316,16 @@ impl WindowDecorationContext {
 /// `.luau` decoration plugins.
 pub trait DecorationProvider {
     /// Resolves the declarative [`DecorationSpec`] for `ctx` at `theme_revision`.
-    fn resolve(&mut self, ctx: &WindowDecorationContext, theme_revision: u64) -> DecorationSpec;
+    fn resolve(&mut self, ctx: &WindowDecorationContext<'_>, theme_revision: u64)
+    -> DecorationSpec;
 }
 
 impl DecorationProvider for CompiledDecorationSet {
-    fn resolve(&mut self, ctx: &WindowDecorationContext, _theme_revision: u64) -> DecorationSpec {
+    fn resolve(
+        &mut self,
+        ctx: &WindowDecorationContext<'_>,
+        _theme_revision: u64,
+    ) -> DecorationSpec {
         self.evaluate(ctx)
     }
 }
@@ -1482,7 +1487,7 @@ mod tests {
         let mut focused = base.clone();
         focused.focused = true;
         let mut titled = base.clone();
-        titled.title = "Terminal".to_owned();
+        titled.title = "Terminal";
         assert_ne!(base.state_fingerprint(), focused.state_fingerprint());
         assert_ne!(base.state_fingerprint(), titled.state_fingerprint());
     }
