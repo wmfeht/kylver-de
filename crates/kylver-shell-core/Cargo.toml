@@ -11,3 +11,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bytemuck.workspace = true
+calloop.workspace = true
+calloop-wayland-source.workspace = true
+kylver-protocol = { workspace = true, features = ["client"] }
+kylver-services.workspace = true
+kylver-tokens.workspace = true
+rune.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wayland-client.workspace = true
+xkbcommon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,3 +1,38 @@
 //! GPU-free Rune client runtime (`FontSmoothing::Off`), double-buffered `memfd` `Instance` and
 //! incremental `R8` glyph atlas writer, `kylver_shell_v1` Wayland client loop, multi-monitor
-//! panel coordinator, tooltip/popup orchestration, and `ShellHost`.
+//! panel coordinator, display cutout handling, tooltip/popup orchestration, and [`ShellHost`].
+
+pub mod cutout;
+pub mod host;
+pub mod overlay_host;
+pub mod panel_runtime;
+pub mod surface;
+pub mod wayland;
+
+pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
+pub use host::{BarDriverFactory, DEFAULT_LAUNCHER_PANEL_ID, ShellHost, ShellHostError};
+pub use overlay_host::{
+    ActivePopout, BackdropClickOutcome, BarAnchorRegistry, BarBleedInsets, BarHitTarget,
+    BarSection, BarWidgetAnchor, FOCUS_PRIME_DURATION, FocusPrimePhase, KeyboardPanelSpec,
+    LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec, PopupCoordinator,
+    TOOLTIP_BORDER_WIDTH, TOOLTIP_INITIAL_DELAY, TOOLTIP_OFFSET_PX, TOOLTIP_PAD_X, TOOLTIP_PAD_Y,
+    TOOLTIP_WARM_WINDOW, TOOLTIP_WATCHDOG_INTERVAL, TooltipCommand, TooltipManager, TooltipPhase,
+    TooltipRequest, TooltipStateMachine, bar_surface_origin, bar_surface_origin_with_bleed,
+    compute_bar_bleed_insets, compute_panel_tooltip_rect, compute_popup_rect,
+    compute_request_tooltip_rect, compute_tooltip_rect, estimate_tooltip_size,
+    fallback_anchor_for_section, is_point_in_bar_strip, translate_bar_rect_to_monitor,
+    translate_bar_rect_to_monitor_with_bleed,
+};
+pub use panel_runtime::{
+    ComponentPanelDriver, CpuPanelRuntime, PanelRuntimeError, RunePanelComponent,
+};
+pub use surface::{
+    BarEdge, ComponentHost, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode,
+    OutputChangeEvent, OutputInfo, PanelDriver, PanelRole, ShellAction, ShellComponent,
+    ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    bar_edge_to_protocol, parse_bar_edge,
+};
+pub use wayland::{
+    KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
+    WaylandShellState, translate_linux_button, translate_xkb_key,
+};
