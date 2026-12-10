@@ -145,6 +145,10 @@ impl LuauWorkflowPlugin {
     /// Invokes the handler registered for `chord`, if any, enforcing declared capabilities on
     /// every returned [`Action`].
     ///
+    /// Returns `Ok(None)` when `chord` is unbound or the handler returns `nil` (indicating the
+    /// key should pass through to clients), and `Ok(Some(actions))` when the handler returns an
+    /// action table or list (including `{}` to explicitly intercept with no actions).
+    ///
     /// # Errors
     /// Returns [`LuauError::CapabilityDenied`], [`LuauError::BudgetExceeded`],
     /// [`LuauError::InvalidOutput`], or [`LuauError::Runtime`] if the callback fails or violates
@@ -158,12 +162,15 @@ impl LuauWorkflowPlugin {
             return Ok(None);
         };
 
-        let raw_actions = run_with_budget(&self.lua, &self.manifest.id, self.budget, || {
+        let Some(raw_actions) = run_with_budget(&self.lua, &self.manifest.id, self.budget, || {
             let handler: Function = self.lua.registry_value(reg_key)?;
             let lua_ctx = build_workflow_ctx(&self.lua, ctx, &self.manifest.defaults)?;
             let ret: Value = handler.call(lua_ctx)?;
             parse_returned_actions(&self.manifest.id, ret)
-        })?;
+        })?
+        else {
+            return Ok(None);
+        };
 
         let mut validated = Vec::with_capacity(raw_actions.len());
         for action in raw_actions {
@@ -625,20 +632,20 @@ fn build_defaults_table(
     Ok(tbl)
 }
 
-fn parse_returned_actions(plugin_id: &str, value: Value) -> mlua::Result<Vec<Action>> {
+fn parse_returned_actions(plugin_id: &str, value: Value) -> mlua::Result<Option<Vec<Action>>> {
     match value {
-        Value::Nil => Ok(Vec::new()),
+        Value::Nil => Ok(None),
         Value::Table(tbl) => {
             // Allow returning either a single action table `{ type = "..." }` or a list of them.
             if tbl.get::<Option<String>>("type")?.is_some() {
-                return Ok(vec![parse_single_action(plugin_id, &tbl)?]);
+                return Ok(Some(vec![parse_single_action(plugin_id, &tbl)?]));
             }
             let mut out = Vec::new();
             for item in tbl.sequence_values::<Table>() {
                 let action_tbl = item?;
                 out.push(parse_single_action(plugin_id, &action_tbl)?);
             }
-            Ok(out)
+            Ok(Some(out))
         }
         other => Err(mlua::Error::RuntimeError(format!(
             "workflow `{plugin_id}` handler must return nil or action table(s), got {}",

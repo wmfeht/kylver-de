@@ -539,13 +539,20 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 }
             };
             let ov = state.core.overview();
-            let window_ids: Vec<u64> = ov.items.iter().map(|id| id.0).collect();
+            let (selected_window_id, window_ids) = if ov.active {
+                (
+                    ov.selected.map(|id| id.0),
+                    ov.items.iter().map(|id| id.0).collect::<Vec<u64>>(),
+                )
+            } else {
+                (None, Vec::new())
+            };
             DispatchOutcome::Immediate(ControlResponse::ok_data(
                 msg,
                 json!({
                     "active": ov.active,
                     "workspace": ov.workspace,
-                    "selected_window_id": ov.selected.map(|id| id.0),
+                    "selected_window_id": selected_window_id,
                     "window_ids": window_ids,
                 }),
             ))
@@ -1328,8 +1335,153 @@ mod tests {
                 &[("target", "down")]
             )]
         );
-        assert!(trigger("Mod+T", &master_ctx).is_empty());
-        assert!(trigger("Mod+R", &master_ctx).is_empty());
-        assert!(trigger("Mod+Ctrl+Prior", &master_ctx).is_empty());
+        // Scroll-only chords MUST return `Ok(None)` on non-scroll layouts so they pass through
+        // cleanly to Wayland clients instead of being swallowed.
+        for scroll_only_chord in [
+            "Mod+Home",
+            "Mod+End",
+            "Mod+bracketleft",
+            "Mod+bracketright",
+            "Mod+R",
+            "Mod+minus",
+            "Mod+equal",
+            "Mod+Shift+minus",
+            "Mod+Shift+equal",
+            "Mod+Ctrl+F",
+            "Mod+C",
+            "Mod+Ctrl+C",
+            "Mod+T",
+            "Mod+Ctrl+Prior",
+            "Mod+Ctrl+Next",
+        ] {
+            let chord = KeyChord::parse(scroll_only_chord).expect("parse scroll-only chord");
+            assert!(
+                plugin
+                    .trigger(&chord, &master_ctx)
+                    .expect("trigger scroll-only chord")
+                    .is_none(),
+                "{scroll_only_chord} must pass through (return None) on non-scroll layouts"
+            );
+        }
+    }
+
+    #[test]
+    fn overview_and_layout_command_ipc_handlers_update_state_and_snapshot() {
+        use kylver_core::Size;
+        use kylver_protocol::ipc::OverviewSnapshot;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+
+        // Initially inactive: snapshot.overview is None.
+        assert_eq!(state.compositor_snapshot().overview, None);
+
+        // Open overview via IPC and verify both IPC payload and compositor_snapshot().overview.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Open");
+        };
+        assert_eq!(message.as_deref(), Some("Overview opened"));
+        let open_data = data.expect("overview open data");
+        assert_eq!(open_data["active"], json!(true));
+        assert_eq!(open_data["workspace"], json!(1));
+        assert_eq!(open_data["selected_window_id"], json!(w2.0));
+        assert_eq!(open_data["window_ids"], json!([w1.0, w2.0]));
+        assert_eq!(
+            state.compositor_snapshot().overview,
+            Some(OverviewSnapshot {
+                active: true,
+                workspace: 1,
+                selected_window_id: Some(w2.0),
+                window_ids: vec![w1.0, w2.0],
+            })
+        );
+
+        // Toggle closes overview and must clear selected_window_id / window_ids (no stale data).
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Toggle");
+        };
+        assert_eq!(message.as_deref(), Some("Overview closed"));
+        let closed_data = data.expect("overview closed data");
+        assert_eq!(closed_data["active"], json!(false));
+        assert_eq!(closed_data["selected_window_id"], json!(null));
+        assert_eq!(closed_data["window_ids"], json!([]));
+        assert_eq!(state.compositor_snapshot().overview, None);
+
+        // Open then explicitly close with confirm = false (cancel).
+        let _ = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: false },
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Close");
+        };
+        assert_eq!(message.as_deref(), Some("Overview cancelled"));
+        let cancel_data = data.expect("overview cancel data");
+        assert_eq!(cancel_data["active"], json!(false));
+        assert_eq!(cancel_data["selected_window_id"], json!(null));
+        assert_eq!(cancel_data["window_ids"], json!([]));
+        assert_eq!(state.compositor_snapshot().overview, None);
+
+        // Valid LayoutCommand dispatches cleanly and returns metadata.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::LayoutCommand {
+                command: "set_column_width".to_owned(),
+                args: BTreeMap::from([("spec".to_owned(), json!("+10%"))]),
+            },
+        ) else {
+            panic!("expected immediate Ok response for valid LayoutCommand");
+        };
+        assert_eq!(
+            message.as_deref(),
+            Some("Dispatched layout command set_column_width")
+        );
+        let cmd_data = data.expect("layout command data");
+        assert_eq!(cmd_data["command"], json!("set_column_width"));
+        assert_eq!(cmd_data["active_workspace"], json!(1));
+
+        // Empty/whitespace LayoutCommand is rejected cleanly with Err.
+        let DispatchOutcome::Immediate(err_resp) = handle_request(
+            &mut state,
+            ControlRequest::LayoutCommand {
+                command: "   ".to_owned(),
+                args: BTreeMap::new(),
+            },
+        ) else {
+            panic!("expected immediate Err response for empty LayoutCommand");
+        };
+        assert!(matches!(err_resp, ControlResponse::Err { .. }));
     }
 }

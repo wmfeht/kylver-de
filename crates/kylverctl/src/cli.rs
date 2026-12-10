@@ -1264,6 +1264,7 @@ mod tests {
                 "cmd",
                 "set_column_width",
                 "spec=+10%",
+                "shrink=-10%",
                 "animate=true",
                 "instant=false",
                 "delta=-2",
@@ -1278,6 +1279,7 @@ mod tests {
                 command: "set_column_width".to_owned(),
                 args: BTreeMap::from([
                     ("spec".to_owned(), serde_json::json!("+10%")),
+                    ("shrink".to_owned(), serde_json::json!("-10%")),
                     ("animate".to_owned(), serde_json::json!(true)),
                     ("instant".to_owned(), serde_json::json!(false)),
                     ("delta".to_owned(), serde_json::json!(-2)),

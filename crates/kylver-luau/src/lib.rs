@@ -753,6 +753,68 @@ return M
             Some(vec![Action::ToggleOverview])
         );
     }
+
+    #[test]
+    fn workflow_nil_return_passes_through_while_empty_table_intercepts() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("passthrough_binds");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            r#"
+id = "test.passthrough"
+name = "Passthrough"
+kind = "workflow"
+entry = "keybinds.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            dir.join("keybinds.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+T", function(ctx)
+        if ctx.active_layout == "kylver.scroll" then
+            return { kylver.action.layout_command("toggle_column_tabbed_display") }
+        end
+        return nil
+    end)
+    kylver.bind("Mod+X", function(_ctx)
+        return {}
+    end)
+end
+return M
+"#,
+        )
+        .expect("write script");
+
+        let registry = WorkflowRegistry::discover(vec![tmp.path().to_path_buf()]);
+        let master_ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 1,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+            overview_active: false,
+        };
+        let scroll_ctx = WorkflowContext {
+            active_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+            ..master_ctx.clone()
+        };
+
+        let mod_t = KeyChord::parse("Mod+T").expect("parse Mod+T");
+        let mod_x = KeyChord::parse("Mod+X").expect("parse Mod+X");
+
+        // Returning `nil` means "not handled" -> pass through to clients (`None`).
+        assert_eq!(registry.dispatch_key(&mod_t, &master_ctx), None);
+        // Active scroll layout handles `Mod+T`.
+        assert!(registry.dispatch_key(&mod_t, &scroll_ctx).is_some());
+        // Returning `{}` explicitly intercepts with zero actions (`Some(vec![])`).
+        assert_eq!(registry.dispatch_key(&mod_x, &master_ctx), Some(Vec::new()));
+    }
 }
 
 #[cfg(test)]
