@@ -355,6 +355,7 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (true, "3") => Some(vec![Action::MoveFocusedToWorkspace(3)]),
         (true, "4") => Some(vec![Action::MoveFocusedToWorkspace(4)]),
         (true, "5") => Some(vec![Action::MoveFocusedToWorkspace(5)]),
+        (false, "space") => Some(vec![Action::ToggleLauncher]),
         (true, "e") => Some(vec![Action::Quit]),
         _ => None,
     }
@@ -417,6 +418,10 @@ fn build_kylver_api(
     action_tbl.set(
         "toggle_floating",
         lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_floating"))?,
+    )?;
+    action_tbl.set(
+        "toggle_launcher",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_launcher"))?,
     )?;
     action_tbl.set(
         "quit",
@@ -549,6 +554,7 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
         "focus_prev" => Ok(Action::FocusPrev),
         "swap_master" => Ok(Action::SwapMaster),
         "toggle_floating" => Ok(Action::ToggleFocusedFloating),
+        "toggle_launcher" => Ok(Action::ToggleLauncher),
         "quit" => Ok(Action::Quit),
         "resize_focused" => {
             let dx = read_finite_f32(tbl, "dx", 0.0)?;

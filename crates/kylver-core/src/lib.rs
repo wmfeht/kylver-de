@@ -795,6 +795,8 @@ pub enum Action {
     EndGrab,
     /// Force layout recomputation (e.g. after switching or hot-reloading a `.luau` layout plugin).
     Relayout,
+    /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
+    ToggleLauncher,
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -830,6 +832,8 @@ pub enum Effect {
     },
     /// Terminate the compositor event loop cleanly.
     QuitCompositor,
+    /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
+    ToggleLauncher,
 }
 
 /// Pure Elm-style reducer using the built-in [`MasterFallbackLayout`].
@@ -1184,6 +1188,9 @@ pub fn reduce_with_layout(
         }
         Action::Relayout => {
             layout_dirty = true;
+        }
+        Action::ToggleLauncher => {
+            effects.push(Effect::ToggleLauncher);
         }
     }
 

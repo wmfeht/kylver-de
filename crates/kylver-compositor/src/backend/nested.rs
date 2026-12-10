@@ -14,7 +14,10 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         egl::EGLDevice,
-        input::{AbsolutePositionEvent, ButtonState, InputEvent, PointerButtonEvent},
+        input::{
+            AbsolutePositionEvent, Axis, ButtonState, InputEvent, PointerAxisEvent,
+            PointerButtonEvent,
+        },
         renderer::{
             Frame, ImportDma, Renderer, element::memory::MemoryRenderBuffer, gles::GlesRenderer,
             utils::draw_render_elements,
@@ -32,7 +35,10 @@ use tracing::{info, warn};
 
 use crate::{
     CompositorConfig,
-    backend::render::{BG_COLOR, SceneRenderState, build_scene_elements, sync_top_bar},
+    backend::{
+        launcher::LauncherOverlay,
+        render::{BG_COLOR, SceneRenderState, build_scene_elements, sync_top_bar},
+    },
     state::{ClientState, KylverState},
     write_ready_file,
 };
@@ -127,25 +133,39 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut clients = Vec::new();
     let mut scene = SceneRenderState::new();
+    let mut launcher = LauncherOverlay::new(initial_size);
     let mut needs_redraw = true;
 
     while !state.should_quit {
         let status = winit.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
-                state.resize_output(Size::new(size.w, size.h));
+                let new_size = Size::new(size.w, size.h);
+                state.resize_output(new_size);
                 let w = size.w.max(1);
                 bar_renderer.resize(w as u32, bar_height_px.max(1) as u32);
                 bar_buffer.render().resize((w, bar_height_px.max(1)));
+                launcher.resize_output(new_size);
                 needs_redraw = true;
             }
             WinitEvent::Input(input) => {
                 needs_redraw = true;
                 match input {
+                    InputEvent::Keyboard { event } if launcher.is_open() => {
+                        state.handle_launcher_key::<WinitInput>(event, |mods, raw, modified| {
+                            launcher.handle_key_pressed(mods, raw, modified);
+                        });
+                        if let Some(app) = launcher.take_launch() {
+                            state.spawn_desktop_app(&app);
+                        }
+                    }
                     InputEvent::PointerMotionAbsolute { event } => {
                         let out_size = state.core.output_size();
                         let pos =
                             event.position_transformed((out_size.width, out_size.height).into());
-                        if state.core.active_grab().is_none()
+                        if launcher.is_open() {
+                            state.pointer_location = pos;
+                            launcher.handle_pointer_motion(pos);
+                        } else if state.core.active_grab().is_none()
                             && (pos.y < f64::from(BAR_HEIGHT) || bar_renderer.is_pressing())
                         {
                             state.pointer_location = pos;
@@ -162,6 +182,17 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         }
                     }
                     InputEvent::PointerButton { event } => {
+                        if launcher.is_open() {
+                            launcher.handle_pointer_button(
+                                state.pointer_location,
+                                event.button_code(),
+                                event.state(),
+                            );
+                            if let Some(app) = launcher.take_launch() {
+                                state.spawn_desktop_app(&app);
+                            }
+                            return;
+                        }
                         const BTN_LEFT: u32 = 0x110;
                         if state.core.active_grab().is_none()
                             && (state.pointer_location.y < f64::from(BAR_HEIGHT)
@@ -179,6 +210,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 {
                                     state.dispatch(Action::SwitchWorkspace(ws_id));
                                 }
+                                if bar_renderer.inspect_state(TopBarState::take_launcher_toggle) {
+                                    launcher.toggle();
+                                }
                             }
                         } else {
                             state.handle_input_event::<WinitInput>(InputEvent::PointerButton {
@@ -186,7 +220,19 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             });
                         }
                     }
-                    other => state.handle_input_event(other),
+                    InputEvent::PointerAxis { event } if launcher.is_open() => {
+                        let vertical = event
+                            .amount(Axis::Vertical)
+                            .or_else(|| event.amount_v120(Axis::Vertical).map(|v| v * 15.0 / 120.0))
+                            .unwrap_or(0.0);
+                        launcher.handle_pointer_axis(vertical);
+                    }
+                    other => {
+                        state.handle_input_event(other);
+                        if state.take_launcher_toggle() {
+                            launcher.toggle();
+                        }
+                    }
                 }
             }
             WinitEvent::CloseRequested => {
@@ -219,6 +265,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .dispatch_clients(&mut state)
             .context("Wayland client dispatch failed")?;
 
+        if state.take_launcher_toggle() {
+            launcher.toggle();
+            needs_redraw = true;
+        }
         if state.take_needs_redraw() {
             needs_redraw = true;
         }
@@ -229,6 +279,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         } else {
             false
         };
+        if state.take_launcher_toggle() {
+            launcher.toggle();
+            needs_redraw = true;
+        }
+        let launcher_updated = launcher.render_if_needed();
+        if let Some(app) = launcher.take_launch() {
+            state.spawn_desktop_app(&app);
+            needs_redraw = true;
+        }
         if state.take_needs_redraw() {
             needs_redraw = true;
         }
@@ -236,7 +295,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         let should_render = needs_redraw
             || animating
             || bar_updated
+            || launcher_updated
             || bar_renderer.needs_render()
+            || launcher.needs_render()
             || scene.has_active_crossfades();
 
         if should_render {
@@ -250,8 +311,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
                 // `build_scene_elements` returns front-to-back order (for DrmCompositor); reverse
                 // to back-to-front painter's order for direct `draw_render_elements`.
-                let mut elements =
-                    build_scene_elements(renderer, &state, &mut scene, &bar_buffer, None)?;
+                let mut elements = build_scene_elements(
+                    renderer,
+                    &state,
+                    &mut scene,
+                    &bar_buffer,
+                    None,
+                    launcher.render_ref(),
+                )?;
                 elements.reverse();
 
                 let mut frame = renderer
@@ -280,6 +347,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         let sleep_ms = if animating
             || bar_renderer.needs_render()
+            || launcher.needs_render()
             || scene.has_active_crossfades()
             || should_render
         {

@@ -1,13 +1,18 @@
 //! Shared Smithay Wayland protocol state wired to [`kylver_core`].
 
 use std::{
-    collections::HashMap, os::unix::io::OwnedFd, path::Path, process::Command, time::Instant,
+    collections::HashMap,
+    os::unix::io::OwnedFd,
+    path::Path,
+    process::{Command, Stdio},
+    time::Instant,
 };
 
 use kylver_core::{
     Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, Size, SpringConfig,
     SpringReconciler, WindowId, WindowPose,
 };
+use kylver_kit::start_menu::DesktopApp;
 use kylver_luau::{LayoutPluginRegistry, PluginWatcher, WorkflowContext, WorkflowRegistry};
 use smithay::{
     backend::{
@@ -138,6 +143,8 @@ pub struct KylverState {
     pub needs_redraw: bool,
     /// Pending Linux virtual terminal switch requested via `Ctrl+Alt+F1..F12`.
     pub pending_vt_switch: Option<i32>,
+    /// Pending Start Menu toggle requested via `Effect::ToggleLauncher` (`Mod+Space`).
+    pub pending_launcher_toggle: bool,
     /// Whether renderer buffer bookkeeping (`on_commit_buffer_handler`) should run on commits.
     pub track_renderer_buffers: bool,
     /// Terminal executable used by `Alt+Return` in interactive dev sessions.
@@ -245,6 +252,7 @@ impl KylverState {
             should_quit: false,
             needs_redraw: true,
             pending_vt_switch: None,
+            pending_launcher_toggle: false,
             track_renderer_buffers,
             terminal_cmd,
         })
@@ -436,7 +444,103 @@ impl KylverState {
                 info!("executing QuitCompositor effect");
                 self.should_quit = true;
             }
+            Effect::ToggleLauncher => {
+                self.pending_launcher_toggle = true;
+            }
         }
+    }
+
+    /// Consumes a pending Start Menu toggle triggered by `Effect::ToggleLauncher`.
+    #[must_use]
+    pub fn take_launcher_toggle(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_launcher_toggle, false)
+    }
+
+    /// Spawns a [`DesktopApp`] selected in the Start Menu inside this compositor's Wayland
+    /// session, wrapping `Terminal=true` apps in the configured terminal emulator.
+    pub fn spawn_desktop_app(&self, app: &DesktopApp) {
+        let (program, args): (&str, Vec<String>) = if app.terminal {
+            let mut term_args = Vec::with_capacity(app.exec_args.len() + 2);
+            let is_foot = Path::new(&self.terminal_cmd)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "foot" || n == "footclient");
+            if !is_foot {
+                term_args.push("-e".to_owned());
+            }
+            term_args.push(app.exec_program.clone());
+            term_args.extend(app.exec_args.iter().cloned());
+            (self.terminal_cmd.as_str(), term_args)
+        } else {
+            (app.exec_program.as_str(), app.exec_args.clone())
+        };
+
+        info!(
+            app_id = %app.id,
+            app_name = %app.name,
+            cmd = %program,
+            ?args,
+            wayland_display = %self.socket_name,
+            "launching desktop application from Start Menu"
+        );
+        if let Err(err) = Command::new(program)
+            .args(&args)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("MOZ_ENABLE_WAYLAND", "1")
+            .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            warn!(
+                app_id = %app.id,
+                cmd = %program,
+                error = %err,
+                "failed to launch desktop application"
+            );
+        }
+    }
+
+    /// Captures a keyboard event while the Start Menu overlay is open, keeping XKB modifier state
+    /// and `Ctrl+Alt+F1..F12` VT switching active while blocking key leakage to client windows.
+    pub fn handle_launcher_key<B: InputBackend>(
+        &mut self,
+        event: B::KeyboardKeyEvent,
+        mut on_press: impl FnMut(&ModifiersState, xkb::Keysym, xkb::Keysym),
+    ) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = Event::time_msec(&event);
+        let key_state = event.state();
+        let keyboard = self.keyboard.clone();
+
+        let _ = keyboard.input::<(), _>(
+            self,
+            event.key_code(),
+            key_state,
+            serial,
+            time,
+            |state, modifiers, keysym_handle| {
+                state.modifiers = *modifiers;
+                if key_state == KeyState::Pressed {
+                    let modified_sym = keysym_handle.modified_sym();
+                    if let Some(vt) = vt_switch_target(modified_sym.raw()) {
+                        state.pending_vt_switch = Some(vt);
+                        return FilterResult::Intercept(());
+                    }
+                    let raw_sym = keysym_handle
+                        .raw_syms()
+                        .first()
+                        .copied()
+                        .unwrap_or(modified_sym);
+                    on_press(modifiers, raw_sym, modified_sym);
+                }
+                FilterResult::Intercept(())
+            },
+        );
     }
 
     /// Updates output geometry and runs [`Action::OutputResized`].

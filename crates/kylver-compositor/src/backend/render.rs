@@ -32,7 +32,7 @@ use smithay::{
     utils::{Buffer as BufferCoord, Physical, Rectangle, Scale, Transform},
 };
 
-use crate::state::KylverState;
+use crate::{backend::launcher::LauncherRenderRef, state::KylverState};
 
 /// Compositor background clear color (dark slate matching `kylver-tokens`).
 pub const BG_COLOR: Color32F = Color32F::new(0.06, 0.07, 0.10, 1.0);
@@ -77,21 +77,36 @@ struct ResizeCrossfade {
     duration: Duration,
 }
 
+/// Translucent dark scrim drawn behind the centered Start Menu overlay.
+const LAUNCHER_SCRIM_COLOR: Color32F = Color32F::new(0.02, 0.03, 0.05, 0.58);
+
 /// Persistent per-window render bookkeeping shared across frames by both `nested` and `drm`
 /// backends: stable element IDs for borders/pad strips plus zero-copy resize crossfade snapshots.
-#[derive(Default)]
 pub struct SceneRenderState {
     border_ids: HashMap<WindowId, [Id; 4]>,
     pad_ids: HashMap<WindowId, [Id; 2]>,
+    scrim_id: Id,
     snapshots: HashMap<WindowId, WindowSnapshot>,
     crossfades: HashMap<WindowId, ResizeCrossfade>,
+}
+
+impl Default for SceneRenderState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SceneRenderState {
     /// Creates an empty scene render state tracker.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            border_ids: HashMap::new(),
+            pad_ids: HashMap::new(),
+            scrim_id: Id::new(),
+            snapshots: HashMap::new(),
+            crossfades: HashMap::new(),
+        }
     }
 
     /// Returns `true` while any window has an in-flight resize texture crossfade.
@@ -269,6 +284,9 @@ pub fn sync_top_bar(
     if let Some(ws_id) = bar_renderer.inspect_state(TopBarState::take_workspace_switch) {
         state.dispatch(Action::SwitchWorkspace(ws_id));
     }
+    if bar_renderer.inspect_state(TopBarState::take_launcher_toggle) {
+        state.dispatch(Action::ToggleLauncher);
+    }
 
     updated
 }
@@ -289,6 +307,7 @@ pub fn build_scene_elements(
     scene: &mut SceneRenderState,
     bar_buffer: &MemoryRenderBuffer,
     cursor_buffer: Option<&MemoryRenderBuffer>,
+    launcher: Option<LauncherRenderRef<'_>>,
 ) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
     let now = Instant::now();
     let mut elements = Vec::new();
@@ -308,7 +327,38 @@ pub fn build_scene_elements(
         elements.push(KylverRenderElement::Memory(cursor_elem));
     }
 
-    // 2. Top status bar anchored at (0, 0).
+    // 2. Centered Rune Start Menu overlay + translucent dark scrim when open.
+    if let Some(launcher) = launcher {
+        let panel_elem = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (f64::from(launcher.origin.0), f64::from(launcher.origin.1)),
+            launcher.buffer,
+            None,
+            None,
+            None,
+            Kind::Unspecified,
+        )
+        .map_err(|err| anyhow::anyhow!("failed to prepare Start Menu render element: {err}"))?;
+        elements.push(KylverRenderElement::Memory(panel_elem));
+
+        let scrim_rect = Rectangle::<i32, Physical>::new(
+            (0, 0).into(),
+            (
+                launcher.output_size.width.max(1),
+                launcher.output_size.height.max(1),
+            )
+                .into(),
+        );
+        elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+            scene.scrim_id.clone(),
+            scrim_rect,
+            CommitCounter::default(),
+            LAUNCHER_SCRIM_COLOR,
+            Kind::Unspecified,
+        )));
+    }
+
+    // 3. Top status bar anchored at (0, 0).
     let bar_elem = MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         (0.0, 0.0),

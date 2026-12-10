@@ -1,6 +1,7 @@
 //! Self-contained Kylver look on Rune and `kylver-tokens`: dark-first color conversion, bar
 //! metrics, and top-bar UI views shared by compositor chrome and shell UI.
 
+pub mod start_menu;
 pub mod top_bar;
 
 use kylver_tokens::Rgba;

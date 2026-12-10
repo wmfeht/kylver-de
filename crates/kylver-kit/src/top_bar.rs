@@ -77,6 +77,8 @@ pub struct TopBarState {
     pub focused_floating: bool,
     /// Pending workspace switch requested by clicking a workspace pill.
     pub pending_workspace_switch: Option<u32>,
+    /// Pending Start Menu toggle requested by clicking the brand badge.
+    pub pending_launcher_toggle: bool,
 }
 
 impl Default for TopBarState {
@@ -96,6 +98,7 @@ impl Default for TopBarState {
             active_window_count: 0,
             focused_floating: false,
             pending_workspace_switch: None,
+            pending_launcher_toggle: false,
         }
     }
 }
@@ -137,6 +140,11 @@ impl TopBarState {
     pub fn take_workspace_switch(&mut self) -> Option<u32> {
         self.pending_workspace_switch.take()
     }
+
+    /// Consumes a pending Start Menu toggle click on the brand badge.
+    pub fn take_launcher_toggle(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_launcher_toggle, false)
+    }
 }
 
 /// Builds the top status bar Rune element tree (left: brand + workspace switcher; right: layout &
@@ -158,14 +166,23 @@ pub fn view(state: &TopBarState, _cx: &mut Cx<TopBarState>) -> El {
     let font_brand = TextStyle::new(11.5 * m.font_scale, 600.0);
     let font_meta = TextStyle::new(11.0 * m.font_scale, 400.0);
 
-    // Brand badge on far left.
+    // Brand badge on far left (clicking opens/toggles the Start Menu launcher).
     let brand = el()
         .key("bar-brand")
+        .role("button")
+        .label("Toggle Start Menu")
         .h(m.size_horizontal - 8.0)
         .px(8.0 * m.font_scale)
         .center()
         .radius(radius)
         .fill(bg_elevated)
+        .hover_fill(accent.alpha(0.22))
+        .press_fill(accent.alpha(0.32))
+        .press_scale(0.95)
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut TopBarState| {
+            s.pending_launcher_toggle = true;
+        })
         .child(text("KYLVER").font(font_brand).color(text_accent));
 
     // Interactive workspace switcher strip (adapted from runeshell's `workspace_strip`).

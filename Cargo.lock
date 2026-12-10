@@ -1493,6 +1493,7 @@ dependencies = [
  "kylver-core",
  "kylver-tokens",
  "rune",
+ "tempfile",
 ]
 
 [[package]]

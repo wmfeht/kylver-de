@@ -21,6 +21,7 @@ type KylverActions = {
 	focus_prev: () -> ActionSpec,
 	swap_master: () -> ActionSpec,
 	toggle_floating: () -> ActionSpec,
+	toggle_launcher: () -> ActionSpec,
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,
@@ -45,6 +46,11 @@ function Keybinds.setup(kylver: KylverApi)
 	-- Window lifecycle
 	kylver.bind("Mod+W", function(_ctx)
 		return { kylver.action.close_focused() }
+	end)
+
+	-- Application launcher (Rune Start Menu)
+	kylver.bind("Mod+Space", function(_ctx)
+		return { kylver.action.toggle_launcher() }
 	end)
 
 	-- Terminal launcher (emits Effect::SpawnProcess)

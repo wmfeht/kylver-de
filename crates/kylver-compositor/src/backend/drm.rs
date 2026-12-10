@@ -30,8 +30,8 @@ use smithay::{
         },
         egl::{EGLContext, EGLDisplay},
         input::{
-            AbsolutePositionEvent, ButtonState, Event, InputEvent, PointerButtonEvent,
-            PointerMotionEvent,
+            AbsolutePositionEvent, Axis, ButtonState, Event, InputEvent, PointerAxisEvent,
+            PointerButtonEvent, PointerMotionEvent,
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{ImportDma, element::memory::MemoryRenderBuffer, gles::GlesRenderer},
@@ -53,8 +53,11 @@ use tracing::{debug, info, warn};
 
 use crate::{
     CompositorConfig,
-    backend::render::{
-        BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer, sync_top_bar,
+    backend::{
+        launcher::LauncherOverlay,
+        render::{
+            BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer, sync_top_bar,
+        },
     },
     state::{ClientState, KylverState},
 };
@@ -80,6 +83,7 @@ struct DrmRuntime {
     crtc: crtc::Handle,
     bar_renderer: RunePanelRenderer<TopBarState>,
     bar_buffer: MemoryRenderBuffer,
+    launcher: LauncherOverlay,
     cursor_buffer: MemoryRenderBuffer,
     scene: SceneRenderState,
     bar_hovered: bool,
@@ -231,6 +235,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         None,
     );
     let cursor_buffer = create_cursor_buffer();
+    let launcher = LauncherOverlay::new(output_size);
 
     let mut libinput_context =
         Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
@@ -343,6 +348,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         crtc: selected.crtc,
         bar_renderer,
         bar_buffer,
+        launcher,
         cursor_buffer,
         scene: SceneRenderState::new(),
         bar_hovered: false,
@@ -356,8 +362,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut animating = false;
 
     while !rt.state.should_quit {
-        let active_motion =
-            animating || rt.bar_renderer.needs_render() || rt.scene.has_active_crossfades();
+        let active_motion = animating
+            || rt.bar_renderer.needs_render()
+            || rt.launcher.needs_render()
+            || rt.scene.has_active_crossfades();
         let wait_timeout = if !rt.session_active {
             // While switched to another VT, sleep deeply until libseat activates us again.
             Duration::from_millis(500)
@@ -396,6 +404,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .context("Wayland client dispatch failed")?;
 
         rt.state.poll_plugin_reloads();
+        if rt.state.take_launcher_toggle() {
+            rt.launcher.toggle();
+            rt.needs_redraw = true;
+        }
+        if let Some(app) = rt.launcher.take_launch() {
+            rt.state.spawn_desktop_app(&app);
+            rt.needs_redraw = true;
+        }
         if rt.state.take_needs_redraw() {
             rt.needs_redraw = true;
         }
@@ -411,6 +427,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 } else {
                     false
                 };
+            if rt.state.take_launcher_toggle() {
+                rt.launcher.toggle();
+                rt.needs_redraw = true;
+            }
+            let launcher_updated = rt.launcher.render_if_needed();
+            if let Some(app) = rt.launcher.take_launch() {
+                rt.state.spawn_desktop_app(&app);
+                rt.needs_redraw = true;
+            }
             if rt.state.take_needs_redraw() {
                 rt.needs_redraw = true;
             }
@@ -418,7 +443,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             let should_render = rt.needs_redraw
                 || animating
                 || bar_updated
+                || launcher_updated
                 || rt.bar_renderer.needs_render()
+                || rt.launcher.needs_render()
                 || rt.scene.has_active_crossfades()
                 || rt.first_frame;
 
@@ -438,21 +465,60 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
     match event {
+        InputEvent::Keyboard { event } if rt.launcher.is_open() => {
+            let launcher = &mut rt.launcher;
+            rt.state
+                .handle_launcher_key::<LibinputInputBackend>(event, |mods, raw, modified| {
+                    launcher.handle_key_pressed(mods, raw, modified);
+                });
+            if let Some(vt) = rt.state.take_pending_vt_switch() {
+                info!(vt, "switching virtual terminal via libseat");
+                if let Err(err) = rt.session.change_vt(vt) {
+                    warn!(vt, error = %err, "failed to switch virtual terminal");
+                }
+            }
+            if let Some(app) = rt.launcher.take_launch() {
+                rt.state.spawn_desktop_app(&app);
+            }
+            rt.needs_redraw = true;
+        }
         InputEvent::PointerMotion { event } => {
             let next = rt
                 .state
                 .clamp_pointer(rt.state.pointer_location + event.delta());
-            route_pointer_motion(rt, next, event.time_msec());
+            if rt.launcher.is_open() {
+                rt.state.pointer_location = next;
+                rt.launcher.handle_pointer_motion(next);
+            } else {
+                route_pointer_motion(rt, next, event.time_msec());
+            }
             rt.needs_redraw = true;
         }
         InputEvent::PointerMotionAbsolute { event } => {
             let out_size = rt.state.core.output_size();
             let pos = event.position_transformed((out_size.width, out_size.height).into());
             let next = rt.state.clamp_pointer(pos);
-            route_pointer_motion(rt, next, event.time_msec());
+            if rt.launcher.is_open() {
+                rt.state.pointer_location = next;
+                rt.launcher.handle_pointer_motion(next);
+            } else {
+                route_pointer_motion(rt, next, event.time_msec());
+            }
             rt.needs_redraw = true;
         }
         InputEvent::PointerButton { event } => {
+            if rt.launcher.is_open() {
+                rt.launcher.handle_pointer_button(
+                    rt.state.pointer_location,
+                    event.button_code(),
+                    event.state(),
+                );
+                if let Some(app) = rt.launcher.take_launch() {
+                    rt.state.spawn_desktop_app(&app);
+                }
+                rt.needs_redraw = true;
+                return;
+            }
             const BTN_LEFT: u32 = 0x110;
             if rt.state.core.active_grab().is_none()
                 && (rt.state.pointer_location.y < f64::from(BAR_HEIGHT)
@@ -471,6 +537,12 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
                     {
                         rt.state.dispatch(Action::SwitchWorkspace(ws_id));
                     }
+                    if rt
+                        .bar_renderer
+                        .inspect_state(TopBarState::take_launcher_toggle)
+                    {
+                        rt.launcher.toggle();
+                    }
                 }
             } else {
                 rt.state
@@ -480,6 +552,14 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
             }
             rt.needs_redraw = true;
         }
+        InputEvent::PointerAxis { event } if rt.launcher.is_open() => {
+            let vertical = event
+                .amount(Axis::Vertical)
+                .or_else(|| event.amount_v120(Axis::Vertical).map(|v| v * 15.0 / 120.0))
+                .unwrap_or(0.0);
+            rt.launcher.handle_pointer_axis(vertical);
+            rt.needs_redraw = true;
+        }
         other => {
             rt.state.handle_input_event::<LibinputInputBackend>(other);
             if let Some(vt) = rt.state.take_pending_vt_switch() {
@@ -487,6 +567,9 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
                 if let Err(err) = rt.session.change_vt(vt) {
                     warn!(vt, error = %err, "failed to switch virtual terminal");
                 }
+            }
+            if rt.state.take_launcher_toggle() {
+                rt.launcher.toggle();
             }
             rt.needs_redraw = true;
         }
@@ -520,6 +603,7 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
         &mut rt.scene,
         &rt.bar_buffer,
         Some(&rt.cursor_buffer),
+        rt.launcher.render_ref(),
     ) {
         Ok(elems) => elems,
         Err(err) => {

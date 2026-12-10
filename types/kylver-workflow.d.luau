@@ -20,6 +20,7 @@ export type KylverActions = {
 	focus_prev: () -> ActionSpec,
 	swap_master: () -> ActionSpec,
 	toggle_floating: () -> ActionSpec,
+	toggle_launcher: () -> ActionSpec,
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,

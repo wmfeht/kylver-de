@@ -278,4 +278,59 @@ mod tests {
         assert_eq!(crossfade_old_alpha(dur, dur), 0.0);
         assert_eq!(crossfade_old_alpha(Duration::from_millis(200), dur), 0.0);
     }
+
+    #[test]
+    fn start_menu_renders_offscreen_and_launches_on_click() {
+        use kylver_kit::start_menu::{
+            AppBadge, DesktopApp, START_MENU_HEIGHT, START_MENU_WIDTH, StartMenuState,
+            view as start_menu_view,
+        };
+
+        let apps = vec![
+            DesktopApp {
+                id: "foot".to_owned(),
+                name: "Foot".to_owned(),
+                description: "Wayland terminal".to_owned(),
+                exec_program: "foot".to_owned(),
+                exec_args: Vec::new(),
+                terminal: false,
+                badge: AppBadge::None,
+                keywords: vec!["terminal".to_owned()],
+            },
+            DesktopApp {
+                id: "chromium".to_owned(),
+                name: "Chromium".to_owned(),
+                description: "Web Browser".to_owned(),
+                exec_program: "chromium".to_owned(),
+                exec_args: Vec::new(),
+                terminal: false,
+                badge: AppBadge::None,
+                keywords: vec!["browser".to_owned()],
+            },
+        ];
+
+        let mut panel = RunePanelRenderer::new(
+            StartMenuState::from_apps(apps),
+            start_menu_view,
+            START_MENU_WIDTH as u32,
+            START_MENU_HEIGHT as u32,
+        );
+        let rgba = panel.render_if_needed().expect("start menu initial render");
+        assert_eq!(
+            rgba.len(),
+            (START_MENU_WIDTH as usize) * (START_MENU_HEIGHT as usize) * 4
+        );
+
+        let (px, py) = panel
+            .element_center("startmenu-pin-chromium")
+            .expect("pinned chromium tile bounds");
+        panel.pointer_move(px, py);
+        panel.pointer_down(px, py);
+        panel.pointer_up(px, py);
+
+        let launched = panel
+            .inspect_state(StartMenuState::take_launch)
+            .expect("clicked pinned tile must queue immediate launch");
+        assert_eq!(launched.id, "chromium");
+    }
 }
