@@ -1683,6 +1683,46 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
     harness.handle.stop().expect("clean overview test shutdown");
 }
 
+#[test]
+fn headless_wayland_roundtrips_wake_immediately_without_poll_timeout() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size.is_some() && w.activated)
+    });
+    w1.ack_and_attach(&mut state);
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after w1 attach");
+
+    // Without `display.backend().poll_fd()` registered in `calloop`, each roundtrip sits unread
+    // until the 4 ms `event_loop.dispatch` timeout expires (~80 ms for 20 sequential roundtrips).
+    // With `poll_fd` registered, 20 roundtrips typically complete in < 2 ms; 30 ms leaves ample
+    // CI headroom while reliably catching any regression back to timer-driven polling.
+    const ROUNDTRIPS: usize = 20;
+    let start = Instant::now();
+    for _ in 0..ROUNDTRIPS {
+        queue
+            .roundtrip(&mut state)
+            .expect("sequential Wayland roundtrip");
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(30),
+        "{ROUNDTRIPS} sequential Wayland roundtrips took {elapsed:?} (expected < 30ms; \
+         without Wayland poll_fd registration each roundtrip stalls on the 4ms dispatch timeout)"
+    );
+
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
 impl Dispatch<xdg_positioner::XdgPositioner, ()> for TestClient {
     fn event(
         _: &mut Self,
