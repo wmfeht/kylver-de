@@ -38,6 +38,7 @@ use smithay::{
 use crate::{
     backend::launcher::LauncherRenderRef,
     state::{KylverState, window_geometry_offset},
+    xwayland::ManagedWindow,
 };
 
 /// Compositor background clear color (dark slate matching `kylver-tokens`).
@@ -65,7 +66,7 @@ render_elements! {
     Memory = MemoryRenderBufferRenderElement<R>,
     /// Crisp outer window border strips, backdrop scrim, and exposed grow-pad strips.
     Solid = SolidColorRenderElement,
-    /// Unclipped Wayland popup surfaces (Chromium menus, tooltips, dropdowns) and client cursors.
+    /// Unclipped Wayland popups, X11 override-redirect menus/tooltips, and client cursors.
     Popup = WaylandSurfaceRenderElement<R>,
     /// Fading previous 1:1 client texture shown briefly across resize reflow transitions.
     Crossfade = CropRenderElement<RescaleRenderElement<TextureRenderElement<R::TextureId>>>,
@@ -442,10 +443,34 @@ pub fn build_scene_elements(
     ordered.sort_by_key(|(id, pose, _, _)| (pose.z_index, *id));
     ordered.reverse();
 
-    // 3. Active xdg_popup trees (Chromium context menus, tooltips, dropdowns, submenus) rendered
+    // 3a. XWayland override-redirect windows (Steam dropdown menus, tooltips, popups) rendered
+    // front-to-back ABOVE all managed windows and the top bar, unclipped at their exact X11 coords.
+    for or_win in state.override_redirect_windows.iter().rev() {
+        if !or_win.alive() {
+            continue;
+        }
+        let Some(wl_surface) = or_win.wl_surface() else {
+            continue;
+        };
+        let geo = or_win.geometry();
+        let or_elems =
+            render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
+                renderer,
+                &wl_surface,
+                (geo.loc.x, geo.loc.y),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            );
+        for elem in or_elems {
+            elements.push(KylverRenderElement::Popup(elem));
+        }
+    }
+
+    // 3b. Active xdg_popup trees (Chromium context menus, tooltips, dropdowns, submenus) rendered
     // ABOVE all windows and the top bar, unclipped by parent window bounds.
     for &(win_id, pose, _, _) in &ordered {
-        let Some(toplevel) = state.windows.get(&win_id) else {
+        let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
             continue;
         };
         let win_x = pose.rect.x.round() as i32;
@@ -536,21 +561,25 @@ pub fn build_scene_elements(
         let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
         let surface_scale = Scale::from((pose_scale, pose_scale));
 
-        // 5b. Render live client surface tree anchored by subtracting any CSD window geometry
-        // offset so Chromium / GTK4 content sits flush inside `clip_rect`.
+        // 5b. Render live client surface tree anchored by subtracting any Wayland CSD window
+        // geometry offset so Chromium / GTK4 content sits flush inside `clip_rect`.
         let mut live_surfaces = Vec::new();
         let mut surf_x = x;
         let mut surf_y = y;
-        if let Some(toplevel) = state.windows.get(&win_id) {
-            let wl_surface = toplevel.wl_surface();
-            let geo_offset = window_geometry_offset(wl_surface);
+        if let Some(window) = state.windows.get(&win_id)
+            && let Some(wl_surface) = window.wl_surface()
+        {
+            let geo_offset = match window {
+                ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
+                ManagedWindow::X11(_) => (0, 0).into(),
+            };
             surf_x = x - geo_offset.x;
             surf_y = y - geo_offset.y;
 
             let raw_surfaces =
                 render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
                     renderer,
-                    wl_surface,
+                    &wl_surface,
                     (surf_x, surf_y),
                     1.0,
                     pose.opacity,
@@ -570,11 +599,11 @@ pub fn build_scene_elements(
             // Capture zero-copy Arc<GlesTexture> snapshot only when the client committed a new
             // buffer or size (avoids per-frame TextureBuffer churn during pointer motion).
             let ctx_id = renderer.context_id();
-            let current_commit = with_renderer_surface_state(wl_surface, |rs| rs.current_commit());
+            let current_commit = with_renderer_surface_state(&wl_surface, |rs| rs.current_commit());
             if let Some(commit) = current_commit
                 && !scene.snapshot_matches_commit(win_id, commit, committed_size)
             {
-                let current_tex = with_renderer_surface_state(wl_surface, |rs| {
+                let current_tex = with_renderer_surface_state(&wl_surface, |rs| {
                     rs.texture::<GlesTexture>(ctx_id)
                         .map(|tex| (tex.clone(), rs.buffer_scale().max(1), rs.buffer_transform()))
                 })
@@ -637,6 +666,33 @@ pub fn build_scene_elements(
 /// compositing without external cursor theme dependencies.
 #[must_use]
 pub fn create_cursor_buffer() -> MemoryRenderBuffer {
+    let rgba = default_cursor_rgba();
+    let mut buffer = MemoryRenderBuffer::new(
+        Fourcc::Abgr8888,
+        (CURSOR_WIDTH, CURSOR_HEIGHT),
+        1,
+        Transform::Normal,
+        None,
+    );
+    {
+        let mut ctx = buffer.render();
+        let _ = ctx.draw(
+            |dst| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                let len = dst.len().min(rgba.len());
+                dst[..len].copy_from_slice(&rgba[..len]);
+                Ok(vec![Rectangle::from_size(
+                    (CURSOR_WIDTH, CURSOR_HEIGHT).into(),
+                )])
+            },
+        );
+    }
+    buffer
+}
+
+/// Returns the default 16×22 RGBA8 pointer arrow pixels (`hotspot = (0, 0)`), shared between the
+/// bare-metal DRM software cursor and XWayland's default root cursor.
+#[must_use]
+pub fn default_cursor_rgba() -> Vec<u8> {
     const PATTERN: [&str; CURSOR_HEIGHT as usize] = [
         "X...............",
         "XX..............",
@@ -661,28 +717,7 @@ pub fn create_cursor_buffer() -> MemoryRenderBuffer {
         "........XX......",
         "................",
     ];
-
-    let rgba = rasterize_cursor_rgba(&PATTERN);
-    let mut buffer = MemoryRenderBuffer::new(
-        Fourcc::Abgr8888,
-        (CURSOR_WIDTH, CURSOR_HEIGHT),
-        1,
-        Transform::Normal,
-        None,
-    );
-    {
-        let mut ctx = buffer.render();
-        let _ = ctx.draw(
-            |dst| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
-                let len = dst.len().min(rgba.len());
-                dst[..len].copy_from_slice(&rgba[..len]);
-                Ok(vec![Rectangle::from_size(
-                    (CURSOR_WIDTH, CURSOR_HEIGHT).into(),
-                )])
-            },
-        );
-    }
-    buffer
+    rasterize_cursor_rgba(&PATTERN)
 }
 
 /// Converts the ASCII outline pattern into RGBA8 bytes with dark outline and bright white interior.

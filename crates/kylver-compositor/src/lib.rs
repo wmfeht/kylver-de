@@ -5,6 +5,7 @@
 pub mod backend;
 pub mod focus;
 pub mod state;
+pub mod xwayland;
 
 use std::{
     path::{Path, PathBuf},
@@ -366,5 +367,54 @@ mod tests {
             .inspect_state(StartMenuState::take_launch)
             .expect("clicked pinned tile must queue immediate launch");
         assert_eq!(launched.id, "chromium");
+    }
+
+    #[test]
+    fn xwayland_host_starts_x11wm_when_xwayland_is_installed() {
+        use std::time::{Duration, Instant};
+
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::{state::KylverState, xwayland::XWaylandHost};
+
+        if !std::path::Path::new("/usr/bin/Xwayland").exists() {
+            return;
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-xwayland-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let mut xwayland = XWaylandHost::start(&mut state).expect("spawn XWaylandHost");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && state.xwayland_display.is_none() {
+            display
+                .dispatch_clients(&mut state)
+                .expect("dispatch Wayland clients");
+            xwayland.dispatch(&mut state);
+            display.flush_clients().expect("flush Wayland clients");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            state.xwm.is_some(),
+            "X11Wm must initialize once XWayland reports Ready"
+        );
+        let disp = state
+            .xwayland_display
+            .as_deref()
+            .expect("XWayland DISPLAY must be assigned");
+        assert!(
+            disp.starts_with(':'),
+            "expected X11 DISPLAY like `:1`, got `{disp}`"
+        );
     }
 }

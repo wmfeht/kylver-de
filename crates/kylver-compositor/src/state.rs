@@ -26,7 +26,8 @@ use smithay::{
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
     delegate_fractional_scale, delegate_output, delegate_primary_selection, delegate_seat,
     delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_keyboard_grab,
+    delegate_xwayland_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
         find_popup_root_surface, utils::under_from_surface_tree,
@@ -38,6 +39,7 @@ use smithay::{
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
+        calloop::LoopHandle,
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::xdg_toplevel,
@@ -62,7 +64,7 @@ use smithay::{
         },
         output::{OutputHandler, OutputManagerState},
         selection::{
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
                 set_data_device_focus,
@@ -83,11 +85,14 @@ use smithay::{
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
+        xwayland_keyboard_grab::XWaylandKeyboardGrabState,
+        xwayland_shell::XWaylandShellState,
     },
+    xwayland::{X11Surface, X11Wm, XWaylandClientData, xwm::XwmId},
 };
 use tracing::{debug, info, warn};
 
-use crate::focus::FocusTarget;
+use crate::{focus::FocusTarget, xwayland::ManagedWindow};
 
 /// Per-client Wayland state attached to each connected client.
 #[derive(Default)]
@@ -156,6 +161,18 @@ pub struct KylverState {
     pub xdg_activation_state: XdgActivationState,
     /// `wp_cursor_shape_manager_v1` global state.
     pub cursor_shape_state: CursorShapeManagerState,
+    /// `xwayland_shell_v1` global state associating X11 windows with `wl_surface`s.
+    pub xwayland_shell_state: XWaylandShellState,
+    /// `zwp_xwayland_keyboard_grab_manager_v1` global state (for X11 games / Steam).
+    pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
+    /// Active Smithay X11 window manager once XWayland is ready.
+    pub xwm: Option<X11Wm>,
+    /// Active XWayland `DISPLAY` string (e.g. `":1"`), exported to spawned apps.
+    pub xwayland_display: Option<String>,
+    /// Wayland client handle belonging to the live `Xwayland` process.
+    pub xwayland_client: Option<Client>,
+    /// Calloop handle for the XWayland event loop (used by `X11Wm::send_selection`).
+    pub xwayland_loop_handle: Option<LoopHandle<'static, Self>>,
     /// Smithay `xdg_popup` tracker, geometry unconstrainer, and grab manager.
     pub popups: PopupManager,
     /// Primary Wayland seat.
@@ -168,10 +185,14 @@ pub struct KylverState {
     pub cursor_status: CursorImageStatus,
     /// Primary virtual or nested output.
     pub output: Output,
-    /// Map of managed [`WindowId`] to Smithay [`ToplevelSurface`].
-    pub windows: HashMap<WindowId, ToplevelSurface>,
+    /// Map of managed [`WindowId`] to either a Wayland `xdg_toplevel` or X11 `X11Surface`.
+    pub windows: HashMap<WindowId, ManagedWindow>,
     /// Reverse lookup from `wl_surface` [`ObjectId`] to [`WindowId`].
     pub surface_to_window: HashMap<ObjectId, WindowId>,
+    /// Reverse lookup from X11 window ID (`u32`) to managed [`WindowId`].
+    pub x11_to_window: HashMap<u32, WindowId>,
+    /// Mapped X11 override-redirect windows (Steam menus, tooltips, popups).
+    pub override_redirect_windows: Vec<X11Surface>,
     /// Current logical pointer position.
     pub pointer_location: Point<f64, Logical>,
     /// Compositor start instant for Wayland millisecond timestamps.
@@ -234,6 +255,8 @@ impl KylverState {
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&display_handle);
         let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
+        let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let popups = PopupManager::default();
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
@@ -304,6 +327,12 @@ impl KylverState {
             fractional_scale_state,
             xdg_activation_state,
             cursor_shape_state,
+            xwayland_shell_state,
+            xwayland_keyboard_grab_state,
+            xwm: None,
+            xwayland_display: None,
+            xwayland_client: None,
+            xwayland_loop_handle: None,
             popups,
             seat,
             keyboard,
@@ -312,6 +341,8 @@ impl KylverState {
             output,
             windows: HashMap::new(),
             surface_to_window: HashMap::new(),
+            x11_to_window: HashMap::new(),
+            override_redirect_windows: Vec::new(),
             pointer_location: (0.0, 0.0).into(),
             start_time: now,
             should_quit: false,
@@ -353,6 +384,7 @@ impl KylverState {
         }
         // Keep visual state synchronized immediately for snapped live drags and newly opened windows.
         let _ = self.reconciler.reconcile(&self.core, 0.0);
+        self.sync_x11_geometries();
         self.needs_redraw = true;
     }
 
@@ -457,46 +489,66 @@ impl KylverState {
                 tiled,
                 fullscreen,
             } => {
-                if let Some(toplevel) = self.windows.get(&id) {
-                    toplevel.with_pending_state(|pending| {
-                        pending.size = Some((size.width.max(1), size.height.max(1)).into());
-                        if activated {
-                            pending.states.set(xdg_toplevel::State::Activated);
-                        } else {
-                            pending.states.unset(xdg_toplevel::State::Activated);
+                if let Some(window) = self.windows.get(&id) {
+                    match window {
+                        ManagedWindow::Wayland(toplevel) => {
+                            toplevel.with_pending_state(|pending| {
+                                pending.size = Some((size.width.max(1), size.height.max(1)).into());
+                                if activated {
+                                    pending.states.set(xdg_toplevel::State::Activated);
+                                } else {
+                                    pending.states.unset(xdg_toplevel::State::Activated);
+                                }
+                                if fullscreen {
+                                    pending.states.set(xdg_toplevel::State::Fullscreen);
+                                } else {
+                                    pending.states.unset(xdg_toplevel::State::Fullscreen);
+                                }
+                                for edge in [
+                                    xdg_toplevel::State::TiledLeft,
+                                    xdg_toplevel::State::TiledRight,
+                                    xdg_toplevel::State::TiledTop,
+                                    xdg_toplevel::State::TiledBottom,
+                                ] {
+                                    if tiled {
+                                        pending.states.set(edge);
+                                    } else {
+                                        pending.states.unset(edge);
+                                    }
+                                }
+                            });
+                            toplevel.send_configure();
                         }
-                        if fullscreen {
-                            pending.states.set(xdg_toplevel::State::Fullscreen);
-                        } else {
-                            pending.states.unset(xdg_toplevel::State::Fullscreen);
+                        ManagedWindow::X11(x11) => {
+                            let _ = x11.set_fullscreen(fullscreen);
+                            let _ = x11.set_activated(activated);
                         }
-                        for edge in [
-                            xdg_toplevel::State::TiledLeft,
-                            xdg_toplevel::State::TiledRight,
-                            xdg_toplevel::State::TiledTop,
-                            xdg_toplevel::State::TiledBottom,
-                        ] {
-                            if tiled {
-                                pending.states.set(edge);
-                            } else {
-                                pending.states.unset(edge);
-                            }
-                        }
-                    });
-                    toplevel.send_configure();
+                    }
                 }
             }
             Effect::SetKeyboardFocus { id } => {
+                if let Some(win_id) = id
+                    && let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id).cloned()
+                    && let Some(xwm) = self.xwm.as_mut()
+                {
+                    let _ = xwm.raise_window(&x11);
+                }
                 let surface = id
                     .and_then(|win_id| self.windows.get(&win_id))
-                    .map(|toplevel| FocusTarget(toplevel.wl_surface().clone()));
+                    .and_then(ManagedWindow::wl_surface)
+                    .map(FocusTarget);
                 let serial = SERIAL_COUNTER.next_serial();
                 let keyboard = self.keyboard.clone();
                 keyboard.set_focus(self, surface, serial);
             }
             Effect::CloseWindow { id } => {
-                if let Some(toplevel) = self.windows.get(&id) {
-                    toplevel.send_close();
+                if let Some(window) = self.windows.get(&id) {
+                    match window {
+                        ManagedWindow::Wayland(toplevel) => toplevel.send_close(),
+                        ManagedWindow::X11(x11) => {
+                            let _ = x11.close();
+                        }
+                    }
                 }
             }
             Effect::SpawnProcess { program, args } => {
@@ -504,16 +556,20 @@ impl KylverState {
                     cmd = %program,
                     ?args,
                     wayland_display = %self.socket_name,
+                    xwayland_display = ?self.xwayland_display,
                     "executing SpawnProcess effect"
                 );
-                if let Err(err) = Command::new(&program)
-                    .args(&args)
+                let mut cmd = Command::new(&program);
+                cmd.args(&args)
                     .env("WAYLAND_DISPLAY", &self.socket_name)
                     .env("XDG_SESSION_TYPE", "wayland")
-                    .env_remove("WAYLAND_SOCKET")
-                    .env_remove("DISPLAY")
-                    .spawn()
-                {
+                    .env_remove("WAYLAND_SOCKET");
+                if let Some(ref xdisp) = self.xwayland_display {
+                    cmd.env("DISPLAY", xdisp);
+                } else {
+                    cmd.env_remove("DISPLAY");
+                }
+                if let Err(err) = cmd.spawn() {
                     warn!(cmd = %program, error = %err, "failed to spawn process");
                 }
             }
@@ -558,21 +614,25 @@ impl KylverState {
             cmd = %program,
             ?args,
             wayland_display = %self.socket_name,
+            xwayland_display = ?self.xwayland_display,
             "launching desktop application from Start Menu"
         );
-        if let Err(err) = Command::new(program)
-            .args(&args)
+        let mut cmd = Command::new(program);
+        cmd.args(&args)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env("XDG_SESSION_TYPE", "wayland")
             .env("MOZ_ENABLE_WAYLAND", "1")
             .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
             .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        if let Some(ref xdisp) = self.xwayland_display {
+            cmd.env("DISPLAY", xdisp);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+        if let Err(err) = cmd.spawn() {
             warn!(
                 app_id = %app.id,
                 cmd = %program,
@@ -681,13 +741,23 @@ impl KylverState {
         pointer.frame(self);
     }
 
-    /// Sends Wayland frame-done callbacks to every mapped toplevel and active popup surface tree.
+    /// Sends Wayland frame-done callbacks to every mapped toplevel, X11 surface, override-redirect
+    /// window, and active popup surface tree.
     pub fn send_frame_callbacks(&self) {
         let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
-        for toplevel in self.windows.values() {
-            send_frames_surface_tree(toplevel.wl_surface(), time_ms);
-            for (popup, _loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-                send_frames_surface_tree(popup.wl_surface(), time_ms);
+        for window in self.windows.values() {
+            if let Some(wl) = window.wl_surface() {
+                send_frames_surface_tree(&wl, time_ms);
+                if window.as_wayland().is_some() {
+                    for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
+                        send_frames_surface_tree(popup.wl_surface(), time_ms);
+                    }
+                }
+            }
+        }
+        for or_win in &self.override_redirect_windows {
+            if let Some(wl) = or_win.wl_surface() {
+                send_frames_surface_tree(&wl, time_ms);
             }
         }
         if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status {
@@ -894,10 +964,17 @@ impl KylverState {
             {
                 continue;
             }
-            let Some(toplevel) = self.windows.get(&win_id) else {
+            let Some(window) = self.windows.get(&win_id) else {
                 continue;
             };
-            let geo_offset = window_geometry_offset(toplevel.wl_surface());
+            let Some(wl_surface) = window.wl_surface() else {
+                continue;
+            };
+            let geo_offset = if window.as_wayland().is_some() {
+                window_geometry_offset(&wl_surface)
+            } else {
+                (0, 0).into()
+            };
             let surface_origin: Point<f64, Logical> = (
                 f64::from(vis_x.round() as i32 - geo_offset.x),
                 f64::from(vis_y.round() as i32 - geo_offset.y),
@@ -905,7 +982,7 @@ impl KylverState {
                 .into();
             let rel: Point<f64, Logical> = (px - surface_origin.x, py - surface_origin.y).into();
             if let Some((surf, sub_loc)) = under_from_surface_tree(
-                toplevel.wl_surface(),
+                &wl_surface,
                 rel,
                 (0, 0),
                 smithay::desktop::WindowSurfaceType::ALL,
@@ -917,7 +994,7 @@ impl KylverState {
                     .into();
                 return Some((FocusTarget(surf), hit_origin));
             }
-            return Some((FocusTarget(toplevel.wl_surface().clone()), surface_origin));
+            return Some((FocusTarget(wl_surface), surface_origin));
         }
 
         None
@@ -927,6 +1004,24 @@ impl KylverState {
         let px = self.pointer_location.x;
         let py = self.pointer_location.y;
 
+        // 1. Check X11 override-redirect windows (Steam dropdowns, tooltips, menus) topmost-first.
+        for or_win in self.override_redirect_windows.iter().rev() {
+            let Some(wl) = or_win.wl_surface() else {
+                continue;
+            };
+            let geo = or_win.geometry();
+            if px >= f64::from(geo.loc.x)
+                && py >= f64::from(geo.loc.y)
+                && px < f64::from(geo.loc.x + geo.size.w.max(1))
+                && py < f64::from(geo.loc.y + geo.size.h.max(1))
+            {
+                let origin: Point<f64, Logical> =
+                    (f64::from(geo.loc.x), f64::from(geo.loc.y)).into();
+                return Some((FocusTarget(wl), origin));
+            }
+        }
+
+        // 2. Check native Wayland xdg_popup trees front-to-back.
         let mut ordered: Vec<(WindowId, WindowPose)> = self
             .core
             .windows_back_to_front()
@@ -937,7 +1032,7 @@ impl KylverState {
         ordered.reverse();
 
         for (win_id, pose) in ordered {
-            let Some(toplevel) = self.windows.get(&win_id) else {
+            let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id) else {
                 continue;
             };
             let win_origin_x = pose.rect.x.round() as i32;
@@ -1031,9 +1126,12 @@ impl CompositorHandler for KylverState {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        if let Some(xwayland_data) = client.get_data::<XWaylandClientData>() {
+            return &xwayland_data.compositor_state;
+        }
         &client
             .get_data::<ClientState>()
-            .expect("every accepted client carries ClientState")
+            .expect("every accepted client carries ClientState or XWaylandClientData")
             .compositor_state
     }
 
@@ -1072,8 +1170,8 @@ impl CompositorHandler for KylverState {
             return;
         };
 
-        // Ensure newly created toplevels receive an initial configure if not yet sent.
-        if let Some(toplevel) = self.windows.get(&win_id)
+        // Ensure newly created Wayland toplevels receive an initial configure if not yet sent.
+        if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id)
             && !toplevel.is_initial_configure_sent()
         {
             toplevel.send_configure();
@@ -1124,7 +1222,7 @@ impl XdgShellHandler for KylverState {
         let wl_surface = surface.wl_surface().clone();
         let wl_id = wl_surface.id();
         self.output.enter(&wl_surface);
-        self.windows.insert(id, surface);
+        self.windows.insert(id, ManagedWindow::Wayland(surface));
         self.surface_to_window.insert(wl_id, id);
         info!(?id, "new xdg_toplevel");
         self.dispatch(Action::WindowAdded { id });
@@ -1335,7 +1433,41 @@ impl XdgActivationHandler for KylverState {
 }
 
 impl SelectionHandler for KylverState {
-    type SelectionUserData = ();
+    type SelectionUserData = Option<XwmId>;
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if let Some(xwm) = self.xwm.as_mut() {
+            if let Some(source) = source {
+                if let Err(err) = xwm.new_selection(ty, Some(source.mime_types())) {
+                    debug!(?ty, error = %err, "failed to advertise Wayland selection to X11");
+                }
+            } else if let Err(err) = xwm.new_selection(ty, None) {
+                debug!(?ty, error = %err, "failed to clear X11 selection");
+            }
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        if user_data.is_some()
+            && let (Some(xwm), Some(loop_handle)) =
+                (self.xwm.as_mut(), self.xwayland_loop_handle.as_ref())
+            && let Err(err) = xwm.send_selection(ty, mime_type, fd, loop_handle.clone())
+        {
+            debug!(?ty, error = %err, "failed to forward X11 selection to Wayland");
+        }
+    }
 }
 
 impl DataDeviceHandler for KylverState {
@@ -1370,6 +1502,8 @@ delegate_single_pixel_buffer!(KylverState);
 delegate_fractional_scale!(KylverState);
 delegate_xdg_activation!(KylverState);
 delegate_cursor_shape!(KylverState);
+delegate_xwayland_shell!(KylverState);
+delegate_xwayland_keyboard_grab!(KylverState);
 
 /// Returns the client-declared `xdg_surface::set_window_geometry` top-left offset (used to align
 /// CSD-shadowed clients like Chromium/GTK4 flush against compositor borders and popups).

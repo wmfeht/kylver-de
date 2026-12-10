@@ -41,6 +41,7 @@ use crate::{
     },
     state::{ClientState, KylverState},
     write_ready_file,
+    xwayland::XWaylandHost,
 };
 
 /// Runs the nested winit development compositor on the current thread.
@@ -114,6 +115,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     .ok()
             });
     state.init_dmabuf(dmabuf_formats, default_feedback.as_ref());
+
+    let mut xwayland = match XWaylandHost::start(&mut state) {
+        Ok(xw) => Some(xw),
+        Err(err) => {
+            warn!(error = %err, "XWayland disabled; continuing with native Wayland only");
+            None
+        }
+    };
 
     if let Some(path) = config.ready_file.as_deref() {
         write_ready_file(path, &socket_name)?;
@@ -268,6 +277,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         display
             .dispatch_clients(&mut state)
             .context("Wayland client dispatch failed")?;
+
+        if let Some(ref mut xw) = xwayland {
+            xw.dispatch(&mut state);
+        }
 
         if state.take_launcher_toggle() {
             launcher.toggle();

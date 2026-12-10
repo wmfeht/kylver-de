@@ -60,6 +60,7 @@ use crate::{
         },
     },
     state::{ClientState, KylverState},
+    xwayland::XWaylandHost,
 };
 
 type GbmDrmCompositor =
@@ -221,6 +222,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         .ok();
     state.init_dmabuf(dmabuf_formats, default_feedback.as_ref());
 
+    let mut xwayland = match XWaylandHost::start(&mut state) {
+        Ok(xw) => Some(xw),
+        Err(err) => {
+            warn!(error = %err, "XWayland disabled; continuing with native Wayland only");
+            None
+        }
+    };
+
     let bar_renderer = RunePanelRenderer::new(
         TopBarState::default(),
         top_bar_view,
@@ -322,6 +331,16 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         )
         .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
 
+    if let Some(ref xw) = xwayland {
+        let xwayland_poll_fd = xw.poll_fd()?;
+        handle
+            .insert_source(
+                Generic::new(xwayland_poll_fd, Interest::READ, TriggerMode::Level),
+                |_, _, _rt| Ok(PostAction::Continue),
+            )
+            .map_err(|err| anyhow::anyhow!("failed to register XWayland poll fd: {err}"))?;
+    }
+
     if let Some(path) = config.ready_file.as_deref() {
         crate::write_ready_file(path, &socket_name)?;
     }
@@ -402,6 +421,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         display
             .dispatch_clients(&mut rt.state)
             .context("Wayland client dispatch failed")?;
+
+        if let Some(ref mut xw) = xwayland {
+            xw.dispatch(&mut rt.state);
+        }
 
         rt.state.poll_plugin_reloads();
         if rt.state.take_launcher_toggle() {

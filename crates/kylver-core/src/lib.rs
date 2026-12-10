@@ -869,6 +869,13 @@ pub enum Action {
     },
     /// Explicitly cycle the active workspace's layout to the next registered layout plugin.
     CycleWorkspaceLayout,
+    /// Float a window at an explicit logical rectangle (e.g. X11 dialogs/splashes or Steam popups).
+    SetFloatingRect {
+        /// Target window ID.
+        id: WindowId,
+        /// Target floating bounds.
+        rect: Rect,
+    },
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -979,6 +986,14 @@ pub fn reduce_with_layout(
         Action::CycleWorkspaceLayout => {
             if state.available_layouts.len() > 1 {
                 cycle_active_workspace_layout(state);
+                layout_dirty = true;
+            }
+        }
+        Action::SetFloatingRect { id, rect } => {
+            if let Some(win) = state.windows.get_mut(&id) {
+                win.floating = true;
+                win.floating_rect = Some(rect);
+                win.desired_pose.rect = rect;
                 layout_dirty = true;
             }
         }
@@ -1997,5 +2012,24 @@ mod tests {
         assert_eq!(state.active_layout_id(), "kylver.scroll");
         let _ = reduce(&mut state, Action::SwitchWorkspace(1));
         assert_eq!(state.active_layout_id(), "kylver.master");
+    }
+
+    #[test]
+    fn set_floating_rect_floats_and_positions_window() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let dialog = Rect::new(340.0, 180.0, 600.0, 360.0);
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: dialog,
+            },
+        );
+        let win = state.window(w1).expect("window exists");
+        assert!(win.floating);
+        assert_eq!(win.floating_rect, Some(dialog));
+        assert_eq!(win.desired_pose.rect, dialog);
     }
 }

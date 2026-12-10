@@ -361,6 +361,10 @@ fn advertises_core_protocols_and_prunes_wlr_layer_shell() {
         !state.globals.contains("zwlr_layer_shell_v1"),
         "wlr-layer-shell must stay pruned from kylver-de"
     );
+    assert!(
+        !state.globals.contains("xwayland_shell_v1"),
+        "xwayland_shell_v1 must stay hidden from non-XWayland Wayland clients"
+    );
 
     harness.handle.stop().expect("clean headless shutdown");
 }

@@ -62,6 +62,7 @@ smithay = { version = "0.7", default-features = false, features = [
     "backend_session_libseat",
     "backend_udev",
     "renderer_gl",
+    "xwayland",
 ] }
 tempfile = "3"
 thiserror = "2.0"
