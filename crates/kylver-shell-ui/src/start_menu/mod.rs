@@ -1031,4 +1031,171 @@ mod tests {
         panel.on_context(&ctx);
         assert_eq!(panel.cpu_runtime().runtime().state.look.name, "nord");
     }
+
+    #[test]
+    fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks() {
+        let (mut panel, dispatcher, rx) = fixture_panel(LauncherLayout::StartMenu);
+        panel.on_keyboard_enter();
+
+        // Focus the query input by typing a character first, then click a non-interactive area
+        // inside `startmenu-panel` (the passive pinned preview strip).
+        send_key(&mut panel, key_text("a", Mods::default()), &dispatcher);
+        send_key(
+            &mut panel,
+            key_code(Key::Escape, Mods::default()),
+            &dispatcher,
+        );
+        assert!(panel.cpu_runtime().runtime().state.query.text.is_empty());
+        assert!(drain_rx(&rx).is_empty());
+
+        let (px, py) = panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-pinned-preview")
+            .expect("pinned preview strip laid out");
+        panel.on_pointer_move(px, py);
+        panel.on_pointer_button(px, py, PointerButton::Primary, true);
+        panel.on_pointer_button(px, py, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after non-interactive panel click");
+
+        assert!(
+            panel.cpu_runtime().runtime().state.visible,
+            "clicking a non-interactive region inside startmenu-panel must not dismiss"
+        );
+        assert!(
+            drain_rx(&rx).is_empty(),
+            "non-interactive panel click must emit no HideLauncher"
+        );
+
+        // Clicking an interactive control inside `startmenu-panel` must fire normally.
+        let (rx_btn_x, rx_btn_y) = panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-reload-theme-btn")
+            .expect("reload theme button laid out");
+        panel.on_pointer_move(rx_btn_x, rx_btn_y);
+        panel.on_pointer_button(rx_btn_x, rx_btn_y, PointerButton::Primary, true);
+        panel.on_pointer_button(rx_btn_x, rx_btn_y, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after reload button click");
+        assert_eq!(drain_rx(&rx), vec![ShellAction::ReloadTheme]);
+
+        let (apps_x, apps_y) = panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-all-apps-btn")
+            .expect("all apps button laid out");
+        panel.on_pointer_move(apps_x, apps_y);
+        panel.on_pointer_button(apps_x, apps_y, PointerButton::Primary, true);
+        panel.on_pointer_button(apps_x, apps_y, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after all apps button click");
+        assert!(matches!(
+            &panel.cpu_runtime().runtime().state.mode,
+            ViewMode::Browse { route, .. } if route == "apps"
+        ));
+
+        // Also verify component_view absorbs interior clicks and dismisses on scrim clicks.
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let ctx = SurfaceContext::new(START_MENU_ID, snap, None, (1440.0, 900.0), 1.0, true);
+        let (comp_tx, comp_rx) = mpsc::channel();
+        let comp_disp = ShellDispatcher::from_mpsc(comp_tx);
+        let mut comp_driver =
+            ComponentPanelDriver::new(Box::new(StartMenu::new()), ctx, comp_disp.clone())
+                .expect("component panel driver");
+        let _ = comp_driver.step_frame(0.0, &comp_disp).expect("frame");
+
+        // Center of 1440x900 viewport is inside the centered 780x760 panel.
+        comp_driver.on_pointer_move(720.0, 450.0);
+        comp_driver.on_pointer_button(720.0, 450.0, PointerButton::Primary, true);
+        comp_driver.on_pointer_button(720.0, 450.0, PointerButton::Primary, false);
+        let _ = comp_driver
+            .step_frame(1.0 / 60.0, &comp_disp)
+            .expect("step");
+        assert!(
+            drain_rx(&comp_rx).is_empty(),
+            "component_view interior click must not dismiss"
+        );
+
+        // Top-left corner (10, 10) is on the scrim outside the centered panel.
+        comp_driver.on_pointer_move(10.0, 10.0);
+        comp_driver.on_pointer_button(10.0, 10.0, PointerButton::Primary, true);
+        comp_driver.on_pointer_button(10.0, 10.0, PointerButton::Primary, false);
+        let _ = comp_driver
+            .step_frame(1.0 / 60.0, &comp_disp)
+            .expect("step");
+        assert_eq!(drain_rx(&comp_rx), vec![ShellAction::HideLauncher]);
+    }
+
+    #[test]
+    fn toggle_route_identity_is_symmetric_across_builtin_aliases_and_submenu_ids() {
+        let state = StartMenuState::new(
+            KylverLook::default(),
+            fixture_launcher(),
+            LauncherConfig::default(),
+        );
+        let mut panel = StartMenu::from_state(state)
+            .into_rune_panel()
+            .expect("panel");
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        // Pair 1: "themes" <-> "appearance.themes" in both directions.
+        for (open_arg, close_arg) in [
+            ("themes", "appearance.themes"),
+            ("appearance.themes", "themes"),
+        ] {
+            let opened = panel
+                .on_command("toggle", &[open_arg.to_owned()], &dispatcher)
+                .expect("open route");
+            assert_eq!(opened["visible"], true);
+            assert_eq!(opened["action"], "opened");
+            assert_eq!(opened["route_key"], "builtin:themes");
+            assert_eq!(
+                drain_rx(&rx),
+                vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
+            );
+
+            let closed = panel
+                .on_command("toggle", &[close_arg.to_owned()], &dispatcher)
+                .expect("symmetric close route");
+            assert_eq!(closed["visible"], false);
+            assert_eq!(closed["action"], "closed");
+            assert_eq!(closed["route_key"], "builtin:themes");
+            assert_eq!(
+                drain_rx(&rx),
+                vec![ShellAction::HidePanel(START_MENU_ID.to_owned())]
+            );
+        }
+
+        // Pair 2: "power" <-> "session" in both directions.
+        for (open_arg, close_arg) in [("power", "session"), ("session", "power")] {
+            let opened = panel
+                .on_command("toggle", &[open_arg.to_owned()], &dispatcher)
+                .expect("open route");
+            assert_eq!(opened["visible"], true);
+            assert_eq!(opened["action"], "opened");
+            assert_eq!(opened["route_key"], "builtin:power");
+            assert_eq!(
+                drain_rx(&rx),
+                vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
+            );
+
+            let closed = panel
+                .on_command("toggle", &[close_arg.to_owned()], &dispatcher)
+                .expect("symmetric close route");
+            assert_eq!(closed["visible"], false);
+            assert_eq!(closed["action"], "closed");
+            assert_eq!(closed["route_key"], "builtin:power");
+            assert_eq!(
+                drain_rx(&rx),
+                vec![ShellAction::HidePanel(START_MENU_ID.to_owned())]
+            );
+        }
+    }
 }

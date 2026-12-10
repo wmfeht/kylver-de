@@ -76,18 +76,28 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
 
     panel = look.transparency.apply_backdrop(panel);
     panel = look.effects.apply_to(panel);
+    panel = panel
+        .on_background_press_tx(|_s: &mut StartMenuState, tx: &mut Tx| {
+            tx.live_only();
+        })
+        .preserve_focus_on_press(true);
 
-    let scrim = col()
+    let backdrop = el()
         .key("startmenu-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(look.fill.panel_scrim)
+        .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.dismiss(Some(tx)));
+
+    let stage = col()
+        .key("startmenu-stage")
         .w_full()
         .h_full()
         .center()
-        .fill(look.fill.panel_scrim)
-        .on_background_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.dismiss(Some(tx)))
+        .child(backdrop)
         .child(panel);
 
     let mut layer = Vec::new();
-    let wrapped = attach_context_menu(state, look, scrim, &mut layer);
+    let wrapped = attach_context_menu(state, look, stage, &mut layer);
     root(wrapped, layer)
 }
 
@@ -266,16 +276,24 @@ pub fn component_view(
 
     panel = look.transparency.apply_backdrop(panel);
     panel = look.effects.apply_to(panel);
+    panel = panel
+        .on_background_press(|_host: &mut ComponentHost| {})
+        .preserve_focus_on_press(true);
+
+    let backdrop = el()
+        .key("startmenu-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(look.fill.panel_scrim)
+        .on_press(|host: &mut ComponentHost| {
+            host.dispatch(ShellAction::HideLauncher);
+        });
 
     col()
-        .key("startmenu-scrim")
+        .key("startmenu-stage")
         .w_full()
         .h_full()
         .center()
-        .fill(look.fill.panel_scrim)
-        .on_background_press(|host: &mut ComponentHost| {
-            host.dispatch(ShellAction::HideLauncher);
-        })
+        .child(backdrop)
         .child(panel)
 }
 

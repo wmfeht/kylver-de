@@ -593,9 +593,9 @@ impl StartMenuState {
         match &self.mode {
             ViewMode::Home => {
                 if self.menu_folder != "root" {
-                    format!("submenu:{}", self.menu_folder)
+                    canonical_key_for_route(&self.menu_folder)
                 } else {
-                    ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key()
+                    canonical_key_for_route("root")
                 }
             }
             ViewMode::Browse { route, .. } => canonical_key_for_route(route),
@@ -782,7 +782,7 @@ impl StartMenuState {
     }
 
     fn apply_resolved_route(&mut self, resolved: ResolvedRoute, tx: Option<&mut Tx>) {
-        let canonical_key = resolved.canonical_route_key();
+        let canonical_key = canonical_key_for_resolved(&resolved);
         self.nav_stack.clear();
         self.menu_folder = "root".to_owned();
         self.menu_stack.clear();
@@ -1048,7 +1048,7 @@ impl StartMenuState {
             "toggle" => {
                 let target_route = route_arg.unwrap_or("root");
                 let resolved = self.launcher.resolve_route(target_route);
-                let target_key = resolved.canonical_route_key();
+                let target_key = canonical_key_for_resolved(&resolved);
                 let same_route = route_arg.is_none()
                     || self.active_route_key.as_deref() == Some(target_key.as_str())
                     || self.current_route_key() == target_key;
@@ -2092,6 +2092,17 @@ fn breadcrumbs_for_route(tree: &MenuTree, route: &str) -> Vec<String> {
             .collect();
     }
     vec![route_display_label(tree, route)]
+}
+
+fn canonical_key_for_resolved(resolved: &ResolvedRoute) -> String {
+    match resolved {
+        ResolvedRoute::BuiltInRoute(route) => canonical_key_for_route(route.as_str()),
+        ResolvedRoute::Submenu(path) => path.last().map_or_else(
+            || canonical_key_for_route("root"),
+            |id| canonical_key_for_route(id),
+        ),
+        ResolvedRoute::Action { item_id, .. } => format!("action:{item_id}"),
+    }
 }
 
 fn canonical_key_for_route(route: &str) -> String {
