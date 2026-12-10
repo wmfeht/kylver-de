@@ -178,6 +178,8 @@ pub struct KylverState {
     pub theme_store: ThemeStore,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
+    /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
+    pub state_revision: u64,
     /// Default top strut inset used when no out-of-process `kylver-shell` panels are mounted.
     pub default_top_inset: i32,
     /// Most recent primary output refresh rate in millihertz (for `OutputSummary`).
@@ -379,6 +381,7 @@ impl KylverState {
             plugin_watcher,
             theme_store,
             shell,
+            state_revision: 1,
             default_top_inset: 0,
             last_output_refresh_mhz: 60_000,
             modifiers: ModifiersState::default(),
@@ -546,6 +549,7 @@ impl KylverState {
     /// Pushes an updated JSON [`CompositorSnapshot`] over `kylver_shell_v1` if any trusted shell
     /// client is connected and the snapshot changed.
     pub fn push_shell_state_snapshot(&mut self) {
+        self.state_revision = self.state_revision.wrapping_add(1);
         if !self.shell.is_connected() {
             return;
         }

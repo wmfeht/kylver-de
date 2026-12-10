@@ -36,7 +36,7 @@ use smithay::{
     },
     output::OutputModeSource,
     reexports::{
-        calloop::{EventLoop, Interest, Mode as TriggerMode, PostAction, generic::Generic},
+        calloop::{EventLoop, Interest, Mode as TriggerMode, PostAction, generic::Generic, ping},
         drm::control::{Device as ControlDevice, Mode, ModeTypeFlags, connector, crtc},
         input::Libinput,
         rustix::fs::OFlags,
@@ -48,10 +48,11 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    CompositorConfig,
+    CompositorConfig, SdNotifyGuard,
     backend::render::{
         BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer, sync_memfd_panels,
     },
+    dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
     shell_protocol::spawn_trusted_shell,
     state::{ClientState, KylverState},
@@ -81,6 +82,7 @@ struct DrmRuntime {
     scene: SceneRenderState,
     panel_host: Option<MemfdPanelHost>,
     ipc_server: Option<IpcServer>,
+    dbus_bridge: DbusBridge,
     session_active: bool,
     vblank_pending: bool,
     needs_redraw: bool,
@@ -354,6 +356,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
     }
 
+    let (dbus_ping, dbus_ping_source) =
+        ping::make_ping().context("failed to create D-Bus wakeup ping")?;
+    handle
+        .insert_source(dbus_ping_source, |(), (), _rt| {})
+        .map_err(|err| anyhow::anyhow!("failed to register D-Bus wakeup ping: {err}"))?;
+    let dbus_bridge = DbusBridge::try_start_with_waker(
+        &state,
+        Some(Arc::new(move || {
+            dbus_ping.ping();
+        })),
+    );
+
     if let Some(path) = config.ready_file.as_deref() {
         crate::write_ready_file(path, &socket_name)?;
     }
@@ -385,6 +399,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         "kylver TTY DRM compositor started (Ctrl+Alt+F1..F12: switch VT, Mod+Return: terminal, Mod+1..5: workspaces, Mod+W: close, Mod+Shift+E: quit)"
     );
     crate::spawn_initial_command(&config.spawn_command, &socket_name);
+    let _sd_notify =
+        SdNotifyGuard::notify_ready(&format!("kylver DRM compositor listening on {socket_name}"));
 
     let mut rt = DrmRuntime {
         state,
@@ -398,6 +414,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         scene: SceneRenderState::new(),
         panel_host,
         ipc_server,
+        dbus_bridge,
         session_active: true,
         vblank_pending: false,
         needs_redraw: true,
@@ -461,6 +478,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         if let Some(ref mut srv) = rt.ipc_server
             && srv.poll(&mut rt.state)
         {
+            rt.needs_redraw = true;
+        }
+
+        if rt.dbus_bridge.poll(&mut rt.state) {
             rt.needs_redraw = true;
         }
 

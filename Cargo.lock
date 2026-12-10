@@ -1835,10 +1835,12 @@ dependencies = [
  "serde_json",
  "smithay",
  "tempfile",
+ "tokio",
  "toml",
  "tracing",
  "wayland-client",
  "wayland-protocols",
+ "zbus",
 ]
 
 [[package]]
