@@ -157,6 +157,13 @@ pub struct DndIcon {
     pub offset: Point<i32, Logical>,
 }
 
+/// Axis latched once an overview 3-finger swipe crosses the deadzone threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwipeAxis {
+    Horizontal,
+    Vertical,
+}
+
 /// Active multi-finger touchpad swipe gesture tracking accumulators and smoothed velocity.
 #[derive(Debug, Clone, Copy)]
 struct ActiveSwipeGesture {
@@ -166,6 +173,7 @@ struct ActiveSwipeGesture {
     last_time_ms: u32,
     vx: f64,
     vy: f64,
+    locked_axis: Option<SwipeAxis>,
 }
 
 /// Outcome of handling a key press while global overview mode is active.
@@ -1489,9 +1497,15 @@ impl KylverState {
     }
 
     fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
-        self.reconciler
-            .window_at(px, py)
-            .or_else(|| self.core.window_at(px, py))
+        if let Some(hit) = self.reconciler.window_at(px, py) {
+            return Some(hit);
+        }
+        if !self.reconciler.is_workspace_sliding()
+            && self.reconciler.visible_windows(&self.core).is_empty()
+        {
+            return self.core.window_at(px, py);
+        }
+        None
     }
 
     /// Polls the filesystem watcher (throttled to ~4 Hz) and live-reloads `.luau` layout and
@@ -1686,7 +1700,14 @@ impl KylverState {
                     OverviewKeyOutcome::Swallow
                 };
             }
-            "delete" | "kp_delete" => {
+            "delete" => {
+                return if let Some(sel) = overview.selected {
+                    OverviewKeyOutcome::CloseWindow(sel)
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "kp_delete" if typed_char.is_none() => {
                 return if let Some(sel) = overview.selected {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
@@ -3099,11 +3120,6 @@ impl KylverState {
                     let mod_sym = keysym_handle.modified_sym();
 
                     if state.core.is_overview_active() {
-                        let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
-                            "ISO_Left_Tab".to_owned()
-                        } else {
-                            xkb::keysym_get_name(sym)
-                        };
                         let key_mods = KeyModifiers {
                             mod_key: modifiers.logo || modifiers.alt,
                             shift: modifiers.shift,
@@ -3113,6 +3129,13 @@ impl KylverState {
                             .then(|| mod_sym.key_char())
                             .flatten()
                             .filter(|ch| !ch.is_control());
+                        let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                            "ISO_Left_Tab".to_owned()
+                        } else if typed_char.is_some() && sym != mod_sym {
+                            xkb::keysym_get_name(mod_sym)
+                        } else {
+                            xkb::keysym_get_name(sym)
+                        };
                         return match state.overview_key_outcome(&key_name, key_mods, typed_char) {
                             OverviewKeyOutcome::Actions(actions) => {
                                 FilterResult::Intercept(actions)
@@ -3264,6 +3287,7 @@ impl KylverState {
                     last_time_ms: time_ms,
                     vx: 0.0,
                     vy: 0.0,
+                    locked_axis: None,
                 });
                 if fingers == 3 && !self.core.is_overview_active() {
                     self.dispatch(Action::LayoutGesture {
@@ -3279,6 +3303,7 @@ impl KylverState {
             InputEvent::GestureSwipeUpdate { event } => {
                 let delta = event.delta();
                 let time_ms = event.time_msec();
+                let overview_active = self.core.is_overview_active();
                 let Some(swipe) = self.active_swipe.as_mut() else {
                     return;
                 };
@@ -3296,14 +3321,24 @@ impl KylverState {
                     swipe.vx = swipe.vx * (1.0 - VEL_SMOOTHING) + inst_vx * VEL_SMOOTHING;
                     swipe.vy = swipe.vy * (1.0 - VEL_SMOOTHING) + inst_vy * VEL_SMOOTHING;
                 }
+                if swipe.fingers == 3
+                    && overview_active
+                    && swipe.locked_axis.is_none()
+                    && swipe.accum_dx.abs().max(swipe.accum_dy.abs()) >= 8.0
+                {
+                    swipe.locked_axis = Some(if swipe.accum_dy.abs() > swipe.accum_dx.abs() {
+                        SwipeAxis::Vertical
+                    } else {
+                        SwipeAxis::Horizontal
+                    });
+                }
                 let fingers = swipe.fingers;
-                let accum_dx = swipe.accum_dx;
-                let accum_dy = swipe.accum_dy;
+                let locked_axis = swipe.locked_axis;
                 let vx = swipe.vx;
                 let vy = swipe.vy;
                 if fingers == 3 {
-                    if self.core.is_overview_active() {
-                        if accum_dx.abs() >= accum_dy.abs() && delta.x != 0.0 {
+                    if overview_active {
+                        if locked_axis == Some(SwipeAxis::Horizontal) && delta.x != 0.0 {
                             self.dispatch(Action::OverviewPanCamera(cam_dx as f32));
                         }
                     } else {
@@ -3339,7 +3374,7 @@ impl KylverState {
                             vy: swipe.vy as f32,
                         });
                     } else if !cancelled
-                        && swipe.accum_dy.abs() > swipe.accum_dx.abs()
+                        && swipe.locked_axis == Some(SwipeAxis::Vertical)
                         && swipe.accum_dy.abs() > 40.0
                     {
                         let delta = if swipe.accum_dy < 0.0 { 1 } else { -1 };
@@ -4438,6 +4473,20 @@ mod tests {
             state.overview_key_outcome("Delete", none, None),
             OverviewKeyOutcome::CloseWindow(id) if id == w2
         ));
+        // NumLock-OFF KP_Delete closes selected window; NumLock-ON KP_Decimal / printable '.'
+        // appends '.' to the filter query instead of closing.
+        assert!(matches!(
+            state.overview_key_outcome("KP_Delete", none, None),
+            OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Decimal", none, Some('.')),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterAppend(".".to_owned())]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Delete", none, Some('.')),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterAppend(".".to_owned())]
+        ));
 
         // Space is swallowed when filter_query is empty; printable 'w' appends instead of closing.
         assert!(matches!(
@@ -4534,5 +4583,118 @@ mod tests {
             state.overview_key_outcome("Delete", none, None),
             OverviewKeyOutcome::Swallow
         ));
+    }
+
+    #[test]
+    fn numlock_on_keypad_keys_type_into_overview_filter_instead_of_closing() {
+        const EV_NUMLOCK: u32 = 69;
+        const EV_KP1: u32 = 79;
+        const EV_KPDOT: u32 = 83;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-numlock-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "app.v1".to_owned(),
+            title: "Release 1.0".to_owned(),
+        });
+        state.dispatch(Action::OpenOverview);
+
+        // Turn NumLock ON via XKB keycode, then press KP_1 and KP_Dot (<KPDL>).
+        for (idx, ev) in [EV_NUMLOCK, EV_KP1, EV_KPDOT].into_iter().enumerate() {
+            let t = 10 + idx as u32 * 10;
+            state.handle_key_event(Keycode::new(ev + 8), KeyState::Pressed, t);
+            state.handle_key_event(Keycode::new(ev + 8), KeyState::Released, t + 1);
+        }
+        assert!(state.core.is_overview_active());
+        assert_eq!(
+            state.core.overview().filter_query,
+            "1.",
+            "NumLock-ON keypad 1 and decimal must append '1.' to overview filter"
+        );
+        assert_eq!(state.core.overview().items, vec![w1]);
+    }
+
+    #[test]
+    fn window_at_visual_does_not_phantom_hit_incoming_window_over_outgoing_region_mid_slide() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-slide-hit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Place w1 on WS 1 and w2 on WS 2, both occupying the full viewport at rest.
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.dispatch(Action::SwitchWorkspace(2));
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w2 });
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.dispatch(Action::SwitchWorkspace(1));
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+
+        // Start slide WS 1 -> WS 2 and step briefly so w1 is still near the top (`y < 0..~500`)
+        // while incoming w2 is near the bottom (`y > ~500`).
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert!(state.reconciler.is_workspace_sliding());
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.02, true);
+
+        let w2_desired = state.core.window(w2).expect("w2").desired_pose.rect;
+        let w2_visual = state.visual_pose(w2).expect("w2 visual pose").rect;
+        assert!(
+            w2_visual.y > w2_desired.y + 100.0,
+            "w2 must still be sliding up from below ({} vs {})",
+            w2_visual.y,
+            w2_desired.y
+        );
+
+        // Probe a point inside w2's un-offset `desired_pose` (which is currently occupied by
+        // outgoing w1 near the top of the screen, strictly above incoming w2's live visual top).
+        let probe_x = w2_desired.x + w2_desired.width * 0.5;
+        let probe_y = w2_desired.y + 20.0;
+        assert!(probe_y < w2_visual.y);
+        assert!(
+            state.core.window_at(probe_x, probe_y).is_some(),
+            "sanity: un-offset core desired_pose contains probe point"
+        );
+        assert_eq!(
+            state.window_at_visual(probe_x, probe_y),
+            None,
+            "window_at_visual must not fall back to un-offset core.window_at over outgoing region mid-slide"
+        );
+
+        // Probing inside incoming w2's live visual bounds still hits w2 accurately.
+        let live_y = (w2_visual.y + 20.0).min(700.0);
+        assert_eq!(
+            state.window_at_visual(probe_x, live_y).map(|(id, _, _)| id),
+            Some(w2)
+        );
     }
 }

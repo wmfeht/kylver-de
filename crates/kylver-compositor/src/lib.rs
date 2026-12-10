@@ -1598,7 +1598,8 @@ mod tests {
         assert!(state.core.is_overview_active());
         assert_eq!(state.core.active_workspace(), 1);
 
-        // 4. Dominant horizontal 3-finger swipe pans `camera_x` and does NOT switch workspace.
+        // 4. Dominant horizontal 3-finger swipe pans `camera_x` and does NOT switch workspace,
+        //    even if the gesture later drifts vertically past 40px after latching horizontal!
         state.dispatch(Action::OverviewSelectIndex(0));
         let cam_h_before = state.core.overview().camera_x;
         state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
@@ -1609,8 +1610,8 @@ mod tests {
         });
         state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
             event: SwipeUpdate {
-                dx: -80.0,
-                dy: -10.0,
+                dx: -30.0,
+                dy: -2.0,
                 time: 320,
             },
         });
@@ -1619,13 +1620,74 @@ mod tests {
             "horizontal-dominant 3-finger swipe must pan overview camera ({cam_h_before} -> {})",
             state.core.overview().camera_x
         );
-        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeEnd {
-            event: SwipeEnd {
-                cancelled: false,
+        // Subsequent large vertical drift must remain locked to horizontal and NOT switch WS.
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: -5.0,
+                dy: -85.0,
                 time: 340,
             },
         });
-        assert_eq!(state.core.active_workspace(), 1);
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeEnd {
+            event: SwipeEnd {
+                cancelled: false,
+                time: 360,
+            },
+        });
+        assert_eq!(
+            state.core.active_workspace(),
+            1,
+            "horizontally-locked pan that later drifts vertically must not switch workspaces"
+        );
+
+        // 5. Initial small horizontal jitter (< 8px deadzone) followed by a vertical swipe must
+        //    latch Vertical without panning `camera_x` or setting `manual_pan`, then switch WS!
+        state.dispatch(Action::OverviewSelectIndex(0));
+        assert!(!state.core.overview().manual_pan);
+        let cam_jitter_before = state.core.overview().camera_x;
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
+            event: SwipeBegin {
+                fingers: 3,
+                time: 400,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: -4.0,
+                dy: 0.0,
+                time: 410,
+            },
+        });
+        assert_eq!(
+            state.core.overview().camera_x,
+            cam_jitter_before,
+            "sub-deadzone horizontal jitter (< 8px) must not pan camera_x"
+        );
+        assert!(
+            !state.core.overview().manual_pan,
+            "sub-deadzone horizontal jitter must not set manual_pan"
+        );
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: 0.0,
+                dy: -60.0,
+                time: 430,
+            },
+        });
+        assert_eq!(state.core.overview().camera_x, cam_jitter_before);
+        assert!(!state.core.overview().manual_pan);
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeEnd {
+            event: SwipeEnd {
+                cancelled: false,
+                time: 450,
+            },
+        });
+        assert!(state.core.is_overview_active());
+        assert_eq!(
+            state.core.active_workspace(),
+            2,
+            "vertical swipe after sub-deadzone horizontal jitter must switch workspaces"
+        );
     }
 
     #[test]

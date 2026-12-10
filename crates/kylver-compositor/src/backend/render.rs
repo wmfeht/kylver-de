@@ -2349,21 +2349,17 @@ pub fn build_scene_elements_with_options(
         let vis_h = (vis_h_f.round() as i32).max(1);
         let window_rect = Rectangle::<i32, Physical>::new((x, y).into(), (vis_w, vis_h).into());
 
-        // Clip sliding workspace windows, decorations, and labels below `top_inset` so they never
-        // bleed behind a translucent or floating top status bar.
-        let viewport_clip = if is_workspace_sliding
-            && top_inset > 0
-            && !is_fullscreen
-            && !has_fullscreen
-            && !isolating_window
-        {
-            Some(Rectangle::<i32, Physical>::new(
-                (0, top_inset).into(),
-                (out_w, (out_h - top_inset).max(1)).into(),
-            ))
-        } else {
-            None
-        };
+        // Clip sliding workspace windows (including outgoing fullscreen windows), decorations, and
+        // labels below `top_inset` whenever the top status bar is visible (`!has_fullscreen`).
+        let viewport_clip =
+            if is_workspace_sliding && top_inset > 0 && !has_fullscreen && !isolating_window {
+                Some(Rectangle::<i32, Physical>::new(
+                    (0, top_inset).into(),
+                    (out_w, (out_h - top_inset).max(1)).into(),
+                ))
+            } else {
+                None
+            };
         let clip_rect_opt = clip_physical_rect(window_rect, viewport_clip);
 
         let deco_plan = scene.window_decorations.get(&win_id).copied();
