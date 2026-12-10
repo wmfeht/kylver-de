@@ -3,6 +3,8 @@
 //! Interactive Settings.
 
 pub mod bar;
+pub mod capture_hud;
+pub mod capture_overlay;
 pub mod luau_bar;
 pub mod luau_modal;
 pub mod luau_panel;
@@ -18,6 +20,10 @@ pub use bar::{
     bar_icon_button_el, bar_panel_id, compose_five_zone_bar, compute_five_zone_geometry,
     compute_five_zone_geometry_with_notch, status_bar_driver, status_bar_driver_with_indicators,
     status_bar_factory, status_bar_factory_with_indicators, status_bar_view,
+};
+pub use capture_hud::{CAPTURE_HUD_SLICES, CaptureHudSurface};
+pub use capture_overlay::{
+    CAPTURE_OVERLAY_SLICES, CaptureOverlay, CaptureOverlayState, CaptureTargetKind,
 };
 pub use luau_bar::{LUAU_BAR_SLICES, LuauBarExtensions, LuauStatusBar};
 pub use luau_modal::{LUAU_MODAL_SLICES, LuauModalSurface, resolve_modal_rect};

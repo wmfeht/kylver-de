@@ -1,0 +1,44 @@
+id = "kylver.capture"
+name = "Screen & Video Capture"
+version = "1.0.0"
+description = "Status bar capture trigger, live recording pill with PipeWire mic meter and elapsed timer, quick actions, and recent captures panel"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["capture", "pipewire", "timer", "ui", "ipc"]
+
+[defaults]
+section = "right"
+priority = 5
+default_audio = "none"
+default_fps = 60
+include_cursor = true
+
+[[settings_schema]]
+key = "default_audio"
+label = "Default recording audio"
+description = "Audio source used when starting a quick recording from the capture popup"
+section = "Capture"
+type = "enum"
+options = [
+    { value = "none", label = "No audio" },
+    { value = "system", label = "System audio" },
+    { value = "mic", label = "Microphone" },
+    { value = "both", label = "System + Microphone" },
+]
+
+[[settings_schema]]
+key = "default_fps"
+label = "Default recording FPS"
+description = "Frame rate used for quick screen recordings"
+section = "Capture"
+type = "int"
+min = 15
+max = 120
+step = 5
+
+[[settings_schema]]
+key = "include_cursor"
+label = "Include cursor in recordings"
+description = "Render the pointer cursor inside screen recordings"
+section = "Capture"
+type = "bool"

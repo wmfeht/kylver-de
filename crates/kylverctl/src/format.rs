@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
 use kylver_protocol::ipc::{
-    BarAction, CompositorSnapshot, ControlRequest, ControlResponse, IpcError, LauncherAction,
-    OutputSummary, PanelSummary, ThemeCommand, WindowSummary, WorkspaceSnapshot,
+    BarAction, CaptureAction, CaptureStatusSnapshot, CompositorSnapshot, ControlRequest,
+    ControlResponse, IpcError, LauncherAction, OutputSummary, PanelSummary, ThemeCommand,
+    WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
@@ -40,6 +41,9 @@ pub fn format_response(
         ControlRequest::Theme {
             command: ThemeCommand::Get,
         } => format_theme_get(message.as_deref(), data.as_ref()),
+        ControlRequest::Capture {
+            action: CaptureAction::Status,
+        } => format_capture_status(message.as_deref(), data.as_ref()),
         _ => format_action_confirmation(request, message.as_deref(), data.as_ref()),
     };
 
@@ -450,8 +454,55 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             format!("Dispatched {target}.{action}")
         }
         ControlRequest::ShellReload => "Shell reloaded".to_owned(),
+        ControlRequest::Capture { action } => match action {
+            CaptureAction::Overlay { .. } => "Capture overlay opened".to_owned(),
+            CaptureAction::Screenshot { .. } => "Screenshot queued".to_owned(),
+            CaptureAction::RecordStart { .. } => "Recording started".to_owned(),
+            CaptureAction::RecordStop => "Recording stopped".to_owned(),
+            CaptureAction::RecordToggle { .. } => "Toggled screen recording".to_owned(),
+            CaptureAction::Status => "Capture status ok".to_owned(),
+        },
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }
+}
+
+fn format_capture_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(status) =
+        data.and_then(|v| serde_json::from_value::<CaptureStatusSnapshot>(v.clone()).ok())
+    else {
+        return fallback_text(message, data, "idle");
+    };
+
+    let mut out = String::new();
+    if status.recording {
+        let secs = status.elapsed_ms / 1000;
+        let _ = writeln!(
+            out,
+            "State:       recording ({:02}:{:02})",
+            secs / 60,
+            secs % 60
+        );
+        if let Some([x, y, w, h]) = status.region {
+            let _ = writeln!(out, "Region:      {x},{y} {w}x{h}");
+        }
+        if let Some(ref enc) = status.encoder {
+            let _ = writeln!(out, "Encoder:     {enc} ({} FPS)", status.fps);
+        }
+        let _ = writeln!(out, "Audio:       {}", status.audio.as_str());
+        let _ = writeln!(out, "Frames:      {}", status.frames_written);
+        if let Some(ref path) = status.output_path {
+            let _ = writeln!(out, "Output:      {path}");
+        }
+    } else {
+        let _ = writeln!(out, "State:       idle");
+    }
+    if let Some(ref shot) = status.last_screenshot_path {
+        let _ = writeln!(out, "Last Shot:   {shot}");
+    }
+    if let Some(ref rec) = status.last_recording_path {
+        let _ = writeln!(out, "Last Video:  {rec}");
+    }
+    out.trim_end().to_owned()
 }
 
 fn format_focused_window(focused_id: Option<u64>, windows: &[WindowSummary]) -> String {
@@ -719,6 +770,7 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                geometry: [12, 42, 1260, 1386],
             }],
             outputs: vec![OutputSummary {
                 name: "DP-1".to_owned(),
@@ -737,6 +789,7 @@ mod tests {
                 width: 2560,
                 height: 30,
             }],
+            capture: CaptureStatusSnapshot::default(),
         }
     }
 
@@ -776,6 +829,7 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                geometry: [0, 0, 800, 600],
             },
             WindowSummary {
                 id: 22,
@@ -785,6 +839,7 @@ mod tests {
                 focused: false,
                 floating: true,
                 fullscreen: false,
+                geometry: [100, 100, 900, 700],
             },
         ];
         let win_resp = ControlResponse::ok_data(

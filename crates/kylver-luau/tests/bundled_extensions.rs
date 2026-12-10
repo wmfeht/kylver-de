@@ -14,8 +14,9 @@ use kylver_luau::{
 };
 use serde_json::{Value, json};
 
-const BUNDLED_EXTENSION_IDS: [&str; 8] = [
+const BUNDLED_EXTENSION_IDS: [&str; 9] = [
     "kylver.audio",
+    "kylver.capture",
     "kylver.clock",
     "kylver.network",
     "kylver.notifications",
@@ -559,6 +560,26 @@ impl HostBridge for RealisticMockHostBridge {
                 }
                 Ok(json!({ "ok": true }))
             }
+            (ServiceDomain::Capture, "status") => Ok(json!({
+                "status": {
+                    "recording": false,
+                    "audio": "none",
+                    "fps": 60,
+                    "include_cursor": true,
+                    "elapsed_ms": 0,
+                    "frames_written": 0
+                },
+                "recent": [
+                    {
+                        "kind": "screenshot",
+                        "path": "/tmp/kylver-2026-12-10-120000.png",
+                        "filename": "kylver-2026-12-10-120000.png",
+                        "width": 1920,
+                        "height": 1080
+                    }
+                ]
+            })),
+            (ServiceDomain::Capture, _) => Ok(json!({ "ok": true })),
             (ServiceDomain::Power, "top_up_once") => Ok(json!({ "ok": true })),
 
             _ => Ok(json!({ "ok": true })),
@@ -1288,4 +1309,125 @@ fn multi_monitor_render_bar_preserves_open_panel_state_and_timers() {
         .on_ipc("kylver.power", "toggle", Vec::new())
         .expect("power ipc toggle");
     assert_eq!(toggle_res["open"], Value::Bool(false));
+}
+
+#[test]
+fn capture_extension_idle_bar_recording_pill_timer_and_panel_work() {
+    let host = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(bundled_extensions_dir()), None);
+    let load_errors = mgr.discover_and_load();
+    assert!(load_errors.is_empty(), "load errors: {load_errors:?}");
+    let monitor_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..MonitorCtx::default()
+    };
+
+    // Idle bar renders both Screenshot and Record toggle buttons in a compact Row.
+    let idle_bar = mgr
+        .render_bar("kylver.capture", &monitor_ctx)
+        .expect("capture idle bar");
+    assert!(
+        matches!(idle_bar, ViewNode::Row { ref children, .. } if children.len() == 2),
+        "expected idle capture bar row with 2 toggles (screenshot + record), got {idle_bar:?}"
+    );
+
+    // Transitioning to active recording switches bar widget to the urgent REC pill and starts 1s timer.
+    let touched = mgr.deliver_event(
+        "capture.changed",
+        json!({
+            "status": {
+                "recording": true,
+                "audio": "mic",
+                "fps": 60,
+                "include_cursor": true,
+                "encoder": "h264_nvenc",
+                "region": [0, 0, 1920, 1080],
+                "elapsed_ms": 5000,
+                "frames_written": 300
+            },
+            "recent": []
+        }),
+    );
+    assert!(touched.iter().any(|id| id == "kylver.capture"));
+
+    // PipeWire mic peak update drives the live mic-level halo without errors.
+    let _ = mgr.deliver_event(
+        "pipewire.changed",
+        json!({ "mic_peak": { "peak_db": -20.0 } }),
+    );
+
+    // 1-second timer tick advances elapsed timer from 00:05 -> 00:06.
+    let fired = mgr.tick_timers(Instant::now() + Duration::from_millis(1_100));
+    assert!(fired.iter().any(|id| id == "kylver.capture"));
+
+    let rec_bar = mgr
+        .render_bar("kylver.capture", &monitor_ctx)
+        .expect("capture recording bar");
+    let mut rec_texts = Vec::new();
+    collect_texts(&rec_bar, &mut rec_texts);
+    assert!(
+        rec_texts.contains(&"REC 00:06"),
+        "expected REC 00:06 pill text, got {rec_texts:?}"
+    );
+
+    // Clicking stop triggers shell.capture.record_stop.
+    mgr.on_action("kylver.capture", "stop_recording", Value::Null)
+        .expect("stop_recording action");
+    assert!(
+        host.lock_state()
+            .service_calls
+            .iter()
+            .any(|(ext, dom, m, _)| {
+                ext == "kylver.capture" && *dom == ServiceDomain::Capture && m == "record_stop"
+            }),
+        "expected shell.capture.record_stop call"
+    );
+
+    // Returning to idle cancels the 1s timer so idle capture uses zero background ticks.
+    let _ = mgr.deliver_event(
+        "capture.changed",
+        json!({
+            "status": {
+                "recording": false,
+                "audio": "none",
+                "fps": 0,
+                "include_cursor": false,
+                "elapsed_ms": 0,
+                "frames_written": 0
+            },
+            "recent": [
+                {
+                    "kind": "recording",
+                    "path": "/tmp/kylver-rec.mp4",
+                    "filename": "kylver-rec.mp4",
+                    "width": 1920,
+                    "height": 1080,
+                    "duration_ms": 6000
+                }
+            ]
+        }),
+    );
+    let fired_idle = mgr.tick_timers(Instant::now() + Duration::from_millis(3_000));
+    assert!(
+        !fired_idle.iter().any(|id| id == "kylver.capture"),
+        "capture timer must be cancelled once recording stops"
+    );
+
+    // Panel renders Quick Capture controls and recent capture entry.
+    let panel = mgr
+        .render_panel(
+            "kylver.capture",
+            &PanelCtx {
+                width: 340.0,
+                monitor_name: "DP-1".to_owned(),
+                ..PanelCtx::default()
+            },
+        )
+        .expect("capture panel render");
+    let mut panel_texts = Vec::new();
+    collect_texts(&panel, &mut panel_texts);
+    assert!(
+        panel_texts.contains(&"Screen & Video Capture"),
+        "expected panel header, got {panel_texts:?}; node={panel:?}"
+    );
 }

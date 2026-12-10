@@ -43,6 +43,7 @@ use smithay::{
 use tracing::warn;
 
 use crate::{
+    capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     state::{KylverState, window_geometry_offset},
     xwayland::ManagedWindow,
 };
@@ -685,15 +686,50 @@ fn import_exported_dmabuf_texture(
         .map_err(|err| anyhow::anyhow!("GlesRenderer::import_dmabuf failed: {err}"))
 }
 
+/// Filtering options controlling which elements are included in a scene pass (normal display vs
+/// offscreen screenshot/recording/screencopy capture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneCaptureOptions {
+    /// Whether the pointer cursor element should be rendered.
+    pub include_cursor: bool,
+    /// When `true`, skips capture UI surfaces (`capture-overlay`, `capture-hud`) so screenshots
+    /// and recordings never capture their own chrome.
+    pub exclude_capture_ui: bool,
+    /// When `Some(id)`, isolates rendering to the specified window (and its popups) without bars
+    /// or other overlapping windows.
+    pub only_window: Option<WindowId>,
+}
+
+impl SceneCaptureOptions {
+    /// Default options for live display rendering.
+    #[must_use]
+    pub const fn display() -> Self {
+        Self {
+            include_cursor: true,
+            exclude_capture_ui: false,
+            only_window: None,
+        }
+    }
+}
+
 fn push_shell_panel_elements_for_layer(
     elements: &mut Vec<KylverRenderElement<GlesRenderer>>,
     renderer: &mut GlesRenderer,
     state: &KylverState,
     scene: &SceneRenderState,
     layer: PanelLayer,
+    exclude_capture_ui: bool,
 ) -> anyhow::Result<()> {
     for panel in state.shell.visible_panels_front_to_back() {
         if panel.layer != layer {
+            continue;
+        }
+        if exclude_capture_ui
+            && matches!(
+                panel.panel_key.as_str(),
+                CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
+            )
+        {
             continue;
         }
         let Some(backing) = scene.shell_panels.get(&panel.id) else {
@@ -750,13 +786,36 @@ pub fn build_scene_elements(
     scene: &mut SceneRenderState,
     cursor_buffer: Option<&MemoryRenderBuffer>,
 ) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
+    build_scene_elements_with_options(
+        renderer,
+        state,
+        scene,
+        cursor_buffer,
+        SceneCaptureOptions::display(),
+    )
+}
+
+/// Builds scene elements in front-to-back order with explicit capture filtering options.
+///
+/// # Errors
+/// Returns an error if Smithay fails to upload a shell panel or cursor memory render buffer.
+pub fn build_scene_elements_with_options(
+    renderer: &mut GlesRenderer,
+    state: &KylverState,
+    scene: &mut SceneRenderState,
+    cursor_buffer: Option<&MemoryRenderBuffer>,
+    options: SceneCaptureOptions,
+) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
     let now = Instant::now();
     let mut elements = Vec::new();
+    let isolating_window = options.only_window.is_some();
 
     // 1. Pointer cursor (topmost on bare-metal TTY outputs). Honors client cursor surfaces,
     // hidden cursors (e.g. fullscreen YouTube), and active FPS pointer locks while keeping our
     // software cursor visible over the Start Menu or exclusive shell overlay.
-    if let Some(cursor) = cursor_buffer {
+    if options.include_cursor
+        && let Some(cursor) = cursor_buffer
+    {
         let force_default_cursor = state.shell.has_visible_overlay_or_launcher();
         let locked_hidden = !force_default_cursor && state.is_pointer_locked();
         match &state.cursor_status {
@@ -837,25 +896,29 @@ pub fn build_scene_elements(
 
     // 2a. Out-of-process `kylver-shell` Overlay panels (e.g. Start Menu, modals, HUDs) above
     // everything including fullscreen windows.
-    push_shell_panel_elements_for_layer(
-        &mut elements,
-        renderer,
-        state,
-        scene,
-        PanelLayer::Overlay,
-    )?;
+    if !isolating_window {
+        push_shell_panel_elements_for_layer(
+            &mut elements,
+            renderer,
+            state,
+            scene,
+            PanelLayer::Overlay,
+            options.exclude_capture_ui,
+        )?;
+    }
 
     let has_fullscreen = state.core.has_active_fullscreen();
 
     // 2c. Out-of-process `kylver-shell` Top layer panels (popovers, quick settings, notifications),
     // hidden while a fullscreen window covers the output to match pointer hit-testing.
-    if !has_fullscreen {
+    if !isolating_window && !has_fullscreen {
         push_shell_panel_elements_for_layer(
             &mut elements,
             renderer,
             state,
             scene,
             PanelLayer::Top,
+            options.exclude_capture_ui,
         )?;
     }
 
@@ -872,6 +935,7 @@ pub fn build_scene_elements(
         .core
         .windows_back_to_front()
         .into_iter()
+        .filter(|win| options.only_window.is_none_or(|target| win.id == target))
         .map(|win| {
             let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
             (win.id, pose, win.committed_size, win.fullscreen)
@@ -882,25 +946,27 @@ pub fn build_scene_elements(
 
     // 3a. XWayland override-redirect windows (Steam dropdown menus, tooltips, popups) rendered
     // front-to-back ABOVE all managed windows and the top bar, unclipped at their exact X11 coords.
-    for or_win in state.override_redirect_windows.iter().rev() {
-        if !or_win.alive() {
-            continue;
-        }
-        let Some(wl_surface) = or_win.wl_surface() else {
-            continue;
-        };
-        let geo = or_win.geometry();
-        let or_elems =
-            render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
-                renderer,
-                &wl_surface,
-                (geo.loc.x, geo.loc.y),
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            );
-        for elem in or_elems {
-            elements.push(KylverRenderElement::Popup(elem));
+    if !isolating_window {
+        for or_win in state.override_redirect_windows.iter().rev() {
+            if !or_win.alive() {
+                continue;
+            }
+            let Some(wl_surface) = or_win.wl_surface() else {
+                continue;
+            };
+            let geo = or_win.geometry();
+            let or_elems =
+                render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
+                    renderer,
+                    &wl_surface,
+                    (geo.loc.x, geo.loc.y),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                );
+            for elem in or_elems {
+                elements.push(KylverRenderElement::Popup(elem));
+            }
         }
     }
 
@@ -934,13 +1000,14 @@ pub fn build_scene_elements(
 
     // 4. Docked status bar (out-of-process `kylver-shell` Bar layer panels). Hidden while
     // fullscreen.
-    if !has_fullscreen {
+    if !isolating_window && !has_fullscreen {
         push_shell_panel_elements_for_layer(
             &mut elements,
             renderer,
             state,
             scene,
             PanelLayer::Bar,
+            options.exclude_capture_ui,
         )?;
     }
 
@@ -1094,14 +1161,24 @@ pub fn build_scene_elements(
     }
 
     // 6. Out-of-process `kylver-shell` Bottom & Background layer panels behind managed windows.
-    push_shell_panel_elements_for_layer(&mut elements, renderer, state, scene, PanelLayer::Bottom)?;
-    push_shell_panel_elements_for_layer(
-        &mut elements,
-        renderer,
-        state,
-        scene,
-        PanelLayer::Background,
-    )?;
+    if !isolating_window {
+        push_shell_panel_elements_for_layer(
+            &mut elements,
+            renderer,
+            state,
+            scene,
+            PanelLayer::Bottom,
+            options.exclude_capture_ui,
+        )?;
+        push_shell_panel_elements_for_layer(
+            &mut elements,
+            renderer,
+            state,
+            scene,
+            PanelLayer::Background,
+            options.exclude_capture_ui,
+        )?;
+    }
 
     Ok(elements)
 }

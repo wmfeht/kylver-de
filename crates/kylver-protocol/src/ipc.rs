@@ -108,6 +108,246 @@ impl BarAction {
     }
 }
 
+/// Target area for a compositor screenshot or screen recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CaptureTarget {
+    /// Capture the entire active output.
+    #[default]
+    FullScreen,
+    /// Capture an explicit logical rectangle in output coordinates.
+    Region {
+        /// Left X offset in logical pixels.
+        x: i32,
+        /// Top Y offset in logical pixels.
+        y: i32,
+        /// Region width in logical pixels.
+        width: u32,
+        /// Region height in logical pixels.
+        height: u32,
+    },
+    /// Capture a specific managed window by compositor window ID.
+    Window {
+        /// Stable 64-bit compositor window identifier.
+        id: u64,
+    },
+}
+
+/// Audio capture source for compositor screen recordings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureAudioMode {
+    /// Video only (no audio track).
+    #[default]
+    None,
+    /// Desktop/system output monitor audio (PipeWire / PulseAudio default sink monitor).
+    System,
+    /// Microphone input audio (PipeWire / PulseAudio default source).
+    Mic,
+    /// Mix both system desktop audio and microphone input.
+    Both,
+}
+
+impl CaptureAudioMode {
+    /// Returns the canonical wire/display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::System => "system",
+            Self::Mic => "mic",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Initial mode selected when opening the interactive capture overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureOverlayMode {
+    /// Screenshot capture mode (default).
+    #[default]
+    Screenshot,
+    /// Video recording mode.
+    Video,
+}
+
+impl CaptureOverlayMode {
+    /// Returns the canonical wire string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Screenshot => "screenshot",
+            Self::Video => "video",
+        }
+    }
+}
+
+const fn default_capture_fps() -> u32 {
+    60
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Screen and video capture control actions dispatched via IPC or `kylver_shell_v1`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum CaptureAction {
+    /// Open the interactive Rune capture overlay on `kylver-shell`.
+    Overlay {
+        /// Optional initial overlay mode (`screenshot` or `video`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<CaptureOverlayMode>,
+    },
+    /// Capture a PNG screenshot natively from the compositor scene.
+    Screenshot {
+        /// Target area (full screen, explicit region, or managed window).
+        #[serde(default)]
+        target: CaptureTarget,
+        /// Include the compositor cursor in the captured image.
+        #[serde(default)]
+        include_cursor: bool,
+        /// Copy the resulting PNG to the Wayland clipboard via `wl-copy`.
+        #[serde(default = "default_true")]
+        copy_to_clipboard: bool,
+        /// Optional explicit output file path (defaults to `$XDG_PICTURES_DIR/Screenshots/...`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_path: Option<String>,
+    },
+    /// Start a hardware-accelerated (NVENC/VAAPI/libx264) compositor video recording.
+    RecordStart {
+        /// Target area (full screen, explicit region, or managed window).
+        #[serde(default)]
+        target: CaptureTarget,
+        /// Include the compositor cursor in the recording.
+        #[serde(default = "default_true")]
+        include_cursor: bool,
+        /// Optional audio source mode.
+        #[serde(default)]
+        audio: CaptureAudioMode,
+        /// Target recording frame rate (e.g. `30` or `60`).
+        #[serde(default = "default_capture_fps")]
+        fps: u32,
+        /// Optional explicit output file path (defaults to `$XDG_VIDEOS_DIR/Recordings/...`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_path: Option<String>,
+    },
+    /// Stop the active screen recording and finalize the MP4 file.
+    RecordStop,
+    /// Stop the active screen recording if one is running, otherwise start one with these options.
+    RecordToggle {
+        /// Target area when starting a new recording.
+        #[serde(default)]
+        target: CaptureTarget,
+        /// Include the compositor cursor when starting a new recording.
+        #[serde(default = "default_true")]
+        include_cursor: bool,
+        /// Optional audio source mode when starting a new recording.
+        #[serde(default)]
+        audio: CaptureAudioMode,
+        /// Target frame rate when starting a new recording.
+        #[serde(default = "default_capture_fps")]
+        fps: u32,
+    },
+    /// Query current capture / recording status.
+    Status,
+}
+
+/// Live screen/video capture state embedded in [`CompositorSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureStatusSnapshot {
+    /// Whether a screen recording is currently active.
+    #[serde(default)]
+    pub recording: bool,
+    /// Logical target specification of the active recording, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CaptureTarget>,
+    /// Resolved output-local `[x, y, width, height]` bounds of the active recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<[i32; 4]>,
+    /// Active recording audio mode.
+    #[serde(default)]
+    pub audio: CaptureAudioMode,
+    /// Active recording target FPS.
+    #[serde(default)]
+    pub fps: u32,
+    /// Whether the active recording includes the cursor.
+    #[serde(default)]
+    pub include_cursor: bool,
+    /// Destination file path of the active recording, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    /// Selected video encoder name (e.g. `"h264_nvenc"`, `"h264_vaapi"`, `"libx264"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<String>,
+    /// Unix epoch timestamp in milliseconds when the active recording started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix_ms: Option<u64>,
+    /// Elapsed recording duration in milliseconds.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    /// Number of video frames encoded/queued so far.
+    #[serde(default)]
+    pub frames_written: u64,
+    /// Most recent saved screenshot path in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_screenshot_path: Option<String>,
+    /// Most recent saved video recording path in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recording_path: Option<String>,
+}
+
+/// Lifecycle notification sent from the compositor to `kylver-shell` over
+/// `kylver_shell_manager_v1.capture_event`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CaptureEventPayload {
+    /// A screenshot finished encoding and was saved to disk.
+    ScreenshotSaved {
+        /// Saved PNG file path.
+        path: String,
+        /// Captured image width in pixels.
+        width: u32,
+        /// Captured image height in pixels.
+        height: u32,
+        /// Whether the PNG image was also copied to the Wayland clipboard.
+        copied_to_clipboard: bool,
+    },
+    /// A screen recording started successfully.
+    RecordingStarted {
+        /// Destination MP4 file path.
+        path: String,
+        /// Resolved capture bounds `[x, y, width, height]`.
+        region: [i32; 4],
+        /// Target recording FPS.
+        fps: u32,
+        /// Selected audio source mode.
+        audio: CaptureAudioMode,
+        /// Selected encoder name (e.g. `"h264_nvenc"`).
+        encoder: String,
+    },
+    /// A screen recording stopped and finalized cleanly.
+    RecordingStopped {
+        /// Finalized MP4 file path.
+        path: String,
+        /// Recorded duration in milliseconds.
+        duration_ms: u64,
+        /// Total frames written.
+        frames: u64,
+        /// Video width in pixels.
+        width: u32,
+        /// Video height in pixels.
+        height: u32,
+    },
+    /// A capture operation failed.
+    Error {
+        /// Human-readable failure reason.
+        message: String,
+    },
+}
+
 /// Theme inspection and live update subcommands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -221,6 +461,11 @@ pub enum ControlRequest {
     },
     /// Ask `kylver-shell` to reload its configuration and extensions.
     ShellReload,
+    /// Execute a screen/video capture command or open the capture overlay.
+    Capture {
+        /// Capture operation to execute.
+        action: CaptureAction,
+    },
     /// Shut down the compositor session cleanly.
     Quit,
 }
@@ -323,6 +568,9 @@ pub struct WindowSummary {
     /// Whether this window is currently fullscreen.
     #[serde(default)]
     pub fullscreen: bool,
+    /// Current logical on-screen bounds `[x, y, width, height]` in output coordinates.
+    #[serde(default)]
+    pub geometry: [i32; 4],
 }
 
 /// Summary of a connected display output in [`CompositorSnapshot`].
@@ -408,6 +656,9 @@ pub struct CompositorSnapshot {
     /// Registered shell panels.
     #[serde(default)]
     pub panels: Vec<PanelSummary>,
+    /// Live screen/video capture state.
+    #[serde(default)]
+    pub capture: CaptureStatusSnapshot,
 }
 
 const fn default_scale_120() -> u32 {
@@ -729,6 +980,7 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                geometry: [12, 42, 1260, 1386],
             }],
             outputs: vec![OutputSummary {
                 name: "DP-1".to_owned(),
@@ -747,6 +999,7 @@ mod tests {
                 width: 2560,
                 height: 30,
             }],
+            capture: CaptureStatusSnapshot::default(),
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");

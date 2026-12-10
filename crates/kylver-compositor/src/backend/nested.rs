@@ -197,6 +197,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
 
         state.poll_plugin_reloads();
+        let _ = state.poll_capture_completions();
 
         // Accept any pending Wayland client connections.
         while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
@@ -283,14 +284,22 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             state.shell.flush_frame_dones();
         }
 
+        if state.capture.has_work_due() {
+            state.process_gpu_captures(backend.renderer(), &mut scene, None);
+        }
+
         display
             .flush_clients()
             .context("Wayland client flush failed")?;
 
-        let target_interval = if ipc_server.as_ref().is_some_and(IpcServer::has_active_io) {
+        let base_interval = if ipc_server.as_ref().is_some_and(IpcServer::has_active_io) {
             Duration::from_millis(4)
         } else {
             NESTED_FRAME_INTERVAL
+        };
+        let target_interval = match state.capture.next_recording_wait() {
+            Some(rec_wait) => base_interval.min(rec_wait),
+            None => base_interval,
         };
         if let Some(remaining) = target_interval.checked_sub(loop_start.elapsed()) {
             std::thread::sleep(remaining);

@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
+image.workspace = true
 kylver-core.workspace = true
 kylver-gpu.workspace = true
 kylver-luau.workspace = true

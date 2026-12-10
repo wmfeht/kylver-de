@@ -381,6 +381,8 @@ pub enum ServiceDomain {
     Clipboard,
     /// Freedesktop desktop notifications and Do Not Disturb mode.
     Notifications,
+    /// Native compositor screenshot and screen recording capture.
+    Capture,
 }
 
 impl ServiceDomain {
@@ -403,6 +405,7 @@ impl ServiceDomain {
             Self::Bluetooth => ExtensionCapability::Bluetooth,
             Self::Clipboard => ExtensionCapability::Clipboard,
             Self::Notifications => ExtensionCapability::Notifications,
+            Self::Capture => ExtensionCapability::Capture,
         }
     }
 
@@ -911,6 +914,19 @@ pub trait HostBridge: Send + Sync + 'static {
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
         self.service_call(ext_id, ServiceDomain::Notifications, method, params)
+    }
+
+    /// Invokes a method on [`ServiceDomain::Capture`].
+    ///
+    /// # Errors
+    /// Returns [`HostError`] if the call fails or is unsupported.
+    fn capture_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Capture, method, params)
     }
 
     /// Returns native notification daemon status (`owned_dbus`, `owner_name`, `dnd`,

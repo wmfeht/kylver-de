@@ -223,6 +223,8 @@ pub(crate) fn required_capability_for_topic(topic: &str) -> Option<ExtensionCapa
         Some(ExtensionCapability::Launcher)
     } else if matches_ns("notifications") {
         Some(ExtensionCapability::Notifications)
+    } else if matches_ns("capture") {
+        Some(ExtensionCapability::Capture)
     } else if matches_ns("tray") {
         Some(ExtensionCapability::Tray)
     } else if matches_ns("media") || matches_ns("mpris") {
@@ -386,6 +388,7 @@ pub(crate) fn register_shell_module_with_runtime(
     shell.set("idle", build_idle_table(lua, &ctx)?)?;
     shell.set("fcitx5", build_fcitx5_table(lua, &ctx)?)?;
     shell.set("bluetooth", build_bluetooth_table(lua, &ctx)?)?;
+    shell.set("capture", build_capture_table(lua, &ctx)?)?;
 
     Ok(shell)
 }
@@ -1651,6 +1654,7 @@ fn invoke_service(
             ServiceDomain::Notifications => {
                 ctx.host.notifications_call(&ctx.ext_id, method, params)
             }
+            ServiceDomain::Capture => ctx.host.capture_call(&ctx.ext_id, method, params),
         })
         .map_err(host_err)?;
     to_lua_json(lua, &res)
@@ -1768,6 +1772,36 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                 }
             },
         )?,
+    )?;
+    Ok(t)
+}
+
+fn build_capture_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    let t = build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Capture,
+        &[
+            "status",
+            "open_overlay",
+            "close_overlay",
+            "screenshot",
+            "record_start",
+            "record_stop",
+            "record_toggle",
+            "recent",
+            "open_path",
+            "open_folder",
+        ],
+        "capture.changed",
+    )?;
+    let c = ctx.clone();
+    t.set(
+        "on_event",
+        lua.create_function(move |lua, cb: Option<Function>| {
+            c.require_cap(ExtensionCapability::Capture, "shell.capture.on_event")?;
+            c.subscribe(lua, "capture.event".to_owned(), cb)
+        })?,
     )?;
     Ok(t)
 }

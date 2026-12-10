@@ -22,6 +22,7 @@ use kylver_luau::{
     ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand,
     XdgPaths,
 };
+use kylver_protocol::ipc::{CaptureAction, CaptureAudioMode, CaptureTarget};
 use kylver_services::io_host::{
     self, HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec, TcpSocketManager, UnixSocketManager,
 };
@@ -1460,6 +1461,132 @@ impl RealHostBridge {
         }
     }
 
+    fn handle_capture_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        match method {
+            "status" => {
+                let snap = self.hub.snapshot();
+                serialize_json(&snap.capture)
+            }
+            "recent" => {
+                let snap = self.hub.snapshot();
+                serialize_json(&snap.capture.recent)
+            }
+            "open_overlay" => {
+                let mode = extract_str(&params, &["mode"]).map(str::to_owned);
+                self.dispatcher
+                    .dispatch(ShellAction::OpenCaptureOverlay(mode));
+                Ok(json!({ "ok": true }))
+            }
+            "close_overlay" => {
+                self.dispatcher.dispatch(ShellAction::CloseCaptureOverlay);
+                Ok(json!({ "ok": true }))
+            }
+            "screenshot" => {
+                let target = parse_capture_target_json(&params);
+                let include_cursor =
+                    extract_bool(&params, &["include_cursor", "cursor"]).unwrap_or(false);
+                let copy_to_clipboard =
+                    extract_bool(&params, &["copy_to_clipboard", "clipboard"]).unwrap_or(true);
+                let save_path = extract_str(&params, &["save_path", "path"]).map(str::to_owned);
+                let action = CaptureAction::Screenshot {
+                    target,
+                    include_cursor,
+                    copy_to_clipboard,
+                    save_path,
+                };
+                let args_json = serde_json::to_string(&action)
+                    .map_err(|err| HostError::OperationFailed(err.to_string()))?;
+                self.dispatcher.dispatch(ShellAction::CaptureRequest {
+                    action: "screenshot".to_owned(),
+                    args_json,
+                });
+                Ok(json!({ "ok": true }))
+            }
+            "record_start" => {
+                let target = parse_capture_target_json(&params);
+                let include_cursor =
+                    extract_bool(&params, &["include_cursor", "cursor"]).unwrap_or(true);
+                let audio = parse_capture_audio_json(&params);
+                let fps = extract_u64(&params, &["fps"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(60);
+                let save_path = extract_str(&params, &["save_path", "path"]).map(str::to_owned);
+                let action = CaptureAction::RecordStart {
+                    target,
+                    include_cursor,
+                    audio,
+                    fps,
+                    save_path,
+                };
+                let args_json = serde_json::to_string(&action)
+                    .map_err(|err| HostError::OperationFailed(err.to_string()))?;
+                self.dispatcher.dispatch(ShellAction::CaptureRequest {
+                    action: "record-start".to_owned(),
+                    args_json,
+                });
+                Ok(json!({ "ok": true }))
+            }
+            "record_stop" => {
+                let args_json = serde_json::to_string(&CaptureAction::RecordStop)
+                    .map_err(|err| HostError::OperationFailed(err.to_string()))?;
+                self.dispatcher.dispatch(ShellAction::CaptureRequest {
+                    action: "record-stop".to_owned(),
+                    args_json,
+                });
+                Ok(json!({ "ok": true }))
+            }
+            "record_toggle" => {
+                let target = parse_capture_target_json(&params);
+                let include_cursor =
+                    extract_bool(&params, &["include_cursor", "cursor"]).unwrap_or(true);
+                let audio = parse_capture_audio_json(&params);
+                let fps = extract_u64(&params, &["fps"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(60);
+                let action = CaptureAction::RecordToggle {
+                    target,
+                    include_cursor,
+                    audio,
+                    fps,
+                };
+                let args_json = serde_json::to_string(&action)
+                    .map_err(|err| HostError::OperationFailed(err.to_string()))?;
+                self.dispatcher.dispatch(ShellAction::CaptureRequest {
+                    action: "record-toggle".to_owned(),
+                    args_json,
+                });
+                Ok(json!({ "ok": true }))
+            }
+            "open_path" => {
+                let path = extract_str(&params, &["path"]).ok_or_else(|| {
+                    HostError::InvalidArgument("capture.open_path requires path".to_owned())
+                })?;
+                self.dispatcher
+                    .dispatch(ShellAction::OpenFile(path.to_owned()));
+                Ok(json!({ "ok": true }))
+            }
+            "open_folder" => {
+                let folder = extract_str(&params, &["path"])
+                    .and_then(|p| {
+                        Path::new(p)
+                            .parent()
+                            .map(|dir| dir.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| {
+                        let home = &self.xdg.home;
+                        if home.is_empty() {
+                            "/tmp".to_owned()
+                        } else {
+                            format!("{home}/Pictures/Screenshots")
+                        }
+                    });
+                self.dispatcher.dispatch(ShellAction::OpenFile(folder));
+                Ok(json!({ "ok": true }))
+            }
+            other => Err(HostError::Unsupported(format!("service.capture.{other}"))),
+        }
+    }
+
     fn copy_clipboard_text(&self, text: &str) -> HostResult<()> {
         let _ = self.hub.clipboard().record_text(text, &["text/plain"]);
         if self.offline_io_sandbox {
@@ -2140,6 +2267,7 @@ impl HostBridge for RealHostBridge {
             ServiceDomain::Bluetooth => self.handle_bluetooth_call(method, params),
             ServiceDomain::Clipboard => self.handle_clipboard_call(method, params),
             ServiceDomain::Notifications => self.handle_notifications_call(ext_id, method, params),
+            ServiceDomain::Capture => self.handle_capture_call(method, params),
         }
     }
 
@@ -2516,6 +2644,7 @@ pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
         ServiceSlice::Bluetooth => ServiceDomain::Bluetooth,
         ServiceSlice::Clipboard => ServiceDomain::Clipboard,
         ServiceSlice::Notifications => ServiceDomain::Notifications,
+        ServiceSlice::Capture => ServiceDomain::Capture,
     }
 }
 
@@ -2538,6 +2667,7 @@ pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
         ServiceSlice::Bluetooth => "bluetooth.changed",
         ServiceSlice::Clipboard => "clipboard.changed",
         ServiceSlice::Notifications => "notifications.changed",
+        ServiceSlice::Capture => "capture.changed",
     }
 }
 
@@ -2650,6 +2780,48 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "count": snap.clipboard.len(),
         })),
         ServiceDomain::Notifications => serialize_json(&snap.notifications),
+        ServiceDomain::Capture => serialize_json(&snap.capture),
+    }
+}
+
+fn parse_capture_target_json(params: &Value) -> CaptureTarget {
+    if let Some(target_val) = params.get("target")
+        && let Ok(parsed) = serde_json::from_value::<CaptureTarget>(target_val.clone())
+    {
+        return parsed;
+    }
+    if let Some(obj) = params.as_object() {
+        if let Some(win_id) = obj.get("window_id").and_then(Value::as_u64) {
+            return CaptureTarget::Window { id: win_id };
+        }
+        if let (Some(x), Some(y), Some(w), Some(h)) = (
+            obj.get("x").and_then(Value::as_i64),
+            obj.get("y").and_then(Value::as_i64),
+            obj.get("width").and_then(Value::as_u64),
+            obj.get("height").and_then(Value::as_u64),
+        ) {
+            return CaptureTarget::Region {
+                x: i32::try_from(x).unwrap_or(0),
+                y: i32::try_from(y).unwrap_or(0),
+                width: u32::try_from(w).unwrap_or(1),
+                height: u32::try_from(h).unwrap_or(1),
+            };
+        }
+    }
+    CaptureTarget::FullScreen
+}
+
+fn parse_capture_audio_json(params: &Value) -> CaptureAudioMode {
+    match extract_str(params, &["audio"])
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "system" | "desktop" => CaptureAudioMode::System,
+        "mic" | "microphone" => CaptureAudioMode::Mic,
+        "both" | "all" => CaptureAudioMode::Both,
+        _ => CaptureAudioMode::None,
     }
 }
 

@@ -22,6 +22,8 @@ type KylverActions = {
 	swap_master: () -> ActionSpec,
 	toggle_floating: () -> ActionSpec,
 	toggle_launcher: () -> ActionSpec,
+	open_capture_overlay: (mode: string?) -> ActionSpec,
+	toggle_recording: () -> ActionSpec,
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,
@@ -51,6 +53,17 @@ function Keybinds.setup(kylver: KylverApi)
 	-- Application launcher (Rune Start Menu)
 	kylver.bind("Mod+Space", function(_ctx)
 		return { kylver.action.toggle_launcher() }
+	end)
+
+	-- Screen & video capture overlay and quick recording toggle
+	kylver.bind("Print", function(_ctx)
+		return { kylver.action.open_capture_overlay("screenshot") }
+	end)
+	kylver.bind("Mod+Shift+S", function(_ctx)
+		return { kylver.action.open_capture_overlay("screenshot") }
+	end)
+	kylver.bind("Mod+Shift+R", function(_ctx)
+		return { kylver.action.toggle_recording() }
 	end)
 
 	-- Terminal launcher (emits Effect::SpawnProcess)

@@ -328,10 +328,23 @@ impl WorkflowRegistry {
 }
 
 fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Action>> {
+    if !chord.modifiers.mod_key
+        && !chord.modifiers.ctrl
+        && !chord.modifiers.shift
+        && chord.key == "print"
+    {
+        return Some(vec![Action::OpenCaptureOverlay {
+            mode: Some("screenshot".to_owned()),
+        }]);
+    }
     if !chord.modifiers.mod_key || chord.modifiers.ctrl {
         return None;
     }
     match (chord.modifiers.shift, chord.key.as_str()) {
+        (true, "s") => Some(vec![Action::OpenCaptureOverlay {
+            mode: Some("screenshot".to_owned()),
+        }]),
+        (true, "r") => Some(vec![Action::ToggleScreenRecording]),
         (false, "w") => Some(vec![Action::CloseFocused]),
         (false, "return") => Some(vec![Action::Spawn {
             program: ctx.terminal.clone(),
@@ -422,6 +435,21 @@ fn build_kylver_api(
     action_tbl.set(
         "toggle_launcher",
         lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_launcher"))?,
+    )?;
+    action_tbl.set(
+        "open_capture_overlay",
+        lua.create_function(|lua_ctx, mode: Option<String>| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "open_capture_overlay")?;
+            if let Some(m) = mode {
+                tbl.set("mode", m)?;
+            }
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "toggle_recording",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_recording"))?,
     )?;
     action_tbl.set(
         "quit",
@@ -555,6 +583,11 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
         "swap_master" => Ok(Action::SwapMaster),
         "toggle_floating" => Ok(Action::ToggleFocusedFloating),
         "toggle_launcher" => Ok(Action::ToggleLauncher),
+        "open_capture_overlay" => {
+            let mode: Option<String> = tbl.get("mode")?;
+            Ok(Action::OpenCaptureOverlay { mode })
+        }
+        "toggle_recording" => Ok(Action::ToggleScreenRecording),
         "quit" => Ok(Action::Quit),
         "resize_focused" => {
             let dx = read_finite_f32(tbl, "dx", 0.0)?;

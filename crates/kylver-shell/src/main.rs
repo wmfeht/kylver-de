@@ -14,16 +14,17 @@ use clap::Parser;
 use kylver_luau::{ExtensionManager, HostBridge};
 use kylver_services::{ServiceHub, ServicePaths, ShellConfig};
 use kylver_shell_core::{
-    ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DisplayCutouts,
-    ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID,
-    LUAU_PANEL_SURFACE_ID, NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge, ShellComponent,
-    ShellDispatcher, ShellHost, SurfaceContext, discover_bundled_extensions_dir,
+    CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
+    DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
+    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge,
+    ShellComponent, ShellDispatcher, ShellHost, SurfaceContext, discover_bundled_extensions_dir,
     discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge,
     wire_service_events_to_extensions,
 };
 use kylver_shell_ui::{
-    LuauBarExtensions, LuauHudSurface, LuauModalSurface, LuauPanelSurface,
-    NotificationToastSurface, RightIndicatorsHook, StartMenu, status_bar_factory_with_indicators,
+    CaptureHudSurface, CaptureOverlay, LuauBarExtensions, LuauHudSurface, LuauModalSurface,
+    LuauPanelSurface, NotificationToastSurface, RightIndicatorsHook, StartMenu,
+    status_bar_factory_with_indicators,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -206,6 +207,18 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         &mut host,
         Box::new(NotificationToastSurface::new(hub.clone())),
         NOTIFICATION_TOAST_SURFACE_ID,
+        &hub,
+        &dispatcher,
+    )?;
+
+    // Mount the interactive screen/video capture overlay and click-through recording border HUD.
+    let capture_overlay = CaptureOverlay::new(dispatcher.clone())
+        .context("failed to initialize capture overlay panel runtime")?;
+    host.register_panel(Box::new(capture_overlay));
+    mount_component(
+        &mut host,
+        Box::new(CaptureHudSurface::new()),
+        CAPTURE_HUD_SURFACE_ID,
         &hub,
         &dispatcher,
     )?;

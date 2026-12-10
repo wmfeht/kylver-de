@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use kylver_protocol::ipc::CompositorSnapshot;
+use kylver_protocol::ipc::{CaptureEventPayload, CaptureStatusSnapshot, CompositorSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -197,11 +197,13 @@ pub enum ServiceSlice {
     Clipboard,
     /// Desktop notifications, active toasts, history, and DND state.
     Notifications,
+    /// Native compositor screenshot and screen recording status & recent captures.
+    Capture,
 }
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Compositor,
         Self::Theme,
         Self::Clock,
@@ -217,6 +219,7 @@ impl ServiceSlice {
         Self::Bluetooth,
         Self::Clipboard,
         Self::Notifications,
+        Self::Capture,
     ];
 }
 
@@ -253,6 +256,8 @@ pub struct SliceRevisions {
     pub clipboard: u64,
     /// Revision counter for [`ServiceSlice::Notifications`].
     pub notifications: u64,
+    /// Revision counter for [`ServiceSlice::Capture`].
+    pub capture: u64,
 }
 
 impl SliceRevisions {
@@ -275,6 +280,7 @@ impl SliceRevisions {
             bluetooth: 1,
             clipboard: 1,
             notifications: 1,
+            capture: 1,
         }
     }
 
@@ -296,6 +302,7 @@ impl SliceRevisions {
             ServiceSlice::Bluetooth => &mut self.bluetooth,
             ServiceSlice::Clipboard => &mut self.clipboard,
             ServiceSlice::Notifications => &mut self.notifications,
+            ServiceSlice::Capture => &mut self.capture,
         };
         *slot = slot.saturating_add(1);
     }
@@ -319,6 +326,7 @@ impl SliceRevisions {
             ServiceSlice::Bluetooth => self.bluetooth,
             ServiceSlice::Clipboard => self.clipboard,
             ServiceSlice::Notifications => self.notifications,
+            ServiceSlice::Capture => self.capture,
         }
     }
 
@@ -338,6 +346,39 @@ impl SliceRevisions {
             .iter()
             .any(|&slice| self.get(slice) != since.get(slice))
     }
+}
+
+/// Single completed screenshot or video recording tracked in [`CaptureServiceSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentCaptureEntry {
+    /// `"screenshot"` or `"recording"`.
+    pub kind: String,
+    /// Full filesystem path to the saved PNG or MP4 file.
+    pub path: String,
+    /// Display filename basename.
+    pub filename: String,
+    /// Captured width in pixels.
+    pub width: u32,
+    /// Captured height in pixels.
+    pub height: u32,
+    /// Optional duration in milliseconds (for video recordings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Unix epoch timestamp in milliseconds when the capture completed.
+    pub timestamp_unix_ms: u64,
+}
+
+/// Reactive shell-side screen/video capture snapshot combining live compositor recording state
+/// with recent captures and the latest lifecycle event.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureServiceSnapshot {
+    /// Live capture/recording state reported by the compositor.
+    pub status: CaptureStatusSnapshot,
+    /// Newest-first bounded history of screenshots and recordings saved during this session.
+    pub recent: Vec<RecentCaptureEntry>,
+    /// Most recent capture lifecycle event received from the compositor, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<CaptureEventPayload>,
 }
 
 /// Immutable reactive state snapshot shared across all mounted `kylver-shell` surfaces.
@@ -373,6 +414,8 @@ pub struct ShellSnapshot {
     pub clipboard: Vec<ClipboardEntry>,
     /// Desktop notification center, active toast deck, and DND snapshot.
     pub notifications: NotificationSnapshot,
+    /// Native compositor screen & video capture status and recent captures.
+    pub capture: CaptureServiceSnapshot,
     /// Per-slice monotonic revision counters.
     pub slices: SliceRevisions,
     /// Global monotonically increasing snapshot revision.
@@ -900,6 +943,7 @@ impl ServiceHub {
             bluetooth: bluetooth.snapshot(),
             clipboard: clipboard.list(),
             notifications: notifications.snapshot(),
+            capture: CaptureServiceSnapshot::default(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -1107,32 +1151,186 @@ impl ServiceHub {
     /// [`ServiceSlice::Launcher`] when open windows change (notifying each matching subscriber
     /// at most once).
     pub fn update_compositor_snapshot(&self, snapshot: CompositorSnapshot) {
+        let next_capture = snapshot.capture.clone();
         let next = KylverCompositorSnapshot::from_protocol(snapshot);
         let fullscreen_active = next.open_windows().iter().any(|w| w.fullscreen);
         self.inner
             .notifications
             .set_fullscreen_active(fullscreen_active);
         self.inner.mutate_slices(|snap| {
-            if snap.compositor == next {
+            let capture_changed = snap.capture.status != next_capture;
+            let comp_changed = snap.compositor != next;
+            if !comp_changed && !capture_changed {
                 return Vec::new();
             }
-            let next_windows: Vec<OpenWindowEntry> = next
-                .open_windows()
-                .iter()
-                .map(OpenWindowEntry::from)
-                .collect();
-            let windows_changed = snap.launcher.open_windows != next_windows;
-            if windows_changed {
-                snap.launcher.open_windows = next_windows;
+            let mut changed = Vec::new();
+            if comp_changed {
+                let next_windows: Vec<OpenWindowEntry> = next
+                    .open_windows()
+                    .iter()
+                    .map(OpenWindowEntry::from)
+                    .collect();
+                let windows_changed = snap.launcher.open_windows != next_windows;
+                if windows_changed {
+                    snap.launcher.open_windows = next_windows;
+                }
+                snap.compositor = next;
+                changed.push(ServiceSlice::Compositor);
+                if windows_changed {
+                    changed.push(ServiceSlice::Launcher);
+                }
             }
-            snap.compositor = next;
-
-            let mut changed = vec![ServiceSlice::Compositor];
-            if windows_changed {
-                changed.push(ServiceSlice::Launcher);
+            if capture_changed {
+                snap.capture.status = next_capture;
+                changed.push(ServiceSlice::Capture);
             }
             changed
         });
+    }
+
+    /// Records a [`CaptureEventPayload`] received from the compositor, updates recent capture
+    /// history, wakes [`ServiceSlice::Capture`] subscribers, and posts a desktop notification
+    /// toast summarizing the capture result.
+    pub fn record_capture_event(&self, event: CaptureEventPayload) {
+        const MAX_RECENT_CAPTURES: usize = 12;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+
+        let toast: Option<(String, String, NotificationUrgency)> = match &event {
+            CaptureEventPayload::ScreenshotSaved {
+                path,
+                width,
+                height,
+                copied_to_clipboard,
+            } => {
+                let name = Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                let clip_note = if *copied_to_clipboard {
+                    " • copied to clipboard"
+                } else {
+                    ""
+                };
+                Some((
+                    "Screenshot Saved".to_owned(),
+                    format!("{name} ({width}×{height}){clip_note}"),
+                    NotificationUrgency::Normal,
+                ))
+            }
+            CaptureEventPayload::RecordingStopped {
+                path,
+                duration_ms,
+                width,
+                height,
+                ..
+            } => {
+                let name = Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                let secs = duration_ms / 1000;
+                Some((
+                    "Recording Saved".to_owned(),
+                    format!(
+                        "{name} ({width}×{height} • {:02}:{:02})",
+                        secs / 60,
+                        secs % 60
+                    ),
+                    NotificationUrgency::Normal,
+                ))
+            }
+            CaptureEventPayload::Error { message } => Some((
+                "Capture Error".to_owned(),
+                message.clone(),
+                NotificationUrgency::Critical,
+            )),
+            CaptureEventPayload::RecordingStarted { .. } => None,
+        };
+
+        self.inner.mutate_slices(|snap| {
+            match &event {
+                CaptureEventPayload::ScreenshotSaved {
+                    path,
+                    width,
+                    height,
+                    ..
+                } => {
+                    snap.capture.status.last_screenshot_path = Some(path.clone());
+                    let filename = Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(path)
+                        .to_owned();
+                    snap.capture.recent.retain(|e| e.path != *path);
+                    snap.capture.recent.insert(
+                        0,
+                        RecentCaptureEntry {
+                            kind: "screenshot".to_owned(),
+                            path: path.clone(),
+                            filename,
+                            width: *width,
+                            height: *height,
+                            duration_ms: None,
+                            timestamp_unix_ms: now_ms,
+                        },
+                    );
+                    snap.capture.recent.truncate(MAX_RECENT_CAPTURES);
+                }
+                CaptureEventPayload::RecordingStopped {
+                    path,
+                    duration_ms,
+                    width,
+                    height,
+                    ..
+                } => {
+                    snap.capture.status.last_recording_path = Some(path.clone());
+                    let filename = Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(path)
+                        .to_owned();
+                    snap.capture.recent.retain(|e| e.path != *path);
+                    snap.capture.recent.insert(
+                        0,
+                        RecentCaptureEntry {
+                            kind: "recording".to_owned(),
+                            path: path.clone(),
+                            filename,
+                            width: *width,
+                            height: *height,
+                            duration_ms: Some(*duration_ms),
+                            timestamp_unix_ms: now_ms,
+                        },
+                    );
+                    snap.capture.recent.truncate(MAX_RECENT_CAPTURES);
+                }
+                CaptureEventPayload::RecordingStarted { .. }
+                | CaptureEventPayload::Error { .. } => {}
+            }
+            snap.capture.last_event = Some(event);
+            vec![ServiceSlice::Capture]
+        });
+
+        if let Some((summary, body, urgency)) = toast {
+            let incoming = IncomingNotification {
+                app_name: "Kylver Capture".to_owned(),
+                summary,
+                body,
+                urgency,
+                expire_timeout: 4500,
+                ..IncomingNotification::default()
+            };
+            let _ = self.inner.notifications.ingest(incoming);
+            let next_notif = self.inner.notifications.snapshot();
+            self.inner.mutate_slices(|snap| {
+                snap.notifications = next_notif;
+                vec![ServiceSlice::Notifications]
+            });
+        }
     }
 
     /// Parses and applies a TOML theme payload (e.g. pushed by `kylver_shell_v1.theme_changed`),
@@ -1685,9 +1883,11 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                geometry: [0, 0, 800, 600],
             }],
             outputs: Vec::new(),
             panels: Vec::new(),
+            capture: CaptureStatusSnapshot::default(),
         };
 
         // Window list changed from empty -> 1 window: both Compositor and Launcher slices bump,
@@ -1814,7 +2014,7 @@ mod tests {
 
     #[test]
     fn slice_revisions_covers_all_slice2_domains() {
-        assert_eq!(ServiceSlice::ALL.len(), 15);
+        assert_eq!(ServiceSlice::ALL.len(), 16);
         let initial = SliceRevisions::initial();
         for slice in ServiceSlice::ALL {
             assert_eq!(initial.get(slice), 1);
@@ -1831,11 +2031,12 @@ mod tests {
             ServiceSlice::Bluetooth,
             ServiceSlice::Clipboard,
             ServiceSlice::Notifications,
+            ServiceSlice::Capture,
         ] {
             next.bump(slice);
             assert_eq!(next.get(slice), 2);
         }
-        assert_eq!(next.changed_slices(&initial).len(), 10);
+        assert_eq!(next.changed_slices(&initial).len(), 11);
         assert!(!next.any_changed(
             &initial,
             &[

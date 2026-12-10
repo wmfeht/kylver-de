@@ -138,6 +138,15 @@
       <arg name="json_payload" type="string" summary="JSON-encoded response payload or error message"/>
     </request>
 
+    <request name="capture_request">
+      <description summary="invoke a native compositor screen or video capture action">
+        Requests the compositor to execute a screenshot, recording start/stop/toggle,
+        or capture status action using a JSON-encoded `CaptureAction` payload.
+      </description>
+      <arg name="action" type="string" summary="capture action tag (e.g. screenshot, record-start, record-stop, record-toggle)"/>
+      <arg name="args_json" type="string" summary="JSON-encoded CaptureAction or action arguments"/>
+    </request>
+
     <request name="destroy" type="destructor">
       <description summary="destroy the shell manager binding">
         Releases the client's binding to `kylver_shell_manager_v1`. Existing
@@ -191,6 +200,23 @@
         Instructs the shell to invalidate cached atlas state and upload full
         glyph atlas rows on the next committed frame for every visible panel.
       </description>
+    </event>
+
+    <event name="capture_command">
+      <description summary="dispatch a capture UI command from the compositor to the shell">
+        Relays a capture UI command (such as opening or closing the interactive
+        capture overlay) from a compositor keybind or `kylverctl capture`.
+      </description>
+      <arg name="action" type="string" summary="capture UI command name (e.g. overlay, close-overlay)"/>
+      <arg name="args_json" type="string" summary="JSON-encoded command options"/>
+    </event>
+
+    <event name="capture_event">
+      <description summary="deliver a compositor capture lifecycle event to the shell">
+        Notifies the shell when a screenshot finishes saving, a screen recording
+        starts or stops, or a capture error occurs.
+      </description>
+      <arg name="event_json" type="string" summary="JSON-encoded CaptureEventPayload"/>
     </event>
   </interface>
 

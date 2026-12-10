@@ -135,6 +135,7 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                geometry: [12, 42, 1896, 1026],
             }],
             outputs: vec![OutputSummary {
                 name: "HDMI-A-1".to_owned(),
@@ -153,6 +154,7 @@ mod tests {
                 width: 1920,
                 height: 30,
             }],
+            capture: Default::default(),
         };
         let reply = ControlResponse::ok_data(
             "status",

@@ -20,7 +20,8 @@ use std::{
 use anyhow::Context;
 use kylver_core::{Action, WindowId};
 use kylver_protocol::ipc::{
-    ControlRequest, ControlResponse, ThemeCommand, bind_listener, socket_path_for_display,
+    CaptureAction, ControlRequest, ControlResponse, ThemeCommand, bind_listener,
+    socket_path_for_display,
 };
 use serde_json::json;
 use tracing::{debug, info, warn};
@@ -582,6 +583,27 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
             args,
         } => relay_shell_command(state, &target, &action, &args),
         ControlRequest::ShellReload => relay_shell_command(state, "shell", "reload", &[]),
+        ControlRequest::Capture { action } => match action {
+            CaptureAction::Status => {
+                let status = state.capture.status_snapshot();
+                match serde_json::to_value(&status) {
+                    Ok(data) => {
+                        DispatchOutcome::Immediate(ControlResponse::ok_data("capture-status", data))
+                    }
+                    Err(err) => DispatchOutcome::Immediate(ControlResponse::err(format!(
+                        "failed to serialize capture status: {err}"
+                    ))),
+                }
+            }
+            other => match state.execute_capture_action(other) {
+                Ok(msg) => {
+                    let status = state.capture.status_snapshot();
+                    let data = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+                    DispatchOutcome::Immediate(ControlResponse::ok_data(msg, data))
+                }
+                Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+            },
+        },
         ControlRequest::Quit => {
             state.dispatch(Action::Quit);
             DispatchOutcome::Immediate(ControlResponse::ok("Compositor shutdown requested"))

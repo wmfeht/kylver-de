@@ -79,6 +79,7 @@ impl KylverCompositorSnapshot {
                     focused: true,
                     floating: false,
                     fullscreen: false,
+                    geometry: [12, 42, 1896, 1026],
                 }],
                 outputs: vec![OutputSummary {
                     name: "DP-1".to_owned(),
@@ -89,6 +90,7 @@ impl KylverCompositorSnapshot {
                     focused: true,
                 }],
                 panels: Vec::new(),
+                capture: Default::default(),
             },
             connected: false,
         }
@@ -273,6 +275,7 @@ mod tests {
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    geometry: [0, 30, 1280, 1410],
                 },
                 WindowSummary {
                     id: 42,
@@ -282,6 +285,7 @@ mod tests {
                     focused: true,
                     floating: false,
                     fullscreen: false,
+                    geometry: [1280, 30, 1280, 1410],
                 },
             ],
             outputs: vec![OutputSummary {
@@ -293,6 +297,7 @@ mod tests {
                 focused: true,
             }],
             panels: Vec::new(),
+            capture: Default::default(),
         };
 
         let snap = KylverCompositorSnapshot::from_protocol(proto);

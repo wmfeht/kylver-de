@@ -431,10 +431,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             || animating
             || rt.scene.has_active_crossfades()
             || rt.state.shell.has_pending_commits()
+            || rt.state.capture.has_work_due()
             || rt.first_frame;
         let has_async_wait = rt.state.shell.any_wants_next_frame()
             || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io);
-        let wait_timeout = if !rt.session_active {
+        let base_timeout = if !rt.session_active {
             // While switched to another VT, sleep deeply until libseat activates us again.
             Duration::from_millis(500)
         } else if has_render_work && !rt.vblank_pending {
@@ -451,6 +452,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         } else {
             // Completely idle: sleep in epoll_wait (4 Hz wake solely for `.luau` file reloads).
             Duration::from_millis(250)
+        };
+        let wait_timeout = if rt.session_active {
+            match rt.state.capture.next_recording_wait() {
+                Some(rec_wait) => base_timeout.min(rec_wait),
+                None => base_timeout,
+            }
+        } else {
+            base_timeout
         };
 
         event_loop
@@ -491,6 +500,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
 
         rt.state.poll_plugin_reloads();
+        let _ = rt.state.poll_capture_completions();
 
         if rt.state.take_needs_redraw() {
             rt.needs_redraw = true;
@@ -523,6 +533,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             if should_render {
                 render_drm_frame(&mut rt);
+            }
+
+            if rt.state.capture.has_work_due() {
+                rt.state.process_gpu_captures(
+                    &mut rt.renderer,
+                    &mut rt.scene,
+                    Some(&rt.cursor_buffer),
+                );
             }
 
             // If no DRM pageflip was queued (e.g. empty damage or render error), release any

@@ -16,7 +16,7 @@ use anyhow::Context;
 use kylver_core::{Action, WindowId};
 use kylver_gpu::PanelId;
 use kylver_protocol::{
-    ipc::PanelSummary,
+    ipc::{CaptureEventPayload, PanelSummary},
     shm_ring::{FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader},
     wayland::{
         server::{
@@ -408,6 +408,27 @@ impl ShellProtocolState {
         }
     }
 
+    /// Sends `capture_command(action, args_json)` to all live shell managers.
+    pub fn send_capture_command(&mut self, action: &str, args_json: &str) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            manager.capture_command(action.to_owned(), args_json.to_owned());
+        }
+    }
+
+    /// Sends `capture_event(event_json)` to all live shell managers.
+    pub fn send_capture_event(&mut self, event: &CaptureEventPayload) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        if self.managers.is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(event) {
+            for (_, manager) in &self.managers {
+                manager.capture_event(json.clone());
+            }
+        }
+    }
+
     /// Sends updated `configure(width, height, scale_120, output_name)` events to all registered
     /// panels (e.g. after output resize).
     pub fn configure_all_panels(&self, width: u32, height: u32, scale_120: u32, output_name: &str) {
@@ -764,6 +785,9 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 json_payload,
             } => {
                 state.shell.record_shell_reply(seq, ok != 0, json_payload);
+            }
+            kylver_shell_manager_v1::Request::CaptureRequest { action, args_json } => {
+                state.execute_capture_wire_request(&action, &args_json);
             }
             kylver_shell_manager_v1::Request::Destroy => {
                 state.shell.remove_manager(resource);

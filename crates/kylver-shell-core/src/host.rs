@@ -33,9 +33,9 @@ use crate::overlay_host::{
 };
 use crate::panel_runtime::PanelRuntimeError;
 use crate::surface::{
-    BarEdge, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent,
-    OutputInfo, PanelDriver, PanelRole, ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
-    SurfacePlacement,
+    BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, DEFAULT_OUTPUT_HEIGHT,
+    DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent, OutputInfo, PanelDriver, PanelRole,
+    ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement,
 };
 use crate::wayland::{
     KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
@@ -135,6 +135,7 @@ trait HostTransport {
     fn toggle_float(&self, window_id: u64);
     fn reload_theme(&self);
     fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str);
+    fn capture_request(&self, action: &str, args_json: &str);
 }
 
 impl HostTransport for WaylandShellState {
@@ -204,6 +205,10 @@ impl HostTransport for WaylandShellState {
 
     fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str) {
         WaylandShellState::shell_reply(self, seq, ok, json_payload);
+    }
+
+    fn capture_request(&self, action: &str, args_json: &str) {
+        WaylandShellState::capture_request(self, action, args_json);
     }
 }
 
@@ -743,6 +748,13 @@ impl<T: HostTransport> HostRuntime<T> {
             }
         }
 
+        if snapshot.slices.capture != prev_slices.capture
+            && self.panels.contains_key(CAPTURE_HUD_SURFACE_ID)
+        {
+            let recording = snapshot.capture.status.recording;
+            self.set_panel_visibility(CAPTURE_HUD_SURFACE_ID, recording);
+        }
+
         let panel_ids: Vec<String> = self.panels.keys().cloned().collect();
         let floating = self.latest_snapshot.config.bar.floating;
         let popout_owner = self.effective_active_popout_owner();
@@ -798,7 +810,7 @@ impl<T: HostTransport> HostRuntime<T> {
             match event {
                 WaylandEvent::OutputChanged(change) => self.handle_output_change(change),
                 WaylandEvent::StateSnapshot(snapshot) => {
-                    self.hub.update_compositor_snapshot(snapshot);
+                    self.hub.update_compositor_snapshot(*snapshot);
                 }
                 WaylandEvent::ThemeChanged(toml_payload) => {
                     if let Err(err) = self.hub.apply_theme_toml(&toml_payload) {
@@ -825,6 +837,12 @@ impl<T: HostTransport> HostRuntime<T> {
                         panel.in_flight_seq = None;
                         panel.driver.on_gpu_reset();
                     }
+                }
+                WaylandEvent::CaptureCommand { action, args_json } => {
+                    self.handle_capture_command(&action, &args_json);
+                }
+                WaylandEvent::CaptureEvent(ev) => {
+                    self.hub.record_capture_event(ev);
                 }
                 WaylandEvent::PanelConfigure {
                     panel_id,
@@ -1235,6 +1253,18 @@ impl<T: HostTransport> HostRuntime<T> {
             ShellAction::HideTooltip => {
                 let _ = self.tooltips.dismiss(Instant::now(), false);
             }
+            ShellAction::OpenCaptureOverlay(mode) => {
+                let args_json = mode
+                    .map(|m| serde_json::json!({ "mode": m }).to_string())
+                    .unwrap_or_else(|| "{}".to_owned());
+                self.handle_capture_command("overlay", &args_json);
+            }
+            ShellAction::CloseCaptureOverlay => {
+                self.handle_capture_command("close-overlay", "{}");
+            }
+            ShellAction::CaptureRequest { action, args_json } => {
+                self.wayland.capture_request(&action, &args_json);
+            }
             ShellAction::RequestRedraw => {
                 self.refresh_visible_panels();
             }
@@ -1333,6 +1363,48 @@ impl<T: HostTransport> HostRuntime<T> {
                 ctx.active_popout_owner = owner.clone();
                 panel.driver.on_context(&ctx);
             }
+        }
+    }
+
+    fn handle_capture_command(&mut self, action: &str, args_json: &str) {
+        match action {
+            "overlay" | "show" | "open" => {
+                // Close any open bar popup/launcher so the capture overlay owns focus cleanly.
+                let _ = self
+                    .popups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dismiss();
+                self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
+                let launcher_id = self.launcher_panel_id.clone();
+                if self
+                    .panels
+                    .get(&launcher_id)
+                    .is_some_and(|p| p.driver.is_visible())
+                {
+                    self.set_panel_visibility(&launcher_id, false);
+                }
+
+                let mode = serde_json::from_str::<serde_json::Value>(args_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("mode")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "screenshot".to_owned());
+                if let Some(panel) = self.panels.get_mut(CAPTURE_OVERLAY_SURFACE_ID) {
+                    let _ = panel.driver.on_command("show", &[mode], &self.dispatcher);
+                }
+                self.set_panel_visibility(CAPTURE_OVERLAY_SURFACE_ID, true);
+            }
+            "close-overlay" | "close" | "hide" => {
+                self.set_panel_visibility(CAPTURE_OVERLAY_SURFACE_ID, false);
+                if let Some(panel) = self.panels.get_mut(CAPTURE_OVERLAY_SURFACE_ID) {
+                    let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1842,6 +1914,8 @@ mod tests {
                 .shell_replies
                 .push((seq, ok, json_payload.to_owned()));
         }
+
+        fn capture_request(&self, _action: &str, _args_json: &str) {}
     }
 
     #[derive(Default)]

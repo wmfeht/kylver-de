@@ -10,7 +10,7 @@ use std::fs::File;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 
-use kylver_protocol::ipc::CompositorSnapshot;
+use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot};
 use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
     self, Edge as ProtocolEdge, KylverShellManagerV1,
@@ -85,7 +85,7 @@ pub enum WaylandEvent {
     /// Connected `wl_output` topology changed.
     OutputChanged(OutputChangeEvent),
     /// Compositor pushed an updated [`CompositorSnapshot`].
-    StateSnapshot(CompositorSnapshot),
+    StateSnapshot(Box<CompositorSnapshot>),
     /// Compositor pushed an updated TOML theme payload.
     ThemeChanged(String),
     /// Compositor relayed a launcher control command.
@@ -113,6 +113,15 @@ pub enum WaylandEvent {
     },
     /// Compositor GPU device was reset; every panel must re-upload full `R8` glyph atlas rows.
     GpuReset,
+    /// Compositor relayed a capture UI command (such as opening/closing the capture overlay).
+    CaptureCommand {
+        /// Capture UI command name (`"overlay"`, `"close-overlay"`).
+        action: String,
+        /// JSON-encoded command options.
+        args_json: String,
+    },
+    /// Compositor emitted a capture lifecycle event (screenshot saved, recording started/stopped, error).
+    CaptureEvent(CaptureEventPayload),
     /// Compositor configured a panel's output dimensions, scale, and connector name.
     PanelConfigure {
         /// Stable panel identifier.
@@ -664,6 +673,13 @@ impl WaylandShellState {
             manager.shell_reply(seq, u32::from(ok), json_payload.to_owned());
         }
     }
+
+    /// Sends a `capture_request(action, args_json)` to the compositor.
+    pub fn capture_request(&self, action: &str, args_json: &str) {
+        if let Some(manager) = &self.manager {
+            manager.capture_request(action.to_owned(), args_json.to_owned());
+        }
+    }
 }
 
 /// Connected `kylver_shell_v1` Wayland client ready to be inserted into a `calloop` event loop.
@@ -1135,7 +1151,7 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                 match serde_json::from_str::<CompositorSnapshot>(&json_payload) {
                     Ok(snapshot) => state
                         .events
-                        .push_back(WaylandEvent::StateSnapshot(snapshot)),
+                        .push_back(WaylandEvent::StateSnapshot(Box::new(snapshot))),
                     Err(err) => {
                         tracing::warn!(error = %err, "ignoring malformed state_snapshot payload");
                     }
@@ -1170,6 +1186,19 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
             }
             kylver_shell_manager_v1::Event::GpuReset => {
                 state.events.push_back(WaylandEvent::GpuReset);
+            }
+            kylver_shell_manager_v1::Event::CaptureCommand { action, args_json } => {
+                state
+                    .events
+                    .push_back(WaylandEvent::CaptureCommand { action, args_json });
+            }
+            kylver_shell_manager_v1::Event::CaptureEvent { event_json } => {
+                match serde_json::from_str::<CaptureEventPayload>(&event_json) {
+                    Ok(ev) => state.events.push_back(WaylandEvent::CaptureEvent(ev)),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "ignoring malformed capture_event payload");
+                    }
+                }
             }
             _ => {}
         }

@@ -1,0 +1,726 @@
+--!strict
+-- kylver.capture
+-- Native Kylver screen & video capture bar widget + quick-controls popup panel.
+--
+-- Features:
+-- - Idle status bar camera icon opening the capture quick-actions & recent captures popup.
+-- - Active recording pill with urgent red tint, live PipeWire microphone peak circle
+--   (adapted from Omarchy/RuneShell's screen_recording indicator), monospace `REC MM:SS`
+--   elapsed timer (1s timer active ONLY while recording), and 1-click Stop Recording.
+-- - Popup panel with live status hero, quick actions (Open Capture Overlay, Full Screen
+--   Screenshot, Start/Stop Recording, Audio/FPS toggles), and Recent Captures list.
+
+local EXT_ID = "kylver.capture"
+local REC_GLYPH = "󰻂"
+local CAMERA_GLYPH = "󰄀"
+local TICK_TOPIC = "capture.elapsed_tick"
+
+type RecentEntry = {
+	kind: string,
+	path: string,
+	filename: string,
+	width: number,
+	height: number,
+	duration_ms: number?,
+}
+
+type CaptureState = {
+	config: { [string]: any },
+	recording: boolean,
+	encoder: string,
+	audio: string,
+	fps: number,
+	include_cursor: boolean,
+	region: { number }?,
+	output_path: string?,
+	elapsed_ms: number,
+	frames_written: number,
+	mic_level: number,
+	recent: { RecentEntry },
+	quick_audio: string,
+	quick_fps: number,
+	tick_timer_id: string?,
+	panel_open: boolean,
+	panel_open_by_monitor: { [string]: boolean },
+	destroyed: boolean,
+}
+
+local M = {}
+
+local function clamp_num(v: number, lo: number, hi: number): number
+	if v < lo then
+		return lo
+	elseif v > hi then
+		return hi
+	end
+	return v
+end
+
+local function normalize_audio(raw: any): string
+	if type(raw) ~= "string" then
+		return "none"
+	end
+	local lower = string.lower(raw)
+	if lower == "system" or lower == "mic" or lower == "both" then
+		return lower
+	end
+	return "none"
+end
+
+local function audio_label(mode: string): string
+	if mode == "system" then
+		return "System"
+	elseif mode == "mic" then
+		return "Mic"
+	elseif mode == "both" then
+		return "Sys + Mic"
+	end
+	return "No Audio"
+end
+
+local function next_audio_mode(mode: string): string
+	if mode == "none" then
+		return "system"
+	elseif mode == "system" then
+		return "mic"
+	elseif mode == "mic" then
+		return "both"
+	end
+	return "none"
+end
+
+local function format_mmss(ms: number): string
+	local total_sec = math.max(0, math.floor(ms / 1000))
+	local mins = math.floor(total_sec / 60)
+	local secs = total_sec % 60
+	return string.format("%02d:%02d", mins, secs)
+end
+
+local function normalize_recent(raw_list: any): { RecentEntry }
+	local out: { RecentEntry } = {}
+	if type(raw_list) ~= "table" then
+		return out
+	end
+	for _, item in ipairs(raw_list :: { any }) do
+		if type(item) == "table" and type(item.path) == "string" then
+			table.insert(out, {
+				kind = if type(item.kind) == "string" then item.kind else "screenshot",
+				path = item.path,
+				filename = if type(item.filename) == "string" and item.filename ~= ""
+					then item.filename
+					else item.path,
+				width = if type(item.width) == "number" then math.floor(item.width) else 0,
+				height = if type(item.height) == "number" then math.floor(item.height) else 0,
+				duration_ms = if type(item.duration_ms) == "number" then item.duration_ms else nil,
+			})
+		end
+	end
+	return out
+end
+
+local function sync_recording_timer(state: CaptureState)
+	if state.recording then
+		if state.tick_timer_id == nil then
+			local ok, tid = pcall(shell.timer.every_ms, 1000, TICK_TOPIC)
+			if ok and type(tid) == "string" then
+				state.tick_timer_id = tid
+			end
+		end
+	else
+		if state.tick_timer_id ~= nil then
+			pcall(shell.timer.cancel, state.tick_timer_id)
+			state.tick_timer_id = nil
+		end
+		state.mic_level = 0.0
+	end
+end
+
+local function apply_capture_payload(state: CaptureState, payload: any): boolean
+	if type(payload) ~= "table" then
+		return false
+	end
+	local status = if type(payload.status) == "table" then payload.status else payload
+	local was_recording = state.recording
+	state.recording = status.recording == true
+	state.encoder = if type(status.encoder) == "string" then status.encoder else ""
+	state.audio = normalize_audio(status.audio)
+	state.fps = if type(status.fps) == "number" and status.fps > 0 then math.floor(status.fps) else 60
+	state.include_cursor = status.include_cursor ~= false
+	state.output_path = if type(status.output_path) == "string" and status.output_path ~= ""
+		then status.output_path
+		else nil
+	state.elapsed_ms = if type(status.elapsed_ms) == "number" then status.elapsed_ms else 0
+	state.frames_written = if type(status.frames_written) == "number" then status.frames_written else 0
+	if type(status.region) == "table" and #status.region == 4 then
+		state.region = status.region
+	else
+		state.region = nil
+	end
+	if type(payload.recent) == "table" then
+		state.recent = normalize_recent(payload.recent)
+	end
+
+	if state.recording ~= was_recording then
+		sync_recording_timer(state)
+	end
+	return true
+end
+
+local function refresh_capture_status(state: CaptureState): boolean
+	local ok, data = pcall(shell.capture.status)
+	if ok and type(data) == "table" then
+		return apply_capture_payload(state, data)
+	end
+	return false
+end
+
+local function refresh_mic_level(state: CaptureState, payload: any?): boolean
+	if not state.recording then
+		if state.mic_level > 0.0 then
+			state.mic_level = 0.0
+			return true
+		end
+		return false
+	end
+	local raw = payload
+	if type(raw) ~= "table" then
+		local ok, snap = pcall(shell.pipewire.status)
+		if ok and type(snap) == "table" then
+			raw = snap
+		end
+	end
+	local peak_db: number? = nil
+	if type(raw) == "table" then
+		if type(raw.mic_peak) == "table" and type(raw.mic_peak.peak_db) == "number" then
+			peak_db = raw.mic_peak.peak_db
+		elseif type(raw.peak_db) == "number" then
+			peak_db = raw.peak_db
+		end
+	end
+	local next_level = 0.0
+	if peak_db ~= nil then
+		-- Normalize -45..-15 dBFS -> 0.0..1.0 (matching RuneShell's mic-level ring curve).
+		next_level = clamp_num((peak_db + 45.0) / 30.0, 0.0, 1.0)
+	end
+	if math.abs(next_level - state.mic_level) >= 0.03 then
+		state.mic_level = next_level
+		return true
+	end
+	return false
+end
+
+function M.init(ctx: InitCtx): CaptureState
+	local cfg = ctx.config or {}
+	local state: CaptureState = {
+		config = cfg,
+		recording = false,
+		encoder = "",
+		audio = "none",
+		fps = 60,
+		include_cursor = cfg.include_cursor ~= false,
+		region = nil,
+		output_path = nil,
+		elapsed_ms = 0,
+		frames_written = 0,
+		mic_level = 0.0,
+		recent = {},
+		quick_audio = normalize_audio(cfg.default_audio),
+		quick_fps = if type(cfg.default_fps) == "number" and cfg.default_fps >= 15
+			then math.floor(cfg.default_fps)
+			else 60,
+		tick_timer_id = nil,
+		panel_open = false,
+		panel_open_by_monitor = {},
+		destroyed = false,
+	}
+
+	pcall(shell.capture.on_change)
+	pcall(shell.capture.on_event)
+	pcall(shell.pipewire.on_change)
+	pcall(shell.ipc.register, EXT_ID)
+	refresh_capture_status(state)
+	sync_recording_timer(state)
+	return state
+end
+
+function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
+	if state.destroyed then
+		return nil
+	end
+
+	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+		then monitor_ctx.monitor_name
+		else "primary"
+	state.panel_open_by_monitor[mon] = monitor_ctx.panel_open == true
+	local active_on_monitor = monitor_ctx.panel_open == true
+
+	local shot_btn = ui.bar_icon_button({
+		key = "capture_shot_btn",
+		glyph = CAMERA_GLYPH,
+		slot = "icon",
+		active = active_on_monitor,
+		tooltip = "Screenshot Overlay (Print / Mod+Shift+S)\nLeft-click: select area · Right-click: Capture panel",
+		on_press = "open_overlay_screenshot",
+		on_secondary_press = ui.action("toggle_panel", { monitor = mon }),
+	})
+
+	if state.recording then
+		local timer_text = "REC " .. format_mmss(state.elapsed_ms)
+		local mic_diameter = 8.0 + state.mic_level * 10.0
+		local mic_opacity = if state.audio == "mic" or state.audio == "both"
+			then 0.28 + state.mic_level * 0.55
+			else 0.35
+
+		local indicator_dot = ui.stack({
+			key = "capture_rec_meter",
+			width = 18,
+			height = 18,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.dot({
+				key = "capture_rec_halo",
+				size = mic_diameter,
+				color = "status.danger",
+				opacity = mic_opacity,
+			}),
+			ui.text(REC_GLYPH, {
+				key = "capture_rec_glyph",
+				font_size = 12,
+				color = "status.danger",
+			}),
+		})
+
+		local rec_pill = ui.box({
+			key = "capture_rec_pill",
+			height = 24,
+			padding = { 2, 8 },
+			radius = 999,
+			bg = "status.danger.bg",
+			border_width = 1,
+			border_color = "status.danger",
+			tooltip = string.format(
+				"Recording (%s · %d FPS)\nLeft-click to stop · Right-click for Capture panel",
+				if state.encoder ~= "" then state.encoder else "H.264",
+				state.fps
+			),
+			on_press = "stop_recording",
+			on_secondary_press = ui.action("toggle_panel", { monitor = mon }),
+		}, {
+			ui.row({
+				key = "capture_rec_row",
+				align = "center",
+				gap = 5,
+			}, {
+				indicator_dot,
+				ui.text(timer_text, {
+					key = "capture_rec_timer",
+					font_size = 11,
+					font_weight = "semibold",
+					font_family = "mono",
+					color = "status.danger",
+				}),
+			}),
+		})
+
+		return ui.row({
+			key = "capture_bar_group",
+			align = "center",
+			gap = 4,
+		}, {
+			shot_btn,
+			rec_pill,
+		})
+	end
+
+	local rec_btn = ui.bar_icon_button({
+		key = "capture_rec_btn",
+		glyph = REC_GLYPH,
+		slot = "icon",
+		active = false,
+		tooltip = "Record Video (Mod+Shift+R)\nLeft-click: open Video overlay · Middle-click: quick record screen · Right-click: Capture panel",
+		on_press = "open_overlay_video",
+		on_middle_press = "toggle_record_screen",
+		on_secondary_press = ui.action("toggle_panel", { monitor = mon }),
+	})
+
+	return ui.row({
+		key = "capture_bar_group",
+		align = "center",
+		gap = 2,
+	}, {
+		shot_btn,
+		rec_btn,
+	})
+end
+
+function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
+	if state.destroyed then
+		return nil
+	end
+
+	local panel_w = if type(panel_ctx.width) == "number" and panel_ctx.width > 200
+		then panel_ctx.width
+		else 340
+	local row_w = panel_w - 28
+
+	local children: { ViewNode } = {}
+
+	-- Header
+	table.insert(
+		children,
+		ui.row({
+			key = "capture_panel_header",
+			width = row_w,
+			align = "center",
+			gap = 8,
+		}, {
+			ui.text("Screen & Video Capture", {
+				font_size = 13,
+				font_weight = "semibold",
+				color = "text.strong",
+			}),
+			ui.spacer(),
+			ui.button({
+				key = "capture_open_folder_btn",
+				label = "Folder",
+				variant = "ghost",
+				height = 24,
+				tooltip = "Open captures folder",
+				on_press = "open_folder",
+			}),
+		})
+	)
+
+	-- Active recording hero card (when recording)
+	if state.recording then
+		local dim_str = if state.region ~= nil
+			then string.format("%dx%d", state.region[3], state.region[4])
+			else "Full Screen"
+		local meta = string.format(
+			"%s · %d FPS · %s · %s",
+			dim_str,
+			state.fps,
+			audio_label(state.audio),
+			if state.encoder ~= "" then state.encoder else "H.264"
+		)
+
+		table.insert(
+			children,
+			ui.box({
+				key = "capture_active_hero",
+				width = row_w,
+				padding = 12,
+				radius = 10,
+				bg = "status.danger.bg",
+				border_width = 1,
+				border_color = "status.danger",
+			}, {
+				ui.col({ width = row_w - 24, gap = 8 }, {
+					ui.row({ width = row_w - 24, align = "center", gap = 8 }, {
+						ui.dot({ size = 8, color = "status.danger" }),
+						ui.text("Recording  " .. format_mmss(state.elapsed_ms), {
+							font_size = 13,
+							font_weight = "semibold",
+							font_family = "mono",
+							color = "status.danger",
+						}),
+					}),
+					ui.text(meta, {
+						font_size = 11,
+						color = "text.muted",
+						ellipsize = true,
+					}),
+					ui.button({
+						key = "capture_stop_btn",
+						label = "Stop Recording",
+						variant = "danger",
+						width = row_w - 24,
+						height = 32,
+						on_press = "stop_recording",
+					}),
+				}),
+			})
+		)
+	end
+
+	-- Quick Actions
+	local half_w = math.floor((row_w - 8) / 2)
+	table.insert(children, ui.separator({ width = row_w }))
+	table.insert(
+		children,
+		ui.section_header({
+			width = row_w,
+			title = "Quick Capture",
+		})
+	)
+	table.insert(
+		children,
+		ui.row({
+			key = "capture_quick_row_1",
+			width = row_w,
+			gap = 8,
+		}, {
+			ui.button({
+				key = "capture_btn_overlay",
+				label = "Select Area",
+				variant = "primary",
+				width = half_w,
+				height = 32,
+				tooltip = "Open interactive region/window capture overlay (Print)",
+				on_press = "open_overlay_screenshot",
+			}),
+			ui.button({
+				key = "capture_btn_fullscreen",
+				label = "Full Screenshot",
+				variant = "default",
+				width = half_w,
+				height = 32,
+				tooltip = "Capture the entire screen immediately and copy PNG to clipboard",
+				on_press = "screenshot_fullscreen",
+			}),
+		})
+	)
+
+	table.insert(
+		children,
+		ui.row({
+			key = "capture_quick_row_2",
+			width = row_w,
+			gap = 8,
+		}, {
+			ui.button({
+				key = "capture_btn_record_overlay",
+				label = "Record Area",
+				variant = "default",
+				width = half_w,
+				height = 30,
+				disabled = state.recording,
+				tooltip = "Open capture overlay in Video recording mode",
+				on_press = "open_overlay_video",
+			}),
+			ui.button({
+				key = "capture_btn_record_screen",
+				label = if state.recording then "Stop Rec" else "Record Screen",
+				variant = if state.recording then "danger" else "default",
+				width = half_w,
+				height = 30,
+				tooltip = "Start or stop full-screen recording (Mod+Shift+R)",
+				on_press = "toggle_record_screen",
+			}),
+		})
+	)
+
+	-- Recording options row (Audio & FPS)
+	table.insert(
+		children,
+		ui.row({
+			key = "capture_opts_row",
+			width = row_w,
+			gap = 8,
+		}, {
+			ui.button({
+				key = "capture_opt_audio",
+				label = "Audio: " .. audio_label(state.quick_audio),
+				variant = "ghost",
+				width = half_w,
+				height = 26,
+				tooltip = "Cycle recording audio source (Off / System / Mic / Sys+Mic)",
+				on_press = "cycle_quick_audio",
+			}),
+			ui.button({
+				key = "capture_opt_fps",
+				label = string.format("%d FPS", state.quick_fps),
+				variant = "ghost",
+				width = half_w,
+				height = 26,
+				tooltip = "Toggle quick-recording frame rate between 60 FPS and 30 FPS",
+				on_press = "toggle_quick_fps",
+			}),
+		})
+	)
+
+	-- Recent captures
+	table.insert(children, ui.separator({ width = row_w }))
+	table.insert(
+		children,
+		ui.section_header({
+			width = row_w,
+			title = "Recent Captures",
+			trailing = ui.text(tostring(#state.recent), {
+				font_size = 11,
+				color = "text.muted",
+			}),
+		})
+	)
+
+	if #state.recent == 0 then
+		table.insert(
+			children,
+			ui.text("No screenshots or recordings saved in this session yet.", {
+				key = "capture_recent_empty",
+				font_size = 11,
+				color = "text.muted",
+			})
+		)
+	else
+		local max_show = math.min(#state.recent, 6)
+		for i = 1, max_show do
+			local item = state.recent[i]
+			local badge = if item.kind == "recording" then "MP4" else "PNG"
+			local sub = if item.duration_ms ~= nil
+				then string.format("%dx%d · %s", item.width, item.height, format_mmss(item.duration_ms))
+				else string.format("%dx%d", item.width, item.height)
+			table.insert(
+				children,
+				ui.button({
+					key = "capture_recent_" .. tostring(i),
+					label = string.format("[%s] %s  (%s)", badge, item.filename, sub),
+					variant = "ghost",
+					width = row_w,
+					height = 28,
+					tooltip = item.path,
+					on_press = ui.action("open_recent", { path = item.path }),
+				})
+			)
+		end
+	end
+
+	return ui.col({
+		key = "capture_panel_root",
+		width = panel_w,
+		padding = 14,
+		gap = 10,
+	}, children)
+end
+
+function M.on_action(state: CaptureState, action_id: string, payload: JsonValue)
+	if state.destroyed then
+		return
+	end
+	local p: { [string]: any } = if type(payload) == "table" then payload :: { [string]: any } else {}
+
+	if action_id == "toggle_panel" then
+		state.panel_open = not state.panel_open
+		refresh_capture_status(state)
+		pcall(shell.ui.toggle_panel, EXT_ID, p.monitor)
+	elseif action_id == "open_overlay_screenshot" then
+		state.panel_open = false
+		pcall(shell.ui.close_panel, EXT_ID)
+		pcall(shell.capture.open_overlay, { mode = "screenshot" })
+	elseif action_id == "open_overlay_video" then
+		state.panel_open = false
+		pcall(shell.ui.close_panel, EXT_ID)
+		pcall(shell.capture.open_overlay, { mode = "video" })
+	elseif action_id == "screenshot_fullscreen" then
+		state.panel_open = false
+		pcall(shell.ui.close_panel, EXT_ID)
+		pcall(shell.capture.screenshot, {
+			target = { kind = "full-screen" },
+			include_cursor = false,
+			copy_to_clipboard = true,
+		})
+	elseif action_id == "stop_recording" then
+		pcall(shell.capture.record_stop)
+	elseif action_id == "toggle_record_screen" then
+		state.panel_open = false
+		pcall(shell.ui.close_panel, EXT_ID)
+		if state.recording then
+			pcall(shell.capture.record_stop)
+		else
+			pcall(shell.capture.record_start, {
+				target = { kind = "full-screen" },
+				include_cursor = state.include_cursor,
+				audio = state.quick_audio,
+				fps = state.quick_fps,
+			})
+		end
+	elseif action_id == "cycle_quick_audio" then
+		state.quick_audio = next_audio_mode(state.quick_audio)
+	elseif action_id == "toggle_quick_fps" then
+		state.quick_fps = if state.quick_fps >= 60 then 30 else 60
+	elseif action_id == "open_recent" then
+		if type(p.path) == "string" and p.path ~= "" then
+			pcall(shell.capture.open_path, { path = p.path })
+		end
+	elseif action_id == "open_folder" then
+		local first = state.recent[1]
+		if first ~= nil then
+			pcall(shell.capture.open_folder, { path = first.path })
+		else
+			pcall(shell.capture.open_folder)
+		end
+	elseif action_id == "panel_key" or action_id == "key" then
+		local key = if type(payload) == "table" then tostring(p.key or "") else tostring(payload or "")
+		if key == "Escape" then
+			state.panel_open = false
+			pcall(shell.ui.close_panel, EXT_ID)
+		end
+	end
+end
+
+function M.on_event(state: CaptureState, topic: string, payload: JsonValue): boolean
+	if state.destroyed then
+		return false
+	end
+	if topic == "capture.changed" or topic == "capture.event" then
+		if type(payload) == "table" and (payload.status ~= nil or payload.recording ~= nil) then
+			return apply_capture_payload(state, payload)
+		end
+		return refresh_capture_status(state)
+	elseif topic == TICK_TOPIC then
+		if state.recording then
+			state.elapsed_ms = state.elapsed_ms + 1000
+			return true
+		end
+		sync_recording_timer(state)
+		return false
+	elseif topic == "pipewire.changed" then
+		return refresh_mic_level(state, payload)
+	end
+	return false
+end
+
+function M.on_ipc(state: CaptureState, action: string, _args: { JsonValue }): JsonValue
+	if state.destroyed then
+		return { ok = false, error = "extension destroyed" }
+	end
+	if action == "toggle" then
+		state.panel_open = not state.panel_open
+		refresh_capture_status(state)
+		pcall(shell.ui.toggle_panel, EXT_ID)
+		return { ok = true, open = state.panel_open }
+	elseif action == "overlay" then
+		pcall(shell.capture.open_overlay, { mode = "screenshot" })
+		return { ok = true }
+	elseif action == "status" then
+		return {
+			recording = state.recording,
+			elapsed_ms = state.elapsed_ms,
+			fps = state.fps,
+			audio = state.audio,
+			encoder = state.encoder,
+			recent_count = #state.recent,
+		}
+	end
+	return { ok = false, error = "unknown action: " .. tostring(action) }
+end
+
+function M.on_config_changed(state: CaptureState, new_config: JsonObject)
+	state.config = new_config or {}
+	state.quick_audio = normalize_audio(state.config.default_audio)
+	state.include_cursor = state.config.include_cursor ~= false
+	if type(state.config.default_fps) == "number" and state.config.default_fps >= 15 then
+		state.quick_fps = math.floor(state.config.default_fps)
+	end
+end
+
+function M.destroy(state: CaptureState)
+	state.destroyed = true
+	if state.tick_timer_id ~= nil then
+		pcall(shell.timer.cancel, state.tick_timer_id)
+		state.tick_timer_id = nil
+	end
+end
+
+return M

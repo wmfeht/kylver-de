@@ -3,6 +3,7 @@
 //! server (`kylver-protocol`), and the single-pass Vulkan/`wgpu` pipeline (`kylver-gpu`).
 
 pub mod backend;
+pub mod capture;
 pub mod dbus;
 pub mod focus;
 pub mod ipc;

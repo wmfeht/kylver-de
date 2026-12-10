@@ -47,11 +47,12 @@ pub const BAR_HEIGHT: f32 = 30.0;
 pub const DEFAULT_MIN_WORKSPACES: u32 = 5;
 
 /// Reactive [`ServiceSlice`] domains subscribed to by [`StatusBar`] and [`StatusBarState`].
-pub const STATUS_BAR_SLICES: [ServiceSlice; 4] = [
+pub const STATUS_BAR_SLICES: [ServiceSlice; 5] = [
     ServiceSlice::Compositor,
     ServiceSlice::Clock,
     ServiceSlice::Theme,
     ServiceSlice::Config,
+    ServiceSlice::Capture,
 ];
 
 /// Extension hook producing additional right-zone system indicator elements (e.g. Slice 2 audio,
@@ -998,6 +999,13 @@ fn render_status_bar<S: StatusBarActionSink>(
     }
     if let Some(hook) = params.right_indicators {
         right.extend(hook(ctx, look, params.edge, params.metrics));
+    } else {
+        right.push(fallback_capture_controls::<S>(
+            ctx,
+            look,
+            params.edge,
+            params.metrics,
+        ));
     }
 
     let zones = FiveZoneSlots {
@@ -1476,6 +1484,110 @@ fn window_count_pill<S: StatusBarActionSink>(
     }
 }
 
+fn fallback_capture_controls<S: StatusBarActionSink>(
+    ctx: &SurfaceContext,
+    look: &KylverLook,
+    edge: BarEdge,
+    metrics: BarMetrics,
+) -> El {
+    let kit = &look.kit;
+    let status = &ctx.snapshot.capture.status;
+    let btn_h = (metrics.size_horizontal - 4.0).max(20.0);
+    let icon_sz = 13.0 * metrics.font_scale;
+
+    let shot_btn = el()
+        .key("bar-capture-screenshot")
+        .role("button")
+        .label("Open screenshot capture overlay")
+        .size(btn_h, btn_h)
+        .items_center()
+        .justify_center()
+        .radius(metrics.corner_radius)
+        .hover_fill(kit.alpha(look.text_strong, 0.10))
+        .press_fill(kit.alpha(look.text_strong, 0.20))
+        .cursor(Cursor::Pointer)
+        .instant_changes()
+        .on_press(|sink: &mut S| {
+            sink.emit_action(ShellAction::OpenCaptureOverlay(Some(
+                "screenshot".to_owned(),
+            )));
+        })
+        .child(icon_el(IconName::Camera, icon_sz, look.text_base));
+
+    let rec_el = if status.recording {
+        let secs = status.elapsed_ms / 1000;
+        let label = format!("REC {:02}:{:02}", secs / 60, secs % 60);
+        row()
+            .key("bar-capture-recording")
+            .role("button")
+            .label("Stop screen recording")
+            .h(btn_h)
+            .px(7.0 * metrics.font_scale)
+            .gap(4.0 * metrics.font_scale)
+            .items_center()
+            .radius(999.0)
+            .fill(kit.alpha(look.border_danger, 0.20))
+            .border(1.0, look.border_danger)
+            .hover_fill(kit.alpha(look.border_danger, 0.30))
+            .cursor(Cursor::Pointer)
+            .instant_changes()
+            .on_press(|sink: &mut S| {
+                if let Ok(args_json) =
+                    serde_json::to_string(&kylver_protocol::ipc::CaptureAction::RecordStop)
+                {
+                    sink.emit_action(ShellAction::CaptureRequest {
+                        action: "record-stop".to_owned(),
+                        args_json,
+                    });
+                }
+            })
+            .child(icon_el(
+                IconName::Square,
+                10.0 * metrics.font_scale,
+                look.border_danger,
+            ))
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.0 * metrics.font_scale, 600.0).family(Family::Mono))
+                    .color(look.border_danger),
+            )
+    } else {
+        el().key("bar-capture-record")
+            .role("button")
+            .label("Open video recording capture overlay")
+            .size(btn_h, btn_h)
+            .items_center()
+            .justify_center()
+            .radius(metrics.corner_radius)
+            .hover_fill(kit.alpha(look.text_strong, 0.10))
+            .press_fill(kit.alpha(look.text_strong, 0.20))
+            .cursor(Cursor::Pointer)
+            .instant_changes()
+            .on_press(|sink: &mut S| {
+                sink.emit_action(ShellAction::OpenCaptureOverlay(Some("video".to_owned())));
+            })
+            .child(icon_el(IconName::Video, icon_sz, look.text_base))
+    };
+
+    if edge.is_horizontal() {
+        row()
+            .key("bar-capture-controls")
+            .gap(2.0)
+            .items_center()
+            .instant_changes()
+            .child(shot_btn)
+            .child(rec_el)
+    } else {
+        col()
+            .key("bar-capture-controls")
+            .gap(2.0)
+            .items_center()
+            .instant_changes()
+            .child(shot_btn)
+            .child(rec_el)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -1544,6 +1656,7 @@ mod tests {
                     focused: true,
                     floating,
                     fullscreen: false,
+                    geometry: [12, 42, 700, 846],
                 },
                 WindowSummary {
                     id: 78,
@@ -1553,6 +1666,7 @@ mod tests {
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    geometry: [724, 42, 704, 846],
                 },
             ],
             outputs: vec![OutputSummary {
@@ -1564,6 +1678,7 @@ mod tests {
                 focused: true,
             }],
             panels: Vec::new(),
+            capture: Default::default(),
         });
         let mut snap = hub.snapshot();
         snap.config.bar.background = background;

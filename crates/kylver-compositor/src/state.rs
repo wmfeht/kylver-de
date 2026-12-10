@@ -12,9 +12,12 @@ use kylver_core::{
 use kylver_gpu::PanelId;
 use kylver_luau::{LayoutPluginRegistry, PluginWatcher, WorkflowContext, WorkflowRegistry};
 use kylver_protocol::{
-    ipc::{CompositorSnapshot, OutputSummary, WindowSummary, WorkspaceSnapshot},
+    ipc::{
+        CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
+        CompositorSnapshot, OutputSummary, WindowSummary, WorkspaceSnapshot,
+    },
     wayland::server::kylver_shell_manager_v1::{
-        KeyboardInteractivity, KylverShellManagerV1, PanelLayer,
+        KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
     },
 };
 use kylver_tokens::{ThemeOverride, ThemeSnapshot, ThemeStore, preset_by_name};
@@ -52,6 +55,7 @@ use smithay::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::xdg_toplevel,
         },
+        wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
         wayland_server::{
             Client, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
@@ -110,6 +114,8 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
+    backend::render::SceneRenderState,
+    capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
     shell_protocol::{ShellProtocolState, panel_layer_rank},
     xwayland::ManagedWindow,
@@ -178,6 +184,10 @@ pub struct KylverState {
     pub theme_store: ThemeStore,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
+    /// Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` state.
+    pub capture: CaptureManager,
+    /// Whether this compositor instance is running in `--backend headless` (no GLES context).
+    pub headless_mode: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
     pub state_revision: u64,
     /// Default top strut inset used when no out-of-process `kylver-shell` panels are mounted.
@@ -324,9 +334,12 @@ impl KylverState {
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
             display_handle.create_global::<Self, KylverShellManagerV1, ()>(1, ());
+        let _screencopy_global =
+            display_handle.create_global::<Self, ZwlrScreencopyManagerV1, ()>(3, ());
         let popups = PopupManager::default();
         let theme_store = ThemeStore::load_default();
         let shell = ShellProtocolState::new();
+        let capture = CaptureManager::new();
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
         let keyboard = seat
@@ -381,6 +394,8 @@ impl KylverState {
             plugin_watcher,
             theme_store,
             shell,
+            capture,
+            headless_mode: false,
             state_revision: 1,
             default_top_inset: 0,
             last_output_refresh_mhz: 60_000,
@@ -516,6 +531,7 @@ impl KylverState {
             windows: self.window_summaries(),
             outputs,
             panels: self.shell.panel_summaries(),
+            capture: self.capture.status_snapshot(),
         }
     }
 
@@ -533,6 +549,13 @@ impl KylverState {
                     .get(&id)
                     .map(managed_window_metadata)
                     .unwrap_or_default();
+                let pose = self.visual_pose(id).unwrap_or(win_state.desired_pose);
+                let geometry = [
+                    pose.rect.x.round() as i32,
+                    pose.rect.y.round() as i32,
+                    (pose.rect.width.round() as i32).max(0),
+                    (pose.rect.height.round() as i32).max(0),
+                ];
                 Some(WindowSummary {
                     id: id.0,
                     app_id,
@@ -541,6 +564,7 @@ impl KylverState {
                     focused: focused == Some(id),
                     floating: win_state.floating,
                     fullscreen: win_state.fullscreen,
+                    geometry,
                 })
             })
             .collect()
@@ -762,6 +786,9 @@ impl KylverState {
         let has_fullscreen = self.core.has_active_fullscreen();
 
         for panel in self.shell.visible_panels_front_to_back() {
+            if panel.role == PanelRole::Hud {
+                continue;
+            }
             let rank = panel_layer_rank(panel.layer);
             if rank < min_rank || rank > max_rank {
                 continue;
@@ -1012,7 +1039,124 @@ impl KylverState {
                     debug!("ignoring ToggleLauncher effect while kylver-shell is not connected");
                 }
             }
+            Effect::OpenCaptureOverlay { mode } => {
+                let parsed = match mode.as_deref() {
+                    Some("video") => CaptureOverlayMode::Video,
+                    _ => CaptureOverlayMode::Screenshot,
+                };
+                let _ = self.execute_capture_action(CaptureAction::Overlay { mode: Some(parsed) });
+            }
+            Effect::ToggleScreenRecording => {
+                let _ = self.execute_capture_action(CaptureAction::RecordToggle {
+                    target: CaptureTarget::FullScreen,
+                    include_cursor: true,
+                    audio: CaptureAudioMode::None,
+                    fps: 60,
+                });
+            }
         }
+    }
+
+    /// Executes a [`CaptureAction`] through [`Self::capture`], emitting any `capture_command` /
+    /// `capture_event` updates and pushing a fresh [`CompositorSnapshot`] to `kylver-shell`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if the capture request is invalid or fails.
+    pub fn execute_capture_action(&mut self, action: CaptureAction) -> Result<String, String> {
+        let output_size = self.core.output_size();
+        let windows = self.window_summaries();
+        let socket = self.socket_name.clone();
+        let headless = self.headless_mode;
+        match self
+            .capture
+            .handle_action(action, output_size, &windows, &socket, headless)
+        {
+            Ok(CaptureActionOutcome::OpenOverlay { mode }) => {
+                if self.shell.is_connected() {
+                    let args_json = serde_json::json!({ "mode": mode.as_str() }).to_string();
+                    self.shell.send_capture_command("overlay", &args_json);
+                    Ok(format!("Capture overlay opened ({})", mode.as_str()))
+                } else {
+                    Err("kylver-shell is not connected".to_owned())
+                }
+            }
+            Ok(CaptureActionOutcome::Ok { message, event }) => {
+                if let Some(ev) = event {
+                    self.shell.send_capture_event(&ev);
+                }
+                self.push_shell_state_snapshot();
+                self.needs_redraw = true;
+                Ok(message)
+            }
+            Err(err) => {
+                self.shell.send_capture_event(&CaptureEventPayload::Error {
+                    message: err.clone(),
+                });
+                Err(err)
+            }
+        }
+    }
+
+    /// Decodes and executes a `kylver_shell_manager_v1.capture_request(action, args_json)` wire
+    /// message from `kylver-shell`.
+    pub fn execute_capture_wire_request(&mut self, action: &str, args_json: &str) {
+        let parsed = if let Ok(act) = serde_json::from_str::<CaptureAction>(args_json) {
+            Ok(act)
+        } else {
+            let args_val = serde_json::from_str::<serde_json::Value>(args_json)
+                .unwrap_or(serde_json::Value::Null);
+            let mut obj = match args_val {
+                serde_json::Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            obj.entry("op".to_owned())
+                .or_insert_with(|| serde_json::Value::String(action.to_owned()));
+            serde_json::from_value::<CaptureAction>(serde_json::Value::Object(obj))
+                .map_err(|err| format!("invalid capture_request({action}): {err}"))
+        };
+
+        match parsed {
+            Ok(capture_action) => {
+                if let Err(err) = self.execute_capture_action(capture_action) {
+                    warn!(action = %action, error = %err, "shell capture_request failed");
+                }
+            }
+            Err(err) => {
+                warn!(action = %action, error = %err, "failed to parse shell capture_request");
+                self.shell
+                    .send_capture_event(&CaptureEventPayload::Error { message: err });
+            }
+        }
+    }
+
+    /// Drains completed async screenshot/recording events, emits `capture_event`, and refreshes
+    /// the compositor state snapshot if anything changed.
+    pub fn poll_capture_completions(&mut self) -> bool {
+        let events = self.capture.poll_completions();
+        if events.is_empty() {
+            return false;
+        }
+        for ev in &events {
+            self.shell.send_capture_event(ev);
+        }
+        self.push_shell_state_snapshot();
+        true
+    }
+
+    /// Runs any pending GPU captures (screenshots, `zwlr_screencopy`, or due recording frames)
+    /// without borrow conflicts against `KylverState`.
+    pub fn process_gpu_captures(
+        &mut self,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        scene: &mut SceneRenderState,
+        cursor_buffer: Option<&smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
+    ) {
+        if !self.capture.has_work_due() {
+            return;
+        }
+        let mut capture = std::mem::take(&mut self.capture);
+        capture.process_gpu_captures(renderer, self, scene, cursor_buffer);
+        self.capture = capture;
     }
 
     /// Updates output geometry and runs [`Action::OutputResized`].

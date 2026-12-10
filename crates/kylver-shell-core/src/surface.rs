@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 use crate::overlay_host::LogicalRect;
 use crate::panel_runtime::PanelRuntimeError;
 
+/// Canonical `panel_id` used for the interactive full-screen capture selection overlay.
+pub const CAPTURE_OVERLAY_SURFACE_ID: &str = "capture-overlay";
+/// Canonical `panel_id` used for the click-through active-recording border HUD.
+pub const CAPTURE_HUD_SURFACE_ID: &str = "capture-hud";
+
 /// Default logical output width used before the first `wl_output` / `configure` event arrives.
 pub const DEFAULT_OUTPUT_WIDTH: f32 = 1440.0;
 /// Default logical output height used before the first `wl_output` / `configure` event arrives.
@@ -463,6 +468,40 @@ impl SurfaceSpec {
         }
     }
 
+    /// Builds a fullscreen interactive screen/video capture overlay specification (hidden on start,
+    /// `Overlay` layer, `Exclusive` keyboard grab while visible).
+    #[must_use]
+    pub fn capture_overlay() -> Self {
+        Self {
+            panel_id: CAPTURE_OVERLAY_SURFACE_ID.to_owned(),
+            role: PanelRole::Modal,
+            layer: SurfaceLayer::Overlay,
+            placement: SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::Exclusive,
+            initially_visible: false,
+            glass_blur_px: 0,
+            glass_opacity_u8: u8::MAX,
+        }
+    }
+
+    /// Builds a click-through fullscreen recording border HUD specification (hidden when idle,
+    /// `PanelRole::Hud`, `Overlay` layer, zero keyboard focus).
+    #[must_use]
+    pub fn capture_hud() -> Self {
+        Self {
+            panel_id: CAPTURE_HUD_SURFACE_ID.to_owned(),
+            role: PanelRole::Hud,
+            layer: SurfaceLayer::Overlay,
+            placement: SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::None,
+            initially_visible: false,
+            glass_blur_px: 0,
+            glass_opacity_u8: u8::MAX,
+        }
+    }
+
     /// Builds a fixed-rectangle panel specification.
     #[must_use]
     pub fn rect(
@@ -651,6 +690,17 @@ pub enum ShellAction {
     },
     /// Hide any active shell tooltip.
     HideTooltip,
+    /// Open the interactive Rune capture overlay (`mode`: `"screenshot"` or `"video"`).
+    OpenCaptureOverlay(Option<String>),
+    /// Close/hide the interactive Rune capture overlay.
+    CloseCaptureOverlay,
+    /// Send a `kylver_shell_manager_v1.capture_request` to the compositor.
+    CaptureRequest {
+        /// Capture action tag (e.g. `"screenshot"`, `"record-start"`, `"record-stop"`).
+        action: String,
+        /// JSON-encoded [`kylver_protocol::ipc::CaptureAction`] payload.
+        args_json: String,
+    },
     /// Request an immediate redraw of mounted visible surfaces (e.g. after Luau state or timer updates).
     RequestRedraw,
     /// Gracefully shut down the `kylver-shell` daemon.

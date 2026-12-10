@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
-    BarAction, ControlRequest, LauncherAction, ThemeCommand, default_socket_path,
+    BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
+    LauncherAction, ThemeCommand, default_socket_path,
 };
 use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
 
@@ -114,6 +115,13 @@ pub enum Command {
         command: ShellSubcommand,
     },
 
+    /// Capture screenshots, record hardware-accelerated videos, or open the capture overlay.
+    Capture {
+        /// Capture action to run.
+        #[command(subcommand)]
+        command: CaptureSubcommand,
+    },
+
     /// Ask the compositor session to shut down cleanly.
     Quit,
 }
@@ -132,6 +140,7 @@ impl Command {
             Self::Bar { command } => command.to_request(),
             Self::Theme { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
+            Self::Capture { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
         }
     }
@@ -418,6 +427,317 @@ impl ShellSubcommand {
                 args: args.clone(),
             },
             Self::Reload => ControlRequest::ShellReload,
+        }
+    }
+}
+
+/// Overlay initial mode argument for `kylverctl capture overlay --mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliOverlayMode {
+    /// Screenshot capture mode.
+    Screenshot,
+    /// Video recording mode.
+    Video,
+}
+
+impl From<CliOverlayMode> for CaptureOverlayMode {
+    fn from(value: CliOverlayMode) -> Self {
+        match value {
+            CliOverlayMode::Screenshot => Self::Screenshot,
+            CliOverlayMode::Video => Self::Video,
+        }
+    }
+}
+
+/// Audio source argument for `kylverctl capture record`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliAudioMode {
+    /// No audio track.
+    None,
+    /// Desktop/system audio monitor.
+    System,
+    /// Microphone input.
+    Mic,
+    /// Both system audio and microphone mixed together.
+    Both,
+}
+
+impl From<CliAudioMode> for CaptureAudioMode {
+    fn from(value: CliAudioMode) -> Self {
+        match value {
+            CliAudioMode::None => Self::None,
+            CliAudioMode::System => Self::System,
+            CliAudioMode::Mic => Self::Mic,
+            CliAudioMode::Both => Self::Both,
+        }
+    }
+}
+
+/// Parsed logical capture region (`X,Y,WxH` or `X,Y WxH`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedRegion {
+    /// Left X offset in logical pixels.
+    pub x: i32,
+    /// Top Y offset in logical pixels.
+    pub y: i32,
+    /// Width in logical pixels.
+    pub width: u32,
+    /// Height in logical pixels.
+    pub height: u32,
+}
+
+/// Parses a region specification in `X,Y,WxH` or `X,Y WxH` format (compatible with `slurp` output).
+///
+/// # Errors
+/// Returns a human-readable error if the syntax is invalid or width/height is zero.
+pub fn parse_capture_region(raw: &str) -> Result<ParsedRegion, String> {
+    let trimmed = raw.trim();
+    let (xy_part, wh_part) = if let Some((a, b)) = trimmed.split_once(' ') {
+        (a.trim(), b.trim())
+    } else if let Some((x_s, rest)) = trimmed.split_once(',') {
+        let Some((y_s, wh_s)) = rest.split_once(',') else {
+            return Err(format!(
+                "invalid region `{raw}`: expected `X,Y,WxH` or `X,Y WxH`"
+            ));
+        };
+        let x: i32 = x_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid region X coordinate in `{raw}`"))?;
+        let y: i32 = y_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid region Y coordinate in `{raw}`"))?;
+        let (w, h) = parse_wh(wh_s.trim(), raw)?;
+        return Ok(ParsedRegion {
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+    } else {
+        return Err(format!(
+            "invalid region `{raw}`: expected `X,Y,WxH` or `X,Y WxH`"
+        ));
+    };
+
+    let Some((x_s, y_s)) = xy_part.split_once(',') else {
+        return Err(format!(
+            "invalid region `{raw}`: expected `X,Y,WxH` or `X,Y WxH`"
+        ));
+    };
+    let x: i32 = x_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid region X coordinate in `{raw}`"))?;
+    let y: i32 = y_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid region Y coordinate in `{raw}`"))?;
+    let (width, height) = parse_wh(wh_part, raw)?;
+    Ok(ParsedRegion {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+fn parse_wh(part: &str, raw: &str) -> Result<(u32, u32), String> {
+    let Some((w_s, h_s)) = part.split_once('x').or_else(|| part.split_once('X')) else {
+        return Err(format!("invalid region size `{part}` in `{raw}`"));
+    };
+    let w: u32 = w_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid region width in `{raw}`"))?;
+    let h: u32 = h_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid region height in `{raw}`"))?;
+    if w == 0 || h == 0 {
+        return Err(format!(
+            "region width and height must be positive in `{raw}`"
+        ));
+    }
+    Ok((w, h))
+}
+
+fn resolve_cli_capture_target(region: Option<ParsedRegion>, window: Option<u64>) -> CaptureTarget {
+    if let Some(r) = region {
+        CaptureTarget::Region {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    } else if let Some(id) = window {
+        CaptureTarget::Window { id }
+    } else {
+        CaptureTarget::FullScreen
+    }
+}
+
+/// Subcommands under `kylverctl capture`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum CaptureSubcommand {
+    /// Open the interactive Rune capture selection overlay on `kylver-shell`.
+    Overlay {
+        /// Initial capture mode (`screenshot` or `video`).
+        #[arg(long, value_enum)]
+        mode: Option<CliOverlayMode>,
+    },
+
+    /// Capture a PNG screenshot natively from the compositor.
+    Screenshot {
+        /// Capture a logical rectangle (`X,Y,WxH` or `slurp`-style `X,Y WxH`).
+        #[arg(long, value_name = "GEOMETRY", value_parser = parse_capture_region, conflicts_with = "window")]
+        region: Option<ParsedRegion>,
+
+        /// Capture a specific managed window by compositor window ID.
+        #[arg(long, value_name = "ID", conflicts_with = "region")]
+        window: Option<u64>,
+
+        /// Include the pointer cursor in the captured screenshot.
+        #[arg(long, default_value_t = false)]
+        cursor: bool,
+
+        /// Skip copying the saved PNG to the Wayland clipboard via `wl-copy`.
+        #[arg(long, default_value_t = false)]
+        no_clipboard: bool,
+
+        /// Explicit output PNG file path.
+        #[arg(long, short = 'o', value_name = "PATH", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
+
+    /// Start, stop, or toggle hardware-accelerated compositor screen recording.
+    Record {
+        /// Recording subcommand.
+        #[command(subcommand)]
+        command: RecordSubcommand,
+    },
+
+    /// Query live capture and screen recording status.
+    Status,
+}
+
+impl CaptureSubcommand {
+    /// Converts this capture subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let action = match self {
+            Self::Overlay { mode } => CaptureAction::Overlay {
+                mode: mode.map(Into::into),
+            },
+            Self::Screenshot {
+                region,
+                window,
+                cursor,
+                no_clipboard,
+                output,
+            } => CaptureAction::Screenshot {
+                target: resolve_cli_capture_target(*region, *window),
+                include_cursor: *cursor,
+                copy_to_clipboard: !*no_clipboard,
+                save_path: output.clone(),
+            },
+            Self::Record { command } => command.to_action(),
+            Self::Status => CaptureAction::Status,
+        };
+        ControlRequest::Capture { action }
+    }
+}
+
+/// Subcommands under `kylverctl capture record`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum RecordSubcommand {
+    /// Start recording the screen, a region, or a specific window to MP4.
+    Start {
+        /// Record a logical rectangle (`X,Y,WxH` or `X,Y WxH`).
+        #[arg(long, value_name = "GEOMETRY", value_parser = parse_capture_region, conflicts_with = "window")]
+        region: Option<ParsedRegion>,
+
+        /// Record a specific managed window by compositor window ID.
+        #[arg(long, value_name = "ID", conflicts_with = "region")]
+        window: Option<u64>,
+
+        /// Omit the pointer cursor from the recorded video.
+        #[arg(long, default_value_t = false)]
+        no_cursor: bool,
+
+        /// Audio source to include (`none`, `system`, `mic`, `both`).
+        #[arg(long, value_enum, default_value_t = CliAudioMode::None)]
+        audio: CliAudioMode,
+
+        /// Target frame rate (`10..=120`).
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(10..=120))]
+        fps: u32,
+
+        /// Explicit output MP4 file path.
+        #[arg(long, short = 'o', value_name = "PATH", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
+
+    /// Stop the active screen recording and finalize the MP4 container.
+    Stop,
+
+    /// Stop recording if active, otherwise start recording with the given options.
+    Toggle {
+        /// Record a logical rectangle (`X,Y,WxH` or `X,Y WxH`).
+        #[arg(long, value_name = "GEOMETRY", value_parser = parse_capture_region, conflicts_with = "window")]
+        region: Option<ParsedRegion>,
+
+        /// Record a specific managed window by compositor window ID.
+        #[arg(long, value_name = "ID", conflicts_with = "region")]
+        window: Option<u64>,
+
+        /// Omit the pointer cursor from the recorded video.
+        #[arg(long, default_value_t = false)]
+        no_cursor: bool,
+
+        /// Audio source to include (`none`, `system`, `mic`, `both`).
+        #[arg(long, value_enum, default_value_t = CliAudioMode::None)]
+        audio: CliAudioMode,
+
+        /// Target frame rate (`10..=120`).
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(10..=120))]
+        fps: u32,
+    },
+}
+
+impl RecordSubcommand {
+    /// Converts this record subcommand into a [`CaptureAction`].
+    #[must_use]
+    pub fn to_action(&self) -> CaptureAction {
+        match self {
+            Self::Start {
+                region,
+                window,
+                no_cursor,
+                audio,
+                fps,
+                output,
+            } => CaptureAction::RecordStart {
+                target: resolve_cli_capture_target(*region, *window),
+                include_cursor: !*no_cursor,
+                audio: (*audio).into(),
+                fps: *fps,
+                save_path: output.clone(),
+            },
+            Self::Stop => CaptureAction::RecordStop,
+            Self::Toggle {
+                region,
+                window,
+                no_cursor,
+                audio,
+                fps,
+            } => CaptureAction::RecordToggle {
+                target: resolve_cli_capture_target(*region, *window),
+                include_cursor: !*no_cursor,
+                audio: (*audio).into(),
+                fps: *fps,
+            },
         }
     }
 }
@@ -815,6 +1135,79 @@ mod tests {
                 .expect("shell reload")
                 .to_request(),
             ControlRequest::ShellReload
+        );
+    }
+
+    #[test]
+    fn parses_capture_subcommands_and_region_formats() {
+        assert_eq!(
+            parse(&["capture", "overlay", "--mode", "video"])
+                .expect("capture overlay")
+                .to_request(),
+            ControlRequest::Capture {
+                action: CaptureAction::Overlay {
+                    mode: Some(CaptureOverlayMode::Video),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "capture",
+                "screenshot",
+                "--region",
+                "100,50 640x480",
+                "--cursor",
+                "--no-clipboard",
+                "-o",
+                "/tmp/out.png",
+            ])
+            .expect("capture screenshot region")
+            .to_request(),
+            ControlRequest::Capture {
+                action: CaptureAction::Screenshot {
+                    target: CaptureTarget::Region {
+                        x: 100,
+                        y: 50,
+                        width: 640,
+                        height: 480,
+                    },
+                    include_cursor: true,
+                    copy_to_clipboard: false,
+                    save_path: Some("/tmp/out.png".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "capture", "record", "start", "--window", "42", "--audio", "both", "--fps", "30",
+            ])
+            .expect("capture record start")
+            .to_request(),
+            ControlRequest::Capture {
+                action: CaptureAction::RecordStart {
+                    target: CaptureTarget::Window { id: 42 },
+                    include_cursor: true,
+                    audio: CaptureAudioMode::Both,
+                    fps: 30,
+                    save_path: None,
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["capture", "record", "stop"])
+                .expect("capture record stop")
+                .to_request(),
+            ControlRequest::Capture {
+                action: CaptureAction::RecordStop,
+            }
+        );
+        assert_eq!(
+            parse(&["capture", "status"])
+                .expect("capture status")
+                .to_request(),
+            ControlRequest::Capture {
+                action: CaptureAction::Status,
+            }
         );
     }
 

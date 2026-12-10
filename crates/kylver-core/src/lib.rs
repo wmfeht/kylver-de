@@ -754,6 +754,7 @@ fn canonicalize_key_name(raw: &str) -> String {
         "esc" | "escape" => "escape".to_owned(),
         "space" | "spacebar" => "space".to_owned(),
         "iso_left_tab" | "tab" => "tab".to_owned(),
+        "print" | "printscreen" | "prtsc" | "sys_req" => "print".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -852,6 +853,13 @@ pub enum Action {
     Relayout,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Open the interactive Rune screen/video capture overlay (`Print` / `Mod+Shift+S`).
+    OpenCaptureOverlay {
+        /// Optional initial mode (`"screenshot"` or `"video"`).
+        mode: Option<String>,
+    },
+    /// Start or stop native compositor screen recording (`Mod+Shift+R`).
+    ToggleScreenRecording,
     /// Enter or leave fullscreen mode for a managed window (`xdg_toplevel::set_fullscreen`).
     SetFullscreen {
         /// Target window ID.
@@ -915,6 +923,13 @@ pub enum Effect {
     QuitCompositor,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Open the interactive Rune screen/video capture overlay (`Print` / `Mod+Shift+S`).
+    OpenCaptureOverlay {
+        /// Optional initial mode (`"screenshot"` or `"video"`).
+        mode: Option<String>,
+    },
+    /// Start or stop native compositor screen recording (`Mod+Shift+R`).
+    ToggleScreenRecording,
 }
 
 /// Pure Elm-style reducer using the built-in [`MasterFallbackLayout`].
@@ -1319,6 +1334,12 @@ pub fn reduce_with_layout(
         }
         Action::ToggleLauncher => {
             effects.push(Effect::ToggleLauncher);
+        }
+        Action::OpenCaptureOverlay { mode } => {
+            effects.push(Effect::OpenCaptureOverlay { mode });
+        }
+        Action::ToggleScreenRecording => {
+            effects.push(Effect::ToggleScreenRecording);
         }
         Action::SetFullscreen { id, fullscreen } => {
             if let Some(win) = state.windows.get_mut(&id)

@@ -146,6 +146,9 @@ pub enum ExtensionCapability {
     /// Issue shell UI commands (open/close panels, popups, modals, overlays, tooltips).
     #[serde(rename = "ui", alias = "Ui")]
     Ui,
+    /// Invoke and monitor native compositor screen/video capture.
+    #[serde(rename = "capture", alias = "Capture")]
+    Capture,
 }
 
 impl ExtensionCapability {
@@ -177,6 +180,7 @@ impl ExtensionCapability {
             Self::Ipc => "ipc",
             Self::Timer => "timer",
             Self::Ui => "ui",
+            Self::Capture => "capture",
         }
     }
 }

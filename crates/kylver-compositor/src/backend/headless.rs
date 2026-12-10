@@ -325,7 +325,7 @@ fn run_loop(
             let display_handle = display.handle();
 
             let (socket, socket_name, socket_path) = bind_socket(config.socket_name.as_deref())?;
-            let state = KylverState::new(
+            let mut state = KylverState::new(
                 display_handle,
                 socket_name.clone(),
                 config.initial_size,
@@ -334,6 +334,7 @@ fn run_loop(
                 config.workflows_dir.as_deref(),
                 config.active_layout.as_deref(),
             )?;
+            state.headless_mode = true;
 
             let control_socket_target = if let Some(explicit) = config.control_socket.as_deref() {
                 Some(explicit.to_path_buf())
@@ -537,6 +538,8 @@ fn run_loop(
             .dispatch_clients(&mut data.state)
             .context("Wayland client dispatch failed")?;
         data.state.ack_headless_shell_frames();
+        data.state.capture.process_headless_captures();
+        let _ = data.state.poll_capture_completions();
         if let Some(ref mut srv) = data.ipc {
             let _ = srv.poll(&mut data.state);
         }

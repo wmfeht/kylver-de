@@ -139,6 +139,12 @@ mod tests {
                 let _ = (seq, target, action, args_json);
             }
             ManagerEvent::GpuReset => {}
+            ManagerEvent::CaptureCommand { action, args_json } => {
+                let _ = (action, args_json);
+            }
+            ManagerEvent::CaptureEvent { event_json } => {
+                let _ = event_json;
+            }
         };
 
         let _assert_panel_events = |ev: PanelEvent| match ev {
@@ -214,6 +220,9 @@ mod tests {
                 json_payload,
             } => {
                 let _ = (seq, ok, json_payload);
+            }
+            ManagerRequest::CaptureRequest { action, args_json } => {
+                let _ = (action, args_json);
             }
             ManagerRequest::Destroy => {}
         };
