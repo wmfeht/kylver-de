@@ -166,6 +166,9 @@ pub fn build_workspace_slots(
             continue;
         }
         let is_active = ws.active || ws.id == active_id;
+        if ws.id > floor && !is_active && ws.window_count == 0 && !ws.urgent {
+            continue;
+        }
         slots.insert(
             ws.id,
             WorkspacePillItem {
@@ -274,6 +277,7 @@ pub struct StatusBarState {
     last_theme_revision: u64,
     edge_override: Option<BarEdge>,
     background_override: Option<BarBackgroundMode>,
+    metrics_override: Option<BarMetrics>,
     notch: Option<NotchSpec>,
     min_workspaces: u32,
     visible: bool,
@@ -290,6 +294,7 @@ impl std::fmt::Debug for StatusBarState {
             .field("visible", &self.visible)
             .field("edge_override", &self.edge_override)
             .field("background_override", &self.background_override)
+            .field("metrics_override", &self.metrics_override)
             .field("notch", &self.notch)
             .field("min_workspaces", &self.min_workspaces)
             .field("queued_actions", &self.queued_actions)
@@ -312,6 +317,7 @@ impl StatusBarState {
             last_theme_revision,
             edge_override: None,
             background_override: None,
+            metrics_override: None,
             notch: None,
             min_workspaces: DEFAULT_MIN_WORKSPACES,
             visible,
@@ -332,6 +338,14 @@ impl StatusBarState {
     #[must_use]
     pub const fn with_background_override(mut self, mode: Option<BarBackgroundMode>) -> Self {
         self.background_override = mode;
+        self
+    }
+
+    /// Overrides the bar layout metrics (when `None`, derives metrics from the active theme and
+    /// `config.bar.bar_height_scale`).
+    #[must_use]
+    pub const fn with_metrics_override(mut self, metrics: Option<BarMetrics>) -> Self {
+        self.metrics_override = metrics;
         self
     }
 
@@ -387,9 +401,13 @@ impl StatusBarState {
             .unwrap_or(self.ctx.snapshot.config.bar.background)
     }
 
-    /// Computes scaled [`BarMetrics`] from the active theme tokens and `bar_height_scale`.
+    /// Computes scaled [`BarMetrics`] from explicit overrides or the active theme tokens and
+    /// `bar_height_scale`.
     #[must_use]
     pub fn effective_metrics(&self) -> BarMetrics {
+        if let Some(metrics) = self.metrics_override {
+            return metrics;
+        }
         let mut metrics = BarMetrics::from_look(&self.look)
             .with_height_scale(self.ctx.snapshot.config.bar.bar_height_scale);
         metrics.corner_radius = self.look.round(4.0).min(8.0);
@@ -499,6 +517,7 @@ pub struct StatusBar {
     background: BarBackgroundMode,
     background_overridden: bool,
     metrics: BarMetrics,
+    metrics_overridden: bool,
     notch: Option<NotchSpec>,
     min_workspaces: u32,
     visible: bool,
@@ -538,6 +557,7 @@ impl StatusBar {
             background: BarBackgroundMode::Opaque,
             background_overridden: false,
             metrics: BarMetrics::default(),
+            metrics_overridden: false,
             notch: None,
             min_workspaces: DEFAULT_MIN_WORKSPACES,
             visible: true,
@@ -579,6 +599,7 @@ impl StatusBar {
     #[must_use]
     pub const fn with_metrics(mut self, metrics: BarMetrics) -> Self {
         self.metrics = metrics;
+        self.metrics_overridden = true;
         self
     }
 
@@ -667,8 +688,12 @@ impl StatusBar {
         } else {
             initial_ctx.snapshot.config.bar.background
         };
-        let metrics = BarMetrics::from_look(&look)
-            .with_height_scale(initial_ctx.snapshot.config.bar.bar_height_scale);
+        let metrics = if self.metrics_overridden {
+            self.metrics
+        } else {
+            BarMetrics::from_look(&look)
+                .with_height_scale(initial_ctx.snapshot.config.bar.bar_height_scale)
+        };
         let base_thickness = metrics.bar_thickness(effective_edge);
         let thickness = self.notch.as_ref().map_or(base_thickness, |n| {
             n.effective_bar_size(effective_edge, base_thickness)
@@ -695,6 +720,7 @@ impl StatusBar {
         let state = StatusBarState::new(initial_ctx)
             .with_edge_override(self.edge_overridden.then_some(self.edge))
             .with_background_override(self.background_overridden.then_some(self.background))
+            .with_metrics_override(self.metrics_overridden.then_some(self.metrics))
             .with_notch(self.notch)
             .with_min_workspaces(self.min_workspaces)
             .with_right_indicators(self.right_indicators);
@@ -768,9 +794,14 @@ impl ShellComponent for StatusBar {
         } else {
             ctx.snapshot.config.bar.background
         };
-        let mut metrics = BarMetrics::from_look(&look)
-            .with_height_scale(ctx.snapshot.config.bar.bar_height_scale);
-        metrics.corner_radius = look.round(4.0).min(8.0);
+        let metrics = if self.metrics_overridden {
+            self.metrics
+        } else {
+            let mut derived = BarMetrics::from_look(&look)
+                .with_height_scale(ctx.snapshot.config.bar.bar_height_scale);
+            derived.corner_radius = look.round(4.0).min(8.0);
+            derived
+        };
         let params = RenderBarParams {
             edge,
             background,
@@ -1872,5 +1903,145 @@ mod tests {
         let cutouts = DisplayCutouts::empty();
         let _host = kylver_shell_core::ShellHost::new(hub.clone())
             .with_bar_factory(status_bar_factory(hub, cutouts));
+    }
+
+    #[test]
+    fn with_metrics_propagates_to_spec_rune_state_and_shell_component_view() {
+        let custom_metrics = BarMetrics::from_base_size(18.0)
+            .with_corner_radius(6.0)
+            .with_border_width(2.0);
+        assert_eq!(custom_metrics.size_horizontal, 45.0);
+
+        let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+        let snap = demo_snapshot(1, false, BarBackgroundMode::Opaque);
+
+        // 1. ShellComponent::spec and ComponentPanelDriver view honor custom metrics.
+        let component_bar = StatusBar::for_output(&output).with_metrics(custom_metrics);
+        assert_eq!(
+            component_bar.spec().exclusive_zone,
+            Some((BarEdge::Top, 45))
+        );
+        let comp_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::clone(&snap),
+            Some(output.clone()),
+            (1440.0, 45.0),
+            1.0,
+            true,
+        );
+        let dispatcher = ShellDispatcher::noop();
+        let mut comp_driver = kylver_shell_core::ComponentPanelDriver::new(
+            Box::new(component_bar),
+            comp_ctx,
+            dispatcher.clone(),
+        )
+        .expect("mount StatusBar with custom metrics");
+        let comp_meta = comp_driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step component driver")
+            .expect("initial component commit");
+        assert!(comp_meta.instance_count > 0);
+
+        // 2. RunePanelComponent<StatusBarState> honors custom metrics in spec, state, and layout.
+        let rune_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            snap,
+            Some(output.clone()),
+            (1440.0, 45.0),
+            1.0,
+            true,
+        );
+        let mut rune_bar = StatusBar::for_output(&output)
+            .with_metrics(custom_metrics)
+            .with_shell_fonts(embedded_shell_fonts())
+            .into_rune_component(rune_ctx)
+            .expect("create rune bar with custom metrics");
+
+        assert_eq!(rune_bar.spec().exclusive_zone, Some((BarEdge::Top, 45)));
+        assert_eq!(
+            rune_bar.cpu_runtime().runtime().state.effective_metrics(),
+            custom_metrics
+        );
+
+        let _ = rune_bar.step_frame(0.0, &dispatcher).expect("frame 1");
+        rune_bar.cpu_runtime_mut().mark_dirty();
+        let _ = rune_bar
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("frame 2");
+
+        let ws_rect = rune_bar
+            .cpu_runtime()
+            .runtime()
+            .state
+            .layout_rect("bar-ws-1")
+            .expect("ws-1 laid out");
+        assert!(
+            (ws_rect.height - 45.0).abs() < 0.5,
+            "expected workspace pill height 45.0 from custom metrics, got {}",
+            ws_rect.height
+        );
+        assert!(
+            (ws_rect.width - 36.0).abs() < 0.5,
+            "expected workspace pill width 24.0 * 1.5 = 36.0, got {}",
+            ws_rect.width
+        );
+    }
+
+    #[test]
+    fn workspace_slots_omit_empty_inactive_higher_workspaces_but_keep_occupied_active_or_urgent() {
+        let proto = CompositorSnapshot {
+            active_workspace: 9,
+            active_layout: "master".to_owned(),
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    name: "1".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 0,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 6,
+                    name: "6".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 0,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 7,
+                    name: "7".to_owned(),
+                    layout_id: "dwindle".to_owned(),
+                    window_count: 2,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 8,
+                    name: "8".to_owned(),
+                    layout_id: "scroll".to_owned(),
+                    window_count: 0,
+                    active: false,
+                    urgent: true,
+                },
+                WorkspaceSnapshot {
+                    id: 9,
+                    name: "9".to_owned(),
+                    layout_id: "floating".to_owned(),
+                    window_count: 0,
+                    active: true,
+                    urgent: false,
+                },
+            ],
+            ..CompositorSnapshot::default()
+        };
+        let compositor = KylverCompositorSnapshot::from_protocol(proto);
+        let slots = build_workspace_slots(&compositor, DEFAULT_MIN_WORKSPACES);
+        let ids: Vec<u32> = slots.iter().map(|s| s.id).collect();
+        // 1..=5 always shown; 6 is empty+inactive+non-urgent and MUST be omitted;
+        // 7 (occupied), 8 (urgent), and 9 (active) MUST remain.
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 7, 8, 9]);
+        assert!(!ids.contains(&6));
     }
 }

@@ -381,16 +381,16 @@ pub fn compute_five_zone_geometry(
     sizes: FiveZoneSizes,
 ) -> FiveZoneGeometry {
     let span = finite_non_neg(bar_span);
-    let margin = finite_non_neg(edge_margin);
+    let margin = finite_non_neg(edge_margin).min(span * 0.5);
     let gap = finite_non_neg(cluster_gap);
 
     let left = ZoneSpan {
-        start: margin,
+        start: margin.clamp(0.0, span),
         length: finite_non_neg(sizes.left),
     };
     let right_len = finite_non_neg(sizes.right);
     let right = ZoneSpan {
-        start: (span - margin - right_len).max(margin),
+        start: (span - margin - right_len).clamp(margin, span),
         length: right_len,
     };
 
@@ -399,9 +399,9 @@ pub fn compute_five_zone_geometry(
     let ce_len = finite_non_neg(sizes.center_end);
 
     let (center_begin, center, center_end) = if center_beside_right {
-        let ce_start = right.start - gap - ce_len;
-        let c_start = ce_start - c_len;
-        let cb_start = c_start - cb_len;
+        let ce_start = (right.start - gap - ce_len).clamp(0.0, span);
+        let c_start = (ce_start - c_len).clamp(0.0, span);
+        let cb_start = (c_start - cb_len).clamp(0.0, span);
         (
             ZoneSpan {
                 start: cb_start,
@@ -417,9 +417,9 @@ pub fn compute_five_zone_geometry(
             },
         )
     } else {
-        let c_start = ((span - c_len) * 0.5).round();
-        let cb_start = c_start - cb_len;
-        let ce_start = c_start + c_len;
+        let c_start = ((span - c_len) * 0.5).round().clamp(0.0, span);
+        let cb_start = (c_start - cb_len).clamp(0.0, span);
+        let ce_start = (c_start + c_len).clamp(0.0, span);
         (
             ZoneSpan {
                 start: cb_start,
@@ -1172,6 +1172,86 @@ mod tests {
         );
         assert_eq!(vertical_geom.center.start, 420.0);
         assert_eq!(vertical_geom.right.start, 900.0 - 8.0 - 120.0);
+    }
+
+    #[test]
+    fn five_zone_geometry_clamps_degenerate_zero_tiny_negative_and_nan_inputs() {
+        let assert_in_bounds = |geom: FiveZoneGeometry, span: f32| {
+            for zone in [
+                geom.left,
+                geom.center_begin,
+                geom.center,
+                geom.center_end,
+                geom.right,
+            ] {
+                assert!(zone.start.is_finite(), "start must be finite: {zone:?}");
+                assert!(zone.length.is_finite(), "length must be finite: {zone:?}");
+                assert!(
+                    zone.start >= 0.0 && zone.start <= span,
+                    "start {} out of [0.0, {span}] in {zone:?}",
+                    zone.start
+                );
+                assert!(zone.length >= 0.0, "length must be non-negative: {zone:?}");
+            }
+        };
+
+        let large_sizes = FiveZoneSizes {
+            left: 120.0,
+            center_begin: 80.0,
+            center: 100.0,
+            center_end: 60.0,
+            right: 150.0,
+        };
+
+        for beside_right in [false, true] {
+            // bar_span = 0.0 with positive margin and sizes
+            let zero = compute_five_zone_geometry(0.0, 12.0, 8.0, beside_right, large_sizes);
+            assert_in_bounds(zero, 0.0);
+            assert_eq!(zero.left.start, 0.0);
+            assert_eq!(zero.right.start, 0.0);
+            assert_eq!(zero.center.start, 0.0);
+
+            // Tiny output where edge_margin alone exceeds bar_span
+            let tiny = compute_five_zone_geometry(10.0, 24.0, 8.0, beside_right, large_sizes);
+            assert_in_bounds(tiny, 10.0);
+            assert_eq!(tiny.left.start, 5.0);
+            assert_eq!(tiny.right.start, 5.0);
+
+            // Negative sizes, negative margin, negative gap
+            let neg_sizes = FiveZoneSizes {
+                left: -10.0,
+                center_begin: -20.0,
+                center: -30.0,
+                center_end: -40.0,
+                right: -50.0,
+            };
+            let neg = compute_five_zone_geometry(-100.0, -8.0, -4.0, beside_right, neg_sizes);
+            assert_in_bounds(neg, 0.0);
+            assert_eq!(neg.left.length, 0.0);
+            assert_eq!(neg.center.length, 0.0);
+            assert_eq!(neg.right.length, 0.0);
+
+            // NaN and infinite inputs
+            let nan_sizes = FiveZoneSizes {
+                left: f32::NAN,
+                center_begin: f32::INFINITY,
+                center: f32::NEG_INFINITY,
+                center_end: f32::NAN,
+                right: f32::NAN,
+            };
+            let nan_zero = compute_five_zone_geometry(
+                f32::NAN,
+                f32::NAN,
+                f32::INFINITY,
+                beside_right,
+                nan_sizes,
+            );
+            assert_in_bounds(nan_zero, 0.0);
+
+            let nan_on_span =
+                compute_five_zone_geometry(400.0, f32::NAN, f32::NAN, beside_right, nan_sizes);
+            assert_in_bounds(nan_on_span, 400.0);
+        }
     }
 
     #[test]
