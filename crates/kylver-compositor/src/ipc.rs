@@ -6,7 +6,7 @@
 //! can never block the compositor event loop.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{ErrorKind, Read, Write},
     os::{
@@ -18,10 +18,10 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, WindowId};
+use kylver_core::{Action, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
     CaptureAction, ControlRequest, ControlResponse, DecorationCommand, MonitorCommand,
-    ThemeCommand, WallpaperCommand, bind_listener, socket_path_for_display,
+    OverviewAction, ThemeCommand, WallpaperCommand, bind_listener, socket_path_for_display,
 };
 use kylver_tokens::WallpaperFit;
 use serde_json::json;
@@ -488,6 +488,75 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 json!({ "active_layout": active }),
             ))
         }
+        ControlRequest::LayoutCommand { command, args } => {
+            let trimmed = command.trim();
+            if trimmed.is_empty() {
+                return DispatchOutcome::Immediate(ControlResponse::err(
+                    "layout command name must not be empty",
+                ));
+            }
+            let cmd_name = trimmed.to_owned();
+            let layout_args: BTreeMap<String, LayoutValue> = args
+                .into_iter()
+                .map(|(k, v)| (k, json_to_layout_value(v, 0)))
+                .collect();
+            state.dispatch(Action::LayoutCommand {
+                command: cmd_name.clone(),
+                args: layout_args,
+            });
+            let active_layout = state.core.active_layout_id().to_owned();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                format!("Dispatched layout command {cmd_name}"),
+                json!({
+                    "command": cmd_name,
+                    "active_layout": active_layout,
+                    "active_workspace": state.core.active_workspace(),
+                    "focused_window_id": state.core.focused_window().map(|id| id.0),
+                }),
+            ))
+        }
+        ControlRequest::Overview { action } => {
+            let msg = match action {
+                OverviewAction::Toggle => {
+                    state.dispatch(Action::ToggleOverview);
+                    if state.core.is_overview_active() {
+                        "Overview opened"
+                    } else {
+                        "Overview closed"
+                    }
+                }
+                OverviewAction::Open => {
+                    state.dispatch(Action::OpenOverview);
+                    "Overview opened"
+                }
+                OverviewAction::Close { confirm } => {
+                    state.dispatch(Action::CloseOverview { confirm });
+                    if confirm {
+                        "Overview confirmed"
+                    } else {
+                        "Overview cancelled"
+                    }
+                }
+            };
+            let ov = state.core.overview();
+            let (selected_window_id, window_ids) = if ov.active {
+                (
+                    ov.selected.map(|id| id.0),
+                    ov.items.iter().map(|id| id.0).collect::<Vec<u64>>(),
+                )
+            } else {
+                (None, Vec::new())
+            };
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                msg,
+                json!({
+                    "active": ov.active,
+                    "workspace": ov.workspace,
+                    "selected_window_id": selected_window_id,
+                    "window_ids": window_ids,
+                }),
+            ))
+        }
         ControlRequest::WindowList => {
             let windows = state.window_summaries();
             match serde_json::to_value(&windows) {
@@ -930,5 +999,489 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             },
             Err(err) => ControlResponse::err(err),
         },
+    }
+}
+
+/// Maximum nesting depth when converting JSON IPC arguments into [`LayoutValue`].
+const MAX_JSON_LAYOUT_VALUE_DEPTH: usize = 16;
+
+fn json_to_layout_value(value: serde_json::Value, depth: usize) -> LayoutValue {
+    if depth >= MAX_JSON_LAYOUT_VALUE_DEPTH {
+        return LayoutValue::Null;
+    }
+    match value {
+        serde_json::Value::Null => LayoutValue::Null,
+        serde_json::Value::Bool(b) => LayoutValue::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                LayoutValue::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i) = i64::try_from(u) {
+                    LayoutValue::Int(i)
+                } else {
+                    LayoutValue::Float(u as f64)
+                }
+            } else if let Some(f) = n.as_f64() {
+                LayoutValue::Float(f)
+            } else {
+                LayoutValue::Null
+            }
+        }
+        serde_json::Value::String(s) => LayoutValue::String(s),
+        serde_json::Value::Array(items) => LayoutValue::List(
+            items
+                .into_iter()
+                .map(|item| json_to_layout_value(item, depth + 1))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => LayoutValue::Map(
+            map.into_iter()
+                .map(|(k, v)| (k, json_to_layout_value(v, depth + 1)))
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_json_values_to_layout_values() {
+        assert_eq!(json_to_layout_value(json!(null), 0), LayoutValue::Null);
+        assert_eq!(
+            json_to_layout_value(json!(true), 0),
+            LayoutValue::Bool(true)
+        );
+        assert_eq!(json_to_layout_value(json!(-42), 0), LayoutValue::Int(-42));
+        assert_eq!(
+            json_to_layout_value(json!(0.75), 0),
+            LayoutValue::Float(0.75)
+        );
+        assert_eq!(
+            json_to_layout_value(json!("+10%"), 0),
+            LayoutValue::String("+10%".to_owned())
+        );
+        assert_eq!(
+            json_to_layout_value(json!([1, "a", false]), 0),
+            LayoutValue::List(vec![
+                LayoutValue::Int(1),
+                LayoutValue::String("a".to_owned()),
+                LayoutValue::Bool(false),
+            ])
+        );
+        assert_eq!(
+            json_to_layout_value(json!({ "k": 3 }), 0),
+            LayoutValue::Map(BTreeMap::from([("k".to_owned(), LayoutValue::Int(3))]))
+        );
+        assert_eq!(
+            json_to_layout_value(json!("too-deep"), MAX_JSON_LAYOUT_VALUE_DEPTH),
+            LayoutValue::Null
+        );
+    }
+
+    #[test]
+    fn bundled_keybinds_workflow_dispatches_niri_scroll_and_preserves_master_bindings() {
+        use kylver_core::{Direction, KeyChord};
+        use kylver_luau::{LuauWorkflowPlugin, WorkflowContext};
+
+        let keybinds_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
+        let plugin = LuauWorkflowPlugin::load_dir(&keybinds_dir).expect("load bundled keybinds");
+
+        let scroll_ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 3,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: "kylver.scroll".to_owned(),
+            overview_active: false,
+        };
+        let master_ctx = WorkflowContext {
+            active_layout: "kylver.master".to_owned(),
+            ..scroll_ctx.clone()
+        };
+
+        let trigger = |spec: &str, ctx: &WorkflowContext| -> Vec<Action> {
+            plugin
+                .trigger(&KeyChord::parse(spec).expect("parse chord"), ctx)
+                .expect("trigger chord")
+                .unwrap_or_default()
+        };
+
+        let layout_cmd = |command: &str, pairs: &[(&str, &str)]| -> Action {
+            Action::LayoutCommand {
+                command: command.to_owned(),
+                args: pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), LayoutValue::String((*v).to_owned())))
+                    .collect(),
+            }
+        };
+
+        // Global across all layouts
+        for ctx in [&scroll_ctx, &master_ctx] {
+            assert_eq!(trigger("Mod+W", ctx), vec![Action::CloseFocused]);
+            assert_eq!(trigger("Mod+O", ctx), vec![Action::ToggleOverview]);
+            assert_eq!(trigger("Mod+Shift+F", ctx), vec![Action::ToggleFullscreen]);
+            assert_eq!(trigger("Mod+V", ctx), vec![Action::ToggleFocusedFloating]);
+            assert_eq!(
+                trigger("Mod+Shift+V", ctx),
+                vec![Action::SwitchFocusBetweenFloatingAndTiling]
+            );
+            assert_eq!(
+                trigger("Mod+Prior", ctx),
+                vec![Action::FocusWorkspaceDelta(-1)]
+            );
+            assert_eq!(trigger("Mod+U", ctx), vec![Action::FocusWorkspaceDelta(-1)]);
+            assert_eq!(
+                trigger("Mod+Next", ctx),
+                vec![Action::FocusWorkspaceDelta(1)]
+            );
+            assert_eq!(trigger("Mod+I", ctx), vec![Action::FocusWorkspaceDelta(1)]);
+            assert_eq!(trigger("Mod+Space", ctx), vec![Action::ToggleLauncher]);
+            assert_eq!(
+                trigger("Mod+Shift+W", ctx),
+                vec![Action::OpenWallpaperPicker]
+            );
+            assert_eq!(trigger("Mod+Ctrl+Space", ctx), vec![Action::NextWallpaper]);
+            assert_eq!(
+                trigger("Print", ctx),
+                vec![Action::OpenCaptureOverlay {
+                    mode: Some("screenshot".to_owned()),
+                }]
+            );
+            assert_eq!(
+                trigger("Mod+Shift+S", ctx),
+                vec![Action::OpenCaptureOverlay {
+                    mode: Some("screenshot".to_owned()),
+                }]
+            );
+            assert_eq!(
+                trigger("Mod+Shift+R", ctx),
+                vec![Action::ToggleScreenRecording]
+            );
+            assert_eq!(
+                trigger("Mod+Return", ctx),
+                vec![Action::Spawn {
+                    program: "foot".to_owned(),
+                    args: Vec::new(),
+                }]
+            );
+            assert_eq!(trigger("Mod+1", ctx), vec![Action::SwitchWorkspace(1)]);
+            assert_eq!(
+                trigger("Mod+Shift+3", ctx),
+                vec![Action::MoveFocusedToWorkspace(3)]
+            );
+            assert_eq!(trigger("Mod+Tab", ctx), vec![Action::FocusNext]);
+            assert_eq!(trigger("Mod+Shift+Tab", ctx), vec![Action::FocusPrev]);
+            assert_eq!(trigger("Mod+Shift+Return", ctx), vec![Action::SwapMaster]);
+            assert_eq!(trigger("Mod+Shift+E", ctx), vec![Action::Quit]);
+        }
+
+        // Layout-aware arrows & Mod+F
+        assert_eq!(
+            trigger("Mod+Left", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Left)]
+        );
+        assert_eq!(
+            trigger("Mod+Right", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Right)]
+        );
+        assert_eq!(
+            trigger("Mod+Up", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Up)]
+        );
+        assert_eq!(
+            trigger("Mod+Down", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Down)]
+        );
+        assert_eq!(
+            trigger("Mod+Left", &master_ctx),
+            vec![Action::ResizeFocused { dx: -64.0, dy: 0.0 }]
+        );
+        assert_eq!(
+            trigger("Mod+Right", &master_ctx),
+            vec![Action::ResizeFocused { dx: 64.0, dy: 0.0 }]
+        );
+        assert_eq!(
+            trigger("Mod+Up", &master_ctx),
+            vec![Action::ResizeFocused { dx: 0.0, dy: -64.0 }]
+        );
+        assert_eq!(
+            trigger("Mod+Down", &master_ctx),
+            vec![Action::ResizeFocused { dx: 0.0, dy: 64.0 }]
+        );
+        assert_eq!(
+            trigger("Mod+F", &scroll_ctx),
+            vec![layout_cmd("maximize_column", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+F", &master_ctx),
+            vec![Action::ToggleFocusedFloating]
+        );
+
+        // Vim directional focus & Ctrl directional move
+        assert_eq!(
+            trigger("Mod+H", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Left)]
+        );
+        assert_eq!(
+            trigger("Mod+L", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Right)]
+        );
+        assert_eq!(
+            trigger("Mod+J", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Down)]
+        );
+        assert_eq!(
+            trigger("Mod+K", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Up)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+H", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Left)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+L", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Right)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+J", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Down)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+K", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Up)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Left", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Left)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Right", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Right)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Down", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Down)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Up", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Up)]
+        );
+
+        // Niri-ergonomic scroll commands (active on kylver.scroll, empty on master)
+        assert_eq!(
+            trigger("Mod+Home", &scroll_ctx),
+            vec![layout_cmd("focus_column_first", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+End", &scroll_ctx),
+            vec![layout_cmd("focus_column_last", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+bracketleft", &scroll_ctx),
+            vec![layout_cmd("consume_or_expel_left", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+bracketright", &scroll_ctx),
+            vec![layout_cmd("consume_or_expel_right", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+R", &scroll_ctx),
+            vec![layout_cmd("switch_preset_column_width", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+minus", &scroll_ctx),
+            vec![layout_cmd("set_column_width", &[("spec", "-10%")])]
+        );
+        assert_eq!(
+            trigger("Mod+equal", &scroll_ctx),
+            vec![layout_cmd("set_column_width", &[("spec", "+10%")])]
+        );
+        assert_eq!(
+            trigger("Mod+Shift+minus", &scroll_ctx),
+            vec![layout_cmd("set_window_height", &[("spec", "-10%")])]
+        );
+        assert_eq!(
+            trigger("Mod+Shift+equal", &scroll_ctx),
+            vec![layout_cmd("set_window_height", &[("spec", "+10%")])]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+F", &scroll_ctx),
+            vec![layout_cmd("expand_column_to_available_width", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+C", &scroll_ctx),
+            vec![layout_cmd("center_column", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+C", &scroll_ctx),
+            vec![layout_cmd("center_visible_columns", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+T", &scroll_ctx),
+            vec![layout_cmd("toggle_column_tabbed_display", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Prior", &scroll_ctx),
+            vec![layout_cmd("move_column_to_workspace", &[("target", "up")])]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Next", &scroll_ctx),
+            vec![layout_cmd(
+                "move_column_to_workspace",
+                &[("target", "down")]
+            )]
+        );
+        // Scroll-only chords MUST return `Ok(None)` on non-scroll layouts so they pass through
+        // cleanly to Wayland clients instead of being swallowed.
+        for scroll_only_chord in [
+            "Mod+Home",
+            "Mod+End",
+            "Mod+bracketleft",
+            "Mod+bracketright",
+            "Mod+R",
+            "Mod+minus",
+            "Mod+equal",
+            "Mod+Shift+minus",
+            "Mod+Shift+equal",
+            "Mod+Ctrl+F",
+            "Mod+C",
+            "Mod+Ctrl+C",
+            "Mod+T",
+            "Mod+Ctrl+Prior",
+            "Mod+Ctrl+Next",
+        ] {
+            let chord = KeyChord::parse(scroll_only_chord).expect("parse scroll-only chord");
+            assert!(
+                plugin
+                    .trigger(&chord, &master_ctx)
+                    .expect("trigger scroll-only chord")
+                    .is_none(),
+                "{scroll_only_chord} must pass through (return None) on non-scroll layouts"
+            );
+        }
+    }
+
+    #[test]
+    fn overview_and_layout_command_ipc_handlers_update_state_and_snapshot() {
+        use kylver_core::Size;
+        use kylver_protocol::ipc::OverviewSnapshot;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+
+        // Initially inactive: snapshot.overview is None.
+        assert_eq!(state.compositor_snapshot().overview, None);
+
+        // Open overview via IPC and verify both IPC payload and compositor_snapshot().overview.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Open");
+        };
+        assert_eq!(message.as_deref(), Some("Overview opened"));
+        let open_data = data.expect("overview open data");
+        assert_eq!(open_data["active"], json!(true));
+        assert_eq!(open_data["workspace"], json!(1));
+        assert_eq!(open_data["selected_window_id"], json!(w2.0));
+        assert_eq!(open_data["window_ids"], json!([w1.0, w2.0]));
+        assert_eq!(
+            state.compositor_snapshot().overview,
+            Some(OverviewSnapshot {
+                active: true,
+                workspace: 1,
+                selected_window_id: Some(w2.0),
+                window_ids: vec![w1.0, w2.0],
+            })
+        );
+
+        // Toggle closes overview and must clear selected_window_id / window_ids (no stale data).
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Toggle");
+        };
+        assert_eq!(message.as_deref(), Some("Overview closed"));
+        let closed_data = data.expect("overview closed data");
+        assert_eq!(closed_data["active"], json!(false));
+        assert_eq!(closed_data["selected_window_id"], json!(null));
+        assert_eq!(closed_data["window_ids"], json!([]));
+        assert_eq!(state.compositor_snapshot().overview, None);
+
+        // Open then explicitly close with confirm = false (cancel).
+        let _ = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: false },
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Close");
+        };
+        assert_eq!(message.as_deref(), Some("Overview cancelled"));
+        let cancel_data = data.expect("overview cancel data");
+        assert_eq!(cancel_data["active"], json!(false));
+        assert_eq!(cancel_data["selected_window_id"], json!(null));
+        assert_eq!(cancel_data["window_ids"], json!([]));
+        assert_eq!(state.compositor_snapshot().overview, None);
+
+        // Valid LayoutCommand dispatches cleanly and returns metadata.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::LayoutCommand {
+                command: "set_column_width".to_owned(),
+                args: BTreeMap::from([("spec".to_owned(), json!("+10%"))]),
+            },
+        ) else {
+            panic!("expected immediate Ok response for valid LayoutCommand");
+        };
+        assert_eq!(
+            message.as_deref(),
+            Some("Dispatched layout command set_column_width")
+        );
+        let cmd_data = data.expect("layout command data");
+        assert_eq!(cmd_data["command"], json!("set_column_width"));
+        assert_eq!(cmd_data["active_workspace"], json!(1));
+
+        // Empty/whitespace LayoutCommand is rejected cleanly with Err.
+        let DispatchOutcome::Immediate(err_resp) = handle_request(
+            &mut state,
+            ControlRequest::LayoutCommand {
+                command: "   ".to_owned(),
+                args: BTreeMap::new(),
+            },
+        ) else {
+            panic!("expected immediate Err response for empty LayoutCommand");
+        };
+        assert!(matches!(err_resp, ControlResponse::Err { .. }));
     }
 }

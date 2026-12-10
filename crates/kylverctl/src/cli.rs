@@ -1,12 +1,13 @@
 //! `clap`-derived CLI definition and [`ControlRequest`] translation for `kylverctl`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
-    DecorationCommand, LauncherAction, MonitorCommand, ThemeCommand, WallpaperCommand,
-    default_socket_path,
+    DecorationCommand, LauncherAction, MonitorCommand, OverviewAction, ThemeCommand,
+    WallpaperCommand, default_socket_path,
 };
 use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
 
@@ -79,6 +80,13 @@ pub enum Command {
         /// Layout action to run.
         #[command(subcommand)]
         command: LayoutSubcommand,
+    },
+
+    /// Open, close, or toggle the global horizontal window overview.
+    Overview {
+        /// Overview action to run.
+        #[command(subcommand)]
+        command: OverviewSubcommand,
     },
 
     /// List, focus, close, or toggle floating state on top-level windows.
@@ -157,6 +165,7 @@ impl Command {
             Self::Status => ControlRequest::Status,
             Self::Workspace { id } => ControlRequest::SwitchWorkspace { id: *id },
             Self::Layout { command } => command.to_request(),
+            Self::Overview { command } => command.to_request(),
             Self::Window { command } => command.to_request(),
             Self::Launcher { command } => command.to_request(),
             Self::Bar { command } => command.to_request(),
@@ -169,6 +178,65 @@ impl Command {
             Self::Quit => ControlRequest::Quit,
         }
     }
+}
+
+/// Parsed `key=value` argument passed to `kylverctl layout cmd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutArg {
+    /// Argument key name.
+    pub key: String,
+    /// Typed JSON argument value (`bool`, integer, float, or string).
+    pub value: serde_json::Value,
+}
+
+/// Parses a `key=value` layout command argument, converting `true`/`false`, signed integers, and
+/// finite floating-point numbers into typed JSON values while preserving relative specs (such as
+/// `+10%`, `-10%`, or `+100`) and all other values as strings.
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` does not contain `=` or has an empty key.
+pub fn parse_layout_arg(raw: &str) -> Result<LayoutArg, String> {
+    let Some((raw_key, raw_val)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid layout argument `{raw}`: expected `key=value`"
+        ));
+    };
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return Err(format!(
+            "invalid layout argument `{raw}`: key must not be empty"
+        ));
+    }
+
+    let value = parse_layout_arg_value(raw_val);
+    Ok(LayoutArg {
+        key: key.to_owned(),
+        value,
+    })
+}
+
+fn parse_layout_arg_value(raw: &str) -> serde_json::Value {
+    match raw {
+        "true" => return serde_json::Value::Bool(true),
+        "false" => return serde_json::Value::Bool(false),
+        _ => {}
+    }
+
+    // Preserve leading `+` strings (e.g. `+100` or `+10%`) so relative size specs are never
+    // collapsed into unsigned absolute pixel integers.
+    if !raw.starts_with('+') {
+        if let Ok(int_val) = raw.parse::<i64>() {
+            return serde_json::Value::Number(int_val.into());
+        }
+        if let Ok(float_val) = raw.parse::<f64>()
+            && float_val.is_finite()
+            && let Some(num) = serde_json::Number::from_f64(float_val)
+        {
+            return serde_json::Value::Number(num);
+        }
+    }
+
+    serde_json::Value::String(raw.to_owned())
 }
 
 /// Subcommands under `kylverctl layout`.
@@ -189,6 +257,17 @@ pub enum LayoutSubcommand {
 
     /// List all registered layout plugins.
     List,
+
+    /// Dispatch a named layout command with optional `key=value` arguments to the active layout.
+    Cmd {
+        /// Layout command name (for example: `set_column_width`, `maximize_column`).
+        #[arg(value_name = "COMMAND", value_parser = parse_non_empty)]
+        command: String,
+
+        /// Optional `key=value` arguments parsed as `bool`, `int`, `float`, or `string`.
+        #[arg(value_name = "KEY=VALUE", value_parser = parse_layout_arg)]
+        args: Vec<LayoutArg>,
+    },
 }
 
 impl LayoutSubcommand {
@@ -200,7 +279,44 @@ impl LayoutSubcommand {
             Self::Set { id } => ControlRequest::LayoutSet { id: id.clone() },
             Self::Cycle => ControlRequest::LayoutCycle,
             Self::List => ControlRequest::LayoutList,
+            Self::Cmd { command, args } => ControlRequest::LayoutCommand {
+                command: command.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| (arg.key.clone(), arg.value.clone()))
+                    .collect::<BTreeMap<_, _>>(),
+            },
         }
+    }
+}
+
+/// Subcommands under `kylverctl overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum OverviewSubcommand {
+    /// Toggle overview mode (confirms if active, opens if inactive).
+    Toggle,
+
+    /// Open overview mode if currently inactive.
+    Open,
+
+    /// Close overview mode (confirms selected window by default; pass `--cancel` to restore origin).
+    Close {
+        /// Cancel overview and restore the pre-overview workspace and focused window.
+        #[arg(long, default_value_t = false)]
+        cancel: bool,
+    },
+}
+
+impl OverviewSubcommand {
+    /// Converts this overview subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub const fn to_request(&self) -> ControlRequest {
+        let action = match self {
+            Self::Toggle => OverviewAction::Toggle,
+            Self::Open => OverviewAction::Open,
+            Self::Close { cancel } => OverviewAction::Close { confirm: !*cancel },
+        };
+        ControlRequest::Overview { action }
     }
 }
 
@@ -1133,6 +1249,83 @@ mod tests {
                 .to_request(),
             ControlRequest::LayoutList
         );
+        assert_eq!(
+            parse(&["layout", "cmd", "maximize_column"])
+                .expect("layout cmd no args")
+                .to_request(),
+            ControlRequest::LayoutCommand {
+                command: "maximize_column".to_owned(),
+                args: BTreeMap::new(),
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "layout",
+                "cmd",
+                "set_column_width",
+                "spec=+10%",
+                "shrink=-10%",
+                "animate=true",
+                "instant=false",
+                "delta=-2",
+                "count=4",
+                "ratio=0.5",
+                "offset=+100",
+                "target=up",
+            ])
+            .expect("layout cmd typed args")
+            .to_request(),
+            ControlRequest::LayoutCommand {
+                command: "set_column_width".to_owned(),
+                args: BTreeMap::from([
+                    ("spec".to_owned(), serde_json::json!("+10%")),
+                    ("shrink".to_owned(), serde_json::json!("-10%")),
+                    ("animate".to_owned(), serde_json::json!(true)),
+                    ("instant".to_owned(), serde_json::json!(false)),
+                    ("delta".to_owned(), serde_json::json!(-2)),
+                    ("count".to_owned(), serde_json::json!(4)),
+                    ("ratio".to_owned(), serde_json::json!(0.5)),
+                    ("offset".to_owned(), serde_json::json!("+100")),
+                    ("target".to_owned(), serde_json::json!("up")),
+                ]),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_all_overview_subcommands() {
+        assert_eq!(
+            parse(&["overview", "toggle"])
+                .expect("overview toggle")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "open"])
+                .expect("overview open")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "close"])
+                .expect("overview close")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: true },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "close", "--cancel"])
+                .expect("overview close --cancel")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: false },
+            }
+        );
     }
 
     #[test]
@@ -1594,6 +1787,12 @@ mod tests {
             &["layout"],
             &["layout", "set"],
             &["layout", "set", "   "],
+            &["layout", "cmd"],
+            &["layout", "cmd", "   "],
+            &["layout", "cmd", "set_column_width", "missing_equals"],
+            &["layout", "cmd", "set_column_width", "=value"],
+            &["overview"],
+            &["overview", "bogus"],
             &["window"],
             &["window", "focus"],
             &["window", "focus", "not-a-number"],

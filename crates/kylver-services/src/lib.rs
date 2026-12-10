@@ -2009,6 +2009,7 @@ mod tests {
             outputs: Vec::new(),
             panels: Vec::new(),
             capture: CaptureStatusSnapshot::default(),
+            overview: None,
             compositor_fps: 0,
             compositor_cpu_tenths: 0,
         };

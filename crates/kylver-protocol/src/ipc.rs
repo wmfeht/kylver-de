@@ -1,6 +1,7 @@
 //! JSON-line Unix domain socket control protocol shared between `kylver`, `kylver-shell`, and
 //! `kylverctl`, plus zero-dependency systemd `sd_notify` readiness helpers.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -189,6 +190,40 @@ const fn default_capture_fps() -> u32 {
 
 const fn default_true() -> bool {
     true
+}
+
+/// Global horizontal window overview control actions dispatched via IPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum OverviewAction {
+    /// Toggle overview mode (confirms if active, opens if inactive).
+    Toggle,
+    /// Open overview mode if currently inactive.
+    Open,
+    /// Close overview mode, either confirming the selected window (`confirm: true`) or
+    /// cancelling back to the pre-overview workspace and window (`confirm: false`).
+    Close {
+        /// Whether to focus the selected window (`true`) or restore origin (`false`).
+        #[serde(default = "default_true")]
+        confirm: bool,
+    },
+}
+
+/// Live horizontal window overview state embedded in [`CompositorSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverviewSnapshot {
+    /// Whether overview mode is currently active.
+    #[serde(default)]
+    pub active: bool,
+    /// 1-based workspace currently being previewed in overview.
+    #[serde(default)]
+    pub workspace: u32,
+    /// Currently selected window ID in overview, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_window_id: Option<u64>,
+    /// Ordered list of window IDs presented horizontally in overview.
+    #[serde(default)]
+    pub window_ids: Vec<u64>,
 }
 
 /// Screen and video capture control actions dispatched via IPC or `kylver_shell_v1`.
@@ -485,6 +520,19 @@ pub enum ControlRequest {
     },
     /// Cycle the active workspace to the next registered layout.
     LayoutCycle,
+    /// Dispatch a named layout command with optional JSON arguments to the active layout plugin.
+    LayoutCommand {
+        /// Command name understood by the active layout plugin (e.g. `"set_column_width"`).
+        command: String,
+        /// Optional key-value JSON arguments forwarded to the layout plugin.
+        #[serde(default)]
+        args: BTreeMap<String, serde_json::Value>,
+    },
+    /// Open, close, or toggle the global horizontal window overview.
+    Overview {
+        /// Overview operation to execute.
+        action: OverviewAction,
+    },
     /// List open top-level windows.
     WindowList,
     /// Focus a window by 64-bit compositor ID.
@@ -812,6 +860,9 @@ pub struct CompositorSnapshot {
     /// Live screen/video capture state.
     #[serde(default)]
     pub capture: CaptureStatusSnapshot,
+    /// Live horizontal window overview state, present when overview mode is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<OverviewSnapshot>,
     /// Recent compositor presented frame rate (frames per second).
     #[serde(default)]
     pub compositor_fps: u32,
@@ -1039,6 +1090,30 @@ mod tests {
                 id: "dwindle".to_owned(),
             },
             ControlRequest::LayoutCycle,
+            ControlRequest::LayoutCommand {
+                command: "maximize_column".to_owned(),
+                args: BTreeMap::new(),
+            },
+            ControlRequest::LayoutCommand {
+                command: "set_column_width".to_owned(),
+                args: BTreeMap::from([
+                    ("spec".to_owned(), json!("+10%")),
+                    ("animate".to_owned(), json!(true)),
+                    ("count".to_owned(), json!(2)),
+                ]),
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: true },
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: false },
+            },
             ControlRequest::WindowList,
             ControlRequest::WindowFocus { id: 42 },
             ControlRequest::WindowClose { id: None },
@@ -1186,6 +1261,12 @@ mod tests {
                 height: 30,
             }],
             capture: CaptureStatusSnapshot::default(),
+            overview: Some(OverviewSnapshot {
+                active: true,
+                workspace: 2,
+                selected_window_id: Some(1001),
+                window_ids: vec![1001, 1002],
+            }),
             compositor_fps: 144,
             compositor_cpu_tenths: 34,
         };
@@ -1194,6 +1275,51 @@ mod tests {
         let parsed: CompositorSnapshot =
             serde_json::from_str(&json_str).expect("deserialize snapshot");
         assert_eq!(parsed, snapshot);
+
+        let inactive = CompositorSnapshot {
+            overview: None,
+            ..snapshot
+        };
+        let inactive_json = serde_json::to_string(&inactive).expect("serialize inactive snapshot");
+        assert!(
+            !inactive_json.contains("\"overview\""),
+            "inactive overview must be omitted from JSON"
+        );
+        let parsed_inactive: CompositorSnapshot =
+            serde_json::from_str(&inactive_json).expect("deserialize inactive snapshot");
+        assert_eq!(parsed_inactive, inactive);
+    }
+
+    #[test]
+    fn overview_and_layout_command_defaults_deserialize_cleanly() {
+        let close_default: OverviewAction =
+            serde_json::from_str(r#"{"op":"close"}"#).expect("close defaults confirm=true");
+        assert_eq!(close_default, OverviewAction::Close { confirm: true });
+
+        let close_cancel: OverviewAction =
+            serde_json::from_str(r#"{"op":"close","confirm":false}"#).expect("close cancel");
+        assert_eq!(close_cancel, OverviewAction::Close { confirm: false });
+
+        let cmd_no_args: ControlRequest =
+            serde_json::from_str(r#"{"cmd":"layout-command","command":"center_column"}"#)
+                .expect("layout-command without args");
+        assert_eq!(
+            cmd_no_args,
+            ControlRequest::LayoutCommand {
+                command: "center_column".to_owned(),
+                args: BTreeMap::new(),
+            }
+        );
+
+        let overview_req: ControlRequest =
+            serde_json::from_str(r#"{"cmd":"overview","action":{"op":"toggle"}}"#)
+                .expect("overview toggle request");
+        assert_eq!(
+            overview_req,
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            }
+        );
     }
 
     #[test]

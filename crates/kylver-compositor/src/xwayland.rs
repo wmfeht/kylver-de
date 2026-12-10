@@ -34,7 +34,7 @@ use smithay::{
     },
     xwayland::{
         X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
-        xwm::{Reorder, ResizeEdge, WmWindowType, XwmId},
+        xwm::{Reorder, ResizeEdge, WmWindowProperty, WmWindowType, XwmId},
     },
 };
 use tracing::{debug, info, warn};
@@ -321,7 +321,7 @@ impl XwmHandler for KylverState {
                     id: win_id,
                     size: kylver_core::Size::new(req_w, req_h),
                 });
-            } else if let Some(pose) = self.core.window(win_id).map(|w| w.desired_pose) {
+            } else if let Some(pose) = self.core.window(win_id).map(|w| &w.desired_pose) {
                 // Keep compositor's authoritative tiled geometry so Steam menus align properly.
                 let rect = Rectangle::new(
                     (pose.rect.x.round() as i32, pose.rect.y.round() as i32).into(),
@@ -347,6 +347,14 @@ impl XwmHandler for KylverState {
         _above: Option<u32>,
     ) {
         self.needs_redraw = true;
+    }
+
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class)
+            && let Some(&win_id) = self.x11_to_window.get(&window.window_id())
+        {
+            let _ = self.sync_window_metadata(win_id);
+        }
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -537,6 +545,7 @@ impl KylverState {
             "mapped X11 window"
         );
         self.dispatch(Action::WindowAdded { id });
+        let _ = self.sync_window_metadata(id);
 
         if auto_float {
             let out = self.core.output_size();
@@ -592,7 +601,7 @@ impl KylverState {
             let Some(ManagedWindow::X11(x11)) = self.windows.get(&win.id) else {
                 continue;
             };
-            let pose = win.desired_pose;
+            let pose = &win.desired_pose;
             let rect = Rectangle::new(
                 (pose.rect.x.round() as i32, pose.rect.y.round() as i32).into(),
                 (

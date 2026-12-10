@@ -7,13 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_core::{GradientKind, Size, WindowId};
+use kylver_core::{GradientKind, Size, TabStripSpec, WindowId};
 use kylver_gpu::{
     DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, ExportedDmabuf, GpuError,
     GradientRingDraw, MemfdPanelHost, PanelId, PanelRenderOutput, VulkanHostContext,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
-use kylver_ssd::{CompiledPass, DecorationPass, RenderMode};
+use kylver_ssd::{
+    CompiledPass, CompiledTabIndicator, CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, DecorationPass,
+    RenderMode, SsdEngine, WindowLabelSpec,
+};
 use kylver_tokens::SemanticTokens;
 use smithay::{
     backend::{
@@ -49,7 +52,7 @@ use crate::{
         RoundedTextureElement, build_rounded_surface_tree, compile_rounded_corner_shader,
     },
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
-    state::{KylverState, window_geometry_offset},
+    state::{KylverState, managed_window_metadata, window_geometry_offset},
     wallpaper::WallpaperRenderer,
     xwayland::ManagedWindow,
 };
@@ -70,6 +73,9 @@ const GRABBED_BORDER: Color32F = Color32F::new(0.98, 0.78, 0.36, 1.0);
 const DROP_TARGET_BORDER: Color32F = Color32F::new(0.38, 0.88, 0.62, 1.0);
 const BORDER_WIDTH_PX: i32 = 2;
 const ACTIVE_BORDER_WIDTH_PX: i32 = 3;
+const OVERVIEW_SCRIM_COLOR: Color32F = Color32F::new(0.03, 0.04, 0.06, 0.38);
+const OVERVIEW_LABEL_GAP: i32 = 12;
+const DROP_PREVIEW_ALPHA: f32 = 0.22;
 
 /// Duration of the Niri-style ease-out crossfade when a client commits a newly resized frame.
 const RESIZE_CROSSFADE_DURATION: Duration = Duration::from_millis(120);
@@ -181,6 +187,8 @@ struct WindowDecorationPlan {
     continuous_corners: bool,
     underlay: Option<(DecorationSurfaceId, RenderMode)>,
     overlay: Option<(DecorationSurfaceId, RenderMode)>,
+    label: Option<(DecorationSurfaceId, u32, u32)>,
+    tab_indicator: Option<(DecorationSurfaceId, i32, i32, u32, u32)>,
 }
 
 /// Persistent per-window render bookkeeping shared across frames by both `nested` and `drm`
@@ -190,6 +198,8 @@ struct WindowDecorationPlan {
 pub struct SceneRenderState {
     border_ids: HashMap<WindowId, [Id; 4]>,
     pad_ids: HashMap<WindowId, [Id; 2]>,
+    overview_scrim_id: Id,
+    drop_preview_id: Id,
     snapshots: HashMap<WindowId, WindowSnapshot>,
     crossfades: HashMap<WindowId, ResizeCrossfade>,
     shell_panels: HashMap<PanelId, ShellPanelBacking>,
@@ -216,6 +226,8 @@ impl SceneRenderState {
         Self {
             border_ids: HashMap::new(),
             pad_ids: HashMap::new(),
+            overview_scrim_id: Id::new(),
+            drop_preview_id: Id::new(),
             snapshots: HashMap::new(),
             crossfades: HashMap::new(),
             shell_panels: HashMap::new(),
@@ -426,6 +438,12 @@ impl SceneRenderState {
         self.snapshots.retain(|id, _| live.contains(id));
         self.crossfades.retain(|id, _| live.contains(id));
         self.window_decorations.retain(|id, _| live.contains(id));
+        self.decoration_backings.retain(|surf_id, _| match surf_id {
+            DecorationSurfaceId::NineSlicePatch(_) => true,
+            DecorationSurfaceId::WindowFullFrame { window_id, .. }
+            | DecorationSurfaceId::WindowLabel { window_id }
+            | DecorationSurfaceId::TabIndicator { window_id } => live.contains(window_id),
+        });
     }
 
     fn snapshot_matches_commit(&self, win_id: WindowId, commit: CommitCounter, size: Size) -> bool {
@@ -830,13 +848,13 @@ fn switch_panel_host_to_offscreen(
     true
 }
 
-/// Synchronizes compiled Rune SSD decorations for every visible window onto `decoration_host`
-/// (sharing `panel_host`'s single [`VulkanHostContext`]) and imports/updates cached DMA-BUF or
-/// RGBA8 backings inside `scene`.
+/// Synchronizes compiled Rune SSD decorations, overview window label pills, and Niri-style tab
+/// strip indicators for every visible window onto `decoration_host` (sharing `panel_host`'s single
+/// [`VulkanHostContext`]) and imports/updates cached DMA-BUF or RGBA8 backings inside `scene`.
 ///
 /// Returns `true` if any decoration texture was newly rendered or replaced.
 pub fn sync_window_decorations(
-    state: &KylverState,
+    state: &mut KylverState,
     panel_host: &MemfdPanelHost,
     decoration_host: &mut DecorationRenderHost,
     scene: &mut SceneRenderState,
@@ -863,22 +881,75 @@ pub fn sync_window_decorations(
         scene.decoration_backings.remove(&removed);
     }
 
-    let animations_enabled = state
-        .theme_store
-        .snapshot()
-        .tokens
-        .motion
-        .animations_enabled;
+    let snap = state.theme_store.snapshot();
+    let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
+    let animations_enabled = snap.tokens.motion.animations_enabled;
+    let overview_active = state.core.is_overview_active();
+    let overview_selected = state.core.overview().selected;
+    let overview_hovered = state.core.overview().hovered;
+
+    struct SyncWindowEntry {
+        id: WindowId,
+        vis_w: u32,
+        vis_h: u32,
+        title: String,
+        app_id: String,
+        badge: Option<String>,
+        tab_strip: Option<TabStripSpec>,
+    }
+
+    let entries: Vec<SyncWindowEntry> = state
+        .core
+        .windows_back_to_front()
+        .into_iter()
+        .filter_map(|win| {
+            let pose = state
+                .visual_pose(win.id)
+                .unwrap_or_else(|| win.desired_pose.clone());
+            if pose.hidden {
+                return None;
+            }
+            let vis_w = (pose.rect.width * pose.scale).round().max(1.0) as u32;
+            let vis_h = (pose.rect.height * pose.scale).round().max(1.0) as u32;
+            let (app_id, title) = if overview_active {
+                state
+                    .windows
+                    .get(&win.id)
+                    .map(managed_window_metadata)
+                    .unwrap_or_else(|| (win.app_id.clone(), win.title.clone()))
+            } else {
+                (String::new(), String::new())
+            };
+            let badge = if overview_active {
+                state.overview_badge_for_window(win.id)
+            } else {
+                None
+            };
+            let tab_strip = if overview_active {
+                None
+            } else {
+                win.desired_pose.tab_strip.clone()
+            };
+            Some(SyncWindowEntry {
+                id: win.id,
+                vis_w,
+                vis_h,
+                title,
+                app_id,
+                badge,
+                tab_strip,
+            })
+        })
+        .collect();
+
     let mut updated = false;
     let mut next_plans = HashMap::new();
 
-    for win in state.core.windows_back_to_front() {
-        let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
-        let vis_w = (pose.rect.width * pose.scale).round().max(1.0) as u32;
-        let vis_h = (pose.rect.height * pose.scale).round().max(1.0) as u32;
-        let compiled = state
-            .ssd_engine
-            .compile_window(win.id, vis_w, vis_h, animations_enabled);
+    for entry in entries {
+        let compiled =
+            state
+                .ssd_engine
+                .compile_window(entry.id, entry.vis_w, entry.vis_h, animations_enabled);
 
         let underlay = compiled.underlay.as_ref().and_then(|pass| {
             sync_single_decoration_pass(
@@ -886,7 +957,7 @@ pub fn sync_window_decorations(
                 decoration_host,
                 scene,
                 renderer,
-                win.id,
+                entry.id,
                 pass,
                 &mut updated,
             )
@@ -899,26 +970,208 @@ pub fn sync_window_decorations(
                 decoration_host,
                 scene,
                 renderer,
-                win.id,
+                entry.id,
                 pass,
                 &mut updated,
             )
             .map(|id| (id, pass.mode))
         });
 
+        let label = if overview_active {
+            let spec = WindowLabelSpec {
+                window_id: entry.id,
+                title: entry.title,
+                app_id: entry.app_id,
+                badge: entry.badge,
+                max_width: entry.vis_w,
+                height: DEFAULT_LABEL_HEIGHT,
+                selected: overview_selected == Some(entry.id),
+                hovered: overview_hovered == Some(entry.id),
+            };
+            let compiled_label =
+                state
+                    .ssd_engine
+                    .compile_window_label(&spec, &snap.tokens, theme_rev);
+            sync_window_label_pass(
+                ctx,
+                decoration_host,
+                scene,
+                renderer,
+                entry.id,
+                &compiled_label,
+                &state.ssd_engine,
+                &mut updated,
+            )
+            .map(|surf_id| (surf_id, compiled_label.width, compiled_label.height))
+        } else {
+            None
+        };
+
+        let tab_indicator = if !overview_active
+            && let Some(ref tab_spec) = entry.tab_strip
+            && let Some(compiled_tab) = state.ssd_engine.compile_tab_indicator(
+                tab_spec,
+                entry.vis_w,
+                entry.vis_h,
+                &snap.tokens,
+                theme_rev,
+            ) {
+            sync_tab_indicator_pass(
+                ctx,
+                decoration_host,
+                scene,
+                renderer,
+                entry.id,
+                &compiled_tab,
+                &mut updated,
+            )
+            .map(|surf_id| {
+                (
+                    surf_id,
+                    compiled_tab.offset_x,
+                    compiled_tab.offset_y,
+                    compiled_tab.width,
+                    compiled_tab.height,
+                )
+            })
+        } else {
+            None
+        };
+
         next_plans.insert(
-            win.id,
+            entry.id,
             WindowDecorationPlan {
                 client_radii: compiled.client_radii,
                 continuous_corners: compiled.continuous_corners,
                 underlay,
                 overlay,
+                label,
+                tab_indicator,
             },
         );
     }
 
+    scene
+        .decoration_backings
+        .retain(|surf_id, _| match surf_id {
+            DecorationSurfaceId::WindowLabel { window_id } => next_plans
+                .get(window_id)
+                .and_then(|plan| plan.label)
+                .is_some_and(|(id, _, _)| id == *surf_id),
+            DecorationSurfaceId::TabIndicator { window_id } => next_plans
+                .get(window_id)
+                .and_then(|plan| plan.tab_indicator)
+                .is_some_and(|(id, _, _, _, _)| id == *surf_id),
+            DecorationSurfaceId::NineSlicePatch(_)
+            | DecorationSurfaceId::WindowFullFrame { .. } => true,
+        });
     scene.window_decorations = next_plans;
     updated
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors explicit VulkanHostContext + decoration/scene/renderer/label/atlas inputs"
+)]
+fn sync_window_label_pass(
+    ctx: &VulkanHostContext,
+    decoration_host: &mut DecorationRenderHost,
+    scene: &mut SceneRenderState,
+    renderer: &mut GlesRenderer,
+    window_id: WindowId,
+    compiled: &CompiledWindowLabel,
+    ssd_engine: &SsdEngine,
+    updated: &mut bool,
+) -> Option<DecorationSurfaceId> {
+    let draw_meta = match decoration_host.render_window_label(
+        ctx,
+        window_id,
+        compiled.cache_key,
+        compiled.width,
+        compiled.height,
+        &compiled.instances,
+        ssd_engine.glyph_atlas(),
+    ) {
+        Ok(meta) => meta,
+        Err(err) => {
+            warn!(error = %err, "failed to render overview Rune window label pill");
+            return None;
+        }
+    };
+
+    if sync_decoration_backing(decoration_host, scene, renderer, draw_meta, updated) {
+        return Some(draw_meta.surface_id);
+    }
+
+    if decoration_host.prefers_dmabuf() {
+        decoration_host.switch_to_offscreen();
+        scene.decoration_backings.clear();
+        let retry_meta = decoration_host
+            .render_window_label(
+                ctx,
+                window_id,
+                compiled.cache_key,
+                compiled.width,
+                compiled.height,
+                &compiled.instances,
+                ssd_engine.glyph_atlas(),
+            )
+            .ok()?;
+        if sync_decoration_backing(decoration_host, scene, renderer, retry_meta, updated) {
+            return Some(retry_meta.surface_id);
+        }
+    }
+
+    None
+}
+
+fn sync_tab_indicator_pass(
+    ctx: &VulkanHostContext,
+    decoration_host: &mut DecorationRenderHost,
+    scene: &mut SceneRenderState,
+    renderer: &mut GlesRenderer,
+    window_id: WindowId,
+    compiled: &CompiledTabIndicator,
+    updated: &mut bool,
+) -> Option<DecorationSurfaceId> {
+    let draw_meta = match decoration_host.render_tab_indicator(
+        ctx,
+        window_id,
+        compiled.cache_key,
+        compiled.width,
+        compiled.height,
+        &compiled.instances,
+    ) {
+        Ok(meta) => meta,
+        Err(err) => {
+            warn!(error = %err, "failed to render Rune tab strip indicator");
+            return None;
+        }
+    };
+
+    if sync_decoration_backing(decoration_host, scene, renderer, draw_meta, updated) {
+        return Some(draw_meta.surface_id);
+    }
+
+    if decoration_host.prefers_dmabuf() {
+        decoration_host.switch_to_offscreen();
+        scene.decoration_backings.clear();
+        let retry_meta = decoration_host
+            .render_tab_indicator(
+                ctx,
+                window_id,
+                compiled.cache_key,
+                compiled.width,
+                compiled.height,
+                &compiled.instances,
+            )
+            .ok()?;
+        if sync_decoration_backing(decoration_host, scene, renderer, retry_meta, updated) {
+            return Some(retry_meta.surface_id);
+        }
+    }
+
+    None
 }
 
 fn sync_single_decoration_pass(
@@ -1540,14 +1793,15 @@ pub fn build_scene_elements_with_options(
     let now = Instant::now();
     let mut elements = Vec::new();
     let isolating_window = options.only_window.is_some();
+    let overview_active = state.core.is_overview_active();
 
     // 1. Pointer cursor (topmost on bare-metal TTY outputs). Honors client cursor surfaces,
     // hidden cursors (e.g. fullscreen YouTube), and active FPS pointer locks while keeping our
-    // software cursor visible over the Start Menu or exclusive shell overlay.
+    // software cursor visible over the Start Menu, exclusive shell overlay, or overview mode.
     if options.include_cursor
         && let Some(cursor) = cursor_buffer
     {
-        let force_default_cursor = state.shell.has_visible_overlay_or_launcher();
+        let force_default_cursor = state.shell.has_visible_overlay_or_launcher() || overview_active;
         let locked_hidden = !force_default_cursor && state.is_pointer_locked();
         match &state.cursor_status {
             _ if locked_hidden => {}
@@ -1667,9 +1921,11 @@ pub fn build_scene_elements_with_options(
         .windows_back_to_front()
         .into_iter()
         .filter(|win| options.only_window.is_none_or(|target| win.id == target))
-        .map(|win| {
-            let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
-            (win.id, pose, win.committed_size, win.fullscreen)
+        .filter_map(|win| {
+            let pose = state
+                .visual_pose(win.id)
+                .unwrap_or_else(|| win.desired_pose.clone());
+            (!pose.hidden).then_some((win.id, pose, win.committed_size, win.fullscreen))
         })
         .collect();
     ordered.sort_by_key(|(id, pose, _, _)| (pose.z_index, *id));
@@ -1677,7 +1933,8 @@ pub fn build_scene_elements_with_options(
 
     // 3a. XWayland override-redirect windows (Steam dropdown menus, tooltips, popups) rendered
     // front-to-back ABOVE all managed windows and the top bar, unclipped at their exact X11 coords.
-    if !isolating_window {
+    // Suppressed while overview mode is active so overview cards stay unobstructed.
+    if !isolating_window && !overview_active {
         for or_win in state.override_redirect_windows.iter().rev() {
             if !or_win.alive() {
                 continue;
@@ -1702,20 +1959,24 @@ pub fn build_scene_elements_with_options(
     }
 
     // 3b. Active xdg_popup trees (Chromium context menus, tooltips, dropdowns, submenus) rendered
-    // ABOVE all windows and the top bar, unclipped by parent window bounds.
-    for &(win_id, pose, _, _) in &ordered {
-        let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
-            continue;
-        };
-        let win_x = pose.rect.x.round() as i32;
-        let win_y = pose.rect.y.round() as i32;
-        let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
-        for (popup, popup_loc) in popups.into_iter().rev() {
-            let popup_geo_loc = popup.geometry().loc;
-            let px = win_x + popup_loc.x - popup_geo_loc.x;
-            let py = win_y + popup_loc.y - popup_geo_loc.y;
-            let popup_elems =
-                render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
+    // ABOVE all windows and the top bar, unclipped by parent window bounds. Suppressed in overview.
+    if !overview_active {
+        for (win_id, pose, _, _) in &ordered {
+            let win_id = *win_id;
+            let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
+                continue;
+            };
+            let win_x = pose.rect.x.round() as i32;
+            let win_y = pose.rect.y.round() as i32;
+            let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
+            for (popup, popup_loc) in popups.into_iter().rev() {
+                let popup_geo_loc = popup.geometry().loc;
+                let px = win_x + popup_loc.x - popup_geo_loc.x;
+                let py = win_y + popup_loc.y - popup_geo_loc.y;
+                let popup_elems = render_elements_from_surface_tree::<
+                    _,
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
                     renderer,
                     popup.wl_surface(),
                     (px, py),
@@ -1723,8 +1984,9 @@ pub fn build_scene_elements_with_options(
                     pose.opacity,
                     Kind::Unspecified,
                 );
-            for elem in popup_elems {
-                elements.push(KylverRenderElement::Popup(elem));
+                for elem in popup_elems {
+                    elements.push(KylverRenderElement::Popup(elem));
+                }
             }
         }
     }
@@ -1742,6 +2004,30 @@ pub fn build_scene_elements_with_options(
         )?;
     }
 
+    // Optional scroll drag drop-zone preview (rendered above tiled windows and below the grabbed
+    // window).
+    let drop_preview_rect = if !isolating_window && !overview_active {
+        state.core.drop_preview().map(|preview| {
+            Rectangle::<i32, Physical>::new(
+                (preview.x.round() as i32, preview.y.round() as i32).into(),
+                (
+                    (preview.width.round() as i32).max(1),
+                    (preview.height.round() as i32).max(1),
+                )
+                    .into(),
+            )
+        })
+    } else {
+        None
+    };
+    let drop_preview_color = if drop_preview_rect.is_some() {
+        let accent = state.theme_store.snapshot().tokens.border.accent;
+        Color32F::new(accent.r, accent.g, accent.b, DROP_PREVIEW_ALPHA)
+    } else {
+        Color32F::new(0.0, 0.0, 0.0, 0.0)
+    };
+    let mut drop_preview_emitted = false;
+
     // 5. Managed windows in front-to-back order.
     for (win_id, pose, committed_size, is_fullscreen) in ordered {
         let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
@@ -1756,6 +2042,52 @@ pub fn build_scene_elements_with_options(
         let clip_rect = Rectangle::<i32, Physical>::new((x, y).into(), (vis_w, vis_h).into());
 
         let deco_plan = scene.window_decorations.get(&win_id).copied();
+
+        // 5a-0. Overview per-window label pill centered directly beneath the live spring-reconciled
+        // card rect (0-frame lag at 120 Hz), or Niri-style tab strip indicator above the border.
+        if overview_active
+            && let Some(plan) = deco_plan
+            && let Some((label_surf_id, label_w, label_h)) = plan.label
+            && let Some(backing) = scene.decoration_backings.get(&label_surf_id)
+        {
+            let lw = i32::try_from(label_w).unwrap_or(1).max(1);
+            let lh = i32::try_from(label_h).unwrap_or(1).max(1);
+            let label_x = x + (vis_w - lw) / 2;
+            let label_y = y + vis_h + OVERVIEW_LABEL_GAP;
+            let src = Rectangle::<f64, Logical>::new(
+                (0.0, 0.0).into(),
+                (f64::from(lw), f64::from(lh)).into(),
+            );
+            push_decoration_subquad(
+                &mut elements,
+                renderer,
+                backing,
+                src,
+                (f64::from(label_x), f64::from(label_y)),
+                (lw, lh),
+                pose.opacity,
+            )?;
+        } else if !overview_active
+            && let Some(plan) = deco_plan
+            && let Some((tab_surf_id, off_x, off_y, tab_w, tab_h)) = plan.tab_indicator
+            && let Some(backing) = scene.decoration_backings.get(&tab_surf_id)
+        {
+            let tw = i32::try_from(tab_w).unwrap_or(1).max(1);
+            let th = i32::try_from(tab_h).unwrap_or(1).max(1);
+            let src = Rectangle::<f64, Logical>::new(
+                (0.0, 0.0).into(),
+                (f64::from(tw), f64::from(th)).into(),
+            );
+            push_decoration_subquad(
+                &mut elements,
+                renderer,
+                backing,
+                src,
+                (f64::from(x + off_x), f64::from(y + off_y)),
+                (tw, th),
+                pose.opacity,
+            )?;
+        }
 
         // 5a. Overlay Rune decoration pass (borders + inner rim glow), or fallback solid 4-edge
         // border strips when Vulkan SSD decorations are unavailable.
@@ -1808,7 +2140,13 @@ pub fn build_scene_elements_with_options(
         let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
         let surface_scale = Scale::from((pose_scale, pose_scale));
 
-        let client_radii = deco_plan.map_or([0.0; 4], |p| p.client_radii);
+        let raw_client_radii = deco_plan.map_or([0.0; 4], |p| p.client_radii);
+        let client_radii = if pose.scale < 0.999 {
+            let r_scale = pose.scale.clamp(0.35, 1.0);
+            raw_client_radii.map(|r| r * r_scale)
+        } else {
+            raw_client_radii
+        };
         let continuous_corners = deco_plan.is_some_and(|p| p.continuous_corners);
         let wants_rounded_client =
             !is_fullscreen && client_radii.iter().copied().fold(0.0_f32, f32::max) > 0.5;
@@ -1824,7 +2162,8 @@ pub fn build_scene_elements_with_options(
         };
 
         // 5b. Render live client surface tree anchored by subtracting any Wayland CSD window
-        // geometry offset so Chromium / GTK4 content sits flush inside `clip_rect`.
+        // geometry offset (scaled by `pose_scale`) so Chromium / GTK4 content sits flush inside
+        // `clip_rect` even when zoomed out in overview mode.
         let mut live_surfaces = Vec::new();
         let mut surf_x = x;
         let mut surf_y = y;
@@ -1835,8 +2174,8 @@ pub fn build_scene_elements_with_options(
                 ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
                 ManagedWindow::X11(_) => (0, 0).into(),
             };
-            surf_x = x - geo_offset.x;
-            surf_y = y - geo_offset.y;
+            surf_x = x - (f64::from(geo_offset.x) * pose_scale).round() as i32;
+            surf_y = y - (f64::from(geo_offset.y) * pose_scale).round() as i32;
 
             let rounded_elems = rounded_prog.as_ref().and_then(|prog| {
                 build_rounded_surface_tree(
@@ -1973,6 +2312,49 @@ pub fn build_scene_elements_with_options(
                 pose.opacity,
             )?;
         }
+
+        // Emit scroll drag drop-zone preview immediately behind the grabbed window (and behind
+        // any higher-z floating windows) so it sits cleanly above lower-z tiled windows.
+        if !drop_preview_emitted
+            && grabbed_id == Some(win_id)
+            && let Some(preview_rect) = drop_preview_rect
+        {
+            elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+                scene.drop_preview_id.clone(),
+                preview_rect,
+                CommitCounter::default(),
+                drop_preview_color,
+                Kind::Unspecified,
+            )));
+            drop_preview_emitted = true;
+        }
+    }
+
+    if !drop_preview_emitted && let Some(preview_rect) = drop_preview_rect {
+        elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+            scene.drop_preview_id.clone(),
+            preview_rect,
+            CommitCounter::default(),
+            drop_preview_color,
+            Kind::Unspecified,
+        )));
+    }
+
+    // 5g. Overview backdrop scrim behind all managed windows and above wallpaper / Background /
+    // Bottom shell panels.
+    if overview_active && !isolating_window {
+        let out = state.core.output_size();
+        let scrim_rect = Rectangle::<i32, Physical>::new(
+            (0, 0).into(),
+            (out.width.max(1), out.height.max(1)).into(),
+        );
+        elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+            scene.overview_scrim_id.clone(),
+            scrim_rect,
+            CommitCounter::default(),
+            OVERVIEW_SCRIM_COLOR,
+            Kind::Unspecified,
+        )));
     }
 
     // 6. Out-of-process `kylver-shell` Bottom & Background layer panels behind managed windows.

@@ -272,7 +272,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         let deco_updated = if let (Some(host), Some(deco_host)) =
             (panel_host.as_ref(), decoration_host.as_mut())
         {
-            sync_window_decorations(&state, host, deco_host, &mut scene, backend.renderer())
+            sync_window_decorations(&mut state, host, deco_host, &mut scene, backend.renderer())
         } else {
             false
         };

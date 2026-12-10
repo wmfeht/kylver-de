@@ -7,7 +7,7 @@
 
 use kylver_tokens::Rgba;
 
-use crate::{DecorationStyle, WindowId};
+use crate::{DecorationStyle, TabPosition, TabStripSpec, WindowId};
 
 /// Maximum number of stacked border rings allowed per window decoration.
 pub const MAX_DECORATION_BORDERS: usize = 4;
@@ -1163,7 +1163,7 @@ impl CompiledDecorationSet {
 
 /// Snapshot of a managed window's state passed to decoration evaluators (`CompiledDecorationSet`
 /// and optional Luau `resolve(ctx)` hooks).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WindowDecorationContext {
     /// Unique compositor window identifier.
     pub window_id: WindowId,
@@ -1195,6 +1195,16 @@ pub struct WindowDecorationContext {
     pub app_id: String,
     /// Window title (empty when unset).
     pub title: String,
+    /// Whether compositor overview mode is currently active.
+    pub in_overview: bool,
+    /// Whether this window is the currently selected card in overview mode.
+    pub overview_selected: bool,
+    /// Whether the pointer is currently hovering over this window card in overview mode.
+    pub overview_hovered: bool,
+    /// Current uniform visual scale applied to this window (`1.0` in normal mode).
+    pub scale: f32,
+    /// Optional tab indicator strip metadata emitted by a tabbed layout container.
+    pub tab_strip: Option<TabStripSpec>,
 }
 
 impl Default for WindowDecorationContext {
@@ -1215,6 +1225,11 @@ impl Default for WindowDecorationContext {
             window_count: 1,
             app_id: String::new(),
             title: String::new(),
+            in_overview: false,
+            overview_selected: false,
+            overview_hovered: false,
+            scale: 1.0,
+            tab_strip: None,
         }
     }
 }
@@ -1248,7 +1263,10 @@ impl WindowDecorationContext {
             | (u64::from(self.urgent) << 5)
             | (u64::from(self.xwayland) << 6)
             | (u64::from(self.is_light) << 7)
-            | (u64::from(self.window_count == 1) << 8);
+            | (u64::from(self.window_count == 1) << 8)
+            | (u64::from(self.in_overview) << 9)
+            | (u64::from(self.overview_selected) << 10)
+            | (u64::from(self.overview_hovered) << 11);
         mix_u64(&mut h, flags);
         mix_u64(
             &mut h,
@@ -1261,6 +1279,32 @@ impl WindowDecorationContext {
         );
         mix_u64(&mut h, u64::from(self.workspace));
         mix_u64(&mut h, self.window_count as u64);
+        let quantized_scale = if self.scale.is_finite() {
+            (self.scale.clamp(0.0, 10.0) * 1000.0).round() as u64
+        } else {
+            1000
+        };
+        mix_u64(&mut h, quantized_scale);
+        if let Some(strip) = &self.tab_strip {
+            mix_u64(&mut h, 1);
+            mix_u64(
+                &mut h,
+                match strip.position {
+                    TabPosition::Left => 0,
+                    TabPosition::Right => 1,
+                    TabPosition::Top => 2,
+                    TabPosition::Bottom => 3,
+                },
+            );
+            mix_u64(&mut h, u64::from(strip.place_within_column));
+            mix_u64(&mut h, strip.tabs.len() as u64);
+            for tab in &strip.tabs {
+                mix_u64(&mut h, tab.id.0);
+                mix_u64(&mut h, u64::from(tab.active) | (u64::from(tab.urgent) << 1));
+            }
+        } else {
+            mix_u64(&mut h, 0);
+        }
         mix_str(&mut h, &self.layout_id);
         mix_str(&mut h, &self.app_id);
         mix_str(&mut h, &self.title);

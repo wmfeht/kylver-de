@@ -12,12 +12,13 @@ use std::{
     time::Duration,
 };
 
-use kylver_core::{Action, KeyChord, WindowId};
+use kylver_core::{Action, Direction, KeyChord, LayoutValue, WindowId};
 use mlua::{Function, Lua, RegistryKey, Table, Value};
 use tracing::{info, warn};
 
 use crate::{
     error::LuauError,
+    layout::lua_to_layout_value,
     manifest::{Capability, DefaultValue, PluginKind, PluginManifest},
     sandbox::{DEFAULT_LAYOUT_BUDGET, create_sandboxed_vm, run_with_budget},
 };
@@ -38,6 +39,10 @@ pub struct WorkflowContext {
     pub master_ratio: f32,
     /// Whether the currently focused window is floating.
     pub focused_floating: bool,
+    /// Active workspace's layout plugin ID (e.g. `"kylver.master"`, `"kylver.scroll"`).
+    pub active_layout: String,
+    /// Whether the global `Mod+O` horizontal window overview is currently active.
+    pub overview_active: bool,
 }
 
 /// A loaded, sandboxed `.luau` keybind/workflow plugin.
@@ -140,6 +145,10 @@ impl LuauWorkflowPlugin {
     /// Invokes the handler registered for `chord`, if any, enforcing declared capabilities on
     /// every returned [`Action`].
     ///
+    /// Returns `Ok(None)` when `chord` is unbound or the handler returns `nil` (indicating the
+    /// key should pass through to clients), and `Ok(Some(actions))` when the handler returns an
+    /// action table or list (including `{}` to explicitly intercept with no actions).
+    ///
     /// # Errors
     /// Returns [`LuauError::CapabilityDenied`], [`LuauError::BudgetExceeded`],
     /// [`LuauError::InvalidOutput`], or [`LuauError::Runtime`] if the callback fails or violates
@@ -153,12 +162,15 @@ impl LuauWorkflowPlugin {
             return Ok(None);
         };
 
-        let raw_actions = run_with_budget(&self.lua, &self.manifest.id, self.budget, || {
+        let Some(raw_actions) = run_with_budget(&self.lua, &self.manifest.id, self.budget, || {
             let handler: Function = self.lua.registry_value(reg_key)?;
             let lua_ctx = build_workflow_ctx(&self.lua, ctx, &self.manifest.defaults)?;
             let ret: Value = handler.call(lua_ctx)?;
             parse_returned_actions(&self.manifest.id, ret)
-        })?;
+        })?
+        else {
+            return Ok(None);
+        };
 
         let mut validated = Vec::with_capacity(raw_actions.len());
         for action in raw_actions {
@@ -369,6 +381,7 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (true, "4") => Some(vec![Action::MoveFocusedToWorkspace(4)]),
         (true, "5") => Some(vec![Action::MoveFocusedToWorkspace(5)]),
         (false, "space") => Some(vec![Action::ToggleLauncher]),
+        (false, "o") => Some(vec![Action::ToggleOverview]),
         (true, "e") => Some(vec![Action::Quit]),
         _ => None,
     }
@@ -512,6 +525,63 @@ fn build_kylver_api(
             Ok(tbl)
         })?,
     )?;
+    action_tbl.set(
+        "toggle_overview",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_overview"))?,
+    )?;
+    action_tbl.set(
+        "focus_direction",
+        lua.create_function(|lua_ctx, dir: String| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "focus_direction")?;
+            tbl.set("dir", dir)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "move_direction",
+        lua.create_function(|lua_ctx, dir: String| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "move_direction")?;
+            tbl.set("dir", dir)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "toggle_fullscreen",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_fullscreen"))?,
+    )?;
+    action_tbl.set(
+        "switch_focus_floating_tiling",
+        lua.create_function(|lua_ctx, ()| {
+            make_simple_action(lua_ctx, "switch_focus_floating_tiling")
+        })?,
+    )?;
+    action_tbl.set(
+        "focus_workspace_delta",
+        lua.create_function(|lua_ctx, delta: i32| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "focus_workspace_delta")?;
+            tbl.set("delta", delta)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "focus_workspace_previous",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "focus_workspace_previous"))?,
+    )?;
+    action_tbl.set(
+        "layout_command",
+        lua.create_function(|lua_ctx, (command, args): (String, Option<Table>)| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "layout_command")?;
+            tbl.set("command", command)?;
+            if let Some(args_tbl) = args {
+                tbl.set("args", args_tbl)?;
+            }
+            Ok(tbl)
+        })?,
+    )?;
     api.set("action", action_tbl)?;
 
     let defaults_tbl = build_defaults_table(lua, defaults)?;
@@ -540,6 +610,8 @@ fn build_workflow_ctx(
     tbl.set("window_count", ctx.window_count)?;
     tbl.set("master_ratio", f64::from(ctx.master_ratio))?;
     tbl.set("focused_floating", ctx.focused_floating)?;
+    tbl.set("active_layout", ctx.active_layout.as_str())?;
+    tbl.set("overview_active", ctx.overview_active)?;
     tbl.set("defaults", build_defaults_table(lua, defaults)?)?;
     Ok(tbl)
 }
@@ -560,20 +632,20 @@ fn build_defaults_table(
     Ok(tbl)
 }
 
-fn parse_returned_actions(plugin_id: &str, value: Value) -> mlua::Result<Vec<Action>> {
+fn parse_returned_actions(plugin_id: &str, value: Value) -> mlua::Result<Option<Vec<Action>>> {
     match value {
-        Value::Nil => Ok(Vec::new()),
+        Value::Nil => Ok(None),
         Value::Table(tbl) => {
             // Allow returning either a single action table `{ type = "..." }` or a list of them.
             if tbl.get::<Option<String>>("type")?.is_some() {
-                return Ok(vec![parse_single_action(plugin_id, &tbl)?]);
+                return Ok(Some(vec![parse_single_action(plugin_id, &tbl)?]));
             }
             let mut out = Vec::new();
             for item in tbl.sequence_values::<Table>() {
                 let action_tbl = item?;
                 out.push(parse_single_action(plugin_id, &action_tbl)?);
             }
-            Ok(out)
+            Ok(Some(out))
         }
         other => Err(mlua::Error::RuntimeError(format!(
             "workflow `{plugin_id}` handler must return nil or action table(s), got {}",
@@ -626,8 +698,47 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
             }
             Ok(Action::Spawn { program, args })
         }
+        "toggle_overview" => Ok(Action::ToggleOverview),
+        "focus_direction" => {
+            let raw: String = tbl.get("dir")?;
+            Ok(Action::FocusDirection(parse_direction(plugin_id, &raw)?))
+        }
+        "move_direction" => {
+            let raw: String = tbl.get("dir")?;
+            Ok(Action::MoveDirection(parse_direction(plugin_id, &raw)?))
+        }
+        "toggle_fullscreen" => Ok(Action::ToggleFullscreen),
+        "switch_focus_floating_tiling" => Ok(Action::SwitchFocusBetweenFloatingAndTiling),
+        "focus_workspace_delta" => {
+            let delta: i32 = tbl.get("delta")?;
+            Ok(Action::FocusWorkspaceDelta(delta))
+        }
+        "focus_workspace_previous" => Ok(Action::FocusWorkspacePrevious),
+        "layout_command" => {
+            let command: String = tbl.get("command")?;
+            let mut args: BTreeMap<String, LayoutValue> = BTreeMap::new();
+            if let Some(args_tbl) = tbl.get::<Option<Table>>("args")? {
+                for pair in args_tbl.pairs::<String, Value>() {
+                    let (k, v) = pair?;
+                    args.insert(k, lua_to_layout_value(v, 0)?);
+                }
+            }
+            Ok(Action::LayoutCommand { command, args })
+        }
         other => Err(mlua::Error::RuntimeError(format!(
             "workflow `{plugin_id}` returned unknown action type `{other}`"
+        ))),
+    }
+}
+
+fn parse_direction(plugin_id: &str, raw: &str) -> mlua::Result<Direction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" => Ok(Direction::Left),
+        "right" => Ok(Direction::Right),
+        "up" => Ok(Direction::Up),
+        "down" => Ok(Direction::Down),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "workflow `{plugin_id}` returned unknown direction `{other}`"
         ))),
     }
 }
