@@ -52,7 +52,17 @@ notify = "8.2"
 rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297", default-features = false, features = ["embedded-fonts"] }
 rustix = { version = "1.1", default-features = false, features = ["fs"] }
 serde = { version = "1.0", features = ["derive"] }
-smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "backend_winit", "renderer_gl"] }
+smithay = { version = "0.7", default-features = false, features = [
+    "wayland_frontend",
+    "desktop",
+    "backend_winit",
+    "backend_drm",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "renderer_gl",
+] }
 tempfile = "3"
 thiserror = "2.0"
 toml = "1.1"

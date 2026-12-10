@@ -9,6 +9,10 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliBackend {
+    /// Auto-detect: `nested` if `WAYLAND_DISPLAY`/`DISPLAY` is set, otherwise bare-metal `drm`.
+    Auto,
+    /// Bare-metal Linux TTY backend (DRM/KMS + GBM + EGL/GLES + libseat + libinput).
+    Drm,
     /// Windowed nested development backend (winit + GLES).
     Nested,
     /// Headless Wayland server backend (no GPU or host display required).
@@ -18,6 +22,8 @@ enum CliBackend {
 impl From<CliBackend> for BackendKind {
     fn from(value: CliBackend) -> Self {
         match value {
+            CliBackend::Auto => Self::detect_default(),
+            CliBackend::Drm => Self::Drm,
             CliBackend::Nested => Self::Nested,
             CliBackend::Headless => Self::Headless,
         }
@@ -28,7 +34,7 @@ impl From<CliBackend> for BackendKind {
 #[command(name = "kylver", version, about = "Kylver unified Wayland compositor")]
 struct Cli {
     /// Execution backend to launch.
-    #[arg(long, value_enum, default_value_t = CliBackend::Nested)]
+    #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
     backend: CliBackend,
 
     /// Explicit WAYLAND_DISPLAY socket name (auto-assigned if omitted).

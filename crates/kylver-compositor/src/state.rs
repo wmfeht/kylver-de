@@ -14,7 +14,7 @@ use smithay::{
         allocator::{Format, dmabuf::Dmabuf},
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-            KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+            KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
         renderer::utils::on_commit_buffer_handler,
     },
@@ -132,6 +132,8 @@ pub struct KylverState {
     pub start_time: Instant,
     /// Set to `true` when the compositor should exit its event loop.
     pub should_quit: bool,
+    /// Pending Linux virtual terminal switch requested via `Ctrl+Alt+F1..F12`.
+    pub pending_vt_switch: Option<i32>,
     /// Whether renderer buffer bookkeeping (`on_commit_buffer_handler`) should run on commits.
     pub track_renderer_buffers: bool,
     /// Terminal executable used by `Alt+Return` in interactive dev sessions.
@@ -236,6 +238,7 @@ impl KylverState {
             pointer_location: (0.0, 0.0).into(),
             start_time: now,
             should_quit: false,
+            pending_vt_switch: None,
             track_renderer_buffers,
             terminal_cmd,
         })
@@ -400,6 +403,7 @@ impl KylverState {
                 if let Err(err) = Command::new(&program)
                     .args(&args)
                     .env("WAYLAND_DISPLAY", &self.socket_name)
+                    .env("XDG_SESSION_TYPE", "wayland")
                     .env_remove("WAYLAND_SOCKET")
                     .env_remove("DISPLAY")
                     .spawn()
@@ -416,15 +420,63 @@ impl KylverState {
 
     /// Updates output geometry and runs [`Action::OutputResized`].
     pub fn resize_output(&mut self, size: Size) {
+        self.resize_output_with_refresh(size, 60_000);
+    }
+
+    /// Updates output geometry with an explicit refresh rate in millihertz (e.g. `120_000` for
+    /// 120 Hz) and runs [`Action::OutputResized`].
+    pub fn resize_output_with_refresh(&mut self, size: Size, refresh_mhz: i32) {
         let clamped = Size::new(size.width.max(1), size.height.max(1));
         let mode = OutputMode {
             size: (clamped.width, clamped.height).into(),
-            refresh: 60_000,
+            refresh: refresh_mhz.max(1_000),
         };
         self.output
             .change_current_state(Some(mode), None, None, None);
         self.output.set_preferred(mode);
         self.dispatch(Action::OutputResized(clamped));
+    }
+
+    /// Consumes a pending virtual terminal switch target (`1..=12`) triggered via `Ctrl+Alt+F1..F12`.
+    #[must_use]
+    pub fn take_pending_vt_switch(&mut self) -> Option<i32> {
+        self.pending_vt_switch.take()
+    }
+
+    /// Clamps a logical pointer position to the current primary output bounds.
+    #[must_use]
+    pub fn clamp_pointer(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let out_size = self.core.output_size();
+        let max_x = f64::from((out_size.width - 1).max(0));
+        let max_y = f64::from((out_size.height - 1).max(0));
+        (pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)).into()
+    }
+
+    /// Applies a clamped pointer position to either an active grab or Wayland client pointer focus.
+    pub fn apply_pointer_motion(&mut self, pos: Point<f64, Logical>, time_msec: u32) {
+        let pos = self.clamp_pointer(pos);
+        self.pointer_location = pos;
+
+        if self.core.active_grab().is_some() {
+            self.dispatch(Action::UpdateGrab {
+                pointer: (pos.x as f32, pos.y as f32),
+            });
+            return;
+        }
+
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = self.surface_under_pointer();
+        let pointer = self.pointer.clone();
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial,
+                time: time_msec,
+            },
+        );
+        pointer.frame(self);
     }
 
     /// Sends Wayland frame-done callbacks to every mapped toplevel surface tree.
@@ -453,6 +505,10 @@ impl KylverState {
                     |state, modifiers, keysym_handle| {
                         state.modifiers = *modifiers;
                         if key_state == KeyState::Pressed {
+                            if let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw()) {
+                                state.pending_vt_switch = Some(vt);
+                                return FilterResult::Intercept(Vec::new());
+                            }
                             let sym = keysym_handle
                                 .raw_syms()
                                 .first()
@@ -486,31 +542,14 @@ impl KylverState {
                     }
                 }
             }
+            InputEvent::PointerMotion { event } => {
+                let next = self.pointer_location + event.delta();
+                self.apply_pointer_motion(next, event.time_msec());
+            }
             InputEvent::PointerMotionAbsolute { event } => {
                 let out_size = self.core.output_size();
                 let pos = event.position_transformed((out_size.width, out_size.height).into());
-                self.pointer_location = pos;
-
-                if self.core.active_grab().is_some() {
-                    self.dispatch(Action::UpdateGrab {
-                        pointer: (pos.x as f32, pos.y as f32),
-                    });
-                    return;
-                }
-
-                let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under_pointer();
-                let pointer = self.pointer.clone();
-                pointer.motion(
-                    self,
-                    under,
-                    &MotionEvent {
-                        location: pos,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
+                self.apply_pointer_motion(pos, event.time_msec());
             }
             InputEvent::PointerButton { event } => {
                 const BTN_LEFT: u32 = 0x110;
@@ -823,3 +862,16 @@ delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
 delegate_seat!(KylverState);
 delegate_data_device!(KylverState);
+
+/// Decodes XKB `XF86_Switch_VT_1..=XF86_Switch_VT_12` keysyms (`Ctrl+Alt+F1..F12`) into Linux
+/// virtual terminal numbers `1..=12`.
+#[must_use]
+pub const fn vt_switch_target(raw_keysym: u32) -> Option<i32> {
+    const XF86_SWITCH_VT_1: u32 = 0x1008_fe01;
+    const XF86_SWITCH_VT_12: u32 = 0x1008_fe0c;
+    if raw_keysym >= XF86_SWITCH_VT_1 && raw_keysym <= XF86_SWITCH_VT_12 {
+        Some((raw_keysym - XF86_SWITCH_VT_1 + 1) as i32)
+    } else {
+        None
+    }
+}

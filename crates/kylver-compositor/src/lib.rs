@@ -19,10 +19,34 @@ pub use backend::headless::{HeadlessHandle, spawn_headless};
 /// Compositor execution backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
+    /// Bare-metal Linux TTY backend (DRM/KMS + GBM + EGL/GLES + `libseat` + `libinput`).
+    Drm,
     /// Windowed nested dev backend (`winit` + `GlesRenderer`).
     Nested,
     /// Headless Wayland server backend (`calloop`, no GPU/display required).
     Headless,
+}
+
+impl BackendKind {
+    /// Automatically chooses [`Self::Nested`] when launched inside an existing Wayland or X11
+    /// session (`WAYLAND_DISPLAY` or `DISPLAY` is set), and [`Self::Drm`] when launched directly
+    /// from a bare Linux TTY.
+    #[must_use]
+    pub fn detect_default() -> Self {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty());
+        let x11 = std::env::var_os("DISPLAY").filter(|v| !v.is_empty());
+        Self::detect_default_from_env(wayland.is_some(), x11.is_some())
+    }
+
+    /// Pure environment helper backing [`Self::detect_default`].
+    #[must_use]
+    pub const fn detect_default_from_env(has_wayland: bool, has_x11: bool) -> Self {
+        if has_wayland || has_x11 {
+            Self::Nested
+        } else {
+            Self::Drm
+        }
+    }
 }
 
 /// Configuration for starting the `kylver` compositor.
@@ -67,6 +91,7 @@ impl Default for CompositorConfig {
 /// Returns an error if the selected backend fails to initialize or encounters a fatal loop error.
 pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     match config.backend {
+        BackendKind::Drm => backend::drm::run(config),
         BackendKind::Nested => backend::nested::run(config),
         BackendKind::Headless => backend::headless::run(config),
     }
@@ -90,6 +115,7 @@ pub(crate) fn spawn_initial_command(cmd: &[String], socket_name: &str) {
     if let Err(err) = Command::new(program)
         .args(args)
         .env("WAYLAND_DISPLAY", socket_name)
+        .env("XDG_SESSION_TYPE", "wayland")
         .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY")
         .spawn()
@@ -135,5 +161,69 @@ mod tests {
         let _ = reduce(&mut core, Action::SwitchWorkspace(target_ws));
         assert_eq!(core.active_workspace(), 3);
         assert!(core.windows_back_to_front().is_empty());
+    }
+
+    #[test]
+    fn backend_auto_detection_prefers_drm_on_bare_tty() {
+        use crate::BackendKind;
+        assert_eq!(
+            BackendKind::detect_default_from_env(false, false),
+            BackendKind::Drm
+        );
+        assert_eq!(
+            BackendKind::detect_default_from_env(true, false),
+            BackendKind::Nested
+        );
+        assert_eq!(
+            BackendKind::detect_default_from_env(false, true),
+            BackendKind::Nested
+        );
+    }
+
+    #[test]
+    fn vt_switch_keysym_decoding_maps_f1_through_f12() {
+        use crate::state::vt_switch_target;
+        assert_eq!(vt_switch_target(0x1008_fe01), Some(1));
+        assert_eq!(vt_switch_target(0x1008_fe02), Some(2));
+        assert_eq!(vt_switch_target(0x1008_fe0c), Some(12));
+        assert_eq!(vt_switch_target(0x1008_fe00), None);
+        assert_eq!(vt_switch_target(0x0061), None);
+    }
+
+    #[test]
+    fn software_cursor_sprite_has_opaque_outline_and_white_fill() {
+        use crate::backend::render::{CURSOR_HEIGHT, CURSOR_WIDTH, create_cursor_buffer};
+        let buf = create_cursor_buffer();
+        let _ = buf;
+        let rgba = crate::backend::render::rasterize_cursor_rgba(&[
+            "X...............",
+            "XX..............",
+            "X.X.............",
+            "X..X............",
+            "X...X...........",
+            "X....X..........",
+            "X.....X.........",
+            "X......X........",
+            "X.......X.......",
+            "X........X......",
+            "X.........X.....",
+            "X..........X....",
+            "X......XXXXX....",
+            "X...X..X........",
+            "X..X.X..X.......",
+            "X.X..X..X.......",
+            "XX....X..X......",
+            "X.....X..X......",
+            ".......X..X.....",
+            ".......X..X.....",
+            "........XX......",
+            "................",
+        ]);
+        assert_eq!(rgba.len(), (CURSOR_WIDTH * CURSOR_HEIGHT * 4) as usize);
+        // Hotspot (0, 0) is dark opaque outline.
+        assert_eq!(&rgba[0..4], &[11, 14, 20, 255]);
+        // Interior pixel at (1, 2) is bright opaque fill.
+        let idx = (2 * (CURSOR_WIDTH as usize) + 1) * 4;
+        assert_eq!(&rgba[idx..idx + 4], &[244, 247, 252, 255]);
     }
 }

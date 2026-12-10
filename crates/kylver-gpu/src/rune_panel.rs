@@ -104,6 +104,12 @@ impl<S: 'static> RunePanelRenderer<S> {
         self.runtime.pressing()
     }
 
+    /// Returns whether the panel currently has an active animation or pending dirty redraw.
+    #[must_use]
+    pub const fn needs_render(&self) -> bool {
+        self.dirty || self.animating
+    }
+
     /// Returns the center `(x, y)` in panel-local coordinates of the mounted element with `key`,
     /// if present in the last laid-out frame.
     #[must_use]
