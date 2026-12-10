@@ -119,4 +119,72 @@ return {
 			enabled = false,
 		},
 	},
+	resolve = function(ctx: any): any
+		if not ctx.in_overview then
+			return nil
+		end
+		if ctx.overview_selected then
+			return {
+				enabled = true,
+				border = {
+					width = 3,
+					placement = "outside",
+					gradient = {
+						kind = "conic",
+						angle_deg = 45,
+						speed_deg_per_sec = 42,
+						stops = {
+							{ pos = 0.00, color = "border.accent" },
+							{ pos = 0.35, color = "#cba6f7" },
+							{ pos = 0.65, color = "#74c7ec" },
+							{ pos = 1.00, color = "border.accent" },
+						},
+					},
+				},
+				glow = {
+					{
+						placement = "outer",
+						blur = 26,
+						spread = 2,
+						color = "surface.accent",
+						opacity = 0.38,
+					},
+					{
+						placement = "inner",
+						blur = 6,
+						spread = 0,
+						color = "border.accent",
+						opacity = 0.22,
+					},
+				},
+			}
+		elseif ctx.overview_hovered then
+			return {
+				enabled = true,
+				border = {
+					width = 2,
+					placement = "outside",
+					color = { token = "border.accent", alpha = 0.75 },
+				},
+				glow = {
+					{
+						placement = "outer",
+						blur = 16,
+						spread = 1,
+						color = "surface.accent",
+						opacity = 0.20,
+					},
+				},
+			}
+		end
+		return {
+			enabled = true,
+			border = {
+				width = 2,
+				placement = "outside",
+				color = "border.subtle",
+			},
+			glow = {},
+		}
+	end,
 }

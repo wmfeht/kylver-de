@@ -6,17 +6,19 @@
 //! 1. **LRU 9-Slice Patch Cache**: renders tiny canonical patches once per content hash and shares
 //!    them across all windows with identical visual state (0 GPU work during 120 Hz spring
 //!    resizes/drags).
-//! 2. **128px-Bucketed Per-Window Targets**: renders aspect-dependent angled/conic/dashed borders
-//!    into quantized targets so live resizes reuse the same `VkImage` / DMA-BUF FD without
-//!    allocation churn.
+//! 2. **Bucketed Per-Window Targets**: renders aspect-dependent angled/conic/dashed borders,
+//!    overview window label pills (with an incrementally synchronized CPU [`rune::text::Atlas`]),
+//!    and Niri-style tab strip indicators into quantized targets so live resizes and overview
+//!    panning/zooming reuse `VkImage` / DMA-BUF allocations with zero GPU redraws on cache hit.
 
 use std::collections::{HashMap, HashSet};
 
 use kylver_core::WindowId;
 use rune::render::{Instance, OFFSCREEN_FORMAT, Renderer};
-use rune::text::Atlas;
+use rune::text::{ATLAS_SIZE, Atlas};
 use tracing::{debug, info};
 
+use crate::atlas_mirror::ATLAS_START_ROWS;
 use crate::device::VulkanHostContext;
 use crate::dmabuf_bridge::{PanelRenderOutput, PanelRenderTarget};
 use crate::error::GpuError;
@@ -26,6 +28,10 @@ use crate::gradient_ring::{GradientRingDraw, GradientRingPipeline};
 const MAX_PATCH_CACHE_ENTRIES: usize = 64;
 /// Quantization bucket size (in pixels) for full-frame per-window decoration targets.
 const BUCKET_STEP_PX: u32 = 128;
+/// Quantization bucket size (in pixels) for compact label pill and tab strip surfaces.
+const COMPACT_BUCKET_STEP_PX: u32 = 64;
+/// Minimum CPU row allocation step matching Rune's `ATLAS_CPU_START_ROWS`.
+const ATLAS_CPU_START_ROWS: u32 = 128;
 
 /// Unique key identifying a GPU backing surface managed by [`DecorationRenderHost`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +45,55 @@ pub enum DecorationSurfaceId {
         /// Pass discriminator (`0` = underlay, `1` = overlay).
         pass_tag: u8,
     },
+    /// Per-window overview label pill surface rendered with text and vector icon glyphs.
+    WindowLabel {
+        /// Owning compositor window ID.
+        window_id: WindowId,
+    },
+    /// Per-window Niri-style tabbed-column indicator strip surface.
+    TabIndicator {
+        /// Owning compositor window ID.
+        window_id: WindowId,
+    },
+}
+
+/// Internal lookup key for per-window bucketed GPU surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WindowSurfaceKey {
+    FullFrame { window_id: WindowId, pass_tag: u8 },
+    Label { window_id: WindowId },
+    TabIndicator { window_id: WindowId },
+}
+
+impl WindowSurfaceKey {
+    const fn window_id(self) -> WindowId {
+        match self {
+            Self::FullFrame { window_id, .. }
+            | Self::Label { window_id }
+            | Self::TabIndicator { window_id } => window_id,
+        }
+    }
+
+    const fn to_surface_id(self) -> DecorationSurfaceId {
+        match self {
+            Self::FullFrame {
+                window_id,
+                pass_tag,
+            } => DecorationSurfaceId::WindowFullFrame {
+                window_id,
+                pass_tag,
+            },
+            Self::Label { window_id } => DecorationSurfaceId::WindowLabel { window_id },
+            Self::TabIndicator { window_id } => DecorationSurfaceId::TabIndicator { window_id },
+        }
+    }
+
+    const fn bucket_step(self) -> u32 {
+        match self {
+            Self::FullFrame { .. } => BUCKET_STEP_PX,
+            Self::Label { .. } | Self::TabIndicator { .. } => COMPACT_BUCKET_STEP_PX,
+        }
+    }
 }
 
 /// Metadata returned after syncing a single decoration pass onto the GPU.
@@ -81,14 +136,176 @@ struct BucketedSurface {
     target_height: u32,
 }
 
-/// Shared Rune GPU renderer and surface cache for in-compositor window decorations.
+/// Host-side incremental mirror of an immutable [`rune::text::Atlas`] owned by `kylver-ssd`.
+///
+/// Tracks `rasterized()` and `resets()` counters plus GPU page-0 texture height so steady-state
+/// draws perform zero byte copies and zero GPU uploads while surviving `256 -> 512 -> 1024 -> 2048`
+/// texture growth and `GPU_LOST` resets cleanly.
+struct LocalAtlasSync {
+    atlas: Atlas,
+    gpu_atlas_height: u32,
+    max_seen_row: u32,
+    last_rasterized: u64,
+    last_resets: u64,
+    last_page_rows: u32,
+    last_src_dirty: Option<(u32, u32)>,
+    last_src_ptr: usize,
+    force_full_upload: bool,
+}
+
+impl LocalAtlasSync {
+    fn new() -> Self {
+        Self {
+            atlas: Atlas::new(),
+            gpu_atlas_height: ATLAS_START_ROWS,
+            max_seen_row: 0,
+            last_rasterized: 0,
+            last_resets: 0,
+            last_page_rows: 0,
+            last_src_dirty: None,
+            last_src_ptr: 0,
+            force_full_upload: false,
+        }
+    }
+
+    const fn atlas_mut(&mut self) -> &mut Atlas {
+        &mut self.atlas
+    }
+
+    fn invalidate(&mut self) {
+        self.atlas.invalidate();
+        self.gpu_atlas_height = ATLAS_START_ROWS;
+        self.force_full_upload = true;
+        self.atlas.dirty = (self.max_seen_row > 0).then_some((0, self.max_seen_row));
+    }
+
+    fn sync_from(&mut self, src: &Atlas) {
+        let src_ptr = std::ptr::from_ref(src) as usize;
+        let rasterized = src.rasterized();
+        let resets = src.resets();
+        let page_rows = src.page_rows(0);
+        let src_dirty = src.dirty;
+        let src_changed = self.last_src_ptr != 0 && self.last_src_ptr != src_ptr;
+
+        if !self.force_full_upload
+            && !src_changed
+            && self.last_src_ptr == src_ptr
+            && self.last_rasterized == rasterized
+            && self.last_resets == resets
+            && self.last_page_rows == page_rows
+            && self.last_src_dirty == src_dirty
+        {
+            return;
+        }
+
+        let reset_changed = src_changed || self.last_resets != resets;
+        self.last_src_ptr = src_ptr;
+        self.last_rasterized = rasterized;
+        self.last_resets = resets;
+        self.last_page_rows = page_rows;
+        self.last_src_dirty = src_dirty;
+
+        let available_rows = u32::try_from(src.data.len() / ATLAS_SIZE as usize).unwrap_or(0);
+        let used_rows = page_rows.min(available_rows).min(ATLAS_SIZE);
+
+        if used_rows == 0 {
+            if reset_changed {
+                if self.max_seen_row > 0 {
+                    let old_end = ((self.max_seen_row as usize) * (ATLAS_SIZE as usize))
+                        .min(self.atlas.data.len());
+                    self.atlas.data[..old_end].fill(0);
+                }
+                self.max_seen_row = 0;
+                self.atlas.dirty = None;
+            }
+            self.force_full_upload = false;
+            return;
+        }
+
+        let next_max_seen = if reset_changed {
+            used_rows
+        } else {
+            self.max_seen_row.max(used_rows)
+        };
+        self.ensure_backing_rows(next_max_seen);
+
+        let grows_gpu_texture = next_max_seen > self.gpu_atlas_height;
+        let full_upload = reset_changed || self.force_full_upload || grows_gpu_texture;
+
+        if full_upload {
+            let copy_bytes = (used_rows as usize) * (ATLAS_SIZE as usize);
+            self.atlas.data[..copy_bytes].copy_from_slice(&src.data[..copy_bytes]);
+
+            if reset_changed && used_rows < self.max_seen_row {
+                let old_end = ((self.max_seen_row as usize) * (ATLAS_SIZE as usize))
+                    .min(self.atlas.data.len());
+                self.atlas.data[copy_bytes..old_end].fill(0);
+            }
+
+            self.max_seen_row = next_max_seen;
+            if grows_gpu_texture {
+                self.gpu_atlas_height = self
+                    .max_seen_row
+                    .next_power_of_two()
+                    .clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            }
+            let upload_end = self.max_seen_row.max(used_rows);
+            self.atlas.dirty = Some((0, upload_end));
+            self.force_full_upload = false;
+            return;
+        }
+
+        // Incremental steady-state update: diff rows `0..used_rows` and only copy/mark the minimal
+        // changed row span dirty.
+        let stride = ATLAS_SIZE as usize;
+        let mut first_changed: Option<u32> = None;
+        let mut last_changed: u32 = 0;
+        for row in 0..used_rows {
+            let start = (row as usize) * stride;
+            let end = start + stride;
+            let src_row = &src.data[start..end];
+            let dst_row = &mut self.atlas.data[start..end];
+            if dst_row != src_row {
+                dst_row.copy_from_slice(src_row);
+                if first_changed.is_none() {
+                    first_changed = Some(row);
+                }
+                last_changed = row + 1;
+            }
+        }
+        self.max_seen_row = next_max_seen;
+        if let Some(y0) = first_changed {
+            self.atlas.dirty = Some(match self.atlas.dirty {
+                Some((prev0, prev1)) => (prev0.min(y0), prev1.max(last_changed)),
+                None => (y0, last_changed),
+            });
+        }
+    }
+
+    fn ensure_backing_rows(&mut self, needed_rows: u32) {
+        if needed_rows == 0 {
+            return;
+        }
+        let rows = needed_rows
+            .clamp(ATLAS_CPU_START_ROWS, ATLAS_SIZE)
+            .next_power_of_two()
+            .min(ATLAS_SIZE);
+        let bytes = (rows as usize) * (ATLAS_SIZE as usize);
+        if self.atlas.data.len() < bytes {
+            self.atlas.data.resize(bytes, 0);
+        }
+    }
+}
+
+/// Shared Rune GPU renderer and surface cache for in-compositor window decorations, overview label
+/// pills, and Niri-style tab strip indicators.
 pub struct DecorationRenderHost {
     renderer: Renderer,
-    empty_atlas: Atlas,
+    glyph_sync: LocalAtlasSync,
     gradient_pipeline: GradientRingPipeline,
     prefer_dmabuf: bool,
     patches: HashMap<u64, CachedPatch>,
-    window_surfaces: HashMap<(WindowId, u8), BucketedSurface>,
+    window_surfaces: HashMap<WindowSurfaceKey, BucketedSurface>,
     next_generation: u64,
     tick: u64,
     render_count: u64,
@@ -138,7 +355,7 @@ impl DecorationRenderHost {
         let gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
         Ok(Self {
             renderer,
-            empty_atlas: Atlas::new(),
+            glyph_sync: LocalAtlasSync::new(),
             gradient_pipeline,
             prefer_dmabuf,
             patches: HashMap::new(),
@@ -167,22 +384,34 @@ impl DecorationRenderHost {
         self.patches.len()
     }
 
+    /// Returns the number of currently cached per-window GPU surfaces (full-frame, label pills,
+    /// and tab strip indicators).
+    #[must_use]
+    pub fn window_surface_count(&self) -> usize {
+        self.window_surfaces.len()
+    }
+
     /// Advances the internal LRU clock once per compositor frame.
     pub fn begin_frame(&mut self) {
         self.tick = self.tick.saturating_add(1);
     }
 
-    /// Drops full-frame targets belonging to closed windows and returns their removed keys.
+    /// Drops all cached GPU surfaces (9-slice patches, full-frame passes, overview label pills,
+    /// and tab strip indicators).
+    pub fn clear(&mut self) {
+        self.patches.clear();
+        self.window_surfaces.clear();
+    }
+
+    /// Drops per-window targets (`WindowFullFrame`, `WindowLabel`, and `TabIndicator`) belonging
+    /// to closed windows and returns their removed keys.
     pub fn prune_windows(&mut self, live: &HashSet<WindowId>) -> Vec<DecorationSurfaceId> {
         let mut removed = Vec::new();
-        self.window_surfaces.retain(|&(win_id, pass_tag), _| {
-            if live.contains(&win_id) {
+        self.window_surfaces.retain(|&key, _| {
+            if live.contains(&key.window_id()) {
                 true
             } else {
-                removed.push(DecorationSurfaceId::WindowFullFrame {
-                    window_id: win_id,
-                    pass_tag,
-                });
+                removed.push(key.to_surface_id());
                 false
             }
         });
@@ -201,7 +430,18 @@ impl DecorationRenderHost {
                 pass_tag,
             } => self
                 .window_surfaces
-                .get(&(window_id, pass_tag))
+                .get(&WindowSurfaceKey::FullFrame {
+                    window_id,
+                    pass_tag,
+                })
+                .and_then(|s| s.output.as_ref()),
+            DecorationSurfaceId::WindowLabel { window_id } => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::Label { window_id })
+                .and_then(|s| s.output.as_ref()),
+            DecorationSurfaceId::TabIndicator { window_id } => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::TabIndicator { window_id })
                 .and_then(|s| s.output.as_ref()),
         }
     }
@@ -221,6 +461,31 @@ impl DecorationRenderHost {
         height: u32,
         instances: &[Instance],
         gradient_effects: &[GradientRingDraw],
+    ) -> Result<(DecorationDrawOutput, Vec<DecorationSurfaceId>), GpuError> {
+        self.ensure_nine_slice_patch_inner(
+            ctx,
+            cache_key,
+            width,
+            height,
+            instances,
+            gradient_effects,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper sharing 9-slice caching with optional glyph atlas sync"
+    )]
+    fn ensure_nine_slice_patch_inner(
+        &mut self,
+        ctx: &VulkanHostContext,
+        cache_key: u64,
+        width: u32,
+        height: u32,
+        instances: &[Instance],
+        gradient_effects: &[GradientRingDraw],
+        glyph_atlas: Option<&Atlas>,
     ) -> Result<(DecorationDrawOutput, Vec<DecorationSurfaceId>), GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
@@ -265,7 +530,8 @@ impl DecorationRenderHost {
 
         let target = PanelRenderTarget::new(ctx, width, height, self.prefer_dmabuf)?;
         let generation = self.alloc_generation();
-        let output = self.draw_into_target(ctx, &target, instances, gradient_effects, true)?;
+        let output =
+            self.draw_into_target(ctx, &target, instances, gradient_effects, glyph_atlas, true)?;
         let rendered_output = output.expect("initial draw always produces PanelRenderOutput");
 
         self.patches.insert(
@@ -323,6 +589,126 @@ impl DecorationRenderHost {
         instances: &[Instance],
         gradient_effects: &[GradientRingDraw],
     ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::WindowFullFrame {
+                window_id,
+                pass_tag,
+            },
+            cache_key,
+            content_width,
+            content_height,
+            instances,
+            gradient_effects,
+            None,
+        )
+    }
+
+    /// Renders a per-window overview label pill into a bucketed GPU target using an immutable
+    /// [`rune::text::Atlas`] owned by `kylver-ssd`, skipping all GPU work on `cache_key` hits.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit VulkanHostContext + window/cache/geometry/instance/atlas inputs"
+    )]
+    pub fn render_window_label(
+        &mut self,
+        ctx: &VulkanHostContext,
+        window_id: WindowId,
+        cache_key: u64,
+        content_width: u32,
+        content_height: u32,
+        instances: &[Instance],
+        glyph_atlas: &Atlas,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::WindowLabel { window_id },
+            cache_key,
+            content_width,
+            content_height,
+            instances,
+            &[],
+            Some(glyph_atlas),
+        )
+    }
+
+    /// Renders a per-window Niri-style tab strip indicator into a bucketed GPU target, skipping
+    /// all GPU work on `cache_key` hits.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    pub fn render_tab_indicator(
+        &mut self,
+        ctx: &VulkanHostContext,
+        window_id: WindowId,
+        cache_key: u64,
+        content_width: u32,
+        content_height: u32,
+        instances: &[Instance],
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::TabIndicator { window_id },
+            cache_key,
+            content_width,
+            content_height,
+            instances,
+            &[],
+            None,
+        )
+    }
+
+    /// Renders any [`DecorationSurfaceId`] (full-frame pass, overview label pill, tab indicator,
+    /// or 9-slice patch) with optional incremental synchronization from an external
+    /// [`rune::text::Atlas`], skipping all GPU work whenever `cache_key` and dimensions match the
+    /// last rendered frame.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit VulkanHostContext + surface/cache/geometry/instance/atlas inputs"
+    )]
+    pub fn render_window_surface_with_atlas(
+        &mut self,
+        ctx: &VulkanHostContext,
+        surface_id: DecorationSurfaceId,
+        cache_key: u64,
+        content_width: u32,
+        content_height: u32,
+        instances: &[Instance],
+        gradient_effects: &[GradientRingDraw],
+        glyph_atlas: Option<&Atlas>,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        let key = match surface_id {
+            DecorationSurfaceId::NineSlicePatch(patch_key) => {
+                let (meta, _evicted) = self.ensure_nine_slice_patch_inner(
+                    ctx,
+                    patch_key,
+                    content_width,
+                    content_height,
+                    instances,
+                    gradient_effects,
+                    glyph_atlas,
+                )?;
+                return Ok(meta);
+            }
+            DecorationSurfaceId::WindowFullFrame {
+                window_id,
+                pass_tag,
+            } => WindowSurfaceKey::FullFrame {
+                window_id,
+                pass_tag,
+            },
+            DecorationSurfaceId::WindowLabel { window_id } => WindowSurfaceKey::Label { window_id },
+            DecorationSurfaceId::TabIndicator { window_id } => {
+                WindowSurfaceKey::TabIndicator { window_id }
+            }
+        };
+
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -333,13 +719,9 @@ impl DecorationRenderHost {
             });
         }
 
-        let key = (window_id, pass_tag);
-        let surface_id = DecorationSurfaceId::WindowFullFrame {
-            window_id,
-            pass_tag,
-        };
-        let desired_w = bucket_dim(content_width);
-        let desired_h = bucket_dim(content_height);
+        let step = key.bucket_step();
+        let desired_w = bucket_dim(content_width, step);
+        let desired_h = bucket_dim(content_height, step);
 
         let needs_alloc = match self.window_surfaces.get(&key) {
             None => true,
@@ -373,7 +755,7 @@ impl DecorationRenderHost {
             let target = PanelRenderTarget::new(ctx, desired_w, desired_h, self.prefer_dmabuf)?;
             let generation = self.alloc_generation();
             let output = self
-                .draw_into_target(ctx, &target, instances, gradient_effects, true)?
+                .draw_into_target(ctx, &target, instances, gradient_effects, glyph_atlas, true)?
                 .expect("fresh bucketed target always produces PanelRenderOutput");
             self.window_surfaces.insert(
                 key,
@@ -411,6 +793,7 @@ impl DecorationRenderHost {
             &existing.target,
             instances,
             gradient_effects,
+            glyph_atlas,
             export_fresh,
         );
         match draw_res {
@@ -455,8 +838,8 @@ impl DecorationRenderHost {
         self.renderer =
             Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
         self.gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
-        self.patches.clear();
-        self.window_surfaces.clear();
+        self.glyph_sync.invalidate();
+        self.clear();
         Ok(())
     }
 
@@ -464,8 +847,7 @@ impl DecorationRenderHost {
     /// DMA-BUF surfaces (used when `GlesRenderer::import_dmabuf` rejects exported targets).
     pub fn switch_to_offscreen(&mut self) {
         self.prefer_dmabuf = false;
-        self.patches.clear();
-        self.window_surfaces.clear();
+        self.clear();
     }
 
     fn alloc_generation(&mut self) -> u64 {
@@ -480,11 +862,16 @@ impl DecorationRenderHost {
         target: &PanelRenderTarget,
         instances: &[Instance],
         gradient_effects: &[GradientRingDraw],
+        glyph_atlas: Option<&Atlas>,
         export_output: bool,
     ) -> Result<Option<PanelRenderOutput>, GpuError> {
         let device = ctx.device();
         let queue = ctx.queue();
         let viewport = (target.width(), target.height());
+
+        if let Some(atlas) = glyph_atlas {
+            self.glyph_sync.sync_from(atlas);
+        }
 
         if !gradient_effects.is_empty() {
             self.gradient_pipeline
@@ -494,7 +881,7 @@ impl DecorationRenderHost {
         let _ranges = self.renderer.prepare_lists(
             device,
             queue,
-            &mut self.empty_atlas,
+            self.glyph_sync.atlas_mut(),
             &[instances],
             viewport,
         );
@@ -529,7 +916,485 @@ impl DecorationRenderHost {
     }
 }
 
-const fn bucket_dim(dim: u32) -> u32 {
+const fn bucket_dim(dim: u32, step: u32) -> u32 {
     let d = if dim == 0 { 1 } else { dim };
-    d.div_ceil(BUCKET_STEP_PX) * BUCKET_STEP_PX
+    d.div_ceil(step) * step
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use kylver_core::WindowId;
+    use rune::render::{Instance, KIND_RECT, NO_CLIP};
+    use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, el, text};
+
+    use super::{DecorationRenderHost, DecorationSurfaceId};
+    use crate::device::VulkanHostContext;
+    use crate::dmabuf_bridge::PanelRenderOutput;
+
+    struct LabelTestState {
+        text: String,
+    }
+
+    fn label_test_view(state: &LabelTestState, _cx: &mut Cx<LabelTestState>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.08,
+                g: 0.10,
+                b: 0.14,
+                a: 1.0,
+            })
+            .child(
+                text(state.text.clone())
+                    .font(TextStyle::new(20.0, 600.0))
+                    .color(Color::WHITE),
+            )
+    }
+
+    fn count_bright_pixels(rgba: &[u8], width: u32, content_w: u32, content_h: u32) -> usize {
+        let mut lit = 0;
+        for y in 0..content_h {
+            for x in 0..content_w {
+                let idx = ((y * width + x) * 4) as usize;
+                if rgba[idx + 3] > 200
+                    && (rgba[idx] >= 180 || rgba[idx + 1] >= 180 || rgba[idx + 2] >= 180)
+                {
+                    lit += 1;
+                }
+            }
+        }
+        lit
+    }
+
+    #[test]
+    fn decoration_host_renders_window_label_with_atlas_caches_and_prunes_tab_indicators() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host = DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+
+        // Build CPU-only Rune instances + populated glyph atlas (mirroring kylver-ssd).
+        let label_w = 240_u32;
+        let label_h = 56_u32;
+        let mut rt = Runtime::new(
+            LabelTestState {
+                text: "KYLVER OVERVIEW".to_owned(),
+            },
+            label_test_view,
+            (label_w as f32, label_h as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+        assert!(rt.text.atlas.rasterized() > 0);
+
+        let win1 = WindowId(10);
+        let win2 = WindowId(20);
+
+        // First render of WindowLabel executes GPU work and produces bright text pixels.
+        let meta1 = host
+            .render_window_label(
+                &ctx,
+                win1,
+                0x1111,
+                label_w,
+                label_h,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render label");
+        assert!(meta1.rendered);
+        assert_eq!(
+            meta1.surface_id,
+            DecorationSurfaceId::WindowLabel { window_id: win1 }
+        );
+        assert_eq!(host.render_count(), 1);
+        let rgba1 = host
+            .output(meta1.surface_id)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("label offscreen pixels");
+        let lit1 = count_bright_pixels(rgba1, meta1.target_width, label_w, label_h);
+        assert!(
+            lit1 > 30,
+            "expected bright glyph pixels in label, got {lit1}"
+        );
+
+        // Identical cache_key skips GPU rendering completely (0 redraws at 120 Hz).
+        let meta1_hit = host
+            .render_window_label(
+                &ctx,
+                win1,
+                0x1111,
+                label_w,
+                label_h,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("cache hit label");
+        assert!(!meta1_hit.rendered);
+        assert_eq!(meta1_hit.target_generation, meta1.target_generation);
+        assert_eq!(host.render_count(), 1);
+
+        // Render a TabIndicator for win1 and win2.
+        let tab_inst = vec![Instance {
+            rect: [1.0, 1.0, 4.0, 48.0],
+            radii: [2.0; 4],
+            fill: [0.35, 0.70, 1.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.5, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }];
+        let tab1 = host
+            .render_tab_indicator(&ctx, win1, 0x2222, 6, 50, &tab_inst)
+            .expect("render tab1");
+        assert!(tab1.rendered);
+        assert_eq!(
+            tab1.surface_id,
+            DecorationSurfaceId::TabIndicator { window_id: win1 }
+        );
+        assert_eq!(host.render_count(), 2);
+
+        // Cache hit on TabIndicator skips GPU redraw.
+        let tab1_hit = host
+            .render_tab_indicator(&ctx, win1, 0x2222, 6, 50, &tab_inst)
+            .expect("tab1 cache hit");
+        assert!(!tab1_hit.rendered);
+        assert_eq!(host.render_count(), 2);
+
+        let _ = host
+            .render_window_label(
+                &ctx,
+                win2,
+                0x3333,
+                label_w,
+                label_h,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render win2 label");
+        let _ = host
+            .render_tab_indicator(&ctx, win2, 0x4444, 6, 50, &tab_inst)
+            .expect("render win2 tab");
+        assert_eq!(host.window_surface_count(), 4);
+
+        // Prune closed win2 -> drops both WindowLabel and TabIndicator for win2 while keeping win1.
+        let live: HashSet<WindowId> = [win1].into_iter().collect();
+        let removed = host.prune_windows(&live);
+        assert_eq!(removed.len(), 2);
+        assert!(removed.contains(&DecorationSurfaceId::WindowLabel { window_id: win2 }));
+        assert!(removed.contains(&DecorationSurfaceId::TabIndicator { window_id: win2 }));
+        assert_eq!(host.window_surface_count(), 2);
+        assert!(
+            host.output(DecorationSurfaceId::WindowLabel { window_id: win2 })
+                .is_none()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::TabIndicator { window_id: win2 })
+                .is_none()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::WindowLabel { window_id: win1 })
+                .is_some()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::TabIndicator { window_id: win1 })
+                .is_some()
+        );
+
+        // GPU reset invalidates atlas sync and clears cached surfaces; subsequent label render
+        // re-uploads glyphs identically without mutating the caller's `&Atlas`.
+        host.handle_gpu_reset(&ctx).expect("gpu reset");
+        assert_eq!(host.window_surface_count(), 0);
+        let after_reset = host
+            .render_window_label(
+                &ctx,
+                win1,
+                0x1111,
+                label_w,
+                label_h,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render label after gpu reset");
+        assert!(after_reset.rendered);
+        let rgba_after = host
+            .output(after_reset.surface_id)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("pixels after reset");
+        let lit_after = count_bright_pixels(rgba_after, after_reset.target_width, label_w, label_h);
+        assert_eq!(
+            lit_after, lit1,
+            "glyphs must re-upload and render identically after GPU reset"
+        );
+
+        host.clear();
+        assert_eq!(host.window_surface_count(), 0);
+    }
+
+    #[derive(Clone)]
+    struct AtlasGrowthState {
+        phase: u8,
+    }
+
+    fn atlas_growth_view(state: &AtlasGrowthState, _cx: &mut Cx<AtlasGrowthState>) -> El {
+        use rune::col;
+
+        let mut root = col()
+            .w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.06,
+                g: 0.08,
+                b: 0.12,
+                a: 1.0,
+            })
+            .child(
+                el().w_full().h(40.0).child(
+                    text("ALPHA KYLVER 12:34")
+                        .font(TextStyle::new(22.0, 500.0))
+                        .color(Color::WHITE),
+                ),
+            );
+
+        let sample =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+-=[]{}";
+
+        if state.phase >= 1 {
+            for &sz in &[18.0_f32, 24.0, 28.0] {
+                root = root.child(
+                    el().w_full().h(10.0).child(
+                        text(sample)
+                            .font(TextStyle::new(sz, 400.0))
+                            .color(Color::WHITE),
+                    ),
+                );
+            }
+        }
+
+        if state.phase >= 2 {
+            for &sz in &[36.0_f32, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0] {
+                root = root.child(
+                    el().w_full().h(10.0).child(
+                        text(sample)
+                            .font(TextStyle::new(sz, 400.0))
+                            .color(Color::WHITE),
+                    ),
+                );
+            }
+            root =
+                root.child(
+                    el().w_full().h(48.0).child(
+                        text("OMEGA")
+                            .font(TextStyle::new(38.0, 600.0))
+                            .color(Color {
+                                r: 1.0,
+                                g: 0.85,
+                                b: 0.20,
+                                a: 1.0,
+                            }),
+                    ),
+                );
+        }
+
+        root
+    }
+
+    fn count_bright_pixels_band(
+        rgba: &[u8],
+        stride_w: u32,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> usize {
+        let mut lit = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = ((y * stride_w + x) * 4) as usize;
+                if rgba[idx + 3] > 200
+                    && (rgba[idx] >= 180 || rgba[idx + 1] >= 180 || rgba[idx + 2] >= 180)
+                {
+                    lit += 1;
+                }
+            }
+        }
+        lit
+    }
+
+    #[test]
+    fn local_atlas_sync_handles_incremental_diff_source_swap_growth_past_256_and_offscreen_switch()
+    {
+        use rune::text::{ATLAS_SIZE, Atlas};
+
+        use super::{ATLAS_START_ROWS, LocalAtlasSync};
+
+        // 1. Unit-level check: incremental diffing & source-pointer swap reset.
+        let mut sync = LocalAtlasSync::new();
+        let mut src_a = Atlas::new();
+        src_a.data.resize((128 * ATLAS_SIZE) as usize, 0);
+        src_a.data[(4 * ATLAS_SIZE) as usize..(12 * ATLAS_SIZE) as usize].fill(0xAA);
+        src_a.dirty = Some((4, 12));
+        sync.sync_from(&src_a);
+        assert_eq!(sync.atlas.dirty, Some((4, 12)));
+        sync.atlas.dirty = None;
+
+        // Second incremental write to rows 20..28 only marks 20..28 dirty (not 0..28).
+        src_a.data[(20 * ATLAS_SIZE) as usize..(28 * ATLAS_SIZE) as usize].fill(0xBB);
+        src_a.dirty = Some((20, 28));
+        sync.sync_from(&src_a);
+        assert_eq!(sync.atlas.dirty, Some((20, 28)));
+        sync.atlas.dirty = None;
+
+        // Swapping to a distinct shorter source Atlas clears stale tail rows and triggers reset upload.
+        let mut src_b = Atlas::new();
+        src_b.data.resize((128 * ATLAS_SIZE) as usize, 0);
+        src_b.data[(2 * ATLAS_SIZE) as usize..(8 * ATLAS_SIZE) as usize].fill(0xCC);
+        src_b.dirty = Some((2, 8));
+        sync.sync_from(&src_b);
+        assert_eq!(sync.atlas.dirty, Some((0, 8)));
+        assert_eq!(sync.max_seen_row, 8);
+        assert_eq!(sync.atlas.data[(2 * ATLAS_SIZE) as usize], 0xCC);
+        assert_eq!(
+            sync.atlas.data[(20 * ATLAS_SIZE) as usize],
+            0,
+            "stale tail rows from previous source Atlas must be zeroed on source swap"
+        );
+
+        // 2. End-to-end GPU test: growth past ATLAS_START_ROWS (256 -> 512+) preserves earlier
+        //    glyphs while rendering new glyphs, and switch_to_offscreen clears label/tab surfaces.
+        let width = 384_u32;
+        let height = 280_u32;
+        let mut rt = Runtime::new(
+            AtlasGrowthState { phase: 0 },
+            atlas_growth_view,
+            (width as f32, height as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+        assert!(rt.text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host = DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+        let win = WindowId(77);
+
+        let meta1 = host
+            .render_window_label(
+                &ctx,
+                win,
+                0xA001,
+                width,
+                height,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render phase 0");
+        assert!(meta1.rendered);
+        let alpha_lit_1 = {
+            let rgba = host
+                .output(meta1.surface_id)
+                .and_then(PanelRenderOutput::as_pixels)
+                .expect("phase 0 pixels");
+            count_bright_pixels_band(rgba, meta1.target_width, 0, 0, width, 40)
+        };
+        assert!(
+            alpha_lit_1 > 40,
+            "expected ALPHA glyphs in upper band, got {alpha_lit_1}"
+        );
+
+        // Phase 1 fills shelves below 256 rows.
+        let _ = rt.update_if(|s, tx| {
+            s.phase = 1;
+            tx.settle();
+            true
+        });
+        let _ = rt.frame(0.016);
+        assert!(rt.text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+        let _ = host
+            .render_window_label(
+                &ctx,
+                win,
+                0xA002,
+                width,
+                height,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render phase 1");
+
+        // Phase 2 grows the CPU atlas past 256 rows into 512+ rows.
+        let _ = rt.update_if(|s, tx| {
+            s.phase = 2;
+            tx.settle();
+            true
+        });
+        let _ = rt.frame(0.016);
+        assert!(
+            rt.text.atlas.page_rows(0) > ATLAS_START_ROWS,
+            "phase 2 must push atlas rows past 256, got {}",
+            rt.text.atlas.page_rows(0)
+        );
+
+        let meta3 = host
+            .render_window_label(
+                &ctx,
+                win,
+                0xA003,
+                width,
+                height,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render grown atlas phase 2");
+        assert!(meta3.rendered);
+        assert!(
+            host.glyph_sync.gpu_atlas_height >= 512,
+            "GPU atlas height must grow to >= 512, got {}",
+            host.glyph_sync.gpu_atlas_height
+        );
+        let rgba3 = host
+            .output(meta3.surface_id)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("phase 2 pixels");
+        let alpha_lit_3 = count_bright_pixels_band(rgba3, meta3.target_width, 0, 0, width, 40);
+        assert_eq!(
+            alpha_lit_3, alpha_lit_1,
+            "earlier ALPHA glyphs from rows < 256 must survive 256 -> 512+ growth identically"
+        );
+        let lower_lit_3 = count_bright_pixels_band(rgba3, meta3.target_width, 0, 40, width, height);
+        assert!(
+            lower_lit_3 > 100,
+            "expected newly rasterized glyphs in lower region after atlas growth, got {lower_lit_3}"
+        );
+
+        // Also register a TabIndicator, then verify switch_to_offscreen() clears both surfaces.
+        let tab_inst = vec![Instance {
+            rect: [1.0, 1.0, 4.0, 40.0],
+            radii: [2.0; 4],
+            fill: [0.35, 0.70, 1.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.5, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }];
+        let _ = host
+            .render_tab_indicator(&ctx, win, 0xB001, 6, 42, &tab_inst)
+            .expect("render tab");
+        assert_eq!(host.window_surface_count(), 2);
+
+        host.switch_to_offscreen();
+        assert!(!host.prefers_dmabuf());
+        assert_eq!(host.window_surface_count(), 0);
+        assert!(
+            host.output(DecorationSurfaceId::WindowLabel { window_id: win })
+                .is_none()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::TabIndicator { window_id: win })
+                .is_none()
+        );
+    }
 }
