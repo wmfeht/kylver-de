@@ -49,4 +49,35 @@ return {
 			enabled = false,
 		},
 	},
+	resolve = function(ctx: any): any
+		if not ctx.in_overview then
+			return nil
+		end
+		if ctx.overview_selected then
+			return {
+				enabled = true,
+				border = {
+					width = 2,
+					placement = "outside",
+					color = "border.accent",
+				},
+			}
+		elseif ctx.overview_hovered then
+			return {
+				enabled = true,
+				border = {
+					width = 1.5,
+					placement = "outside",
+					color = { token = "border.accent", alpha = 0.65 },
+				},
+			}
+		end
+		return {
+			border = {
+				width = 1,
+				placement = "outside",
+				color = "border.subtle",
+			},
+		}
+	end,
 }

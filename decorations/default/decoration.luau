@@ -1,7 +1,7 @@
 --!strict
 
 -- Default `kylver.default` window decoration pack.
--- Pure declarative cascade compiled once on load/hot-reload into pure Rust (zero per-frame Luau).
+-- Pure declarative cascade for normal windows plus memoized overview card selection/hover highlight.
 
 return {
 	base = {
@@ -131,4 +131,61 @@ return {
 			enabled = false,
 		},
 	},
+	resolve = function(ctx: any): any
+		if not ctx.in_overview then
+			return nil
+		end
+		if ctx.overview_selected then
+			return {
+				enabled = true,
+				border = {
+					width = 3,
+					placement = "outside",
+					color = "border.accent",
+				},
+				glow = {
+					{
+						placement = "outer",
+						blur = 22,
+						spread = 2,
+						color = "surface.accent",
+						opacity = 0.34,
+					},
+					{
+						placement = "inner",
+						blur = 5,
+						spread = 0,
+						color = "border.accent",
+						opacity = 0.18,
+					},
+				},
+			}
+		elseif ctx.overview_hovered then
+			return {
+				enabled = true,
+				border = {
+					width = 2,
+					placement = "outside",
+					color = { token = "border.accent", alpha = 0.72 },
+				},
+				glow = {
+					{
+						placement = "outer",
+						blur = 14,
+						spread = 1,
+						color = "surface.accent",
+						opacity = 0.16,
+					},
+				},
+			}
+		end
+		return {
+			border = {
+				width = 2,
+				placement = "outside",
+				color = "border.subtle",
+			},
+			glow = {},
+		}
+	end,
 }
