@@ -73,11 +73,16 @@ impl ShellFonts {
     }
 
     /// Builds `(sans, mono)` CSS family lists with an optional custom UI font, preserving the
-    /// default fallback and any discovered Nerd Font.
+    /// default sans and monospace fallbacks and any discovered Nerd Font.
     #[must_use]
     pub fn families_with_custom_ui(&self, custom_ui: Option<&str>) -> (String, String) {
         let nerd = self.nerd_font_path.as_ref().map(|_| self.nerd_family);
-        build_shell_family_lists(custom_ui, DEFAULT_UI_FONT_FAMILY, nerd)
+        build_shell_family_lists(
+            custom_ui,
+            DEFAULT_UI_FONT_FAMILY,
+            DEFAULT_MONO_FONT_FAMILY,
+            nerd,
+        )
     }
 
     /// Builds `(sans, mono)` CSS family lists from a [`Families`] token specification while
@@ -113,6 +118,24 @@ pub fn active_nerd_font_family() -> &'static str {
     shell_fonts().nerd_family
 }
 
+/// Applies an explicit [`ShellFonts`] configuration (and optional [`Families`] overrides) onto
+/// `runtime` without triggering host font discovery.
+pub fn apply_shell_fonts_to_runtime<S>(
+    runtime: &mut Runtime<S>,
+    fonts: &ShellFonts,
+    families: Option<&Families>,
+) {
+    match families {
+        Some(custom) => {
+            let (sans, mono) = fonts.families_for_look(custom);
+            runtime.set_font_families(&sans, &mono);
+        }
+        None => {
+            runtime.set_font_families(fonts.sans, fonts.mono);
+        }
+    }
+}
+
 /// Ensures discovered shell fonts are registered in Rune and applies the resolved `(sans, mono)`
 /// family lists onto `runtime`.
 ///
@@ -123,15 +146,7 @@ pub fn register_shell_fonts_on_runtime<S>(
     families: Option<&Families>,
 ) -> &'static ShellFonts {
     let fonts = shell_fonts();
-    match families {
-        Some(custom) => {
-            let (sans, mono) = fonts.families_for_look(custom);
-            runtime.set_font_families(&sans, &mono);
-        }
-        None => {
-            runtime.set_font_families(fonts.sans, fonts.mono);
-        }
-    }
+    apply_shell_fonts_to_runtime(runtime, fonts, families);
     fonts
 }
 
@@ -336,15 +351,17 @@ pub fn scan_nerd_font_dirs(dirs: &[PathBuf]) -> Vec<FontCandidate> {
 }
 
 /// Builds deduplicated, CSS-quoted `(sans, mono)` font family lists from an optional custom UI
-/// family, the primary base family (`base_family`), and an optional discovered Nerd Font family.
+/// family, the primary sans family (`base_sans`), the primary monospace family (`base_mono`), and
+/// an optional discovered Nerd Font family.
 #[must_use]
 pub fn build_shell_family_lists(
     custom_ui: Option<&str>,
-    base_family: &str,
+    base_sans: &str,
+    base_mono: &str,
     nerd_family: Option<&str>,
 ) -> (String, String) {
-    let sans = join_css_families([custom_ui, Some(base_family), nerd_family]);
-    let mono = join_css_families([Some(base_family), nerd_family]);
+    let sans = join_css_families([custom_ui, Some(base_sans), nerd_family]);
+    let mono = join_css_families([Some(base_mono), nerd_family]);
     (sans, mono)
 }
 
@@ -545,20 +562,55 @@ fn style_rank_penalty(style: &str, stem_lower: &str) -> u8 {
     3
 }
 
+fn split_css_family_list(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut active_quote: Option<char> = None;
+
+    for (idx, ch) in raw.char_indices() {
+        match active_quote {
+            Some(q) if ch == q => active_quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => active_quote = Some(ch),
+            None if ch == ',' => {
+                parts.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            None => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+fn unquote_css_family(entry: &str) -> &str {
+    let trimmed = entry.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
 fn join_css_families<'a>(families: impl IntoIterator<Item = Option<&'a str>>) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut seen_lower: HashSet<String> = HashSet::new();
 
     for raw in families.into_iter().flatten() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(quoted) = quote_family(trimmed) else {
-            continue;
-        };
-        if seen_lower.insert(trimmed.to_ascii_lowercase()) {
-            out.push(quoted);
+        for part in split_css_family_list(raw) {
+            let trimmed = unquote_css_family(part);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(quoted) = quote_family(trimmed) else {
+                continue;
+            };
+            if seen_lower.insert(trimmed.to_ascii_lowercase()) {
+                out.push(quoted);
+            }
         }
     }
 
@@ -713,8 +765,12 @@ fn discover_and_register_shell_fonts() -> ShellFonts {
 }
 
 fn build_registered_shell_fonts(canonical_family: String, path: PathBuf) -> ShellFonts {
-    let (sans, mono) =
-        build_shell_family_lists(None, DEFAULT_UI_FONT_FAMILY, Some(&canonical_family));
+    let (sans, mono) = build_shell_family_lists(
+        None,
+        DEFAULT_UI_FONT_FAMILY,
+        DEFAULT_MONO_FONT_FAMILY,
+        Some(&canonical_family),
+    );
     let nerd_family: &'static str = Box::leak(canonical_family.into_boxed_str());
     let sans_static: &'static str = Box::leak(sans.into_boxed_str());
     let mono_static: &'static str = Box::leak(mono.into_boxed_str());
@@ -833,31 +889,93 @@ malformed-line
 
         let (sans, mono) = build_shell_family_lists(
             Some("IBM Plex Sans"),
-            "Inter",
+            DEFAULT_UI_FONT_FAMILY,
+            DEFAULT_MONO_FONT_FAMILY,
             Some("JetBrainsMono Nerd Font Propo"),
         );
         assert_eq!(
             sans,
             "\"IBM Plex Sans\", \"Inter\", \"JetBrainsMono Nerd Font Propo\""
         );
-        assert_eq!(mono, "\"Inter\", \"JetBrainsMono Nerd Font Propo\"");
+        assert_eq!(
+            mono,
+            "\"JetBrainsMono Nerd Font\", \"JetBrainsMono Nerd Font Propo\""
+        );
 
-        // Deduplicates case-insensitively
-        let (dedup_sans, _) = build_shell_family_lists(Some("inter"), "Inter", Some("Inter"));
+        // Deduplicates case-insensitively and splits comma-separated CSS family lists cleanly.
+        let (dedup_sans, _) = build_shell_family_lists(
+            Some("inter"),
+            "Inter",
+            DEFAULT_MONO_FONT_FAMILY,
+            Some("Inter"),
+        );
         assert_eq!(dedup_sans, "\"inter\"");
+
+        let (unquoted_list, _) = build_shell_family_lists(
+            Some("IBM Plex Sans, Inter"),
+            "Inter",
+            DEFAULT_MONO_FONT_FAMILY,
+            None,
+        );
+        assert_eq!(unquoted_list, "\"IBM Plex Sans\", \"Inter\"");
+
+        let (quoted_list, _) = build_shell_family_lists(
+            Some("\"IBM Plex Sans\", \"Inter\""),
+            "Inter",
+            DEFAULT_MONO_FONT_FAMILY,
+            Some("FiraCode Nerd Font Propo"),
+        );
+        assert_eq!(
+            quoted_list,
+            "\"IBM Plex Sans\", \"Inter\", \"FiraCode Nerd Font Propo\""
+        );
     }
 
     #[test]
-    fn register_shell_fonts_on_runtime_applies_families() {
+    fn apply_shell_fonts_to_runtime_stays_isolated_and_keeps_mono_monospace() {
         fn empty_view(_: &(), _: &mut Cx<()>) -> El {
             el().size(100.0, 40.0)
         }
 
+        let synthetic = ShellFonts {
+            nerd_family: "FiraCode Nerd Font Propo",
+            nerd_font_path: Some(PathBuf::from("/virtual/FiraCodeNerdFontPropo-Regular.ttf")),
+            sans: "\"Inter\", \"FiraCode Nerd Font Propo\"",
+            mono: "\"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\"",
+        };
+
+        // `families_with_custom_ui` keeps `mono` monospace (never proportional "Inter").
+        let (custom_sans, custom_mono) = synthetic.families_with_custom_ui(Some("IBM Plex Sans"));
+        assert_eq!(
+            custom_sans,
+            "\"IBM Plex Sans\", \"Inter\", \"FiraCode Nerd Font Propo\""
+        );
+        assert_eq!(
+            custom_mono,
+            "\"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\""
+        );
+
         let mut rt = Runtime::new((), empty_view, (100.0, 40.0), Env::new(false, 1.0));
-        let custom = Families::new("IBM Plex Sans", "FiraCode Nerd Font");
-        let _fonts = register_shell_fonts_on_runtime(&mut rt, Some(&custom));
+        apply_shell_fonts_to_runtime(&mut rt, &synthetic, None);
+        assert_eq!(
+            rt.font_families(),
+            (
+                "\"Inter\", \"FiraCode Nerd Font Propo\"",
+                "\"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\""
+            )
+        );
+
+        // Comma-separated CSS family lists in `Families` split and deduplicate cleanly.
+        let custom = Families::new("\"IBM Plex Sans\", \"Inter\"", "FiraCode Nerd Font");
+        apply_shell_fonts_to_runtime(&mut rt, &synthetic, Some(&custom));
         let (sans, mono) = rt.font_families();
-        assert!(sans.contains("IBM Plex Sans"));
-        assert!(mono.contains("FiraCode Nerd Font"));
+        assert_eq!(
+            sans,
+            "\"IBM Plex Sans\", \"Inter\", \"FiraCode Nerd Font Propo\""
+        );
+        assert_eq!(
+            mono,
+            "\"FiraCode Nerd Font\", \"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\""
+        );
     }
 }

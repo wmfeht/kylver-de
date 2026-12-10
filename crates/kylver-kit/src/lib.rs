@@ -20,8 +20,8 @@ pub mod top_bar;
 
 pub use fonts::{
     DEFAULT_MONO_FONT_FAMILY, DEFAULT_NERD_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontCandidate,
-    ShellFonts, active_nerd_font_family, build_shell_family_lists, rank_nerd_font_candidates,
-    register_shell_fonts_on_runtime, select_best_nerd_font, shell_fonts,
+    ShellFonts, active_nerd_font_family, apply_shell_fonts_to_runtime, build_shell_family_lists,
+    rank_nerd_font_candidates, register_shell_fonts_on_runtime, select_best_nerd_font, shell_fonts,
 };
 pub use icons::{
     AppIconSpec, IconName, IconStrokeContext, icon, icon_el, lucide, render_icon, resolve_app_icon,
@@ -47,21 +47,70 @@ use kylver_tokens::Rgba;
 use rune::Color;
 
 /// Converts an sRGB [`Rgba`] token into Rune's linear-light [`Color`].
+///
+/// Non-finite RGB channels clamp to `0.0`; non-finite alpha clamps to `1.0`.
 #[must_use]
 pub fn to_rune_color(c: Rgba) -> Color {
     Color {
         r: srgb_to_linear(c.r),
         g: srgb_to_linear(c.g),
         b: srgb_to_linear(c.b),
-        a: c.a.clamp(0.0, 1.0),
+        a: clamp_unit(c.a, 1.0),
     }
 }
 
-fn srgb_to_linear(channel: f32) -> f32 {
-    let c = channel.clamp(0.0, 1.0);
+/// Clamps `value` into `[0.0, 1.0]`, returning `fallback` when `value` is `NaN` or infinite.
+#[inline]
+#[must_use]
+pub(crate) const fn clamp_unit(value: f32, fallback: f32) -> f32 {
+    if !value.is_finite() {
+        fallback
+    } else if value < 0.0 {
+        0.0
+    } else if value > 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+/// Converts a single sRGB channel into linear light, clamping out-of-range or non-finite inputs.
+#[must_use]
+pub(crate) fn srgb_to_linear(channel: f32) -> f32 {
+    let c = clamp_unit(channel, 0.0);
     if c <= 0.04045 {
         c / 12.92
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_rune_color_sanitizes_non_finite_and_out_of_range_channels() {
+        let nan_color = to_rune_color(Rgba {
+            r: f32::NAN,
+            g: f32::INFINITY,
+            b: f32::NEG_INFINITY,
+            a: f32::NAN,
+        });
+        assert_eq!(nan_color.r, 0.0);
+        assert_eq!(nan_color.g, 0.0);
+        assert_eq!(nan_color.b, 0.0);
+        assert_eq!(nan_color.a, 1.0);
+
+        let clamped = to_rune_color(Rgba {
+            r: 2.0,
+            g: -0.5,
+            b: 0.5,
+            a: 3.5,
+        });
+        assert_eq!(clamped.r, 1.0);
+        assert_eq!(clamped.g, 0.0);
+        assert!(clamped.b > 0.0 && clamped.b < 1.0);
+        assert_eq!(clamped.a, 1.0);
     }
 }

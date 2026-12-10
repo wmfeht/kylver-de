@@ -53,7 +53,7 @@ pub fn thumb(offset: f32, max: f32, shown: f32, track: f32, min: f32) -> (f32, f
     let min = finite_non_neg(min);
     let denom = shown + max;
     let raw_len = if denom.is_finite() && denom > 0.0 {
-        track * shown / denom.max(1.0)
+        track * shown / denom
     } else {
         0.0
     };
@@ -200,7 +200,7 @@ impl ScrollBarLook {
 
     /// Usable thumb track length (`trough - 2 * ends`).
     fn track(&self, trough: f32) -> f32 {
-        trough - 2.0 * self.ends
+        finite_non_neg(trough) - 2.0 * finite_non_neg(self.ends)
     }
 
     /// Cross-axis band thickness (`thickness + 2 * margin`).
@@ -723,7 +723,7 @@ impl Inner {
         if !shows {
             return;
         }
-        let along = if look.horizontal { d.x } else { d.y } - look.ends;
+        let along = if look.horizontal { d.x } else { d.y } - finite_non_neg(look.ends);
         let (start, len) = thumb(p.offset[a], p.max[a], p.viewport[a], track, look.min_length);
         if d.phase == Phase::Down {
             let was_held = self.held();
@@ -797,6 +797,27 @@ mod tests {
         assert_eq!(offset_at(f32::NAN, 100.0, 100.0, 200.0, 32.0), 0.0);
         assert_eq!(offset_at(-50.0, 100.0, 100.0, 200.0, 32.0), 0.0);
         assert_eq!(offset_at(500.0, 100.0, 100.0, 200.0, 32.0), 100.0);
+
+        // Edge cases: max == 0.0 (content fits) and shown == 0.0
+        let (fit_start, fit_len) = thumb(0.0, 0.0, 200.0, 200.0, 32.0);
+        assert_eq!(fit_start, 0.0);
+        assert!((fit_len - 200.0).abs() < 1e-4);
+        assert_eq!(offset_at(50.0, 0.0, 200.0, 200.0, 32.0), 0.0);
+
+        let (zero_shown_start, zero_shown_len) = thumb(50.0, 100.0, 0.0, 200.0, 32.0);
+        assert!((zero_shown_len - 32.0).abs() < 1e-4);
+        assert!((zero_shown_start - 84.0).abs() < 1e-4);
+
+        // Sub-unit fractional `shown + max < 1.0` preserves exact ratio rather than distorting by denom.max(1.0)
+        let (_, sub_unit_len) = thumb(0.0, 0.25, 0.25, 200.0, 10.0);
+        assert!((sub_unit_len - 100.0).abs() < 1e-4);
+
+        // Negative or non-finite `ends` never inflates or poisons `track()`.
+        let mut bad_look = ScrollBarLook::from_look(&KylverLook::default());
+        bad_look.ends = -10.0;
+        assert_eq!(bad_look.track(100.0), 100.0);
+        bad_look.ends = f32::NAN;
+        assert_eq!(bad_look.track(100.0), 100.0);
     }
 
     #[test]

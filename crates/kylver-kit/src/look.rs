@@ -6,8 +6,23 @@ use kylver_tokens::{SemanticTokens, SurfaceEffectsTokens, TransparencyTokens, cl
 use rune::{Color, El, Shadow, TextStyle};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed, Radius, StateColors};
 
+use crate::clamp_unit;
 use crate::icons::{self, IconName};
 use crate::to_rune_color;
+
+#[inline]
+const fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+#[inline]
+const fn finite_non_neg(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
 
 /// Base corner radius scale at `100%` roundness (`roundness == 1.0`).
 pub const BASE_RADIUS: Radius = Radius {
@@ -195,27 +210,38 @@ impl Transparency {
     /// minimum when [`Self::frosted_glass`] is enabled.
     #[must_use]
     pub fn frosted_border(self, border: Color) -> Color {
+        let base_a = clamp_unit(border.a, 1.0);
         if !self.frosted_glass {
-            return border;
+            return Color {
+                a: base_a,
+                ..border
+            };
         }
         let [l, a, b, _] = border.to_oklab();
-        Color::from_oklab([(l + 0.06).min(1.0), a, b, border.a.max(self.frost_border.a)])
+        let lifted_l = if l.is_finite() {
+            (l + 0.06).clamp(0.0, 1.0)
+        } else {
+            0.06
+        };
+        let safe_a = finite_or(a, 0.0);
+        let safe_b = finite_or(b, 0.0);
+        let rim_a = clamp_unit(self.frost_border.a, 0.0);
+        Color::from_oklab([lifted_l, safe_a, safe_b, base_a.max(rim_a)])
     }
 
     /// Returns the panel surface fill for `base`, applying [`Self::overlay_opacity`] when
     /// transparency is enabled or keeping a crisp near-opaque `0.98` card fill when disabled.
     #[must_use]
     pub fn panel_fill(self, base: Color) -> Color {
-        if self.enabled {
-            Color {
-                a: (base.a * self.overlay_opacity).clamp(0.0, 1.0),
-                ..base
-            }
+        let base_a = clamp_unit(base.a, 1.0);
+        let factor = if self.enabled {
+            clamp_unit(self.overlay_opacity, 1.0)
         } else {
-            Color {
-                a: (base.a * 0.98).clamp(0.0, 1.0),
-                ..base
-            }
+            0.98
+        };
+        Color {
+            a: clamp_unit(base_a * factor, 1.0),
+            ..base
         }
     }
 
@@ -224,11 +250,14 @@ impl Transparency {
     pub const fn overlay_color(self, color: Color) -> Color {
         if self.enabled {
             Color {
-                a: self.overlay_opacity,
+                a: clamp_unit(self.overlay_opacity, 1.0),
                 ..color
             }
         } else {
-            color
+            Color {
+                a: clamp_unit(color.a, 1.0),
+                ..color
+            }
         }
     }
 
@@ -239,15 +268,18 @@ impl Transparency {
         if self.enabled {
             Color { a: 1.0, ..color }
         } else {
-            color
+            Color {
+                a: clamp_unit(color.a, 1.0),
+                ..color
+            }
         }
     }
 
-    /// Applies [`El::backdrop_blur`] to `el` when frosted glass and a positive blur radius are
-    /// configured.
+    /// Applies [`El::backdrop_blur`] to `el` when frosted glass and a finite positive blur radius
+    /// are configured.
     #[must_use]
     pub fn apply_backdrop(self, el: El) -> El {
-        if self.frosted_glass && self.backdrop_blur > 0.0 {
+        if self.frosted_glass && self.backdrop_blur.is_finite() && self.backdrop_blur > 0.0 {
             el.backdrop_blur(self.backdrop_blur)
         } else {
             el
@@ -408,26 +440,29 @@ impl SurfaceEffects {
         max_ext.ceil().clamp(0.0, 64.0)
     }
 
-    /// Applies configured drop shadow and accent glow box-shadows onto `el`.
+    /// Applies configured drop shadow and accent glow box-shadows onto `el`, sanitizing any
+    /// non-finite offsets, blur, spread, or opacity values.
     #[must_use]
     pub fn apply_to(&self, mut el: El) -> El {
         if self.shadow_on {
             el = el.box_shadow(Shadow {
-                x: self.shadow_offset_x,
-                y: self.shadow_offset_y,
-                blur: self.shadow_blur,
-                spread: self.shadow_spread,
-                color: self.shadow_color.alpha(self.shadow_opacity.clamp(0.0, 1.0)),
+                x: finite_or(self.shadow_offset_x, 0.0),
+                y: finite_or(self.shadow_offset_y, 0.0),
+                blur: finite_non_neg(self.shadow_blur),
+                spread: finite_or(self.shadow_spread, 0.0),
+                color: self
+                    .shadow_color
+                    .alpha(clamp_unit(self.shadow_opacity, 0.0)),
                 inset: false,
             });
         }
         if self.glow_on {
             el = el.box_shadow(Shadow {
-                x: self.glow_offset_x,
-                y: self.glow_offset_y,
-                blur: self.glow_blur,
-                spread: self.glow_spread,
-                color: self.glow_color.alpha(self.glow_opacity.clamp(0.0, 1.0)),
+                x: finite_or(self.glow_offset_x, 0.0),
+                y: finite_or(self.glow_offset_y, 0.0),
+                blur: finite_non_neg(self.glow_blur),
+                spread: finite_or(self.glow_spread, 0.0),
+                color: self.glow_color.alpha(clamp_unit(self.glow_opacity, 0.0)),
                 inset: false,
             });
         }
@@ -570,21 +605,22 @@ impl KylverLook {
             apply_transparency(&mut kit, transparency);
         }
 
-        let font_scale = (norm.typography.base_size / 12.0).clamp(0.5, 2.5);
+        // Canonical unscaled base ramp matching `kit.ty` so callers scaling via
+        // `PanelStyle::font_scale` (or `look.font_scale()`) scale each style exactly once.
         let ty = Ramp {
             title: TextStyle {
-                size: 14.0 * font_scale,
+                size: 14.0,
                 weight: 600.0,
                 ..kit.ty.ui
             }
-            .lh(20.0 * font_scale),
+            .lh(20.0),
             heading: TextStyle {
-                size: 11.0 * font_scale,
+                size: 11.0,
                 weight: 600.0,
                 tracking: 1.2,
                 ..kit.ty.small_medium
             }
-            .lh(16.0 * font_scale),
+            .lh(16.0),
         };
 
         let space = Space {
@@ -729,7 +765,7 @@ fn map_kit(
     })
     .c;
 
-    let a = |c: Color, alpha: f32| kit.alpha(c, (c.a * alpha).clamp(0.0, 1.0));
+    let a = |c: Color, alpha: f32| kit.alpha(c, clamp_unit(c.a, 1.0) * clamp_unit(alpha, 1.0));
     let mut p = kit.c;
 
     p.page = bg_base;
@@ -848,7 +884,7 @@ fn contrasting_ink(surface: Color, candidate_a: Color, candidate_b: Color) -> Co
 
 fn scale_alpha(color: Color, factor: f32) -> Color {
     Color {
-        a: (color.a * factor).clamp(0.0, 1.0),
+        a: clamp_unit(clamp_unit(color.a, 1.0) * clamp_unit(factor, 1.0), 1.0),
         ..color
     }
 }
@@ -996,5 +1032,65 @@ mod tests {
         assert!(!bar_fx.shadow_on);
         assert_eq!(bar_fx.max_bleed_px(), 0.0);
         let _panel = focused.effects.apply_to(el().size(320.0, 200.0));
+    }
+
+    #[test]
+    fn transparency_and_effects_sanitize_non_finite_and_out_of_range_inputs() {
+        let mut t = Transparency {
+            enabled: true,
+            surface_opacity: f32::NAN,
+            raised_opacity: f32::INFINITY,
+            overlay_opacity: f32::NAN,
+            frosted_glass: true,
+            backdrop_blur: f32::INFINITY,
+            frost_border: Color {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 5.0,
+            },
+        };
+
+        let border = t.frosted_border(Color {
+            r: 0.2,
+            g: 0.3,
+            b: 0.4,
+            a: f32::NAN,
+        });
+        assert!(border.a.is_finite() && (0.0..=1.0).contains(&border.a));
+
+        let fill = t.panel_fill(Color {
+            r: 0.1,
+            g: 0.1,
+            b: 0.1,
+            a: f32::INFINITY,
+        });
+        assert!(fill.a.is_finite() && (0.0..=1.0).contains(&fill.a));
+
+        let ov = t.overlay_color(Color::WHITE);
+        assert!(ov.a.is_finite() && (0.0..=1.0).contains(&ov.a));
+
+        t.overlay_opacity = -2.0;
+        assert_eq!(t.overlay_color(Color::WHITE).a, 0.0);
+        t.overlay_opacity = 4.0;
+        assert_eq!(t.overlay_color(Color::WHITE).a, 1.0);
+
+        // Non-finite backdrop blur does not panic or emit invalid blur.
+        let _card = t.apply_backdrop(el().size(100.0, 100.0));
+        t.backdrop_blur = f32::NAN;
+        let _card2 = t.apply_backdrop(el().size(100.0, 100.0));
+
+        let mut fx = KylverLook::default().effects;
+        fx.shadow_blur = f32::NAN;
+        fx.shadow_spread = f32::INFINITY;
+        fx.shadow_offset_x = f32::NEG_INFINITY;
+        fx.shadow_offset_y = f32::NAN;
+        fx.shadow_opacity = f32::NAN;
+        fx.glow_blur = -10.0;
+        fx.glow_spread = f32::NAN;
+        fx.glow_offset_x = f32::INFINITY;
+        fx.glow_offset_y = f32::NEG_INFINITY;
+        fx.glow_opacity = 3.0;
+        let _sanitized = fx.apply_to(el().size(200.0, 120.0));
     }
 }

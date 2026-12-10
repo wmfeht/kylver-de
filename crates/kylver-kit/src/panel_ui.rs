@@ -51,7 +51,7 @@ impl From<&'static Icon> for PanelGlyph<'_> {
 const MIN_INTERACTIVE_CONTRAST: f32 = 3.0;
 
 fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
+    let c = crate::clamp_unit(c, 0.0);
     if c <= 0.003_130_8 {
         c * 12.92
     } else {
@@ -59,23 +59,14 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
-fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// Composites `fg` over opaque linear `bg` using sRGB alpha blending (matching Rune's render
 /// target compositing) and returns the resulting opaque linear [`Color`].
 #[must_use]
 pub(crate) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
-    let a = fg.a.clamp(0.0, 1.0);
+    let a = crate::clamp_unit(fg.a, 1.0);
     let blend = |f: f32, b: f32| {
         let out_srgb = linear_to_srgb(f) * a + linear_to_srgb(b) * (1.0 - a);
-        srgb_to_linear(out_srgb)
+        crate::srgb_to_linear(out_srgb)
     };
     Color {
         r: blend(fg.r, bg.r),
@@ -88,7 +79,11 @@ pub(crate) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
 /// Computes the WCAG 2.1 contrast ratio between two opaque linear RGB colors.
 #[must_use]
 pub(crate) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
-    let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    let lum = |c: Color| {
+        0.2126 * crate::clamp_unit(c.r, 0.0)
+            + 0.7152 * crate::clamp_unit(c.g, 0.0)
+            + 0.0722 * crate::clamp_unit(c.b, 0.0)
+    };
     let l1 = lum(a);
     let l2 = lum(b);
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
@@ -1279,5 +1274,77 @@ mod tests {
                 preset.name
             );
         }
+    }
+
+    #[test]
+    fn panel_hero_scales_title_once_when_base_size_differs_from_default() {
+        let mut base_tokens = kylver_dark();
+        base_tokens.typography.base_size = 12.0;
+        let base_look = KylverLook::from_tokens(&base_tokens);
+
+        let mut large_tokens = kylver_dark();
+        large_tokens.typography.base_size = 18.0; // font_scale = 1.5
+        let large_look = KylverLook::from_tokens(&large_tokens);
+
+        // `look.ty` stays at canonical unscaled base metrics matching `look.kit.ty`.
+        assert!((large_look.ty.title.size - 14.0).abs() < 1e-6);
+        assert!((large_look.ty.title.line_height - 20.0).abs() < 1e-6);
+        let style = PanelStyle::from_look(&large_look);
+        assert!((style.font_scale - 1.5).abs() < 1e-6);
+        let scaled = scale_text_style(large_look.ty.title, style.font_scale);
+        assert!((scaled.size - 21.0).abs() < 1e-6);
+        assert!((scaled.line_height - 30.0).abs() < 1e-6);
+
+        // Verify in Rune layout that `panel_hero` title height grows ~1.5x (not 2.25x).
+        fn hero_view(look: &KylverLook, _cx: &mut Cx<KylverLook>) -> El {
+            col()
+                .w_full()
+                .child(panel_hero("hero", None, "Title", None, None, look))
+        }
+        let mut rt_base = Runtime::new(base_look, hero_view, (320.0, 120.0), Env::new(false, 1.0));
+        rt_base.frame(1.0 / 60.0);
+        let h_base = rt_base
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("hero"))
+            .expect("base hero")
+            .rect[3];
+
+        let mut rt_large =
+            Runtime::new(large_look, hero_view, (320.0, 120.0), Env::new(false, 1.0));
+        rt_large.frame(1.0 / 60.0);
+        let h_large = rt_large
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("hero"))
+            .expect("large hero")
+            .rect[3];
+
+        assert!(
+            (h_base - 20.0).abs() < 1.0,
+            "expected base hero height ~20, got {h_base}"
+        );
+        assert!(
+            (h_large - 30.0).abs() < 1.0,
+            "expected single-scaled hero height ~30 (not double-scaled 45), got {h_large}"
+        );
+    }
+
+    #[test]
+    fn color_compositing_and_contrast_sanitize_non_finite_channels() {
+        let bad = Color {
+            r: f32::NAN,
+            g: f32::INFINITY,
+            b: f32::NEG_INFINITY,
+            a: f32::NAN,
+        };
+        let out = composite_srgb_over(bad, Color::WHITE);
+        assert!(out.r.is_finite() && (0.0..=1.0).contains(&out.r));
+        assert!(out.g.is_finite() && (0.0..=1.0).contains(&out.g));
+        assert!(out.b.is_finite() && (0.0..=1.0).contains(&out.b));
+        assert_eq!(out.a, 1.0);
+
+        let ratio = linear_contrast_ratio(bad, Color::WHITE);
+        assert!(ratio.is_finite() && ratio >= 1.0);
     }
 }
