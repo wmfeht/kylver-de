@@ -1,0 +1,74 @@
+# Canonical default theme for kylver-de ("kylver-dark").
+#
+# System defaults live at /usr/share/kylver/theme.toml and sparse user overrides
+# live at ~/.config/kylver/theme.toml (or $XDG_CONFIG_HOME/kylver/theme.toml).
+# Any subset of keys may be overridden; omitted fields inherit from the active preset.
+
+# Built-in presets:
+#   "kylver-dark" (default), "tokyo-night", "catppuccin-mocha",
+#   "nord", "gruvbox-dark", "kylver-light"
+preset = "kylver-dark"
+name = "kylver-dark"
+is_light = false
+
+# Base corner radius (logical px) and parametric roundness multiplier.
+# `roundness` accepts either a float multiplier (0.0..=2.0) or an integer
+# percentage (0..=200), e.g. 0 = square, 1.0 or 100 = default, 2.0 or 200 = pill.
+base_radius = 4.0
+roundness = 1.0
+
+[surface]
+base = "#111318"
+raised = "#181b23"
+bar = "#14171ef8"
+elevated = "#1e222c"
+overlay = "#181c25f2"
+accent = "#5e9cff"
+scrim = "#080a0e8c"
+
+[border]
+subtle = "#2e3544"
+base = "#3e485c"
+accent = "#5e9cff"
+danger = "#f06872"
+
+[text]
+strong = "#e8ecf4"
+base = "#ccd3e0"
+muted = "#8e98ac"
+accent = "#7eb4ff"
+danger = "#f7768e"
+warning = "#e0af68"
+success = "#9ece6a"
+
+[space]
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+bar_height = 30.0
+
+[typography]
+sans = "Inter"
+mono = "JetBrainsMono Nerd Font"
+base_size = 12.0
+
+[motion]
+spring_stiffness = 420.0
+spring_damping = 34.0
+animations_enabled = true
+
+[transparency]
+surface_opacity = 0.94
+raised_opacity = 0.96
+frosted_glass = true
+backdrop_blur = 20.0
+unfocused_multiplier = 1.0
+
+[effects]
+shadow_blur = 20.0
+shadow_spread = 0.0
+shadow_offset_y = 6.0
+glow_blur = 18.0
+glow_spread = 0.0
