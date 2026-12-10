@@ -351,6 +351,7 @@ impl KylverState {
                 id,
                 size,
                 activated,
+                tiled,
             } => {
                 if let Some(toplevel) = self.windows.get(&id) {
                     toplevel.with_pending_state(|pending| {
@@ -359,6 +360,18 @@ impl KylverState {
                             pending.states.set(xdg_toplevel::State::Activated);
                         } else {
                             pending.states.unset(xdg_toplevel::State::Activated);
+                        }
+                        for edge in [
+                            xdg_toplevel::State::TiledLeft,
+                            xdg_toplevel::State::TiledRight,
+                            xdg_toplevel::State::TiledTop,
+                            xdg_toplevel::State::TiledBottom,
+                        ] {
+                            if tiled {
+                                pending.states.set(edge);
+                            } else {
+                                pending.states.unset(edge);
+                            }
                         }
                     });
                     toplevel.send_configure();
@@ -635,6 +648,22 @@ impl CompositorHandler for KylverState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // Read committed logical buffer dimensions BEFORE `on_commit_buffer_handler` takes the
+        // buffer assignment out of `SurfaceAttributes`.
+        let committed_size = smithay::wayland::compositor::with_states(surface, |states| {
+            let mut guard = states.cached_state.get::<SurfaceAttributes>();
+            let attrs = guard.current();
+            let scale = attrs.buffer_scale.max(1);
+            attrs.buffer.as_ref().and_then(|assignment| {
+                if let smithay::wayland::compositor::BufferAssignment::NewBuffer(buf) = assignment {
+                    smithay::backend::renderer::buffer_dimensions(buf)
+                        .map(|dims| Size::new((dims.w / scale).max(1), (dims.h / scale).max(1)))
+                } else {
+                    None
+                }
+            })
+        });
+
         if self.track_renderer_buffers {
             on_commit_buffer_handler::<Self>(surface);
         }
@@ -650,18 +679,7 @@ impl CompositorHandler for KylverState {
             toplevel.send_configure();
         }
 
-        // Notify pure core when a client commits a concrete buffer size.
-        if let Some(size) = smithay::wayland::compositor::with_states(surface, |states| {
-            let mut guard = states.cached_state.get::<SurfaceAttributes>();
-            guard.current().buffer.as_ref().and_then(|assignment| {
-                if let smithay::wayland::compositor::BufferAssignment::NewBuffer(buf) = assignment {
-                    smithay::backend::renderer::buffer_dimensions(buf)
-                        .map(|dims| Size::new(dims.w, dims.h))
-                } else {
-                    None
-                }
-            })
-        }) {
+        if let Some(size) = committed_size {
             self.dispatch(Action::WindowCommittedSize { id: win_id, size });
         }
     }

@@ -373,6 +373,8 @@ pub struct WindowState {
     pub weight: f32,
     /// Whether the window is currently activated/focused.
     pub activated: bool,
+    /// Whether the last configure marked this window as tiled (`TiledLeft|Right|Top|Bottom`).
+    pub configured_tiled: bool,
 }
 
 /// Pure compositor model driven by [`reduce`] / [`reduce_with_layout`].
@@ -703,7 +705,7 @@ pub enum Action {
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Send `xdg_toplevel::configure` with the requested logical size and activation state.
+    /// Send `xdg_toplevel::configure` with the requested logical size, activation, and tiled state.
     ConfigureWindow {
         /// Target window ID.
         id: WindowId,
@@ -711,6 +713,8 @@ pub enum Effect {
         size: Size,
         /// Whether the window should be marked `Activated`.
         activated: bool,
+        /// Whether the window should advertise tiled edges (`TiledLeft|Right|Top|Bottom`).
+        tiled: bool,
     },
     /// Update Wayland seat keyboard focus.
     SetKeyboardFocus {
@@ -774,6 +778,7 @@ pub fn reduce_with_layout(
                         floating_rect: None,
                         weight: 1.0,
                         activated: false,
+                        configured_tiled: false,
                     },
                 );
                 state.focused = Some(id);
@@ -1069,17 +1074,23 @@ pub fn reduce_with_layout(
         for &id in &state.order {
             if let Some(win) = state.windows.get_mut(&id) {
                 let should_activate = state.focused == Some(id);
+                let should_tile = !win.floating;
                 let target_size = Size::new(
                     (win.desired_pose.rect.width.round() as i32).max(1),
                     (win.desired_pose.rect.height.round() as i32).max(1),
                 );
-                if win.configured_size != target_size || win.activated != should_activate {
+                if win.configured_size != target_size
+                    || win.activated != should_activate
+                    || win.configured_tiled != should_tile
+                {
                     win.configured_size = target_size;
                     win.activated = should_activate;
+                    win.configured_tiled = should_tile;
                     effects.push(Effect::ConfigureWindow {
                         id,
                         size: target_size,
                         activated: should_activate,
+                        tiled: should_tile,
                     });
                 }
             }
@@ -1306,6 +1317,7 @@ mod tests {
             id,
             size: Size::new(976, 576),
             activated: true,
+            tiled: true,
         }));
     }
 
@@ -1324,11 +1336,13 @@ mod tests {
             id: w1,
             size: Size::new(531, 576),
             activated: false,
+            tiled: true,
         }));
         assert!(effects.contains(&Effect::ConfigureWindow {
             id: w2,
             size: Size::new(435, 576),
             activated: true,
+            tiled: true,
         }));
 
         let close_effects = reduce(&mut state, Action::WindowRemoved { id: w2 });
@@ -1337,6 +1351,7 @@ mod tests {
             id: w1,
             size: Size::new(976, 576),
             activated: true,
+            tiled: true,
         }));
     }
 
@@ -1390,6 +1405,7 @@ mod tests {
             id: w2,
             size: Size::new(531, 576),
             activated: true,
+            tiled: true,
         }));
     }
 

@@ -47,6 +47,8 @@ const UNFOCUSED_BORDER_COLOR: Color32F = Color32F::new(0.18, 0.21, 0.27, 1.0);
 const BORDER_PX: i32 = 2;
 const ACTIVE_BORDER_PX: i32 = 3;
 
+type ScaledSurface = RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>;
+
 /// Runs the nested winit development compositor on the current thread.
 ///
 /// # Errors
@@ -118,7 +120,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     crate::spawn_initial_command(&config.spawn_command, &socket_name);
 
     let mut clients = Vec::new();
-    let mut border_ids: HashMap<WindowId, Id> = HashMap::new();
+    let mut border_ids: HashMap<WindowId, [Id; 4]> = HashMap::new();
 
     while !state.should_quit {
         let status = winit.dispatch_new_events(|event| match event {
@@ -180,10 +182,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 .collect();
             ordered.sort_by_key(|(id, pose, _)| (pose.z_index, *id));
 
-            let mut per_window: Vec<(
-                SolidColorRenderElement,
-                Vec<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
-            )> = Vec::with_capacity(ordered.len());
+            let mut per_window: Vec<([SolidColorRenderElement; 4], Vec<ScaledSurface>)> =
+                Vec::with_capacity(ordered.len());
 
             // Build window draw batches in back-to-front order so floating/dragged windows
             // cleanly draw both their border and surface above tiled neighbors.
@@ -208,18 +208,54 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     (UNFOCUSED_BORDER_COLOR, BORDER_PX)
                 };
 
-                let border_rect: Rectangle<i32, Physical> = Rectangle::new(
-                    (x - border_px, y - border_px).into(),
-                    (w + border_px * 2, h + border_px * 2).into(),
-                );
-                let win_border_id = border_ids.entry(win_id).or_insert_with(Id::new).clone();
-                let border_elem = SolidColorRenderElement::new(
-                    win_border_id,
-                    border_rect,
-                    CommitCounter::default(),
-                    border_color,
-                    Kind::Unspecified,
-                );
+                let edge_ids = border_ids
+                    .entry(win_id)
+                    .or_insert_with(|| [Id::new(), Id::new(), Id::new(), Id::new()])
+                    .clone();
+                let outer_w = w + border_px * 2;
+                let border_edges = [
+                    // Top edge
+                    SolidColorRenderElement::new(
+                        edge_ids[0].clone(),
+                        Rectangle::<i32, Physical>::new(
+                            (x - border_px, y - border_px).into(),
+                            (outer_w, border_px).into(),
+                        ),
+                        CommitCounter::default(),
+                        border_color,
+                        Kind::Unspecified,
+                    ),
+                    // Bottom edge
+                    SolidColorRenderElement::new(
+                        edge_ids[1].clone(),
+                        Rectangle::<i32, Physical>::new(
+                            (x - border_px, y + h).into(),
+                            (outer_w, border_px).into(),
+                        ),
+                        CommitCounter::default(),
+                        border_color,
+                        Kind::Unspecified,
+                    ),
+                    // Left edge
+                    SolidColorRenderElement::new(
+                        edge_ids[2].clone(),
+                        Rectangle::<i32, Physical>::new(
+                            (x - border_px, y).into(),
+                            (border_px, h).into(),
+                        ),
+                        CommitCounter::default(),
+                        border_color,
+                        Kind::Unspecified,
+                    ),
+                    // Right edge
+                    SolidColorRenderElement::new(
+                        edge_ids[3].clone(),
+                        Rectangle::<i32, Physical>::new((x + w, y).into(), (border_px, h).into()),
+                        CommitCounter::default(),
+                        border_color,
+                        Kind::Unspecified,
+                    ),
+                ];
 
                 let (sx, sy) = if committed_size.width > 0 && committed_size.height > 0 {
                     (
@@ -254,7 +290,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     })
                     .unwrap_or_default();
 
-                per_window.push((border_elem, surfaces));
+                per_window.push((border_edges, surfaces));
             }
 
             let mut frame = renderer
@@ -263,16 +299,16 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             frame
                 .clear(BG_COLOR, &[damage])
                 .map_err(|err| anyhow::anyhow!("failed to clear frame: {err}"))?;
-            for (border_elem, surfaces) in &per_window {
+            for (border_edges, surfaces) in &per_window {
+                draw_render_elements::<GlesRenderer, _, _>(&mut frame, 1.0, surfaces, &[damage])
+                    .map_err(|err| anyhow::anyhow!("failed to draw surface: {err}"))?;
                 draw_render_elements::<GlesRenderer, _, _>(
                     &mut frame,
                     1.0,
-                    std::slice::from_ref(border_elem),
+                    border_edges,
                     &[damage],
                 )
                 .map_err(|err| anyhow::anyhow!("failed to draw border: {err}"))?;
-                draw_render_elements::<GlesRenderer, _, _>(&mut frame, 1.0, surfaces, &[damage])
-                    .map_err(|err| anyhow::anyhow!("failed to draw surface: {err}"))?;
             }
             let _ = frame
                 .finish()
