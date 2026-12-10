@@ -7,14 +7,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_core::{GradientKind, Size, TabStripSpec, WindowId};
+use kylver_core::{GradientKind, OVERVIEW_FILTER_HUD_INSET, Size, TabStripSpec, WindowId};
 use kylver_gpu::{
     DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, ExportedDmabuf, GpuError,
     GradientRingDraw, MemfdPanelHost, PanelId, PanelRenderOutput, VulkanHostContext,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use kylver_ssd::{
-    CompiledPass, CompiledTabIndicator, CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, DecorationPass,
+    CompiledOverviewHud, CompiledPass, CompiledTabIndicator, CompiledWindowLabel,
+    DEFAULT_LABEL_HEIGHT, DecorationPass, OverviewEmptyStateSpec, OverviewFilterBarSpec,
     RenderMode, SsdEngine, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
@@ -75,6 +76,7 @@ const BORDER_WIDTH_PX: i32 = 2;
 const ACTIVE_BORDER_WIDTH_PX: i32 = 3;
 const OVERVIEW_SCRIM_COLOR: Color32F = Color32F::new(0.03, 0.04, 0.06, 0.38);
 const OVERVIEW_LABEL_GAP: i32 = 12;
+const OVERVIEW_FILTER_BAR_TOP_MARGIN: i32 = 16;
 const DROP_PREVIEW_ALPHA: f32 = 0.22;
 
 /// Duration of the Niri-style ease-out crossfade when a client commits a newly resized frame.
@@ -205,6 +207,8 @@ pub struct SceneRenderState {
     shell_panels: HashMap<PanelId, ShellPanelBacking>,
     decoration_backings: HashMap<DecorationSurfaceId, ShellPanelBacking>,
     window_decorations: HashMap<WindowId, WindowDecorationPlan>,
+    overview_filter_bar: Option<(DecorationSurfaceId, u32, u32)>,
+    overview_empty_state: Option<(DecorationSurfaceId, u32, u32)>,
     deco_ctx_generation: u64,
     rounded_program: Option<GlesTexProgram>,
     rounded_program_attempted: bool,
@@ -233,6 +237,8 @@ impl SceneRenderState {
             shell_panels: HashMap::new(),
             decoration_backings: HashMap::new(),
             window_decorations: HashMap::new(),
+            overview_filter_bar: None,
+            overview_empty_state: None,
             deco_ctx_generation: 0,
             rounded_program: None,
             rounded_program_attempted: false,
@@ -286,6 +292,8 @@ impl SceneRenderState {
     pub fn clear_decorations(&mut self) {
         self.decoration_backings.clear();
         self.window_decorations.clear();
+        self.overview_filter_bar = None;
+        self.overview_empty_state = None;
     }
 
     /// Removes any cached GPU/CPU texture backing for a destroyed out-of-process shell panel.
@@ -439,7 +447,9 @@ impl SceneRenderState {
         self.crossfades.retain(|id, _| live.contains(id));
         self.window_decorations.retain(|id, _| live.contains(id));
         self.decoration_backings.retain(|surf_id, _| match surf_id {
-            DecorationSurfaceId::NineSlicePatch(_) => true,
+            DecorationSurfaceId::NineSlicePatch(_)
+            | DecorationSurfaceId::OverviewFilterBar
+            | DecorationSurfaceId::OverviewEmptyState => true,
             DecorationSurfaceId::WindowFullFrame { window_id, .. }
             | DecorationSurfaceId::WindowLabel { window_id }
             | DecorationSurfaceId::TabIndicator { window_id } => live.contains(window_id),
@@ -887,11 +897,18 @@ pub fn sync_window_decorations(
     let overview_active = state.core.is_overview_active();
     let overview_selected = state.core.overview().selected;
     let overview_hovered = state.core.overview().hovered;
+    let overview_workspace = state.core.overview().workspace;
+    let overview_filter_query = state.core.overview().filter_query.clone();
+    let overview_matched_count = state.core.overview().items.len();
+    let overview_total_count = state.core.overview().all_items.len();
+    let out_w = state.core.output_size().width.max(1) as u32;
 
     struct SyncWindowEntry {
         id: WindowId,
         vis_w: u32,
         vis_h: u32,
+        in_overview: bool,
+        outgoing: bool,
         title: String,
         app_id: String,
         badge: Option<String>,
@@ -899,41 +916,41 @@ pub fn sync_window_decorations(
     }
 
     let entries: Vec<SyncWindowEntry> = state
-        .core
-        .windows_back_to_front()
+        .reconciler
+        .visible_windows(&state.core)
         .into_iter()
-        .filter_map(|win| {
-            let pose = state
-                .visual_pose(win.id)
-                .unwrap_or_else(|| win.desired_pose.clone());
-            if pose.hidden {
+        .filter_map(|entry| {
+            if entry.pose.hidden || entry.pose.opacity <= 0.01 {
                 return None;
             }
-            let vis_w = (pose.rect.width * pose.scale).round().max(1.0) as u32;
-            let vis_h = (pose.rect.height * pose.scale).round().max(1.0) as u32;
-            let (app_id, title) = if overview_active {
+            let win = state.core.window(entry.id)?;
+            let vis_w = (entry.pose.rect.width * entry.pose.scale).round().max(1.0) as u32;
+            let vis_h = (entry.pose.rect.height * entry.pose.scale).round().max(1.0) as u32;
+            let (app_id, title) = if entry.in_overview {
                 state
                     .windows
-                    .get(&win.id)
+                    .get(&entry.id)
                     .map(managed_window_metadata)
                     .unwrap_or_else(|| (win.app_id.clone(), win.title.clone()))
             } else {
                 (String::new(), String::new())
             };
-            let badge = if overview_active {
-                state.overview_badge_for_window(win.id)
+            let badge = if entry.in_overview {
+                state.overview_badge_for_window(entry.id)
             } else {
                 None
             };
-            let tab_strip = if overview_active {
+            let tab_strip = if entry.in_overview {
                 None
             } else {
-                win.desired_pose.tab_strip.clone()
+                entry.pose.tab_strip.clone()
             };
             Some(SyncWindowEntry {
-                id: win.id,
+                id: entry.id,
                 vis_w,
                 vis_h,
+                in_overview: entry.in_overview,
+                outgoing: entry.outgoing,
                 title,
                 app_id,
                 badge,
@@ -977,7 +994,7 @@ pub fn sync_window_decorations(
             .map(|id| (id, pass.mode))
         });
 
-        let label = if overview_active {
+        let label = if entry.in_overview {
             let spec = WindowLabelSpec {
                 window_id: entry.id,
                 title: entry.title,
@@ -985,8 +1002,8 @@ pub fn sync_window_decorations(
                 badge: entry.badge,
                 max_width: entry.vis_w,
                 height: DEFAULT_LABEL_HEIGHT,
-                selected: overview_selected == Some(entry.id),
-                hovered: overview_hovered == Some(entry.id),
+                selected: !entry.outgoing && overview_selected == Some(entry.id),
+                hovered: !entry.outgoing && overview_hovered == Some(entry.id),
             };
             let compiled_label =
                 state
@@ -1007,7 +1024,7 @@ pub fn sync_window_decorations(
             None
         };
 
-        let tab_indicator = if !overview_active
+        let tab_indicator = if !entry.in_overview
             && let Some(ref tab_spec) = entry.tab_strip
             && let Some(compiled_tab) = state.ssd_engine.compile_tab_indicator(
                 tab_spec,
@@ -1051,6 +1068,67 @@ pub fn sync_window_decorations(
         );
     }
 
+    if overview_active {
+        let max_hud_width = out_w.saturating_sub(48).max(1);
+        if !overview_filter_query.is_empty() {
+            let spec = OverviewFilterBarSpec {
+                query: overview_filter_query.clone(),
+                matched_count: overview_matched_count,
+                total_count: overview_total_count,
+                workspace: overview_workspace,
+                max_width: max_hud_width,
+            };
+            let compiled_bar =
+                state
+                    .ssd_engine
+                    .compile_overview_filter_bar(&spec, &snap.tokens, theme_rev);
+            scene.overview_filter_bar = sync_overview_hud_pass(
+                ctx,
+                decoration_host,
+                scene,
+                renderer,
+                true,
+                &compiled_bar,
+                &state.ssd_engine,
+                &mut updated,
+            )
+            .map(|surf_id| (surf_id, compiled_bar.width, compiled_bar.height));
+        } else {
+            scene.overview_filter_bar = None;
+        }
+
+        if overview_matched_count == 0 {
+            let spec = OverviewEmptyStateSpec {
+                query: overview_filter_query,
+                workspace: overview_workspace,
+                max_width: max_hud_width,
+            };
+            let compiled_empty =
+                state
+                    .ssd_engine
+                    .compile_overview_empty_state(&spec, &snap.tokens, theme_rev);
+            scene.overview_empty_state = sync_overview_hud_pass(
+                ctx,
+                decoration_host,
+                scene,
+                renderer,
+                false,
+                &compiled_empty,
+                &state.ssd_engine,
+                &mut updated,
+            )
+            .map(|surf_id| (surf_id, compiled_empty.width, compiled_empty.height));
+        } else {
+            scene.overview_empty_state = None;
+        }
+    } else {
+        for removed in decoration_host.clear_overview_huds() {
+            scene.decoration_backings.remove(&removed);
+        }
+        scene.overview_filter_bar = None;
+        scene.overview_empty_state = None;
+    }
+
     scene
         .decoration_backings
         .retain(|surf_id, _| match surf_id {
@@ -1062,11 +1140,82 @@ pub fn sync_window_decorations(
                 .get(window_id)
                 .and_then(|plan| plan.tab_indicator)
                 .is_some_and(|(id, _, _, _, _)| id == *surf_id),
+            DecorationSurfaceId::OverviewFilterBar => scene
+                .overview_filter_bar
+                .is_some_and(|(id, _, _)| id == *surf_id),
+            DecorationSurfaceId::OverviewEmptyState => scene
+                .overview_empty_state
+                .is_some_and(|(id, _, _)| id == *surf_id),
             DecorationSurfaceId::NineSlicePatch(_)
             | DecorationSurfaceId::WindowFullFrame { .. } => true,
         });
     scene.window_decorations = next_plans;
     updated
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors explicit VulkanHostContext + decoration/scene/renderer/hud/atlas inputs"
+)]
+fn sync_overview_hud_pass(
+    ctx: &VulkanHostContext,
+    decoration_host: &mut DecorationRenderHost,
+    scene: &mut SceneRenderState,
+    renderer: &mut GlesRenderer,
+    is_filter_bar: bool,
+    compiled: &CompiledOverviewHud,
+    ssd_engine: &SsdEngine,
+    updated: &mut bool,
+) -> Option<DecorationSurfaceId> {
+    let render_once = |host: &mut DecorationRenderHost| {
+        if is_filter_bar {
+            host.render_overview_filter_bar(
+                ctx,
+                compiled.cache_key,
+                compiled.width,
+                compiled.height,
+                &compiled.instances,
+                ssd_engine.glyph_atlas(),
+            )
+        } else {
+            host.render_overview_empty_state(
+                ctx,
+                compiled.cache_key,
+                compiled.width,
+                compiled.height,
+                &compiled.instances,
+                ssd_engine.glyph_atlas(),
+            )
+        }
+    };
+
+    let draw_meta = match render_once(decoration_host) {
+        Ok(meta) => meta,
+        Err(err) => {
+            let kind = if is_filter_bar {
+                "overview filter bar"
+            } else {
+                "overview empty-state"
+            };
+            warn!(error = %err, "failed to render {kind} Rune HUD pill");
+            return None;
+        }
+    };
+
+    if sync_decoration_backing(decoration_host, scene, renderer, draw_meta, updated) {
+        return Some(draw_meta.surface_id);
+    }
+
+    if decoration_host.prefers_dmabuf() {
+        decoration_host.switch_to_offscreen();
+        scene.decoration_backings.clear();
+        let retry_meta = render_once(decoration_host).ok()?;
+        if sync_decoration_backing(decoration_host, scene, renderer, retry_meta, updated) {
+            return Some(retry_meta.surface_id);
+        }
+    }
+
+    None
 }
 
 #[expect(
@@ -1469,17 +1618,58 @@ fn update_backing_pixels<K: Copy + Eq + std::hash::Hash>(
     }
 }
 
+fn clip_physical_rect(
+    raw: Rectangle<i32, Physical>,
+    clip: Option<Rectangle<i32, Physical>>,
+) -> Option<Rectangle<i32, Physical>> {
+    match clip {
+        Some(vp) => raw
+            .intersection(vp)
+            .filter(|r| r.size.w > 0 && r.size.h > 0),
+        None => Some(raw),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decoration quad submission takes renderer, backing, src/dst geometry, alpha, and optional slide viewport clip"
+)]
 fn push_decoration_subquad(
     elements: &mut Vec<KylverRenderElement>,
     renderer: &mut GlesRenderer,
     backing: &ShellPanelBacking,
-    src: Rectangle<f64, Logical>,
-    dst_pos: (f64, f64),
-    dst_size: (i32, i32),
+    mut src: Rectangle<f64, Logical>,
+    mut dst_pos: (f64, f64),
+    mut dst_size: (i32, i32),
     alpha: f32,
+    viewport_clip: Option<Rectangle<i32, Physical>>,
 ) -> anyhow::Result<()> {
     if dst_size.0 <= 0 || dst_size.1 <= 0 || src.size.w <= 0.0 || src.size.h <= 0.0 {
         return Ok(());
+    }
+    if let Some(vp) = viewport_clip {
+        let dst_rect = Rectangle::<i32, Physical>::new(
+            (dst_pos.0.round() as i32, dst_pos.1.round() as i32).into(),
+            dst_size.into(),
+        );
+        let Some(clipped) = dst_rect.intersection(vp) else {
+            return Ok(());
+        };
+        if clipped.size.w <= 0 || clipped.size.h <= 0 {
+            return Ok(());
+        }
+        if clipped != dst_rect {
+            let fx = f64::from(clipped.loc.x - dst_rect.loc.x) / f64::from(dst_rect.size.w);
+            let fy = f64::from(clipped.loc.y - dst_rect.loc.y) / f64::from(dst_rect.size.h);
+            let fw = f64::from(clipped.size.w) / f64::from(dst_rect.size.w);
+            let fh = f64::from(clipped.size.h) / f64::from(dst_rect.size.h);
+            src = Rectangle::<f64, Logical>::new(
+                (src.loc.x + src.size.w * fx, src.loc.y + src.size.h * fy).into(),
+                (src.size.w * fw, src.size.h * fh).into(),
+            );
+            dst_pos = (f64::from(clipped.loc.x), f64::from(clipped.loc.y));
+            dst_size = (clipped.size.w, clipped.size.h);
+        }
     }
     let size = smithay::utils::Size::<i32, Logical>::from(dst_size);
     match backing {
@@ -1513,22 +1703,27 @@ fn push_decoration_subquad(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decoration pass submission takes elements, renderer, scene, surface/mode, window rect, alpha, and optional slide viewport clip"
+)]
 fn push_decoration_pass_elements(
     elements: &mut Vec<KylverRenderElement>,
     renderer: &mut GlesRenderer,
     scene: &SceneRenderState,
     surface_id: DecorationSurfaceId,
     mode: RenderMode,
-    clip_rect: Rectangle<i32, Physical>,
+    window_rect: Rectangle<i32, Physical>,
     alpha: f32,
+    viewport_clip: Option<Rectangle<i32, Physical>>,
 ) -> anyhow::Result<()> {
     let Some(backing) = scene.decoration_backings.get(&surface_id) else {
         return Ok(());
     };
-    let x = clip_rect.loc.x;
-    let y = clip_rect.loc.y;
-    let vis_w = clip_rect.size.w;
-    let vis_h = clip_rect.size.h;
+    let x = window_rect.loc.x;
+    let y = window_rect.loc.y;
+    let vis_w = window_rect.size.w;
+    let vis_h = window_rect.size.h;
 
     match mode {
         RenderMode::NineSlice {
@@ -1616,7 +1811,14 @@ fn push_decoration_pass_elements(
             ];
             for (src, dst_pos, dst_size) in slices {
                 push_decoration_subquad(
-                    elements, renderer, backing, src, dst_pos, dst_size, alpha,
+                    elements,
+                    renderer,
+                    backing,
+                    src,
+                    dst_pos,
+                    dst_size,
+                    alpha,
+                    viewport_clip,
                 )?;
             }
         }
@@ -1642,6 +1844,7 @@ fn push_decoration_pass_elements(
                 (f64::from(ox), f64::from(oy)),
                 (cw, ch),
                 alpha,
+                viewport_clip,
             )?;
         }
     }
@@ -1916,20 +2119,36 @@ pub fn build_scene_elements_with_options(
     let live_ids: HashSet<WindowId> = state.windows.keys().copied().collect();
     scene.prune_closed(&live_ids);
 
-    let mut ordered: Vec<(WindowId, kylver_core::WindowPose, Size, bool)> = state
-        .core
-        .windows_back_to_front()
+    struct OrderedWindow {
+        id: WindowId,
+        pose: kylver_core::WindowPose,
+        committed_size: Size,
+        fullscreen: bool,
+        outgoing: bool,
+        in_overview: bool,
+    }
+
+    let ordered: Vec<OrderedWindow> = state
+        .reconciler
+        .visible_windows(&state.core)
         .into_iter()
-        .filter(|win| options.only_window.is_none_or(|target| win.id == target))
-        .filter_map(|win| {
-            let pose = state
-                .visual_pose(win.id)
-                .unwrap_or_else(|| win.desired_pose.clone());
-            (!pose.hidden).then_some((win.id, pose, win.committed_size, win.fullscreen))
+        .rev()
+        .filter(|entry| options.only_window.is_none_or(|target| entry.id == target))
+        .filter_map(|entry| {
+            if entry.pose.hidden || entry.pose.opacity <= 0.01 {
+                return None;
+            }
+            let win = state.core.window(entry.id)?;
+            Some(OrderedWindow {
+                id: entry.id,
+                pose: entry.pose,
+                committed_size: win.committed_size,
+                fullscreen: win.fullscreen,
+                outgoing: entry.outgoing,
+                in_overview: entry.in_overview,
+            })
         })
         .collect();
-    ordered.sort_by_key(|(id, pose, _, _)| (pose.z_index, *id));
-    ordered.reverse();
 
     // 3a. XWayland override-redirect windows (Steam dropdown menus, tooltips, popups) rendered
     // front-to-back ABOVE all managed windows and the top bar, unclipped at their exact X11 coords.
@@ -1959,10 +2178,15 @@ pub fn build_scene_elements_with_options(
     }
 
     // 3b. Active xdg_popup trees (Chromium context menus, tooltips, dropdowns, submenus) rendered
-    // ABOVE all windows and the top bar, unclipped by parent window bounds. Suppressed in overview.
+    // ABOVE all windows and the top bar, unclipped by parent window bounds. Suppressed in overview
+    // and for outgoing workspaces sliding off-screen.
     if !overview_active {
-        for (win_id, pose, _, _) in &ordered {
-            let win_id = *win_id;
+        for item in &ordered {
+            if item.outgoing {
+                continue;
+            }
+            let win_id = item.id;
+            let pose = &item.pose;
             let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
                 continue;
             };
@@ -2004,6 +2228,75 @@ pub fn build_scene_elements_with_options(
         )?;
     }
 
+    let out = state.core.output_size();
+    let out_w = out.width.max(1);
+    let out_h = out.height.max(1);
+    let out_h_f = out_h as f32;
+    let top_inset = state.core.top_inset().max(0);
+    let is_workspace_sliding = state.reconciler.is_workspace_sliding();
+
+    // 4b. In-compositor overview live-filter bar and centered empty-state HUD pills rendered
+    // above managed windows and below cursor / Overlay / Top / Bar shell layers.
+    if overview_active && !isolating_window {
+        let ov = state.core.overview();
+        let has_filter_bar = !ov.filter_query.is_empty();
+
+        if has_filter_bar
+            && let Some((surf_id, bar_w, bar_h)) = scene.overview_filter_bar
+            && let Some(backing) = scene.decoration_backings.get(&surf_id)
+        {
+            let bw = i32::try_from(bar_w).unwrap_or(1).max(1);
+            let bh = i32::try_from(bar_h).unwrap_or(1).max(1);
+            let bar_x = (out_w - bw) / 2;
+            let bar_y = top_inset + OVERVIEW_FILTER_BAR_TOP_MARGIN;
+            let src = Rectangle::<f64, Logical>::new(
+                (0.0, 0.0).into(),
+                (f64::from(bw), f64::from(bh)).into(),
+            );
+            push_decoration_subquad(
+                &mut elements,
+                renderer,
+                backing,
+                src,
+                (f64::from(bar_x), f64::from(bar_y)),
+                (bw, bh),
+                1.0,
+                None,
+            )?;
+        }
+
+        if ov.items.is_empty()
+            && let Some((surf_id, empty_w, empty_h)) = scene.overview_empty_state
+            && let Some(backing) = scene.decoration_backings.get(&surf_id)
+        {
+            let ew = i32::try_from(empty_w).unwrap_or(1).max(1);
+            let eh = i32::try_from(empty_h).unwrap_or(1).max(1);
+            let top_hud_inset = if has_filter_bar {
+                OVERVIEW_FILTER_HUD_INSET.round() as i32
+            } else {
+                0
+            };
+            let stage_top = top_inset + top_hud_inset;
+            let stage_h = (out_h - stage_top).max(eh);
+            let empty_x = (out_w - ew) / 2;
+            let empty_y = stage_top + (stage_h - eh) / 2;
+            let src = Rectangle::<f64, Logical>::new(
+                (0.0, 0.0).into(),
+                (f64::from(ew), f64::from(eh)).into(),
+            );
+            push_decoration_subquad(
+                &mut elements,
+                renderer,
+                backing,
+                src,
+                (f64::from(empty_x), f64::from(empty_y)),
+                (ew, eh),
+                1.0,
+                None,
+            )?;
+        }
+    }
+
     // Optional scroll drag drop-zone preview (rendered above tiled windows and below the grabbed
     // window).
     let drop_preview_rect = if !isolating_window && !overview_active {
@@ -2028,24 +2321,56 @@ pub fn build_scene_elements_with_options(
     };
     let mut drop_preview_emitted = false;
 
-    // 5. Managed windows in front-to-back order.
-    for (win_id, pose, committed_size, is_fullscreen) in ordered {
+    // 5. Managed windows in front-to-back order (active workspace slots in front of outgoing
+    // sliding workspace slots).
+    for item in ordered {
+        let win_id = item.id;
+        let pose = item.pose;
+        let committed_size = item.committed_size;
+        let is_fullscreen = item.fullscreen;
+
         let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
         let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
         let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
         let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
 
+        let label_pad = if item.in_overview {
+            (OVERVIEW_LABEL_GAP + DEFAULT_LABEL_HEIGHT as i32) as f32
+        } else {
+            0.0
+        };
+        if vis_y_f + vis_h_f + label_pad < 0.0 || vis_y_f > out_h_f {
+            continue;
+        }
+
         let x = vis_x_f.round() as i32;
         let y = vis_y_f.round() as i32;
         let vis_w = (vis_w_f.round() as i32).max(1);
         let vis_h = (vis_h_f.round() as i32).max(1);
-        let clip_rect = Rectangle::<i32, Physical>::new((x, y).into(), (vis_w, vis_h).into());
+        let window_rect = Rectangle::<i32, Physical>::new((x, y).into(), (vis_w, vis_h).into());
+
+        // Clip sliding workspace windows, decorations, and labels below `top_inset` so they never
+        // bleed behind a translucent or floating top status bar.
+        let viewport_clip = if is_workspace_sliding
+            && top_inset > 0
+            && !is_fullscreen
+            && !has_fullscreen
+            && !isolating_window
+        {
+            Some(Rectangle::<i32, Physical>::new(
+                (0, top_inset).into(),
+                (out_w, (out_h - top_inset).max(1)).into(),
+            ))
+        } else {
+            None
+        };
+        let clip_rect_opt = clip_physical_rect(window_rect, viewport_clip);
 
         let deco_plan = scene.window_decorations.get(&win_id).copied();
 
         // 5a-0. Overview per-window label pill centered directly beneath the live spring-reconciled
         // card rect (0-frame lag at 120 Hz), or Niri-style tab strip indicator above the border.
-        if overview_active
+        if item.in_overview
             && let Some(plan) = deco_plan
             && let Some((label_surf_id, label_w, label_h)) = plan.label
             && let Some(backing) = scene.decoration_backings.get(&label_surf_id)
@@ -2066,8 +2391,9 @@ pub fn build_scene_elements_with_options(
                 (f64::from(label_x), f64::from(label_y)),
                 (lw, lh),
                 pose.opacity,
+                viewport_clip,
             )?;
-        } else if !overview_active
+        } else if !item.in_overview
             && let Some(plan) = deco_plan
             && let Some((tab_surf_id, off_x, off_y, tab_w, tab_h)) = plan.tab_indicator
             && let Some(backing) = scene.decoration_backings.get(&tab_surf_id)
@@ -2086,6 +2412,7 @@ pub fn build_scene_elements_with_options(
                 (f64::from(x + off_x), f64::from(y + off_y)),
                 (tw, th),
                 pose.opacity,
+                viewport_clip,
             )?;
         }
 
@@ -2099,16 +2426,17 @@ pub fn build_scene_elements_with_options(
                     scene,
                     surf_id,
                     mode,
-                    clip_rect,
+                    window_rect,
                     pose.opacity,
+                    viewport_clip,
                 )?;
             }
         } else if !is_fullscreen {
-            let (border_color, b) = if grabbed_id == Some(win_id) {
+            let (border_color, b) = if !item.outgoing && grabbed_id == Some(win_id) {
                 (GRABBED_BORDER, ACTIVE_BORDER_WIDTH_PX)
-            } else if drop_target_id == Some(win_id) {
+            } else if !item.outgoing && drop_target_id == Some(win_id) {
                 (DROP_TARGET_BORDER, ACTIVE_BORDER_WIDTH_PX)
-            } else if focused_id == Some(win_id) {
+            } else if !item.outgoing && focused_id == Some(win_id) {
                 (FOCUSED_BORDER, BORDER_WIDTH_PX)
             } else {
                 (UNFOCUSED_BORDER, BORDER_WIDTH_PX)
@@ -2125,7 +2453,10 @@ pub fn build_scene_elements_with_options(
                 Rectangle::<i32, Physical>::new((x - b, y).into(), (b, vis_h).into()),
                 Rectangle::<i32, Physical>::new((x + vis_w, y).into(), (b, vis_h).into()),
             ];
-            for (edge_id, rect) in edge_ids.iter().zip(border_rects) {
+            for (edge_id, raw_rect) in edge_ids.iter().zip(border_rects) {
+                let Some(rect) = clip_physical_rect(raw_rect, viewport_clip) else {
+                    continue;
+                };
                 elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
                     edge_id.clone(),
                     rect,
@@ -2136,164 +2467,185 @@ pub fn build_scene_elements_with_options(
             }
         }
 
-        // 1:1 native pixel sampling: honor only explicit `pose.scale` (1.0 during resizes).
-        let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
-        let surface_scale = Scale::from((pose_scale, pose_scale));
+        if let Some(clip_rect) = clip_rect_opt {
+            // 1:1 native pixel sampling: honor only explicit `pose.scale` (1.0 during resizes).
+            let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
+            let surface_scale = Scale::from((pose_scale, pose_scale));
 
-        let raw_client_radii = deco_plan.map_or([0.0; 4], |p| p.client_radii);
-        let client_radii = if pose.scale < 0.999 {
-            let r_scale = pose.scale.clamp(0.35, 1.0);
-            raw_client_radii.map(|r| r * r_scale)
-        } else {
-            raw_client_radii
-        };
-        let continuous_corners = deco_plan.is_some_and(|p| p.continuous_corners);
-        let wants_rounded_client =
-            !is_fullscreen && client_radii.iter().copied().fold(0.0_f32, f32::max) > 0.5;
-        let rounded_prog = if wants_rounded_client {
-            scene.rounded_corner_program(renderer)
-        } else {
-            None
-        };
-        let solid_white_tex = if rounded_prog.is_some() {
-            scene.solid_white_texture(renderer)
-        } else {
-            None
-        };
-
-        // 5b. Render live client surface tree anchored by subtracting any Wayland CSD window
-        // geometry offset (scaled by `pose_scale`) so Chromium / GTK4 content sits flush inside
-        // `clip_rect` even when zoomed out in overview mode.
-        let mut live_surfaces = Vec::new();
-        let mut surf_x = x;
-        let mut surf_y = y;
-        if let Some(window) = state.windows.get(&win_id)
-            && let Some(wl_surface) = window.wl_surface()
-        {
-            let geo_offset = match window {
-                ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
-                ManagedWindow::X11(_) => (0, 0).into(),
-            };
-            surf_x = x - (f64::from(geo_offset.x) * pose_scale).round() as i32;
-            surf_y = y - (f64::from(geo_offset.y) * pose_scale).round() as i32;
-
-            let rounded_elems = rounded_prog.as_ref().and_then(|prog| {
-                build_rounded_surface_tree(
-                    renderer,
-                    &wl_surface,
-                    (surf_x, surf_y).into(),
-                    pose_scale,
-                    pose.opacity,
-                    clip_rect,
-                    client_radii,
-                    continuous_corners,
-                    solid_white_tex.as_ref(),
-                    prog,
-                )
-            });
-
-            if let Some(rounded) = rounded_elems {
-                for elem in rounded {
-                    live_surfaces.push(KylverRenderElement::Rounded(elem));
-                }
+            let raw_client_radii = deco_plan.map_or([0.0; 4], |p| p.client_radii);
+            let mut client_radii = if pose.scale < 0.999 {
+                let r_scale = pose.scale.clamp(0.35, 1.0);
+                raw_client_radii.map(|r| r * r_scale)
             } else {
-                let raw_surfaces = render_elements_from_surface_tree::<
-                    _,
-                    WaylandSurfaceRenderElement<GlesRenderer>,
-                >(
-                    renderer,
-                    &wl_surface,
-                    (surf_x, surf_y),
-                    1.0,
-                    pose.opacity,
+                raw_client_radii
+            };
+            if clip_rect.loc.y > window_rect.loc.y {
+                client_radii[0] = 0.0;
+                client_radii[1] = 0.0;
+            }
+            if clip_rect.loc.y + clip_rect.size.h < window_rect.loc.y + window_rect.size.h {
+                client_radii[2] = 0.0;
+                client_radii[3] = 0.0;
+            }
+            let continuous_corners = deco_plan.is_some_and(|p| p.continuous_corners);
+            let wants_rounded_client =
+                !is_fullscreen && client_radii.iter().copied().fold(0.0_f32, f32::max) > 0.5;
+            let rounded_prog = if wants_rounded_client {
+                scene.rounded_corner_program(renderer)
+            } else {
+                None
+            };
+            let solid_white_tex = if rounded_prog.is_some() {
+                scene.solid_white_texture(renderer)
+            } else {
+                None
+            };
+
+            // 5b. Render live client surface tree anchored by subtracting any Wayland CSD window
+            // geometry offset (scaled by `pose_scale`) so Chromium / GTK4 content sits flush inside
+            // `clip_rect` even when zoomed out in overview mode.
+            let mut live_surfaces = Vec::new();
+            let mut surf_x = x;
+            let mut surf_y = y;
+            if let Some(window) = state.windows.get(&win_id)
+                && let Some(wl_surface) = window.wl_surface()
+            {
+                let geo_offset = match window {
+                    ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
+                    ManagedWindow::X11(_) => (0, 0).into(),
+                };
+                surf_x = x - (f64::from(geo_offset.x) * pose_scale).round() as i32;
+                surf_y = y - (f64::from(geo_offset.y) * pose_scale).round() as i32;
+
+                let rounded_elems = rounded_prog.as_ref().and_then(|prog| {
+                    build_rounded_surface_tree(
+                        renderer,
+                        &wl_surface,
+                        (surf_x, surf_y).into(),
+                        pose_scale,
+                        pose.opacity,
+                        clip_rect,
+                        client_radii,
+                        continuous_corners,
+                        solid_white_tex.as_ref(),
+                        prog,
+                    )
+                });
+
+                if let Some(rounded) = rounded_elems {
+                    for elem in rounded {
+                        live_surfaces.push(KylverRenderElement::Rounded(elem));
+                    }
+                } else {
+                    let raw_surfaces = render_elements_from_surface_tree::<
+                        _,
+                        WaylandSurfaceRenderElement<GlesRenderer>,
+                    >(
+                        renderer,
+                        &wl_surface,
+                        (surf_x, surf_y),
+                        1.0,
+                        pose.opacity,
+                        Kind::Unspecified,
+                    );
+                    for elem in raw_surfaces {
+                        let scaled = RescaleRenderElement::from_element(
+                            elem,
+                            (surf_x, surf_y).into(),
+                            surface_scale,
+                        );
+                        if let Some(cropped) =
+                            CropRenderElement::from_element(scaled, 1.0, clip_rect)
+                        {
+                            live_surfaces.push(KylverRenderElement::Surface(cropped));
+                        }
+                    }
+                }
+
+                // Capture zero-copy Arc<GlesTexture> + Wayland `Buffer` snapshot only for single-surface
+                // windows when the client committed a new buffer or size. Multi-subsurface trees (such
+                // as Chromium with delegated overlays) cannot be represented by the root texture alone,
+                // and retaining the `Buffer` guarantees resize crossfades never sample a released DMA-BUF.
+                if surface_has_subsurfaces(&wl_surface) {
+                    scene.clear_snapshot(win_id);
+                } else {
+                    let ctx_id = renderer.context_id();
+                    let current_commit =
+                        with_renderer_surface_state(&wl_surface, |rs| rs.current_commit());
+                    if let Some(commit) = current_commit
+                        && !scene.snapshot_matches_commit(win_id, commit, committed_size)
+                    {
+                        let current_tex = with_renderer_surface_state(&wl_surface, |rs| {
+                            let tex = rs.texture::<GlesTexture>(ctx_id)?.clone();
+                            let wl_buf = rs.buffer()?.clone();
+                            Some((tex, wl_buf, rs.buffer_scale().max(1), rs.buffer_transform()))
+                        })
+                        .flatten();
+                        if let Some((tex, wl_buf, buf_scale, buf_transform)) = current_tex {
+                            let tex_buf = TextureBuffer::from_texture(
+                                renderer,
+                                tex,
+                                buf_scale,
+                                buf_transform,
+                                None,
+                            );
+                            scene.update_snapshot(
+                                win_id,
+                                commit,
+                                committed_size,
+                                tex_buf,
+                                wl_buf,
+                                now,
+                            );
+                        } else {
+                            scene.clear_snapshot(win_id);
+                        }
+                    }
+                }
+            }
+
+            // 5c. Optional smooth ease-out crossfade of the previous 1:1 texture right over the new
+            // resized frame, clipped to the same animated rect.
+            if let Some((old_buf, old_alpha)) = scene.active_crossfade(win_id, now) {
+                let fade_elem = TextureRenderElement::from_texture_buffer(
+                    (f64::from(surf_x), f64::from(surf_y)),
+                    old_buf,
+                    Some(old_alpha * pose.opacity),
+                    None,
+                    None,
                     Kind::Unspecified,
                 );
-                for elem in raw_surfaces {
-                    let scaled = RescaleRenderElement::from_element(
-                        elem,
-                        (surf_x, surf_y).into(),
-                        surface_scale,
-                    );
-                    if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
-                        live_surfaces.push(KylverRenderElement::Surface(cropped));
-                    }
+                let scaled = RescaleRenderElement::from_element(
+                    fade_elem,
+                    (surf_x, surf_y).into(),
+                    surface_scale,
+                );
+                if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
+                    elements.push(KylverRenderElement::Crossfade(cropped));
                 }
             }
 
-            // Capture zero-copy Arc<GlesTexture> + Wayland `Buffer` snapshot only for single-surface
-            // windows when the client committed a new buffer or size. Multi-subsurface trees (such
-            // as Chromium with delegated overlays) cannot be represented by the root texture alone,
-            // and retaining the `Buffer` guarantees resize crossfades never sample a released DMA-BUF.
-            if surface_has_subsurfaces(&wl_surface) {
-                scene.clear_snapshot(win_id);
-            } else {
-                let ctx_id = renderer.context_id();
-                let current_commit =
-                    with_renderer_surface_state(&wl_surface, |rs| rs.current_commit());
-                if let Some(commit) = current_commit
-                    && !scene.snapshot_matches_commit(win_id, commit, committed_size)
+            // 5d. Live 1:1 cropped client surfaces.
+            elements.extend(live_surfaces);
+
+            // 5e. Exposed growing backdrop pad strips (`surface.base`) behind client surfaces.
+            let pad_ids = scene
+                .pad_ids
+                .entry(win_id)
+                .or_insert_with(|| [Id::new(), Id::new()]);
+            let pad_strips = compute_pad_strips(window_rect, committed_size, pose.scale);
+            for (pad_id, maybe_rect) in pad_ids.iter().zip(pad_strips) {
+                if let Some(raw_rect) = maybe_rect
+                    && let Some(rect) = clip_physical_rect(raw_rect, viewport_clip)
                 {
-                    let current_tex = with_renderer_surface_state(&wl_surface, |rs| {
-                        let tex = rs.texture::<GlesTexture>(ctx_id)?.clone();
-                        let wl_buf = rs.buffer()?.clone();
-                        Some((tex, wl_buf, rs.buffer_scale().max(1), rs.buffer_transform()))
-                    })
-                    .flatten();
-                    if let Some((tex, wl_buf, buf_scale, buf_transform)) = current_tex {
-                        let tex_buf = TextureBuffer::from_texture(
-                            renderer,
-                            tex,
-                            buf_scale,
-                            buf_transform,
-                            None,
-                        );
-                        scene.update_snapshot(win_id, commit, committed_size, tex_buf, wl_buf, now);
-                    } else {
-                        scene.clear_snapshot(win_id);
-                    }
+                    elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+                        pad_id.clone(),
+                        rect,
+                        CommitCounter::default(),
+                        pad_color,
+                        Kind::Unspecified,
+                    )));
                 }
-            }
-        }
-
-        // 5c. Optional smooth ease-out crossfade of the previous 1:1 texture right over the new
-        // resized frame, clipped to the same animated rect.
-        if let Some((old_buf, old_alpha)) = scene.active_crossfade(win_id, now) {
-            let fade_elem = TextureRenderElement::from_texture_buffer(
-                (f64::from(surf_x), f64::from(surf_y)),
-                old_buf,
-                Some(old_alpha * pose.opacity),
-                None,
-                None,
-                Kind::Unspecified,
-            );
-            let scaled = RescaleRenderElement::from_element(
-                fade_elem,
-                (surf_x, surf_y).into(),
-                surface_scale,
-            );
-            if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
-                elements.push(KylverRenderElement::Crossfade(cropped));
-            }
-        }
-
-        // 5d. Live 1:1 cropped client surfaces.
-        elements.extend(live_surfaces);
-
-        // 5e. Exposed growing backdrop pad strips (`surface.base`) behind client surfaces.
-        let pad_ids = scene
-            .pad_ids
-            .entry(win_id)
-            .or_insert_with(|| [Id::new(), Id::new()]);
-        let pad_strips = compute_pad_strips(clip_rect, committed_size, pose.scale);
-        for (pad_id, maybe_rect) in pad_ids.iter().zip(pad_strips) {
-            if let Some(rect) = maybe_rect {
-                elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
-                    pad_id.clone(),
-                    rect,
-                    CommitCounter::default(),
-                    pad_color,
-                    Kind::Unspecified,
-                )));
             }
         }
 
@@ -2308,14 +2660,16 @@ pub fn build_scene_elements_with_options(
                 scene,
                 surf_id,
                 mode,
-                clip_rect,
+                window_rect,
                 pose.opacity,
+                viewport_clip,
             )?;
         }
 
         // Emit scroll drag drop-zone preview immediately behind the grabbed window (and behind
         // any higher-z floating windows) so it sits cleanly above lower-z tiled windows.
         if !drop_preview_emitted
+            && !item.outgoing
             && grabbed_id == Some(win_id)
             && let Some(preview_rect) = drop_preview_rect
         {

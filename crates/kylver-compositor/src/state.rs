@@ -540,9 +540,13 @@ impl KylverState {
         };
 
         let now = Instant::now();
+        let spring_config = SpringConfig {
+            workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
+            ..SpringConfig::default()
+        };
         Ok(Self {
             core,
-            reconciler: SpringReconciler::new(SpringConfig::default()),
+            reconciler: SpringReconciler::new(spring_config),
             last_tick: now,
             last_plugin_poll: now,
             layout_registry,
@@ -730,7 +734,10 @@ impl KylverState {
             self.refresh_tab_badge_cache();
         }
         // Keep visual state synchronized immediately for snapped live drags and newly opened windows.
-        let _ = self.reconciler.reconcile(&self.core, 0.0);
+        let animations_enabled = self.theme_store.snapshot().tokens.motion.animations_enabled;
+        let _ = self
+            .reconciler
+            .reconcile_with_animations(&self.core, 0.0, animations_enabled);
         self.sync_x11_geometries();
         if should_broadcast {
             self.push_shell_state_snapshot();
@@ -827,6 +834,8 @@ impl KylverState {
                 workspace: ov.workspace,
                 selected_window_id: ov.selected.map(|id| id.0),
                 window_ids: ov.items.iter().map(|id| id.0).collect(),
+                filter_query: ov.filter_query.clone(),
+                total_window_count: ov.all_items.len(),
             })
         } else {
             None
@@ -914,10 +923,27 @@ impl KylverState {
         toml::to_string_pretty(&snap.tokens).unwrap_or_default()
     }
 
+    /// Synchronizes motion tokens (such as `motion.workspace_slide_gap`) from the active theme
+    /// snapshot into [`Self::reconciler`]'s [`SpringConfig`].
+    pub fn sync_motion_config(&mut self) {
+        let gap = self
+            .theme_store
+            .snapshot()
+            .tokens
+            .motion
+            .workspace_slide_gap;
+        let mut cfg = self.reconciler.config();
+        if (cfg.workspace_slide_gap - gap).abs() > f32::EPSILON {
+            cfg.workspace_slide_gap = gap;
+            self.reconciler.set_config(cfg);
+        }
+    }
+
     /// Reloads layered system/user theme TOML files and broadcasts `theme_changed` +
     /// `state_snapshot` to any connected `kylver-shell`.
     pub fn reload_theme(&mut self) -> Arc<ThemeSnapshot> {
         let snap = self.theme_store.reload();
+        self.sync_motion_config();
         self.decoration_registry
             .sync_from_theme(&snap.tokens.decoration);
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
@@ -964,6 +990,7 @@ impl KylverState {
                 .set_theme(&slug)
                 .map_err(|err| err.to_string())?
         };
+        self.sync_motion_config();
         self.decoration_registry
             .sync_from_theme(&snap.tokens.decoration);
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
@@ -1076,6 +1103,7 @@ impl KylverState {
                 ..ThemeOverride::default()
             })
         };
+        self.sync_motion_config();
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
@@ -1375,60 +1403,70 @@ impl KylverState {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
-        let pose_anim = self.reconciler.reconcile(&self.core, dt);
+        let animations_enabled = self.theme_store.snapshot().tokens.motion.animations_enabled;
+        let pose_anim =
+            self.reconciler
+                .reconcile_with_animations(&self.core, dt, animations_enabled);
         let ssd_anim = self.update_window_decorations(dt);
         pose_anim || ssd_anim
     }
 
-    /// Evaluates active `.luau` window decoration rules for every visible window on the active
-    /// workspace, advances decoration springs/clocks by `dt_secs`, and prunes closed windows.
+    /// Evaluates active `.luau` window decoration rules for every visible window (including
+    /// outgoing workspace windows sliding off-screen), advances decoration springs/clocks by
+    /// `dt_secs`, and prunes closed windows.
     pub fn update_window_decorations(&mut self, dt_secs: f32) -> bool {
         let snap = self.theme_store.snapshot();
         let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
         let focused_id = self.core.focused_window();
         let grabbed_id = self.core.grabbed_window();
         let drop_target_id = self.core.active_drop_target();
-        let layout_id = self.core.active_layout_id().to_owned();
-        let visible_windows = self.core.windows_back_to_front();
-        let window_count = visible_windows.len();
+        let visible_windows = self.reconciler.visible_windows(&self.core);
 
         let live_ids: std::collections::HashSet<WindowId> = self.windows.keys().copied().collect();
         self.ssd_engine.prune_closed(&live_ids);
 
-        for win in visible_windows {
-            let (app_id, title, xwayland) = match self.windows.get(&win.id) {
+        for entry in &visible_windows {
+            let Some(win) = self.core.window(entry.id) else {
+                continue;
+            };
+            let window_count = visible_windows
+                .iter()
+                .filter(|other| other.workspace == entry.workspace)
+                .count();
+            let layout_id = self.core.workspace_layout_id(entry.workspace).to_owned();
+            let (app_id, title, xwayland) = match self.windows.get(&entry.id) {
                 Some(managed) => {
                     let (a, t) = managed_window_metadata(managed);
                     (a, t, matches!(managed, ManagedWindow::X11(_)))
                 }
-                None => (String::new(), String::new(), false),
+                None => (win.app_id.clone(), win.title.clone(), false),
             };
             let overview = self.core.overview();
-            let pose = self
-                .reconciler
-                .visual_pose(win.id)
-                .unwrap_or_else(|| win.desired_pose.clone());
             let ctx = WindowDecorationContext {
-                window_id: win.id,
-                focused: focused_id == Some(win.id),
-                grabbed: grabbed_id == Some(win.id),
-                drop_target: drop_target_id == Some(win.id),
+                window_id: entry.id,
+                focused: !entry.outgoing && focused_id == Some(entry.id),
+                grabbed: !entry.outgoing && grabbed_id == Some(entry.id),
+                drop_target: !entry.outgoing && drop_target_id == Some(entry.id),
                 floating: win.floating,
                 fullscreen: win.fullscreen,
                 urgent: false,
                 xwayland,
                 is_light: snap.tokens.is_light,
-                decoration_style: win.desired_pose.decorations,
-                layout_id: layout_id.clone(),
-                workspace: win.workspace,
+                decoration_style: entry.pose.decorations,
+                layout_id,
+                workspace: entry.workspace,
                 window_count,
                 app_id,
                 title,
-                in_overview: overview.active,
-                overview_selected: overview.active && overview.selected == Some(win.id),
-                overview_hovered: overview.active && overview.hovered == Some(win.id),
-                scale: pose.scale,
-                tab_strip: win.desired_pose.tab_strip.clone(),
+                in_overview: entry.in_overview,
+                overview_selected: entry.in_overview
+                    && !entry.outgoing
+                    && overview.selected == Some(entry.id),
+                overview_hovered: entry.in_overview
+                    && !entry.outgoing
+                    && overview.hovered == Some(entry.id),
+                scale: entry.pose.scale,
+                tab_strip: entry.pose.tab_strip.clone(),
             };
             self.ssd_engine.update_window(
                 &mut self.decoration_registry,
@@ -1504,6 +1542,7 @@ impl KylverState {
                     decoration = %next.tokens.decoration,
                     "detected theme.toml change; reloaded compositor theme"
                 );
+                self.sync_motion_config();
                 self.decoration_registry
                     .sync_from_theme(&next.tokens.decoration);
                 let payload = toml::to_string_pretty(&next.tokens).unwrap_or_default();
@@ -1528,7 +1567,22 @@ impl KylverState {
     /// reducer. Returns `true` if the chord was intercepted.
     pub fn trigger_key_chord(&mut self, chord: &KeyChord) -> bool {
         if self.core.is_overview_active() {
-            match self.overview_key_outcome(&chord.key, chord.modifiers) {
+            let typed_char = if !chord.modifiers.ctrl && !chord.modifiers.mod_key {
+                let mut chars = chord.key.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if !ch.is_control() => {
+                        if chord.modifiers.shift {
+                            Some(ch.to_ascii_uppercase())
+                        } else {
+                            Some(ch)
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            match self.overview_key_outcome(&chord.key, chord.modifiers, typed_char) {
                 OverviewKeyOutcome::Actions(actions) => {
                     for action in actions {
                         self.dispatch(action);
@@ -1555,100 +1609,166 @@ impl KylverState {
         &self,
         raw_key_name: &str,
         modifiers: KeyModifiers,
+        typed_char: Option<char>,
     ) -> OverviewKeyOutcome {
         let key = raw_key_name.trim().to_ascii_lowercase();
         let overview = self.core.overview();
 
+        // Check command chords first before printable text fallback.
         if modifiers.mod_key && key == "o" {
             return OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }]);
         }
 
+        if modifiers.mod_key && !modifiers.ctrl && key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if (b'1'..=b'9').contains(&b) {
+                return OverviewKeyOutcome::Actions(vec![Action::SwitchWorkspace(u32::from(
+                    b - b'0',
+                ))]);
+            }
+        }
+
+        if modifiers.ctrl && !modifiers.mod_key && key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if (b'1'..=b'9').contains(&b) {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
+                    usize::from(b - b'1'),
+                )]);
+            }
+        }
+
         match key.as_str() {
-            "iso_left_tab" => OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]),
+            "iso_left_tab" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]);
+            }
             "tab" => {
                 let delta = if modifiers.shift { -1 } else { 1 };
-                OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(delta)])
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(delta)]);
             }
-            "left" => OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]),
-            "right" => OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]),
-            "h" if !modifiers.ctrl => {
-                OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)])
-            }
-            "l" if !modifiers.ctrl => {
-                OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)])
-            }
-            "home" => OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(0)]),
+            "left" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]),
+            "right" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]),
+            "home" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(0)]),
             "end" => {
-                if overview.items.is_empty() {
+                return if overview.items.is_empty() {
                     OverviewKeyOutcome::Swallow
                 } else {
                     OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
                         overview.items.len() - 1,
                     )])
-                }
+                };
             }
             "up" | "prior" | "page_up" => {
-                OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)])
-            }
-            "k" if !modifiers.ctrl => {
-                OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)])
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)]);
             }
             "down" | "next" | "page_down" => {
-                OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)])
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)]);
             }
-            "j" if !modifiers.ctrl => {
-                OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)])
-            }
-            "return" | "enter" | "kp_enter" | "space" | "spacebar" => {
-                OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }])
+            "return" | "enter" | "kp_enter" => {
+                return if overview.selected.is_some() {
+                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
             }
             "escape" | "esc" => {
-                OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: false }])
+                return if !overview.filter_query.is_empty() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewFilterClear])
+                } else {
+                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: false }])
+                };
             }
-            "w" | "delete" | "backspace" if !modifiers.ctrl => {
-                if let Some(sel) = overview.selected {
+            "backspace" => {
+                return if modifiers.ctrl && !modifiers.mod_key {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewFilterPopWord])
+                } else if !modifiers.ctrl && !modifiers.mod_key {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewFilterPop])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "delete" | "kp_delete" => {
+                return if let Some(sel) = overview.selected {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
                     OverviewKeyOutcome::Swallow
-                }
+                };
             }
-            other if !modifiers.mod_key && !modifiers.ctrl && !modifiers.shift => {
-                if other.len() == 1 {
-                    let b = other.as_bytes()[0];
-                    if (b'1'..=b'9').contains(&b) {
-                        return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
-                            usize::from(b - b'1'),
-                        )]);
-                    }
-                }
-                OverviewKeyOutcome::Swallow
+            "w" if modifiers.mod_key && !modifiers.ctrl => {
+                return if let Some(sel) = overview.selected {
+                    OverviewKeyOutcome::CloseWindow(sel)
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
             }
-            _ => OverviewKeyOutcome::Swallow,
+            "w" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewFilterPopWord]);
+            }
+            "u" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewFilterClear]);
+            }
+            "h" | "p" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]);
+            }
+            "l" | "n" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]);
+            }
+            "k" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)]);
+            }
+            "j" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)]);
+            }
+            "space" | "spacebar" | "kp_space" => {
+                return if !modifiers.ctrl && !modifiers.mod_key && !overview.filter_query.is_empty()
+                {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewFilterAppend(" ".to_owned())])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            _ => {}
         }
+
+        if !modifiers.ctrl
+            && !modifiers.mod_key
+            && let Some(ch) = typed_char
+            && !ch.is_control()
+        {
+            if ch.is_whitespace() && overview.filter_query.is_empty() {
+                return OverviewKeyOutcome::Swallow;
+            }
+            return OverviewKeyOutcome::Actions(vec![Action::OverviewFilterAppend(ch.to_string())]);
+        }
+
+        OverviewKeyOutcome::Swallow
     }
 
-    /// Hit-tests visible overview window cards and their underneath label pills front-to-back
-    /// using live spring-reconciled visual poses.
+    /// Hit-tests currently matched active-workspace overview window cards and their underneath
+    /// label pills front-to-back using live spring-reconciled visual poses, strictly ignoring
+    /// outgoing workspace windows, filtered-out cards, and hidden/faded windows.
     #[must_use]
     pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
         if !self.core.is_overview_active() {
             return None;
         }
-        let mut ordered: Vec<(WindowId, WindowPose)> = self
-            .core
-            .windows_back_to_front()
-            .into_iter()
-            .filter_map(|w| {
-                let pose = self
-                    .visual_pose(w.id)
-                    .unwrap_or_else(|| w.desired_pose.clone());
-                (!pose.hidden).then_some((w.id, pose))
-            })
-            .collect();
-        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
-        ordered.reverse();
+        let overview_items = &self.core.overview().items;
+        if overview_items.is_empty() {
+            return None;
+        }
 
-        for (win_id, pose) in ordered {
+        for entry in self
+            .reconciler
+            .visible_windows(&self.core)
+            .into_iter()
+            .rev()
+        {
+            if entry.outgoing || entry.pose.hidden || entry.pose.opacity <= 0.01 {
+                continue;
+            }
+            if !overview_items.contains(&entry.id) {
+                continue;
+            }
+            let pose = &entry.pose;
             let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
             let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
             let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
@@ -1656,7 +1776,7 @@ impl KylverState {
 
             let card_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
             if card_rect.contains(px, py) {
-                return Some(win_id);
+                return Some(entry.id);
             }
 
             let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
@@ -1666,7 +1786,7 @@ impl KylverState {
             let label_y = vis_y_f + vis_h_f + DEFAULT_OVERVIEW_LABEL_GAP;
             let label_rect = Rect::new(label_x, label_y, label_w, label_h);
             if label_rect.contains(px, py) {
-                return Some(win_id);
+                return Some(entry.id);
             }
         }
         None
@@ -1679,27 +1799,22 @@ impl KylverState {
         let snap = self.theme_store.snapshot();
         let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
 
-        let mut ordered: Vec<(WindowId, WindowPose, Option<kylver_core::TabStripSpec>)> = self
-            .core
-            .windows_back_to_front()
+        for entry in self
+            .reconciler
+            .visible_windows(&self.core)
             .into_iter()
-            .filter_map(|w| {
-                let pose = self
-                    .visual_pose(w.id)
-                    .unwrap_or_else(|| w.desired_pose.clone());
-                (!pose.hidden).then_some((w.id, pose, w.desired_pose.tab_strip.clone()))
-            })
-            .collect();
-        ordered.sort_by_key(|(id, pose, _)| (pose.z_index, *id));
-        ordered.reverse();
-
-        for (_win_id, pose, tab_spec) in ordered {
+            .rev()
+        {
+            if entry.outgoing || entry.pose.hidden || entry.pose.opacity <= 0.01 {
+                continue;
+            }
+            let pose = &entry.pose;
             let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
             let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
             let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
             let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
 
-            if let Some(ref spec) = tab_spec {
+            if let Some(ref spec) = pose.tab_strip {
                 let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
                 let vis_h_u32 = vis_h_f.round().max(1.0) as u32;
                 if let Some(compiled) = self.ssd_engine.compile_tab_indicator(
@@ -2994,7 +3109,11 @@ impl KylverState {
                             shift: modifiers.shift,
                             ctrl: modifiers.ctrl,
                         };
-                        return match state.overview_key_outcome(&key_name, key_mods) {
+                        let typed_char = (!modifiers.ctrl && !modifiers.logo && !modifiers.alt)
+                            .then(|| mod_sym.key_char())
+                            .flatten()
+                            .filter(|ch| !ch.is_control());
+                        return match state.overview_key_outcome(&key_name, key_mods, typed_char) {
                             OverviewKeyOutcome::Actions(actions) => {
                                 FilterResult::Intercept(actions)
                             }
@@ -3178,11 +3297,13 @@ impl KylverState {
                     swipe.vy = swipe.vy * (1.0 - VEL_SMOOTHING) + inst_vy * VEL_SMOOTHING;
                 }
                 let fingers = swipe.fingers;
+                let accum_dx = swipe.accum_dx;
+                let accum_dy = swipe.accum_dy;
                 let vx = swipe.vx;
                 let vy = swipe.vy;
                 if fingers == 3 {
                     if self.core.is_overview_active() {
-                        if delta.x != 0.0 {
+                        if accum_dx.abs() >= accum_dy.abs() && delta.x != 0.0 {
                             self.dispatch(Action::OverviewPanCamera(cam_dx as f32));
                         }
                     } else {
@@ -3203,19 +3324,27 @@ impl KylverState {
                     return;
                 };
                 let overview_active = self.core.is_overview_active();
-                if swipe.fingers == 3 && !overview_active {
-                    self.dispatch(Action::LayoutGesture {
-                        phase: if cancelled {
-                            GesturePhase::Cancel
-                        } else {
-                            GesturePhase::End
-                        },
-                        fingers: 3,
-                        dx: 0.0,
-                        dy: 0.0,
-                        vx: swipe.vx as f32,
-                        vy: swipe.vy as f32,
-                    });
+                if swipe.fingers == 3 {
+                    if !overview_active {
+                        self.dispatch(Action::LayoutGesture {
+                            phase: if cancelled {
+                                GesturePhase::Cancel
+                            } else {
+                                GesturePhase::End
+                            },
+                            fingers: 3,
+                            dx: 0.0,
+                            dy: 0.0,
+                            vx: swipe.vx as f32,
+                            vy: swipe.vy as f32,
+                        });
+                    } else if !cancelled
+                        && swipe.accum_dy.abs() > swipe.accum_dx.abs()
+                        && swipe.accum_dy.abs() > 40.0
+                    {
+                        let delta = if swipe.accum_dy < 0.0 { 1 } else { -1 };
+                        self.dispatch(Action::OverviewSwitchWorkspaceDelta(delta));
+                    }
                 } else if swipe.fingers == 4 && !cancelled {
                     if swipe.accum_dy < -40.0 && !overview_active {
                         self.dispatch(Action::OpenOverview);
@@ -4257,5 +4386,153 @@ mod tests {
         let empty_err = state.set_layout("   ").expect_err("reject empty layout");
         assert!(empty_err.contains("not registered"));
         assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+    }
+
+    #[test]
+    fn overview_key_outcome_covers_command_chords_and_filter_typing() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-keymap-unit".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "org.mozilla.firefox".to_owned(),
+            title: "Firefox".to_owned(),
+        });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w2,
+            app_id: "code-oss".to_owned(),
+            title: "Code".to_owned(),
+        });
+        state.dispatch(Action::OpenOverview);
+        assert_eq!(state.core.overview().selected, Some(w2));
+
+        let none = KeyModifiers::default();
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        let mod_key = KeyModifiers {
+            mod_key: true,
+            ..KeyModifiers::default()
+        };
+
+        // Mod+W and Delete close the currently selected window.
+        assert!(matches!(
+            state.overview_key_outcome("w", mod_key, None),
+            OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Delete", none, None),
+            OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+
+        // Space is swallowed when filter_query is empty; printable 'w' appends instead of closing.
+        assert!(matches!(
+            state.overview_key_outcome("space", none, Some(' ')),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("w", none, Some('w')),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterAppend("w".to_owned())]
+        ));
+
+        // Ctrl+W / Ctrl+BackSpace pop word; Ctrl+U clears; BackSpace pops single char.
+        assert!(matches!(
+            state.overview_key_outcome("w", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterPopWord]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("BackSpace", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterPopWord]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("BackSpace", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterPop]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("u", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterClear]
+        ));
+
+        // Ctrl+H/J/K/L, Ctrl+P/N, Mod+1..9, and Ctrl+1..9.
+        assert!(matches!(
+            state.overview_key_outcome("h", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("p", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("l", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("n", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("k", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSwitchWorkspaceDelta(-1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("j", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSwitchWorkspaceDelta(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("3", mod_key, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::SwitchWorkspace(3)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("2", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectIndex(1)]
+        ));
+
+        // Non-empty filter: Space appends ' ', Escape clears filter first.
+        state.dispatch(Action::OverviewSetFilter("zzznomatch".to_owned()));
+        assert!(state.core.overview().items.is_empty());
+        assert_eq!(state.core.overview().selected, None);
+        assert!(matches!(
+            state.overview_key_outcome("space", none, Some(' ')),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterAppend(" ".to_owned())]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Escape", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterClear]
+        ));
+        // On 0 matches: Return, End, Mod+W, Delete are all swallowed safely.
+        assert!(matches!(
+            state.overview_key_outcome("Return", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Enter", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("End", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("w", mod_key, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Delete", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
     }
 }
