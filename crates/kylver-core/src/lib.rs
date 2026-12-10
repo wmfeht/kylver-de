@@ -295,6 +295,23 @@ const FLOATING_BASE_Z: i32 = 100;
 /// Elevated `z_index` for the actively dragged window.
 const DRAG_ACTIVE_Z: i32 = 1000;
 
+/// Adjacent pair of stack windows sharing a horizontal divider during a tiled resize grab.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StackDividerGrab {
+    /// Stack window above the moved horizontal divider.
+    pub upper: WindowId,
+    /// Stack window below the moved horizontal divider.
+    pub lower: WindowId,
+    /// `upper`'s relative weight at grab start.
+    pub start_upper_weight: f32,
+    /// `lower`'s relative weight at grab start.
+    pub start_lower_weight: f32,
+    /// Sum of all stack weights at grab start (preserved constant for exact 1:1 tracking).
+    pub total_stack_weight: f32,
+    /// Number of windows in the stack column.
+    pub stack_count: usize,
+}
+
 /// Active interactive pointer grab state (`Mod+LeftClick-drag` or `Mod+RightClick-drag`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActiveGrab {
@@ -323,8 +340,8 @@ pub enum ActiveGrab {
         start_rect: Rect,
         /// `master_ratio` when the resize began.
         start_master_ratio: f32,
-        /// Grabbed window's weight when the resize began.
-        start_weight: f32,
+        /// Adjacent stack divider pair when resizing a stack window vertically, if any.
+        stack_divider: Option<StackDividerGrab>,
         /// Whether the resize operates in free-floating mode vs tiled layout parameters.
         floating_mode: bool,
     },
@@ -720,8 +737,12 @@ pub fn reduce_with_layout(
         Action::BeginResize { window, pointer } => {
             if let Some(win) = state.windows.get(&window) {
                 let start_rect = win.desired_pose.rect;
-                let start_weight = win.weight;
                 let floating_mode = win.floating || state.tiled_window_count() <= 1;
+                let stack_divider = if floating_mode {
+                    None
+                } else {
+                    compute_stack_divider_grab(state, window, start_rect, pointer.1)
+                };
                 state.focused = Some(window);
                 if floating_mode && let Some(win_mut) = state.windows.get_mut(&window) {
                     win_mut.floating = true;
@@ -732,7 +753,7 @@ pub fn reduce_with_layout(
                     start_pointer: pointer,
                     start_rect,
                     start_master_ratio: state.master_ratio,
-                    start_weight,
+                    stack_divider,
                     floating_mode,
                 });
             }
@@ -766,7 +787,7 @@ pub fn reduce_with_layout(
                     start_pointer,
                     start_rect,
                     start_master_ratio,
-                    start_weight,
+                    stack_divider,
                     floating_mode,
                 }) => {
                     let dx = pointer.0 - start_pointer.0;
@@ -786,26 +807,37 @@ pub fn reduce_with_layout(
                         }
                         configure_dirty = true;
                     } else {
-                        // Tiled resize: horizontal delta adjusts master split ratio;
-                        // vertical delta adjusts stack window relative weight.
-                        let usable_w =
-                            (state.output_size.width - state.outer_gap * 2).max(1) as f32;
-                        state.master_ratio = (start_master_ratio + dx / usable_w)
+                        // Tiled horizontal resize: exact 1:1 tracking against available split width.
+                        let usable_w = (state.output_size.width - state.outer_gap * 2).max(1);
+                        let avail_w = (usable_w - state.inner_gap).max(2) as f32;
+                        state.master_ratio = (start_master_ratio + dx / avail_w)
                             .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
 
-                        let is_stack_window = state
-                            .layout_input()
-                            .windows
-                            .iter()
-                            .find(|w| w.id == window)
-                            .is_some_and(|w| w.order > 0);
-                        if is_stack_window {
-                            let usable_h =
-                                (state.output_size.height - state.outer_gap * 2).max(1) as f32;
-                            let new_weight =
-                                (start_weight + (dy / usable_h) * 2.0).clamp(0.25, 4.0);
-                            if let Some(win) = state.windows.get_mut(&window) {
-                                win.weight = new_weight;
+                        // Tiled vertical resize: transfer weight conservatively between the two
+                        // stack windows sharing the moved horizontal divider so `total_weight`
+                        // stays constant and the divider tracks `dy` 1:1 in both directions.
+                        if let Some(div) = stack_divider {
+                            let usable_h = (state.output_size.height - state.outer_gap * 2).max(1);
+                            let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
+                            let inner_total = state
+                                .inner_gap
+                                .saturating_mul(stack_count_i32.saturating_sub(1));
+                            let avail_h = (usable_h - inner_total).max(stack_count_i32) as f32;
+
+                            let pair_sum = div.start_upper_weight + div.start_lower_weight;
+                            let min_weight = ((MIN_WINDOW_HEIGHT / avail_h)
+                                * div.total_stack_weight)
+                                .clamp(0.05, pair_sum * 0.45);
+                            let delta_weight = (dy / avail_h) * div.total_stack_weight;
+                            let new_upper = (div.start_upper_weight + delta_weight)
+                                .clamp(min_weight, pair_sum - min_weight);
+                            let new_lower = pair_sum - new_upper;
+
+                            if let Some(upper_win) = state.windows.get_mut(&div.upper) {
+                                upper_win.weight = new_upper;
+                            }
+                            if let Some(lower_win) = state.windows.get_mut(&div.lower) {
+                                lower_win.weight = new_lower;
                             }
                         }
                         layout_dirty = true;
@@ -966,6 +998,47 @@ fn apply_active_move_pose(state: &mut CompositorState) {
     }
 }
 
+fn compute_stack_divider_grab(
+    state: &CompositorState,
+    window: WindowId,
+    start_rect: Rect,
+    pointer_y: f32,
+) -> Option<StackDividerGrab> {
+    let tiled = state.layout_input().windows;
+    if tiled.len() < 3 {
+        // Need master + at least 2 stack windows to have a horizontal stack divider.
+        return None;
+    }
+    let stack = &tiled[1..];
+    let stack_idx = stack.iter().position(|w| w.id == window)?;
+    let (upper_idx, lower_idx) = if stack_idx == 0 {
+        (0, 1)
+    } else if stack_idx + 1 == stack.len() || pointer_y < start_rect.y + start_rect.height * 0.5 {
+        (stack_idx - 1, stack_idx)
+    } else {
+        (stack_idx, stack_idx + 1)
+    };
+
+    let upper = &stack[upper_idx];
+    let lower = &stack[lower_idx];
+    let start_upper_weight = upper.weight.max(0.1);
+    let start_lower_weight = lower.weight.max(0.1);
+    let total_stack_weight: f32 = stack
+        .iter()
+        .map(|w| w.weight.max(0.1))
+        .sum::<f32>()
+        .max(0.1);
+
+    Some(StackDividerGrab {
+        upper: upper.id,
+        lower: lower.id,
+        start_upper_weight,
+        start_lower_weight,
+        total_stack_weight,
+        stack_count: stack.len(),
+    })
+}
+
 fn swap_window_order(order: &mut [WindowId], a: WindowId, b: WindowId) {
     let pos_a = order.iter().position(|id| *id == a);
     let pos_b = order.iter().position(|id| *id == b);
@@ -1079,13 +1152,13 @@ mod tests {
     }
 
     #[test]
-    fn tiled_resize_drag_adjusts_master_ratio_live() {
+    fn tiled_resize_drag_adjusts_master_ratio_one_to_one() {
         let mut state = CompositorState::new(Size::new(1000, 600));
         let w1 = state.allocate_window_id();
         let w2 = state.allocate_window_id();
         let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
         let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
-        let initial_ratio = state.master_ratio();
+        let start_w = state.window(w1).expect("w1").desired_pose.rect.width;
 
         let _ = reduce(
             &mut state,
@@ -1097,16 +1170,102 @@ mod tests {
         let effects = reduce(
             &mut state,
             Action::UpdateGrab {
-                pointer: (550.0, 300.0),
+                pointer: (500.0, 300.0),
             },
         );
-        assert!(state.master_ratio() > initial_ratio);
+        let end_w = state.window(w1).expect("w1").desired_pose.rect.width;
+        assert!((end_w - (start_w + 100.0)).abs() <= 1.0);
         assert!(
             effects
                 .iter()
                 .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == w1))
         );
         let _ = reduce(&mut state, Action::EndGrab);
+    }
+
+    #[test]
+    fn stack_vertical_resize_tracks_one_to_one_from_both_top_and_bottom_windows() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let master = state.allocate_window_id();
+        let top = state.allocate_window_id();
+        let bottom = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: master });
+        let _ = reduce(&mut state, Action::WindowAdded { id: top });
+        let _ = reduce(&mut state, Action::WindowAdded { id: bottom });
+
+        let top_h0 = state.window(top).expect("top").desired_pose.rect.height;
+        let bot_h0 = state
+            .window(bottom)
+            .expect("bottom")
+            .desired_pose
+            .rect
+            .height;
+
+        // Dragging top stack window DOWN by +80 px grows top by +80 and shrinks bottom by -80.
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: top,
+                pointer: (750.0, 150.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (750.0, 230.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let top_h1 = state.window(top).expect("top").desired_pose.rect.height;
+        let bot_h1 = state
+            .window(bottom)
+            .expect("bottom")
+            .desired_pose
+            .rect
+            .height;
+        assert!(
+            (top_h1 - (top_h0 + 80.0)).abs() <= 1.0,
+            "top expected +80, got {}",
+            top_h1 - top_h0
+        );
+        assert!(
+            (bot_h1 - (bot_h0 - 80.0)).abs() <= 1.0,
+            "bottom expected -80, got {}",
+            bot_h1 - bot_h0
+        );
+
+        // Dragging bottom stack window UP by -120 px grows bottom by +120 and shrinks top by -120.
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: bottom,
+                pointer: (750.0, 480.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (750.0, 360.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let top_h2 = state.window(top).expect("top").desired_pose.rect.height;
+        let bot_h2 = state
+            .window(bottom)
+            .expect("bottom")
+            .desired_pose
+            .rect
+            .height;
+        assert!(
+            (top_h2 - (top_h1 - 120.0)).abs() <= 1.0,
+            "top expected -120, got {}",
+            top_h2 - top_h1
+        );
+        assert!(
+            (bot_h2 - (bot_h1 + 120.0)).abs() <= 1.0,
+            "bottom expected +120, got {}",
+            bot_h2 - bot_h1
+        );
     }
 
     #[test]
