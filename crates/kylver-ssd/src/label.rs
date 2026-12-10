@@ -226,6 +226,11 @@ impl LabelCompiler {
         &self.runtime.text.atlas
     }
 
+    #[cfg(test)]
+    pub(crate) fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
     /// Compiles `spec` against `look` at `theme_revision`, reusing cached instances whenever the
     /// content hash and atlas epoch match.
     pub(crate) fn compile(
@@ -364,13 +369,13 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
     .lh(14.0);
 
     let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
-        text(primary_title)
+        text(primary_title.clone())
             .font(title_style)
             .color(look.text_strong)
             .truncate(),
     );
 
-    if !subtitle.is_empty() {
+    if !subtitle.is_empty() && !subtitle.eq_ignore_ascii_case(&primary_title) {
         text_col = text_col.child(
             text(subtitle.to_owned())
                 .font(subtitle_style)

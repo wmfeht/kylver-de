@@ -73,6 +73,7 @@ return {
 			}
 		end
 		return {
+			enabled = true,
 			border = {
 				width = 1,
 				placement = "outside",

@@ -70,8 +70,8 @@ pub fn compile_tab_indicator(
         + (tab_count.saturating_sub(1) as f32) * TAB_SEGMENT_GAP_PX)
         .round();
     let max_span = (edge_len as f32 - 8.0).max(4.0);
-    let span_f = desired_span.max(min_needed).min(max_span).max(4.0);
-    let span_px = (span_f.round() as u32).max(1);
+    let span_px = (desired_span.max(min_needed).min(max_span).max(4.0).round() as u32).max(1);
+    let span_f = span_px as f32;
 
     let thickness = TAB_BAR_THICKNESS_PX;
     let surface_cross = thickness + AA_PAD_PX * 2;
@@ -142,24 +142,26 @@ pub fn compile_tab_indicator(
 
     let gaps_count = tab_count.saturating_sub(1) as f32;
     let effective_gap = if tab_count > 1 {
-        TAB_SEGMENT_GAP_PX.min((span_f / (tab_count as f32 * 2.0)).max(0.0))
+        ((span_f - tab_count as f32 * 2.0) / gaps_count).clamp(0.0, TAB_SEGMENT_GAP_PX)
     } else {
         0.0
     };
-    let seg_len = ((span_f - gaps_count * effective_gap) / tab_count as f32).max(2.0);
+    let seg_len = ((span_f - gaps_count * effective_gap) / tab_count as f32).max(0.0);
     let thickness_f = thickness as f32;
     let pad_f = AA_PAD_PX as f32;
-    let radius = (thickness_f * 0.5).min(seg_len * 0.5);
 
     let mut instances = Vec::with_capacity(tab_count);
     let mut segments = Vec::with_capacity(tab_count);
 
     for (idx, tab) in spec.tabs.iter().enumerate() {
-        let seg_offset = idx as f32 * (seg_len + effective_gap);
+        let seg_offset = (idx as f32 * (seg_len + effective_gap)).min(span_f);
+        let seg_end = (seg_offset + seg_len).min(span_f);
+        let clamped_len = (seg_end - seg_offset).max(0.0);
+        let radius = (thickness_f * 0.5).min(clamped_len * 0.5);
         let rect = if is_vertical {
-            [pad_f, pad_f + seg_offset, thickness_f, seg_len]
+            [pad_f, pad_f + seg_offset, thickness_f, clamped_len]
         } else {
-            [pad_f + seg_offset, pad_f, seg_len, thickness_f]
+            [pad_f + seg_offset, pad_f, clamped_len, thickness_f]
         };
 
         let fill = if tab.active {

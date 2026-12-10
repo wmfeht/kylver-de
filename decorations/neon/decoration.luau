@@ -178,6 +178,7 @@ return {
 			}
 		end
 		return {
+			enabled = true,
 			border = {
 				width = 2,
 				placement = "outside",

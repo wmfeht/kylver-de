@@ -147,6 +147,8 @@ struct LocalAtlasSync {
     max_seen_row: u32,
     last_rasterized: u64,
     last_resets: u64,
+    last_page_rows: u32,
+    last_src_dirty: Option<(u32, u32)>,
     last_src_ptr: usize,
     force_full_upload: bool,
 }
@@ -159,6 +161,8 @@ impl LocalAtlasSync {
             max_seen_row: 0,
             last_rasterized: 0,
             last_resets: 0,
+            last_page_rows: 0,
+            last_src_dirty: None,
             last_src_ptr: 0,
             force_full_upload: false,
         }
@@ -179,26 +183,38 @@ impl LocalAtlasSync {
         let src_ptr = std::ptr::from_ref(src) as usize;
         let rasterized = src.rasterized();
         let resets = src.resets();
+        let page_rows = src.page_rows(0);
+        let src_dirty = src.dirty;
+        let src_changed = self.last_src_ptr != 0 && self.last_src_ptr != src_ptr;
 
         if !self.force_full_upload
+            && !src_changed
             && self.last_src_ptr == src_ptr
             && self.last_rasterized == rasterized
             && self.last_resets == resets
+            && self.last_page_rows == page_rows
+            && self.last_src_dirty == src_dirty
         {
             return;
         }
 
-        let available_rows = u32::try_from(src.data.len() / ATLAS_SIZE as usize).unwrap_or(0);
-        let used_rows = src.page_rows(0).min(available_rows).min(ATLAS_SIZE);
-
+        let reset_changed = src_changed || self.last_resets != resets;
         self.last_src_ptr = src_ptr;
         self.last_rasterized = rasterized;
-
-        let reset_changed = self.last_resets != resets;
         self.last_resets = resets;
+        self.last_page_rows = page_rows;
+        self.last_src_dirty = src_dirty;
+
+        let available_rows = u32::try_from(src.data.len() / ATLAS_SIZE as usize).unwrap_or(0);
+        let used_rows = page_rows.min(available_rows).min(ATLAS_SIZE);
 
         if used_rows == 0 {
             if reset_changed {
+                if self.max_seen_row > 0 {
+                    let old_end = ((self.max_seen_row as usize) * (ATLAS_SIZE as usize))
+                        .min(self.atlas.data.len());
+                    self.atlas.data[..old_end].fill(0);
+                }
                 self.max_seen_row = 0;
                 self.atlas.dirty = None;
             }
@@ -206,33 +222,64 @@ impl LocalAtlasSync {
             return;
         }
 
-        let needed_rows = if reset_changed {
+        let next_max_seen = if reset_changed {
             used_rows
         } else {
-            used_rows.max(self.max_seen_row)
+            self.max_seen_row.max(used_rows)
         };
-        self.ensure_backing_rows(needed_rows);
+        self.ensure_backing_rows(next_max_seen);
 
-        let copy_bytes = (used_rows as usize) * (ATLAS_SIZE as usize);
-        self.atlas.data[..copy_bytes].copy_from_slice(&src.data[..copy_bytes]);
+        let grows_gpu_texture = next_max_seen > self.gpu_atlas_height;
+        let full_upload = reset_changed || self.force_full_upload || grows_gpu_texture;
 
-        if reset_changed && used_rows < self.max_seen_row {
-            let old_end = (self.max_seen_row as usize) * (ATLAS_SIZE as usize);
-            let clear_end = old_end.min(self.atlas.data.len());
-            self.atlas.data[copy_bytes..clear_end].fill(0);
-            self.max_seen_row = used_rows;
-        } else {
-            self.max_seen_row = self.max_seen_row.max(used_rows);
+        if full_upload {
+            let copy_bytes = (used_rows as usize) * (ATLAS_SIZE as usize);
+            self.atlas.data[..copy_bytes].copy_from_slice(&src.data[..copy_bytes]);
+
+            if reset_changed && used_rows < self.max_seen_row {
+                let old_end = ((self.max_seen_row as usize) * (ATLAS_SIZE as usize))
+                    .min(self.atlas.data.len());
+                self.atlas.data[copy_bytes..old_end].fill(0);
+            }
+
+            self.max_seen_row = next_max_seen;
+            if grows_gpu_texture {
+                self.gpu_atlas_height = self
+                    .max_seen_row
+                    .next_power_of_two()
+                    .clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            }
+            let upload_end = self.max_seen_row.max(used_rows);
+            self.atlas.dirty = Some((0, upload_end));
+            self.force_full_upload = false;
+            return;
         }
 
-        let upload_end = self.max_seen_row.max(used_rows);
-        if upload_end > self.gpu_atlas_height {
-            self.gpu_atlas_height = upload_end
-                .next_power_of_two()
-                .clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+        // Incremental steady-state update: diff rows `0..used_rows` and only copy/mark the minimal
+        // changed row span dirty.
+        let stride = ATLAS_SIZE as usize;
+        let mut first_changed: Option<u32> = None;
+        let mut last_changed: u32 = 0;
+        for row in 0..used_rows {
+            let start = (row as usize) * stride;
+            let end = start + stride;
+            let src_row = &src.data[start..end];
+            let dst_row = &mut self.atlas.data[start..end];
+            if dst_row != src_row {
+                dst_row.copy_from_slice(src_row);
+                if first_changed.is_none() {
+                    first_changed = Some(row);
+                }
+                last_changed = row + 1;
+            }
         }
-        self.atlas.dirty = Some((0, upload_end));
-        self.force_full_upload = false;
+        self.max_seen_row = next_max_seen;
+        if let Some(y0) = first_changed {
+            self.atlas.dirty = Some(match self.atlas.dirty {
+                Some((prev0, prev1)) => (prev0.min(y0), prev1.max(last_changed)),
+                None => (y0, last_changed),
+            });
+        }
     }
 
     fn ensure_backing_rows(&mut self, needed_rows: u32) {
@@ -1084,5 +1131,270 @@ mod tests {
 
         host.clear();
         assert_eq!(host.window_surface_count(), 0);
+    }
+
+    #[derive(Clone)]
+    struct AtlasGrowthState {
+        phase: u8,
+    }
+
+    fn atlas_growth_view(state: &AtlasGrowthState, _cx: &mut Cx<AtlasGrowthState>) -> El {
+        use rune::col;
+
+        let mut root = col()
+            .w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.06,
+                g: 0.08,
+                b: 0.12,
+                a: 1.0,
+            })
+            .child(
+                el().w_full().h(40.0).child(
+                    text("ALPHA KYLVER 12:34")
+                        .font(TextStyle::new(22.0, 500.0))
+                        .color(Color::WHITE),
+                ),
+            );
+
+        let sample =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+-=[]{}";
+
+        if state.phase >= 1 {
+            for &sz in &[18.0_f32, 24.0, 28.0] {
+                root = root.child(
+                    el().w_full().h(10.0).child(
+                        text(sample)
+                            .font(TextStyle::new(sz, 400.0))
+                            .color(Color::WHITE),
+                    ),
+                );
+            }
+        }
+
+        if state.phase >= 2 {
+            for &sz in &[36.0_f32, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0] {
+                root = root.child(
+                    el().w_full().h(10.0).child(
+                        text(sample)
+                            .font(TextStyle::new(sz, 400.0))
+                            .color(Color::WHITE),
+                    ),
+                );
+            }
+            root =
+                root.child(
+                    el().w_full().h(48.0).child(
+                        text("OMEGA")
+                            .font(TextStyle::new(38.0, 600.0))
+                            .color(Color {
+                                r: 1.0,
+                                g: 0.85,
+                                b: 0.20,
+                                a: 1.0,
+                            }),
+                    ),
+                );
+        }
+
+        root
+    }
+
+    fn count_bright_pixels_band(
+        rgba: &[u8],
+        stride_w: u32,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> usize {
+        let mut lit = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = ((y * stride_w + x) * 4) as usize;
+                if rgba[idx + 3] > 200
+                    && (rgba[idx] >= 180 || rgba[idx + 1] >= 180 || rgba[idx + 2] >= 180)
+                {
+                    lit += 1;
+                }
+            }
+        }
+        lit
+    }
+
+    #[test]
+    fn local_atlas_sync_handles_incremental_diff_source_swap_growth_past_256_and_offscreen_switch()
+    {
+        use rune::text::{ATLAS_SIZE, Atlas};
+
+        use super::{ATLAS_START_ROWS, LocalAtlasSync};
+
+        // 1. Unit-level check: incremental diffing & source-pointer swap reset.
+        let mut sync = LocalAtlasSync::new();
+        let mut src_a = Atlas::new();
+        src_a.data.resize((128 * ATLAS_SIZE) as usize, 0);
+        src_a.data[(4 * ATLAS_SIZE) as usize..(12 * ATLAS_SIZE) as usize].fill(0xAA);
+        src_a.dirty = Some((4, 12));
+        sync.sync_from(&src_a);
+        assert_eq!(sync.atlas.dirty, Some((4, 12)));
+        sync.atlas.dirty = None;
+
+        // Second incremental write to rows 20..28 only marks 20..28 dirty (not 0..28).
+        src_a.data[(20 * ATLAS_SIZE) as usize..(28 * ATLAS_SIZE) as usize].fill(0xBB);
+        src_a.dirty = Some((20, 28));
+        sync.sync_from(&src_a);
+        assert_eq!(sync.atlas.dirty, Some((20, 28)));
+        sync.atlas.dirty = None;
+
+        // Swapping to a distinct shorter source Atlas clears stale tail rows and triggers reset upload.
+        let mut src_b = Atlas::new();
+        src_b.data.resize((128 * ATLAS_SIZE) as usize, 0);
+        src_b.data[(2 * ATLAS_SIZE) as usize..(8 * ATLAS_SIZE) as usize].fill(0xCC);
+        src_b.dirty = Some((2, 8));
+        sync.sync_from(&src_b);
+        assert_eq!(sync.atlas.dirty, Some((0, 8)));
+        assert_eq!(sync.max_seen_row, 8);
+        assert_eq!(sync.atlas.data[(2 * ATLAS_SIZE) as usize], 0xCC);
+        assert_eq!(
+            sync.atlas.data[(20 * ATLAS_SIZE) as usize],
+            0,
+            "stale tail rows from previous source Atlas must be zeroed on source swap"
+        );
+
+        // 2. End-to-end GPU test: growth past ATLAS_START_ROWS (256 -> 512+) preserves earlier
+        //    glyphs while rendering new glyphs, and switch_to_offscreen clears label/tab surfaces.
+        let width = 384_u32;
+        let height = 280_u32;
+        let mut rt = Runtime::new(
+            AtlasGrowthState { phase: 0 },
+            atlas_growth_view,
+            (width as f32, height as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+        assert!(rt.text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host = DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+        let win = WindowId(77);
+
+        let meta1 = host
+            .render_window_label(
+                &ctx,
+                win,
+                0xA001,
+                width,
+                height,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render phase 0");
+        assert!(meta1.rendered);
+        let alpha_lit_1 = {
+            let rgba = host
+                .output(meta1.surface_id)
+                .and_then(PanelRenderOutput::as_pixels)
+                .expect("phase 0 pixels");
+            count_bright_pixels_band(rgba, meta1.target_width, 0, 0, width, 40)
+        };
+        assert!(
+            alpha_lit_1 > 40,
+            "expected ALPHA glyphs in upper band, got {alpha_lit_1}"
+        );
+
+        // Phase 1 fills shelves below 256 rows.
+        let _ = rt.update_if(|s, tx| {
+            s.phase = 1;
+            tx.settle();
+            true
+        });
+        let _ = rt.frame(0.016);
+        assert!(rt.text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+        let _ = host
+            .render_window_label(
+                &ctx,
+                win,
+                0xA002,
+                width,
+                height,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render phase 1");
+
+        // Phase 2 grows the CPU atlas past 256 rows into 512+ rows.
+        let _ = rt.update_if(|s, tx| {
+            s.phase = 2;
+            tx.settle();
+            true
+        });
+        let _ = rt.frame(0.016);
+        assert!(
+            rt.text.atlas.page_rows(0) > ATLAS_START_ROWS,
+            "phase 2 must push atlas rows past 256, got {}",
+            rt.text.atlas.page_rows(0)
+        );
+
+        let meta3 = host
+            .render_window_label(
+                &ctx,
+                win,
+                0xA003,
+                width,
+                height,
+                &rt.instances,
+                &rt.text.atlas,
+            )
+            .expect("render grown atlas phase 2");
+        assert!(meta3.rendered);
+        assert!(
+            host.glyph_sync.gpu_atlas_height >= 512,
+            "GPU atlas height must grow to >= 512, got {}",
+            host.glyph_sync.gpu_atlas_height
+        );
+        let rgba3 = host
+            .output(meta3.surface_id)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("phase 2 pixels");
+        let alpha_lit_3 = count_bright_pixels_band(rgba3, meta3.target_width, 0, 0, width, 40);
+        assert_eq!(
+            alpha_lit_3, alpha_lit_1,
+            "earlier ALPHA glyphs from rows < 256 must survive 256 -> 512+ growth identically"
+        );
+        let lower_lit_3 = count_bright_pixels_band(rgba3, meta3.target_width, 0, 40, width, height);
+        assert!(
+            lower_lit_3 > 100,
+            "expected newly rasterized glyphs in lower region after atlas growth, got {lower_lit_3}"
+        );
+
+        // Also register a TabIndicator, then verify switch_to_offscreen() clears both surfaces.
+        let tab_inst = vec![Instance {
+            rect: [1.0, 1.0, 4.0, 40.0],
+            radii: [2.0; 4],
+            fill: [0.35, 0.70, 1.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.5, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }];
+        let _ = host
+            .render_tab_indicator(&ctx, win, 0xB001, 6, 42, &tab_inst)
+            .expect("render tab");
+        assert_eq!(host.window_surface_count(), 2);
+
+        host.switch_to_offscreen();
+        assert!(!host.prefers_dmabuf());
+        assert_eq!(host.window_surface_count(), 0);
+        assert!(
+            host.output(DecorationSurfaceId::WindowLabel { window_id: win })
+                .is_none()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::TabIndicator { window_id: win })
+                .is_none()
+        );
     }
 }
