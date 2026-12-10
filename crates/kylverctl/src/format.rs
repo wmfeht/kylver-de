@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureStatusSnapshot, CompositorSnapshot, ControlRequest,
     ControlResponse, DecorationCommand, IpcError, LauncherAction, MonitorCommand, OutputSummary,
-    PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
+    OverviewAction, PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
@@ -141,6 +141,21 @@ fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
 
     let focused_str = format_focused_window(snapshot.focused_window_id, &snapshot.windows);
     let _ = writeln!(out, "Focused:    {focused_str}");
+
+    if let Some(ref ov) = snapshot.overview
+        && ov.active
+    {
+        let selected = ov
+            .selected_window_id
+            .map_or_else(|| "none".to_owned(), |id| id.to_string());
+        let _ = writeln!(
+            out,
+            "Overview:   active (workspace {}, {} windows, selected: {})",
+            ov.workspace,
+            ov.window_ids.len(),
+            selected
+        );
+    }
 
     let shell_state = if snapshot.shell_connected {
         "connected"
@@ -655,6 +670,15 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::LayoutGet => "unknown".to_owned(),
         ControlRequest::LayoutSet { id } => format!("Layout set to {id}"),
         ControlRequest::LayoutCycle => "Cycled active layout".to_owned(),
+        ControlRequest::LayoutCommand { command, .. } => {
+            format!("Dispatched layout command {command}")
+        }
+        ControlRequest::Overview { action } => match action {
+            OverviewAction::Toggle => "Toggled overview".to_owned(),
+            OverviewAction::Open => "Overview opened".to_owned(),
+            OverviewAction::Close { confirm: true } => "Overview confirmed".to_owned(),
+            OverviewAction::Close { confirm: false } => "Overview cancelled".to_owned(),
+        },
         ControlRequest::WindowList => "No open windows.".to_owned(),
         ControlRequest::WindowFocus { id } => format!("Focused window {id}"),
         ControlRequest::WindowClose { id: Some(id) } => format!("Closed window {id}"),
@@ -1060,6 +1084,7 @@ mod tests {
                 height: 30,
             }],
             capture: CaptureStatusSnapshot::default(),
+            overview: None,
             compositor_fps: 240,
             compositor_cpu_tenths: 45,
         }
@@ -1224,5 +1249,61 @@ mod tests {
         let parsed: ControlResponse =
             serde_json::from_str(&err_json).expect("valid error response JSON");
         assert_eq!(parsed, err_resp);
+    }
+
+    #[test]
+    fn formats_overview_status_and_layout_command_confirmations() {
+        let mut snapshot = sample_snapshot();
+        snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+            active: true,
+            workspace: 2,
+            selected_window_id: Some(1001),
+            window_ids: vec![1001, 1002],
+        });
+        let resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize snapshot"),
+        );
+        let human = format_response(&ControlRequest::Status, &resp, false).expect("human status");
+        assert!(human.contains("Overview:   active (workspace 2, 2 windows, selected: 1001)"));
+
+        let empty_ok = ControlResponse::Ok {
+            message: None,
+            data: None,
+        };
+        assert_eq!(
+            format_response(
+                &ControlRequest::Overview {
+                    action: OverviewAction::Toggle,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("overview toggle"),
+            "Toggled overview"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Overview {
+                    action: OverviewAction::Close { confirm: false },
+                },
+                &empty_ok,
+                false
+            )
+            .expect("overview cancel"),
+            "Overview cancelled"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::LayoutCommand {
+                    command: "center_column".to_owned(),
+                    args: std::collections::BTreeMap::new(),
+                },
+                &empty_ok,
+                false
+            )
+            .expect("layout command"),
+            "Dispatched layout command center_column"
+        );
     }
 }

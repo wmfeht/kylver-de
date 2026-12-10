@@ -17,7 +17,7 @@ use kylver_luau::{
 use kylver_protocol::{
     ipc::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
-        CompositorSnapshot, OutputSummary, WindowSummary, WorkspaceSnapshot,
+        CompositorSnapshot, OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
     wayland::server::kylver_shell_manager_v1::{
         KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
@@ -671,6 +671,17 @@ impl KylverState {
 
         let outputs = vec![self.output_info.clone()];
         let perf_snap = self.perf.snapshot();
+        let overview = if self.core.is_overview_active() {
+            let ov = self.core.overview();
+            Some(OverviewSnapshot {
+                active: ov.active,
+                workspace: ov.workspace,
+                selected_window_id: ov.selected.map(|id| id.0),
+                window_ids: ov.items.iter().map(|id| id.0).collect(),
+            })
+        } else {
+            None
+        };
 
         CompositorSnapshot {
             wayland_display: self.socket_name.clone(),
@@ -686,6 +697,7 @@ impl KylverState {
             outputs,
             panels: self.shell.panel_summaries(),
             capture: self.capture.status_snapshot(),
+            overview,
             compositor_fps: perf_snap.fps,
             compositor_cpu_tenths: perf_snap.cpu_tenths,
         }

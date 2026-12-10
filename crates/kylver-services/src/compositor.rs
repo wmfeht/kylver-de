@@ -92,6 +92,7 @@ impl KylverCompositorSnapshot {
                 }],
                 panels: Vec::new(),
                 capture: Default::default(),
+                overview: None,
                 compositor_fps: 60,
                 compositor_cpu_tenths: 12,
             },
@@ -314,6 +315,7 @@ mod tests {
             }],
             panels: Vec::new(),
             capture: Default::default(),
+            overview: None,
             compositor_fps: 144,
             compositor_cpu_tenths: 28,
         };
