@@ -1,0 +1,377 @@
+//! Detached application and file launcher helpers inheriting `WAYLAND_DISPLAY` / `DISPLAY`
+//! cleanly in 100% safe Rust.
+
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+use crate::ServiceError;
+use crate::launcher::model::DesktopApp;
+
+static SPAWNED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+/// Non-blockingly reaps any previously spawned detached child processes that have already exited,
+/// returning the number of reaped children so long-lived `kylver-shell` processes do not
+/// accumulate `<defunct>` zombies.
+pub fn reap_exited_children() -> usize {
+    let mut guard = SPAWNED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = guard.len();
+    guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    before.saturating_sub(guard.len())
+}
+
+fn track_spawned_child(child: Child) {
+    let mut guard = SPAWNED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain_mut(|existing| matches!(existing.try_wait(), Ok(None)));
+    guard.push(child);
+}
+
+const FALLBACK_TERMINALS: &[(&str, &[&str])] = &[
+    ("foot", &[]),
+    ("ghostty", &["-e"]),
+    ("kitty", &["--"]),
+    ("alacritty", &["-e"]),
+    ("wezterm", &["start", "--"]),
+    ("xdg-terminal-exec", &[]),
+];
+
+/// Tokenizes a desktop `Exec=` command string respecting POSIX-style single quotes, double quotes,
+/// and backslash escapes.
+#[must_use]
+pub fn parse_exec_argv(exec: &str) -> Vec<String> {
+    let mut argv = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = exec.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`')
+                    {
+                        chars.next();
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                _ => current.push(ch),
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    in_token = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    argv.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+
+    if in_token {
+        argv.push(current);
+    }
+    argv
+}
+
+/// Detects the user's preferred terminal emulator (`$TERMINAL` or first available terminal in
+/// `$PATH`).
+#[must_use]
+pub fn detect_terminal_command() -> Option<(String, Vec<String>)> {
+    if let Ok(env_term) = std::env::var("TERMINAL") {
+        let parts = parse_exec_argv(&env_term);
+        if let Some((program, rest)) = parts.split_first()
+            && !program.is_empty()
+        {
+            let mut args = rest.to_vec();
+            if !args.iter().any(|a| a == "-e" || a == "--") && program != "foot" {
+                args.push("-e".to_owned());
+            }
+            return Some((program.clone(), args));
+        }
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    for &(bin, flags) in FALLBACK_TERMINALS {
+        if std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file()) {
+            return Some((
+                bin.to_owned(),
+                flags.iter().map(|s| (*s).to_owned()).collect(),
+            ));
+        }
+    }
+    None
+}
+
+/// Builds a detached [`Command`] for launching a desktop `exec` string, inheriting
+/// `WAYLAND_DISPLAY` and `DISPLAY` cleanly and setting `XDG_ACTIVATION_TOKEN` when supplied.
+///
+/// # Errors
+/// Returns [`ServiceError::Launcher`] if `exec` is empty or if `terminal == true` and no terminal
+/// emulator is available.
+pub fn build_exec_command(
+    exec: &str,
+    terminal: bool,
+    activation_token: Option<&str>,
+    terminal_override: Option<(&str, &[&str])>,
+) -> Result<Command, ServiceError> {
+    let argv = parse_exec_argv(exec);
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ServiceError::Launcher(
+            "desktop application has an empty Exec command".to_owned(),
+        ));
+    };
+    if program.trim().is_empty() {
+        return Err(ServiceError::Launcher(
+            "desktop application has an empty Exec program".to_owned(),
+        ));
+    }
+
+    let mut cmd = if terminal {
+        let (term_bin, term_args) = match terminal_override {
+            Some((bin, flags)) => (
+                bin.to_owned(),
+                flags.iter().map(|s| (*s).to_owned()).collect(),
+            ),
+            None => detect_terminal_command().ok_or_else(|| {
+                ServiceError::Launcher(
+                    "no terminal emulator found in $TERMINAL or $PATH for Terminal=true entry"
+                        .to_owned(),
+                )
+            })?,
+        };
+        let mut c = Command::new(term_bin);
+        c.args(term_args).arg(program).args(args);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // Explicitly preserve display variables if present in the shell environment (Command inherits
+    // the full environment by default; passing XDG_ACTIVATION_TOKEN focuses the launched surface).
+    if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+    }
+
+    Ok(cmd)
+}
+
+/// Builds a detached [`Command`] for launching a [`DesktopApp`].
+///
+/// # Errors
+/// Returns [`ServiceError::Launcher`] if the app's `Exec` command is empty or no terminal is
+/// available for a `Terminal=true` app.
+pub fn build_desktop_app_command(
+    app: &DesktopApp,
+    activation_token: Option<&str>,
+    terminal_override: Option<(&str, &[&str])>,
+) -> Result<Command, ServiceError> {
+    build_exec_command(&app.exec, app.terminal, activation_token, terminal_override)
+}
+
+/// Builds a detached [`Command`] for opening a local file via `xdg-open`.
+///
+/// # Errors
+/// Returns [`ServiceError::Launcher`] if `path` is empty.
+pub fn build_open_file_command(
+    path: &Path,
+    activation_token: Option<&str>,
+) -> Result<Command, ServiceError> {
+    if path.as_os_str().is_empty() {
+        return Err(ServiceError::Launcher(
+            "cannot open an empty file path".to_owned(),
+        ));
+    }
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    Ok(cmd)
+}
+
+/// Spawns a desktop `Exec` command detached from the shell process, inheriting `WAYLAND_DISPLAY`
+/// and `DISPLAY` cleanly.
+///
+/// # Errors
+/// Returns [`ServiceError`] if `exec` is empty, no terminal is found for `terminal == true`, or
+/// spawning fails.
+pub fn spawn_exec(
+    exec: &str,
+    terminal: bool,
+    activation_token: Option<&str>,
+) -> Result<(), ServiceError> {
+    let mut cmd = build_exec_command(exec, terminal, activation_token, None)?;
+    let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
+        command: exec.trim().to_owned(),
+        source,
+    })?;
+    track_spawned_child(child);
+    Ok(())
+}
+
+/// Spawns a [`DesktopApp`] detached from the shell process, inheriting `WAYLAND_DISPLAY` and
+/// `DISPLAY` cleanly.
+///
+/// # Errors
+/// Returns [`ServiceError`] if the command is invalid or cannot be spawned.
+pub fn spawn_desktop_app(
+    app: &DesktopApp,
+    activation_token: Option<&str>,
+) -> Result<(), ServiceError> {
+    spawn_exec(&app.exec, app.terminal, activation_token)
+}
+
+/// Opens a recently used local file or directory using `xdg-open`, inheriting `WAYLAND_DISPLAY`
+/// and `DISPLAY` cleanly.
+///
+/// # Errors
+/// Returns [`ServiceError`] if `path` does not exist or `xdg-open` cannot be spawned.
+pub fn open_recent_file(path: &Path, activation_token: Option<&str>) -> Result<(), ServiceError> {
+    if !path.exists() {
+        return Err(ServiceError::Launcher(format!(
+            "recent file does not exist: {}",
+            path.display()
+        )));
+    }
+    let mut cmd = build_open_file_command(path, activation_token)?;
+    let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
+        command: format!("xdg-open {}", path.display()),
+        source,
+    })?;
+    track_spawned_child(child);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::launcher::model::AppBadge;
+
+    #[test]
+    fn parses_exec_argv_with_quotes_and_escapes() {
+        assert_eq!(
+            parse_exec_argv(r#"env "FOO=bar baz" /usr/bin/app --title 'My App' a\ b"#),
+            vec![
+                "env",
+                "FOO=bar baz",
+                "/usr/bin/app",
+                "--title",
+                "My App",
+                "a b"
+            ]
+        );
+        assert!(parse_exec_argv("   ").is_empty());
+    }
+
+    #[test]
+    fn builds_commands_for_gui_tui_and_recent_files_without_panicking() {
+        let gui_app = DesktopApp {
+            id: "apps.firefox".to_owned(),
+            desktop_id: "firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            exec: "firefox --new-window".to_owned(),
+            raw_exec: "firefox --new-window %u".to_owned(),
+            icon_name: "firefox".to_owned(),
+            icon_path: None,
+            keywords: Vec::new(),
+            categories: Vec::new(),
+            terminal: false,
+            startup_wm_class: None,
+            badge: AppBadge::None,
+            desktop_file: PathBuf::from("/usr/share/applications/firefox.desktop"),
+        };
+
+        let gui_cmd =
+            build_desktop_app_command(&gui_app, Some("tok-123"), None).expect("build gui cmd");
+        assert_eq!(gui_cmd.get_program(), OsStr::new("firefox"));
+        let args: Vec<_> = gui_cmd.get_args().collect();
+        assert_eq!(args, vec![OsStr::new("--new-window")]);
+        assert!(gui_cmd.get_envs().any(|(k, v)| {
+            k == OsStr::new("XDG_ACTIVATION_TOKEN") && v == Some(OsStr::new("tok-123"))
+        }));
+
+        let mut tui_app = gui_app;
+        tui_app.exec = "btop --utf-force".to_owned();
+        tui_app.terminal = true;
+        let tui_cmd =
+            build_desktop_app_command(&tui_app, None, Some(("foot", &[]))).expect("build tui cmd");
+        assert_eq!(tui_cmd.get_program(), OsStr::new("foot"));
+        let tui_args: Vec<_> = tui_cmd.get_args().collect();
+        assert_eq!(
+            tui_args,
+            vec![OsStr::new("btop"), OsStr::new("--utf-force")]
+        );
+
+        let missing = Path::new("/nonexistent/kylver-test-file-does-not-exist");
+        assert!(open_recent_file(missing, None).is_err());
+        assert!(build_exec_command("   ", false, None, None).is_err());
+        assert!(build_exec_command(r#""""#, false, None, None).is_err());
+        assert!(build_exec_command(r#"'' --flag"#, false, None, None).is_err());
+    }
+
+    #[test]
+    fn spawned_short_lived_child_is_reaped_non_blockingly() {
+        spawn_exec("true", false, None).expect("spawn true");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut reaped = 0;
+        while reaped == 0 && std::time::Instant::now() < deadline {
+            reaped += reap_exited_children();
+            if reaped == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(reaped >= 1, "exited child should be reaped cleanly");
+    }
+}

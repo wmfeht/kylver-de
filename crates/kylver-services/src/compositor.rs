@@ -1,0 +1,336 @@
+//! Native Kylver compositor state snapshot adapted from `kylver_protocol::ipc::CompositorSnapshot`.
+
+use kylver_protocol::ipc::{
+    CompositorSnapshot, OutputSummary, PanelSummary, WindowSummary, WorkspaceSnapshot,
+};
+
+/// Live compositor state maintained inside [`crate::ShellSnapshot`].
+///
+/// Updated directly when `kylver-shell-core` receives a `kylver_shell_v1.state_snapshot` event
+/// from the compositor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KylverCompositorSnapshot {
+    raw: CompositorSnapshot,
+    connected: bool,
+}
+
+impl KylverCompositorSnapshot {
+    /// Creates a disconnected empty snapshot (used before the first compositor push or in
+    /// offline mode).
+    #[must_use]
+    pub fn disconnected() -> Self {
+        Self {
+            raw: CompositorSnapshot::default(),
+            connected: false,
+        }
+    }
+
+    /// Builds a snapshot directly from a protocol [`CompositorSnapshot`] payload.
+    #[must_use]
+    pub fn from_protocol(snapshot: CompositorSnapshot) -> Self {
+        Self {
+            raw: snapshot,
+            connected: true,
+        }
+    }
+
+    /// Returns a deterministic preview snapshot with sample workspaces, windows, and an output
+    /// for offline UI demos and tests.
+    #[must_use]
+    pub fn preview_demo() -> Self {
+        Self {
+            raw: CompositorSnapshot {
+                wayland_display: "wayland-preview".to_owned(),
+                active_workspace: 1,
+                active_layout: "master".to_owned(),
+                available_layouts: vec![
+                    "master".to_owned(),
+                    "dwindle".to_owned(),
+                    "scroll".to_owned(),
+                    "floating".to_owned(),
+                ],
+                focused_window_id: Some(1),
+                shell_connected: true,
+                theme_name: "kylver-dark".to_owned(),
+                roundness_percent: 100,
+                workspaces: vec![
+                    WorkspaceSnapshot {
+                        id: 1,
+                        name: "1".to_owned(),
+                        layout_id: "master".to_owned(),
+                        window_count: 1,
+                        active: true,
+                        urgent: false,
+                    },
+                    WorkspaceSnapshot {
+                        id: 2,
+                        name: "2".to_owned(),
+                        layout_id: "dwindle".to_owned(),
+                        window_count: 0,
+                        active: false,
+                        urgent: false,
+                    },
+                ],
+                windows: vec![WindowSummary {
+                    id: 1,
+                    app_id: "foot".to_owned(),
+                    title: "Terminal".to_owned(),
+                    workspace_id: 1,
+                    focused: true,
+                    floating: false,
+                    fullscreen: false,
+                }],
+                outputs: vec![OutputSummary {
+                    name: "DP-1".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    scale_120: 120,
+                    focused: true,
+                }],
+                panels: Vec::new(),
+            },
+            connected: false,
+        }
+    }
+
+    /// Returns `true` if a live compositor snapshot has been received.
+    #[must_use]
+    pub const fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Returns the underlying wire [`CompositorSnapshot`].
+    #[must_use]
+    pub const fn raw(&self) -> &CompositorSnapshot {
+        &self.raw
+    }
+
+    /// Returns the active Wayland display socket name (e.g. `"wayland-1"`).
+    #[must_use]
+    pub fn wayland_display(&self) -> &str {
+        &self.raw.wayland_display
+    }
+
+    /// Returns the currently active 1-based workspace ID (`0` if unknown).
+    #[must_use]
+    pub const fn active_workspace_id(&self) -> u32 {
+        self.raw.active_workspace
+    }
+
+    /// Returns the active [`WorkspaceSnapshot`], matching either `workspace.active` or
+    /// `workspace.id == active_workspace`.
+    #[must_use]
+    pub fn active_workspace(&self) -> Option<&WorkspaceSnapshot> {
+        self.raw.workspaces.iter().find(|ws| ws.active).or_else(|| {
+            self.raw
+                .workspaces
+                .iter()
+                .find(|ws| ws.id == self.raw.active_workspace)
+        })
+    }
+
+    /// Returns all known workspaces.
+    #[must_use]
+    pub fn workspaces(&self) -> &[WorkspaceSnapshot] {
+        &self.raw.workspaces
+    }
+
+    /// Returns all currently open top-level windows.
+    #[must_use]
+    pub fn open_windows(&self) -> &[WindowSummary] {
+        &self.raw.windows
+    }
+
+    /// Returns the currently focused top-level window, if any.
+    #[must_use]
+    pub fn focused_window(&self) -> Option<&WindowSummary> {
+        if let Some(focused_id) = self.raw.focused_window_id
+            && let Some(win) = self.raw.windows.iter().find(|w| w.id == focused_id)
+        {
+            return Some(win);
+        }
+        self.raw.windows.iter().find(|w| w.focused)
+    }
+
+    /// Returns the active layout plugin ID (falling back to the active workspace's `layout_id`).
+    #[must_use]
+    pub fn active_layout(&self) -> &str {
+        if !self.raw.active_layout.is_empty() {
+            return &self.raw.active_layout;
+        }
+        self.active_workspace()
+            .map_or("", |ws| ws.layout_id.as_str())
+    }
+
+    /// Returns a canonical vector icon slug for the active layout plugin.
+    #[must_use]
+    pub fn active_layout_icon(&self) -> &'static str {
+        layout_icon_for(self.active_layout())
+    }
+
+    /// Returns all registered layout plugin IDs reported by the compositor.
+    #[must_use]
+    pub fn available_layouts(&self) -> &[String] {
+        &self.raw.available_layouts
+    }
+
+    /// Returns all connected display outputs.
+    #[must_use]
+    pub fn outputs(&self) -> &[OutputSummary] {
+        &self.raw.outputs
+    }
+
+    /// Returns the currently focused display output, if any.
+    #[must_use]
+    pub fn focused_output(&self) -> Option<&OutputSummary> {
+        self.raw
+            .outputs
+            .iter()
+            .find(|out| out.focused)
+            .or_else(|| self.raw.outputs.first())
+    }
+
+    /// Returns all registered `kylver_shell_panel_v1` surfaces.
+    #[must_use]
+    pub fn panels(&self) -> &[PanelSummary] {
+        &self.raw.panels
+    }
+
+    /// Returns the active theme name reported by the compositor.
+    #[must_use]
+    pub fn theme_name(&self) -> &str {
+        &self.raw.theme_name
+    }
+
+    /// Returns the active parametric roundness percentage (`0..=200`).
+    #[must_use]
+    pub const fn roundness_percent(&self) -> u16 {
+        self.raw.roundness_percent
+    }
+}
+
+impl From<CompositorSnapshot> for KylverCompositorSnapshot {
+    fn from(snapshot: CompositorSnapshot) -> Self {
+        Self::from_protocol(snapshot)
+    }
+}
+
+/// Maps a Kylver layout plugin ID (e.g. `"master"`, `"dwindle"`, `"scroll"`, `"floating"`) to a
+/// canonical vector icon identifier.
+#[must_use]
+pub fn layout_icon_for(layout_id: &str) -> &'static str {
+    match layout_id.trim().to_ascii_lowercase().as_str() {
+        "master" | "master-stack" | "tile" => "layout-panel-left",
+        "dwindle" | "bsp" | "grid" => "layout-grid",
+        "scroll" | "scrolling" | "columns" => "columns-3",
+        "floating" | "float" => "layers",
+        "monocle" | "fullscreen" | "max" => "maximize-2",
+        "tabbed" | "tabs" | "stack" | "stacked" => "panel-top",
+        _ => "layout-dashboard",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queries_active_workspace_focused_window_layout_and_outputs() {
+        let proto = CompositorSnapshot {
+            wayland_display: "wayland-1".to_owned(),
+            active_workspace: 2,
+            active_layout: "dwindle".to_owned(),
+            available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
+            focused_window_id: Some(42),
+            shell_connected: true,
+            theme_name: "tokyo-night".to_owned(),
+            roundness_percent: 120,
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    name: "1".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 1,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 2,
+                    name: "code".to_owned(),
+                    layout_id: "dwindle".to_owned(),
+                    window_count: 2,
+                    active: true,
+                    urgent: false,
+                },
+            ],
+            windows: vec![
+                WindowSummary {
+                    id: 10,
+                    app_id: "firefox".to_owned(),
+                    title: "Docs".to_owned(),
+                    workspace_id: 1,
+                    focused: false,
+                    floating: false,
+                    fullscreen: false,
+                },
+                WindowSummary {
+                    id: 42,
+                    app_id: "foot".to_owned(),
+                    title: "nvim".to_owned(),
+                    workspace_id: 2,
+                    focused: true,
+                    floating: false,
+                    fullscreen: false,
+                },
+            ],
+            outputs: vec![OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 240_000,
+                scale_120: 120,
+                focused: true,
+            }],
+            panels: Vec::new(),
+        };
+
+        let snap = KylverCompositorSnapshot::from_protocol(proto);
+        assert!(snap.is_connected());
+        assert_eq!(snap.active_workspace_id(), 2);
+        assert_eq!(
+            snap.active_workspace().map(|ws| ws.name.as_str()),
+            Some("code")
+        );
+        assert_eq!(snap.workspaces().len(), 2);
+        assert_eq!(snap.open_windows().len(), 2);
+        assert_eq!(snap.focused_window().map(|w| w.id), Some(42));
+        assert_eq!(snap.active_layout(), "dwindle");
+        assert_eq!(snap.active_layout_icon(), "layout-grid");
+        assert_eq!(snap.outputs().len(), 1);
+        assert_eq!(snap.focused_output().map(|o| o.name.as_str()), Some("DP-1"));
+        assert_eq!(layout_icon_for("master"), "layout-panel-left");
+        assert_eq!(layout_icon_for("scroll"), "columns-3");
+        assert_eq!(layout_icon_for("floating"), "layers");
+        assert_eq!(layout_icon_for("custom-unknown"), "layout-dashboard");
+    }
+
+    #[test]
+    fn falls_back_to_active_workspace_layout_when_top_level_empty() {
+        let proto = CompositorSnapshot {
+            active_workspace: 3,
+            workspaces: vec![WorkspaceSnapshot {
+                id: 3,
+                name: "3".to_owned(),
+                layout_id: "scroll".to_owned(),
+                window_count: 1,
+                active: true,
+                urgent: false,
+            }],
+            ..CompositorSnapshot::default()
+        };
+        let snap = KylverCompositorSnapshot::from(proto);
+        assert_eq!(snap.active_layout(), "scroll");
+        assert_eq!(snap.active_layout_icon(), "columns-3");
+    }
+}
