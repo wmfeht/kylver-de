@@ -2,7 +2,7 @@ min_version = "2026.9.0"
 
 [tools]
 # Keep in lockstep with Cargo.toml (workspace.package.rust-version).
-rust = { version = "1.99.1", components = ["clippy", "rustfmt", "rust-analyzer"] }
+rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-analyzer"] }
 "aqua:EmbarkStudios/cargo-deny" = "0.20.2"
 "aqua:crate-ci/typos" = "1.50.1"
 
