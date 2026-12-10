@@ -1934,9 +1934,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "kylver-luau",
  "kylver-services",
  "kylver-shell-core",
  "kylver-shell-ui",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1948,6 +1950,8 @@ dependencies = [
  "bytemuck",
  "calloop 0.13.0",
  "calloop-wayland-source",
+ "chrono",
+ "kylver-luau",
  "kylver-protocol",
  "kylver-services",
  "kylver-tokens",
@@ -1957,6 +1961,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "wayland-client",
  "xkbcommon",
@@ -1966,7 +1971,9 @@ dependencies = [
 name = "kylver-shell-ui"
 version = "0.1.0"
 dependencies = [
+ "image",
  "kylver-kit",
+ "kylver-luau",
  "kylver-protocol",
  "kylver-services",
  "kylver-shell-core",

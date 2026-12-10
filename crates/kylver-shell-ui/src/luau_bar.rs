@@ -1,0 +1,488 @@
+//! Luau status bar extension composer ([`LuauBarExtensions`]) and standalone 5-zone
+//! [`LuauStatusBar`] component.
+//!
+//! - [`LuauBarExtensions::right_indicators_hook`] mounts active [`ExtensionKind::Bar`] Luau
+//!   extensions seamlessly into the right zone of [`crate::bar::StatusBar`] (capturing widget
+//!   bounds into [`BarAnchorRegistry`] for anchored popup panels), and returns an empty `Vec`
+//!   when no extensions are loaded so built-in Rust bar chrome works unchanged.
+//! - [`LuauStatusBar`] provides a standalone [`ShellComponent`] that composes Luau bar
+//!   extensions across all 5 bar zones (`left`, `center-begin`, `center`, `center-end`, `right`),
+//!   falling back gracefully to [`crate::bar::StatusBar`] when no bar extensions are active.
+
+use std::sync::{Arc, Mutex};
+
+use kylver_kit::look::KylverLook;
+use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, MonitorCtx};
+use kylver_services::ServiceSlice;
+use kylver_shell_core::{
+    BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, ComponentHost, LogicalRect,
+    OutputInfo, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceSpec,
+    translate_bar_rect_to_monitor_with_bleed,
+};
+use rune::{Cx, El, el};
+
+use crate::bar::chrome::{BarMetrics, FiveZoneBarOptions, FiveZoneSlots, compose_five_zone_bar};
+use crate::bar::status_bar::{
+    BAR_HEIGHT, RightIndicatorsHook, StatusBar, StatusBarState, bar_panel_id,
+};
+use crate::luau_renderer::{
+    ExtensionActionSink, LuauActionSink, LuauHostTarget, RenderViewCtx, ScaledImagePool,
+    default_image_cache, render_view_node_for,
+};
+
+/// Slices subscribed to by [`LuauStatusBar`] so bar extensions refresh on any relevant state update.
+pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
+
+/// Composes active [`ExtensionKind::Bar`] Luau extensions into either [`crate::bar::StatusBar`]
+/// via [`Self::right_indicators_hook`] or a standalone [`LuauStatusBar`].
+#[derive(Clone)]
+pub struct LuauBarExtensions {
+    extensions: Arc<Mutex<ExtensionManager>>,
+    bar_anchors: Arc<BarAnchorRegistry>,
+    image_pool: Arc<ScaledImagePool>,
+    dispatcher: ShellDispatcher,
+}
+
+impl std::fmt::Debug for LuauBarExtensions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LuauBarExtensions")
+            .field("has_bar_extensions", &self.has_bar_extensions())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LuauBarExtensions {
+    /// Creates a new [`LuauBarExtensions`] composer wired to `extensions`, `bar_anchors`, and
+    /// `dispatcher`.
+    #[must_use]
+    pub fn new(
+        extensions: Arc<Mutex<ExtensionManager>>,
+        bar_anchors: Arc<BarAnchorRegistry>,
+        dispatcher: ShellDispatcher,
+    ) -> Self {
+        Self {
+            extensions,
+            bar_anchors,
+            image_pool: default_image_cache(),
+            dispatcher,
+        }
+    }
+
+    /// Returns `true` if at least one active [`ExtensionKind::Bar`] extension is currently loaded.
+    #[must_use]
+    pub fn has_bar_extensions(&self) -> bool {
+        let mgr = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mgr.list_extensions().into_iter().any(|ext| {
+            ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
+        })
+    }
+
+    /// Returns active [`ExtensionKind::Bar`] extension IDs assigned to `section`, ordered by
+    /// manifest priority and ID.
+    #[must_use]
+    pub fn extension_ids_for_section(&self, section: BarSection) -> Vec<String> {
+        let mgr = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut matches: Vec<(i64, String)> = mgr
+            .list_extensions()
+            .into_iter()
+            .filter(|ext| {
+                ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
+            })
+            .filter(|ext| resolve_extension_section(&ext.manifest.defaults) == section)
+            .map(|ext| {
+                let prio = ext
+                    .manifest
+                    .defaults
+                    .get("priority")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                (prio, ext.id)
+            })
+            .collect();
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        matches.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Returns all active [`ExtensionKind::Bar`] extension IDs across every section.
+    #[must_use]
+    pub fn all_bar_extension_ids(&self) -> Vec<String> {
+        let mgr = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ids: Vec<(i64, String)> = mgr
+            .list_extensions()
+            .into_iter()
+            .filter(|ext| {
+                ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
+            })
+            .map(|ext| {
+                let prio = ext
+                    .manifest
+                    .defaults
+                    .get("priority")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                (prio, ext.id)
+            })
+            .collect();
+        ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Builds a [`RightIndicatorsHook`] that renders active Luau bar extensions inside
+    /// [`crate::bar::StatusBar`]'s right zone (falling back to an empty `Vec` when no extensions
+    /// are loaded).
+    #[must_use]
+    pub fn right_indicators_hook(&self) -> RightIndicatorsHook {
+        let composer = self.clone();
+        Arc::new(
+            move |ctx: &SurfaceContext, look: &KylverLook, edge: BarEdge, metrics: BarMetrics| {
+                composer.render_section_for::<StatusBarState>(ctx, look, edge, metrics, None)
+            },
+        )
+    }
+
+    /// Renders active bar extensions (either all sections when `filter_section == None` or a
+    /// specific [`BarSection`]) targeting runtime state `S`.
+    #[must_use]
+    pub fn render_section_for<S: LuauHostTarget>(
+        &self,
+        ctx: &SurfaceContext,
+        look: &KylverLook,
+        edge: BarEdge,
+        metrics: BarMetrics,
+        filter_section: Option<BarSection>,
+    ) -> Vec<El> {
+        let ext_ids = match filter_section {
+            Some(sec) => self.extension_ids_for_section(sec),
+            None => self.all_bar_extension_ids(),
+        };
+        if ext_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let action_sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
+            Arc::clone(&self.extensions),
+            self.dispatcher.clone(),
+        ));
+        let monitor_name = ctx.output_name().unwrap_or("primary").to_owned();
+        let output_size = ctx.output_size();
+        let monitor_gid = ctx.output.as_ref().map(|o| o.global_name);
+        let floating = ctx.snapshot.config.bar.floating;
+        let floating_margins = floating.then_some((8.0, 6.0));
+        let bar_thickness = metrics.bar_thickness(edge);
+        let bar_fx = look.effects.for_bar();
+        let bleed_px = bar_fx.max_bleed_px();
+
+        let mut elements = Vec::with_capacity(ext_ids.len());
+        for (order_idx, ext_id) in ext_ids.into_iter().enumerate() {
+            let monitor_ctx = MonitorCtx {
+                monitor_name: monitor_name.clone(),
+                width: output_size.0.round().max(1.0) as u32,
+                height: output_size.1.round().max(1.0) as u32,
+                scale: ctx.scale as f64,
+                bar_position: bar_edge_name(edge).to_owned(),
+                bar_thickness,
+                font_scale: 1.0,
+                vertical: edge.is_vertical(),
+                panel_open: ctx.is_popout_owner(&ext_id),
+                fullscreen: false,
+                reduce_motion: !look.animations,
+            };
+
+            let maybe_node = {
+                let mut mgr = self
+                    .extensions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                mgr.render_bar(&ext_id, &monitor_ctx)
+            };
+
+            let Some(view_node) = maybe_node else {
+                continue;
+            };
+
+            let render_ctx = RenderViewCtx::bar(
+                look,
+                edge,
+                metrics,
+                ext_id.clone(),
+                Arc::clone(&action_sink),
+            )
+            .with_image_pool(Arc::clone(&self.image_pool));
+
+            let rendered = render_view_node_for::<S>(&view_node, &render_ctx);
+            let anchors = Arc::clone(&self.bar_anchors);
+            let anchor_ext_id = ext_id.clone();
+            let anchor_mon = monitor_name.clone();
+            let section = filter_section.unwrap_or(BarSection::Right);
+
+            let wrapped = el()
+                .key(format!("luau-bar-anchor:{ext_id}"))
+                .on_layout(move |_state: &mut S, rect: [f32; 4]| {
+                    let translated = translate_bar_rect_to_monitor_with_bleed(
+                        LogicalRect::from_array(rect),
+                        edge,
+                        bar_thickness,
+                        floating_margins,
+                        output_size,
+                        bleed_px,
+                    );
+                    anchors.record(BarWidgetAnchor {
+                        owner_id: anchor_ext_id.clone(),
+                        monitor_name: anchor_mon.clone(),
+                        monitor_global_id: monitor_gid,
+                        section,
+                        order: order_idx,
+                        rect: translated,
+                        has_panel: true,
+                    });
+                })
+                .child(rendered);
+            elements.push(wrapped);
+        }
+        elements
+    }
+}
+
+/// Standalone 5-zone status bar [`ShellComponent`] powered by [`LuauBarExtensions`], falling back
+/// cleanly to the built-in Rust [`StatusBar`] whenever no Luau bar extensions are loaded.
+pub struct LuauStatusBar {
+    panel_id: String,
+    composer: LuauBarExtensions,
+    fallback: StatusBar,
+}
+
+impl std::fmt::Debug for LuauStatusBar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LuauStatusBar")
+            .field("panel_id", &self.panel_id)
+            .field("has_bar_extensions", &self.composer.has_bar_extensions())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LuauStatusBar {
+    /// Creates a new [`LuauStatusBar`] for `output`.
+    #[must_use]
+    pub fn for_output(output: &OutputInfo, composer: LuauBarExtensions) -> Self {
+        let panel_id = bar_panel_id(&output.connector_name);
+        let fallback = StatusBar::for_output(output);
+        Self {
+            panel_id,
+            composer,
+            fallback,
+        }
+    }
+
+    /// Creates a new [`LuauStatusBar`] with an explicit `panel_id`.
+    #[must_use]
+    pub fn new(panel_id: impl Into<String>, composer: LuauBarExtensions) -> Self {
+        let id = panel_id.into();
+        let fallback = StatusBar::new().with_panel_id(id.clone());
+        Self {
+            panel_id: id,
+            composer,
+            fallback,
+        }
+    }
+}
+
+impl ShellComponent for LuauStatusBar {
+    fn spec(&self) -> SurfaceSpec {
+        SurfaceSpec::bar(self.panel_id.clone(), BarEdge::Top, BAR_HEIGHT)
+    }
+
+    fn interested_slices(&self) -> &'static [ServiceSlice] {
+        LUAU_BAR_SLICES
+    }
+
+    fn view(&self, ctx: &SurfaceContext, cx: &mut Cx<ComponentHost>) -> El {
+        if !self.composer.has_bar_extensions() {
+            return self.fallback.view(ctx, cx);
+        }
+
+        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let bar_cfg = &ctx.snapshot.config.bar;
+        let edge = bar_cfg.position;
+        let metrics = BarMetrics::from_look(&look).with_height_scale(bar_cfg.bar_height_scale);
+        let zones = FiveZoneSlots {
+            left: self.composer.render_section_for::<ComponentHost>(
+                ctx,
+                &look,
+                edge,
+                metrics,
+                Some(BarSection::Left),
+            ),
+            center_begin: self.composer.render_section_for::<ComponentHost>(
+                ctx,
+                &look,
+                edge,
+                metrics,
+                Some(BarSection::CenterBegin),
+            ),
+            center: self.composer.render_section_for::<ComponentHost>(
+                ctx,
+                &look,
+                edge,
+                metrics,
+                Some(BarSection::Center),
+            ),
+            center_end: self.composer.render_section_for::<ComponentHost>(
+                ctx,
+                &look,
+                edge,
+                metrics,
+                Some(BarSection::CenterEnd),
+            ),
+            right: self.composer.render_section_for::<ComponentHost>(
+                ctx,
+                &look,
+                edge,
+                metrics,
+                Some(BarSection::Right),
+            ),
+        };
+
+        compose_five_zone_bar(
+            FiveZoneBarOptions {
+                key: &self.panel_id,
+                edge,
+                metrics,
+                background: bar_cfg.background,
+                floating: bar_cfg.floating,
+                ..FiveZoneBarOptions::default()
+            },
+            zones,
+            &look,
+        )
+    }
+}
+
+fn resolve_extension_section(defaults: &serde_json::Map<String, serde_json::Value>) -> BarSection {
+    match defaults
+        .get("section")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("left") => BarSection::Left,
+        Some("center-begin" | "center_begin") => BarSection::CenterBegin,
+        Some("center") => BarSection::Center,
+        Some("center-end" | "center_end") => BarSection::CenterEnd,
+        _ => BarSection::Right,
+    }
+}
+
+const fn bar_edge_name(edge: BarEdge) -> &'static str {
+    match edge {
+        BarEdge::Top => "top",
+        BarEdge::Bottom => "bottom",
+        BarEdge::Left => "left",
+        BarEdge::Right => "right",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kylver_luau::NoopHostBridge;
+    use kylver_services::ServiceHub;
+    use kylver_shell_core::{ComponentPanelDriver, PanelDriver};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn luau_bar_extensions_returns_empty_hook_and_falls_back_when_no_extensions_loaded() {
+        let mgr = Arc::new(Mutex::new(ExtensionManager::new(Arc::new(NoopHostBridge))));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let composer = LuauBarExtensions::new(mgr, anchors, ShellDispatcher::noop());
+        assert!(!composer.has_bar_extensions());
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let ctx = SurfaceContext::new("bar:DP-1", snap, None, (1280.0, 30.0), 1.0, true);
+        let look = KylverLook::default();
+        let hook = composer.right_indicators_hook();
+        assert!(hook(&ctx, &look, BarEdge::Top, BarMetrics::from_look(&look)).is_empty());
+
+        let bar = LuauStatusBar::new("bar:DP-1", composer);
+        let mut driver = ComponentPanelDriver::new(Box::new(bar), ctx, ShellDispatcher::noop())
+            .expect("create luau status bar driver");
+        let meta = driver
+            .step_frame(0.0, &ShellDispatcher::noop())
+            .expect("step fallback bar")
+            .expect("initial commit");
+        assert!(meta.instance_count > 0);
+    }
+
+    #[test]
+    fn luau_bar_extensions_renders_loaded_bar_extension_and_captures_anchor() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("hello-bar");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.hello"
+name = "Hello"
+version = "0.1.0"
+kinds = ["bar"]
+[defaults]
+section = "right"
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.render_bar(_state, _ctx)
+    return ui.text("Hello Bar")
+end
+return ext
+"#,
+        )
+        .expect("write script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        let errs = mgr.discover_and_load();
+        assert!(errs.is_empty(), "unexpected load errors: {errs:?}");
+
+        let mgr = Arc::new(Mutex::new(mgr));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let composer = LuauBarExtensions::new(mgr, Arc::clone(&anchors), ShellDispatcher::noop());
+        assert!(composer.has_bar_extensions());
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let ctx = SurfaceContext::new("bar:DP-1", snap, None, (1280.0, 30.0), 1.0, true);
+        let bar = LuauStatusBar::new("bar:DP-1", composer);
+        let mut driver = ComponentPanelDriver::new(Box::new(bar), ctx, ShellDispatcher::noop())
+            .expect("create driver");
+        let meta = driver
+            .step_frame(0.0, &ShellDispatcher::noop())
+            .expect("step frame")
+            .expect("commit");
+        assert!(meta.instance_count > 0);
+        // Second step delivers Rune `on_layout` callbacks after initial layout pass.
+        let _ = driver
+            .step_frame(1.0 / 60.0, &ShellDispatcher::noop())
+            .expect("second step for on_layout");
+        assert!(
+            anchors.any_for_owner("test.hello").is_some(),
+            "bar extension must record anchor rect into BarAnchorRegistry"
+        );
+    }
+}

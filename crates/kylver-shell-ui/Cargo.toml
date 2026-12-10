@@ -11,7 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+image.workspace = true
 kylver-kit.workspace = true
+kylver-luau.workspace = true
 kylver-protocol = { workspace = true, features = ["client"] }
 kylver-services.workspace = true
 kylver-shell-core.workspace = true

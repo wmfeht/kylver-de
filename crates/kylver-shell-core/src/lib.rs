@@ -4,6 +4,7 @@
 
 pub mod cutout;
 pub mod host;
+pub mod luau_host;
 pub mod overlay_host;
 pub mod panel_runtime;
 pub mod surface;
@@ -11,6 +12,15 @@ pub mod wayland;
 
 pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
 pub use host::{BarDriverFactory, DEFAULT_LAUNCHER_PANEL_ID, ShellHost, ShellHostError};
+pub use luau_host::{
+    ActiveModal, ActiveModalState, EXTENSION_EVENT_SLICES, ExtensionEventGuard,
+    ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
+    NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge, discover_bundled_extensions_dir,
+    discover_bundled_extensions_dir_with, discover_user_extensions_dir,
+    discover_user_extensions_dir_with, service_event_topic, slice_to_domain, slices_changed,
+    snapshot_domain_to_json, spawn_extension_hot_reload, spawn_extension_hot_reload_with_bridge,
+    wire_service_events_to_extensions,
+};
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarAnchorRegistry, BarBleedInsets, BarHitTarget,
     BarSection, BarWidgetAnchor, FOCUS_PRIME_DURATION, FocusPrimePhase, KeyboardPanelSpec,

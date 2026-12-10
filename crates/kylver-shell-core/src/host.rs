@@ -27,7 +27,10 @@ use wayland_client::Connection;
 use wayland_client::backend::ObjectId;
 
 use crate::cutout::DisplayCutouts;
-use crate::overlay_host::{BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager};
+use crate::luau_host::{ActiveModalState, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};
+use crate::overlay_host::{
+    BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager, TooltipRequest,
+};
 use crate::panel_runtime::PanelRuntimeError;
 use crate::surface::{
     BarEdge, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent,
@@ -234,6 +237,8 @@ pub struct ShellHost {
     global_panels: Vec<Box<dyn PanelDriver>>,
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,
+    popups: Arc<Mutex<PopupCoordinator>>,
+    active_modal: ActiveModalState,
     launcher_panel_id: String,
     action_tx: Sender<ShellAction>,
     action_rx: Option<Channel<ShellAction>>,
@@ -250,6 +255,8 @@ impl ShellHost {
             global_panels: Vec::new(),
             cutouts: DisplayCutouts::load_default(),
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
+            popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+            active_modal: ActiveModalState::new(),
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             action_tx,
             action_rx: Some(action_rx),
@@ -272,6 +279,18 @@ impl ShellHost {
     #[must_use]
     pub fn bar_anchors(&self) -> Arc<BarAnchorRegistry> {
         Arc::clone(&self.bar_anchors)
+    }
+
+    /// Returns the shared [`PopupCoordinator`] for anchored popup panels.
+    #[must_use]
+    pub fn popups(&self) -> Arc<Mutex<PopupCoordinator>> {
+        Arc::clone(&self.popups)
+    }
+
+    /// Returns the shared [`ActiveModalState`] for standalone Luau modal overlays.
+    #[must_use]
+    pub fn active_modal(&self) -> ActiveModalState {
+        self.active_modal.clone()
     }
 
     /// Configures the per-output bar factory invoked for every connected (and hotplugged) Wayland
@@ -365,7 +384,8 @@ impl ShellHost {
             bar_factory: self.bar_factory.take(),
             cutouts: self.cutouts,
             bar_anchors: self.bar_anchors,
-            popups: PopupCoordinator::new(),
+            popups: self.popups,
+            active_modal: self.active_modal,
             tooltips: TooltipManager::new(),
             launcher_panel_id: self.launcher_panel_id,
             outputs: initial_outputs.clone(),
@@ -467,7 +487,8 @@ struct HostRuntime<T: HostTransport> {
     bar_factory: Option<BarDriverFactory>,
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,
-    popups: PopupCoordinator,
+    popups: Arc<Mutex<PopupCoordinator>>,
+    active_modal: ActiveModalState,
     tooltips: TooltipManager,
     launcher_panel_id: String,
     outputs: BTreeMap<u32, OutputInfo>,
@@ -686,6 +707,8 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn effective_active_popout_owner(&self) -> Option<String> {
         self.popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_popout_owner()
             .map(str::to_owned)
             .or_else(|| {
@@ -701,8 +724,24 @@ impl<T: HostTransport> HostRuntime<T> {
         let config_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Config]);
+        let notifications_changed = snapshot
+            .slices
+            .any_changed(&prev_slices, &[ServiceSlice::Notifications]);
         self.last_slices = snapshot.slices;
         self.latest_snapshot = Arc::clone(&snapshot);
+
+        if notifications_changed {
+            let has_toasts = !self.latest_snapshot.notifications.active_toasts.is_empty();
+            let toast_panels: Vec<String> = self
+                .panels
+                .iter()
+                .filter(|(_, p)| p.driver.spec().role == PanelRole::Notification)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in toast_panels {
+                self.set_panel_visibility(&id, has_toasts);
+            }
+        }
 
         let panel_ids: Vec<String> = self.panels.keys().cloned().collect();
         let floating = self.latest_snapshot.config.bar.floating;
@@ -1004,8 +1043,14 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.outputs.remove(&global_name);
                 self.bar_anchors.clear_monitor(&connector_name);
                 self.bar_anchors.clear_monitor_global_id(global_name);
-                let _ = self.popups.dismiss_for_monitor(global_name);
-                self.popups.clear_bar_targets_for_monitor(Some(global_name));
+                {
+                    let mut popups = self
+                        .popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = popups.dismiss_for_monitor(global_name);
+                    popups.clear_bar_targets_for_monitor(Some(global_name));
+                }
 
                 let doomed: Vec<String> = self
                     .panels
@@ -1166,8 +1211,59 @@ impl<T: HostTransport> HostRuntime<T> {
                     tracing::warn!(preset = %preset, error = %err, "failed to apply theme preset");
                 }
             }
+            ShellAction::DismissPopout => {
+                let _ = self
+                    .popups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dismiss();
+                self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
+                self.refresh_bar_popout_owners();
+            }
+            ShellAction::ShowTooltip { owner, text } => {
+                let request = TooltipRequest {
+                    owner_id: owner,
+                    text,
+                    anchor_rect: LogicalRect::from_array([0.0, 0.0, 1.0, 1.0]),
+                    bar_edge: self.latest_snapshot.config.bar.position,
+                    monitor_size: (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+                    monitor_global_id: None,
+                    is_panel: false,
+                };
+                let _ = self.tooltips.hover_enter(request, Instant::now());
+            }
+            ShellAction::HideTooltip => {
+                let _ = self.tooltips.dismiss(Instant::now(), false);
+            }
+            ShellAction::RequestRedraw => {
+                self.refresh_visible_panels();
+            }
             ShellAction::Quit => {
                 self.should_quit = true;
+            }
+        }
+    }
+
+    fn refresh_visible_panels(&mut self) {
+        let owner = self.effective_active_popout_owner();
+        let ids: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, p)| p.driver.is_visible())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(panel) = self.panels.get_mut(&id) {
+                let mut ctx = SurfaceContext::new(
+                    id.clone(),
+                    Arc::clone(&self.latest_snapshot),
+                    panel.output.clone(),
+                    panel.logical_size,
+                    panel.scale,
+                    true,
+                );
+                ctx.active_popout_owner = owner.clone();
+                panel.driver.on_context(&ctx);
             }
         }
     }
@@ -1185,6 +1281,15 @@ impl<T: HostTransport> HostRuntime<T> {
         if !visible {
             let surface_key = panel.wayland.surface_key();
             self.clear_held_repeat_for_surface(&surface_key);
+            if panel_id == LUAU_PANEL_SURFACE_ID {
+                let _ = self
+                    .popups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dismiss();
+            } else if panel_id == LUAU_MODAL_SURFACE_ID {
+                let _ = self.active_modal.clear();
+            }
         }
         panel.driver.set_visible(visible);
         let output_size = panel.output.as_ref().map_or(
@@ -1793,7 +1898,8 @@ mod tests {
             })),
             cutouts,
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
-            popups: PopupCoordinator::new(),
+            popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+            active_modal: ActiveModalState::new(),
             tooltips: TooltipManager::new(),
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             outputs: BTreeMap::new(),

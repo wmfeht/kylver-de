@@ -14,6 +14,8 @@ workspace = true
 bytemuck.workspace = true
 calloop.workspace = true
 calloop-wayland-source.workspace = true
+chrono.workspace = true
+kylver-luau.workspace = true
 kylver-protocol = { workspace = true, features = ["client"] }
 kylver-services.workspace = true
 kylver-tokens.workspace = true
@@ -22,6 +24,7 @@ rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 wayland-client.workspace = true
 xkbcommon.workspace = true
