@@ -1577,7 +1577,17 @@ version = "0.1.0"
 name = "kylver-gpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
+ "bytemuck",
+ "kylver-core",
+ "kylver-protocol",
+ "kylver-tokens",
  "rune",
+ "rustix 1.1.6",
+ "thiserror 2.0.21",
+ "tracing",
+ "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]

@@ -11,4 +11,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ash.workspace = true
+bytemuck.workspace = true
+kylver-core.workspace = true
+kylver-protocol.workspace = true
+kylver-tokens.workspace = true
 rune.workspace = true
+rustix.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu = { workspace = true, features = ["std", "vulkan"] }
+wgpu-hal = { workspace = true, features = ["vulkan"] }
