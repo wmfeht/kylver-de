@@ -1347,6 +1347,16 @@ mod tests {
             }
         );
         assert_eq!(
+            parse(&["overview", "filter", "code oss"])
+                .expect("overview filter multi-word")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "code oss".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
             parse(&["overview", "filter", ""])
                 .expect("overview filter empty")
                 .to_request(),

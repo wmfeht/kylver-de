@@ -160,7 +160,7 @@ fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
             let total = ov.total_window_count.max(ov.window_ids.len());
             let _ = writeln!(
                 out,
-                "Overview:   active (workspace {}, {} windows, selected: {}, filter: \"{}\" ({}/{}))",
+                "Overview:   active (workspace {}, {} windows, selected: {}, filter: {:?} ({}/{}))",
                 ov.workspace,
                 ov.window_ids.len(),
                 selected,
@@ -696,7 +696,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
                 if query.is_empty() {
                     "Cleared overview filter".to_owned()
                 } else {
-                    format!("Overview filter set to \"{query}\"")
+                    format!("Overview filter set to {query:?}")
                 }
             }
         },
@@ -1329,6 +1329,45 @@ mod tests {
             "Overview:   active (workspace 2, 0 windows, selected: none, filter: \"zzz\" (0/7))"
         ));
 
+        // Legacy filtered snapshot with omitted/zero total_window_count clamps denominator to matched count.
+        snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+            active: true,
+            workspace: 2,
+            selected_window_id: Some(1001),
+            window_ids: vec![1001, 1002],
+            filter_query: "code oss".to_owned(),
+            total_window_count: 0,
+        });
+        let legacy_total_resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize legacy-total snapshot"),
+        );
+        let legacy_total_human =
+            format_response(&ControlRequest::Status, &legacy_total_resp, false)
+                .expect("legacy-total human status");
+        assert!(legacy_total_human.contains(
+            "Overview:   active (workspace 2, 2 windows, selected: 1001, filter: \"code oss\" (2/2))"
+        ));
+
+        // Embedded quotes, spaces, and newlines in filter_query are safely escaped.
+        snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+            active: true,
+            workspace: 2,
+            selected_window_id: Some(1001),
+            window_ids: vec![1001],
+            filter_query: "my \"app\"\nline2".to_owned(),
+            total_window_count: 4,
+        });
+        let escaped_resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize escaped filter snapshot"),
+        );
+        let escaped_human = format_response(&ControlRequest::Status, &escaped_resp, false)
+            .expect("escaped filter human status");
+        assert!(escaped_human.contains(
+            "Overview:   active (workspace 2, 1 windows, selected: 1001, filter: \"my \\\"app\\\"\\nline2\" (1/4))"
+        ));
+
         let empty_ok = ControlResponse::Ok {
             message: None,
             data: None,
@@ -1367,6 +1406,19 @@ mod tests {
             )
             .expect("overview set filter"),
             "Overview filter set to \"firefox\""
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Overview {
+                    action: OverviewAction::SetFilter {
+                        query: "my \"app\"\nline2".to_owned(),
+                    },
+                },
+                &empty_ok,
+                false
+            )
+            .expect("overview set filter escaped"),
+            "Overview filter set to \"my \\\"app\\\"\\nline2\""
         );
         assert_eq!(
             format_response(
