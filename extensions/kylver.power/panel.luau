@@ -39,6 +39,7 @@ export type PowerState = {
 	usage_24h: { HourlyBucket },
 	hovered_bucket_idx: number?,
 	panel_open: boolean,
+	panel_open_by_monitor: { [string]: boolean },
 }
 
 local Panel = {}

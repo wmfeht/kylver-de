@@ -318,8 +318,10 @@ export type ViewNode = {
 	[string]: any,
 }
 
+export type ViewNodeList = { ViewNode } | { ViewNode? }
+
 export type ContainerProps = NodeStyle & EventProps & {
-	children: { ViewNode? }?,
+	children: ViewNodeList?,
 	child: ViewNode?,
 }
 
@@ -571,12 +573,12 @@ export type UiDrawModule = {
 }
 
 export type UiModule = {
-	row: (props: ContainerProps?, children: { ViewNode? }?) -> ViewNode,
-	col: (props: ContainerProps?, children: { ViewNode? }?) -> ViewNode,
-	stack: (props: ContainerProps?, children: { ViewNode? }?) -> ViewNode,
-	box: (props: ContainerProps?, children: { ViewNode? }?) -> ViewNode,
-	scroll: (props: ScrollProps?, children: { ViewNode? }?) -> ViewNode,
-	grid: (props: GridProps?, children: { ViewNode? }?) -> ViewNode,
+	row: (props: ContainerProps?, children: ViewNodeList?) -> ViewNode,
+	col: (props: ContainerProps?, children: ViewNodeList?) -> ViewNode,
+	stack: (props: ContainerProps?, children: ViewNodeList?) -> ViewNode,
+	box: (props: ContainerProps?, children: ViewNodeList?) -> ViewNode,
+	scroll: (props: ScrollProps?, children: ViewNodeList?) -> ViewNode,
+	grid: (props: GridProps?, children: ViewNodeList?) -> ViewNode,
 	spacer: (flexOrProps: (number | (NodeStyle & EventProps))?) -> ViewNode,
 	bar_icon_button: (props: BarIconButtonProps) -> ViewNode,
 	text: (textOrProps: string | TextProps, props: TextProps?) -> ViewNode,

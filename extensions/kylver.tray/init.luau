@@ -15,6 +15,7 @@ type TrayState = {
 	hovered: boolean,
 	popup_mode: ("manage" | "dbusmenu")?,
 	saw_host_panel_open: boolean,
+	panel_open_by_monitor: { [string]: boolean },
 	menu_item_id: string?,
 	menu_config_id: string?,
 	menu_item_title: string?,
@@ -242,6 +243,7 @@ end
 local function clear_menu_state(state: TrayState)
 	state.popup_mode = nil
 	state.saw_host_panel_open = false
+	state.panel_open_by_monitor = {}
 	state.menu_item_id = nil
 	state.menu_config_id = nil
 	state.menu_item_title = nil
@@ -272,6 +274,7 @@ local function open_item_menu(
 	if ok and type(tree) == "table" then
 		state.popup_mode = "dbusmenu"
 		state.saw_host_panel_open = false
+		state.panel_open_by_monitor = {}
 		state.menu_item_id = target_id
 		state.menu_config_id = item_config_id
 		state.menu_item_title = title
@@ -297,6 +300,7 @@ function M.init(ctx: InitCtx): TrayState
 		hovered = false,
 		popup_mode = nil,
 		saw_host_panel_open = false,
+		panel_open_by_monitor = {},
 		menu_item_id = nil,
 		menu_config_id = nil,
 		menu_item_title = nil,
@@ -340,7 +344,19 @@ function M.on_config_changed(state: TrayState, new_config: JsonObject)
 end
 
 function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
-	if monitor_ctx.panel_open == true then
+	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+		then monitor_ctx.monitor_name
+		else "primary"
+	local mon_open = monitor_ctx.panel_open == true
+	state.panel_open_by_monitor[mon] = mon_open
+	local any_open = false
+	for _, open in pairs(state.panel_open_by_monitor) do
+		if open then
+			any_open = true
+			break
+		end
+	end
+	if any_open then
 		state.saw_host_panel_open = true
 	elseif state.saw_host_panel_open then
 		clear_menu_state(state)
@@ -352,7 +368,7 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
 
 	local is_vertical = monitor_ctx.vertical == true
 	local thickness = monitor_ctx.bar_thickness or 28
-	local drawer_open = state.hovered or (state.popup_mode ~= nil) or (monitor_ctx.panel_open == true)
+	local drawer_open = state.hovered or (state.popup_mode ~= nil) or any_open
 
 	for _, item in ipairs(managed) do
 		if not list_contains(state.hidden, item.id) then

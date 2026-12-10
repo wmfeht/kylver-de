@@ -139,6 +139,7 @@ function M.init(ctx: InitCtx): PowerState
 		usage_24h = {},
 		hovered_bucket_idx = nil,
 		panel_open = false,
+		panel_open_by_monitor = {},
 	}
 
 	pcall(shell.power.on_change)
@@ -152,13 +153,26 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		return nil
 	end
 
-	state.panel_open = monitor_ctx.panel_open == true
+	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+		then monitor_ctx.monitor_name
+		else "primary"
+	local mon_open = monitor_ctx.panel_open == true
+	state.panel_open_by_monitor[mon] = mon_open
+	local any_open = false
+	for _, open in pairs(state.panel_open_by_monitor) do
+		if open then
+			any_open = true
+			break
+		end
+	end
+	state.panel_open = any_open
+
 	if not state.battery.is_present then
 		return ui.bar_icon_button({
 			key = "power_bar_btn",
 			glyph = Panel.profile_glyph(state.active_profile),
 			slot = "icon",
-			active = state.panel_open,
+			active = mon_open,
 			tooltip = Panel.bar_tooltip(state),
 			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
 		})
@@ -174,7 +188,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		glyph = Panel.battery_glyph(state.battery),
 		label = label,
 		slot = "icon",
-		active = state.panel_open,
+		active = mon_open,
 		color = if low then "urgent" else nil,
 		tooltip = Panel.bar_tooltip(state),
 		on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
@@ -190,8 +204,14 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 	local p: { [string]: any } = if type(payload) == "table" then payload :: { [string]: any } else {}
 
 	if action_id == "toggle_panel" then
-		local monitor: string? = if type(p.monitor) == "string" then p.monitor else nil
-		state.panel_open = not state.panel_open
+		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= "" then p.monitor else nil
+		if state.panel_open then
+			state.panel_open = false
+			state.panel_open_by_monitor = {}
+		else
+			state.panel_open = true
+			state.panel_open_by_monitor[monitor or "primary"] = true
+		end
 		pcall(shell.ui.toggle_panel, EXT_ID, monitor)
 		if state.panel_open then
 			refresh_power(state)
@@ -270,6 +290,7 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 			set_profile(state, "performance")
 		elseif key == "Escape" then
 			state.panel_open = false
+			state.panel_open_by_monitor = {}
 			pcall(shell.ui.close_panel, EXT_ID)
 		end
 	end
@@ -300,7 +321,13 @@ function M.on_ipc(state: PowerState, action: string, args: { JsonValue }): JsonV
 			show_percentage = state.show_percentage,
 		}
 	elseif action == "toggle" then
-		state.panel_open = not state.panel_open
+		if state.panel_open then
+			state.panel_open = false
+			state.panel_open_by_monitor = {}
+		else
+			state.panel_open = true
+			state.panel_open_by_monitor["primary"] = true
+		end
 		pcall(shell.ui.toggle_panel, EXT_ID)
 		if state.panel_open then
 			refresh_power(state)

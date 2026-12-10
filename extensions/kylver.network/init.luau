@@ -154,6 +154,7 @@ end
 
 local function close_panel_state(state: NetworkState)
 	state.panel_open = false
+	state.panel_open_by_monitor = {}
 	stop_stats_timer(state)
 end
 
@@ -239,6 +240,7 @@ function M.init(ctx: InitCtx): NetworkState
 		copied_field = nil,
 		scanning = false,
 		panel_open = false,
+		panel_open_by_monitor = {},
 		focused_ap_index = 1,
 		prompt_ssid = nil,
 		prompt_bssid = nil,
@@ -259,8 +261,19 @@ function M.init(ctx: InitCtx): NetworkState
 end
 
 function M.render_bar(state: NetworkState, monitor_ctx: MonitorCtx): ViewNode
+	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+		then monitor_ctx.monitor_name
+		else "primary"
 	local mon_open = monitor_ctx.panel_open == true
-	if mon_open then
+	state.panel_open_by_monitor[mon] = mon_open
+	local any_open = false
+	for _, open in pairs(state.panel_open_by_monitor) do
+		if open then
+			any_open = true
+			break
+		end
+	end
+	if any_open then
 		if not state.panel_open then
 			state.panel_open = true
 			start_stats_timer(state)
@@ -303,6 +316,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 			pcall(shell.ui.toggle_panel, EXT_ID, monitor)
 		else
 			state.panel_open = true
+			state.panel_open_by_monitor[monitor or "primary"] = true
 			pcall(shell.ui.toggle_panel, EXT_ID, monitor)
 			trigger_scan(state)
 			refresh_stats(state)

@@ -1150,3 +1150,142 @@ fn all_bundled_extensions_discover_load_render_and_handle_actions_cleanly() {
         );
     }
 }
+
+#[test]
+fn multi_monitor_render_bar_preserves_open_panel_state_and_timers() {
+    let host = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(bundled_extensions_dir()), None);
+    let load_errors = mgr.discover_and_load();
+    assert!(load_errors.is_empty(), "load errors: {load_errors:?}");
+
+    let dp1_open = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        panel_open: true,
+        ..MonitorCtx::default()
+    };
+    let dp1_closed = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        panel_open: false,
+        ..MonitorCtx::default()
+    };
+    let dp2_closed = MonitorCtx {
+        monitor_name: "DP-2".to_owned(),
+        panel_open: false,
+        ..MonitorCtx::default()
+    };
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..PanelCtx::default()
+    };
+
+    // --- 1. kylver.tray: rendering DP-2 (panel_open = false) must NOT wipe DP-1's open DBusMenu ---
+    mgr.dispatch_action(
+        "kylver.tray",
+        "item_context_menu",
+        json!({
+            "id": ":1.42/StatusNotifierItem",
+            "item_id": "discord",
+            "title": "Discord",
+            "has_menu": true
+        }),
+    )
+    .expect("open tray dbusmenu");
+    let _ = mgr
+        .render_bar("kylver.tray", &dp1_open)
+        .expect("tray bar DP-1 open");
+    let _ = mgr
+        .render_bar("kylver.tray", &dp2_closed)
+        .expect("tray bar DP-2 closed");
+
+    let tray_panel_while_dp1_open = mgr
+        .render_panel("kylver.tray", &panel_ctx)
+        .expect("tray dbusmenu preserved across DP-2 render");
+    assert_not_error_badge("kylver.tray", &tray_panel_while_dp1_open);
+    let mut menu_texts = Vec::new();
+    collect_texts(&tray_panel_while_dp1_open, &mut menu_texts);
+    assert!(
+        menu_texts.contains(&"Open Discord") && menu_texts.contains(&"Quit"),
+        "expected DBusMenu to remain open after DP-2 render_bar, got {menu_texts:?}"
+    );
+
+    // Once DP-1 also closes, menu state clears cleanly back to Manage Tray.
+    let _ = mgr
+        .render_bar("kylver.tray", &dp1_closed)
+        .expect("tray bar DP-1 closed");
+    let tray_panel_after_close = mgr
+        .render_panel("kylver.tray", &panel_ctx)
+        .expect("tray manage fallback after close");
+    let mut manage_texts = Vec::new();
+    collect_texts(&tray_panel_after_close, &mut manage_texts);
+    assert!(
+        manage_texts.contains(&"System Tray"),
+        "expected cleared menu to fall back to System Tray manager, got {manage_texts:?}"
+    );
+
+    // --- 2. kylver.network: rendering DP-2 (panel_open = false) must NOT cancel DP-1's live stats timer ---
+    let _ = mgr
+        .render_bar("kylver.network", &dp1_open)
+        .expect("network bar DP-1 open");
+    let _ = mgr
+        .render_bar("kylver.network", &dp2_closed)
+        .expect("network bar DP-2 closed");
+
+    let stats_calls_before = host
+        .lock_state()
+        .service_calls
+        .iter()
+        .filter(|(ext, dom, method, _)| {
+            ext == "kylver.network" && *dom == ServiceDomain::Network && method == "stats"
+        })
+        .count();
+
+    let fired = mgr.tick_timers(Instant::now() + Duration::from_millis(2_000));
+    assert!(
+        fired.iter().any(|id| id == "kylver.network"),
+        "expected network.stats_tick timer to survive DP-2 render_bar"
+    );
+
+    let stats_calls_after = host
+        .lock_state()
+        .service_calls
+        .iter()
+        .filter(|(ext, dom, method, _)| {
+            ext == "kylver.network" && *dom == ServiceDomain::Network && method == "stats"
+        })
+        .count();
+    assert!(
+        stats_calls_after > stats_calls_before,
+        "expected live stats query on timer tick while DP-1 panel is open"
+    );
+
+    // Closing DP-1 cancels the stats timer so idle network extension stops polling.
+    let _ = mgr
+        .render_bar("kylver.network", &dp1_closed)
+        .expect("network bar DP-1 closed");
+    let fired_after_close = mgr.tick_timers(Instant::now() + Duration::from_millis(5_000));
+    assert!(
+        !fired_after_close.iter().any(|id| id == "kylver.network"),
+        "network stats timer must be cancelled once all monitors close the panel"
+    );
+
+    // --- 3. kylver.power: per-monitor panel_open tracking preserves open state across monitors ---
+    let power_dp1 = mgr
+        .render_bar("kylver.power", &dp1_open)
+        .expect("power bar DP-1 open");
+    assert!(matches!(
+        power_dp1,
+        ViewNode::BarIconButton { active: true, .. }
+    ));
+    let power_dp2 = mgr
+        .render_bar("kylver.power", &dp2_closed)
+        .expect("power bar DP-2 closed");
+    assert!(matches!(
+        power_dp2,
+        ViewNode::BarIconButton { active: false, .. }
+    ));
+    // Toggling via IPC while DP-1 is open closes the panel (proving DP-2 didn't clobber panel_open to false).
+    let toggle_res = mgr
+        .on_ipc("kylver.power", "toggle", Vec::new())
+        .expect("power ipc toggle");
+    assert_eq!(toggle_res["open"], Value::Bool(false));
+}
