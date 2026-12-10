@@ -353,6 +353,7 @@ impl ShellComponent for NotificationToastSurface {
     }
 
     fn on_hide(&mut self) {
+        self.hub.notifications().resume_timers();
         self.image_pool.clear();
     }
 
@@ -405,6 +406,7 @@ impl ShellComponent for NotificationToastSurface {
 
 impl Drop for NotificationToastSurface {
     fn drop(&mut self) {
+        self.hub.notifications().resume_timers();
         self.image_pool.clear();
     }
 }
@@ -558,5 +560,45 @@ mod tests {
             .expect("commit toast frame");
         assert!(meta.instance_count > 0);
         assert!(meta.atlas_dirty_y_end > meta.atlas_dirty_y_start);
+    }
+
+    #[test]
+    fn notification_toast_surface_resumes_paused_timers_on_hide_and_drop() {
+        let hub = ServiceHub::offline();
+        assert!(hub.notifications().send_test() > 0);
+        let snap = Arc::new(hub.snapshot());
+        let ctx = SurfaceContext::new(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            snap,
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        let mut driver = ComponentPanelDriver::new(
+            Box::new(NotificationToastSurface::new(hub.clone())),
+            ctx,
+            ShellDispatcher::noop(),
+        )
+        .expect("create driver");
+
+        driver.set_visible(true);
+        hub.notifications().pause_timers();
+        assert!(hub.notifications().snapshot().timers_paused);
+
+        driver.set_visible(false);
+        assert!(
+            !hub.notifications().snapshot().timers_paused,
+            "on_hide must resume hover-paused notification timers"
+        );
+
+        driver.set_visible(true);
+        hub.notifications().pause_timers();
+        assert!(hub.notifications().snapshot().timers_paused);
+        drop(driver);
+        assert!(
+            !hub.notifications().snapshot().timers_paused,
+            "Drop must resume hover-paused notification timers"
+        );
     }
 }

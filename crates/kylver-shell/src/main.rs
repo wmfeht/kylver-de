@@ -18,7 +18,8 @@ use kylver_shell_core::{
     ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID,
     LUAU_PANEL_SURFACE_ID, NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge, ShellComponent,
     ShellDispatcher, ShellHost, SurfaceContext, discover_bundled_extensions_dir,
-    discover_user_extensions_dir, spawn_extension_hot_reload, wire_service_events_to_extensions,
+    discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge,
+    wire_service_events_to_extensions,
 };
 use kylver_shell_ui::{
     LuauBarExtensions, LuauHudSurface, LuauModalSurface, LuauPanelSurface,
@@ -249,19 +250,27 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                     .with_offline_io_sandbox(cli.no_watchers),
             );
 
-            let mut mgr = ExtensionManager::with_dirs(
+            let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
                 Arc::clone(&bridge) as Arc<dyn HostBridge>,
                 bundled_dir.clone(),
                 user_dir.clone(),
-            );
-            let load_errors = mgr.discover_and_load();
-            for err in load_errors {
-                warn!(error = %err, "isolated Luau extension load error");
-            }
-            loaded_extension_count = mgr.list_extensions().len();
-
-            let ext_mgr = Arc::new(Mutex::new(mgr));
+            )));
+            // Attach ExtensionManager BEFORE discover_and_load so extension `init()` callbacks
+            // that schedule host timers (e.g. `shell.timer.*`) or inspect modal specs see a live
+            // bridge rather than falling back to the un-ticked local queue.
             bridge.attach_extensions(&ext_mgr);
+
+            {
+                let mut mgr = ext_mgr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let load_errors = mgr.discover_and_load();
+                for err in load_errors {
+                    warn!(error = %err, "isolated Luau extension load error");
+                }
+                loaded_extension_count = mgr.list_extensions().len();
+                bridge.refresh_modal_cache_from(&mgr);
+            }
 
             ext_event_guard = Some(wire_service_events_to_extensions(
                 &hub,
@@ -278,10 +287,11 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                     watch_roots.push(dir);
                 }
                 if !watch_roots.is_empty() {
-                    match spawn_extension_hot_reload(
+                    match spawn_extension_hot_reload_with_bridge(
                         Arc::clone(&ext_mgr),
                         watch_roots,
                         dispatcher.clone(),
+                        Some(Arc::clone(&bridge)),
                     ) {
                         Ok(guard) => ext_hot_reload_guard = Some(guard),
                         Err(err) => {
@@ -502,5 +512,56 @@ kinds = ["bar"]
         let bundle = build_shell_bundle(&cli).expect("shell startup must survive broken extension");
         assert!(bundle.loaded_extension_count >= 1);
         assert!(bundle._ext_event_guard.is_some());
+    }
+
+    #[test]
+    fn build_shell_bundle_attaches_bridge_before_init_so_startup_timers_use_host_runtime() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("init-timer");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.init-timer"
+name = "Init Timer"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["timer", "fs"]
+"#,
+        )
+        .expect("manifest");
+        let marker_path = tmp.path().join("timer-id.txt");
+        let marker_lua = marker_path.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            format!(
+                r#"
+local ext = {{}}
+function ext.init()
+    local tid = shell.timer.after_ms(50, "startup.tick")
+    shell.fs.write_atomic("{marker_lua}", tid)
+    return {{}}
+end
+return ext
+"#
+            ),
+        )
+        .expect("script");
+
+        let cli = Cli {
+            floating: false,
+            no_watchers: true,
+            cutouts: None,
+            extensions_dir: Some(tmp.path().to_path_buf()),
+            no_extensions: false,
+        };
+        let bundle = build_shell_bundle(&cli).expect("build bundle with init timer");
+        assert_eq!(bundle.loaded_extension_count, 1);
+
+        let timer_id = std::fs::read_to_string(&marker_path).expect("read recorded timer id");
+        assert!(
+            timer_id.starts_with("timer:test.init-timer:"),
+            "init() timer must schedule on RealHostBridge, got `{timer_id}`"
+        );
     }
 }

@@ -7,10 +7,12 @@
 //! an [`ExtensionManager`].
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::future::Future;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -216,6 +218,44 @@ struct ActiveTimer {
     handle: TokioJoinHandle<()>,
 }
 
+/// Cached modal extension specs and command aliases allowing [`RealHostBridge`] to resolve modal
+/// commands without ever locking [`ExtensionManager`] synchronously during a re-entrant callback.
+#[derive(Clone, Debug, Default)]
+struct ModalRegistryCache {
+    specs: HashMap<String, ModalSpec>,
+    aliases: HashMap<String, String>,
+}
+
+impl ModalRegistryCache {
+    fn rebuild_from(&mut self, mgr: &ExtensionManager) {
+        self.specs.clear();
+        self.aliases.clear();
+        for ext in mgr.list_extensions() {
+            if let Some(spec) = ext.manifest.effective_modal_spec() {
+                for alias in &spec.commands {
+                    let norm = alias.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        self.aliases.insert(norm, ext.id.clone());
+                    }
+                }
+                self.specs.insert(ext.id, spec);
+            }
+        }
+    }
+
+    fn resolve(&self, modal_id_or_alias: &str) -> (String, ModalSpec) {
+        if let Some(spec) = self.specs.get(modal_id_or_alias) {
+            return (modal_id_or_alias.to_owned(), spec.clone());
+        }
+        let norm = modal_id_or_alias.trim().to_ascii_lowercase();
+        if let Some(resolved_id) = self.aliases.get(&norm) {
+            let spec = self.specs.get(resolved_id).cloned().unwrap_or_default();
+            return (resolved_id.clone(), spec);
+        }
+        (modal_id_or_alias.to_owned(), ModalSpec::default())
+    }
+}
+
 /// Production [`HostBridge`] connecting [`ExtensionManager`] to [`ServiceHub`],
 /// [`ShellDispatcher`], [`PopupCoordinator`], [`ActiveModalState`], and OS I/O helpers.
 pub struct RealHostBridge {
@@ -225,9 +265,10 @@ pub struct RealHostBridge {
     active_modal: ActiveModalState,
     bar_anchors: Arc<BarAnchorRegistry>,
     extensions: Mutex<Option<Weak<Mutex<ExtensionManager>>>>,
+    modal_registry: Mutex<ModalRegistryCache>,
     ipc_owners: Mutex<HashMap<String, String>>,
     ext_configs: Mutex<HashMap<String, serde_json::Map<String, Value>>>,
-    timers: Mutex<HashMap<String, ActiveTimer>>,
+    timers: Arc<Mutex<HashMap<String, ActiveTimer>>>,
     next_timer_id: AtomicU64,
     hud_input_mode: Mutex<OverlayInputMode>,
     tcp_pool: TcpSocketManager,
@@ -268,9 +309,10 @@ impl RealHostBridge {
             active_modal: ActiveModalState::new(),
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
             extensions: Mutex::new(None),
+            modal_registry: Mutex::new(ModalRegistryCache::default()),
             ipc_owners: Mutex::new(HashMap::new()),
             ext_configs: Mutex::new(HashMap::new()),
-            timers: Mutex::new(HashMap::new()),
+            timers: Arc::new(Mutex::new(HashMap::new())),
             next_timer_id: AtomicU64::new(1),
             hud_input_mode: Mutex::new(OverlayInputMode::None),
             tcp_pool: TcpSocketManager::new(rt_handle.clone()),
@@ -318,12 +360,37 @@ impl RealHostBridge {
     }
 
     /// Attaches a weak reference to the owning [`ExtensionManager`] so async timers, IPC calls,
-    /// and modal open/close hooks can re-enter extension scripts safely without reference cycles.
+    /// and modal open/close hooks can re-enter extension scripts safely without reference cycles,
+    /// and snapshots any already-loaded modal aliases/specs into the lock-free modal cache.
     pub fn attach_extensions(&self, manager: &Arc<Mutex<ExtensionManager>>) {
         *self
             .extensions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(manager));
+        if let Ok(mgr) = manager.try_lock() {
+            self.refresh_modal_cache_from(&mgr);
+        }
+    }
+
+    /// Rebuilds the cached modal command alias and [`ModalSpec`] registry from `mgr`.
+    ///
+    /// Call after [`ExtensionManager::discover_and_load`] or extension hot-reloads so
+    /// [`Self::ui_command`] can resolve modals without ever locking [`ExtensionManager`]
+    /// synchronously from inside a Luau callback.
+    pub fn refresh_modal_cache_from(&self, mgr: &ExtensionManager) {
+        self.modal_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rebuild_from(mgr);
+    }
+
+    /// Rebuilds the cached modal registry from the attached [`ExtensionManager`] when uncontended.
+    pub fn refresh_modal_cache(&self) {
+        if let Some(mgr_arc) = self.upgrade_extensions()
+            && let Ok(mgr) = mgr_arc.try_lock()
+        {
+            self.refresh_modal_cache_from(&mgr);
+        }
     }
 
     /// Returns the shared [`ServiceHub`] handle.
@@ -540,18 +607,11 @@ impl RealHostBridge {
         monitor: Option<String>,
         toggle: bool,
     ) -> HostResult<Value> {
-        let (resolved_id, spec) = if let Some(mgr_arc) = self.upgrade_extensions() {
-            let mgr = mgr_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let id = mgr
-                .resolve_modal_id(modal_id)
-                .unwrap_or_else(|| modal_id.to_owned());
-            let spec = mgr.modal_spec(&id).unwrap_or_default();
-            (id, spec)
-        } else {
-            (modal_id.to_owned(), ModalSpec::default())
-        };
+        let (resolved_id, spec) = self
+            .modal_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve(modal_id);
 
         if toggle && self.active_modal.is_active(&resolved_id) {
             return self.close_modal_cmd(Some(&resolved_id), Some("toggle"));
@@ -564,17 +624,10 @@ impl RealHostBridge {
             spec,
         });
 
-        if let Some(mgr_arc) = self.upgrade_extensions()
-            && let Ok(mut mgr) = mgr_arc.try_lock()
-        {
-            if let Some(prev) = previous
-                && prev.ext_id != resolved_id
-            {
-                mgr.on_modal_close(&prev.ext_id, "replaced");
-            }
+        if let Some(mgr_arc) = self.upgrade_extensions() {
             let snap = self.hub.snapshot();
             let modal_ctx = ModalCtx {
-                monitor_name: monitor.clone().unwrap_or_default(),
+                monitor_name: monitor.unwrap_or_default(),
                 monitor_width: DEFAULT_OUTPUT_WIDTH as u32,
                 monitor_height: DEFAULT_OUTPUT_HEIGHT as u32,
                 scale: 1.0,
@@ -585,7 +638,32 @@ impl RealHostBridge {
                 args: args.clone(),
                 open_generation: 1,
             };
-            let _ = mgr.on_modal_open(&resolved_id, args, &modal_ctx);
+            let prev_id = previous
+                .map(|p| p.ext_id)
+                .filter(|prev| prev != &resolved_id);
+
+            if let Ok(mut mgr) = mgr_arc.try_lock() {
+                if let Some(prev) = prev_id {
+                    mgr.on_modal_close(&prev, "replaced");
+                }
+                let _ = mgr.on_modal_open(&resolved_id, args, &modal_ctx);
+            } else {
+                // Re-entrant call from inside a Luau extension turn: defer lifecycle hooks until
+                // the outer `ExtensionManager` lock releases to avoid self-deadlock.
+                let deferred_id = resolved_id.clone();
+                let dispatcher = self.dispatcher.clone();
+                drop(self.hub.spawn_blocking(move || {
+                    let mut mgr = mgr_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(prev) = prev_id {
+                        mgr.on_modal_close(&prev, "replaced");
+                    }
+                    let _ = mgr.on_modal_open(&deferred_id, args, &modal_ctx);
+                    drop(mgr);
+                    dispatcher.dispatch(ShellAction::RequestRedraw);
+                }));
+            }
         }
 
         self.dispatcher
@@ -601,8 +679,15 @@ impl RealHostBridge {
     fn close_modal_cmd(&self, modal_id: Option<&str>, reason: Option<&str>) -> HostResult<Value> {
         let closed_modal = match modal_id.filter(|id| !id.trim().is_empty()) {
             Some(id) => {
-                if self.active_modal.clear_if_ext(id) {
-                    Some(id.to_owned())
+                let (resolved_id, _) = self
+                    .modal_registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .resolve(id);
+                if self.active_modal.clear_if_ext(&resolved_id)
+                    || self.active_modal.clear_if_ext(id)
+                {
+                    Some(resolved_id)
                 } else {
                     None
                 }
@@ -611,10 +696,22 @@ impl RealHostBridge {
         };
 
         if let Some(closed_id) = &closed_modal {
-            if let Some(mgr_arc) = self.upgrade_extensions()
-                && let Ok(mut mgr) = mgr_arc.try_lock()
-            {
-                mgr.on_modal_close(closed_id, reason.unwrap_or("closed"));
+            if let Some(mgr_arc) = self.upgrade_extensions() {
+                let close_reason = reason.unwrap_or("closed").to_owned();
+                if let Ok(mut mgr) = mgr_arc.try_lock() {
+                    mgr.on_modal_close(closed_id, &close_reason);
+                } else {
+                    let deferred_id = closed_id.clone();
+                    let dispatcher = self.dispatcher.clone();
+                    drop(self.hub.spawn_blocking(move || {
+                        let mut mgr = mgr_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        mgr.on_modal_close(&deferred_id, &close_reason);
+                        drop(mgr);
+                        dispatcher.dispatch(ShellAction::RequestRedraw);
+                    }));
+                }
             }
             self.dispatcher
                 .dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
@@ -1621,6 +1718,8 @@ impl HostBridge for RealHostBridge {
             .timers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Prune completed one-shot/exited timer tasks before enforcing the per-extension cap.
+        timers.retain(|_, t| !t.handle.is_finished());
         let existing_for_ext = timers.values().filter(|t| t.ext_id == ext_id).count();
         if existing_for_ext >= MAX_TIMERS_PER_EXT {
             return Err(HostError::InvalidArgument(format!(
@@ -1633,12 +1732,17 @@ impl HostBridge for RealHostBridge {
         let topic = clamped.topic().to_owned();
         let dispatcher = self.dispatcher.clone();
         let timer_id_clone = timer_id.clone();
+        let timers_arc = Arc::clone(&self.timers);
 
         let join = self.hub.spawn_task(async move {
             match clamped {
                 TimerSpec::AfterMs { delay_ms, .. } => {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     deliver_timer_topic(&weak_mgr, &topic, &timer_id_clone, &dispatcher);
+                    let _ = timers_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&timer_id_clone);
                 }
                 TimerSpec::EveryMs { interval_ms, .. } => {
                     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
@@ -1650,6 +1754,10 @@ impl HostBridge for RealHostBridge {
                             break;
                         }
                     }
+                    let _ = timers_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&timer_id_clone);
                 }
                 TimerSpec::WallClock { step_ms, .. } => {
                     let step = step_ms.max(1);
@@ -1664,6 +1772,10 @@ impl HostBridge for RealHostBridge {
                             break;
                         }
                     }
+                    let _ = timers_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&timer_id_clone);
                 }
             }
         });
@@ -1730,14 +1842,38 @@ impl HostBridge for RealHostBridge {
                 HostError::OperationFailed(format!("stat {}: {err}", target.display()))
             }
         })?;
+        if !meta.is_file() {
+            return Err(HostError::InvalidArgument(format!(
+                "path {} is not a regular file",
+                target.display()
+            )));
+        }
         if meta.len() > MAX_FS_READ_BYTES {
             return Err(HostError::InvalidArgument(format!(
                 "file {} exceeds {MAX_FS_READ_BYTES} byte read limit",
                 target.display()
             )));
         }
-        std::fs::read(&target)
-            .map_err(|err| HostError::OperationFailed(format!("read {}: {err}", target.display())))
+        let file = File::open(&target).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HostError::NotFound(target.display().to_string())
+            } else {
+                HostError::OperationFailed(format!("open {}: {err}", target.display()))
+            }
+        })?;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        file.take(MAX_FS_READ_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| {
+                HostError::OperationFailed(format!("read {}: {err}", target.display()))
+            })?;
+        if (buf.len() as u64) > MAX_FS_READ_BYTES {
+            return Err(HostError::InvalidArgument(format!(
+                "file {} exceeds {MAX_FS_READ_BYTES} byte read limit",
+                target.display()
+            )));
+        }
+        Ok(buf)
     }
 
     fn fs_write_atomic(&self, _ext_id: &str, path: &str, data: &[u8]) -> HostResult<()> {
@@ -2119,9 +2255,12 @@ impl Drop for RealHostBridge {
     }
 }
 
-/// RAII guard stopping [`ServiceHub`] -> [`ExtensionManager`] event forwarding when dropped.
+/// RAII guard stopping the asynchronous [`ServiceHub`] -> [`ExtensionManager`] event forwarding
+/// worker cleanly when dropped.
 pub struct ExtensionEventGuard {
     active: Arc<AtomicBool>,
+    tx: Option<mpsc::Sender<Option<ShellSnapshot>>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for ExtensionEventGuard {
@@ -2135,12 +2274,22 @@ impl std::fmt::Debug for ExtensionEventGuard {
 impl Drop for ExtensionEventGuard {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Relaxed);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(None);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
-/// Subscribes to [`ServiceHub`] slice updates and forwards changed domains to `extensions`
-/// via [`ExtensionManager::deliver_event`], requesting a shell redraw whenever any extension
-/// handles an event.
+/// Subscribes to [`ServiceHub`] slice updates and forwards changed domains asynchronously in FIFO
+/// order to `extensions` via [`ExtensionManager::deliver_event`], requesting a shell redraw
+/// whenever any extension handles an event.
+///
+/// Forwarding through an unbounded channel to a dedicated worker thread ensures a Luau extension
+/// action that mutates a `ServiceHub` slice (e.g. notifications or clipboard) while holding
+/// `Mutex<ExtensionManager>` can never self-deadlock inside the `ServiceHub` subscriber callback.
 #[must_use]
 pub fn wire_service_events_to_extensions(
     hub: &ServiceHub,
@@ -2148,56 +2297,69 @@ pub fn wire_service_events_to_extensions(
     dispatcher: ShellDispatcher,
 ) -> ExtensionEventGuard {
     let active = Arc::new(AtomicBool::new(true));
-    let active_clone = Arc::clone(&active);
-    let last_slices = Arc::new(Mutex::new(hub.snapshot().slices));
+    let active_sub = Arc::clone(&active);
+    let active_worker = Arc::clone(&active);
+    let initial_slices = hub.snapshot().slices;
     let weak_ext = Arc::downgrade(&extensions);
+    let (tx, rx) = mpsc::channel::<Option<ShellSnapshot>>();
+    let sub_tx = tx.clone();
 
-    hub.subscribe_slices(EXTENSION_EVENT_SLICES, move |snap| {
-        if !active_clone.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(ext_arc) = weak_ext.upgrade() else {
-            return;
-        };
+    let worker = thread::Builder::new()
+        .name("kylver-ext-events".to_owned())
+        .spawn(move || {
+            let mut prev_slices = initial_slices;
+            while let Ok(Some(snap)) = rx.recv() {
+                if !active_worker.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(ext_arc) = weak_ext.upgrade() else {
+                    break;
+                };
+                let changed = snap.slices.changed_slices(&prev_slices);
+                prev_slices = snap.slices;
+                if changed.is_empty() {
+                    continue;
+                }
 
-        let changed = {
-            let mut prev = last_slices
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let diff = snap.slices.changed_slices(&prev);
-            *prev = snap.slices;
-            diff
-        };
-        if changed.is_empty() {
-            return;
-        }
+                let mut any_delivered = false;
+                let mut mgr = ext_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for slice in changed {
+                    let domain = slice_to_domain(slice);
+                    let topic = service_event_topic(slice);
+                    if let Ok(payload) = snapshot_domain_to_json(&snap, domain) {
+                        let touched = mgr.deliver_event(topic, payload);
+                        if !touched.is_empty() {
+                            any_delivered = true;
+                        }
+                    }
+                    if slice == ServiceSlice::Theme {
+                        mgr.invalidate_all_bar_caches();
+                        any_delivered = true;
+                    }
+                }
+                drop(mgr);
 
-        let mut any_delivered = false;
-        let mut mgr = ext_arc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for slice in changed {
-            let domain = slice_to_domain(slice);
-            let topic = service_event_topic(slice);
-            if let Ok(payload) = snapshot_domain_to_json(snap, domain) {
-                let touched = mgr.deliver_event(topic, payload);
-                if !touched.is_empty() {
-                    any_delivered = true;
+                if any_delivered {
+                    dispatcher.dispatch(ShellAction::RequestRedraw);
                 }
             }
-            if slice == ServiceSlice::Theme {
-                mgr.invalidate_all_bar_caches();
-                any_delivered = true;
-            }
-        }
-        drop(mgr);
+        })
+        .ok();
 
-        if any_delivered {
-            dispatcher.dispatch(ShellAction::RequestRedraw);
+    hub.subscribe_slices(EXTENSION_EVENT_SLICES, move |snap| {
+        if !active_sub.load(Ordering::Relaxed) {
+            return;
         }
+        let _ = sub_tx.send(Some(snap.clone()));
     });
 
-    ExtensionEventGuard { active }
+    ExtensionEventGuard {
+        active,
+        tx: Some(tx),
+        thread: worker,
+    }
 }
 
 /// RAII guard owning the background [`ExtensionWatcher`] hot-reload thread.
@@ -2233,10 +2395,25 @@ pub fn spawn_extension_hot_reload(
     roots: Vec<PathBuf>,
     dispatcher: ShellDispatcher,
 ) -> Result<ExtensionHotReloadGuard, LuauError> {
+    spawn_extension_hot_reload_with_bridge(extensions, roots, dispatcher, None)
+}
+
+/// Spawns the [`ExtensionWatcher`] hot-reload thread and refreshes `bridge`'s cached modal specs
+/// whenever an extension reloads or is newly discovered.
+///
+/// # Errors
+/// Returns [`LuauError`] if initializing [`ExtensionWatcher`] fails.
+pub fn spawn_extension_hot_reload_with_bridge(
+    extensions: Arc<Mutex<ExtensionManager>>,
+    roots: Vec<PathBuf>,
+    dispatcher: ShellDispatcher,
+    bridge: Option<Arc<RealHostBridge>>,
+) -> Result<ExtensionHotReloadGuard, LuauError> {
     let watcher = ExtensionWatcher::new(roots)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
     let weak_ext = Arc::downgrade(&extensions);
+    let weak_bridge = bridge.as_ref().map(Arc::downgrade);
 
     let handle = thread::Builder::new()
         .name("kylver-ext-watch".to_owned())
@@ -2280,6 +2457,9 @@ pub fn spawn_extension_hot_reload(
                         }
                         reloaded_any = true;
                     }
+                }
+                if reloaded_any && let Some(br) = weak_bridge.as_ref().and_then(Weak::upgrade) {
+                    br.refresh_modal_cache_from(&mgr);
                 }
                 drop(mgr);
 
@@ -2969,5 +3149,333 @@ mod tests {
 
         let traversal = bridge.fs_read("test", "/tmp/../etc/passwd");
         assert!(matches!(traversal, Err(HostError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn fs_read_bytes_rejects_non_regular_files_and_oversized_files() {
+        let (bridge, _hub, _rx) = make_bridge();
+        let tmp = TempDir::new().expect("tempdir");
+
+        // Directory is not a regular file -> must be rejected.
+        let dir_path = tmp.path().to_string_lossy().into_owned();
+        let dir_err = bridge.fs_read_bytes("test", &dir_path);
+        assert!(matches!(dir_err, Err(HostError::InvalidArgument(_))));
+
+        // Regular file larger than MAX_FS_READ_BYTES -> must be rejected.
+        let big_path = tmp.path().join("too-large.bin");
+        let file = File::create(&big_path).expect("create big file");
+        file.set_len(MAX_FS_READ_BYTES + 16)
+            .expect("extend big file");
+        drop(file);
+        let big_err = bridge.fs_read_bytes("test", &big_path.to_string_lossy());
+        assert!(matches!(big_err, Err(HostError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn wire_service_events_does_not_deadlock_when_extension_mutates_services() {
+        let (bridge, hub, _rx) = make_bridge();
+        let bridge = Arc::new(bridge);
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("mutator");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.mutator"
+name = "Mutator"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["notifications", "clipboard"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.init()
+    shell.notifications.on_change()
+    shell.clipboard.on_change()
+    return { notif_events = 0, clip_events = 0 }
+end
+function ext.on_event(state, topic, _payload)
+    if topic == "notifications.changed" then
+        state.notif_events = (state.notif_events or 0) + 1
+    elseif topic == "clipboard.changed" then
+        state.clip_events = (state.clip_events or 0) + 1
+    end
+end
+function ext.on_action(_state, action, _payload)
+    if action == "mutate" then
+        shell.notifications.send_test()
+        shell.clipboard.copy("deadlock-free")
+    end
+end
+function ext.render_bar(state, _ctx)
+    return ui.text(string.format("n=%d,c=%d", state.notif_events or 0, state.clip_events or 0))
+end
+return ext
+"#,
+        )
+        .expect("script");
+
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(tmp.path().to_path_buf()),
+            None,
+        )));
+        bridge.attach_extensions(&ext_mgr);
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            assert!(mgr.discover_and_load().is_empty());
+        }
+
+        let guard =
+            wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
+
+        // Dispatch action while holding the ExtensionManager mutex; previously this self-deadlocked
+        // inside ServiceHub's synchronous subscriber callback.
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.dispatch_action("test.mutator", "mutate", json!({}))
+                .expect("dispatch mutate");
+        }
+
+        // Wait briefly for the async event worker thread to deliver both events.
+        let bar_ctx = kylver_luau::MonitorCtx {
+            monitor_name: "eDP-1".to_owned(),
+            width: 1440,
+            height: 900,
+            scale: 1.0,
+            bar_position: "top".to_owned(),
+            bar_thickness: 32.0,
+            font_scale: 1.0,
+            vertical: false,
+            panel_open: false,
+            fullscreen: false,
+            reduce_motion: true,
+        };
+        let mut saw_events = false;
+        for _ in 0..40 {
+            let rendered = {
+                let mut mgr = ext_mgr.lock().expect("ext lock");
+                mgr.render_bar("test.mutator", &bar_ctx)
+            };
+            if let Some(kylver_luau::ViewNode::Text { text, .. }) = rendered
+                && text.contains("n=1")
+                && text.contains("c=1")
+            {
+                saw_events = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_events,
+            "async event worker must deliver notifications.changed and clipboard.changed without deadlock"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn modal_open_and_close_from_luau_callback_do_not_deadlock() {
+        let (bridge, _hub, _rx) = make_bridge();
+        let bridge = Arc::new(bridge);
+        let tmp = TempDir::new().expect("tempdir");
+
+        // Target modal extension with a command alias.
+        let modal_dir = tmp.path().join("theme-picker");
+        std::fs::create_dir_all(&modal_dir).expect("mkdir modal");
+        std::fs::write(
+            modal_dir.join("manifest.toml"),
+            r#"
+id = "test.picker"
+name = "Picker"
+version = "0.1.0"
+kinds = ["modal"]
+
+[modal]
+commands = ["pick-theme"]
+placement = "center"
+width = 520
+height = 400
+"#,
+        )
+        .expect("modal manifest");
+        std::fs::write(
+            modal_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.init()
+    return { opens = 0, closes = 0 }
+end
+function ext.on_open(state, _args, _ctx)
+    state.opens = (state.opens or 0) + 1
+end
+function ext.on_close(state, _reason)
+    state.closes = (state.closes or 0) + 1
+end
+function ext.render_modal(state, _ctx)
+    return ui.text(string.format("o=%d,c=%d", state.opens or 0, state.closes or 0))
+end
+return ext
+"#,
+        )
+        .expect("modal script");
+
+        // Caller bar extension that opens and closes the modal from inside on_action.
+        let caller_dir = tmp.path().join("caller");
+        std::fs::create_dir_all(&caller_dir).expect("mkdir caller");
+        std::fs::write(
+            caller_dir.join("manifest.toml"),
+            r#"
+id = "test.caller"
+name = "Caller"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["ui"]
+"#,
+        )
+        .expect("caller manifest");
+        std::fs::write(
+            caller_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.on_action(_state, action, _payload)
+    if action == "open" then
+        shell.ui.open_modal("pick-theme", { preset = "nord" })
+    elseif action == "close" then
+        shell.ui.close_modal("pick-theme", "done")
+    end
+end
+return ext
+"#,
+        )
+        .expect("caller script");
+
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(tmp.path().to_path_buf()),
+            None,
+        )));
+        bridge.attach_extensions(&ext_mgr);
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            assert!(mgr.discover_and_load().is_empty());
+            bridge.refresh_modal_cache_from(&mgr);
+        }
+
+        // Open modal via command alias from inside Luau on_action (while ExtensionManager lock is held).
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.dispatch_action("test.caller", "open", json!({}))
+                .expect("dispatch open");
+        }
+        let active = bridge.active_modal().get().expect("modal should be active");
+        assert_eq!(active.ext_id, "test.picker");
+        assert_eq!(active.spec.width, Some(520.0));
+        assert_eq!(active.spec.height, Some(400.0));
+
+        // Wait for deferred on_modal_open to run.
+        let modal_ctx = ModalCtx {
+            monitor_name: "eDP-1".to_owned(),
+            monitor_width: 1440,
+            monitor_height: 900,
+            scale: 1.0,
+            font_scale: 1.0,
+            corner_radius: 10.0,
+            reduce_motion: true,
+            is_light: false,
+            args: json!({}),
+            open_generation: 1,
+        };
+        let mut saw_open = false;
+        for _ in 0..40 {
+            let rendered = {
+                let mut mgr = ext_mgr.lock().expect("ext lock");
+                mgr.render_modal("test.picker", &modal_ctx)
+            };
+            if let Some(kylver_luau::ViewNode::Text { text, .. }) = rendered
+                && text.contains("o=1")
+            {
+                saw_open = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_open, "deferred on_modal_open must run cleanly");
+
+        // Close modal via command alias from inside Luau on_action.
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.dispatch_action("test.caller", "close", json!({}))
+                .expect("dispatch close");
+        }
+        assert!(!bridge.active_modal().is_open());
+
+        let mut saw_close = false;
+        for _ in 0..40 {
+            let rendered = {
+                let mut mgr = ext_mgr.lock().expect("ext lock");
+                mgr.render_modal("test.picker", &modal_ctx)
+            };
+            if let Some(kylver_luau::ViewNode::Text { text, .. }) = rendered
+                && text.contains("c=1")
+            {
+                saw_close = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_close, "deferred on_modal_close must run cleanly");
+    }
+
+    #[test]
+    fn one_shot_after_ms_timers_prune_after_completion() {
+        let (bridge, _hub, _rx) = make_bridge();
+        let bridge = Arc::new(bridge);
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            None,
+            None,
+        )));
+        bridge.attach_extensions(&ext_mgr);
+
+        // Schedule MAX_TIMERS_PER_EXT one-shot timers with minimum delay (50ms).
+        for idx in 0..MAX_TIMERS_PER_EXT {
+            let id = bridge
+                .timer_schedule(
+                    "timer.ext",
+                    TimerSpec::AfterMs {
+                        delay_ms: 50,
+                        topic: format!("tick.{idx}"),
+                    },
+                )
+                .expect("schedule first wave");
+            assert!(id.starts_with("timer:timer.ext:"));
+        }
+
+        // Wait for one-shot tasks to fire and remove themselves.
+        let mut drained = false;
+        for _ in 0..40 {
+            if bridge.timers.lock().expect("timers lock").is_empty() {
+                drained = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(drained, "completed AfterMs timers must be removed from map");
+
+        // Scheduling additional timers must succeed without hitting MAX_TIMERS_PER_EXT.
+        let next_id = bridge
+            .timer_schedule(
+                "timer.ext",
+                TimerSpec::AfterMs {
+                    delay_ms: 50,
+                    topic: "tick.after".to_owned(),
+                },
+            )
+            .expect("schedule after prune");
+        assert!(bridge.timer_cancel("timer.ext", &next_id).expect("cancel"));
     }
 }

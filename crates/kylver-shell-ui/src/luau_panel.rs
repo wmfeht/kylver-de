@@ -236,7 +236,8 @@ impl ShellComponent for LuauPanelSurface {
             &look,
             Some(&look.effects),
             [body],
-        );
+        )
+        .on_background_press(|_host: &mut ComponentHost| {});
 
         let backdrop = el().key("luau-panel-backdrop").w_full().h_full().on_press(
             |host: &mut ComponentHost| {
@@ -458,6 +459,103 @@ return ext
             .expect("step after escape");
         assert_eq!(
             rx.try_recv().expect("dismiss action"),
+            ShellAction::DismissPopout
+        );
+    }
+
+    #[test]
+    fn luau_panel_interior_click_does_not_dismiss_while_backdrop_click_does() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("quick-audio");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.audio"
+name = "Audio"
+version = "0.1.0"
+kinds = ["panel"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.render_panel(_state, _ctx)
+    return ui.col({ ui.panel_hero({ title = "Audio Panel" }), ui.text("Static body") })
+end
+return ext
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let mgr = Arc::new(Mutex::new(mgr));
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        let card_rect = {
+            let mut p = popups.lock().expect("popups lock");
+            let _ = p.request_anchored_card(
+                "test.audio",
+                LogicalRect::from_array([1000.0, 0.0, 40.0, 30.0]),
+                (340.0, 320.0),
+                (1440.0, 900.0),
+                None,
+                Instant::now(),
+            );
+            p.active().expect("active popout").kind.card_rect()
+        };
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let ctx = SurfaceContext::new(
+            LUAU_PANEL_SURFACE_ID,
+            snap,
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        let surface = LuauPanelSurface::new(mgr, popups, anchors, dispatcher.clone());
+        let mut driver = ComponentPanelDriver::new(Box::new(surface), ctx, dispatcher.clone())
+            .expect("create panel driver");
+        let _ = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("initial panel frame");
+
+        // Click inside the panel card on non-button text -> must be absorbed, no dismiss.
+        let inside_x = card_rect.x + 24.0;
+        let inside_y = card_rect.y + 24.0;
+        driver.on_pointer_move(inside_x, inside_y);
+        driver.on_pointer_button(inside_x, inside_y, rune::PointerButton::Primary, true);
+        driver.on_pointer_button(inside_x, inside_y, rune::PointerButton::Primary, false);
+        let _ = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step after interior click");
+        assert!(
+            rx.try_recv().is_err(),
+            "clicking inside Luau panel card must not dismiss popout"
+        );
+
+        // Click outside on the backdrop -> must dismiss popout.
+        driver.on_pointer_move(20.0, 20.0);
+        driver.on_pointer_button(20.0, 20.0, rune::PointerButton::Primary, true);
+        driver.on_pointer_button(20.0, 20.0, rune::PointerButton::Primary, false);
+        let _ = driver
+            .step_frame(2.0 / 60.0, &dispatcher)
+            .expect("step after backdrop click");
+        assert_eq!(
+            rx.try_recv().expect("dismiss action from backdrop"),
             ShellAction::DismissPopout
         );
     }

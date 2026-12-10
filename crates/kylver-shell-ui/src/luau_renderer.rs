@@ -46,8 +46,12 @@ use crate::bar::status_bar::{StatusBarActionSink, StatusBarState};
 pub const DEFAULT_IMAGE_POOL_CAPACITY: usize = 48;
 /// Upper bound on decoded source image file size (16 MiB).
 const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
-/// Upper bound on requested decode width/height in pixels.
+/// Upper bound on requested/output decode width/height in pixels.
 const MAX_DECODE_DIMENSION: u32 = 1024;
+/// Upper bound on input image dimensions accepted by the decoder before downscaling.
+const MAX_DECODE_SOURCE_DIMENSION: u32 = 4096;
+/// Upper bound on memory allocated during a single image decode (64 MiB).
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 /// Default pixel threshold per discrete wheel step in [`WheelAccumulator`].
 pub const DEFAULT_WHEEL_STEP_PX: f32 = 16.0;
 
@@ -393,14 +397,30 @@ fn decode_raster_file(path: &Path, target_w: u32, target_h: u32) -> Option<Cache
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SOURCE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_SOURCE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
     let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
     if src_w == 0 || src_h == 0 {
         return None;
     }
-    let resized = if (target_w > 0 && src_w > target_w) || (target_h > 0 && src_h > target_h) {
-        let max_w = if target_w > 0 { target_w } else { src_w };
-        let max_h = if target_h > 0 { target_h } else { src_h };
+    let max_w = if target_w > 0 {
+        target_w.min(MAX_DECODE_DIMENSION)
+    } else {
+        MAX_DECODE_DIMENSION
+    };
+    let max_h = if target_h > 0 {
+        target_h.min(MAX_DECODE_DIMENSION)
+    } else {
+        MAX_DECODE_DIMENSION
+    };
+    let resized = if src_w > max_w || src_h > max_h {
         dyn_img.resize(max_w, max_h, FilterType::Lanczos3)
     } else {
         dyn_img
@@ -3552,5 +3572,54 @@ mod tests {
         assert_eq!(recorded[0].0, "audio");
         assert_eq!(recorded[0].1, "toggle_mute");
         assert_eq!(recorded[0].2, json!({ "sink": 1 }));
+    }
+
+    #[test]
+    fn scaled_image_pool_clamps_dimensions_and_enforces_decode_limits() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        // 1280x64 PNG exceeds MAX_DECODE_DIMENSION (1024) and must be clamped even when
+        // target_w/target_h are None.
+        let wide_path = tmp.path().join("wide.png");
+        let wide = image::RgbaImage::from_pixel(1280, 64, image::Rgba([40, 120, 220, 255]));
+        wide.save(&wide_path).expect("save wide png");
+
+        let pool = ScaledImagePool::new(4);
+        let wide_str = wide_path.to_string_lossy().into_owned();
+        match pool.get_or_load(&wide_str, None, None) {
+            ScaledImageStatus::Ready(px) => {
+                assert!(
+                    px.width <= MAX_DECODE_DIMENSION,
+                    "uncapped decode must clamp width to {MAX_DECODE_DIMENSION}, got {}",
+                    px.width
+                );
+                assert!(px.height <= MAX_DECODE_DIMENSION);
+                assert_eq!(px.rgba.len(), (px.width * px.height * 4) as usize);
+            }
+            ScaledImageStatus::Failed => panic!("expected wide png to decode cleanly"),
+        }
+
+        // Explicit smaller target scales down further.
+        match pool.get_or_load(&wide_str, Some(128.0), Some(64.0)) {
+            ScaledImageStatus::Ready(px) => {
+                assert!(px.width <= 128);
+                assert!(px.height <= 64);
+            }
+            ScaledImageStatus::Failed => panic!("expected explicit target resize to succeed"),
+        }
+
+        // Image exceeding MAX_DECODE_SOURCE_DIMENSION (4096) must be rejected by image::Limits.
+        let huge_path = tmp.path().join("huge.png");
+        let huge = image::RgbaImage::from_pixel(
+            MAX_DECODE_SOURCE_DIMENSION + 16,
+            4,
+            image::Rgba([0, 0, 0, 255]),
+        );
+        huge.save(&huge_path).expect("save huge png");
+        let huge_status = pool.get_or_load(&huge_path.to_string_lossy(), None, None);
+        assert!(
+            matches!(huge_status, ScaledImageStatus::Failed),
+            "decoder limits must reject oversized source dimensions"
+        );
     }
 }
