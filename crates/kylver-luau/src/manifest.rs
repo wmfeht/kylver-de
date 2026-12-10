@@ -83,6 +83,10 @@ pub struct PluginManifest {
     /// Optional description shown in tooling and settings.
     #[serde(default)]
     pub description: String,
+    /// Optional icon identifier or glyph shown in the top bar workspace switcher when this layout
+    /// is active (e.g. `"layout-master"`, `"layout-dwindle"`, `"layout-scroll"`, or a custom glyph).
+    #[serde(default)]
+    pub icon: Option<String>,
     /// Capabilities granted to this plugin (checked before executing emitted actions).
     #[serde(default)]
     pub capabilities: Vec<Capability>,

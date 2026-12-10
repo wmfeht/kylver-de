@@ -3,7 +3,7 @@
 
 use kylver_core::WorkspaceSummary;
 use kylver_tokens::SemanticTokens;
-use rune::{Cursor, Cx, El, TextStyle, el, row, spacer, text};
+use rune::{Color, Cursor, Cx, El, TextStyle, col, el, row, spacer, text};
 
 use crate::to_rune_color;
 
@@ -69,8 +69,10 @@ pub struct TopBarState {
     pub metrics: BarMetrics,
     /// Ordered workspace summaries (`1..=5` + any higher active/occupied workspace).
     pub workspaces: Vec<WorkspaceSummary>,
-    /// Active layout plugin display label (e.g. `"master"`).
+    /// Active layout plugin display label (e.g. `"master"`, `"dwindle"`, `"scroll"`).
     pub active_layout: String,
+    /// Optional manifest icon identifier or glyph for the active workspace's layout.
+    pub active_layout_icon: Option<String>,
     /// Total windows on the active workspace.
     pub active_window_count: usize,
     /// Whether the currently focused window is floating.
@@ -95,6 +97,7 @@ impl Default for TopBarState {
             metrics: BarMetrics::default(),
             workspaces,
             active_layout: "master".to_owned(),
+            active_layout_icon: Some("layout-master".to_owned()),
             active_window_count: 0,
             focused_floating: false,
             pending_workspace_switch: None,
@@ -109,6 +112,7 @@ impl TopBarState {
         &mut self,
         workspaces: Vec<WorkspaceSummary>,
         active_layout: &str,
+        active_layout_icon: Option<&str>,
         focused_floating: bool,
     ) -> bool {
         let layout_label = active_layout
@@ -116,6 +120,10 @@ impl TopBarState {
             .next()
             .unwrap_or(active_layout)
             .to_owned();
+        let next_icon = active_layout_icon
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let active_window_count = workspaces
             .iter()
             .find(|w| w.active)
@@ -123,6 +131,7 @@ impl TopBarState {
 
         if self.workspaces == workspaces
             && self.active_layout == layout_label
+            && self.active_layout_icon == next_icon
             && self.active_window_count == active_window_count
             && self.focused_floating == focused_floating
         {
@@ -131,6 +140,7 @@ impl TopBarState {
 
         self.workspaces = workspaces;
         self.active_layout = layout_label;
+        self.active_layout_icon = next_icon;
         self.active_window_count = active_window_count;
         self.focused_floating = focused_floating;
         true
@@ -212,10 +222,20 @@ pub fn view(state: &TopBarState, _cx: &mut Cx<TopBarState>) -> El {
             text_muted.alpha(0.65)
         };
 
+        let pill_content = if active && let Some(icon) = state.active_layout_icon.as_deref() {
+            layout_icon_el(icon, m.font_scale, font_label, ink)
+        } else {
+            text(ws_id.to_string()).font(font_label).color(ink)
+        };
+
         let mut pill = el()
             .key(format!("bar-ws-{ws_id}"))
             .role("tab")
-            .label(format!("Workspace {ws_id}"))
+            .label(if active {
+                format!("Workspace {ws_id} ({})", state.active_layout)
+            } else {
+                format!("Workspace {ws_id}")
+            })
             .w(m.workspace_slot_width)
             .h(m.size_horizontal)
             .center()
@@ -228,7 +248,7 @@ pub fn view(state: &TopBarState, _cx: &mut Cx<TopBarState>) -> El {
             .on_press(move |s: &mut TopBarState| {
                 s.pending_workspace_switch = Some(ws_id);
             })
-            .child(text(ws_id.to_string()).font(font_label).color(ink));
+            .child(pill_content);
 
         if active {
             pill = pill.border_sides([0.0, 0.0, m.active_indicator_thickness, 0.0], accent);
@@ -275,4 +295,64 @@ pub fn view(state: &TopBarState, _cx: &mut Cx<TopBarState>) -> El {
         .child(strip)
         .child(spacer())
         .child(right_pill)
+}
+
+/// Renders a crisp, font-independent mini layout icon inside the active workspace pill for
+/// built-in layout manifest identifiers (`"layout-master"`, `"layout-dwindle"`, `"layout-scroll"`),
+/// falling back to direct text rendering for custom user glyph icons.
+fn layout_icon_el(icon: &str, scale: f32, font_fallback: TextStyle, color: Color) -> El {
+    let s = scale.clamp(0.75, 2.0);
+    let r = (1.5 * s).max(1.0);
+    let gap = (1.5 * s).max(1.0);
+    let dim = color.alpha(0.60);
+
+    match icon {
+        "layout-master" => row()
+            .key("bar-icon-master")
+            .w(13.0 * s)
+            .h(11.0 * s)
+            .gap(gap)
+            .items_center()
+            .child(el().w(6.5 * s).h(11.0 * s).radius(r).fill(color))
+            .child(
+                col()
+                    .w(5.0 * s)
+                    .h(11.0 * s)
+                    .gap(gap)
+                    .child(el().w(5.0 * s).h(4.75 * s).radius(r).fill(dim))
+                    .child(el().w(5.0 * s).h(4.75 * s).radius(r).fill(dim)),
+            ),
+        "layout-dwindle" => row()
+            .key("bar-icon-dwindle")
+            .w(13.0 * s)
+            .h(11.0 * s)
+            .gap(gap)
+            .items_center()
+            .child(el().w(5.75 * s).h(11.0 * s).radius(r).fill(color))
+            .child(
+                col()
+                    .w(5.75 * s)
+                    .h(11.0 * s)
+                    .gap(gap)
+                    .child(el().w(5.75 * s).h(4.75 * s).radius(r).fill(dim))
+                    .child(
+                        row()
+                            .w(5.75 * s)
+                            .h(4.75 * s)
+                            .gap(1.25 * s)
+                            .child(el().w(2.25 * s).h(4.75 * s).radius(r * 0.7).fill(dim))
+                            .child(el().w(2.25 * s).h(4.75 * s).radius(r * 0.7).fill(color)),
+                    ),
+            ),
+        "layout-scroll" => row()
+            .key("bar-icon-scroll")
+            .w(14.0 * s)
+            .h(11.0 * s)
+            .gap(gap)
+            .items_center()
+            .child(el().w(2.0 * s).h(8.0 * s).radius(r * 0.7).fill(dim))
+            .child(el().w(7.0 * s).h(11.0 * s).radius(r).fill(color))
+            .child(el().w(2.0 * s).h(8.0 * s).radius(r * 0.7).fill(dim)),
+        custom => text(custom.to_owned()).font(font_fallback).color(color),
+    }
 }

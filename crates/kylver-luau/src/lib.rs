@@ -9,7 +9,10 @@ pub mod watcher;
 pub mod workflow;
 
 pub use error::LuauError;
-pub use layout::{DEFAULT_MASTER_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin};
+pub use layout::{
+    DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID, DEFAULT_SCROLL_LAYOUT_ID,
+    LayoutPluginRegistry, LuauLayoutPlugin,
+};
 pub use manifest::{Capability, DefaultValue, PluginKind, PluginManifest};
 pub use sandbox::DEFAULT_LAYOUT_BUDGET;
 pub use watcher::{PluginWatcher, ReloadEvent};
@@ -39,6 +42,7 @@ mod tests {
             })
             .collect();
         LayoutInput {
+            layout_id: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
             output_size: Size::new(1000, 600),
             top_inset: 0,
             outer_gap: 12,
@@ -83,6 +87,70 @@ mod tests {
         assert_eq!(s1.rect.width, 435.0);
         assert_eq!(s2.rect.width, 435.0);
         assert_eq!(s1.rect.height + 10.0 + s2.rect.height, 576.0);
+    }
+
+    #[test]
+    fn bundled_dwindle_and_scroll_layouts_register_icons_and_compute_poses() {
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut reg = LayoutPluginRegistry::discover(vec![layouts_root], None);
+
+        assert_eq!(
+            reg.ordered_layout_ids(),
+            vec![
+                DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+                DEFAULT_DWINDLE_LAYOUT_ID.to_owned(),
+                DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+            ]
+        );
+        assert_eq!(
+            reg.icon_for(DEFAULT_MASTER_LAYOUT_ID),
+            Some("layout-master")
+        );
+        assert_eq!(
+            reg.icon_for(DEFAULT_DWINDLE_LAYOUT_ID),
+            Some("layout-dwindle")
+        );
+        assert_eq!(
+            reg.icon_for(DEFAULT_SCROLL_LAYOUT_ID),
+            Some("layout-scroll")
+        );
+
+        // Dwindle with 4 windows splits vertically, then horizontally, then vertically again.
+        let mut dwindle_input = sample_input(4, 0.55);
+        dwindle_input.layout_id = DEFAULT_DWINDLE_LAYOUT_ID.to_owned();
+        let d_poses = reg.compute(&dwindle_input).expect("compute dwindle");
+        let d1 = d_poses.get(&WindowId(1)).expect("d1");
+        let d2 = d_poses.get(&WindowId(2)).expect("d2");
+        let d3 = d_poses.get(&WindowId(3)).expect("d3");
+        let d4 = d_poses.get(&WindowId(4)).expect("d4");
+        assert_eq!(d1.rect.width, 531.0);
+        assert_eq!(d1.rect.height, 576.0);
+        assert_eq!(d2.rect.x, d1.rect.x + d1.rect.width + 10.0);
+        assert!(d3.rect.y > d2.rect.y);
+        assert!(d4.rect.x > d3.rect.x);
+
+        // Scroll with 3 windows glides horizontally when focused window moves from 1 to 3.
+        let mut scroll_input = sample_input(3, 0.55);
+        scroll_input.layout_id = DEFAULT_SCROLL_LAYOUT_ID.to_owned();
+        scroll_input.focused = Some(WindowId(1));
+        for w in &mut scroll_input.windows {
+            w.focused = w.id == WindowId(1);
+        }
+        let s_first = reg.compute(&scroll_input).expect("compute scroll focus 1");
+        let x1_when_first = s_first[&WindowId(1)].rect.x;
+        let x3_when_first = s_first[&WindowId(3)].rect.x;
+        assert_eq!(x1_when_first, 12.0);
+        assert!(x3_when_first > x1_when_first);
+
+        scroll_input.focused = Some(WindowId(3));
+        for w in &mut scroll_input.windows {
+            w.focused = w.id == WindowId(3);
+        }
+        let s_last = reg.compute(&scroll_input).expect("compute scroll focus 3");
+        assert!(
+            s_last[&WindowId(3)].rect.x < x3_when_first,
+            "camera must scroll left to bring focused window 3 into view"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ name = "Master Stack"
 version = "0.1.0"
 kind = "layout"
 entry = "layout.luau"
+icon = "layout-master"
 description = "Default master-stack tiling layout emitting transform-rich WindowPose tables."
 
 [defaults]

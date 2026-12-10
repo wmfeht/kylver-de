@@ -186,6 +186,9 @@ pub struct WorkspaceSummary {
 /// Pure input snapshot provided to a [`LayoutEngine`] (Rust fallback or Luau plugin).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutInput {
+    /// Active workspace's requested layout plugin ID (e.g. `"kylver.master"`, `"kylver.dwindle"`,
+    /// `"kylver.scroll"`).
+    pub layout_id: String,
     /// Output logical dimensions.
     pub output_size: Size,
     /// Reserved top inset (e.g. top status bar height in logical pixels).
@@ -312,6 +315,8 @@ impl LayoutEngine for MasterFallbackLayout {
 pub const MIN_MASTER_RATIO: f32 = 0.20;
 /// Maximum allowed master split ratio.
 pub const MAX_MASTER_RATIO: f32 = 0.80;
+/// Default master layout plugin identifier.
+pub const DEFAULT_LAYOUT_ID: &str = "kylver.master";
 /// Default master split ratio.
 pub const DEFAULT_MASTER_RATIO: f32 = 0.55;
 /// Minimum floating window width in logical pixels.
@@ -419,6 +424,9 @@ pub struct CompositorState {
     inner_gap: i32,
     master_ratio: f32,
     active_workspace: u32,
+    default_layout_id: String,
+    available_layouts: Vec<String>,
+    workspace_layouts: BTreeMap<u32, String>,
     next_id: u64,
     order: Vec<WindowId>,
     windows: BTreeMap<WindowId, WindowState>,
@@ -429,7 +437,7 @@ pub struct CompositorState {
 impl CompositorState {
     /// Creates a new compositor state for an output of `output_size`.
     #[must_use]
-    pub const fn new(output_size: Size) -> Self {
+    pub fn new(output_size: Size) -> Self {
         Self {
             output_size,
             top_inset: 0,
@@ -437,6 +445,9 @@ impl CompositorState {
             inner_gap: 10,
             master_ratio: DEFAULT_MASTER_RATIO,
             active_workspace: 1,
+            default_layout_id: DEFAULT_LAYOUT_ID.to_owned(),
+            available_layouts: vec![DEFAULT_LAYOUT_ID.to_owned()],
+            workspace_layouts: BTreeMap::new(),
             next_id: 1,
             order: Vec::new(),
             windows: BTreeMap::new(),
@@ -468,6 +479,27 @@ impl CompositorState {
     #[must_use]
     pub const fn active_workspace(&self) -> u32 {
         self.active_workspace
+    }
+
+    /// Returns the active layout plugin ID for workspace `ws`.
+    #[must_use]
+    pub fn workspace_layout_id(&self, ws: u32) -> &str {
+        self.workspace_layouts
+            .get(&ws)
+            .map(String::as_str)
+            .unwrap_or(self.default_layout_id.as_str())
+    }
+
+    /// Returns the active layout plugin ID for the currently visible workspace.
+    #[must_use]
+    pub fn active_layout_id(&self) -> &str {
+        self.workspace_layout_id(self.active_workspace)
+    }
+
+    /// Returns the ordered list of layout plugin IDs available for per-workspace cycling.
+    #[must_use]
+    pub fn available_layouts(&self) -> &[String] {
+        &self.available_layouts
     }
 
     /// Returns `true` if any window on the active workspace is currently fullscreen.
@@ -609,6 +641,7 @@ impl CompositorState {
             }
         }
         LayoutInput {
+            layout_id: self.active_layout_id().to_owned(),
             output_size: self.output_size,
             top_inset: self.top_inset,
             outer_gap: self.outer_gap,
@@ -818,6 +851,16 @@ pub enum Action {
         /// Whether fullscreen should be active.
         fullscreen: bool,
     },
+    /// Register the ordered list of discovered layout plugin IDs (and preferred default) used for
+    /// per-workspace layout cycling on repeated `Mod+<number>` presses.
+    SetAvailableLayouts {
+        /// Ordered layout plugin IDs (e.g. `["kylver.master", "kylver.dwindle", "kylver.scroll"]`).
+        layouts: Vec<String>,
+        /// Default layout ID assigned to workspaces that haven't selected one yet.
+        default_layout: String,
+    },
+    /// Explicitly cycle the active workspace's layout to the next registered layout plugin.
+    CycleWorkspaceLayout,
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -898,6 +941,36 @@ pub fn reduce_with_layout(
                 state.active_grab = None;
                 state.active_workspace = target_ws;
                 state.focused = state.active_workspace_window_order().last().copied();
+                layout_dirty = true;
+            } else if state.available_layouts.len() > 1 {
+                // Pressing Mod+<number> for the already-active workspace cycles its layout!
+                cycle_active_workspace_layout(state);
+                layout_dirty = true;
+            }
+        }
+        Action::SetAvailableLayouts {
+            layouts,
+            default_layout,
+        } => {
+            let clean: Vec<String> = layouts.into_iter().filter(|id| !id.is_empty()).collect();
+            if !clean.is_empty() {
+                state.default_layout_id = if clean.contains(&default_layout) {
+                    default_layout
+                } else {
+                    clean[0].clone()
+                };
+                state.available_layouts = clean;
+                // Keep per-workspace assignments valid if a plugin was removed on reload.
+                let available = &state.available_layouts;
+                state
+                    .workspace_layouts
+                    .retain(|_, id| available.iter().any(|cand| cand == id));
+                layout_dirty = true;
+            }
+        }
+        Action::CycleWorkspaceLayout => {
+            if state.available_layouts.len() > 1 {
+                cycle_active_workspace_layout(state);
                 layout_dirty = true;
             }
         }
@@ -1230,6 +1303,12 @@ pub fn reduce_with_layout(
         }
     }
 
+    let focus_changed = state.focused != prev_focus;
+    if focus_changed {
+        // Focus-driven layouts (e.g. `kylver.scroll`) shift window poses when focus changes.
+        layout_dirty = true;
+    }
+
     if layout_dirty {
         apply_layout(state, layout);
         // If a move grab is still active while a relayout occurred, keep the grabbed window 1:1.
@@ -1237,7 +1316,6 @@ pub fn reduce_with_layout(
         configure_dirty = true;
     }
 
-    let focus_changed = state.focused != prev_focus;
     if focus_changed {
         effects.push(Effect::SetKeyboardFocus { id: state.focused });
         configure_dirty = true;
@@ -1277,6 +1355,22 @@ pub fn reduce_with_layout(
     }
 
     effects
+}
+
+fn cycle_active_workspace_layout(state: &mut CompositorState) {
+    if state.available_layouts.len() <= 1 {
+        return;
+    }
+    let current = state.active_layout_id().to_owned();
+    let next_idx = state
+        .available_layouts
+        .iter()
+        .position(|id| id == &current)
+        .map_or(0, |idx| (idx + 1) % state.available_layouts.len());
+    let next_id = state.available_layouts[next_idx].clone();
+    state
+        .workspace_layouts
+        .insert(state.active_workspace, next_id);
 }
 
 fn apply_layout(state: &mut CompositorState, engine: Option<&mut dyn LayoutEngine>) {
@@ -1842,5 +1936,41 @@ mod tests {
         assert_eq!(pose.hit_test_local(200.0, 150.0), Some((100.0, 50.0)));
         assert_eq!(pose.hit_test_local(150.0, 125.0), Some((0.0, 0.0)));
         assert_eq!(pose.hit_test_local(149.0, 150.0), None);
+    }
+
+    #[test]
+    fn repeated_switch_workspace_cycles_per_workspace_layout_independently() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let _ = reduce(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec![
+                    "kylver.master".to_owned(),
+                    "kylver.dwindle".to_owned(),
+                    "kylver.scroll".to_owned(),
+                ],
+                default_layout: "kylver.master".to_owned(),
+            },
+        );
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // Repeated Mod+1 cycles workspace 1: master -> dwindle -> scroll -> master.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.dwindle");
+
+        // Switching to workspace 2 starts on default master without altering workspace 1.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.active_layout_id(), "kylver.master");
+        assert_eq!(state.workspace_layout_id(1), "kylver.dwindle");
+
+        // Returning to workspace 1 restores dwindle; repeating Mod+1 advances to scroll -> master.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.dwindle");
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.scroll");
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.master");
     }
 }

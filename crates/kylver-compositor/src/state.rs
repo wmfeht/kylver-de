@@ -267,9 +267,20 @@ impl KylverState {
         let terminal_cmd =
             std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
 
+        let mut core = CoreState::new(initial_size);
+        let available_layouts = layout_registry.ordered_layout_ids();
+        let default_layout = layout_registry.active_id().to_owned();
+        let _ = kylver_core::reduce(
+            &mut core,
+            Action::SetAvailableLayouts {
+                layouts: available_layouts,
+                default_layout,
+            },
+        );
+
         let now = Instant::now();
         Ok(Self {
-            core: CoreState::new(initial_size),
+            core,
             reconciler: SpringReconciler::new(SpringConfig::default()),
             last_tick: now,
             last_plugin_poll: now,
@@ -396,6 +407,12 @@ impl KylverState {
             );
             self.layout_registry.rescan_and_reload();
             self.workflow_registry.rescan_and_reload();
+            let available_layouts = self.layout_registry.ordered_layout_ids();
+            let default_layout = self.layout_registry.active_id().to_owned();
+            self.dispatch(Action::SetAvailableLayouts {
+                layouts: available_layouts,
+                default_layout,
+            });
             self.dispatch(Action::Relayout);
         }
     }

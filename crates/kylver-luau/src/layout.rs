@@ -21,6 +21,16 @@ use crate::{
 
 /// Default bundled master layout plugin identifier.
 pub const DEFAULT_MASTER_LAYOUT_ID: &str = "kylver.master";
+/// Default bundled dwindle (BSP) layout plugin identifier.
+pub const DEFAULT_DWINDLE_LAYOUT_ID: &str = "kylver.dwindle";
+/// Default bundled scrolling strip layout plugin identifier.
+pub const DEFAULT_SCROLL_LAYOUT_ID: &str = "kylver.scroll";
+
+const CANONICAL_LAYOUT_ORDER: [&str; 3] = [
+    DEFAULT_MASTER_LAYOUT_ID,
+    DEFAULT_DWINDLE_LAYOUT_ID,
+    DEFAULT_SCROLL_LAYOUT_ID,
+];
 
 const MODULE_KEY: &str = "__kylver_layout_module";
 
@@ -135,26 +145,27 @@ impl LayoutEngine for LuauLayoutPlugin {
     }
 }
 
-/// Discovered layout plugin metadata and active runtime with safe Rust fallback.
+/// Discovered layout plugin metadata and cached Luau runtimes with safe Rust fallback.
 pub struct LayoutPluginRegistry {
     roots: Vec<PathBuf>,
     discovered: BTreeMap<String, PathBuf>,
+    loaded: BTreeMap<String, LuauLayoutPlugin>,
     active_id: String,
-    active_plugin: Option<LuauLayoutPlugin>,
 }
 
 impl LayoutPluginRegistry {
     /// Discovers layout plugins across `roots` in increasing precedence order (later roots
     /// override earlier roots by `manifest.id`, e.g. `/usr/share/kylver/layouts` overridden by
-    /// `~/.config/kylver/layouts`), and activates `preferred_id` (defaulting to `"kylver.master"`).
+    /// `~/.config/kylver/layouts`), preloads every valid layout VM, and sets `preferred_id`
+    /// (defaulting to `"kylver.master"`).
     #[must_use]
     pub fn discover(roots: Vec<PathBuf>, preferred_id: Option<&str>) -> Self {
         let active_id = preferred_id.unwrap_or(DEFAULT_MASTER_LAYOUT_ID).to_owned();
         let mut registry = Self {
             roots,
             discovered: BTreeMap::new(),
+            loaded: BTreeMap::new(),
             active_id,
-            active_plugin: None,
         };
         registry.rescan_and_reload();
         registry
@@ -199,14 +210,49 @@ impl LayoutPluginRegistry {
 
     /// Returns `true` if the active Luau plugin is loaded and healthy (not in Rust fallback mode).
     #[must_use]
-    pub const fn is_plugin_loaded(&self) -> bool {
-        self.active_plugin.is_some()
+    pub fn is_plugin_loaded(&self) -> bool {
+        self.loaded.contains_key(&self.active_id)
     }
 
-    /// Lists all discovered layout plugin IDs.
+    /// Lists all discovered layout plugin IDs in alphabetical order.
     #[must_use]
     pub fn discovered_ids(&self) -> Vec<String> {
         self.discovered.keys().cloned().collect()
+    }
+
+    /// Lists all loaded layout plugin IDs in canonical cycle order (`kylver.master` ->
+    /// `kylver.dwindle` -> `kylver.scroll`, followed by any additional user plugins sorted by ID).
+    #[must_use]
+    pub fn ordered_layout_ids(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.loaded.len());
+        for &canonical in &CANONICAL_LAYOUT_ORDER {
+            if self.loaded.contains_key(canonical) {
+                out.push(canonical.to_owned());
+            }
+        }
+        for id in self.loaded.keys() {
+            if !CANONICAL_LAYOUT_ORDER.contains(&id.as_str()) {
+                out.push(id.clone());
+            }
+        }
+        if out.is_empty() {
+            out.push(self.active_id.clone());
+        }
+        out
+    }
+
+    /// Returns the registered manifest icon for `layout_id`, if declared in its `manifest.toml`.
+    #[must_use]
+    pub fn icon_for(&self, layout_id: &str) -> Option<&str> {
+        self.loaded
+            .get(layout_id)
+            .and_then(|p| p.manifest().icon.as_deref())
+    }
+
+    /// Returns the parsed manifest for `layout_id`, if loaded.
+    #[must_use]
+    pub fn manifest_for(&self, layout_id: &str) -> Option<&PluginManifest> {
+        self.loaded.get(layout_id).map(LuauLayoutPlugin::manifest)
     }
 
     /// Switches the active layout plugin by `manifest.id`.
@@ -215,8 +261,10 @@ impl LayoutPluginRegistry {
     /// Returns [`LuauError`] if the plugin is unknown or fails to load (keeping fallback active).
     pub fn set_active(&mut self, id: &str) -> Result<(), LuauError> {
         self.active_id = id.to_owned();
+        if self.loaded.contains_key(id) {
+            return Ok(());
+        }
         let Some(dir) = self.discovered.get(id).cloned() else {
-            self.active_plugin = None;
             return Err(LuauError::InvalidManifest {
                 id: id.to_owned(),
                 message: "layout plugin not found in search roots".to_owned(),
@@ -228,13 +276,14 @@ impl LayoutPluginRegistry {
             dir = %dir.display(),
             "activated Luau layout plugin"
         );
-        self.active_plugin = Some(plugin);
+        self.loaded.insert(id.to_owned(), plugin);
         Ok(())
     }
 
-    /// Rescans all search roots and reloads the active layout plugin from disk.
+    /// Rescans all search roots and reloads every discovered layout plugin from disk.
     pub fn rescan_and_reload(&mut self) {
         self.discovered.clear();
+        self.loaded.clear();
         for root in &self.roots {
             let Ok(entries) = std::fs::read_dir(root) else {
                 continue;
@@ -260,40 +309,44 @@ impl LayoutPluginRegistry {
             }
         }
 
-        if let Some(dir) = self.discovered.get(&self.active_id).cloned() {
-            match LuauLayoutPlugin::load_dir(&dir) {
+        for (id, dir) in &self.discovered {
+            match LuauLayoutPlugin::load_dir(dir) {
                 Ok(plugin) => {
                     info!(
                         plugin_id = %plugin.manifest().id,
+                        icon = ?plugin.manifest().icon,
                         dir = %dir.display(),
                         "loaded Luau layout plugin"
                     );
-                    self.active_plugin = Some(plugin);
+                    self.loaded.insert(id.clone(), plugin);
                 }
                 Err(err) => {
                     warn!(
-                        plugin_id = %self.active_id,
+                        plugin_id = %id,
                         dir = %dir.display(),
                         error = %err,
-                        "failed to load Luau layout plugin; falling back to built-in master layout"
+                        "failed to load Luau layout plugin"
                     );
-                    self.active_plugin = None;
                 }
             }
-        } else {
+        }
+
+        if !self.loaded.contains_key(&self.active_id) {
             warn!(
                 plugin_id = %self.active_id,
                 roots = ?self.roots,
                 "active Luau layout plugin not found; using built-in Rust fallback layout"
             );
-            self.active_plugin = None;
         }
     }
 }
 
 impl LayoutEngine for LayoutPluginRegistry {
     fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
-        if let Some(plugin) = self.active_plugin.as_mut() {
+        if !input.layout_id.is_empty() && input.layout_id != self.active_id {
+            self.active_id = input.layout_id.clone();
+        }
+        if let Some(plugin) = self.loaded.get_mut(&self.active_id) {
             match plugin.compute_poses(input) {
                 Ok(poses) => return Ok(poses),
                 Err(err) => {

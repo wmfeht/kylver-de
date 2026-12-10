@@ -1,0 +1,11 @@
+id = "kylver.scroll"
+name = "Scroll"
+version = "0.1.0"
+kind = "layout"
+entry = "layout.luau"
+icon = "layout-scroll"
+description = "Niri-inspired horizontal scrolling column strip centered on the focused window."
+
+[defaults]
+min_column_ratio = 0.35
+max_column_ratio = 0.92

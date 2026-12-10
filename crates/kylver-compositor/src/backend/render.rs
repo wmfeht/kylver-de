@@ -266,13 +266,24 @@ pub fn sync_top_bar(
     bar_buffer: &mut MemoryRenderBuffer,
 ) -> bool {
     let workspaces = state.core.workspace_summaries(MIN_WORKSPACE_SLOTS);
-    let active_layout = state.layout_registry.active_id().to_owned();
+    let active_layout = state.core.active_layout_id().to_owned();
+    let active_layout_icon = state
+        .layout_registry
+        .icon_for(&active_layout)
+        .map(str::to_owned);
     let focused_floating = state
         .core
         .focused_window()
         .and_then(|id| state.core.window(id))
         .is_some_and(|w| w.floating);
-    bar_renderer.update_state(|s| s.sync_snapshot(workspaces, &active_layout, focused_floating));
+    bar_renderer.update_state(|s| {
+        s.sync_snapshot(
+            workspaces,
+            &active_layout,
+            active_layout_icon.as_deref(),
+            focused_floating,
+        )
+    });
 
     let bw = bar_renderer.width() as i32;
     let bh = bar_renderer.height() as i32;

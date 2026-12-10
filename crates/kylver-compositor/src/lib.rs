@@ -140,7 +140,9 @@ mod tests {
 
         let mut bar = RunePanelRenderer::new(TopBarState::default(), view, 1000, BAR_HEIGHT as u32);
         let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
-        bar.update_state(|s| s.sync_snapshot(summaries, "kylver.master", false));
+        bar.update_state(|s| {
+            s.sync_snapshot(summaries, "kylver.master", Some("layout-master"), false)
+        });
 
         let rgba = bar.render_if_needed().expect("top bar initial render");
         assert_eq!(rgba.len(), 1000 * (BAR_HEIGHT as usize) * 4);
@@ -162,6 +164,27 @@ mod tests {
         let _ = reduce(&mut core, Action::SwitchWorkspace(target_ws));
         assert_eq!(core.active_workspace(), 3);
         assert!(core.windows_back_to_front().is_empty());
+
+        // Switching to the already-active workspace cycles its layout icon in the top bar.
+        let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
+        bar.update_state(|s| {
+            s.sync_snapshot(summaries, "kylver.dwindle", Some("layout-dwindle"), false)
+        });
+        assert!(bar.render_if_needed().is_some());
+        assert!(
+            bar.element_center("bar-icon-dwindle").is_some(),
+            "active workspace pill must render the active layout's icon"
+        );
+
+        let summaries = core.workspace_summaries(MIN_WORKSPACE_SLOTS);
+        bar.update_state(|s| {
+            s.sync_snapshot(summaries, "kylver.scroll", Some("layout-scroll"), false)
+        });
+        assert!(bar.render_if_needed().is_some());
+        assert!(
+            bar.element_center("bar-icon-scroll").is_some(),
+            "active workspace pill must swap to the scroll layout icon"
+        );
     }
 
     #[test]

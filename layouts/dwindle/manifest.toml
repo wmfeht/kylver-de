@@ -1,0 +1,12 @@
+id = "kylver.dwindle"
+name = "Dwindle"
+version = "0.1.0"
+kind = "layout"
+entry = "layout.luau"
+icon = "layout-dwindle"
+description = "Binary space partitioning (BSP) Fibonacci dwindle layout emitting transform-rich WindowPose tables."
+
+[defaults]
+min_split_ratio = 0.20
+max_split_ratio = 0.80
+subsplit_ratio = 0.50
