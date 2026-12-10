@@ -1,166 +1,38 @@
-//! Dark-first semantic token schema (`surface.*`, `border.*`, `text.*`, `type.*`, `space.*`,
-//! `motion.*`), `0–200%` parametric roundness with concentric inner-radius math, and theme defaults
-//! shared across compositor chrome, `kylver-kit`, and the shell.
+//! Dark-first semantic token schema (`surface.*`, `border.*`, `text.*`, `space.*`,
+//! `typography.*`, `motion.*`, `transparency.*`, `effects.*`), `0–200%` parametric roundness with
+//! concentric inner-radius math, curated theme presets, and atomic layered TOML theme loading
+//! shared across compositor chrome, `kylver-kit`, `kylverctl`, and the shell.
 
-/// Linear/sRGB RGBA color in `[0.0, 1.0]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rgba {
-    /// Red channel in `[0.0, 1.0]`.
-    pub r: f32,
-    /// Green channel in `[0.0, 1.0]`.
-    pub g: f32,
-    /// Blue channel in `[0.0, 1.0]`.
-    pub b: f32,
-    /// Alpha channel in `[0.0, 1.0]`.
-    pub a: f32,
-}
+pub mod color;
+pub mod error;
+pub mod loader;
+pub mod presets;
+pub mod tokens;
 
-impl Rgba {
-    /// Creates an RGBA color from `0..=255` sRGB byte channels.
-    #[must_use]
-    pub const fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
-        Self::from_rgba8(r, g, b, 255)
-    }
-
-    /// Creates an RGBA color from `0..=255` sRGB byte channels with alpha.
-    #[must_use]
-    pub const fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Self {
-            r: r as f32 / 255.0,
-            g: g as f32 / 255.0,
-            b: b as f32 / 255.0,
-            a: a as f32 / 255.0,
-        }
-    }
-
-    /// Returns a copy of this color with its alpha multiplied/replaced by `alpha`.
-    #[must_use]
-    pub const fn with_alpha(self, alpha: f32) -> Self {
-        Self {
-            r: self.r,
-            g: self.g,
-            b: self.b,
-            a: alpha,
-        }
-    }
-}
-
-/// Surface background tokens (`surface.*`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SurfaceTokens {
-    /// Compositor canvas backdrop (`surface.base`).
-    pub base: Rgba,
-    /// Top bar & docked chrome surface (`surface.bar`).
-    pub bar: Rgba,
-    /// Elevated pill/card surface (`surface.elevated`).
-    pub elevated: Rgba,
-    /// Accent fill (`surface.accent`).
-    pub accent: Rgba,
-}
-
-/// Border & hairline tokens (`border.*`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BorderTokens {
-    /// Subtle structural hairline (`border.subtle`).
-    pub subtle: Rgba,
-    /// Focused/active accent border (`border.accent`).
-    pub accent: Rgba,
-}
-
-/// Text foreground tokens (`text.*`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TextTokens {
-    /// Primary high-contrast ink (`text.strong`).
-    pub strong: Rgba,
-    /// Secondary muted ink (`text.muted`).
-    pub muted: Rgba,
-    /// Accent ink (`text.accent`).
-    pub accent: Rgba,
-}
-
-/// Spacing & chrome sizing tokens (`space.*`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SpaceTokens {
-    /// Extra-small spacing (`4.0`).
-    pub xs: f32,
-    /// Small spacing (`8.0`).
-    pub sm: f32,
-    /// Medium spacing (`12.0`).
-    pub md: f32,
-    /// Default horizontal top-bar height (`30.0`).
-    pub bar_height: f32,
-}
-
-/// Dark-first semantic token set driving compositor chrome, `kylver-kit`, and the shell.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SemanticTokens {
-    /// Surface backgrounds.
-    pub surface: SurfaceTokens,
-    /// Hairline and focus borders.
-    pub border: BorderTokens,
-    /// Text foregrounds.
-    pub text: TextTokens,
-    /// Spacing and bar dimensions.
-    pub space: SpaceTokens,
-    /// Base pill/chrome corner radius before parametric roundness scaling.
-    pub base_radius: f32,
-    /// Parametric roundness multiplier in `[0.0, 2.0]` (`0–200%`).
-    pub roundness: f32,
-}
-
-impl Default for SemanticTokens {
-    fn default() -> Self {
-        Self::dark_default()
-    }
-}
-
-impl SemanticTokens {
-    /// Canonical dark-first semantic palette for `kylver-de`.
-    #[must_use]
-    pub const fn dark_default() -> Self {
-        Self {
-            surface: SurfaceTokens {
-                base: Rgba::from_rgb8(17, 19, 24),
-                bar: Rgba::from_rgba8(20, 23, 30, 248),
-                elevated: Rgba::from_rgb8(30, 34, 44),
-                accent: Rgba::from_rgb8(94, 156, 255),
-            },
-            border: BorderTokens {
-                subtle: Rgba::from_rgb8(46, 53, 68),
-                accent: Rgba::from_rgb8(94, 156, 255),
-            },
-            text: TextTokens {
-                strong: Rgba::from_rgb8(232, 236, 244),
-                muted: Rgba::from_rgb8(142, 152, 172),
-                accent: Rgba::from_rgb8(126, 180, 255),
-            },
-            space: SpaceTokens {
-                xs: 4.0,
-                sm: 8.0,
-                md: 12.0,
-                bar_height: 30.0,
-            },
-            base_radius: 4.0,
-            roundness: 1.0,
-        }
-    }
-
-    /// Returns the effective corner radius after applying the `0–200%` parametric roundness
-    /// multiplier.
-    #[must_use]
-    pub fn scaled_radius(&self, base: f32) -> f32 {
-        (base * self.roundness.clamp(0.0, 2.0)).max(0.0)
-    }
-
-    /// Computes concentric inner corner radius: `max(0, outer_radius - padding)`.
-    #[must_use]
-    pub fn concentric_inner_radius(&self, outer_base: f32, padding: f32) -> f32 {
-        (self.scaled_radius(outer_base) - padding.max(0.0)).max(0.0)
-    }
-}
+pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
+pub use error::TokenError;
+pub use loader::{
+    BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SpaceOverride, SurfaceEffectsOverride,
+    SurfaceOverride, TextOverride, ThemeOverride, ThemeSnapshot, ThemeStore, TransparencyOverride,
+    TypeOverride, load_merged_from_paths, user_theme_path,
+};
+pub use presets::{
+    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, bundled_preset_names, bundled_presets,
+    catppuccin_mocha, gruvbox_dark, kylver_dark, kylver_light, nord, preset_by_name, tokyo_night,
+};
+pub use tokens::{
+    BorderTokens, MAX_ROUNDNESS, MIN_ROUNDNESS, MotionTokens, SemanticTokens, SpaceTokens,
+    SurfaceEffectsTokens, SurfaceTokens, TextTokens, TransparencyTokens, TypeTokens,
+    clamp_roundness,
+};
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
     use super::*;
 
     #[test]
@@ -176,5 +48,329 @@ mod tests {
         tokens.roundness = 2.0;
         assert_eq!(tokens.scaled_radius(6.0), 12.0);
         assert_eq!(tokens.concentric_inner_radius(6.0, 4.0), 8.0);
+
+        tokens.roundness = 5.0;
+        assert_eq!(tokens.scaled_radius(6.0), 12.0);
+
+        tokens.roundness = -2.0;
+        assert_eq!(tokens.scaled_radius(6.0), 0.0);
+    }
+
+    #[test]
+    fn hex_parsing_supports_3_6_and_8_digits_and_rejects_invalid() {
+        let short = Rgba::from_hex("#f0a").expect("3-digit hex must parse");
+        assert_eq!(short, Rgba::from_rgb8(0xff, 0x00, 0xaa));
+        assert_eq!(short.to_hex_rgb(), "#ff00aa");
+        assert_eq!(short.to_hex_rgba(), "#ff00aaff");
+
+        let rgb = Rgba::from_hex("  #5E9cFf \n").expect("6-digit hex must parse");
+        assert_eq!(rgb, Rgba::from_rgb8(94, 156, 255));
+        assert_eq!(rgb.to_hex_rgb(), "#5e9cff");
+
+        let rgba = Rgba::from_hex("#14171ef8").expect("8-digit hex must parse");
+        assert_eq!(rgba, Rgba::from_rgba8(20, 23, 30, 248));
+        assert_eq!(rgba.to_hex_rgba(), "#14171ef8");
+        assert_eq!(rgba.to_string(), "#14171ef8");
+        assert_eq!(rgb.to_string(), "#5e9cff");
+
+        for invalid in [
+            "",
+            "#",
+            "5e9cff",
+            "#12",
+            "#1234",
+            "#12345",
+            "#1234567",
+            "#123456789",
+            "#gggggg",
+            "#12345z",
+            "#+a+b+c",
+            "#+1+2+3+4",
+            "#🔥12345",
+        ] {
+            let err = Rgba::from_hex(invalid).expect_err("malformed hex must fail");
+            assert_eq!(err, TokenError::InvalidHexColor(invalid.to_owned()));
+        }
+    }
+
+    #[test]
+    fn blend_interpolates_and_clamps_alpha() {
+        let black = Rgba::from_rgb8(0, 0, 0);
+        let white = Rgba::from_rgb8(255, 255, 255);
+
+        assert_eq!(black.blend(white, 0.0), black);
+        assert_eq!(black.blend(white, 1.0), white);
+        assert_eq!(black.blend(white, -1.0), black);
+        assert_eq!(black.blend(white, 2.5), white);
+        assert_eq!(black.blend(white, f32::NAN), black);
+
+        let mid = black.blend(white, 0.5);
+        assert!((mid.r - 0.5).abs() < 1e-6);
+        assert!((mid.g - 0.5).abs() < 1e-6);
+        assert!((mid.b - 0.5).abs() < 1e-6);
+        assert!((mid.a - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn luminance_is_light_and_contrast_ratio_follow_wcag() {
+        let black = Rgba::from_rgb8(0, 0, 0);
+        let white = Rgba::from_rgb8(255, 255, 255);
+
+        assert!(black.luminance().abs() < 1e-6);
+        assert!((white.luminance() - 1.0).abs() < 1e-6);
+        assert!(!black.is_light());
+        assert!(white.is_light());
+
+        let max_contrast = black.contrast_ratio(white);
+        assert!((max_contrast - 21.0).abs() < 1e-4);
+        assert!((white.contrast_ratio(black) - max_contrast).abs() < 1e-6);
+        assert!((black.contrast_ratio(black) - 1.0).abs() < 1e-6);
+
+        let dark_bg = SemanticTokens::dark_default().surface.base;
+        let strong_fg = SemanticTokens::dark_default().text.strong;
+        assert!(!dark_bg.is_light());
+        assert!(strong_fg.is_light());
+        assert!(dark_bg.contrast_ratio(strong_fg) >= 12.0);
+    }
+
+    #[test]
+    fn bundled_presets_lookup_polarity_and_readability() {
+        let presets = bundled_presets();
+        assert_eq!(presets.len(), 6);
+        assert_eq!(presets.len(), bundled_preset_names().len());
+
+        for name in bundled_preset_names() {
+            let preset = preset_by_name(name).expect("named preset must resolve");
+            assert_eq!(preset.name, *name);
+            assert_eq!(preset.is_light, preset.surface.base.is_light());
+            assert!(
+                preset.surface.base.contrast_ratio(preset.text.strong) >= 7.0,
+                "preset `{name}` text.strong must meet WCAG AAA"
+            );
+            assert!(
+                preset.surface.base.contrast_ratio(preset.text.base) >= 4.5,
+                "preset `{name}` text.base must meet WCAG AA"
+            );
+            assert!(
+                preset.surface.base.contrast_ratio(preset.text.muted) >= 3.5,
+                "preset `{name}` text.muted must remain legible"
+            );
+        }
+
+        assert_eq!(
+            preset_by_name("  Tokyo_Night ").map(|t| t.name),
+            Some("tokyo-night".to_owned())
+        );
+        assert!(preset_by_name("does-not-exist").is_none());
+        assert!(
+            preset_by_name("kylver-light")
+                .expect("light preset")
+                .is_light
+        );
+        assert!(!preset_by_name("kylver-dark").expect("dark preset").is_light);
+    }
+
+    #[test]
+    fn semantic_tokens_toml_round_trip() {
+        let original = tokyo_night();
+        let serialized =
+            toml::to_string_pretty(&original).expect("SemanticTokens must serialize to TOML");
+        let parsed: SemanticTokens =
+            toml::from_str(&serialized).expect("SemanticTokens must deserialize from TOML");
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn sparse_toml_merge_over_preset_and_layered_paths() {
+        let dir = TempDir::new().expect("temp dir");
+        let system_path = dir.path().join("system.toml");
+        let user_path = dir.path().join("user.toml");
+
+        fs::write(
+            &system_path,
+            r##"
+preset = "tokyo-night"
+roundness = 120
+
+[space]
+bar_height = 34.0
+
+[typography]
+sans = "IBM Plex Sans"
+"##,
+        )
+        .expect("write system theme");
+
+        fs::write(
+            &user_path,
+            r##"
+[surface]
+accent = "#ff55aa"
+
+[border]
+accent = "#ff55aa"
+
+[motion]
+animations_enabled = false
+"##,
+        )
+        .expect("write user theme");
+
+        let snap = load_merged_from_paths(Some(&system_path), Some(&user_path));
+        assert_eq!(snap.active_preset, "tokyo-night");
+        assert_eq!(snap.revision, 1);
+
+        let expected_tokyo = tokyo_night();
+        // Inherited from tokyo-night system preset:
+        assert_eq!(snap.tokens.surface.base, expected_tokyo.surface.base);
+        assert_eq!(snap.tokens.text.strong, expected_tokyo.text.strong);
+        // Inherited from system override:
+        assert!((snap.tokens.roundness - 1.2).abs() < 1e-6);
+        assert_eq!(snap.tokens.space.bar_height, 34.0);
+        assert_eq!(snap.tokens.typography.sans, "IBM Plex Sans");
+        // Overridden by user layer:
+        let pink = Rgba::from_hex("#ff55aa").expect("valid pink hex");
+        assert_eq!(snap.tokens.surface.accent, pink);
+        assert_eq!(snap.tokens.border.accent, pink);
+        assert!(!snap.tokens.motion.animations_enabled);
+    }
+
+    #[test]
+    fn malformed_toml_falls_back_gracefully() {
+        let dir = TempDir::new().expect("temp dir");
+        let system_path = dir.path().join("system.toml");
+        let user_path = dir.path().join("user.toml");
+
+        fs::write(&system_path, "preset = \"nord\"\n").expect("write valid system theme");
+        fs::write(
+            &user_path,
+            "this is = [not valid toml\n[surface]\nbase = \"not-a-color\"",
+        )
+        .expect("write malformed user theme");
+
+        // Malformed user file falls back cleanly to valid system layer (nord).
+        let snap = load_merged_from_paths(Some(&system_path), Some(&user_path));
+        assert_eq!(snap.active_preset, "nord");
+        assert_eq!(snap.tokens, nord());
+
+        // Malformed system + missing user falls back cleanly to built-in dark_default.
+        fs::write(&system_path, "[[[broken").expect("write malformed system theme");
+        let fallback =
+            load_merged_from_paths(Some(&system_path), Some(&dir.path().join("missing.toml")));
+        assert_eq!(fallback.active_preset, "kylver-dark");
+        assert_eq!(fallback.tokens, SemanticTokens::dark_default());
+
+        // Strict parser still surfaces InvalidToml for callers that want diagnostics.
+        assert!(matches!(
+            ThemeOverride::from_toml_str("[surface]\nbase = \"not-hex\""),
+            Err(TokenError::InvalidToml(_))
+        ));
+    }
+
+    #[test]
+    fn roundness_parsing_and_clamping_handle_multipliers_and_percentages() {
+        let cases = [
+            ("roundness = 0.0", 0.0_f32),
+            ("roundness = 0.75", 0.75),
+            ("roundness = 1.0", 1.0),
+            ("roundness = 2.0", 2.0),
+            ("roundness = 3.5", 2.0),
+            ("roundness = -0.5", 0.0),
+            ("roundness = nan", 1.0),
+            ("roundness = inf", 1.0),
+            ("roundness = -inf", 1.0),
+            ("roundness = 1e300", 2.0),
+            ("roundness = -1e300", 0.0),
+            ("roundness = 0", 0.0),
+            ("roundness = 1", 1.0),
+            ("roundness = 2", 2.0),
+            ("roundness = 60", 0.6),
+            ("roundness = 100", 1.0),
+            ("roundness = 150", 1.5),
+            ("roundness = 200", 2.0),
+            ("roundness = 450", 2.0),
+            ("roundness = -40", 0.0),
+        ];
+
+        for (raw, expected) in cases {
+            let ov = ThemeOverride::from_toml_str(raw).expect("roundness TOML must parse");
+            let mut tokens = SemanticTokens::dark_default();
+            ov.apply_to(&mut tokens);
+            assert!(
+                (tokens.roundness - expected).abs() < 1e-6,
+                "for `{raw}` expected {expected}, got {}",
+                tokens.roundness
+            );
+        }
+    }
+
+    #[test]
+    fn theme_store_atomic_reload_bumps_revision() {
+        let dir = TempDir::new().expect("temp dir");
+        let user_path = dir.path().join("theme.toml");
+        fs::write(
+            &user_path,
+            "preset = \"catppuccin-mocha\"\nroundness = 80\n",
+        )
+        .expect("write initial theme");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        let first = store.snapshot();
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.active_preset, "catppuccin-mocha");
+        assert!((first.tokens.roundness - 0.8).abs() < 1e-6);
+
+        fs::write(
+            &user_path,
+            "preset = \"gruvbox-dark\"\nroundness = 1.5\n[surface]\naccent = \"#fabd2f\"\n",
+        )
+        .expect("write updated theme");
+
+        let second = store.reload();
+        assert_eq!(second.revision, 2);
+        assert_eq!(second.active_preset, "gruvbox-dark");
+        assert!((second.tokens.roundness - 1.5).abs() < 1e-6);
+        assert_eq!(
+            second.tokens.surface.accent,
+            Rgba::from_hex("#fabd2f").expect("valid hex")
+        );
+
+        // Existing snapshot handle remains immutable after atomic swap.
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.active_preset, "catppuccin-mocha");
+
+        // In-memory override also bumps revision atomically.
+        let third = store.apply_override(&ThemeOverride {
+            roundness: Some(0.0),
+            ..ThemeOverride::default()
+        });
+        assert_eq!(third.revision, 3);
+        assert_eq!(third.tokens.roundness, 0.0);
+        assert_eq!(store.revision(), 3);
+
+        // Replacing with a custom (non-bundled) theme name preserves the active_preset invariant.
+        let mut custom = SemanticTokens::dark_default();
+        custom.name = "custom-studio".to_owned();
+        let fourth = store.replace(custom);
+        assert_eq!(fourth.revision, 4);
+        assert_eq!(fourth.tokens.name, "custom-studio");
+        assert_eq!(fourth.active_preset, DEFAULT_PRESET_NAME);
+
+        // Replacing with a recognized bundled preset updates active_preset to its canonical slug.
+        let fifth = store.replace(tokyo_night());
+        assert_eq!(fifth.revision, 5);
+        assert_eq!(fifth.active_preset, "tokyo-night");
+    }
+
+    #[test]
+    fn canonical_default_toml_matches_dark_default() {
+        let default_toml_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/themes/default.toml");
+        let ov = ThemeOverride::from_toml_file(&default_toml_path)
+            .expect("data/themes/default.toml must parse cleanly");
+        let mut tokens = SemanticTokens::dark_default();
+        let preset = ov.apply_to(&mut tokens);
+        assert_eq!(preset.as_deref(), Some("kylver-dark"));
+        assert_eq!(tokens, SemanticTokens::dark_default());
     }
 }
