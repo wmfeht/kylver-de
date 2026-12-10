@@ -732,13 +732,21 @@ impl ServiceHubInner {
     }
 }
 
+impl Drop for ServiceHubInner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Thread-safe reactive service bus coordinating compositor snapshots, TOML themes, `shell.toml`
 /// hot-reload, wall-clock ticks, XDG icon caching, and launcher providers on a compact 2-thread
 /// background Tokio runtime.
 #[derive(Clone)]
 pub struct ServiceHub {
-    inner: Arc<ServiceHubInner>,
+    // Declared BEFORE `inner` so `OwnedRuntime::drop` runs while `inner` is still alive and can
+    // upgrade its `Weak<ServiceHubInner>` to stop background services before shutting down tokio.
     _runtime: Arc<OwnedRuntime>,
+    inner: Arc<ServiceHubInner>,
 }
 
 impl Default for ServiceHub {
@@ -957,8 +965,8 @@ impl ServiceHub {
 
         owned_rt.attach(&inner);
         Self {
-            inner,
             _runtime: Arc::new(owned_rt),
+            inner,
         }
     }
 
@@ -1941,5 +1949,35 @@ mod tests {
         assert!(dir.path().join("state/notifications-state.json").is_file());
 
         hub.stop();
+    }
+
+    #[test]
+    fn service_hub_drop_flushes_dirty_notification_persistence_without_explicit_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let hub = ServiceHub::with_paths(ServicePaths::in_dir(dir.path()));
+            assert!(hub.notifications().set_dnd(true));
+            let outcome = hub.notifications().ingest(IncomingNotification {
+                app_name: "DropTest".to_owned(),
+                summary: "Flush on drop".to_owned(),
+                body: "Should persist automatically".to_owned(),
+                ..IncomingNotification::default()
+            });
+            assert!(outcome.id > 0);
+            // Intentionally drop `hub` without calling `hub.stop()` or `flush_persistence()`.
+        }
+
+        let state_path = dir.path().join("state/notifications-state.json");
+        let history_path = dir.path().join("state/notifications-history.json");
+        assert!(
+            state_path.is_file(),
+            "dropping ServiceHub must flush dirty notifications-state.json"
+        );
+        assert!(
+            history_path.is_file(),
+            "dropping ServiceHub must flush dirty notifications-history.json"
+        );
+        let state_raw = fs::read_to_string(&state_path).expect("read state json");
+        assert!(state_raw.contains("\"dnd\": true"));
     }
 }

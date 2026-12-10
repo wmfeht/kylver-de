@@ -294,6 +294,9 @@ fn validate_remote_art_bytes(bytes: &[u8]) -> Result<(), String> {
 }
 
 fn prune_art_cache_dir(cache_dir: &Path, max_files: usize) {
+    if cache_dir.as_os_str().is_empty() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return;
     };
@@ -323,6 +326,9 @@ fn prune_art_cache_dir(cache_dir: &Path, max_files: usize) {
 }
 
 fn fetch_and_cache_remote_art(url: &str, cache_dir: &Path) -> Result<PathBuf, String> {
+    if cache_dir.as_os_str().is_empty() {
+        return Err("remote art cache directory is empty".to_owned());
+    }
     if !is_remote_art_url(url) {
         return Err("unsupported artwork URL scheme".to_owned());
     }
@@ -392,6 +398,9 @@ impl MediaState {
         }
         if !is_remote_art_url(trimmed) {
             return Some(trimmed.to_owned());
+        }
+        if self.art_cache_dir.as_os_str().is_empty() {
+            return None;
         }
 
         if let Some(entry) = self.art_cache.get(trimmed) {
@@ -1128,6 +1137,29 @@ mod tests {
         assert_eq!(
             snap.active.expect("active").art_url.as_deref(),
             Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn empty_cache_dir_disables_remote_art_disk_lookup_and_writes() {
+        let url = "https://example.invalid/empty-cache-dir-cover.png";
+        let cwd_candidate = remote_art_cache_path(Path::new(""), url);
+        assert!(!cwd_candidate.exists());
+
+        assert!(fetch_and_cache_remote_art(url, Path::new("")).is_err());
+        let svc = MediaService::offline_with_cache_dir(PathBuf::new());
+        let mut player = mk_player(
+            "org.mpris.MediaPlayer2.mpv",
+            "mpv",
+            PlaybackStatus::Playing,
+            "Offline Track",
+        );
+        player.art_url = Some(url.to_owned());
+        let snap = svc.set_players(vec![player], true);
+        assert_eq!(snap.active.expect("active").art_url, None);
+        assert!(
+            !cwd_candidate.exists(),
+            "empty art_cache_dir must never write into CWD"
         );
     }
 }

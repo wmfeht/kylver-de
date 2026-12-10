@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -22,12 +22,27 @@ use crate::ServiceError;
 use crate::config::write_file_atomic;
 
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 15_000;
+const MIN_HTTP_TIMEOUT_MS: u64 = 100;
+/// Maximum permitted HTTP request timeout in milliseconds (60 seconds).
+pub const MAX_HTTP_TIMEOUT_MS: u64 = 60_000;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROCESS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const SOCKET_READ_CHUNK_BYTES: usize = 16 * 1024;
+/// Maximum number of simultaneously open sockets per [`TcpSocketManager`] or [`UnixSocketManager`].
+pub const MAX_OPEN_SOCKETS: usize = 64;
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// Clamps an optional HTTP timeout into `100ms..=MAX_HTTP_TIMEOUT_MS`.
+#[must_use]
+fn clamped_http_timeout(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(
+        timeout_ms
+            .unwrap_or(DEFAULT_HTTP_TIMEOUT_MS)
+            .clamp(MIN_HTTP_TIMEOUT_MS, MAX_HTTP_TIMEOUT_MS),
+    )
+}
 
 /// Request specification for [`http_get`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +52,7 @@ pub struct HttpHostRequest {
     /// Optional request headers (`name -> value`).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// Optional total request timeout in milliseconds (clamped to `>= 100ms`).
+    /// Optional total request timeout in milliseconds (clamped to `100ms..=MAX_HTTP_TIMEOUT_MS`).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
@@ -121,7 +136,7 @@ pub async fn http_get(
 }
 
 fn http_get_blocking(req: HttpHostRequest) -> Result<HttpHostResponse, ServiceError> {
-    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(DEFAULT_HTTP_TIMEOUT_MS).max(100));
+    let timeout = clamped_http_timeout(req.timeout_ms);
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
@@ -206,6 +221,11 @@ pub async fn http_download_cached_with_limit(
     ttl_secs: u64,
     max_bytes: usize,
 ) -> Result<PathBuf, ServiceError> {
+    if cache_dir.as_os_str().is_empty() {
+        return Err(ServiceError::InvalidArgs(
+            "cache directory is empty".to_owned(),
+        ));
+    }
     let key = cache_key_for_url(url);
     let path = cache_dir.join(format!("{key}.cache"));
 
@@ -383,7 +403,29 @@ pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, Servi
     })
 }
 
-/// Spawns a detached child process with null stdio and returns its OS PID.
+static DETACHED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+/// Non-blockingly reaps any previously spawned detached child processes from
+/// [`process_spawn_detached`] that have already exited, returning the number of reaped children.
+pub fn reap_detached_children() -> usize {
+    let mut guard = DETACHED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = guard.len();
+    guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    before.saturating_sub(guard.len())
+}
+
+fn track_detached_child(child: Child) {
+    let mut guard = DETACHED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain_mut(|existing| matches!(existing.try_wait(), Ok(None)));
+    guard.push(child);
+}
+
+/// Spawns a detached child process with null stdio, tracks it in the non-blocking child reaper
+/// so short-lived processes never linger as zombies, and returns its OS PID.
 ///
 /// # Errors
 /// Returns [`ServiceError::Io`] if spawning fails.
@@ -402,7 +444,9 @@ pub fn process_spawn_detached(spec: &ProcessSpawnSpec) -> Result<u32, ServiceErr
         cmd.envs(&spec.env);
     }
     let child = cmd.spawn()?;
-    Ok(child.id())
+    let pid = child.id();
+    track_detached_child(child);
+    Ok(pid)
 }
 
 /// Copies `text` to the Wayland clipboard using `wl-copy` via stdin (never argv).
@@ -546,16 +590,25 @@ impl Drop for ManagedTcpConn {
 #[derive(Clone)]
 pub struct TcpSocketManager {
     rt: tokio::runtime::Handle,
+    max_sockets: usize,
     next_id: Arc<AtomicU64>,
     conns: Arc<Mutex<HashMap<String, ManagedTcpConn>>>,
 }
 
 impl TcpSocketManager {
-    /// Creates a new [`TcpSocketManager`] spawning background readers onto `rt`.
+    /// Creates a new [`TcpSocketManager`] spawning background readers onto `rt` with the default
+    /// [`MAX_OPEN_SOCKETS`] connection cap.
     #[must_use]
     pub fn new(rt: tokio::runtime::Handle) -> Self {
+        Self::with_max_sockets(rt, MAX_OPEN_SOCKETS)
+    }
+
+    /// Creates a new [`TcpSocketManager`] enforcing an explicit maximum open socket count.
+    #[must_use]
+    pub fn with_max_sockets(rt: tokio::runtime::Handle, max_sockets: usize) -> Self {
         Self {
             rt,
+            max_sockets,
             next_id: Arc::new(AtomicU64::new(1)),
             conns: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -565,15 +618,42 @@ impl TcpSocketManager {
     /// an opaque handle string.
     ///
     /// # Errors
-    /// Returns [`ServiceError::Io`] if connecting or configuring the socket fails.
+    /// Returns [`ServiceError::InvalidArgs`] if the open socket cap is reached, or
+    /// [`ServiceError::Io`] if connecting or configuring the socket fails.
     pub async fn connect(
         &self,
         host: &str,
         port: u16,
         nodelay: bool,
     ) -> Result<String, ServiceError> {
+        {
+            let guard = self
+                .conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= self.max_sockets {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "maximum open TCP sockets reached ({})",
+                    self.max_sockets
+                )));
+            }
+        }
+
         let stream = TcpStream::connect((host, port)).await?;
         stream.set_nodelay(nodelay)?;
+
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= self.max_sockets {
+            drop(stream);
+            return Err(ServiceError::InvalidArgs(format!(
+                "maximum open TCP sockets reached ({})",
+                self.max_sockets
+            )));
+        }
+
         let (mut reader, writer) = stream.into_split();
         let read_buf = StreamReadBuffer::new();
         let buf_clone = Arc::clone(&read_buf);
@@ -594,17 +674,14 @@ impl TcpSocketManager {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = format!("tcp-{id}");
-        self.conns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                handle.clone(),
-                ManagedTcpConn {
-                    writer: Arc::new(AsyncMutex::new(writer)),
-                    read_buf,
-                    reader_task,
-                },
-            );
+        guard.insert(
+            handle.clone(),
+            ManagedTcpConn {
+                writer: Arc::new(AsyncMutex::new(writer)),
+                read_buf,
+                reader_task,
+            },
+        );
         Ok(handle)
     }
 
@@ -691,16 +768,25 @@ impl Drop for ManagedUnixConn {
 #[derive(Clone)]
 pub struct UnixSocketManager {
     rt: tokio::runtime::Handle,
+    max_sockets: usize,
     next_id: Arc<AtomicU64>,
     conns: Arc<Mutex<HashMap<String, ManagedUnixConn>>>,
 }
 
 impl UnixSocketManager {
-    /// Creates a new [`UnixSocketManager`] spawning background readers onto `rt`.
+    /// Creates a new [`UnixSocketManager`] spawning background readers onto `rt` with the default
+    /// [`MAX_OPEN_SOCKETS`] connection cap.
     #[must_use]
     pub fn new(rt: tokio::runtime::Handle) -> Self {
+        Self::with_max_sockets(rt, MAX_OPEN_SOCKETS)
+    }
+
+    /// Creates a new [`UnixSocketManager`] enforcing an explicit maximum open socket count.
+    #[must_use]
+    pub fn with_max_sockets(rt: tokio::runtime::Handle, max_sockets: usize) -> Self {
         Self {
             rt,
+            max_sockets,
             next_id: Arc::new(AtomicU64::new(1)),
             conns: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -709,9 +795,36 @@ impl UnixSocketManager {
     /// Connects to a Unix stream socket at `path` and returns an opaque handle string.
     ///
     /// # Errors
-    /// Returns [`ServiceError::Io`] if connecting fails.
+    /// Returns [`ServiceError::InvalidArgs`] if the open socket cap is reached, or
+    /// [`ServiceError::Io`] if connecting fails.
     pub async fn connect(&self, path: &Path) -> Result<String, ServiceError> {
+        {
+            let guard = self
+                .conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= self.max_sockets {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "maximum open Unix sockets reached ({})",
+                    self.max_sockets
+                )));
+            }
+        }
+
         let stream = UnixStream::connect(path).await?;
+
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= self.max_sockets {
+            drop(stream);
+            return Err(ServiceError::InvalidArgs(format!(
+                "maximum open Unix sockets reached ({})",
+                self.max_sockets
+            )));
+        }
+
         let (mut reader, writer) = stream.into_split();
         let read_buf = StreamReadBuffer::new();
         let buf_clone = Arc::clone(&read_buf);
@@ -732,17 +845,14 @@ impl UnixSocketManager {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = format!("unix-{id}");
-        self.conns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                handle.clone(),
-                ManagedUnixConn {
-                    writer: Arc::new(AsyncMutex::new(writer)),
-                    read_buf,
-                    reader_task,
-                },
-            );
+        guard.insert(
+            handle.clone(),
+            ManagedUnixConn {
+                writer: Arc::new(AsyncMutex::new(writer)),
+                read_buf,
+                reader_task,
+            },
+        );
         Ok(handle)
     }
 
@@ -978,6 +1088,134 @@ mod tests {
             let err = http_download_cached_with_limit(&handle, dir.path(), &url, 60, 8).await;
             assert!(err.is_err());
 
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn http_timeout_is_clamped_to_bounded_range() {
+        assert_eq!(
+            clamped_http_timeout(None),
+            Duration::from_millis(DEFAULT_HTTP_TIMEOUT_MS)
+        );
+        assert_eq!(clamped_http_timeout(Some(0)), Duration::from_millis(100));
+        assert_eq!(clamped_http_timeout(Some(50)), Duration::from_millis(100));
+        assert_eq!(
+            clamped_http_timeout(Some(5_000)),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            clamped_http_timeout(Some(MAX_HTTP_TIMEOUT_MS)),
+            Duration::from_millis(MAX_HTTP_TIMEOUT_MS)
+        );
+        assert_eq!(
+            clamped_http_timeout(Some(u64::MAX)),
+            Duration::from_millis(MAX_HTTP_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn process_spawn_detached_tracks_and_reaps_short_lived_child() {
+        let pid = process_spawn_detached(&ProcessSpawnSpec {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+        })
+        .expect("spawn detached sh -c true");
+        assert!(pid > 0);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut reaped = 0usize;
+        while std::time::Instant::now() < deadline {
+            reaped += reap_detached_children();
+            if reaped >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            reaped >= 1,
+            "detached short-lived child should be reaped without lingering as zombie"
+        );
+    }
+
+    #[test]
+    fn tcp_socket_manager_enforces_max_open_sockets_and_recovers_after_close() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let mut accepted = Vec::new();
+                while let Ok((sock, _)) = listener.accept().await {
+                    accepted.push(sock);
+                }
+            });
+
+            let mgr = TcpSocketManager::with_max_sockets(tokio::runtime::Handle::current(), 2);
+            let h1 = mgr
+                .connect("127.0.0.1", addr.port(), true)
+                .await
+                .expect("connect 1");
+            let h2 = mgr
+                .connect("127.0.0.1", addr.port(), true)
+                .await
+                .expect("connect 2");
+            let err = mgr.connect("127.0.0.1", addr.port(), true).await;
+            assert!(err.is_err(), "3rd connection must be rejected at cap=2");
+
+            mgr.close(&h1).expect("close 1");
+            let h3 = mgr
+                .connect("127.0.0.1", addr.port(), true)
+                .await
+                .expect("connect 3 after close");
+            mgr.close(&h2).expect("close 2");
+            mgr.close(&h3).expect("close 3");
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn unix_socket_manager_enforces_max_open_sockets_and_recovers_after_close() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("cap.sock");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            let listener = UnixListener::bind(&sock_path).expect("bind unix");
+            let server = tokio::spawn(async move {
+                let mut accepted = Vec::new();
+                while let Ok((sock, _)) = listener.accept().await {
+                    accepted.push(sock);
+                }
+            });
+
+            let mgr = UnixSocketManager::with_max_sockets(tokio::runtime::Handle::current(), 2);
+            let h1 = mgr.connect(&sock_path).await.expect("connect 1");
+            let h2 = mgr.connect(&sock_path).await.expect("connect 2");
+            let err = mgr.connect(&sock_path).await;
+            assert!(
+                err.is_err(),
+                "3rd unix connection must be rejected at cap=2"
+            );
+
+            mgr.close(&h1).expect("close 1");
+            let h3 = mgr
+                .connect(&sock_path)
+                .await
+                .expect("connect 3 after close");
+            mgr.close(&h2).expect("close 2");
+            mgr.close(&h3).expect("close 3");
             server.abort();
         });
     }

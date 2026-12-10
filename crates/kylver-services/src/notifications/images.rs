@@ -397,6 +397,9 @@ fn fnv1a_128_hex(bytes: &[u8]) -> String {
 }
 
 fn snapshot_ephemeral_nonraster(cache_dir: &Path, src: &Path) -> Option<PathBuf> {
+    if cache_dir.as_os_str().is_empty() {
+        return None;
+    }
     let ext = src
         .extension()
         .and_then(|e| e.to_str())?
@@ -416,6 +419,9 @@ fn snapshot_ephemeral_nonraster(cache_dir: &Path, src: &Path) -> Option<PathBuf>
 }
 
 fn prune_ephemeral_cache(cache_dir: &Path, max_files: usize, keep: &Path) {
+    if cache_dir.as_os_str().is_empty() {
+        return;
+    }
     let Ok(rd) = fs::read_dir(cache_dir) else {
         return;
     };
@@ -583,5 +589,31 @@ impl NotificationImageResolver {
 impl Default for NotificationImageResolver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_cache_dir_never_writes_ephemeral_svg_to_cwd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svg_path = dir.path().join("ephemeral.svg");
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        fs::write(&svg_path, svg_bytes).expect("write svg");
+
+        let hash = fnv1a_128_hex(svg_bytes);
+        let cwd_candidate = PathBuf::from(format!("{hash}.svg"));
+        assert!(
+            !cwd_candidate.exists(),
+            "test precondition: hashed svg should not exist in CWD"
+        );
+
+        assert_eq!(snapshot_ephemeral_nonraster(Path::new(""), &svg_path), None);
+        assert!(
+            !cwd_candidate.exists(),
+            "empty cache_dir must not create files in CWD"
+        );
     }
 }

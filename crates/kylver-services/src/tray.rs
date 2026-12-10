@@ -420,6 +420,9 @@ fn is_nonempty_file(path: &Path) -> bool {
 }
 
 fn prune_tray_icon_cache(cache_dir: &Path, max_entries: usize, keep: &Path) {
+    if cache_dir.as_os_str().is_empty() {
+        return;
+    }
     let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
         return;
     };
@@ -485,6 +488,11 @@ pub fn cache_pixmap_png(
     height: i32,
     argb32: &[u8],
 ) -> Result<PathBuf, ServiceError> {
+    if cache_dir.as_os_str().is_empty() {
+        return Err(ServiceError::InvalidArgs(
+            "tray icon cache directory is empty".to_owned(),
+        ));
+    }
     if !has_complete_pixels(width, height, argb32.len()) {
         return Err(ServiceError::InvalidArgs(format!(
             "invalid SNI pixmap dimensions or length: {width}x{height} ({} bytes)",
@@ -1670,6 +1678,21 @@ mod tests {
             .to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn empty_cache_dir_rejects_pixmap_caching_without_touching_cwd() {
+        let argb: Vec<u8> = [255u8, 12, 34, 56].repeat(4);
+        let hash = fnv1a_128_pixmap_hash(2, 2, &argb);
+        let cwd_candidate = PathBuf::from(format!("{hash}.png"));
+        assert!(!cwd_candidate.exists());
+
+        let err = cache_pixmap_png(Path::new(""), 2, 2, &argb);
+        assert!(err.is_err(), "empty cache_dir must reject caching");
+        assert!(
+            !cwd_candidate.exists(),
+            "empty cache_dir must not write PNG into CWD"
+        );
     }
 
     #[test]

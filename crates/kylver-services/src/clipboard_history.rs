@@ -1132,8 +1132,13 @@ fn run_wl_copy(program: &str, mime: Option<&str>, bytes: &[u8]) -> Result<(), Se
         .spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes)?;
-        stdin.flush()?;
+        let write_result = stdin.write_all(bytes).and_then(|()| stdin.flush());
+        drop(stdin);
+        if let Err(err) = write_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err.into());
+        }
     }
 
     let status = child.wait()?;

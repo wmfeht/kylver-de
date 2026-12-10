@@ -11,7 +11,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -454,20 +454,33 @@ fn parse_jpeg_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+const MAX_JPEG_SEEK_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
 fn read_jpeg_dimensions_seek(file: &mut File) -> Option<(u32, u32)> {
     file.seek(SeekFrom::Start(2)).ok()?;
-    let mut byte = [0u8; 1];
+    let mut reader = BufReader::new(file);
+    let mut scanned: u64 = 2;
+
+    let read_byte = |reader: &mut BufReader<&mut File>, scanned: &mut u64| -> Option<u8> {
+        if *scanned >= MAX_JPEG_SEEK_SCAN_BYTES {
+            return None;
+        }
+        let mut b = [0u8; 1];
+        reader.read_exact(&mut b).ok()?;
+        *scanned += 1;
+        Some(b[0])
+    };
+
     for _ in 0..MAX_JPEG_SEGMENTS {
         loop {
-            file.read_exact(&mut byte).ok()?;
-            if byte[0] == 0xff {
+            if read_byte(&mut reader, &mut scanned)? == 0xff {
                 break;
             }
         }
         let marker = loop {
-            file.read_exact(&mut byte).ok()?;
-            if byte[0] != 0xff {
-                break byte[0];
+            let b = read_byte(&mut reader, &mut scanned)?;
+            if b != 0xff {
+                break b;
             }
         };
         if marker == 0xd9 || marker == 0xda {
@@ -476,24 +489,33 @@ fn read_jpeg_dimensions_seek(file: &mut File) -> Option<(u32, u32)> {
         if marker == 0x00 || marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
             continue;
         }
+        if scanned.checked_add(2)? > MAX_JPEG_SEEK_SCAN_BYTES {
+            return None;
+        }
         let mut len_bytes = [0u8; 2];
-        file.read_exact(&mut len_bytes).ok()?;
+        reader.read_exact(&mut len_bytes).ok()?;
+        scanned += 2;
         let seg_len = u64::from(u16::from_be_bytes(len_bytes));
         if seg_len < 2 {
             return None;
         }
         if is_jpeg_sof_marker(marker) {
-            if seg_len < 7 {
+            if seg_len < 7 || scanned.checked_add(5)? > MAX_JPEG_SEEK_SCAN_BYTES {
                 return None;
             }
             let mut sof = [0u8; 5];
-            file.read_exact(&mut sof).ok()?;
+            reader.read_exact(&mut sof).ok()?;
             let h = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
             let w = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
             return (w > 0 && h > 0).then_some((w, h));
         }
-        let skip = i64::try_from(seg_len - 2).ok()?;
-        file.seek(SeekFrom::Current(skip)).ok()?;
+        let payload_len = seg_len - 2;
+        scanned = scanned.checked_add(payload_len)?;
+        if scanned > MAX_JPEG_SEEK_SCAN_BYTES {
+            return None;
+        }
+        let skip = i64::try_from(payload_len).ok()?;
+        reader.seek_relative(skip).ok()?;
     }
     None
 }
@@ -630,6 +652,9 @@ impl ThumbnailManagerInner {
     }
 
     fn process_job(&self, job: &ThumbnailJob) -> Option<ThumbnailReady> {
+        if self.cache_dir.as_os_str().is_empty() {
+            return None;
+        }
         let target = thumbnail_path_for_hash(&self.cache_dir, &job.hash);
         let failed_marker = failed_marker_path(&target);
 
@@ -786,6 +811,9 @@ impl ThumbnailManager {
     /// Looks up a cached thumbnail on disk inside `cache_dir` for `source_path`.
     #[must_use]
     pub fn cached_path_for_in_dir(cache_dir: &Path, source_path: &Path) -> Option<PathBuf> {
+        if cache_dir.as_os_str().is_empty() {
+            return None;
+        }
         let sig = FileSignature::from_path(source_path)?;
         cached_path_for_sig(cache_dir, &sig)
     }
@@ -808,6 +836,9 @@ impl ThumbnailManager {
         I: IntoIterator<Item = PathBuf>,
         F: Fn(ThumbnailReady) + Send + Sync + 'static,
     {
+        if self.inner.cache_dir.as_os_str().is_empty() {
+            return;
+        }
         let video_max_px = max_px.clamp(MIN_THUMBNAIL_MAX_PX, MAX_THUMBNAIL_MAX_PX);
         let image_max_px = max_px.clamp(MIN_THUMBNAIL_MAX_PX, MAX_IMAGE_THUMBNAIL_PX);
         let on_ready: ReadyCallback = Arc::new(on_ready);
@@ -883,6 +914,9 @@ impl ThumbnailManager {
 }
 
 fn cached_path_for_sig(cache_dir: &Path, sig: &FileSignature) -> Option<PathBuf> {
+    if cache_dir.as_os_str().is_empty() {
+        return None;
+    }
     let direct_hash = sig.cache_hash();
     let direct_candidate = thumbnail_path_for_hash(cache_dir, &direct_hash);
     if is_failed_hash(cache_dir, &direct_hash, &direct_candidate) {
@@ -1210,5 +1244,77 @@ mod tests {
         assert!(bad_failed.is_file());
 
         mgr.shutdown();
+    }
+
+    #[test]
+    fn empty_cache_dir_noops_prefetch_and_lookup_without_touching_cwd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("sample.png");
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 20, 30, 255]));
+        img.save_with_format(&src, ImageFormat::Png)
+            .expect("save png");
+
+        let hash = thumbnail_cache_hash(&src).expect("hash");
+        let cwd_jpg = PathBuf::from(format!("{hash}.jpg"));
+        let cwd_failed = PathBuf::from(format!("{hash}.jpg.failed"));
+        assert!(!cwd_jpg.exists());
+        assert!(!cwd_failed.exists());
+
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let mgr = ThumbnailManager::with_generator(
+            PathBuf::new(),
+            Arc::new(move |_, _, _| {
+                called_clone.store(true, Ordering::SeqCst);
+                GenerationOutcome::Generated
+            }),
+        );
+
+        assert_eq!(mgr.cached_path_for(&src), None);
+        assert_eq!(
+            ThumbnailManager::cached_path_for_in_dir(Path::new(""), &src),
+            None
+        );
+        mgr.prefetch(vec![src], 128, |_| {});
+        thread::sleep(Duration::from_millis(50));
+
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "empty cache_dir must never run generator"
+        );
+        assert!(!cwd_jpg.exists());
+        assert!(!cwd_failed.exists());
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn jpeg_seek_scanner_bounds_large_malformed_file_and_reads_valid_late_sof() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Large malformed JPEG (> 64 KiB + past scan cap) returns None quickly without looping forever.
+        let malformed = dir.path().join("malformed.jpg");
+        let mut garbage = Vec::with_capacity(128 * 1024);
+        garbage.extend_from_slice(&[0xff, 0xd8]);
+        garbage.resize(128 * 1024, 0x00);
+        fs::write(&malformed, &garbage).expect("write malformed jpg");
+        assert_eq!(read_image_dimensions(&malformed), None);
+
+        // 2. Valid JPEG whose SOF0 sits past the 64 KiB initial buffer (via two APP1 segments).
+        let valid_late = dir.path().join("late_sof.jpg");
+        let mut late = vec![0xff, 0xd8];
+        // Two 40_000-byte APP1 (0xFFE1) segments => 80_004 bytes before SOF0.
+        for _ in 0..2 {
+            late.extend_from_slice(&[0xff, 0xe1]);
+            let seg_len: u16 = 40_000;
+            late.extend_from_slice(&seg_len.to_be_bytes());
+            late.resize(late.len() + usize::from(seg_len - 2), 0x11);
+        }
+        // SOF0 marker: length=11, precision=8, height=720, width=1280.
+        late.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        late.extend_from_slice(&720u16.to_be_bytes());
+        late.extend_from_slice(&1280u16.to_be_bytes());
+        late.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+        fs::write(&valid_late, &late).expect("write late_sof jpg");
+        assert_eq!(read_image_dimensions(&valid_late), Some((1280, 720)));
     }
 }
