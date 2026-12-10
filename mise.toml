@@ -1,0 +1,99 @@
+min_version = "2026.9.0"
+
+[tools]
+# Keep in lockstep with Cargo.toml (workspace.package.rust-version).
+rust = { version = "1.99.1", components = ["clippy", "rustfmt", "rust-analyzer"] }
+"aqua:EmbarkStudios/cargo-deny" = "0.20.2"
+"aqua:crate-ci/typos" = "1.50.1"
+
+[env]
+CARGO_TERM_COLOR = "always"
+RUST_LOG = "kylver=info,kylver_compositor=info,kylver_gpu=info,kylver_shell=info,kylver_shell_core=info,kylver_services=info"
+
+[tasks.fmt]
+description = "Check Rust formatting across the workspace"
+run = "cargo fmt --all --check"
+
+[tasks.compile]
+description = "Type-check all workspace targets and features"
+run = "cargo check --workspace --all-targets --all-features"
+
+[tasks.clippy]
+description = "Lint all workspace targets with Clippy"
+run = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
+
+[tasks.doc]
+description = "Build workspace rustdoc with warnings denied"
+run = "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features"
+
+# Headless test isolation: never touches the live desktop Wayland display, compositor sockets,
+# session D-Bus, or user XDG config/state directories.
+[tasks.test]
+description = "Run workspace tests headless and isolated from the desktop session"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+env -u DISPLAY -u WAYLAND_SOCKET -u XDG_RUNTIME_DIR -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
+  WAYLAND_DISPLAY=kylver-test-no-wayland \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-test-no-bus \
+  NO_AT_BRIDGE=1 \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+  RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$tmp" \
+  XDG_CONFIG_HOME="$tmp/config" \
+  XDG_DATA_HOME="$tmp/data" \
+  XDG_CACHE_HOME="$tmp/cache" \
+  XDG_STATE_HOME="$tmp/state" \
+  cargo test --workspace --all-targets --all-features "$@"
+'''
+
+[tasks.deny]
+description = "Check crate layering rules, licenses, advisories, and sources"
+run = "cargo deny --all-features --workspace check"
+
+[tasks.typos]
+description = "Check spelling across the repository"
+run = "typos"
+
+[tasks.luau-check]
+description = "Run luau-analyze strict type checks across bundled .luau layouts and extensions (when installed)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if ! command -v luau-analyze >/dev/null 2>&1; then
+  echo "luau-analyze not installed; skipping strict Luau static analysis"
+  exit 0
+fi
+if [[ -d extensions && -f types/kylver-shell.d.luau ]]; then
+  luau-analyze --defs=types/kylver-shell.d.luau extensions/
+fi
+if [[ -d layouts && -f types/kylver-layout.d.luau ]]; then
+  luau-analyze --defs=types/kylver-layout.d.luau layouts/
+fi
+'''
+
+[tasks.check]
+description = "Run all local pre-push quality checks"
+depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-check"]
+
+[tasks.build]
+description = "Build release binaries for kylver, kylver-shell, and kylverctl"
+run = "cargo build --workspace --release"
+
+[tasks.dev-compositor]
+description = "Run the kylver compositor binary"
+raw_args = true
+run = "cargo run -p kylver --"
+
+[tasks.dev-shell]
+description = "Run the kylver-shell daemon binary"
+raw_args = true
+run = "cargo run -p kylver-shell --"
+
+[tasks.ctl]
+description = "Run the kylverctl CLI"
+raw_args = true
+run = "cargo run -p kylverctl --"

@@ -84,16 +84,20 @@ See [docs/architecture/](docs/architecture/README.md) for detailed design docume
 
 ## Development
 
+Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
+
 ```bash
-# Type-check the workspace
-cargo check --workspace
+# Run all local pre-push checks (fmt, compile, clippy, doc, headless test, deny, typos, luau-check)
+mise run check
 
-# Run lints
-cargo clippy --workspace --all-targets
+# Individual checks
+mise run fmt
+mise run compile
+mise run clippy
+mise run test
+mise run deny
+mise run typos
 
-# Run tests
-cargo test --workspace
-
-# Check formatting
-cargo fmt --all -- --check
+# Build all release binaries (kylver, kylver-shell, kylverctl)
+mise run build
 ```
