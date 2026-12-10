@@ -499,6 +499,42 @@ fn control_ipc_drives_status_workspaces_layouts_windows_and_theme() {
     };
     assert_eq!(get_val2["active_layout"], "kylver.scroll");
 
+    let set_full_resp = send_request(
+        sock,
+        &ControlRequest::LayoutSet {
+            id: "kylver.dwindle".to_owned(),
+        },
+    )
+    .expect("layout set full id");
+    assert!(set_full_resp.is_ok());
+    let get_resp3 = send_request(sock, &ControlRequest::LayoutGet).expect("layout get 3");
+    let ControlResponse::Ok {
+        data: Some(get_val3),
+        ..
+    } = get_resp3
+    else {
+        panic!("expected layout get 3");
+    };
+    assert_eq!(get_val3["active_layout"], "kylver.dwindle");
+
+    let set_master_resp = send_request(
+        sock,
+        &ControlRequest::LayoutSet {
+            id: "master".to_owned(),
+        },
+    )
+    .expect("layout set short master");
+    assert!(set_master_resp.is_ok());
+    let get_resp4 = send_request(sock, &ControlRequest::LayoutGet).expect("layout get 4");
+    let ControlResponse::Ok {
+        data: Some(get_val4),
+        ..
+    } = get_resp4
+    else {
+        panic!("expected layout get 4");
+    };
+    assert_eq!(get_val4["active_layout"], "kylver.master");
+
     let bogus_layout = send_request(
         sock,
         &ControlRequest::LayoutSet {
@@ -507,6 +543,15 @@ fn control_ipc_drives_status_workspaces_layouts_windows_and_theme() {
     )
     .expect("bogus layout response");
     assert!(!bogus_layout.is_ok());
+    let get_resp5 = send_request(sock, &ControlRequest::LayoutGet).expect("layout get 5");
+    let ControlResponse::Ok {
+        data: Some(get_val5),
+        ..
+    } = get_resp5
+    else {
+        panic!("expected layout get 5");
+    };
+    assert_eq!(get_val5["active_layout"], "kylver.master");
 
     // Open a real Wayland client window and verify WindowList & WindowToggleFloat
     let stream = UnixStream::connect(harness.handle.socket_path()).expect("connect client");

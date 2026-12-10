@@ -403,7 +403,7 @@ fn run_loop(
         || -> anyhow::Result<(EventLoop<'static, LoopData>, LoopData, HeadlessReadyInfo)> {
             let event_loop: EventLoop<'static, LoopData> =
                 EventLoop::try_new().context("failed to create calloop event loop")?;
-            let display: Display<KylverState> =
+            let mut display: Display<KylverState> =
                 Display::new().context("failed to create Wayland display")?;
             let display_handle = display.handle();
 
@@ -456,6 +456,23 @@ fn run_loop(
                     },
                 )
                 .map_err(|err| anyhow::anyhow!("failed to register socket source: {err}"))?;
+
+            // Wake `calloop` immediately whenever any connected Wayland client sends requests
+            // instead of waiting for the 4 ms dispatch timeout. `dispatch_clients()` drains
+            // client readability right after `event_loop.dispatch(...)` returns, so `Mode::Level`
+            // does not busy-spin while clients are idle.
+            let wayland_poll_fd = display
+                .backend()
+                .poll_fd()
+                .try_clone_to_owned()
+                .context("failed to clone Wayland display poll fd")?;
+            event_loop
+                .handle()
+                .insert_source(
+                    Generic::new(wayland_poll_fd, Interest::READ, Mode::Level),
+                    |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
+                )
+                .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
 
             if let Some(ref srv) = ipc {
                 let poll_fd = srv.poll_fd()?;
