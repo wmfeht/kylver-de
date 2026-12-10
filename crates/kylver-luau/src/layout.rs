@@ -429,13 +429,19 @@ impl LuauLayoutPlugin {
 
     /// Drops any live or pending state associated with `workspace`.
     pub fn drop_workspace(&mut self, workspace: u32) {
-        if let Some(key) = self.workspace_states.remove(&workspace) {
+        let normalized = workspace.max(1);
+        if let Some(key) = self.workspace_states.remove(&normalized) {
             let _ = self.lua.remove_registry_value(key);
         }
-        self.pending_snapshots.remove(&workspace);
-        if self.cached_ctx.as_ref().is_some_and(|(cached_input, _)| {
-            cached_input.workspace == workspace || cached_input.workspace.max(1) == workspace
-        }) && let Some((_, old_key)) = self.cached_ctx.take()
+        self.pending_snapshots.remove(&normalized);
+        if workspace == 0 {
+            self.pending_snapshots.remove(&0);
+        }
+        if self
+            .cached_ctx
+            .as_ref()
+            .is_some_and(|(cached_input, _)| cached_input.workspace.max(1) == normalized)
+            && let Some((_, old_key)) = self.cached_ctx.take()
         {
             let _ = self.lua.remove_registry_value(old_key);
         }
@@ -803,11 +809,15 @@ impl LayoutEngine for LayoutPluginRegistry {
     }
 
     fn drop_workspace_state(&mut self, workspace: u32) {
+        let normalized = workspace.max(1);
         for plugin in self.loaded.values_mut() {
             plugin.drop_workspace(workspace);
         }
         for snaps in self.saved_snapshots.values_mut() {
-            snaps.remove(&workspace);
+            snaps.remove(&normalized);
+            if workspace == 0 {
+                snaps.remove(&0);
+            }
         }
     }
 }
@@ -2031,5 +2041,94 @@ return M
             assert_eq!(poses.len(), input.windows.len());
             assert!(bundled.cached_ctx.is_some());
         }
+    }
+
+    #[test]
+    fn drop_workspace_normalizes_zero_and_one_consistently() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().join("layouts");
+        let script = r#"
+local M = {}
+
+function M.init_workspace(ctx)
+    return { workspace = ctx.workspace, count = 0 }
+end
+
+function M.on_event(state, _event, _ctx)
+    state.count += 1
+    return state, { handled = true }
+end
+
+function M.compute(ctx, state)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = {
+            rect = { x = state.count, y = 0, width = 400, height = 300 },
+        }
+    end
+    return out
+end
+
+return M
+"#;
+        let mut plugin = write_inline_plugin(&root.join("norm"), "test.norm", "", script);
+
+        // 1. Live state + cached ctx for workspace 1, plus pending snapshots at keys 0 and 1.
+        let mut input_ws1 = base_input();
+        input_ws1.layout_id = "test.norm".to_owned();
+        input_ws1.workspace = 1;
+        plugin
+            .handle_event(1, &LayoutEvent::WorkspaceActivated, &input_ws1)
+            .expect("handle_event ws1");
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(0, serde_json::json!({ "workspace": 0, "count": 9 }));
+        snapshots.insert(1, serde_json::json!({ "workspace": 1, "count": 8 }));
+        snapshots.insert(2, serde_json::json!({ "workspace": 2, "count": 7 }));
+        plugin.import_workspace_snapshots(snapshots);
+        assert!(plugin.workspace_states.contains_key(&1));
+        assert!(plugin.cached_ctx.is_some());
+
+        // Dropping workspace 0 must normalize to 1 and evict live ws1 state, cached ws1 ctx,
+        // and both pending snapshots 0 and 1 while preserving workspace 2.
+        plugin.drop_workspace(0);
+        assert!(!plugin.workspace_states.contains_key(&1));
+        assert!(!plugin.pending_snapshots.contains_key(&0));
+        assert!(!plugin.pending_snapshots.contains_key(&1));
+        assert!(plugin.pending_snapshots.contains_key(&2));
+        assert!(plugin.cached_ctx.is_none());
+
+        // 2. Cached ctx built with unnormalized input.workspace == 0 is evicted by drop_workspace(1).
+        let mut input_ws0 = input_ws1.clone();
+        input_ws0.workspace = 0;
+        let poses = plugin.compute_poses(&input_ws0).expect("compute ws0");
+        assert_eq!(poses[&WindowId(1)].rect.x, 0.0);
+        assert!(plugin.workspace_states.contains_key(&1));
+        assert!(plugin.cached_ctx.is_some());
+
+        plugin.drop_workspace(1);
+        assert!(!plugin.workspace_states.contains_key(&1));
+        assert!(plugin.cached_ctx.is_none());
+
+        // 3. LayoutPluginRegistry::drop_workspace_state(0) also normalizes saved_snapshots.
+        let mut reg = LayoutPluginRegistry::discover(vec![root], Some("test.norm"));
+        let mut saved = BTreeMap::new();
+        saved.insert(0, serde_json::json!({ "count": 5 }));
+        saved.insert(1, serde_json::json!({ "count": 6 }));
+        saved.insert(2, serde_json::json!({ "count": 7 }));
+        reg.saved_snapshots.insert("test.norm".to_owned(), saved);
+
+        reg.on_event(1, &LayoutEvent::WorkspaceActivated, &input_ws1)
+            .expect("reg on_event");
+        reg.drop_workspace_state(0);
+
+        let reg_snaps = reg
+            .saved_snapshots
+            .get("test.norm")
+            .expect("saved_snapshots entry");
+        assert!(!reg_snaps.contains_key(&0));
+        assert!(!reg_snaps.contains_key(&1));
+        assert!(reg_snaps.contains_key(&2));
+        let reset_poses = reg.compute(&input_ws1).expect("reg compute after drop(0)");
+        assert_eq!(reset_poses[&WindowId(1)].rect.x, 0.0);
     }
 }
