@@ -1,7 +1,7 @@
 //! Kylver shell configuration (`~/.config/kylver/shell.toml`) with atomic persistence and safe
 //! defaults.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -258,6 +258,28 @@ pub fn kylver_config_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config/kylver"))
 }
 
+/// Resolves the per-user Kylver state directory (`$XDG_STATE_HOME/kylver` or
+/// `~/.local/state/kylver`).
+#[must_use]
+pub fn kylver_state_dir() -> Option<PathBuf> {
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(state_home).join("kylver"));
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".local/state/kylver"))
+}
+
+/// Resolves the per-user Kylver cache directory (`$XDG_CACHE_HOME/kylver` or
+/// `~/.cache/kylver`).
+#[must_use]
+pub fn kylver_cache_dir() -> Option<PathBuf> {
+    if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(cache_home).join("kylver"));
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".cache/kylver"))
+}
+
 /// Resolves the default `shell.toml` path (`$XDG_CONFIG_HOME/kylver/shell.toml` or
 /// `~/.config/kylver/shell.toml`).
 #[must_use]
@@ -270,12 +292,31 @@ pub fn default_shell_config_path() -> Option<PathBuf> {
 /// # Errors
 /// Returns [`ServiceError::Io`] if directory creation, file writing, syncing, or renaming fails.
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+    write_file_atomic_inner(path, bytes, false)
+}
+
+/// Writes `bytes` atomically to `path` with strict owner-only permissions (`0600` file, `0700`
+/// parent directory on Unix) so sensitive state such as clipboard history or notification records
+/// is never world-readable.
+///
+/// # Errors
+/// Returns [`ServiceError::Io`] if directory creation, file writing, syncing, or renaming fails.
+pub(crate) fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+    write_file_atomic_inner(path, bytes, true)
+}
+
+fn write_file_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<(), ServiceError> {
     static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let file_name = path
@@ -287,7 +328,14 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), Service
     let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -301,6 +349,11 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), Service
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(ServiceError::Io(err));
+    }
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }

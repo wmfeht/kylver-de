@@ -1,19 +1,35 @@
-//! Reactive Slice 1 background `tokio` + `notify` service bus and pure-Rust launcher providers
-//! for `kylver-shell`.
+//! Reactive background `tokio` + `notify` + `zbus` service bus, D-Bus desktop services, and
+//! pure-Rust launcher providers for `kylver-shell`.
 //!
 //! Coordinates live compositor state snapshots (pushed from `kylver_shell_v1.state_snapshot`),
 //! layered TOML themes (`kylver-tokens`), wall-clock ticks, `shell.toml` hot-reload, XDG icon
-//! lookup caching, and native launcher providers (`.desktop` apps, open windows,
-//! `recently-used.xbel`, `pins.toml`, built-in menu tree, and ranked search) without linking GPU,
-//! Smithay, Rune, Luau, or D-Bus crates.
+//! lookup caching, native launcher providers (`.desktop` apps, open windows,
+//! `recently-used.xbel`, `pins.toml`, built-in menu tree, and ranked search), and Slice 2 D-Bus &
+//! desktop services (SNI/DBusMenu tray, PipeWire/WirePlumber audio, NetworkManager, UPower +
+//! PowerProfilesDaemon, BlueZ, MPRIS2 media, `org.freedesktop.Notifications` daemon, Fcitx5,
+//! clipboard history, idle inhibition, IANA timezone/solar/lunar helpers, bounded HTTP/process
+//! I/O, and bounded image thumbnails) without linking GPU, Smithay, Rune, or Luau crates.
 
+pub mod bluetooth;
+pub mod clipboard_history;
 pub mod clock;
 pub mod compositor;
 pub mod config;
+pub mod fcitx5;
 pub mod fs_watch;
 pub mod icon_lookup;
+pub mod idle;
+pub mod io_host;
 pub mod launcher;
+pub mod media;
+pub mod network;
+pub mod notifications;
+pub mod pipewire;
+pub mod power;
 pub mod theme;
+pub mod thumbnails;
+pub mod tray;
+pub mod tz;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -25,6 +41,10 @@ use kylver_protocol::ipc::CompositorSnapshot;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use bluetooth::{BluetoothAdapter, BluetoothDevice, BluetoothService, BluetoothSnapshot};
+pub use clipboard_history::{
+    ClipboardEntry, ClipboardEntryType, ClipboardHistoryPaths, ClipboardHistoryService,
+};
 pub use clock::{
     ClockSnapshot, duration_until_next_minute, duration_until_next_minute_from,
     duration_until_next_second, duration_until_next_second_from,
@@ -33,8 +53,9 @@ pub use compositor::{KylverCompositorSnapshot, layout_icon_for};
 pub use config::{
     BarBackgroundMode, BarConfig, BarEdge, BarPosition, DEFAULT_MAX_RECENT, LauncherConfig,
     LauncherLayout, MAX_BAR_HEIGHT_SCALE, MAX_RECENT_LIMIT, MIN_BAR_HEIGHT_SCALE, ShellConfig,
-    default_shell_config_path, kylver_config_dir,
+    default_shell_config_path, kylver_cache_dir, kylver_config_dir, kylver_state_dir,
 };
+pub use fcitx5::{Fcitx5Group, Fcitx5InputMethod, Fcitx5Profile, Fcitx5Service, Fcitx5Snapshot};
 pub use fs_watch::{
     DEFAULT_DEBOUNCE, WatchGuard, WatchTarget, dir_watch_targets, file_watch_targets,
     spawn_debounced_watcher,
@@ -45,15 +66,47 @@ pub use icon_lookup::{
     detect_active_icon_themes_from, is_symbolic_icon, load_raster_icon, resolve_xdg_icon,
     resolve_xdg_icon_with_themes,
 };
+pub use idle::{
+    AppInhibitor, IdleAction, IdleMonitorConfig, IdleMonitorStatus, IdleNotificationKind,
+    IdleService, IdleSnapshot, IdleStateMachine,
+};
+pub use io_host::{
+    HttpHostRequest, HttpHostResponse, ProcessRunResult, ProcessRunSpec, ProcessSpawnSpec,
+    TcpSocketManager, UnixSocketManager,
+};
 pub use launcher::{
     AppBadge, BuiltInMenuRoute, DesktopApp, DisplayRow, LauncherActionKind, LauncherSnapshot,
     MenuItem, MenuKind, MenuTree, OpenWindowEntry, PinEntry, PinStore, PinTarget, PinnedChild,
     PowerActionKind, RecentFile, ResolvedRoute, RowSection,
 };
+pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
+pub use network::{
+    ConnectivityState, NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot,
+    NetworkStats, WifiAccessPoint,
+};
+pub use notifications::{
+    ActiveToast, IncomingNotification, InvokeTarget, NotificationAction, NotificationAnchor,
+    NotificationCloseReason, NotificationPaths, NotificationRecord, NotificationRule,
+    NotificationService, NotificationSnapshot, NotificationUrgency, NotificationsConfig,
+    NotifyOutcome,
+};
+pub use pipewire::{
+    AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireNode, PipeWireService,
+    PipeWireSnapshot,
+};
+pub use power::{
+    BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket,
+    PowerProfileSnapshot, PowerService, PowerSnapshot,
+};
 pub use theme::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SYSTEM_THEME_PATH, SemanticTokens, ThemeOverride,
     ThemeService, ThemeSnapshot, ThemeStore, bundled_preset_names, bundled_presets, preset_by_name,
     user_theme_path,
+};
+pub use thumbnails::{GenerationOutcome, ThumbnailManager, ThumbnailReady};
+pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};
+pub use tz::{
+    DaylightKind, DaylightTimes, LunarPhase, LunarPhaseName, SolarPosition, TimezoneInfo,
 };
 
 const RUNTIME_WORKER_THREADS: usize = 2;
@@ -99,6 +152,15 @@ pub enum ServiceError {
     /// Raster icon decoding error.
     #[error("image decode error: {0}")]
     Image(String),
+    /// D-Bus connection, proxy, or method call failure.
+    #[error("D-Bus error: {0}")]
+    Dbus(String),
+    /// HTTP request or download failure.
+    #[error("HTTP error: {0}")]
+    Http(String),
+    /// Invalid arguments passed to a service action or host helper.
+    #[error("invalid arguments: {0}")]
+    InvalidArgs(String),
 }
 
 /// Identifies a single reactive data domain inside [`ShellSnapshot`].
@@ -115,16 +177,46 @@ pub enum ServiceSlice {
     Config,
     /// Launcher apps, open windows, recent files, pins, and menu tree.
     Launcher,
+    /// SNI / DBusMenu system tray items.
+    Tray,
+    /// MPRIS2 media players and active playback state.
+    Media,
+    /// NetworkManager connectivity, devices, and Wi-Fi scan results.
+    Network,
+    /// UPower battery telemetry and PowerProfilesDaemon state.
+    Power,
+    /// PipeWire / WirePlumber audio devices, streams, and mic peak.
+    PipeWire,
+    /// Idle inhibitor / stay-awake status.
+    Idle,
+    /// Fcitx5 input method indicator state.
+    Fcitx5,
+    /// BlueZ Bluetooth adapters and devices.
+    Bluetooth,
+    /// Clipboard history entries.
+    Clipboard,
+    /// Desktop notifications, active toasts, history, and DND state.
+    Notifications,
 }
 
 impl ServiceSlice {
-    /// All Slice 1 reactive domains in canonical order.
-    pub const ALL: [Self; 5] = [
+    /// All reactive domains in canonical order.
+    pub const ALL: [Self; 15] = [
         Self::Compositor,
         Self::Theme,
         Self::Clock,
         Self::Config,
         Self::Launcher,
+        Self::Tray,
+        Self::Media,
+        Self::Network,
+        Self::Power,
+        Self::PipeWire,
+        Self::Idle,
+        Self::Fcitx5,
+        Self::Bluetooth,
+        Self::Clipboard,
+        Self::Notifications,
     ];
 }
 
@@ -141,6 +233,26 @@ pub struct SliceRevisions {
     pub config: u64,
     /// Revision counter for [`ServiceSlice::Launcher`].
     pub launcher: u64,
+    /// Revision counter for [`ServiceSlice::Tray`].
+    pub tray: u64,
+    /// Revision counter for [`ServiceSlice::Media`].
+    pub media: u64,
+    /// Revision counter for [`ServiceSlice::Network`].
+    pub network: u64,
+    /// Revision counter for [`ServiceSlice::Power`].
+    pub power: u64,
+    /// Revision counter for [`ServiceSlice::PipeWire`].
+    pub pipewire: u64,
+    /// Revision counter for [`ServiceSlice::Idle`].
+    pub idle: u64,
+    /// Revision counter for [`ServiceSlice::Fcitx5`].
+    pub fcitx5: u64,
+    /// Revision counter for [`ServiceSlice::Bluetooth`].
+    pub bluetooth: u64,
+    /// Revision counter for [`ServiceSlice::Clipboard`].
+    pub clipboard: u64,
+    /// Revision counter for [`ServiceSlice::Notifications`].
+    pub notifications: u64,
 }
 
 impl SliceRevisions {
@@ -153,6 +265,16 @@ impl SliceRevisions {
             clock: 1,
             config: 1,
             launcher: 1,
+            tray: 1,
+            media: 1,
+            network: 1,
+            power: 1,
+            pipewire: 1,
+            idle: 1,
+            fcitx5: 1,
+            bluetooth: 1,
+            clipboard: 1,
+            notifications: 1,
         }
     }
 
@@ -164,6 +286,16 @@ impl SliceRevisions {
             ServiceSlice::Clock => &mut self.clock,
             ServiceSlice::Config => &mut self.config,
             ServiceSlice::Launcher => &mut self.launcher,
+            ServiceSlice::Tray => &mut self.tray,
+            ServiceSlice::Media => &mut self.media,
+            ServiceSlice::Network => &mut self.network,
+            ServiceSlice::Power => &mut self.power,
+            ServiceSlice::PipeWire => &mut self.pipewire,
+            ServiceSlice::Idle => &mut self.idle,
+            ServiceSlice::Fcitx5 => &mut self.fcitx5,
+            ServiceSlice::Bluetooth => &mut self.bluetooth,
+            ServiceSlice::Clipboard => &mut self.clipboard,
+            ServiceSlice::Notifications => &mut self.notifications,
         };
         *slot = slot.saturating_add(1);
     }
@@ -177,6 +309,16 @@ impl SliceRevisions {
             ServiceSlice::Clock => self.clock,
             ServiceSlice::Config => self.config,
             ServiceSlice::Launcher => self.launcher,
+            ServiceSlice::Tray => self.tray,
+            ServiceSlice::Media => self.media,
+            ServiceSlice::Network => self.network,
+            ServiceSlice::Power => self.power,
+            ServiceSlice::PipeWire => self.pipewire,
+            ServiceSlice::Idle => self.idle,
+            ServiceSlice::Fcitx5 => self.fcitx5,
+            ServiceSlice::Bluetooth => self.bluetooth,
+            ServiceSlice::Clipboard => self.clipboard,
+            ServiceSlice::Notifications => self.notifications,
         }
     }
 
@@ -211,6 +353,26 @@ pub struct ShellSnapshot {
     pub config: ShellConfig,
     /// Launcher providers snapshot (apps, open windows, recent files, pins, menu tree).
     pub launcher: LauncherSnapshot,
+    /// SNI / DBusMenu system tray snapshot.
+    pub tray: TraySnapshot,
+    /// MPRIS2 media playback snapshot.
+    pub media: MediaSnapshot,
+    /// NetworkManager connectivity and Wi-Fi snapshot.
+    pub network: NetworkSnapshot,
+    /// UPower battery and PowerProfilesDaemon snapshot.
+    pub power: PowerSnapshot,
+    /// PipeWire / WirePlumber audio snapshot.
+    pub pipewire: PipeWireSnapshot,
+    /// Idle inhibitor / stay-awake snapshot.
+    pub idle: IdleSnapshot,
+    /// Fcitx5 input method indicator snapshot.
+    pub fcitx5: Fcitx5Snapshot,
+    /// BlueZ Bluetooth adapter and device snapshot.
+    pub bluetooth: BluetoothSnapshot,
+    /// Clipboard history entries (most recent first).
+    pub clipboard: Vec<ClipboardEntry>,
+    /// Desktop notification center, active toast deck, and DND snapshot.
+    pub notifications: NotificationSnapshot,
     /// Per-slice monotonic revision counters.
     pub slices: SliceRevisions,
     /// Global monotonically increasing snapshot revision.
@@ -237,11 +399,18 @@ pub struct ServicePaths {
     pub icon_dirs: Vec<PathBuf>,
     /// Optional pinned icon theme names (`None` auto-detects from XDG config).
     pub icon_themes: Option<Vec<String>>,
+    /// Optional Kylver state directory (`~/.local/state/kylver` in live mode).
+    pub state_dir: Option<PathBuf>,
+    /// Optional Kylver cache directory (`~/.cache/kylver` in live mode).
+    pub cache_dir: Option<PathBuf>,
+    /// Optional Fcitx5 profile path (`~/.config/fcitx5/profile` in live mode).
+    pub fcitx5_profile: Option<PathBuf>,
 }
 
 impl ServicePaths {
     /// Builds paths pointing at the live Linux desktop environment (`~/.config/kylver/*`,
-    /// `/usr/share/kylver/theme.toml`, standard XDG application/icon/recent locations).
+    /// `~/.local/state/kylver`, `~/.cache/kylver`, `/usr/share/kylver/theme.toml`, standard XDG
+    /// application/icon/recent locations).
     #[must_use]
     pub fn live() -> Self {
         Self {
@@ -253,6 +422,9 @@ impl ServicePaths {
             app_dirs: launcher::xdg_application_dirs(),
             icon_dirs: default_xdg_icon_dirs(),
             icon_themes: None,
+            state_dir: kylver_state_dir(),
+            cache_dir: kylver_cache_dir(),
+            fcitx5_profile: Some(fcitx5::default_profile_path()),
         }
     }
 
@@ -268,6 +440,9 @@ impl ServicePaths {
             app_dirs: vec![root.join("data/applications")],
             icon_dirs: vec![root.join("data/icons")],
             icon_themes: Some(Vec::new()),
+            state_dir: Some(root.join("state")),
+            cache_dir: Some(root.join("cache")),
+            fcitx5_profile: Some(root.join("config/fcitx5/profile")),
         }
     }
 
@@ -283,6 +458,9 @@ impl ServicePaths {
             app_dirs: Vec::new(),
             icon_dirs: Vec::new(),
             icon_themes: Some(Vec::new()),
+            state_dir: None,
+            cache_dir: None,
+            fcitx5_profile: None,
         }
     }
 }
@@ -355,8 +533,20 @@ struct ServiceHubInner {
     subscribers: Mutex<Vec<SubscriberEntry>>,
     theme: ThemeService,
     icon_cache: Arc<XdgIconCache>,
+    tray: TrayService,
+    media: MediaService,
+    network: NetworkService,
+    power: PowerService,
+    pipewire: PipeWireService,
+    bluetooth: BluetoothService,
+    notifications: NotificationService,
+    fcitx5: Fcitx5Service,
+    clipboard: ClipboardHistoryService,
+    idle: IdleService,
+    thumbnails: ThumbnailManager,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
+    session_running: Arc<AtomicBool>,
     runtime_handle: tokio::runtime::Handle,
     watchers: Mutex<Vec<WatchGuard>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -365,6 +555,13 @@ struct ServiceHubInner {
 impl ServiceHubInner {
     fn stop(&self) {
         self.running.store(false, Ordering::Release);
+        self.session_running.store(false, Ordering::Release);
+        self.bluetooth.stop();
+        self.idle.stop();
+        self.fcitx5.stop();
+        self.notifications.stop();
+        self.clipboard.stop_watchers();
+        self.thumbnails.shutdown();
         for task in self
             .tasks
             .lock()
@@ -476,6 +673,7 @@ impl ServiceHubInner {
     fn reload_theme(&self) -> ThemeSnapshot {
         let next = self.theme.reload();
         self.icon_cache.invalidate();
+        self.notifications.invalidate_icon_cache();
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next.clone();
             true
@@ -486,6 +684,7 @@ impl ServiceHubInner {
     fn apply_theme_toml(&self, toml_payload: &str) -> Result<ThemeSnapshot, ServiceError> {
         let next = self.theme.apply_toml(toml_payload)?;
         self.icon_cache.invalidate();
+        self.notifications.invalidate_icon_cache();
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next.clone();
             true
@@ -496,6 +695,7 @@ impl ServiceHubInner {
     fn apply_theme_preset(&self, preset_name: &str) -> Result<ThemeSnapshot, ServiceError> {
         let next = self.theme.apply_preset(preset_name)?;
         self.icon_cache.invalidate();
+        self.notifications.invalidate_icon_cache();
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next.clone();
             true
@@ -532,13 +732,21 @@ impl ServiceHubInner {
     }
 }
 
+impl Drop for ServiceHubInner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Thread-safe reactive service bus coordinating compositor snapshots, TOML themes, `shell.toml`
 /// hot-reload, wall-clock ticks, XDG icon caching, and launcher providers on a compact 2-thread
 /// background Tokio runtime.
 #[derive(Clone)]
 pub struct ServiceHub {
-    inner: Arc<ServiceHubInner>,
+    // Declared BEFORE `inner` so `OwnedRuntime::drop` runs while `inner` is still alive and can
+    // upgrade its `Weak<ServiceHubInner>` to stop background services before shutting down tokio.
     _runtime: Arc<OwnedRuntime>,
+    inner: Arc<ServiceHubInner>,
 }
 
 impl Default for ServiceHub {
@@ -598,12 +806,100 @@ impl ServiceHub {
             Some(&icon_cache),
         );
 
+        let tray = TrayService::with_icon_paths(
+            paths.icon_dirs.clone(),
+            paths
+                .cache_dir
+                .as_ref()
+                .map(|d| d.join("tray-icons"))
+                .unwrap_or_default(),
+        );
+        let media = MediaService::offline_with_cache_dir(
+            paths
+                .cache_dir
+                .as_ref()
+                .map(|d| d.join("mpris-art"))
+                .unwrap_or_default(),
+        );
+        let network = NetworkService::offline();
+        let power = paths
+            .state_dir
+            .as_ref()
+            .map(|d| PowerService::with_usage_path(d.join("battery/usage.json")))
+            .unwrap_or_else(PowerService::offline);
+        let pipewire = PipeWireService::offline();
+        let bluetooth = BluetoothService::offline();
+        let idle = paths
+            .state_dir
+            .as_ref()
+            .map(|d| IdleService::with_flag_path(d.join("indicators/stay-awake")))
+            .unwrap_or_else(IdleService::offline);
+        let fcitx5 = paths
+            .fcitx5_profile
+            .as_ref()
+            .map(|p| Fcitx5Service::with_profile_path(p.clone()))
+            .unwrap_or_else(Fcitx5Service::offline);
+        let clipboard = paths
+            .state_dir
+            .as_ref()
+            .map(|d| {
+                ClipboardHistoryService::offline(
+                    ClipboardHistoryPaths::from_root(d.clone()),
+                    clipboard_history::DEFAULT_MAX_ENTRIES,
+                )
+            })
+            .unwrap_or_else(|| {
+                ClipboardHistoryService::in_memory(clipboard_history::DEFAULT_MAX_ENTRIES)
+            });
+        let notifications = if let Some(state_dir) = paths.state_dir.as_deref() {
+            let image_cache = paths
+                .cache_dir
+                .as_ref()
+                .map(|c| c.join("notification-icons"))
+                .unwrap_or_else(|| state_dir.join("ephemeral-images"));
+            let resolver = notifications::images::NotificationImageResolver::with_roots_and_cache(
+                paths.icon_dirs.clone(),
+                paths.icon_themes.clone(),
+                image_cache,
+            );
+            let sound = if paths.icon_themes.is_none() {
+                notifications::sound::SoundPlayer::system()
+            } else {
+                notifications::sound::SoundPlayer::disabled()
+            };
+            NotificationService::offline_with_deps(
+                NotificationsConfig::default(),
+                NotificationPaths::from_dir(state_dir),
+                resolver,
+                sound,
+            )
+        } else {
+            NotificationService::in_memory(NotificationsConfig::default())
+        };
+        let thumbnails = ThumbnailManager::new(
+            paths
+                .cache_dir
+                .as_ref()
+                .map(|d| d.join("thumbnails"))
+                .unwrap_or_default(),
+        );
+
         let initial = ShellSnapshot {
             compositor,
             clock: ClockSnapshot::now(),
             theme: theme.snapshot(),
             config,
             launcher,
+            tray: tray.snapshot(),
+            media: media.snapshot(),
+            network: network.snapshot(),
+            power: power.snapshot(),
+            pipewire: pipewire.snapshot(),
+            idle: idle.snapshot(),
+            fcitx5: fcitx5.snapshot(),
+            bluetooth: bluetooth.snapshot(),
+            clipboard: clipboard.list(),
+            notifications: notifications.snapshot(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -613,16 +909,64 @@ impl ServiceHub {
             subscribers: Mutex::new(Vec::new()),
             theme,
             icon_cache,
+            tray,
+            media,
+            network,
+            power,
+            pipewire,
+            bluetooth,
+            notifications,
+            fcitx5,
+            clipboard,
+            idle,
+            thumbnails,
             paths,
             running: Arc::new(AtomicBool::new(false)),
+            session_running: Arc::new(AtomicBool::new(false)),
             runtime_handle: handle,
             watchers: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
         });
+
+        // Wire direct in-process mutations on clipboard & notification services into
+        // ShellSnapshot using Weak references so ServiceHubInner can still drop cleanly.
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.clipboard.subscribe(move |entries| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = entries.to_vec();
+                    hub_inner.mutate_slice(ServiceSlice::Clipboard, |snap| {
+                        if snap.clipboard != next {
+                            snap.clipboard = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.notifications.subscribe(move |notif_snap| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = notif_snap.clone();
+                    hub_inner.mutate_slice(ServiceSlice::Notifications, |snap| {
+                        if snap.notifications != next {
+                            snap.notifications = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+
         owned_rt.attach(&inner);
         Self {
-            inner,
             _runtime: Arc::new(owned_rt),
+            inner,
         }
     }
 
@@ -663,6 +1007,72 @@ impl ServiceHub {
         Arc::clone(&self.inner.icon_cache)
     }
 
+    /// Returns the SNI / DBusMenu system tray service handle.
+    #[must_use]
+    pub fn tray(&self) -> &TrayService {
+        &self.inner.tray
+    }
+
+    /// Returns the MPRIS2 media player service handle.
+    #[must_use]
+    pub fn media(&self) -> &MediaService {
+        &self.inner.media
+    }
+
+    /// Returns the NetworkManager D-Bus service handle.
+    #[must_use]
+    pub fn network(&self) -> &NetworkService {
+        &self.inner.network
+    }
+
+    /// Returns the UPower + PowerProfilesDaemon service handle.
+    #[must_use]
+    pub fn power(&self) -> &PowerService {
+        &self.inner.power
+    }
+
+    /// Returns the PipeWire / WirePlumber audio service handle.
+    #[must_use]
+    pub fn pipewire(&self) -> &PipeWireService {
+        &self.inner.pipewire
+    }
+
+    /// Returns the BlueZ Bluetooth service handle.
+    #[must_use]
+    pub fn bluetooth(&self) -> &BluetoothService {
+        &self.inner.bluetooth
+    }
+
+    /// Returns the `org.freedesktop.Notifications` service handle.
+    #[must_use]
+    pub fn notifications(&self) -> &NotificationService {
+        &self.inner.notifications
+    }
+
+    /// Returns the Fcitx5 input method indicator service handle.
+    #[must_use]
+    pub fn fcitx5(&self) -> &Fcitx5Service {
+        &self.inner.fcitx5
+    }
+
+    /// Returns the clipboard history store service handle.
+    #[must_use]
+    pub fn clipboard(&self) -> &ClipboardHistoryService {
+        &self.inner.clipboard
+    }
+
+    /// Returns the idle / stay-awake inhibitor service handle.
+    #[must_use]
+    pub fn idle(&self) -> &IdleService {
+        &self.inner.idle
+    }
+
+    /// Returns the bounded async image thumbnail manager handle.
+    #[must_use]
+    pub fn thumbnails(&self) -> &ThumbnailManager {
+        &self.inner.thumbnails
+    }
+
     /// Registers a reactive listener invoked whenever any [`ServiceSlice`] updates.
     pub fn subscribe(&self, listener: impl Fn(&ShellSnapshot) + Send + Sync + 'static) {
         self.inner
@@ -698,6 +1108,10 @@ impl ServiceHub {
     /// at most once).
     pub fn update_compositor_snapshot(&self, snapshot: CompositorSnapshot) {
         let next = KylverCompositorSnapshot::from_protocol(snapshot);
+        let fullscreen_active = next.open_windows().iter().any(|w| w.fullscreen);
+        self.inner
+            .notifications
+            .set_fullscreen_active(fullscreen_active);
         self.inner.mutate_slices(|snap| {
             if snap.compositor == next {
                 return Vec::new();
@@ -935,7 +1349,229 @@ impl ServiceHub {
         }
     }
 
-    /// Stops all active background watchers and tasks cleanly without blocking.
+    /// Starts live Slice 2 desktop session services on the shared background Tokio runtime:
+    /// - SNI / DBusMenu tray (`ServiceSlice::Tray`)
+    /// - MPRIS2 media players (`ServiceSlice::Media`)
+    /// - NetworkManager (`ServiceSlice::Network`)
+    /// - UPower + PowerProfilesDaemon (`ServiceSlice::Power`)
+    /// - PipeWire / WirePlumber audio (`ServiceSlice::PipeWire`, feeding active audio playback
+    ///   apps into [`MediaService::set_active_audio_apps`])
+    /// - BlueZ Bluetooth (`ServiceSlice::Bluetooth`)
+    /// - `org.freedesktop.Notifications` daemon (`ServiceSlice::Notifications`)
+    /// - Fcitx5 input method indicator (`ServiceSlice::Fcitx5`)
+    /// - Idle / stay-awake watcher + `org.freedesktop.ScreenSaver` (`ServiceSlice::Idle`)
+    /// - Wayland clipboard history watchers (`ServiceSlice::Clipboard`)
+    ///
+    /// Never blocks the caller and degrades gracefully when D-Bus, PipeWire, or Wayland services
+    /// are unavailable. Safe to call more than once; subsequent calls are no-ops until
+    /// [`Self::stop`] is called.
+    pub fn start_session_services(&self) {
+        if self.inner.session_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let rt = self.inner.runtime_handle.clone();
+        let running = Arc::clone(&self.inner.session_running);
+
+        // 1. System tray (SNI / DBusMenu).
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let task = self
+                .inner
+                .tray
+                .start(&rt, Arc::clone(&running), move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.mutate_slice(ServiceSlice::Tray, |snap| {
+                            if snap.tray != next {
+                                snap.tray = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                });
+            self.record_task(task);
+        }
+
+        // 2. MPRIS2 media players.
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let task = self
+                .inner
+                .media
+                .start(&rt, Arc::clone(&running), move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.mutate_slice(ServiceSlice::Media, |snap| {
+                            if snap.media != next {
+                                snap.media = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                });
+            self.record_task(task);
+        }
+
+        // 3. NetworkManager.
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let task = self
+                .inner
+                .network
+                .start(&rt, Arc::clone(&running), move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.mutate_slice(ServiceSlice::Network, |snap| {
+                            if snap.network != next {
+                                snap.network = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                });
+            self.record_task(task);
+        }
+
+        // 4. UPower + PowerProfilesDaemon.
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let task = self
+                .inner
+                .power
+                .start(&rt, Arc::clone(&running), move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.mutate_slice(ServiceSlice::Power, |snap| {
+                            if snap.power != next {
+                                snap.power = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                });
+            self.record_task(task);
+        }
+
+        // 5. PipeWire / WirePlumber audio (also synchronizes active playback apps to MPRIS2).
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let task = self
+                .inner
+                .pipewire
+                .start(&rt, Arc::clone(&running), move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        let active_apps: Vec<String> = next
+                            .playback_streams()
+                            .into_iter()
+                            .filter(|s| s.state.eq_ignore_ascii_case("running") && !s.muted)
+                            .filter_map(|s| {
+                                s.app_name
+                                    .as_deref()
+                                    .filter(|n| !n.trim().is_empty())
+                                    .or_else(|| {
+                                        (!s.name.trim().is_empty()).then_some(s.name.as_str())
+                                    })
+                                    .map(str::to_owned)
+                            })
+                            .collect();
+                        let updated_media = inner.media.set_active_audio_apps(active_apps);
+                        inner.mutate_slices(|snap| {
+                            let mut changed = Vec::new();
+                            if snap.pipewire != next {
+                                snap.pipewire = next;
+                                changed.push(ServiceSlice::PipeWire);
+                            }
+                            if let Some(media_snap) = updated_media
+                                && snap.media != media_snap
+                            {
+                                snap.media = media_snap;
+                                changed.push(ServiceSlice::Media);
+                            }
+                            changed
+                        });
+                    }
+                });
+            self.record_task(task);
+        }
+
+        // 6. BlueZ Bluetooth.
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let task = self
+                .inner
+                .bluetooth
+                .start(&rt, Arc::clone(&running), move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.mutate_slice(ServiceSlice::Bluetooth, |snap| {
+                            if snap.bluetooth != next {
+                                snap.bluetooth = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                });
+            self.record_task(task);
+        }
+
+        // 7. Idle / stay-awake + ScreenSaver inhibition.
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let task = self
+                .inner
+                .idle
+                .start(&rt, Arc::clone(&running), true, move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.mutate_slice(ServiceSlice::Idle, |snap| {
+                            if snap.idle != next {
+                                snap.idle = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                });
+            self.record_task(task);
+        }
+
+        // 8. Fcitx5 input method indicator.
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let task = self
+                .inner
+                .fcitx5
+                .start(&rt, Arc::clone(&running), true, move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.mutate_slice(ServiceSlice::Fcitx5, |snap| {
+                            if snap.fcitx5 != next {
+                                snap.fcitx5 = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                });
+            self.record_task(task);
+        }
+
+        // 9. org.freedesktop.Notifications daemon (snapshot updates flow via subscribe()).
+        for task in self.inner.notifications.start(&rt, Arc::clone(&running)) {
+            self.record_task(task);
+        }
+
+        // 10. Clipboard history watchers (snapshot updates flow via subscribe()).
+        self.inner.clipboard.start_watchers();
+    }
+
+    /// Stops all active background watchers, session services, and tasks cleanly without blocking.
     pub fn stop(&self) {
         self.inner.stop();
     }
@@ -1174,5 +1810,174 @@ mod tests {
         assert_eq!(hub.reload_config(), next_cfg);
 
         hub.stop();
+    }
+
+    #[test]
+    fn slice_revisions_covers_all_slice2_domains() {
+        assert_eq!(ServiceSlice::ALL.len(), 15);
+        let initial = SliceRevisions::initial();
+        for slice in ServiceSlice::ALL {
+            assert_eq!(initial.get(slice), 1);
+        }
+        let mut next = initial;
+        for slice in [
+            ServiceSlice::Tray,
+            ServiceSlice::Media,
+            ServiceSlice::Network,
+            ServiceSlice::Power,
+            ServiceSlice::PipeWire,
+            ServiceSlice::Idle,
+            ServiceSlice::Fcitx5,
+            ServiceSlice::Bluetooth,
+            ServiceSlice::Clipboard,
+            ServiceSlice::Notifications,
+        ] {
+            next.bump(slice);
+            assert_eq!(next.get(slice), 2);
+        }
+        assert_eq!(next.changed_slices(&initial).len(), 10);
+        assert!(!next.any_changed(
+            &initial,
+            &[
+                ServiceSlice::Compositor,
+                ServiceSlice::Theme,
+                ServiceSlice::Clock,
+                ServiceSlice::Config,
+                ServiceSlice::Launcher,
+            ]
+        ));
+    }
+
+    #[test]
+    fn service_hub_offline_isolates_slice2_services_and_fires_selective_wakeups() {
+        let hub = ServiceHub::offline();
+        let snap = hub.snapshot();
+        assert!(snap.tray.items.is_empty());
+        assert!(snap.media.players.is_empty());
+        assert!(!snap.network.available);
+        assert!(!snap.power.available);
+        assert!(!snap.pipewire.available);
+        assert!(!snap.idle.stay_awake);
+        assert!(!snap.fcitx5.available);
+        assert!(!snap.bluetooth.available);
+        assert!(snap.clipboard.is_empty());
+        assert!(snap.notifications.active_toasts.is_empty());
+
+        // Accessors return valid offline service handles.
+        assert!(hub.tray().snapshot().items.is_empty());
+        assert!(hub.media().snapshot().players.is_empty());
+        assert!(!hub.network().snapshot().available);
+        assert!(!hub.power().snapshot().available);
+        assert!(!hub.pipewire().snapshot().available);
+        assert!(!hub.bluetooth().snapshot().available);
+        assert!(!hub.fcitx5().snapshot().available);
+        assert!(!hub.idle().snapshot().stay_awake);
+        assert_eq!(hub.thumbnails().cache_dir(), Path::new(""));
+
+        let notif_hits = Arc::new(AtomicUsize::new(0));
+        let clip_hits = Arc::new(AtomicUsize::new(0));
+        let comp_hits = Arc::new(AtomicUsize::new(0));
+
+        let n_cb = Arc::clone(&notif_hits);
+        hub.subscribe_slices(&[ServiceSlice::Notifications], move |_| {
+            n_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        let c_cb = Arc::clone(&clip_hits);
+        hub.subscribe_slices(&[ServiceSlice::Clipboard], move |_| {
+            c_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        let comp_cb = Arc::clone(&comp_hits);
+        hub.subscribe_slices(&[ServiceSlice::Compositor], move |_| {
+            comp_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        // Ingesting a notification updates ShellSnapshot::notifications and wakes ONLY
+        // Notifications subscribers.
+        let outcome = hub.notifications().ingest(IncomingNotification {
+            app_name: "KylverTest".to_owned(),
+            summary: "Build finished".to_owned(),
+            body: "All targets green".to_owned(),
+            ..IncomingNotification::default()
+        });
+        assert!(outcome.id > 0);
+        assert_eq!(notif_hits.load(Ordering::Acquire), 1);
+        assert_eq!(clip_hits.load(Ordering::Acquire), 0);
+        assert_eq!(comp_hits.load(Ordering::Acquire), 0);
+        assert_eq!(hub.snapshot().notifications.active_toasts.len(), 1);
+        assert_eq!(
+            hub.snapshot().notifications.active_toasts[0].record.summary,
+            "Build finished"
+        );
+
+        // Toggling DND updates ShellSnapshot::notifications again.
+        assert!(hub.notifications().set_dnd(true));
+        assert!(hub.snapshot().notifications.dnd);
+        assert_eq!(notif_hits.load(Ordering::Acquire), 2);
+
+        // Recording a clipboard text entry wakes ONLY Clipboard subscribers.
+        let entry = hub
+            .clipboard()
+            .record_text("hello kylver", &["text/plain"])
+            .expect("record clipboard text");
+        assert!(entry.is_some());
+        assert_eq!(clip_hits.load(Ordering::Acquire), 1);
+        assert_eq!(notif_hits.load(Ordering::Acquire), 2);
+        assert_eq!(comp_hits.load(Ordering::Acquire), 0);
+        assert_eq!(hub.snapshot().clipboard.len(), 1);
+        assert_eq!(
+            hub.snapshot().clipboard[0].text.as_deref(),
+            Some("hello kylver")
+        );
+    }
+
+    #[test]
+    fn service_hub_in_dir_isolates_slice2_persistence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = ServiceHub::with_paths(ServicePaths::in_dir(dir.path()));
+
+        let entry = hub
+            .clipboard()
+            .record_text("persisted snippet", &["text/plain"])
+            .expect("record persisted snippet");
+        assert!(entry.is_some());
+        assert!(dir.path().join("state/clipboard-history.json").is_file());
+
+        let _ = hub.notifications().set_dnd(true);
+        hub.notifications()
+            .flush_persistence()
+            .expect("flush notifications");
+        assert!(dir.path().join("state/notifications-state.json").is_file());
+
+        hub.stop();
+    }
+
+    #[test]
+    fn service_hub_drop_flushes_dirty_notification_persistence_without_explicit_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let hub = ServiceHub::with_paths(ServicePaths::in_dir(dir.path()));
+            assert!(hub.notifications().set_dnd(true));
+            let outcome = hub.notifications().ingest(IncomingNotification {
+                app_name: "DropTest".to_owned(),
+                summary: "Flush on drop".to_owned(),
+                body: "Should persist automatically".to_owned(),
+                ..IncomingNotification::default()
+            });
+            assert!(outcome.id > 0);
+            // Intentionally drop `hub` without calling `hub.stop()` or `flush_persistence()`.
+        }
+
+        let state_path = dir.path().join("state/notifications-state.json");
+        let history_path = dir.path().join("state/notifications-history.json");
+        assert!(
+            state_path.is_file(),
+            "dropping ServiceHub must flush dirty notifications-state.json"
+        );
+        assert!(
+            history_path.is_file(),
+            "dropping ServiceHub must flush dirty notifications-history.json"
+        );
+        let state_raw = fs::read_to_string(&state_path).expect("read state json");
+        assert!(state_raw.contains("\"dnd\": true"));
     }
 }
