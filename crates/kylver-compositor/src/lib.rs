@@ -40,6 +40,8 @@ pub struct CompositorConfig {
     pub ready_file: Option<PathBuf>,
     /// Optional explicit directory searched for `.luau` layout plugins.
     pub layouts_dir: Option<PathBuf>,
+    /// Optional explicit directory searched for `.luau` workflow/keybind plugins.
+    pub workflows_dir: Option<PathBuf>,
     /// Active layout plugin ID (defaults to `"kylver.master"`).
     pub active_layout: Option<String>,
 }
@@ -53,6 +55,7 @@ impl Default for CompositorConfig {
             spawn_command: Vec::new(),
             ready_file: None,
             layouts_dir: None,
+            workflows_dir: None,
             active_layout: None,
         }
     }

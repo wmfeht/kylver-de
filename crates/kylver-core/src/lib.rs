@@ -533,6 +533,80 @@ impl CompositorState {
     }
 }
 
+/// Logical modifier set for compositor keybind chords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct KeyModifiers {
+    /// Primary compositor modifier (`Alt` in nested dev mode, or `Super`/`Logo`).
+    pub mod_key: bool,
+    /// Shift modifier.
+    pub shift: bool,
+    /// Control modifier.
+    pub ctrl: bool,
+}
+
+/// Normalized keyboard shortcut chord (e.g. `Mod+W`, `Mod+Return`, `Mod+Shift+H`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyChord {
+    /// Required modifiers.
+    pub modifiers: KeyModifiers,
+    /// Canonical lowercase key name (e.g. `"w"`, `"return"`, `"left"`, `"tab"`).
+    pub key: String,
+}
+
+impl KeyChord {
+    /// Creates a new normalized key chord.
+    #[must_use]
+    pub fn new(modifiers: KeyModifiers, key: impl Into<String>) -> Self {
+        Self {
+            modifiers,
+            key: canonicalize_key_name(&key.into()),
+        }
+    }
+
+    /// Parses a human-readable chord string such as `"Mod+W"`, `"Mod+Enter"`, or `"Mod+Shift+Left"`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the chord string is empty, has an unknown modifier, or
+    /// omits a key name.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut modifiers = KeyModifiers::default();
+        let mut key: Option<String> = None;
+
+        for raw_part in spec.split('+') {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                return Err(format!("empty token in key chord `{spec}`"));
+            }
+            match part.to_ascii_lowercase().as_str() {
+                "mod" | "super" | "alt" | "meta" => modifiers.mod_key = true,
+                "shift" => modifiers.shift = true,
+                "ctrl" | "control" => modifiers.ctrl = true,
+                other => {
+                    if key.is_some() {
+                        return Err(format!("multiple keys specified in chord `{spec}`"));
+                    }
+                    key = Some(canonicalize_key_name(other));
+                }
+            }
+        }
+
+        let Some(key) = key else {
+            return Err(format!("missing key name in chord `{spec}`"));
+        };
+        Ok(Self { modifiers, key })
+    }
+}
+
+fn canonicalize_key_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "enter" | "return" => "return".to_owned(),
+        "esc" | "escape" => "escape".to_owned(),
+        "space" | "spacebar" => "space".to_owned(),
+        "iso_left_tab" | "tab" => "tab".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// Input actions processed by the pure compositor reducer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -562,6 +636,10 @@ pub enum Action {
     },
     /// Cycle focus to the next managed window.
     FocusNext,
+    /// Cycle focus to the previous managed window.
+    FocusPrev,
+    /// Promote the focused tiled window into the master slot (or swap with the first stack window).
+    SwapMaster,
     /// Request graceful close of the currently focused window.
     CloseFocused,
     /// Toggle a window between tiled and floating placement.
@@ -569,6 +647,29 @@ pub enum Action {
         /// Target window ID.
         id: WindowId,
     },
+    /// Toggle floating/tiled placement on whichever window is currently focused.
+    ToggleFocusedFloating,
+    /// Incrementally resize the focused window (or its tiled master/stack dividers) by logical pixels.
+    ResizeFocused {
+        /// Horizontal delta in logical pixels (positive widens master/floating width).
+        dx: f32,
+        /// Vertical delta in logical pixels (positive moves stack divider down / grows floating height).
+        dy: f32,
+    },
+    /// Adjust the master column ratio directly by `delta` (e.g. `0.05` or `-0.05`).
+    ResizeMaster {
+        /// Signed ratio delta added to `master_ratio`.
+        delta: f32,
+    },
+    /// Spawn a process inside the compositor's Wayland session.
+    Spawn {
+        /// Program executable name or path.
+        program: String,
+        /// Command-line arguments.
+        args: Vec<String>,
+    },
+    /// Request clean compositor shutdown.
+    Quit,
     /// Begin an interactive reposition grab (`Mod+LeftClick-drag`).
     BeginMove {
         /// Grabbed window ID.
@@ -616,6 +717,15 @@ pub enum Effect {
         /// Target window ID.
         id: WindowId,
     },
+    /// Spawn a child process inside the compositor's Wayland session.
+    SpawnProcess {
+        /// Program executable name or path.
+        program: String,
+        /// Command-line arguments.
+        args: Vec<String>,
+    },
+    /// Terminate the compositor event loop cleanly.
+    QuitCompositor,
 }
 
 /// Pure Elm-style reducer using the built-in [`MasterFallbackLayout`].
@@ -696,27 +806,72 @@ pub fn reduce_with_layout(
                 state.focused = Some(state.order[next_idx]);
             }
         }
+        Action::FocusPrev => {
+            if !state.order.is_empty() {
+                let len = state.order.len();
+                let prev_idx = state
+                    .focused
+                    .and_then(|cur| state.order.iter().position(|id| *id == cur))
+                    .map_or(0, |idx| (idx + len - 1) % len);
+                state.focused = Some(state.order[prev_idx]);
+            }
+        }
+        Action::SwapMaster => {
+            let tiled: Vec<WindowId> = state
+                .layout_input()
+                .windows
+                .into_iter()
+                .map(|w| w.id)
+                .collect();
+            if tiled.len() >= 2
+                && let Some(focused) = state.focused
+            {
+                if focused == tiled[0] {
+                    swap_window_order(&mut state.order, tiled[0], tiled[1]);
+                } else if tiled.contains(&focused) {
+                    swap_window_order(&mut state.order, tiled[0], focused);
+                }
+                layout_dirty = true;
+            }
+        }
         Action::CloseFocused => {
             if let Some(id) = state.focused {
                 effects.push(Effect::CloseWindow { id });
             }
         }
         Action::ToggleFloating { id } => {
-            if let Some(win) = state.windows.get_mut(&id) {
-                win.floating = !win.floating;
-                if win.floating {
-                    let cur = win.desired_pose.rect;
-                    let rect = win.floating_rect.unwrap_or_else(|| {
-                        let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
-                        let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
-                        let x = cur.x + (cur.width - w) * 0.5;
-                        let y = cur.y + (cur.height - h) * 0.5;
-                        Rect::new(x, y, w, h)
-                    });
-                    win.floating_rect = Some(rect);
-                }
+            toggle_window_floating(state, id);
+            layout_dirty = true;
+        }
+        Action::ToggleFocusedFloating => {
+            if let Some(id) = state.focused {
+                toggle_window_floating(state, id);
                 layout_dirty = true;
             }
+        }
+        Action::ResizeFocused { dx, dy } => {
+            if let Some(id) = state.focused {
+                let applied = apply_keyboard_resize(state, id, dx, dy);
+                if applied {
+                    layout_dirty = true;
+                    configure_dirty = true;
+                }
+            }
+        }
+        Action::ResizeMaster { delta } => {
+            let next = (state.master_ratio + delta).clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+            if (next - state.master_ratio).abs() > f32::EPSILON {
+                state.master_ratio = next;
+                layout_dirty = true;
+            }
+        }
+        Action::Spawn { program, args } => {
+            if !program.trim().is_empty() {
+                effects.push(Effect::SpawnProcess { program, args });
+            }
+        }
+        Action::Quit => {
+            effects.push(Effect::QuitCompositor);
         }
         Action::BeginMove { window, pointer } => {
             if let Some(win) = state.windows.get(&window) {
@@ -996,6 +1151,88 @@ fn apply_active_move_pose(state: &mut CompositorState) {
         win.desired_pose.z_index = DRAG_ACTIVE_Z;
         win.desired_pose.opacity = 0.94;
     }
+}
+
+fn toggle_window_floating(state: &mut CompositorState, id: WindowId) {
+    if let Some(win) = state.windows.get_mut(&id) {
+        win.floating = !win.floating;
+        if win.floating {
+            let cur = win.desired_pose.rect;
+            let rect = win.floating_rect.unwrap_or_else(|| {
+                let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
+                let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
+                let x = cur.x + (cur.width - w) * 0.5;
+                let y = cur.y + (cur.height - h) * 0.5;
+                Rect::new(x, y, w, h)
+            });
+            win.floating_rect = Some(rect);
+        }
+    }
+}
+
+fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy: f32) -> bool {
+    let Some(win) = state.windows.get(&id) else {
+        return false;
+    };
+    let start_rect = win.desired_pose.rect;
+
+    if win.floating {
+        let new_rect = Rect::new(
+            start_rect.x,
+            start_rect.y,
+            (start_rect.width + dx).max(MIN_WINDOW_WIDTH),
+            (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
+        );
+        if let Some(win_mut) = state.windows.get_mut(&id) {
+            win_mut.floating_rect = Some(new_rect);
+            win_mut.desired_pose.rect = new_rect;
+        }
+        return true;
+    }
+
+    if state.tiled_window_count() <= 1 {
+        return false;
+    }
+
+    if dx.abs() > f32::EPSILON {
+        let usable_w = (state.output_size.width - state.outer_gap * 2).max(1);
+        let avail_w = (usable_w - state.inner_gap).max(2) as f32;
+        state.master_ratio =
+            (state.master_ratio + dx / avail_w).clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+    }
+
+    if dy.abs() > f32::EPSILON
+        && let Some(div) = compute_stack_divider_grab(
+            state,
+            id,
+            start_rect,
+            start_rect.y + start_rect.height * 0.75,
+        )
+    {
+        let usable_h = (state.output_size.height - state.outer_gap * 2).max(1);
+        let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
+        let inner_total = state
+            .inner_gap
+            .saturating_mul(stack_count_i32.saturating_sub(1));
+        let avail_h = (usable_h - inner_total).max(stack_count_i32) as f32;
+
+        let pair_sum = div.start_upper_weight + div.start_lower_weight;
+        let min_weight =
+            ((MIN_WINDOW_HEIGHT / avail_h) * div.total_stack_weight).clamp(0.05, pair_sum * 0.45);
+        let delta_weight = (dy / avail_h) * div.total_stack_weight;
+        let new_upper =
+            (div.start_upper_weight + delta_weight).clamp(min_weight, pair_sum - min_weight);
+        let new_lower = pair_sum - new_upper;
+
+        if let Some(upper_win) = state.windows.get_mut(&div.upper) {
+            upper_win.weight = new_upper;
+        }
+        if let Some(lower_win) = state.windows.get_mut(&div.lower) {
+            lower_win.weight = new_lower;
+        }
+    }
+
+    true
 }
 
 fn compute_stack_divider_grab(
@@ -1311,6 +1548,59 @@ mod tests {
         let resized = state.window(w1).expect("w1").desired_pose.rect;
         assert!((resized.width - (moved.width + 80.0)).abs() < 0.01);
         assert!((resized.height - (moved.height + 50.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn key_chord_parses_mod_aliases_and_normalizes_keys() {
+        let enter = KeyChord::parse("Mod+Enter").expect("parse Mod+Enter");
+        assert!(enter.modifiers.mod_key);
+        assert!(!enter.modifiers.shift);
+        assert_eq!(enter.key, "return");
+
+        let close = KeyChord::parse("Mod+W").expect("parse Mod+W");
+        assert!(close.modifiers.mod_key);
+        assert_eq!(close.key, "w");
+
+        let resize = KeyChord::parse("Mod+Shift+Left").expect("parse Mod+Shift+Left");
+        assert!(resize.modifiers.mod_key && resize.modifiers.shift);
+        assert_eq!(resize.key, "left");
+    }
+
+    #[test]
+    fn keyboard_resize_and_spawn_and_quit_emit_expected_effects() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let start_w1 = state.window(w1).expect("w1").desired_pose.rect.width;
+
+        let resize_effects = reduce(&mut state, Action::ResizeFocused { dx: 64.0, dy: 0.0 });
+        let end_w1 = state.window(w1).expect("w1").desired_pose.rect.width;
+        assert!((end_w1 - (start_w1 + 64.0)).abs() <= 1.0);
+        assert!(
+            resize_effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == w1))
+        );
+
+        let spawn_effects = reduce(
+            &mut state,
+            Action::Spawn {
+                program: "foot".to_owned(),
+                args: Vec::new(),
+            },
+        );
+        assert_eq!(
+            spawn_effects,
+            vec![Effect::SpawnProcess {
+                program: "foot".to_owned(),
+                args: Vec::new(),
+            }]
+        );
+
+        let quit_effects = reduce(&mut state, Action::Quit);
+        assert_eq!(quit_effects, vec![Effect::QuitCompositor]);
     }
 
     #[test]

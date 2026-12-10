@@ -11,7 +11,7 @@ use std::{
 };
 
 use kylver_compositor::{BackendKind, CompositorConfig, HeadlessHandle, spawn_headless};
-use kylver_core::Size;
+use kylver_core::{KeyChord, Size};
 use rustix::fs::MemfdFlags;
 use tempfile::TempDir;
 use wayland_client::{
@@ -35,11 +35,13 @@ impl TestHarness {
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
         let sock = tmp.path().join("kylver-test.sock");
         let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
         let config = CompositorConfig {
             backend: BackendKind::Headless,
             socket_name: Some(sock.to_string_lossy().into_owned()),
             initial_size: size,
             layouts_dir: Some(layouts_dir),
+            workflows_dir: Some(workflows_dir),
             ..CompositorConfig::default()
         };
         let handle = spawn_headless(config).expect("spawn headless compositor");
@@ -67,6 +69,7 @@ impl TestHarness {
 struct WindowEvents {
     last_size: Option<(i32, i32)>,
     activated: bool,
+    closed: bool,
     decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
     configured_count: usize,
 }
@@ -271,18 +274,25 @@ impl Dispatch<xdg_toplevel::XdgToplevel, u32> for TestClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Configure {
-            width,
-            height,
-            states,
-        } = event
-            && let Some(entry) = state.windows.get_mut(&tag)
-        {
-            entry.last_size = Some((width, height));
-            entry.activated =
-                states.as_chunks::<4>().0.iter().any(|&chunk| {
-                    u32::from_ne_bytes(chunk) == xdg_toplevel::State::Activated as u32
-                });
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                if let Some(entry) = state.windows.get_mut(&tag) {
+                    entry.last_size = Some((width, height));
+                    entry.activated = states.as_chunks::<4>().0.iter().any(|&chunk| {
+                        u32::from_ne_bytes(chunk) == xdg_toplevel::State::Activated as u32
+                    });
+                }
+            }
+            xdg_toplevel::Event::Close => {
+                if let Some(entry) = state.windows.get_mut(&tag) {
+                    entry.closed = true;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -391,6 +401,54 @@ fn tiles_two_real_xdg_toplevels_and_negotiates_ssd() {
             .is_some_and(|w| w.last_size == Some((976, 576)) && w.activated)
     });
 
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn luau_keybinds_resize_and_close_real_wayland_clients() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    let w2 = ManagedTestWindow::create(2, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((531, 576)))
+            && s.windows
+                .get(&2)
+                .is_some_and(|w| w.last_size == Some((435, 576)) && w.activated)
+    });
+
+    // Mod+Right via bundled `workflows/keybinds/keybinds.luau` -> ResizeFocused(+64, 0) ->
+    // re-runs `layouts/master/layout.luau` -> sends updated configure (+64 on master, -64 on stack).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Right").expect("parse Mod+Right"))
+        .expect("send Mod+Right");
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((595, 576)))
+            && s.windows
+                .get(&2)
+                .is_some_and(|w| w.last_size == Some((371, 576)))
+    });
+
+    // Mod+W via bundled `workflows/keybinds/keybinds.luau` -> CloseFocused ->
+    // sends real `xdg_toplevel::Close` to focused Window 2.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+W").expect("parse Mod+W"))
+        .expect("send Mod+W");
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.closed)
+    });
+
+    w2.destroy();
     w1.destroy();
     let _ = w1_cleanup_noop(&mut queue, &mut state);
     harness.handle.stop().expect("clean headless shutdown");

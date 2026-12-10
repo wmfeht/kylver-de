@@ -26,8 +26,8 @@ echo "==> Starting nested kylver dev compositor (${width}x${height})"
 if [[ ${#term_cmd[@]} -gt 0 ]]; then
   echo "    Auto-spawning: ${term_cmd[*]}"
 fi
-echo "    Layout: kylver.master (layouts/master/layout.luau — edits hot-reload live!)"
-echo "    Shortcuts: Alt+Return (terminal) | Alt+LeftDrag (move/swap) | Alt+RightDrag (resize) | Alt+F (float) | Alt+Tab (focus) | Alt+Q (close) | Alt+Shift+E (quit)"
+echo "    Plugins: layouts/master/layout.luau & workflows/keybinds/keybinds.luau (live hot-reload!)"
+echo "    Shortcuts (Mod = Alt): Mod+Return (terminal) | Mod+W (close) | Mod+Arrows / Mod+Shift+HJKL (resize) | Mod+LeftDrag (move/swap) | Mod+RightDrag (resize) | Mod+F (float) | Mod+Tab (focus) | Mod+Shift+E (quit)"
 
 if [[ ${#term_cmd[@]} -gt 0 ]]; then
   exec cargo run -p kylver -- \

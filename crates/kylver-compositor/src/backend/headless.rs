@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::Context;
+use kylver_core::KeyChord;
 use smithay::reexports::{
     calloop::{
         EventLoop, Interest, Mode, PostAction, channel,
@@ -27,11 +28,16 @@ use crate::{
     write_ready_file,
 };
 
+enum HeadlessControl {
+    KeyChord(KeyChord),
+    Stop,
+}
+
 /// Running headless compositor instance managed by a background thread (primarily for tests).
 pub struct HeadlessHandle {
     socket_name: String,
     socket_path: PathBuf,
-    stop_tx: channel::Sender<()>,
+    control_tx: channel::Sender<HeadlessControl>,
     join: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -48,12 +54,22 @@ impl HeadlessHandle {
         &self.socket_path
     }
 
+    /// Injects a [`KeyChord`] into the live headless compositor's Luau workflow keybind dispatcher.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn send_key_chord(&self, chord: KeyChord) -> anyhow::Result<()> {
+        self.control_tx
+            .send(HeadlessControl::KeyChord(chord))
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
+    }
+
     /// Signals the headless compositor loop to stop and waits for its thread to finish.
     ///
     /// # Errors
     /// Returns any error produced by the compositor event loop or thread join failure.
     pub fn stop(mut self) -> anyhow::Result<()> {
-        let _ = self.stop_tx.send(());
+        let _ = self.control_tx.send(HeadlessControl::Stop);
         if let Some(handle) = self.join.take() {
             handle
                 .join()
@@ -65,7 +81,7 @@ impl HeadlessHandle {
 
 impl Drop for HeadlessHandle {
     fn drop(&mut self) {
-        let _ = self.stop_tx.send(());
+        let _ = self.control_tx.send(HeadlessControl::Stop);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -78,11 +94,11 @@ impl Drop for HeadlessHandle {
 /// Returns an error if the compositor fails to bind its socket or initialize its state.
 pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle> {
     let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<(String, PathBuf)>>();
-    let (stop_tx, stop_rx) = channel::channel::<()>();
+    let (control_tx, control_rx) = channel::channel::<HeadlessControl>();
 
     let join = thread::Builder::new()
         .name("kylver-headless".to_owned())
-        .spawn(move || run_loop(config, Some(ready_tx), Some(stop_rx)))
+        .spawn(move || run_loop(config, Some(ready_tx), Some(control_rx)))
         .context("failed to spawn headless compositor thread")?;
 
     let (socket_name, socket_path) = ready_rx
@@ -92,7 +108,7 @@ pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle
     Ok(HeadlessHandle {
         socket_name,
         socket_path,
-        stop_tx,
+        control_tx,
         join: Some(join),
     })
 }
@@ -150,7 +166,7 @@ fn resolve_runtime_socket_path(name: &str) -> PathBuf {
 fn run_loop(
     config: CompositorConfig,
     ready_tx: Option<mpsc::Sender<anyhow::Result<(String, PathBuf)>>>,
-    stop_rx: Option<channel::Channel<()>>,
+    control_rx: Option<channel::Channel<HeadlessControl>>,
 ) -> anyhow::Result<()> {
     let setup = || -> anyhow::Result<(EventLoop<'static, LoopData>, LoopData, String, PathBuf)> {
         let event_loop: EventLoop<'static, LoopData> =
@@ -166,6 +182,7 @@ fn run_loop(
             config.initial_size,
             false,
             config.layouts_dir.as_deref(),
+            config.workflows_dir.as_deref(),
             config.active_layout.as_deref(),
         )?;
 
@@ -200,15 +217,18 @@ fn run_loop(
             )
             .map_err(|err| anyhow::anyhow!("failed to register frame timer: {err}"))?;
 
-        if let Some(rx) = stop_rx {
+        if let Some(rx) = control_rx {
             event_loop
                 .handle()
-                .insert_source(rx, |event, _, data: &mut LoopData| {
-                    if matches!(event, channel::Event::Msg(()) | channel::Event::Closed) {
+                .insert_source(rx, |event, _, data: &mut LoopData| match event {
+                    channel::Event::Msg(HeadlessControl::KeyChord(chord)) => {
+                        let _ = data.state.trigger_key_chord(&chord);
+                    }
+                    channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
                         data.state.should_quit = true;
                     }
                 })
-                .map_err(|err| anyhow::anyhow!("failed to register stop channel: {err}"))?;
+                .map_err(|err| anyhow::anyhow!("failed to register control channel: {err}"))?;
         }
 
         if let Some(path) = config.ready_file.as_deref() {

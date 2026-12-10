@@ -4,8 +4,10 @@ use std::{
     collections::HashMap, os::unix::io::OwnedFd, path::Path, process::Command, time::Instant,
 };
 
-use kylver_core::{Action, CompositorState as CoreState, Effect, Size, WindowId};
-use kylver_luau::{LayoutPluginRegistry, PluginWatcher};
+use kylver_core::{
+    Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, Size, WindowId,
+};
+use kylver_luau::{LayoutPluginRegistry, PluginWatcher, WorkflowContext, WorkflowRegistry};
 use smithay::{
     backend::{
         allocator::{Format, dmabuf::Dmabuf},
@@ -19,7 +21,7 @@ use smithay::{
     delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
     input::{
         Seat, SeatHandler, SeatState,
-        keyboard::{FilterResult, KeyboardHandle, Keysym, ModifiersState, XkbConfig, keysyms},
+        keyboard::{FilterResult, KeyboardHandle, ModifiersState, XkbConfig, xkb},
         pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle},
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
@@ -81,8 +83,10 @@ pub struct KylverState {
     pub core: CoreState,
     /// Sandboxed Luau layout plugin registry (active plugin defaults to `kylver.master`).
     pub layout_registry: LayoutPluginRegistry,
-    /// Live `notify` filesystem watcher for `.luau` layout hot-reloads.
-    pub layout_watcher: Option<PluginWatcher>,
+    /// Capability-gated Luau keybind & workflow plugin registry (`kylver.keybinds` by default).
+    pub workflow_registry: WorkflowRegistry,
+    /// Live `notify` filesystem watcher for `.luau` layout and workflow hot-reloads.
+    pub plugin_watcher: Option<PluginWatcher>,
     /// Latest keyboard modifier state (used for `Mod+LeftClick` / `Mod+RightClick` grabs).
     pub modifiers: ModifiersState,
     /// Wayland display handle for flushing and globals.
@@ -140,14 +144,21 @@ impl KylverState {
         initial_size: Size,
         track_renderer_buffers: bool,
         layouts_dir: Option<&Path>,
+        workflows_dir: Option<&Path>,
         active_layout: Option<&str>,
     ) -> anyhow::Result<Self> {
         let layout_roots = LayoutPluginRegistry::default_roots(layouts_dir);
         let layout_registry = LayoutPluginRegistry::discover(layout_roots, active_layout);
-        let layout_watcher = match PluginWatcher::new(layout_registry.roots().iter().cloned()) {
+
+        let workflow_roots = WorkflowRegistry::default_roots(workflows_dir);
+        let workflow_registry = WorkflowRegistry::discover(workflow_roots);
+
+        let mut watch_roots = layout_registry.roots().to_vec();
+        watch_roots.extend(workflow_registry.roots().iter().cloned());
+        let plugin_watcher = match PluginWatcher::new(watch_roots) {
             Ok(watcher) => Some(watcher),
             Err(err) => {
-                warn!(error = %err, "failed to initialize Luau layout hot-reload watcher");
+                warn!(error = %err, "failed to initialize Luau plugin hot-reload watcher");
                 None
             }
         };
@@ -195,7 +206,8 @@ impl KylverState {
         Ok(Self {
             core: CoreState::new(initial_size),
             layout_registry,
-            layout_watcher,
+            workflow_registry,
+            plugin_watcher,
             modifiers: ModifiersState::default(),
             display_handle,
             socket_name,
@@ -251,19 +263,48 @@ impl KylverState {
         }
     }
 
-    /// Polls the filesystem watcher and live-reloads `.luau` layout plugins when edited on disk.
+    /// Polls the filesystem watcher and live-reloads `.luau` layout and workflow plugins when
+    /// edited on disk.
     pub fn poll_plugin_reloads(&mut self) {
         let changed = self
-            .layout_watcher
+            .plugin_watcher
             .as_ref()
             .is_some_and(PluginWatcher::poll_changed);
         if changed {
             info!(
                 active_layout = %self.layout_registry.active_id(),
-                "detected Luau layout change; reloading"
+                "detected Luau plugin change; reloading layouts and workflows"
             );
             self.layout_registry.rescan_and_reload();
+            self.workflow_registry.rescan_and_reload();
             self.dispatch(Action::Relayout);
+        }
+    }
+
+    /// Evaluates `chord` against the active `.luau` workflow plugins and dispatches any emitted
+    /// [`Action`]s through the pure Elm reducer. Returns `true` if the chord was intercepted.
+    pub fn trigger_key_chord(&mut self, chord: &KeyChord) -> bool {
+        let ctx = self.workflow_context();
+        let Some(actions) = self.workflow_registry.dispatch_key(chord, &ctx) else {
+            return false;
+        };
+        for action in actions {
+            self.dispatch(action);
+        }
+        true
+    }
+
+    fn workflow_context(&self) -> WorkflowContext {
+        let focused_id = self.core.focused_window();
+        let focused_floating = focused_id
+            .and_then(|id| self.core.window(id))
+            .is_some_and(|w| w.floating);
+        WorkflowContext {
+            terminal: self.terminal_cmd.clone(),
+            focused_id,
+            window_count: self.core.window_order().len(),
+            master_ratio: self.core.master_ratio(),
+            focused_floating,
         }
     }
 
@@ -303,6 +344,27 @@ impl KylverState {
                     toplevel.send_close();
                 }
             }
+            Effect::SpawnProcess { program, args } => {
+                info!(
+                    cmd = %program,
+                    ?args,
+                    wayland_display = %self.socket_name,
+                    "executing SpawnProcess effect"
+                );
+                if let Err(err) = Command::new(&program)
+                    .args(&args)
+                    .env("WAYLAND_DISPLAY", &self.socket_name)
+                    .env_remove("WAYLAND_SOCKET")
+                    .env_remove("DISPLAY")
+                    .spawn()
+                {
+                    warn!(cmd = %program, error = %err, "failed to spawn process");
+                }
+            }
+            Effect::QuitCompositor => {
+                info!("executing QuitCompositor effect");
+                self.should_quit = true;
+            }
         }
     }
 
@@ -336,7 +398,7 @@ impl KylverState {
                 let key_state = event.state();
                 let keyboard = self.keyboard.clone();
 
-                let shortcut = keyboard.input::<ShortcutAction, _>(
+                let intercepted_actions = keyboard.input::<Vec<Action>, _>(
                     self,
                     event.key_code(),
                     key_state,
@@ -345,17 +407,37 @@ impl KylverState {
                     |state, modifiers, keysym_handle| {
                         state.modifiers = *modifiers;
                         if key_state == KeyState::Pressed {
-                            let sym = keysym_handle.modified_sym();
-                            if let Some(action) = match_dev_shortcut(*modifiers, sym) {
-                                return FilterResult::Intercept(action);
+                            let sym = keysym_handle
+                                .raw_syms()
+                                .first()
+                                .copied()
+                                .unwrap_or_else(|| keysym_handle.modified_sym());
+                            let key_name = xkb::keysym_get_name(sym);
+                            if !key_name.is_empty() {
+                                let chord = KeyChord::new(
+                                    KeyModifiers {
+                                        mod_key: modifiers.alt || modifiers.logo,
+                                        shift: modifiers.shift,
+                                        ctrl: modifiers.ctrl,
+                                    },
+                                    key_name,
+                                );
+                                let ctx = state.workflow_context();
+                                if let Some(actions) =
+                                    state.workflow_registry.dispatch_key(&chord, &ctx)
+                                {
+                                    return FilterResult::Intercept(actions);
+                                }
                             }
                         }
                         FilterResult::Forward
                     },
                 );
 
-                if let Some(action) = shortcut {
-                    self.run_shortcut(action);
+                if let Some(actions) = intercepted_actions {
+                    for action in actions {
+                        self.dispatch(action);
+                    }
                 }
             }
             InputEvent::PointerMotionAbsolute { event } => {
@@ -488,60 +570,6 @@ impl KylverState {
         )
             .into();
         Some((toplevel.wl_surface().clone(), origin))
-    }
-
-    fn run_shortcut(&mut self, action: ShortcutAction) {
-        match action {
-            ShortcutAction::SpawnTerminal => {
-                info!(
-                    cmd = %self.terminal_cmd,
-                    wayland_display = %self.socket_name,
-                    "spawning terminal"
-                );
-                if let Err(err) = Command::new(&self.terminal_cmd)
-                    .env("WAYLAND_DISPLAY", &self.socket_name)
-                    .env_remove("WAYLAND_SOCKET")
-                    .env_remove("DISPLAY")
-                    .spawn()
-                {
-                    warn!(cmd = %self.terminal_cmd, error = %err, "failed to spawn terminal");
-                }
-            }
-            ShortcutAction::CloseFocused => self.dispatch(Action::CloseFocused),
-            ShortcutAction::FocusNext => self.dispatch(Action::FocusNext),
-            ShortcutAction::ToggleFloating => {
-                if let Some(id) = self.core.focused_window() {
-                    self.dispatch(Action::ToggleFloating { id });
-                }
-            }
-            ShortcutAction::Quit => {
-                info!("quit shortcut triggered");
-                self.should_quit = true;
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ShortcutAction {
-    SpawnTerminal,
-    CloseFocused,
-    FocusNext,
-    ToggleFloating,
-    Quit,
-}
-
-fn match_dev_shortcut(modifiers: ModifiersState, sym: Keysym) -> Option<ShortcutAction> {
-    if !modifiers.alt {
-        return None;
-    }
-    match sym.raw() {
-        keysyms::KEY_Return => Some(ShortcutAction::SpawnTerminal),
-        keysyms::KEY_q | keysyms::KEY_Q => Some(ShortcutAction::CloseFocused),
-        keysyms::KEY_Tab => Some(ShortcutAction::FocusNext),
-        keysyms::KEY_f | keysyms::KEY_F => Some(ShortcutAction::ToggleFloating),
-        keysyms::KEY_E | keysyms::KEY_e if modifiers.shift => Some(ShortcutAction::Quit),
-        _ => None,
     }
 }
 

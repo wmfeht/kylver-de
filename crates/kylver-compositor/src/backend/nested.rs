@@ -77,6 +77,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         initial_size,
         true,
         config.layouts_dir.as_deref(),
+        config.workflows_dir.as_deref(),
         config.active_layout.as_deref(),
     )?;
 
@@ -109,8 +110,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         height = initial_size.height,
         dmabuf_feedback = default_feedback.is_some(),
         active_layout = %state.layout_registry.active_id(),
-        luau_loaded = state.layout_registry.is_plugin_loaded(),
-        "kylver nested dev compositor started (Alt+Return: terminal, Alt+LeftDrag: move/swap, Alt+RightDrag: resize, Alt+F: float, Alt+Tab: focus, Alt+Q: close, Alt+Shift+E: quit)"
+        luau_layout_loaded = state.layout_registry.is_plugin_loaded(),
+        workflows = ?state.workflow_registry.loaded_ids(),
+        "kylver nested dev compositor started (Mod+Return: terminal, Mod+W: close, Mod+Arrows/Mod+Shift+HJKL: resize, Mod+LeftDrag: move/swap, Mod+RightDrag: resize, Mod+F: float, Mod+Tab: focus, Mod+Shift+E: quit)"
     );
     crate::spawn_initial_command(&config.spawn_command, &socket_name);
 

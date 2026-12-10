@@ -6,18 +6,24 @@ pub mod layout;
 pub mod manifest;
 pub mod sandbox;
 pub mod watcher;
+pub mod workflow;
 
 pub use error::LuauError;
 pub use layout::{DEFAULT_MASTER_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin};
-pub use manifest::{DefaultValue, PluginKind, PluginManifest};
+pub use manifest::{Capability, DefaultValue, PluginKind, PluginManifest};
 pub use sandbox::DEFAULT_LAYOUT_BUDGET;
 pub use watcher::{PluginWatcher, ReloadEvent};
+pub use workflow::{
+    DEFAULT_KEYBINDS_WORKFLOW_ID, LuauWorkflowPlugin, WorkflowContext, WorkflowRegistry,
+};
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use kylver_core::{DecorationStyle, LayoutEngine, LayoutInput, LayoutWindow, Size, WindowId};
+    use kylver_core::{
+        DecorationStyle, KeyChord, LayoutEngine, LayoutInput, LayoutWindow, Size, WindowId,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -170,5 +176,98 @@ return {
         let p = poses.get(&WindowId(1)).expect("w1");
         assert_eq!(p.rect.x, 42.0);
         assert_eq!(p.rect.width, 500.0);
+    }
+
+    #[test]
+    fn bundled_keybinds_workflow_handles_close_terminal_and_resize() {
+        let keybinds_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
+        let plugin = LuauWorkflowPlugin::load_dir(&keybinds_dir).expect("load bundled keybinds");
+        assert_eq!(plugin.manifest().id, DEFAULT_KEYBINDS_WORKFLOW_ID);
+
+        let ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 2,
+            master_ratio: 0.55,
+            focused_floating: false,
+        };
+
+        let close_actions = plugin
+            .trigger(&KeyChord::parse("Mod+W").expect("parse"), &ctx)
+            .expect("trigger Mod+W")
+            .expect("Mod+W bound");
+        assert_eq!(close_actions, vec![kylver_core::Action::CloseFocused]);
+
+        let term_actions = plugin
+            .trigger(&KeyChord::parse("Mod+Return").expect("parse"), &ctx)
+            .expect("trigger Mod+Return")
+            .expect("Mod+Return bound");
+        assert_eq!(
+            term_actions,
+            vec![kylver_core::Action::Spawn {
+                program: "foot".to_owned(),
+                args: Vec::new(),
+            }]
+        );
+
+        let resize_actions = plugin
+            .trigger(&KeyChord::parse("Mod+Right").expect("parse"), &ctx)
+            .expect("trigger Mod+Right")
+            .expect("Mod+Right bound");
+        assert_eq!(
+            resize_actions,
+            vec![kylver_core::Action::ResizeFocused { dx: 64.0, dy: 0.0 }]
+        );
+    }
+
+    #[test]
+    fn workflow_denies_undeclared_capabilities() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("restricted");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            r#"
+id = "test.restricted"
+name = "Restricted"
+kind = "workflow"
+entry = "keybinds.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            dir.join("keybinds.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Return", function(ctx)
+        return { kylver.action.spawn(ctx.terminal) }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write script");
+
+        let plugin = LuauWorkflowPlugin::load_dir(&dir).expect("load plugin");
+        let ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: None,
+            window_count: 0,
+            master_ratio: 0.55,
+            focused_floating: false,
+        };
+
+        let err = plugin
+            .trigger(&KeyChord::parse("Mod+Return").expect("parse"), &ctx)
+            .expect_err("spawn must be denied without process.spawn capability");
+        assert!(matches!(
+            err,
+            LuauError::CapabilityDenied {
+                capability: "process.spawn",
+                ..
+            }
+        ));
     }
 }

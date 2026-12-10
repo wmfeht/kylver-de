@@ -51,6 +51,10 @@ struct Cli {
     #[arg(long)]
     layouts_dir: Option<PathBuf>,
 
+    /// Explicit directory containing `.luau` workflow/keybind plugins.
+    #[arg(long)]
+    workflows_dir: Option<PathBuf>,
+
     /// Active layout plugin ID (defaults to `kylver.master`).
     #[arg(long)]
     layout: Option<String>,
@@ -75,6 +79,7 @@ fn main() -> anyhow::Result<()> {
         spawn_command: cli.spawn,
         ready_file: cli.ready_file,
         layouts_dir: cli.layouts_dir,
+        workflows_dir: cli.workflows_dir,
         active_layout: cli.layout,
     };
 

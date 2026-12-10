@@ -101,6 +101,9 @@ fi
 if [[ -d layouts && -f types/kylver-layout.d.luau ]]; then
   luau-analyze --defs=types/kylver-layout.d.luau layouts/
 fi
+if [[ -d workflows && -f types/kylver-workflow.d.luau ]]; then
+  luau-analyze --defs=types/kylver-workflow.d.luau workflows/
+fi
 '''
 
 [tasks.check]

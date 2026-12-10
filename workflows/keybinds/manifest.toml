@@ -1,0 +1,15 @@
+id = "kylver.keybinds"
+name = "Default Keybinds"
+version = "0.1.0"
+kind = "workflow"
+entry = "keybinds.luau"
+description = "Default compositor keybinds (Mod+W close, Mod+Return terminal, resize effects, focus, float)."
+capabilities = [
+    "window.manage",
+    "window.resize",
+    "process.spawn",
+    "session.control",
+]
+
+[defaults]
+resize_step_px = 64

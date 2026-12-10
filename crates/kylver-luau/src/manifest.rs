@@ -17,8 +17,38 @@ pub enum PluginKind {
     Layout,
     /// Out-of-process shell bar/panel/HUD extension.
     Extension,
-    /// Capability-gated user workflow script.
+    /// Capability-gated user workflow / keybind script.
     Workflow,
+}
+
+/// Fine-grained capability declared in `manifest.toml` and enforced at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Capability {
+    /// Manage window lifecycle, focus, ordering, and floating state.
+    #[serde(rename = "window.manage")]
+    WindowManage,
+    /// Resize focused windows and adjust tiled master/stack split ratios.
+    #[serde(rename = "window.resize")]
+    WindowResize,
+    /// Spawn child processes inside the Wayland session.
+    #[serde(rename = "process.spawn")]
+    ProcessSpawn,
+    /// Control compositor session lifecycle (e.g. quit/reload).
+    #[serde(rename = "session.control")]
+    SessionControl,
+}
+
+impl Capability {
+    /// Returns the canonical string identifier used in `manifest.toml`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowManage => "window.manage",
+            Self::WindowResize => "window.resize",
+            Self::ProcessSpawn => "process.spawn",
+            Self::SessionControl => "session.control",
+        }
+    }
 }
 
 /// Optional numeric/boolean defaults declared in `[defaults]` inside `manifest.toml`.
@@ -53,6 +83,9 @@ pub struct PluginManifest {
     /// Optional description shown in tooling and settings.
     #[serde(default)]
     pub description: String,
+    /// Capabilities granted to this plugin (checked before executing emitted actions).
+    #[serde(default)]
+    pub capabilities: Vec<Capability>,
     /// Optional default parameters passed to the plugin as `ctx.defaults`.
     #[serde(default)]
     pub defaults: BTreeMap<String, DefaultValue>,
@@ -113,6 +146,12 @@ impl PluginManifest {
             });
         }
         Ok(())
+    }
+
+    /// Returns `true` if `cap` is declared in this plugin's `capabilities` list.
+    #[must_use]
+    pub fn has_capability(&self, cap: Capability) -> bool {
+        self.capabilities.contains(&cap)
     }
 
     /// Resolves the full path to the plugin's entry `.luau` file inside `plugin_dir`.

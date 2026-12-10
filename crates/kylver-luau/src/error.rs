@@ -53,13 +53,22 @@ pub enum LuauError {
         plugin_id: String,
     },
 
-    /// Plugin returned a table that violated the `WindowPose` contract.
-    #[error("invalid layout output from `{plugin_id}`: {message}")]
+    /// Plugin returned a table that violated the `WindowPose` or workflow action contract.
+    #[error("invalid plugin output from `{plugin_id}`: {message}")]
     InvalidOutput {
         /// Plugin ID that produced invalid output.
         plugin_id: String,
         /// Explanation of the contract violation.
         message: String,
+    },
+
+    /// Plugin attempted to emit an action requiring an undeclared capability.
+    #[error("plugin `{plugin_id}` lacks required capability `{capability}`")]
+    CapabilityDenied {
+        /// Plugin ID that violated its declared capabilities.
+        plugin_id: String,
+        /// Missing capability name.
+        capability: &'static str,
     },
 
     /// Filesystem watcher setup failed.

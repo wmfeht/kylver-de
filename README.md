@@ -91,7 +91,8 @@ Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
 mise run check
 
 # Launch an isolated nested dev compositor window (with terminal auto-spawned)
-# Shortcuts: Alt+Return (terminal), Alt+Tab (focus), Alt+Q (close), Alt+Shift+E (quit)
+# Shortcuts (Mod = Alt): Mod+Return (terminal), Mod+W (close), Mod+Arrows / Mod+Shift+HJKL (resize),
+# Mod+LeftDrag (move/swap), Mod+RightDrag (resize), Mod+F (float), Mod+Tab (focus), Mod+Shift+E (quit)
 mise run dev
 
 # Run headless Wayland compositor integration tests (never touches host display)

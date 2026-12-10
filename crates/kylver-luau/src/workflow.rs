@@ -1,0 +1,556 @@
+//! Capability-gated `.luau` keybind & workflow plugin runtime.
+//!
+//! Workflow plugins register keybind handlers via `kylver.bind(chord, handler)` during
+//! `setup(kylver)`. When a bound chord fires, the sandboxed handler returns declarative
+//! `kylver.action.*` descriptors which are capability-checked and translated into pure
+//! [`kylver_core::Action`] values for the compositor reducer.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use kylver_core::{Action, KeyChord, WindowId};
+use mlua::{Function, Lua, RegistryKey, Table, Value};
+use tracing::{info, warn};
+
+use crate::{
+    error::LuauError,
+    manifest::{Capability, DefaultValue, PluginKind, PluginManifest},
+    sandbox::{DEFAULT_LAYOUT_BUDGET, create_sandboxed_vm, run_with_budget},
+};
+
+/// Default bundled keybinds workflow plugin ID.
+pub const DEFAULT_KEYBINDS_WORKFLOW_ID: &str = "kylver.keybinds";
+
+/// Read-only compositor state snapshot passed to Luau keybind callbacks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkflowContext {
+    /// Configured terminal command (e.g. `"foot"`).
+    pub terminal: String,
+    /// Currently focused window ID, if any.
+    pub focused_id: Option<WindowId>,
+    /// Total number of managed windows.
+    pub window_count: usize,
+    /// Current master column split ratio.
+    pub master_ratio: f32,
+    /// Whether the currently focused window is floating.
+    pub focused_floating: bool,
+}
+
+/// A loaded, sandboxed `.luau` keybind/workflow plugin.
+pub struct LuauWorkflowPlugin {
+    manifest: PluginManifest,
+    plugin_dir: PathBuf,
+    lua: Lua,
+    budget: Duration,
+    bindings: BTreeMap<KeyChord, RegistryKey>,
+}
+
+impl LuauWorkflowPlugin {
+    /// Loads and initializes a workflow plugin from a directory containing `manifest.toml` and
+    /// its entry `.luau` script.
+    ///
+    /// # Errors
+    /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
+    pub fn load_dir(plugin_dir: &Path) -> Result<Self, LuauError> {
+        Self::load_dir_with_budget(plugin_dir, DEFAULT_LAYOUT_BUDGET)
+    }
+
+    /// Loads a workflow plugin with a custom per-invocation execution budget.
+    ///
+    /// # Errors
+    /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
+    pub fn load_dir_with_budget(plugin_dir: &Path, budget: Duration) -> Result<Self, LuauError> {
+        let manifest_path = plugin_dir.join("manifest.toml");
+        let manifest = PluginManifest::from_file(&manifest_path)?;
+        if manifest.kind != PluginKind::Workflow {
+            return Err(LuauError::InvalidManifest {
+                id: manifest.id,
+                message: format!("expected kind = \"workflow\", got {:?}", manifest.kind),
+            });
+        }
+
+        let entry_path = manifest.entry_path(plugin_dir);
+        let source = std::fs::read_to_string(&entry_path).map_err(|source| LuauError::Io {
+            path: entry_path.clone(),
+            source,
+        })?;
+
+        let lua = create_sandboxed_vm(&manifest.id)?;
+        let pending_bindings: Arc<Mutex<Vec<(KeyChord, RegistryKey)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let api = build_kylver_api(&lua, &manifest.defaults, Arc::clone(&pending_bindings))
+            .map_err(|source| LuauError::Runtime {
+                plugin_id: manifest.id.clone(),
+                source,
+            })?;
+
+        run_with_budget(&lua, &manifest.id, budget, || {
+            let chunk_name = format!("@{}/{}", manifest.id, manifest.entry);
+            let value: Value = lua.load(&source).set_name(&chunk_name).eval()?;
+            let Value::Table(module) = value else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "workflow plugin must return a module table, got {}",
+                    value.type_name()
+                )));
+            };
+            let setup: Function = module.get("setup")?;
+            setup.call::<()>(api)?;
+            Ok(())
+        })?;
+
+        let mut bindings = BTreeMap::new();
+        if let Ok(mut guard) = pending_bindings.lock() {
+            for (chord, key) in guard.drain(..) {
+                bindings.insert(chord, key);
+            }
+        }
+
+        Ok(Self {
+            manifest,
+            plugin_dir: plugin_dir.to_path_buf(),
+            lua,
+            budget,
+            bindings,
+        })
+    }
+
+    /// Returns the plugin's parsed manifest.
+    #[must_use]
+    pub const fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+
+    /// Returns the directory this plugin was loaded from.
+    #[must_use]
+    pub fn plugin_dir(&self) -> &Path {
+        &self.plugin_dir
+    }
+
+    /// Returns all key chords registered by this plugin.
+    #[must_use]
+    pub fn bound_chords(&self) -> Vec<&KeyChord> {
+        self.bindings.keys().collect()
+    }
+
+    /// Invokes the handler registered for `chord`, if any, enforcing declared capabilities on
+    /// every returned [`Action`].
+    ///
+    /// # Errors
+    /// Returns [`LuauError::CapabilityDenied`], [`LuauError::BudgetExceeded`],
+    /// [`LuauError::InvalidOutput`], or [`LuauError::Runtime`] if the callback fails or violates
+    /// capability/contract rules.
+    pub fn trigger(
+        &self,
+        chord: &KeyChord,
+        ctx: &WorkflowContext,
+    ) -> Result<Option<Vec<Action>>, LuauError> {
+        let Some(reg_key) = self.bindings.get(chord) else {
+            return Ok(None);
+        };
+
+        let raw_actions = run_with_budget(&self.lua, &self.manifest.id, self.budget, || {
+            let handler: Function = self.lua.registry_value(reg_key)?;
+            let lua_ctx = build_workflow_ctx(&self.lua, ctx, &self.manifest.defaults)?;
+            let ret: Value = handler.call(lua_ctx)?;
+            parse_returned_actions(&self.manifest.id, ret)
+        })?;
+
+        let mut validated = Vec::with_capacity(raw_actions.len());
+        for action in raw_actions {
+            let required = required_capability(&action);
+            if !self.manifest.has_capability(required) {
+                return Err(LuauError::CapabilityDenied {
+                    plugin_id: self.manifest.id.clone(),
+                    capability: required.as_str(),
+                });
+            }
+            validated.push(action);
+        }
+
+        Ok(Some(validated))
+    }
+}
+
+/// Discovers, loads, and dispatches capability-gated `.luau` workflow/keybind plugins with
+/// immutable-defaults + user-override precedence and safe built-in fallback bindings.
+pub struct WorkflowRegistry {
+    roots: Vec<PathBuf>,
+    plugins: Vec<LuauWorkflowPlugin>,
+}
+
+impl WorkflowRegistry {
+    /// Discovers and loads all workflow plugins across `roots` in lowest-to-highest precedence
+    /// order (later roots override earlier roots by `manifest.id`).
+    #[must_use]
+    pub fn discover(roots: Vec<PathBuf>) -> Self {
+        let mut registry = Self {
+            roots,
+            plugins: Vec::new(),
+        };
+        registry.rescan_and_reload();
+        registry
+    }
+
+    /// Returns the standard workflow discovery roots in lowest-to-highest precedence order:
+    /// 1. `/usr/share/kylver/workflows` (immutable distro defaults)
+    /// 2. `./workflows` (in-repo dev tree)
+    /// 3. `$KYLVER_WORKFLOWS_DIR` or explicit override (if provided)
+    /// 4. `~/.config/kylver/workflows` (user overrides)
+    #[must_use]
+    pub fn default_roots(explicit_dir: Option<&Path>) -> Vec<PathBuf> {
+        let mut roots = vec![
+            PathBuf::from("/usr/share/kylver/workflows"),
+            PathBuf::from("workflows"),
+        ];
+        if let Ok(env_dir) = std::env::var("KYLVER_WORKFLOWS_DIR")
+            && !env_dir.is_empty()
+        {
+            roots.push(PathBuf::from(env_dir));
+        }
+        if let Some(dir) = explicit_dir {
+            roots.push(dir.to_path_buf());
+        }
+        if let Some(config_dir) = user_workflows_dir() {
+            roots.push(config_dir);
+        }
+        roots
+    }
+
+    /// Returns all search roots (for attaching a [`crate::PluginWatcher`]).
+    #[must_use]
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Returns the loaded workflow plugin IDs.
+    #[must_use]
+    pub fn loaded_ids(&self) -> Vec<&str> {
+        self.plugins
+            .iter()
+            .map(|p| p.manifest().id.as_str())
+            .collect()
+    }
+
+    /// Returns `true` if at least one Luau workflow plugin is loaded.
+    #[must_use]
+    pub fn has_plugins(&self) -> bool {
+        !self.plugins.is_empty()
+    }
+
+    /// Rescans all search roots and reloads workflow plugins from disk.
+    pub fn rescan_and_reload(&mut self) {
+        let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for root in &self.roots {
+            let Ok(entries) = std::fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let manifest_path = path.join("manifest.toml");
+                if !manifest_path.is_file() {
+                    continue;
+                }
+                match PluginManifest::from_file(&manifest_path) {
+                    Ok(manifest) if manifest.kind == PluginKind::Workflow => {
+                        discovered.insert(manifest.id, path);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            path = %manifest_path.display(),
+                            error = %err,
+                            "skipping invalid workflow manifest"
+                        );
+                    }
+                }
+            }
+        }
+
+        self.plugins.clear();
+        for (id, dir) in discovered {
+            match LuauWorkflowPlugin::load_dir(&dir) {
+                Ok(plugin) => {
+                    info!(
+                        plugin_id = %id,
+                        bindings = plugin.bound_chords().len(),
+                        dir = %dir.display(),
+                        "loaded Luau workflow plugin"
+                    );
+                    self.plugins.push(plugin);
+                }
+                Err(err) => {
+                    warn!(
+                        plugin_id = %id,
+                        dir = %dir.display(),
+                        error = %err,
+                        "failed to load Luau workflow plugin"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Resolves `chord` against loaded workflow plugins (or built-in fallback keybinds when no
+    /// workflow plugins are loaded). Returns `Some(actions)` when the key was handled and should
+    /// be intercepted rather than forwarded to Wayland clients.
+    #[must_use]
+    pub fn dispatch_key(&self, chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Action>> {
+        if self.plugins.is_empty() {
+            return fallback_keybind(chord, ctx);
+        }
+
+        // Check in reverse order so later-loaded / custom plugins can shadow default bindings.
+        for plugin in self.plugins.iter().rev() {
+            match plugin.trigger(chord, ctx) {
+                Ok(Some(actions)) => return Some(actions),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        plugin_id = %plugin.manifest().id,
+                        ?chord,
+                        error = %err,
+                        "Luau workflow keybind handler failed"
+                    );
+                    return Some(Vec::new());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Action>> {
+    if !chord.modifiers.mod_key || chord.modifiers.ctrl {
+        return None;
+    }
+    match (chord.modifiers.shift, chord.key.as_str()) {
+        (false, "w") => Some(vec![Action::CloseFocused]),
+        (false, "return") => Some(vec![Action::Spawn {
+            program: ctx.terminal.clone(),
+            args: Vec::new(),
+        }]),
+        (false, "left") | (true, "h") => Some(vec![Action::ResizeFocused { dx: -64.0, dy: 0.0 }]),
+        (false, "right") | (true, "l") => Some(vec![Action::ResizeFocused { dx: 64.0, dy: 0.0 }]),
+        (false, "up") | (true, "k") => Some(vec![Action::ResizeFocused { dx: 0.0, dy: -64.0 }]),
+        (false, "down") | (true, "j") => Some(vec![Action::ResizeFocused { dx: 0.0, dy: 64.0 }]),
+        (false, "tab") => Some(vec![Action::FocusNext]),
+        (true, "tab") => Some(vec![Action::FocusPrev]),
+        (false, "f") => Some(vec![Action::ToggleFocusedFloating]),
+        (true, "return") => Some(vec![Action::SwapMaster]),
+        (true, "e") => Some(vec![Action::Quit]),
+        _ => None,
+    }
+}
+
+fn user_workflows_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("kylver/workflows"));
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/kylver/workflows"))
+}
+
+fn required_capability(action: &Action) -> Capability {
+    match action {
+        Action::ResizeFocused { .. } | Action::ResizeMaster { .. } => Capability::WindowResize,
+        Action::Spawn { .. } => Capability::ProcessSpawn,
+        Action::Quit => Capability::SessionControl,
+        _ => Capability::WindowManage,
+    }
+}
+
+fn build_kylver_api(
+    lua: &Lua,
+    defaults: &BTreeMap<String, DefaultValue>,
+    pending_bindings: Arc<Mutex<Vec<(KeyChord, RegistryKey)>>>,
+) -> mlua::Result<Table> {
+    let api = lua.create_table()?;
+
+    // `kylver.bind(chord_str, callback)`
+    let bind_fn = lua.create_function(move |lua_ctx, (spec, handler): (String, Function)| {
+        let chord = KeyChord::parse(&spec).map_err(mlua::Error::RuntimeError)?;
+        let key = lua_ctx.create_registry_value(handler)?;
+        if let Ok(mut guard) = pending_bindings.lock() {
+            guard.push((chord, key));
+        }
+        Ok(())
+    })?;
+    api.set("bind", bind_fn)?;
+
+    // `kylver.action.*` pure constructors returning declarative action tables
+    let action_tbl = lua.create_table()?;
+    action_tbl.set(
+        "close_focused",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "close_focused"))?,
+    )?;
+    action_tbl.set(
+        "focus_next",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "focus_next"))?,
+    )?;
+    action_tbl.set(
+        "focus_prev",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "focus_prev"))?,
+    )?;
+    action_tbl.set(
+        "swap_master",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "swap_master"))?,
+    )?;
+    action_tbl.set(
+        "toggle_floating",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_floating"))?,
+    )?;
+    action_tbl.set(
+        "quit",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "quit"))?,
+    )?;
+    action_tbl.set(
+        "resize_focused",
+        lua.create_function(|lua_ctx, (dx, dy): (f64, f64)| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "resize_focused")?;
+            tbl.set("dx", dx)?;
+            tbl.set("dy", dy)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "resize_master",
+        lua.create_function(|lua_ctx, delta: f64| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "resize_master")?;
+            tbl.set("delta", delta)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "spawn",
+        lua.create_function(|lua_ctx, (program, args): (String, Option<Table>)| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "spawn")?;
+            tbl.set("program", program)?;
+            if let Some(args_tbl) = args {
+                tbl.set("args", args_tbl)?;
+            }
+            Ok(tbl)
+        })?,
+    )?;
+    api.set("action", action_tbl)?;
+
+    let defaults_tbl = build_defaults_table(lua, defaults)?;
+    api.set("defaults", defaults_tbl)?;
+
+    Ok(api)
+}
+
+fn make_simple_action(lua: &Lua, kind: &str) -> mlua::Result<Table> {
+    let tbl = lua.create_table()?;
+    tbl.set("type", kind)?;
+    Ok(tbl)
+}
+
+fn build_workflow_ctx(
+    lua: &Lua,
+    ctx: &WorkflowContext,
+    defaults: &BTreeMap<String, DefaultValue>,
+) -> mlua::Result<Table> {
+    let tbl = lua.create_table()?;
+    tbl.set("terminal", ctx.terminal.as_str())?;
+    match ctx.focused_id {
+        Some(id) => tbl.set("focused_id", id.0)?,
+        None => tbl.set("focused_id", Value::Nil)?,
+    }
+    tbl.set("window_count", ctx.window_count)?;
+    tbl.set("master_ratio", f64::from(ctx.master_ratio))?;
+    tbl.set("focused_floating", ctx.focused_floating)?;
+    tbl.set("defaults", build_defaults_table(lua, defaults)?)?;
+    Ok(tbl)
+}
+
+fn build_defaults_table(
+    lua: &Lua,
+    defaults: &BTreeMap<String, DefaultValue>,
+) -> mlua::Result<Table> {
+    let tbl = lua.create_table()?;
+    for (k, v) in defaults {
+        match v {
+            DefaultValue::Bool(b) => tbl.set(k.as_str(), *b)?,
+            DefaultValue::Int(i) => tbl.set(k.as_str(), *i)?,
+            DefaultValue::Float(f) => tbl.set(k.as_str(), *f)?,
+            DefaultValue::String(s) => tbl.set(k.as_str(), s.as_str())?,
+        }
+    }
+    Ok(tbl)
+}
+
+fn parse_returned_actions(plugin_id: &str, value: Value) -> mlua::Result<Vec<Action>> {
+    match value {
+        Value::Nil => Ok(Vec::new()),
+        Value::Table(tbl) => {
+            // Allow returning either a single action table `{ type = "..." }` or a list of them.
+            if tbl.get::<Option<String>>("type")?.is_some() {
+                return Ok(vec![parse_single_action(plugin_id, &tbl)?]);
+            }
+            let mut out = Vec::new();
+            for item in tbl.sequence_values::<Table>() {
+                let action_tbl = item?;
+                out.push(parse_single_action(plugin_id, &action_tbl)?);
+            }
+            Ok(out)
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "workflow `{plugin_id}` handler must return nil or action table(s), got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
+    let kind: String = tbl.get("type")?;
+    match kind.as_str() {
+        "close_focused" => Ok(Action::CloseFocused),
+        "focus_next" => Ok(Action::FocusNext),
+        "focus_prev" => Ok(Action::FocusPrev),
+        "swap_master" => Ok(Action::SwapMaster),
+        "toggle_floating" => Ok(Action::ToggleFocusedFloating),
+        "quit" => Ok(Action::Quit),
+        "resize_focused" => {
+            let dx = read_finite_f32(tbl, "dx", 0.0)?;
+            let dy = read_finite_f32(tbl, "dy", 0.0)?;
+            Ok(Action::ResizeFocused { dx, dy })
+        }
+        "resize_master" => {
+            let delta = read_finite_f32(tbl, "delta", 0.0)?;
+            Ok(Action::ResizeMaster { delta })
+        }
+        "spawn" => {
+            let program: String = tbl.get("program")?;
+            let mut args = Vec::new();
+            if let Some(args_tbl) = tbl.get::<Option<Table>>("args")? {
+                for item in args_tbl.sequence_values::<String>() {
+                    args.push(item?);
+                }
+            }
+            Ok(Action::Spawn { program, args })
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "workflow `{plugin_id}` returned unknown action type `{other}`"
+        ))),
+    }
+}
+
+fn read_finite_f32(table: &Table, key: &str, fallback: f32) -> mlua::Result<f32> {
+    let val: f64 = table.get(key)?;
+    if !val.is_finite() {
+        return Ok(fallback);
+    }
+    Ok(val as f32)
+}
