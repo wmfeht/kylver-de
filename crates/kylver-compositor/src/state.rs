@@ -86,6 +86,8 @@ pub struct KylverState {
     pub reconciler: SpringReconciler,
     /// Timestamp of the previous animation tick.
     pub last_tick: Instant,
+    /// Timestamp of the previous `.luau` plugin watcher poll.
+    last_plugin_poll: Instant,
     /// Sandboxed Luau layout plugin registry (active plugin defaults to `kylver.master`).
     pub layout_registry: LayoutPluginRegistry,
     /// Capability-gated Luau keybind & workflow plugin registry (`kylver.keybinds` by default).
@@ -132,6 +134,8 @@ pub struct KylverState {
     pub start_time: Instant,
     /// Set to `true` when the compositor should exit its event loop.
     pub should_quit: bool,
+    /// Set to `true` whenever a Wayland client commits a surface or compositor state changes.
+    pub needs_redraw: bool,
     /// Pending Linux virtual terminal switch requested via `Ctrl+Alt+F1..F12`.
     pub pending_vt_switch: Option<i32>,
     /// Whether renderer buffer bookkeeping (`on_commit_buffer_handler`) should run on commits.
@@ -215,6 +219,7 @@ impl KylverState {
             core: CoreState::new(initial_size),
             reconciler: SpringReconciler::new(SpringConfig::default()),
             last_tick: now,
+            last_plugin_poll: now,
             layout_registry,
             workflow_registry,
             plugin_watcher,
@@ -238,6 +243,7 @@ impl KylverState {
             pointer_location: (0.0, 0.0).into(),
             start_time: now,
             should_quit: false,
+            needs_redraw: true,
             pending_vt_switch: None,
             track_renderer_buffers,
             terminal_cmd,
@@ -274,6 +280,13 @@ impl KylverState {
         }
         // Keep visual state synchronized immediately for snapped live drags and newly opened windows.
         let _ = self.reconciler.reconcile(&self.core, 0.0);
+        self.needs_redraw = true;
+    }
+
+    /// Consumes the pending redraw flag set by Wayland surface commits or reducer actions.
+    #[must_use]
+    pub fn take_needs_redraw(&mut self) -> bool {
+        std::mem::replace(&mut self.needs_redraw, false)
     }
 
     /// Advances critically damped window springs by elapsed frame time. Returns `true` if any
@@ -299,9 +312,17 @@ impl KylverState {
             .or_else(|| self.core.window_at(px, py))
     }
 
-    /// Polls the filesystem watcher and live-reloads `.luau` layout and workflow plugins when
-    /// edited on disk.
+    /// Polls the filesystem watcher (throttled to ~4 Hz) and live-reloads `.luau` layout and
+    /// workflow plugins when edited on disk.
     pub fn poll_plugin_reloads(&mut self) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_plugin_poll)
+            < std::time::Duration::from_millis(250)
+        {
+            return;
+        }
+        self.last_plugin_poll = now;
+
         let changed = self
             .plugin_watcher
             .as_ref()
@@ -687,6 +708,7 @@ impl CompositorHandler for KylverState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.needs_redraw = true;
         // Read committed logical buffer dimensions BEFORE `on_commit_buffer_handler` takes the
         // buffer assignment out of `SurfaceAttributes`.
         let committed_size = smithay::wayland::compositor::with_states(surface, |states| {

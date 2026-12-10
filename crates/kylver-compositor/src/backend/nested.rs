@@ -127,6 +127,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut clients = Vec::new();
     let mut scene = SceneRenderState::new();
+    let mut needs_redraw = true;
 
     while !state.should_quit {
         let status = winit.dispatch_new_events(|event| match event {
@@ -135,56 +136,66 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 let w = size.w.max(1);
                 bar_renderer.resize(w as u32, bar_height_px.max(1) as u32);
                 bar_buffer.render().resize((w, bar_height_px.max(1)));
+                needs_redraw = true;
             }
-            WinitEvent::Input(input) => match input {
-                InputEvent::PointerMotionAbsolute { event } => {
-                    let out_size = state.core.output_size();
-                    let pos = event.position_transformed((out_size.width, out_size.height).into());
-                    if state.core.active_grab().is_none()
-                        && (pos.y < f64::from(BAR_HEIGHT) || bar_renderer.is_pressing())
-                    {
-                        state.pointer_location = pos;
-                        bar_hovered = true;
-                        bar_renderer.pointer_move(pos.x as f32, pos.y as f32);
-                    } else {
-                        if bar_hovered {
-                            bar_renderer.pointer_leave();
-                            bar_hovered = false;
-                        }
-                        state.handle_input_event::<WinitInput>(InputEvent::PointerMotionAbsolute {
-                            event,
-                        });
-                    }
-                }
-                InputEvent::PointerButton { event } => {
-                    const BTN_LEFT: u32 = 0x110;
-                    if state.core.active_grab().is_none()
-                        && (state.pointer_location.y < f64::from(BAR_HEIGHT)
-                            || bar_renderer.is_pressing())
-                    {
-                        if event.button_code() == BTN_LEFT {
-                            let px = state.pointer_location.x as f32;
-                            let py = state.pointer_location.y as f32;
-                            match event.state() {
-                                ButtonState::Pressed => bar_renderer.pointer_down(px, py),
-                                ButtonState::Released => bar_renderer.pointer_up(px, py),
+            WinitEvent::Input(input) => {
+                needs_redraw = true;
+                match input {
+                    InputEvent::PointerMotionAbsolute { event } => {
+                        let out_size = state.core.output_size();
+                        let pos =
+                            event.position_transformed((out_size.width, out_size.height).into());
+                        if state.core.active_grab().is_none()
+                            && (pos.y < f64::from(BAR_HEIGHT) || bar_renderer.is_pressing())
+                        {
+                            state.pointer_location = pos;
+                            bar_hovered = true;
+                            bar_renderer.pointer_move(pos.x as f32, pos.y as f32);
+                        } else {
+                            if bar_hovered {
+                                bar_renderer.pointer_leave();
+                                bar_hovered = false;
                             }
-                            if let Some(ws_id) =
-                                bar_renderer.inspect_state(TopBarState::take_workspace_switch)
-                            {
-                                state.dispatch(Action::SwitchWorkspace(ws_id));
-                            }
+                            state.handle_input_event::<WinitInput>(
+                                InputEvent::PointerMotionAbsolute { event },
+                            );
                         }
-                    } else {
-                        state.handle_input_event::<WinitInput>(InputEvent::PointerButton { event });
                     }
+                    InputEvent::PointerButton { event } => {
+                        const BTN_LEFT: u32 = 0x110;
+                        if state.core.active_grab().is_none()
+                            && (state.pointer_location.y < f64::from(BAR_HEIGHT)
+                                || bar_renderer.is_pressing())
+                        {
+                            if event.button_code() == BTN_LEFT {
+                                let px = state.pointer_location.x as f32;
+                                let py = state.pointer_location.y as f32;
+                                match event.state() {
+                                    ButtonState::Pressed => bar_renderer.pointer_down(px, py),
+                                    ButtonState::Released => bar_renderer.pointer_up(px, py),
+                                }
+                                if let Some(ws_id) =
+                                    bar_renderer.inspect_state(TopBarState::take_workspace_switch)
+                                {
+                                    state.dispatch(Action::SwitchWorkspace(ws_id));
+                                }
+                            }
+                        } else {
+                            state.handle_input_event::<WinitInput>(InputEvent::PointerButton {
+                                event,
+                            });
+                        }
+                    }
+                    other => state.handle_input_event(other),
                 }
-                other => state.handle_input_event(other),
-            },
+            }
             WinitEvent::CloseRequested => {
                 state.should_quit = true;
             }
-            WinitEvent::Focus(_) | WinitEvent::Redraw => {}
+            WinitEvent::Redraw => {
+                needs_redraw = true;
+            }
+            WinitEvent::Focus(_) => {}
         });
 
         if matches!(status, PumpStatus::Exit(_)) || state.should_quit {
@@ -208,46 +219,75 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .dispatch_clients(&mut state)
             .context("Wayland client dispatch failed")?;
 
-        let _animating = state.tick_animations();
-        let _bar_updated = sync_top_bar(&mut state, &mut bar_renderer, &mut bar_buffer);
-
-        let size = backend.window_size();
-        let damage = Rectangle::from_size(size);
-
-        {
-            let (renderer, mut framebuffer) = backend
-                .bind()
-                .map_err(|err| anyhow::anyhow!("failed to bind winit framebuffer: {err}"))?;
-
-            // `build_scene_elements` returns front-to-back order (for DrmCompositor); reverse to
-            // back-to-front painter's order for direct `draw_render_elements`.
-            let mut elements =
-                build_scene_elements(renderer, &state, &mut scene, &bar_buffer, None)?;
-            elements.reverse();
-
-            let mut frame = renderer
-                .render(&mut framebuffer, size, Transform::Flipped180)
-                .map_err(|err| anyhow::anyhow!("failed to start frame: {err}"))?;
-            frame
-                .clear(BG_COLOR, &[damage])
-                .map_err(|err| anyhow::anyhow!("failed to clear frame: {err}"))?;
-            draw_render_elements::<GlesRenderer, _, _>(&mut frame, 1.0, &elements, &[damage])
-                .map_err(|err| anyhow::anyhow!("failed to draw scene elements: {err}"))?;
-            let _ = frame
-                .finish()
-                .map_err(|err| anyhow::anyhow!("failed to finish frame: {err}"))?;
+        if state.take_needs_redraw() {
+            needs_redraw = true;
         }
 
-        state.send_frame_callbacks();
+        let animating = state.tick_animations();
+        let bar_updated = if needs_redraw || animating || bar_renderer.needs_render() {
+            sync_top_bar(&mut state, &mut bar_renderer, &mut bar_buffer)
+        } else {
+            false
+        };
+        if state.take_needs_redraw() {
+            needs_redraw = true;
+        }
+
+        let should_render = needs_redraw
+            || animating
+            || bar_updated
+            || bar_renderer.needs_render()
+            || scene.has_active_crossfades();
+
+        if should_render {
+            let size = backend.window_size();
+            let damage = Rectangle::from_size(size);
+
+            {
+                let (renderer, mut framebuffer) = backend
+                    .bind()
+                    .map_err(|err| anyhow::anyhow!("failed to bind winit framebuffer: {err}"))?;
+
+                // `build_scene_elements` returns front-to-back order (for DrmCompositor); reverse
+                // to back-to-front painter's order for direct `draw_render_elements`.
+                let mut elements =
+                    build_scene_elements(renderer, &state, &mut scene, &bar_buffer, None)?;
+                elements.reverse();
+
+                let mut frame = renderer
+                    .render(&mut framebuffer, size, Transform::Flipped180)
+                    .map_err(|err| anyhow::anyhow!("failed to start frame: {err}"))?;
+                frame
+                    .clear(BG_COLOR, &[damage])
+                    .map_err(|err| anyhow::anyhow!("failed to clear frame: {err}"))?;
+                draw_render_elements::<GlesRenderer, _, _>(&mut frame, 1.0, &elements, &[damage])
+                    .map_err(|err| anyhow::anyhow!("failed to draw scene elements: {err}"))?;
+                let _ = frame
+                    .finish()
+                    .map_err(|err| anyhow::anyhow!("failed to finish frame: {err}"))?;
+            }
+
+            state.send_frame_callbacks();
+            if let Err(err) = backend.submit(Some(&[damage])) {
+                warn!(error = %err, "winit buffer submit failed");
+            }
+            needs_redraw = false;
+        }
+
         display
             .flush_clients()
             .context("Wayland client flush failed")?;
 
-        if let Err(err) = backend.submit(Some(&[damage])) {
-            warn!(error = %err, "winit buffer submit failed");
-        }
-
-        std::thread::sleep(Duration::from_millis(4));
+        let sleep_ms = if animating
+            || bar_renderer.needs_render()
+            || scene.has_active_crossfades()
+            || should_render
+        {
+            4
+        } else {
+            16
+        };
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     info!(wayland_display = %socket_name, "kylver nested dev compositor exited");

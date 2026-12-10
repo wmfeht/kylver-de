@@ -66,6 +66,7 @@ render_elements! {
 }
 
 struct WindowSnapshot {
+    commit: CommitCounter,
     committed_size: Size,
     buffer: TextureBuffer<GlesTexture>,
 }
@@ -106,9 +107,16 @@ impl SceneRenderState {
         self.crossfades.retain(|id, _| live.contains(id));
     }
 
+    fn snapshot_matches_commit(&self, win_id: WindowId, commit: CommitCounter, size: Size) -> bool {
+        self.snapshots
+            .get(&win_id)
+            .is_some_and(|s| s.commit == commit && s.committed_size == size)
+    }
+
     fn update_snapshot(
         &mut self,
         win_id: WindowId,
+        commit: CommitCounter,
         committed_size: Size,
         buffer: TextureBuffer<GlesTexture>,
         now: Instant,
@@ -133,6 +141,7 @@ impl SceneRenderState {
         self.snapshots.insert(
             win_id,
             WindowSnapshot {
+                commit,
                 committed_size,
                 buffer,
             },
@@ -402,17 +411,23 @@ pub fn build_scene_elements(
                 }
             }
 
-            // Capture zero-copy Arc<GlesTexture> snapshot of the root surface for resize crossfades.
+            // Capture zero-copy Arc<GlesTexture> snapshot only when the client committed a new
+            // buffer or size (avoids per-frame TextureBuffer churn during pointer motion).
             let ctx_id = renderer.context_id();
-            let current_tex = with_renderer_surface_state(wl_surface, |rs| {
-                rs.texture::<GlesTexture>(ctx_id)
-                    .map(|tex| (tex.clone(), rs.buffer_scale().max(1), rs.buffer_transform()))
-            })
-            .flatten();
-            if let Some((tex, buf_scale, buf_transform)) = current_tex {
-                let tex_buf =
-                    TextureBuffer::from_texture(renderer, tex, buf_scale, buf_transform, None);
-                scene.update_snapshot(win_id, committed_size, tex_buf, now);
+            let current_commit = with_renderer_surface_state(wl_surface, |rs| rs.current_commit());
+            if let Some(commit) = current_commit
+                && !scene.snapshot_matches_commit(win_id, commit, committed_size)
+            {
+                let current_tex = with_renderer_surface_state(wl_surface, |rs| {
+                    rs.texture::<GlesTexture>(ctx_id)
+                        .map(|tex| (tex.clone(), rs.buffer_scale().max(1), rs.buffer_transform()))
+                })
+                .flatten();
+                if let Some((tex, buf_scale, buf_transform)) = current_tex {
+                    let tex_buf =
+                        TextureBuffer::from_texture(renderer, tex, buf_scale, buf_transform, None);
+                    scene.update_snapshot(win_id, commit, committed_size, tex_buf, now);
+                }
             }
         }
 

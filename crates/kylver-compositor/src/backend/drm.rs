@@ -40,11 +40,7 @@ use smithay::{
     },
     output::OutputModeSource,
     reexports::{
-        calloop::{
-            EventLoop, Interest, Mode as TriggerMode, PostAction,
-            generic::Generic,
-            timer::{TimeoutAction, Timer},
-        },
+        calloop::{EventLoop, Interest, Mode as TriggerMode, PostAction, generic::Generic},
         drm::control::{Device as ControlDevice, Mode, ModeTypeFlags, connector, crtc},
         input::Libinput,
         rustix::fs::OFlags,
@@ -295,7 +291,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         })
         .map_err(|err| anyhow::anyhow!("failed to register libinput backend: {err}"))?;
 
-    // Wake immediately when a new Wayland client connects or an existing client commits.
+    // Wake immediately when a new Wayland client connects or an existing client sends requests.
+    // Do NOT unconditionally force a redraw here: `KylverState::commit` / `dispatch` set
+    // `state.needs_redraw` only when visible content actually changes.
     let listener_poll_fd = listener
         .as_fd()
         .try_clone_to_owned()
@@ -303,10 +301,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     handle
         .insert_source(
             Generic::new(listener_poll_fd, Interest::READ, TriggerMode::Level),
-            |_, _, rt| {
-                rt.needs_redraw = true;
-                Ok(PostAction::Continue)
-            },
+            |_, _, _rt| Ok(PostAction::Continue),
         )
         .map_err(|err| anyhow::anyhow!("failed to register Wayland listener poll fd: {err}"))?;
 
@@ -318,19 +313,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     handle
         .insert_source(
             Generic::new(wayland_poll_fd, Interest::READ, TriggerMode::Level),
-            |_, _, rt| {
-                rt.needs_redraw = true;
-                Ok(PostAction::Continue)
-            },
+            |_, _, _rt| Ok(PostAction::Continue),
         )
         .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
-
-    // Periodic pacing timer so spring animations, plugin reloads, and queued commits never stall.
-    handle
-        .insert_source(Timer::from_duration(Duration::from_millis(8)), |_, _, _| {
-            TimeoutAction::ToDuration(Duration::from_millis(8))
-        })
-        .map_err(|err| anyhow::anyhow!("failed to register pacing timer: {err}"))?;
 
     if let Some(path) = config.ready_file.as_deref() {
         crate::write_ready_file(path, &socket_name)?;
@@ -368,10 +353,27 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     };
 
     let mut clients = Vec::new();
+    let mut animating = false;
 
     while !rt.state.should_quit {
+        let active_motion =
+            animating || rt.bar_renderer.needs_render() || rt.scene.has_active_crossfades();
+        let wait_timeout = if !rt.session_active {
+            // While switched to another VT, sleep deeply until libseat activates us again.
+            Duration::from_millis(500)
+        } else if (rt.needs_redraw || active_motion || rt.first_frame) && !rt.vblank_pending {
+            // Frame is ready to render right now; drain pending input/Wayland without blocking.
+            Duration::ZERO
+        } else if active_motion || rt.vblank_pending {
+            // VBlank event will wake us at exact monitor refresh; short safety cap only.
+            Duration::from_millis(32)
+        } else {
+            // Completely idle: sleep in epoll_wait (4 Hz wake solely for `.luau` file reloads).
+            Duration::from_millis(250)
+        };
+
         event_loop
-            .dispatch(Some(Duration::from_millis(4)), &mut rt)
+            .dispatch(Some(wait_timeout), &mut rt)
             .context("DRM calloop dispatch failed")?;
 
         if rt.state.should_quit {
@@ -384,10 +386,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 .handle()
                 .insert_client(stream, Arc::new(ClientState::default()))
             {
-                Ok(client) => {
-                    clients.push(client);
-                    rt.needs_redraw = true;
-                }
+                Ok(client) => clients.push(client),
                 Err(err) => warn!(error = %err, "failed to insert Wayland client"),
             }
         }
@@ -397,20 +396,35 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .context("Wayland client dispatch failed")?;
 
         rt.state.poll_plugin_reloads();
-        let animating = rt.state.tick_animations();
-        let bar_updated = sync_top_bar(&mut rt.state, &mut rt.bar_renderer, &mut rt.bar_buffer);
+        if rt.state.take_needs_redraw() {
+            rt.needs_redraw = true;
+        }
 
-        let should_render = rt.session_active
-            && !rt.vblank_pending
-            && (rt.needs_redraw
+        // Only advance animations and re-sync the top bar when we can actually submit a frame
+        // (coalesces 1000 Hz mouse events while waiting for VBlank).
+        if rt.session_active && !rt.vblank_pending {
+            animating = rt.state.tick_animations();
+            let bar_updated =
+                if rt.needs_redraw || animating || rt.bar_renderer.needs_render() || rt.first_frame
+                {
+                    sync_top_bar(&mut rt.state, &mut rt.bar_renderer, &mut rt.bar_buffer)
+                } else {
+                    false
+                };
+            if rt.state.take_needs_redraw() {
+                rt.needs_redraw = true;
+            }
+
+            let should_render = rt.needs_redraw
                 || animating
                 || bar_updated
                 || rt.bar_renderer.needs_render()
                 || rt.scene.has_active_crossfades()
-                || rt.first_frame);
+                || rt.first_frame;
 
-        if should_render {
-            render_drm_frame(&mut rt);
+            if should_render {
+                render_drm_frame(&mut rt);
+            }
         }
 
         display
