@@ -8,7 +8,7 @@ use std::{os::unix::fs::MetadataExt, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use kylver_core::{Action, Size};
-use kylver_gpu::RunePanelRenderer;
+use kylver_gpu::{MemfdPanelHost, RunePanelRenderer, VulkanHostContext};
 use kylver_kit::top_bar::{BAR_HEIGHT, TopBarState};
 use smithay::{
     backend::{
@@ -37,8 +37,12 @@ use crate::{
     CompositorConfig,
     backend::{
         launcher::LauncherOverlay,
-        render::{BG_COLOR, SceneRenderState, build_scene_elements, sync_top_bar},
+        render::{
+            BG_COLOR, SceneRenderState, build_scene_elements, sync_memfd_panels, sync_top_bar,
+        },
     },
+    ipc::{IpcServer, resolve_control_socket_path},
+    shell_protocol::spawn_trusted_shell,
     state::{ClientState, KylverState},
     write_ready_file,
     xwayland::XWaylandHost,
@@ -80,7 +84,35 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     )?;
 
     let bar_height_px = BAR_HEIGHT.round() as i32;
+    state.default_top_inset = bar_height_px;
     state.dispatch(Action::SetTopInset(bar_height_px));
+
+    let control_socket_path =
+        resolve_control_socket_path(config.control_socket.as_deref(), &socket_name);
+    let mut ipc_server = match IpcServer::bind(control_socket_path) {
+        Ok(srv) => Some(srv),
+        Err(err) => {
+            warn!(error = %err, "failed to bind control IPC socket; continuing without kylverctl IPC");
+            None
+        }
+    };
+
+    let mut panel_host = match VulkanHostContext::new() {
+        Ok(ctx) => {
+            info!(
+                dmabuf_export = ctx.supports_dmabuf_export(),
+                "initialized Stage A MemfdPanelHost for nested backend"
+            );
+            Some(MemfdPanelHost::new(ctx))
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to initialize VulkanHostContext; out-of-process shell panel rendering disabled"
+            );
+            None
+        }
+    };
 
     let mut bar_renderer = RunePanelRenderer::new(
         TopBarState::default(),
@@ -128,8 +160,24 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         write_ready_file(path, &socket_name)?;
     }
 
+    let mut _shell_child = None;
+    if config.spawn_shell {
+        match spawn_trusted_shell(&display.handle(), None, &socket_name) {
+            Ok((_client, child)) => {
+                _shell_child = Some(child);
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to spawn trusted kylver-shell; continuing with fallback chrome"
+                );
+            }
+        }
+    }
+
     info!(
         wayland_display = %socket_name,
+        control_socket = ?ipc_server.as_ref().map(IpcServer::socket_path),
         width = initial_size.width,
         height = initial_size.height,
         dmabuf_feedback = default_feedback.is_some(),
@@ -158,6 +206,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             }
             WinitEvent::Input(input) => {
                 needs_redraw = true;
+                let use_external_shell = state.shell.has_mounted_panels();
+                if use_external_shell {
+                    if launcher.is_open() {
+                        launcher.close();
+                    }
+                    if bar_hovered {
+                        bar_renderer.pointer_leave();
+                        bar_hovered = false;
+                    }
+                    state.handle_input_event::<WinitInput>(input);
+                    return;
+                }
                 match input {
                     InputEvent::Keyboard { event } if launcher.is_open() => {
                         state.handle_launcher_key::<WinitInput>(event, |mods, raw, modified| {
@@ -282,7 +342,30 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             xw.dispatch(&mut state);
         }
 
-        if state.take_launcher_toggle() {
+        if let Some(ref mut srv) = ipc_server
+            && srv.poll(&mut state)
+        {
+            needs_redraw = true;
+        }
+
+        let panels_updated = if let Some(ref mut host) = panel_host {
+            sync_memfd_panels(&mut state, host, &mut scene, backend.renderer())
+        } else {
+            state.ack_headless_shell_frames();
+            false
+        };
+
+        let use_external_shell = state.shell.has_mounted_panels();
+        if use_external_shell {
+            if launcher.is_open() {
+                launcher.close();
+            }
+            if bar_hovered {
+                bar_renderer.pointer_leave();
+                bar_hovered = false;
+            }
+            let _ = state.take_launcher_toggle();
+        } else if state.take_launcher_toggle() {
             launcher.toggle();
             needs_redraw = true;
         }
@@ -291,17 +374,22 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
 
         let animating = state.tick_animations();
-        let bar_updated = if needs_redraw || animating || bar_renderer.needs_render() {
-            sync_top_bar(&mut state, &mut bar_renderer, &mut bar_buffer)
-        } else {
-            false
-        };
-        if state.take_launcher_toggle() {
+        let bar_updated =
+            if !use_external_shell && (needs_redraw || animating || bar_renderer.needs_render()) {
+                sync_top_bar(&mut state, &mut bar_renderer, &mut bar_buffer)
+            } else {
+                false
+            };
+        if !use_external_shell && state.take_launcher_toggle() {
             launcher.toggle();
             needs_redraw = true;
         }
-        let launcher_updated = launcher.render_if_needed();
-        if let Some(app) = launcher.take_launch() {
+        let launcher_updated = if use_external_shell {
+            false
+        } else {
+            launcher.render_if_needed()
+        };
+        if !use_external_shell && let Some(app) = launcher.take_launch() {
             state.spawn_desktop_app(&app);
             needs_redraw = true;
         }
@@ -311,10 +399,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         let should_render = needs_redraw
             || animating
+            || panels_updated
             || bar_updated
             || launcher_updated
-            || bar_renderer.needs_render()
-            || launcher.needs_render()
+            || (!use_external_shell && (bar_renderer.needs_render() || launcher.needs_render()))
             || scene.has_active_crossfades();
 
         if should_render {
@@ -328,13 +416,17 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
                 // `build_scene_elements` returns front-to-back order (for DrmCompositor); reverse
                 // to back-to-front painter's order for direct `draw_render_elements`.
+                let legacy_bar = (!use_external_shell).then_some(&bar_buffer);
+                let legacy_launcher = (!use_external_shell)
+                    .then(|| launcher.render_ref())
+                    .flatten();
                 let mut elements = build_scene_elements(
                     renderer,
                     &state,
                     &mut scene,
-                    &bar_buffer,
+                    legacy_bar,
                     None,
-                    launcher.render_ref(),
+                    legacy_launcher,
                 )?;
                 elements.reverse();
 
@@ -363,8 +455,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .context("Wayland client flush failed")?;
 
         let sleep_ms = if animating
-            || bar_renderer.needs_render()
-            || launcher.needs_render()
+            || panels_updated
+            || state.shell.any_wants_next_frame()
+            || ipc_server
+                .as_ref()
+                .is_some_and(IpcServer::has_pending_replies)
+            || (!use_external_shell && (bar_renderer.needs_render() || launcher.needs_render()))
             || scene.has_active_crossfades()
             || should_render
         {

@@ -4,6 +4,7 @@
 //! making it ideal for fast isolated CI and integration test harnesses.
 
 use std::{
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
@@ -27,6 +28,8 @@ use tracing::{info, warn};
 
 use crate::{
     CompositorConfig,
+    ipc::{IpcServer, resolve_control_socket_path},
+    shell_protocol::spawn_trusted_shell,
     state::{ClientState, KylverState},
     write_ready_file,
 };
@@ -35,13 +38,24 @@ enum HeadlessControl {
     KeyChord(KeyChord),
     PointerMotion(f64, f64),
     PointerButton(u32, ButtonState),
+    InsertTrustedShell {
+        stream: UnixStream,
+        reply: mpsc::Sender<anyhow::Result<()>>,
+    },
     Stop,
+}
+
+struct HeadlessReadyInfo {
+    socket_name: String,
+    socket_path: PathBuf,
+    control_socket_path: Option<PathBuf>,
 }
 
 /// Running headless compositor instance managed by a background thread (primarily for tests).
 pub struct HeadlessHandle {
     socket_name: String,
     socket_path: PathBuf,
+    control_socket_path: Option<PathBuf>,
     control_tx: channel::Sender<HeadlessControl>,
     join: Option<JoinHandle<anyhow::Result<()>>>,
 }
@@ -57,6 +71,33 @@ impl HeadlessHandle {
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Returns the filesystem path of the bound `kylverctl` control IPC socket, if enabled.
+    #[must_use]
+    pub fn control_socket_path(&self) -> Option<&Path> {
+        self.control_socket_path.as_deref()
+    }
+
+    /// Connects a privileged `kylver-shell` Wayland client (`ClientState::is_trusted_shell = true`)
+    /// directly via an in-memory Unix socket pair, returning the client end of the connection.
+    ///
+    /// # Errors
+    /// Returns an error if creating the socket pair or registering the client fails.
+    pub fn connect_trusted_shell(&self) -> anyhow::Result<UnixStream> {
+        let (parent, child) =
+            UnixStream::pair().context("failed to create UnixStream pair for trusted shell")?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::InsertTrustedShell {
+                stream: parent,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before inserting trusted shell")??;
+        Ok(child)
     }
 
     /// Injects a [`KeyChord`] into the live headless compositor's Luau workflow keybind dispatcher.
@@ -124,7 +165,7 @@ impl Drop for HeadlessHandle {
 /// # Errors
 /// Returns an error if the compositor fails to bind its socket or initialize its state.
 pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle> {
-    let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<(String, PathBuf)>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<HeadlessReadyInfo>>();
     let (control_tx, control_rx) = channel::channel::<HeadlessControl>();
 
     let join = thread::Builder::new()
@@ -132,13 +173,14 @@ pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle
         .spawn(move || run_loop(config, Some(ready_tx), Some(control_rx)))
         .context("failed to spawn headless compositor thread")?;
 
-    let (socket_name, socket_path) = ready_rx
+    let ready = ready_rx
         .recv()
         .context("headless compositor exited before signaling readiness")??;
 
     Ok(HeadlessHandle {
-        socket_name,
-        socket_path,
+        socket_name: ready.socket_name,
+        socket_path: ready.socket_path,
+        control_socket_path: ready.control_socket_path,
         control_tx,
         join: Some(join),
     })
@@ -155,6 +197,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 struct LoopData {
     display: Display<KylverState>,
     state: KylverState,
+    ipc: Option<IpcServer>,
 }
 
 pub(crate) fn bind_socket(
@@ -196,99 +239,159 @@ fn resolve_runtime_socket_path(name: &str) -> PathBuf {
 
 fn run_loop(
     config: CompositorConfig,
-    ready_tx: Option<mpsc::Sender<anyhow::Result<(String, PathBuf)>>>,
+    ready_tx: Option<mpsc::Sender<anyhow::Result<HeadlessReadyInfo>>>,
     control_rx: Option<channel::Channel<HeadlessControl>>,
 ) -> anyhow::Result<()> {
-    let setup = || -> anyhow::Result<(EventLoop<'static, LoopData>, LoopData, String, PathBuf)> {
-        let event_loop: EventLoop<'static, LoopData> =
-            EventLoop::try_new().context("failed to create calloop event loop")?;
-        let display: Display<KylverState> =
-            Display::new().context("failed to create Wayland display")?;
-        let display_handle = display.handle();
+    let is_foreground_cli = ready_tx.is_none();
+    let setup =
+        || -> anyhow::Result<(EventLoop<'static, LoopData>, LoopData, HeadlessReadyInfo)> {
+            let event_loop: EventLoop<'static, LoopData> =
+                EventLoop::try_new().context("failed to create calloop event loop")?;
+            let display: Display<KylverState> =
+                Display::new().context("failed to create Wayland display")?;
+            let display_handle = display.handle();
 
-        let (socket, socket_name, socket_path) = bind_socket(config.socket_name.as_deref())?;
-        let state = KylverState::new(
-            display_handle,
-            socket_name.clone(),
-            config.initial_size,
-            false,
-            config.layouts_dir.as_deref(),
-            config.workflows_dir.as_deref(),
-            config.active_layout.as_deref(),
-        )?;
+            let (socket, socket_name, socket_path) = bind_socket(config.socket_name.as_deref())?;
+            let state = KylverState::new(
+                display_handle,
+                socket_name.clone(),
+                config.initial_size,
+                false,
+                config.layouts_dir.as_deref(),
+                config.workflows_dir.as_deref(),
+                config.active_layout.as_deref(),
+            )?;
 
-        event_loop
-            .handle()
-            .insert_source(
-                Generic::new(socket, Interest::READ, Mode::Level),
-                |_, listener, data: &mut LoopData| {
-                    while let Some(client_stream) = listener.accept()? {
-                        if let Err(err) = data
-                            .display
-                            .handle()
-                            .insert_client(client_stream, Arc::new(ClientState::default()))
-                        {
-                            warn!(error = %err, "failed to insert Wayland client");
-                        }
-                    }
-                    Ok(PostAction::Continue)
-                },
-            )
-            .map_err(|err| anyhow::anyhow!("failed to register socket source: {err}"))?;
+            let control_socket_target = if let Some(explicit) = config.control_socket.as_deref() {
+                Some(explicit.to_path_buf())
+            } else if is_foreground_cli {
+                Some(resolve_control_socket_path(None, &socket_name))
+            } else {
+                None
+            };
 
-        event_loop
-            .handle()
-            .insert_source(
-                Timer::from_duration(Duration::from_millis(8)),
-                |_, _, data: &mut LoopData| {
-                    data.state.poll_plugin_reloads();
-                    let _ = data.state.tick_animations();
-                    data.state.send_frame_callbacks();
-                    TimeoutAction::ToDuration(Duration::from_millis(16))
-                },
-            )
-            .map_err(|err| anyhow::anyhow!("failed to register frame timer: {err}"))?;
+            let ipc = match control_socket_target {
+                Some(path) => Some(IpcServer::bind(path)?),
+                None => None,
+            };
+            let control_socket_path = ipc.as_ref().map(|srv| srv.socket_path().to_path_buf());
 
-        if let Some(rx) = control_rx {
             event_loop
                 .handle()
-                .insert_source(rx, |event, _, data: &mut LoopData| match event {
-                    channel::Event::Msg(HeadlessControl::KeyChord(chord)) => {
-                        let _ = data.state.trigger_key_chord(&chord);
-                    }
-                    channel::Event::Msg(HeadlessControl::PointerMotion(x, y)) => {
-                        let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
-                            .unwrap_or(u32::MAX);
-                        data.state.apply_pointer_motion((x, y).into(), time_ms);
-                    }
-                    channel::Event::Msg(HeadlessControl::PointerButton(button, state)) => {
-                        let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
-                            .unwrap_or(u32::MAX);
-                        data.state.apply_pointer_button(button, state, time_ms);
-                    }
-                    channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
-                        data.state.should_quit = true;
-                    }
-                })
-                .map_err(|err| anyhow::anyhow!("failed to register control channel: {err}"))?;
-        }
+                .insert_source(
+                    Generic::new(socket, Interest::READ, Mode::Level),
+                    |_, listener, data: &mut LoopData| {
+                        while let Some(client_stream) = listener.accept()? {
+                            if let Err(err) = data
+                                .display
+                                .handle()
+                                .insert_client(client_stream, Arc::new(ClientState::default()))
+                            {
+                                warn!(error = %err, "failed to insert Wayland client");
+                            }
+                        }
+                        Ok(PostAction::Continue)
+                    },
+                )
+                .map_err(|err| anyhow::anyhow!("failed to register socket source: {err}"))?;
 
-        if let Some(path) = config.ready_file.as_deref() {
-            write_ready_file(path, &socket_name)?;
-        }
+            if let Some(ref srv) = ipc {
+                let poll_fd = srv.poll_fd()?;
+                event_loop
+                    .handle()
+                    .insert_source(
+                        Generic::new(poll_fd, Interest::READ, Mode::Level),
+                        |_, _, data: &mut LoopData| {
+                            if let Some(ref mut server) = data.ipc {
+                                let _ = server.poll(&mut data.state);
+                            }
+                            Ok(PostAction::Continue)
+                        },
+                    )
+                    .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
+            }
 
-        Ok((
-            event_loop,
-            LoopData { display, state },
-            socket_name,
-            socket_path,
-        ))
-    };
+            event_loop
+                .handle()
+                .insert_source(
+                    Timer::from_duration(Duration::from_millis(8)),
+                    |_, _, data: &mut LoopData| {
+                        data.state.poll_plugin_reloads();
+                        let _ = data.state.tick_animations();
+                        data.state.send_frame_callbacks();
+                        TimeoutAction::ToDuration(Duration::from_millis(16))
+                    },
+                )
+                .map_err(|err| anyhow::anyhow!("failed to register frame timer: {err}"))?;
 
-    let (mut event_loop, mut data, socket_name, socket_path) = match setup() {
+            if let Some(rx) = control_rx {
+                event_loop
+                    .handle()
+                    .insert_source(rx, |event, _, data: &mut LoopData| match event {
+                        channel::Event::Msg(HeadlessControl::KeyChord(chord)) => {
+                            let _ = data.state.trigger_key_chord(&chord);
+                        }
+                        channel::Event::Msg(HeadlessControl::PointerMotion(x, y)) => {
+                            let time_ms =
+                                u32::try_from(data.state.start_time.elapsed().as_millis())
+                                    .unwrap_or(u32::MAX);
+                            data.state.apply_pointer_motion((x, y).into(), time_ms);
+                        }
+                        channel::Event::Msg(HeadlessControl::PointerButton(button, state)) => {
+                            let time_ms =
+                                u32::try_from(data.state.start_time.elapsed().as_millis())
+                                    .unwrap_or(u32::MAX);
+                            data.state.apply_pointer_button(button, state, time_ms);
+                        }
+                        channel::Event::Msg(HeadlessControl::InsertTrustedShell {
+                            stream,
+                            reply,
+                        }) => {
+                            let res = data
+                                .display
+                                .handle()
+                                .insert_client(stream, Arc::new(ClientState::trusted_shell()))
+                                .map(|_| ())
+                                .map_err(|err| {
+                                    anyhow::anyhow!("failed to insert trusted shell client: {err}")
+                                });
+                            let _ = reply.send(res);
+                        }
+                        channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
+                            data.state.should_quit = true;
+                        }
+                    })
+                    .map_err(|err| anyhow::anyhow!("failed to register control channel: {err}"))?;
+            }
+
+            if let Some(path) = config.ready_file.as_deref() {
+                write_ready_file(path, &socket_name)?;
+            }
+
+            let ready_info = HeadlessReadyInfo {
+                socket_name,
+                socket_path,
+                control_socket_path,
+            };
+            Ok((
+                event_loop,
+                LoopData {
+                    display,
+                    state,
+                    ipc,
+                },
+                ready_info,
+            ))
+        };
+
+    let (mut event_loop, mut data, ready) = match setup() {
         Ok(res) => {
             if let Some(tx) = ready_tx {
-                let _ = tx.send(Ok((res.2.clone(), res.3.clone())));
+                let _ = tx.send(Ok(HeadlessReadyInfo {
+                    socket_name: res.2.socket_name.clone(),
+                    socket_path: res.2.socket_path.clone(),
+                    control_socket_path: res.2.control_socket_path.clone(),
+                }));
             }
             res
         }
@@ -300,8 +403,25 @@ fn run_loop(
         }
     };
 
-    info!(wayland_display = %socket_name, path = %socket_path.display(), "kylver headless compositor listening");
-    crate::spawn_initial_command(&config.spawn_command, &socket_name);
+    let mut _shell_child = None;
+    if config.spawn_shell {
+        match spawn_trusted_shell(&data.display.handle(), None, &ready.socket_name) {
+            Ok((_client, child)) => {
+                _shell_child = Some(child);
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to spawn kylver-shell in headless mode");
+            }
+        }
+    }
+
+    info!(
+        wayland_display = %ready.socket_name,
+        path = %ready.socket_path.display(),
+        control_socket = ?ready.control_socket_path,
+        "kylver headless compositor listening"
+    );
+    crate::spawn_initial_command(&config.spawn_command, &ready.socket_name);
 
     while !data.state.should_quit {
         event_loop
@@ -310,11 +430,15 @@ fn run_loop(
         data.display
             .dispatch_clients(&mut data.state)
             .context("Wayland client dispatch failed")?;
+        data.state.ack_headless_shell_frames();
+        if let Some(ref mut srv) = data.ipc {
+            let _ = srv.poll(&mut data.state);
+        }
         data.display
             .flush_clients()
             .context("Wayland client flush failed")?;
     }
 
-    info!(wayland_display = %socket_name, "kylver headless compositor stopped");
+    info!(wayland_display = %ready.socket_name, "kylver headless compositor stopped");
     Ok(())
 }

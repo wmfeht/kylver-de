@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use kylver_core::{Action, Size};
-use kylver_gpu::RunePanelRenderer;
+use kylver_gpu::{MemfdPanelHost, RunePanelRenderer, VulkanHostContext};
 use kylver_kit::top_bar::{BAR_HEIGHT, TopBarState, view as top_bar_view};
 use smithay::{
     backend::{
@@ -56,9 +56,12 @@ use crate::{
     backend::{
         launcher::LauncherOverlay,
         render::{
-            BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer, sync_top_bar,
+            BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer,
+            sync_memfd_panels, sync_top_bar,
         },
     },
+    ipc::{IpcServer, resolve_control_socket_path},
+    shell_protocol::spawn_trusted_shell,
     state::{ClientState, KylverState},
     xwayland::XWaylandHost,
 };
@@ -87,6 +90,8 @@ struct DrmRuntime {
     launcher: LauncherOverlay,
     cursor_buffer: MemoryRenderBuffer,
     scene: SceneRenderState,
+    panel_host: Option<MemfdPanelHost>,
+    ipc_server: Option<IpcServer>,
     bar_hovered: bool,
     session_active: bool,
     vblank_pending: bool,
@@ -213,7 +218,35 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         .into();
 
     let bar_height_px = BAR_HEIGHT.round() as i32;
+    state.default_top_inset = bar_height_px;
     state.dispatch(Action::SetTopInset(bar_height_px));
+
+    let control_socket_path =
+        resolve_control_socket_path(config.control_socket.as_deref(), &socket_name);
+    let ipc_server = match IpcServer::bind(control_socket_path) {
+        Ok(srv) => Some(srv),
+        Err(err) => {
+            warn!(error = %err, "failed to bind DRM control IPC socket; continuing without kylverctl IPC");
+            None
+        }
+    };
+
+    let panel_host = match VulkanHostContext::new() {
+        Ok(ctx) => {
+            info!(
+                dmabuf_export = ctx.supports_dmabuf_export(),
+                "initialized Stage A MemfdPanelHost for DRM backend"
+            );
+            Some(MemfdPanelHost::new(ctx))
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to initialize VulkanHostContext on DRM; out-of-process shell GPU rendering disabled"
+            );
+            None
+        }
+    };
 
     // Advertise zwp_linux_dmabuf_v1 with render-node feedback so GPU clients work seamlessly.
     let dmabuf_formats = renderer.dmabuf_formats();
@@ -341,12 +374,38 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("failed to register XWayland poll fd: {err}"))?;
     }
 
+    if let Some(ref srv) = ipc_server {
+        let ipc_poll_fd = srv.poll_fd()?;
+        handle
+            .insert_source(
+                Generic::new(ipc_poll_fd, Interest::READ, TriggerMode::Level),
+                |_, _, _rt| Ok(PostAction::Continue),
+            )
+            .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
+    }
+
     if let Some(path) = config.ready_file.as_deref() {
         crate::write_ready_file(path, &socket_name)?;
     }
 
+    let mut _shell_child = None;
+    if config.spawn_shell {
+        match spawn_trusted_shell(&display.handle(), None, &socket_name) {
+            Ok((_client, child)) => {
+                _shell_child = Some(child);
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to spawn trusted kylver-shell on DRM; continuing with fallback chrome"
+                );
+            }
+        }
+    }
+
     info!(
         wayland_display = %socket_name,
+        control_socket = ?ipc_server.as_ref().map(IpcServer::socket_path),
         connector = %selected.name,
         width = output_size.width,
         height = output_size.height,
@@ -370,6 +429,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         launcher,
         cursor_buffer,
         scene: SceneRenderState::new(),
+        panel_host,
+        ipc_server,
         bar_hovered: false,
         session_active: true,
         vblank_pending: false,
@@ -381,9 +442,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut animating = false;
 
     while !rt.state.should_quit {
+        let use_external_shell = rt.state.shell.has_mounted_panels();
         let active_motion = animating
-            || rt.bar_renderer.needs_render()
-            || rt.launcher.needs_render()
+            || rt.state.shell.any_wants_next_frame()
+            || rt
+                .ipc_server
+                .as_ref()
+                .is_some_and(IpcServer::has_pending_replies)
+            || (!use_external_shell
+                && (rt.bar_renderer.needs_render() || rt.launcher.needs_render()))
             || rt.scene.has_active_crossfades();
         let wait_timeout = if !rt.session_active {
             // While switched to another VT, sleep deeply until libseat activates us again.
@@ -426,17 +493,46 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             xw.dispatch(&mut rt.state);
         }
 
-        rt.state.poll_plugin_reloads();
-        if rt.state.take_launcher_toggle() {
-            rt.launcher.toggle();
-            if rt.launcher.is_open() {
-                rt.state.deactivate_pointer_constraint();
-            }
+        if let Some(ref mut srv) = rt.ipc_server
+            && srv.poll(&mut rt.state)
+        {
             rt.needs_redraw = true;
         }
-        if let Some(app) = rt.launcher.take_launch() {
-            rt.state.spawn_desktop_app(&app);
+
+        rt.state.poll_plugin_reloads();
+
+        let panels_updated = if let Some(ref mut host) = rt.panel_host {
+            sync_memfd_panels(&mut rt.state, host, &mut rt.scene, &mut rt.renderer)
+        } else {
+            rt.state.ack_headless_shell_frames();
+            false
+        };
+        if panels_updated {
             rt.needs_redraw = true;
+        }
+
+        let use_external_shell = rt.state.shell.has_mounted_panels();
+        if use_external_shell {
+            if rt.launcher.is_open() {
+                rt.launcher.close();
+            }
+            if rt.bar_hovered {
+                rt.bar_renderer.pointer_leave();
+                rt.bar_hovered = false;
+            }
+            let _ = rt.state.take_launcher_toggle();
+        } else {
+            if rt.state.take_launcher_toggle() {
+                rt.launcher.toggle();
+                if rt.launcher.is_open() {
+                    rt.state.deactivate_pointer_constraint();
+                }
+                rt.needs_redraw = true;
+            }
+            if let Some(app) = rt.launcher.take_launch() {
+                rt.state.spawn_desktop_app(&app);
+                rt.needs_redraw = true;
+            }
         }
         if rt.state.take_needs_redraw() {
             rt.needs_redraw = true;
@@ -446,22 +542,29 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         // (coalesces 1000 Hz mouse events while waiting for VBlank).
         if rt.session_active && !rt.vblank_pending {
             animating = rt.state.tick_animations();
-            let bar_updated =
-                if rt.needs_redraw || animating || rt.bar_renderer.needs_render() || rt.first_frame
-                {
-                    sync_top_bar(&mut rt.state, &mut rt.bar_renderer, &mut rt.bar_buffer)
-                } else {
-                    false
-                };
-            if rt.state.take_launcher_toggle() {
+            let bar_updated = if !use_external_shell
+                && (rt.needs_redraw
+                    || animating
+                    || rt.bar_renderer.needs_render()
+                    || rt.first_frame)
+            {
+                sync_top_bar(&mut rt.state, &mut rt.bar_renderer, &mut rt.bar_buffer)
+            } else {
+                false
+            };
+            if !use_external_shell && rt.state.take_launcher_toggle() {
                 rt.launcher.toggle();
                 if rt.launcher.is_open() {
                     rt.state.deactivate_pointer_constraint();
                 }
                 rt.needs_redraw = true;
             }
-            let launcher_updated = rt.launcher.render_if_needed();
-            if let Some(app) = rt.launcher.take_launch() {
+            let launcher_updated = if use_external_shell {
+                false
+            } else {
+                rt.launcher.render_if_needed()
+            };
+            if !use_external_shell && let Some(app) = rt.launcher.take_launch() {
                 rt.state.spawn_desktop_app(&app);
                 rt.needs_redraw = true;
             }
@@ -471,10 +574,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             let should_render = rt.needs_redraw
                 || animating
+                || panels_updated
                 || bar_updated
                 || launcher_updated
-                || rt.bar_renderer.needs_render()
-                || rt.launcher.needs_render()
+                || (!use_external_shell
+                    && (rt.bar_renderer.needs_render() || rt.launcher.needs_render()))
                 || rt.scene.has_active_crossfades()
                 || rt.first_frame;
 
@@ -493,6 +597,25 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 }
 
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
+    if rt.state.shell.has_mounted_panels() {
+        if rt.launcher.is_open() {
+            rt.launcher.close();
+        }
+        if rt.bar_hovered {
+            rt.bar_renderer.pointer_leave();
+            rt.bar_hovered = false;
+        }
+        rt.state.handle_input_event::<LibinputInputBackend>(event);
+        if let Some(vt) = rt.state.take_pending_vt_switch() {
+            info!(vt, "switching virtual terminal via libseat");
+            if let Err(err) = rt.session.change_vt(vt) {
+                warn!(vt, error = %err, "failed to switch virtual terminal");
+            }
+        }
+        rt.needs_redraw = true;
+        return;
+    }
+
     match event {
         InputEvent::Keyboard { event } if rt.launcher.is_open() => {
             let launcher = &mut rt.launcher;
@@ -676,13 +799,18 @@ fn route_pointer_motion(
 }
 
 fn render_drm_frame(rt: &mut DrmRuntime) {
+    let use_external_shell = rt.state.shell.has_mounted_panels();
+    let legacy_bar = (!use_external_shell).then_some(&rt.bar_buffer);
+    let legacy_launcher = (!use_external_shell)
+        .then(|| rt.launcher.render_ref())
+        .flatten();
     let elements = match build_scene_elements(
         &mut rt.renderer,
         &rt.state,
         &mut rt.scene,
-        &rt.bar_buffer,
+        legacy_bar,
         Some(&rt.cursor_buffer),
-        rt.launcher.render_ref(),
+        legacy_launcher,
     ) {
         Ok(elems) => elems,
         Err(err) => {

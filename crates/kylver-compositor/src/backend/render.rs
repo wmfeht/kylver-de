@@ -8,14 +8,20 @@ use std::{
 };
 
 use kylver_core::{Action, Size, WindowId};
-use kylver_gpu::RunePanelRenderer;
+use kylver_gpu::{
+    ExportedDmabuf, GpuError, MemfdPanelHost, PanelId, PanelRenderOutput, RunePanelRenderer,
+};
 use kylver_kit::top_bar::{MIN_WORKSPACE_SLOTS, TopBarState};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_tokens::SemanticTokens;
 use smithay::{
     backend::{
-        allocator::Fourcc,
+        allocator::{
+            Fourcc, Modifier,
+            dmabuf::{Dmabuf, DmabufFlags},
+        },
         renderer::{
-            Color32F, ImportAll, ImportMem, Renderer, Texture,
+            Color32F, ImportAll, ImportDma, ImportMem, Renderer, Texture,
             element::{
                 Id, Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
@@ -30,10 +36,12 @@ use smithay::{
     },
     desktop::PopupManager,
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    reexports::wayland_server::Resource,
     render_elements,
     utils::{Buffer as BufferCoord, IsAlive, Physical, Rectangle, Scale, Transform},
     wayland::compositor::with_states,
 };
+use tracing::warn;
 
 use crate::{
     backend::launcher::LauncherRenderRef,
@@ -62,8 +70,10 @@ pub const CURSOR_HEIGHT: i32 = 22;
 render_elements! {
     /// Unified front-to-back render element enum consumed by `DrmCompositor` and nested drawing.
     pub KylverRenderElement<R> where R: ImportAll + ImportMem, R::TextureId: Texture + Clone + 'static;
-    /// Software cursor overlay or Rune-rendered top status bar / Start Menu panel.
+    /// Software cursor overlay or RGBA8 panel buffer (legacy or out-of-process fallback).
     Memory = MemoryRenderBufferRenderElement<R>,
+    /// Zero-copy imported DMA-BUF texture from `MemfdPanelHost` (`kylver-shell` panels).
+    Texture = TextureRenderElement<R::TextureId>,
     /// Crisp outer window border strips, backdrop scrim, and exposed grow-pad strips.
     Solid = SolidColorRenderElement,
     /// Unclipped Wayland popups, X11 override-redirect menus/tooltips, and client cursors.
@@ -72,6 +82,15 @@ render_elements! {
     Crossfade = CropRenderElement<RescaleRenderElement<TextureRenderElement<R::TextureId>>>,
     /// Live 1:1 Wayland client surface clipped cleanly to the animated window rect.
     Surface = CropRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
+}
+
+enum ShellPanelBacking {
+    Dmabuf(TextureBuffer<GlesTexture>),
+    Memory {
+        buffer: MemoryRenderBuffer,
+        width: u32,
+        height: u32,
+    },
 }
 
 struct WindowSnapshot {
@@ -90,13 +109,16 @@ struct ResizeCrossfade {
 const LAUNCHER_SCRIM_COLOR: Color32F = Color32F::new(0.02, 0.03, 0.05, 0.58);
 
 /// Persistent per-window render bookkeeping shared across frames by both `nested` and `drm`
-/// backends: stable element IDs for borders/pad strips plus zero-copy resize crossfade snapshots.
+/// backends: stable element IDs for borders/pad strips, zero-copy resize crossfade snapshots, and
+/// uploaded DMA-BUF / RGBA8 backings for out-of-process `kylver-shell` panels.
 pub struct SceneRenderState {
     border_ids: HashMap<WindowId, [Id; 4]>,
     pad_ids: HashMap<WindowId, [Id; 2]>,
     scrim_id: Id,
+    shell_scrim_id: Id,
     snapshots: HashMap<WindowId, WindowSnapshot>,
     crossfades: HashMap<WindowId, ResizeCrossfade>,
+    shell_panels: HashMap<PanelId, ShellPanelBacking>,
 }
 
 impl Default for SceneRenderState {
@@ -113,8 +135,70 @@ impl SceneRenderState {
             border_ids: HashMap::new(),
             pad_ids: HashMap::new(),
             scrim_id: Id::new(),
+            shell_scrim_id: Id::new(),
             snapshots: HashMap::new(),
             crossfades: HashMap::new(),
+            shell_panels: HashMap::new(),
+        }
+    }
+
+    /// Removes any cached GPU/CPU texture backing for a destroyed out-of-process shell panel.
+    pub fn remove_shell_panel(&mut self, id: PanelId) {
+        self.shell_panels.remove(&id);
+    }
+
+    /// Clears all cached out-of-process shell panel backings (e.g. after `GPU_LOST` recovery).
+    pub fn clear_shell_panels(&mut self) {
+        self.shell_panels.clear();
+    }
+
+    fn has_shell_panel_backing(&self, id: PanelId) -> bool {
+        self.shell_panels.contains_key(&id)
+    }
+
+    fn set_shell_panel_dmabuf(&mut self, id: PanelId, buffer: TextureBuffer<GlesTexture>) {
+        self.shell_panels
+            .insert(id, ShellPanelBacking::Dmabuf(buffer));
+    }
+
+    fn set_shell_panel_pixels(&mut self, id: PanelId, width: u32, height: u32, rgba: &[u8]) {
+        let w = i32::try_from(width.max(1)).unwrap_or(1);
+        let h = i32::try_from(height.max(1)).unwrap_or(1);
+        let needs_new = !matches!(
+            self.shell_panels.get(&id),
+            Some(ShellPanelBacking::Memory { .. })
+        );
+        if needs_new {
+            let buffer =
+                MemoryRenderBuffer::new(Fourcc::Abgr8888, (w, h), 1, Transform::Normal, None);
+            self.shell_panels.insert(
+                id,
+                ShellPanelBacking::Memory {
+                    buffer,
+                    width: width.max(1),
+                    height: height.max(1),
+                },
+            );
+        }
+        if let Some(ShellPanelBacking::Memory {
+            buffer,
+            width: cur_w,
+            height: cur_h,
+        }) = self.shell_panels.get_mut(&id)
+        {
+            let mut ctx = buffer.render();
+            if *cur_w != width.max(1) || *cur_h != height.max(1) {
+                ctx.resize((w, h));
+                *cur_w = width.max(1);
+                *cur_h = height.max(1);
+            }
+            let _ = ctx.draw(
+                |dst| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                    let len = dst.len().min(rgba.len());
+                    dst[..len].copy_from_slice(&rgba[..len]);
+                    Ok(vec![Rectangle::from_size((w, h).into())])
+                },
+            );
         }
     }
 
@@ -311,6 +395,249 @@ pub fn sync_top_bar(
     updated
 }
 
+/// Synchronizes pending out-of-process `kylver-shell` panel registrations, ring attachments,
+/// resizes, and `commit_frame`s into [`MemfdPanelHost`], imports rendered DMA-BUF textures into
+/// `GlesRenderer` (or uploads RGBA8 pixel fallbacks into per-panel [`MemoryRenderBuffer`]s), and
+/// emits `kylver_shell_panel_v1.frame_done` acknowledgements.
+///
+/// Returns `true` if any panel texture was updated or removed.
+pub fn sync_memfd_panels(
+    state: &mut KylverState,
+    panel_host: &mut MemfdPanelHost,
+    scene: &mut SceneRenderState,
+    renderer: &mut GlesRenderer,
+) -> bool {
+    let mut updated = false;
+
+    for removed_id in state.shell.take_removed_panel_ids() {
+        let _ = panel_host.unregister_panel(removed_id);
+        scene.remove_shell_panel(removed_id);
+        updated = true;
+    }
+
+    if panel_host.gpu_lost() {
+        match panel_host.handle_gpu_reset() {
+            Ok(()) => {
+                scene.clear_shell_panels();
+                state.shell.send_gpu_reset();
+                updated = true;
+            }
+            Err(err) => {
+                warn!(error = %err, "MemfdPanelHost GPU reset recovery failed");
+                return updated;
+            }
+        }
+    }
+
+    let mut trigger_gpu_reset = false;
+    for panel in state.shell.panels_mut() {
+        let width = panel.geometry.width.max(1);
+        let height = panel.geometry.height.max(1);
+
+        if panel_host.panel(panel.id).is_none() {
+            if let Err(err) = panel_host.register_panel(panel.id, &panel.panel_key, width, height) {
+                if matches!(err, GpuError::DeviceLost) {
+                    trigger_gpu_reset = true;
+                }
+                warn!(
+                    panel = %panel.id,
+                    key = %panel.panel_key,
+                    error = %err,
+                    "failed to register out-of-process shell panel on MemfdPanelHost"
+                );
+                if let Some(commit) = panel.pending_commit.take()
+                    && panel.resource.is_alive()
+                {
+                    panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                }
+                continue;
+            }
+        } else if panel_host
+            .panel(panel.id)
+            .is_some_and(|existing| existing.width() != width || existing.height() != height)
+            && let Err(err) = panel_host.resize(panel.id, width, height)
+        {
+            if matches!(err, GpuError::DeviceLost) {
+                trigger_gpu_reset = true;
+            }
+            warn!(panel = %panel.id, width, height, error = %err, "failed to resize shell panel");
+        }
+
+        if let Some(ring) = panel.pending_ring.take()
+            && let Err(err) = panel_host.attach_ring(panel.id, ring)
+        {
+            warn!(panel = %panel.id, error = %err, "failed to attach memfd ring on MemfdPanelHost");
+        }
+
+        if let Some(commit) = panel.pending_commit.take() {
+            match panel_host.ingest_commit(panel.id, &commit) {
+                Ok(rendered) => {
+                    if (rendered || !scene.has_shell_panel_backing(panel.id))
+                        && let Some(output) = panel_host.panel(panel.id).and_then(|p| p.output())
+                    {
+                        match output {
+                            PanelRenderOutput::Dmabuf(exported) => {
+                                match import_exported_dmabuf(renderer, exported) {
+                                    Ok(tex_buf) => {
+                                        scene.set_shell_panel_dmabuf(panel.id, tex_buf);
+                                        updated = true;
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            panel = %panel.id,
+                                            error = %err,
+                                            "failed to import panel DMA-BUF into GlesRenderer"
+                                        );
+                                    }
+                                }
+                            }
+                            PanelRenderOutput::Pixels {
+                                width: pw,
+                                height: ph,
+                                rgba,
+                            } => {
+                                scene.set_shell_panel_pixels(panel.id, *pw, *ph, rgba);
+                                updated = true;
+                            }
+                        }
+                    }
+                    panel.last_frame_seq = Some(commit.frame_seq);
+                    if panel.resource.is_alive() {
+                        panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                }
+                Err(GpuError::DeviceLost) => {
+                    trigger_gpu_reset = true;
+                    if panel.resource.is_alive() {
+                        panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        panel = %panel.id,
+                        frame_seq = commit.frame_seq,
+                        error = %err,
+                        "failed to ingest out-of-process shell panel commit"
+                    );
+                    if panel.resource.is_alive() {
+                        panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                }
+            }
+        }
+    }
+
+    if trigger_gpu_reset {
+        match panel_host.handle_gpu_reset() {
+            Ok(()) => {
+                scene.clear_shell_panels();
+                state.shell.send_gpu_reset();
+                updated = true;
+            }
+            Err(err) => {
+                warn!(error = %err, "MemfdPanelHost GPU reset recovery failed");
+            }
+        }
+    }
+
+    updated
+}
+
+fn import_exported_dmabuf(
+    renderer: &mut GlesRenderer,
+    exported: &ExportedDmabuf,
+) -> anyhow::Result<TextureBuffer<GlesTexture>> {
+    let cloned = exported
+        .try_clone()
+        .map_err(|err| anyhow::anyhow!("failed to duplicate exported DMA-BUF fd: {err}"))?;
+    let fourcc = Fourcc::try_from(cloned.fourcc)
+        .map_err(|err| anyhow::anyhow!("invalid DMA-BUF fourcc {:#x}: {err}", cloned.fourcc))?;
+    let modifier = Modifier::from(cloned.modifier);
+    let w = i32::try_from(cloned.width.max(1)).unwrap_or(1);
+    let h = i32::try_from(cloned.height.max(1)).unwrap_or(1);
+    let mut builder = Dmabuf::builder((w, h), fourcc, modifier, DmabufFlags::empty());
+    builder.add_plane(cloned.fd, 0, cloned.offset, cloned.stride);
+    let dmabuf = builder
+        .build()
+        .ok_or_else(|| anyhow::anyhow!("failed to construct Smithay Dmabuf"))?;
+    let tex = renderer
+        .import_dmabuf(&dmabuf, None)
+        .map_err(|err| anyhow::anyhow!("GlesRenderer::import_dmabuf failed: {err}"))?;
+    Ok(TextureBuffer::from_texture(
+        renderer,
+        tex,
+        1,
+        Transform::Normal,
+        None,
+    ))
+}
+
+fn push_shell_panel_elements_for_layer(
+    elements: &mut Vec<KylverRenderElement<GlesRenderer>>,
+    renderer: &mut GlesRenderer,
+    state: &KylverState,
+    scene: &SceneRenderState,
+    layer: PanelLayer,
+    emitted_launcher_scrim: &mut bool,
+) -> anyhow::Result<()> {
+    let out_size = state.core.output_size();
+    for panel in state.shell.visible_panels_front_to_back() {
+        if panel.layer != layer {
+            continue;
+        }
+        let Some(backing) = scene.shell_panels.get(&panel.id) else {
+            continue;
+        };
+        let pos = (f64::from(panel.geometry.x), f64::from(panel.geometry.y));
+        let alpha = f32::from(panel.last_glass.opacity_u8) / 255.0;
+
+        match backing {
+            ShellPanelBacking::Dmabuf(tex_buf) => {
+                let elem = TextureRenderElement::from_texture_buffer(
+                    pos,
+                    tex_buf,
+                    Some(alpha),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                );
+                elements.push(KylverRenderElement::Texture(elem));
+            }
+            ShellPanelBacking::Memory { buffer, .. } => {
+                let elem = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    pos,
+                    buffer,
+                    Some(alpha),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                )
+                .map_err(|err| {
+                    anyhow::anyhow!("failed to prepare shell panel render element: {err}")
+                })?;
+                elements.push(KylverRenderElement::Memory(elem));
+            }
+        }
+
+        if panel.role == PanelRole::Launcher && !*emitted_launcher_scrim {
+            *emitted_launcher_scrim = true;
+            let scrim_rect = Rectangle::<i32, Physical>::new(
+                (0, 0).into(),
+                (out_size.width.max(1), out_size.height.max(1)).into(),
+            );
+            elements.push(KylverRenderElement::Solid(SolidColorRenderElement::new(
+                scene.shell_scrim_id.clone(),
+                scrim_rect,
+                CommitCounter::default(),
+                LAUNCHER_SCRIM_COLOR,
+                Kind::Unspecified,
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Builds the complete scene element list in **front-to-back** order (required by Smithay's
 /// `DrmCompositor`; nested `winit` drawing reverses this vector to draw back-to-front).
 ///
@@ -320,23 +647,26 @@ pub fn sync_top_bar(
 /// crossfaded across newly committed resize frames.
 ///
 /// # Errors
-/// Returns an error if Smithay fails to upload the bar or cursor memory render buffer.
+/// Returns an error if Smithay fails to upload the bar, shell panel, or cursor memory render
+/// buffer.
 pub fn build_scene_elements(
     renderer: &mut GlesRenderer,
     state: &KylverState,
     scene: &mut SceneRenderState,
-    bar_buffer: &MemoryRenderBuffer,
+    bar_buffer: Option<&MemoryRenderBuffer>,
     cursor_buffer: Option<&MemoryRenderBuffer>,
     launcher: Option<LauncherRenderRef<'_>>,
 ) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
     let now = Instant::now();
     let mut elements = Vec::new();
+    let mut emitted_shell_launcher_scrim = false;
 
     // 1. Pointer cursor (topmost on bare-metal TTY outputs). Honors client cursor surfaces,
     // hidden cursors (e.g. fullscreen YouTube), and active FPS pointer locks while keeping our
-    // software cursor visible over the Start Menu.
+    // software cursor visible over the Start Menu or exclusive shell overlay.
     if let Some(cursor) = cursor_buffer {
-        let force_default_cursor = launcher.is_some();
+        let force_default_cursor =
+            launcher.is_some() || state.shell.has_visible_overlay_or_launcher();
         let locked_hidden = !force_default_cursor && state.is_pointer_locked();
         match &state.cursor_status {
             _ if locked_hidden => {}
@@ -414,7 +744,18 @@ pub fn build_scene_elements(
         }
     }
 
-    // 2. Centered Rune Start Menu overlay + translucent dark scrim when open.
+    // 2a. Out-of-process `kylver-shell` Overlay panels (e.g. Start Menu, modals, HUDs) above
+    // everything including fullscreen windows, with backdrop scrim for `PanelRole::Launcher`.
+    push_shell_panel_elements_for_layer(
+        &mut elements,
+        renderer,
+        state,
+        scene,
+        PanelLayer::Overlay,
+        &mut emitted_shell_launcher_scrim,
+    )?;
+
+    // 2b. Legacy in-process Rune Start Menu overlay + translucent dark scrim (when `--no-shell`).
     if let Some(launcher) = launcher {
         let panel_elem = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
@@ -444,6 +785,16 @@ pub fn build_scene_elements(
             Kind::Unspecified,
         )));
     }
+
+    // 2c. Out-of-process `kylver-shell` Top layer panels (popovers, quick settings, notifications).
+    push_shell_panel_elements_for_layer(
+        &mut elements,
+        renderer,
+        state,
+        scene,
+        PanelLayer::Top,
+        &mut emitted_shell_launcher_scrim,
+    )?;
 
     // Prepare front-to-back window ordering once (reused for both popups and windows).
     let focused_id = state.core.focused_window();
@@ -519,19 +870,30 @@ pub fn build_scene_elements(
         }
     }
 
-    // 4. Top status bar anchored at (0, 0) (hidden while a fullscreen window covers the output).
+    // 4. Docked status bar (out-of-process `kylver-shell` Bar layer panels, or legacy fallback
+    // bar when `--no-shell` / before `kylver-shell` mounts panels). Hidden while fullscreen.
     if !has_fullscreen {
-        let bar_elem = MemoryRenderBufferRenderElement::from_buffer(
+        push_shell_panel_elements_for_layer(
+            &mut elements,
             renderer,
-            (0.0, 0.0),
-            bar_buffer,
-            None,
-            None,
-            None,
-            Kind::Unspecified,
-        )
-        .map_err(|err| anyhow::anyhow!("failed to prepare top bar render element: {err}"))?;
-        elements.push(KylverRenderElement::Memory(bar_elem));
+            state,
+            scene,
+            PanelLayer::Bar,
+            &mut emitted_shell_launcher_scrim,
+        )?;
+        if let Some(bar_buffer) = bar_buffer {
+            let bar_elem = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (0.0, 0.0),
+                bar_buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            )
+            .map_err(|err| anyhow::anyhow!("failed to prepare top bar render element: {err}"))?;
+            elements.push(KylverRenderElement::Memory(bar_elem));
+        }
     }
 
     // 5. Managed windows in front-to-back order.
@@ -682,6 +1044,24 @@ pub fn build_scene_elements(
             }
         }
     }
+
+    // 6. Out-of-process `kylver-shell` Bottom & Background layer panels behind managed windows.
+    push_shell_panel_elements_for_layer(
+        &mut elements,
+        renderer,
+        state,
+        scene,
+        PanelLayer::Bottom,
+        &mut emitted_shell_launcher_scrim,
+    )?;
+    push_shell_panel_elements_for_layer(
+        &mut elements,
+        renderer,
+        state,
+        scene,
+        PanelLayer::Background,
+        &mut emitted_shell_launcher_scrim,
+    )?;
 
     Ok(elements)
 }
