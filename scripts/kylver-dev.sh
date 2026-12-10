@@ -4,13 +4,29 @@ set -euo pipefail
 # Builds kylver, kylver-shell, and kylverctl, then launches an isolated nested kylver development
 # compositor window (with out-of-process GPU-free kylver-shell) and spawns a terminal inside it.
 # Usage: ./scripts/kylver-dev.sh [extra kylver args...]
+# Override build profile via KYLVER_PROFILE=debug|release (default: debug).
 # Override terminal via KYLVER_DEV_TERMINAL (e.g. KYLVER_DEV_TERMINAL=ghostty).
 # Override control socket via KYLVER_DEV_SOCKET.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
-bin_dir="${target_dir}/debug"
+profile="${KYLVER_PROFILE:-debug}"
+
+declare -a cargo_profile_args=()
+case "$profile" in
+  debug)
+    bin_dir="${target_dir}/debug"
+    ;;
+  release)
+    bin_dir="${target_dir}/release"
+    cargo_profile_args+=(--release)
+    ;;
+  *)
+    echo "Unsupported KYLVER_PROFILE='${profile}' (expected 'debug' or 'release')" >&2
+    exit 1
+    ;;
+esac
 
 width="${KYLVER_DEV_WIDTH:-1440}"
 height="${KYLVER_DEV_HEIGHT:-900}"
@@ -24,14 +40,15 @@ for arg in "$@"; do
   fi
 done
 
-echo "==> Building kylver, kylver-shell, and kylverctl"
-cargo build --manifest-path "${repo_root}/Cargo.toml" -p kylver -p kylver-shell -p kylverctl
+echo "==> Building kylver, kylver-shell, and kylverctl (${profile})"
+cargo build --manifest-path "${repo_root}/Cargo.toml" "${cargo_profile_args[@]}" -p kylver -p kylver-shell -p kylverctl
 
 kylver_bin="${bin_dir}/kylver"
 shell_bin="${bin_dir}/kylver-shell"
 ctl_bin="${bin_dir}/kylverctl"
 
 export KYLVER_SHELL_BIN="${shell_bin}"
+export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-${repo_root}/extensions}"
 
 declare -a term_cmd=()
 if [[ -n "${KYLVER_DEV_TERMINAL:-}" ]]; then

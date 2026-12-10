@@ -112,24 +112,104 @@ depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-che
 
 [tasks.build]
 description = "Build release binaries for kylver, kylver-shell, and kylverctl"
-run = "cargo build --workspace --release"
+run = "cargo build --release -p kylver -p kylver-shell -p kylverctl"
+
+[tasks."build:debug"]
+description = "Build debug binaries for kylver, kylver-shell, and kylverctl"
+run = "cargo build -p kylver -p kylver-shell -p kylverctl"
+
+[tasks."build:release"]
+description = "Build release binaries for kylver, kylver-shell, and kylverctl"
+run = "cargo build --release -p kylver -p kylver-shell -p kylverctl"
+
+[tasks."run:debug"]
+description = "Build and run debug kylver + kylver-shell (auto-detects DRM on VT or nested in a desktop session)"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build -p kylver -p kylver-shell -p kylverctl
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+export KYLVER_SHELL_BIN="${target_dir}/debug/kylver-shell"
+export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
+exec "${target_dir}/debug/kylver" "$@"
+'''
+
+[tasks."run:release"]
+description = "Build and run release kylver + kylver-shell (auto-detects DRM on VT or nested in a desktop session)"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --release -p kylver -p kylver-shell -p kylverctl
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+export KYLVER_SHELL_BIN="${target_dir}/release/kylver-shell"
+export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
+exec "${target_dir}/release/kylver" "$@"
+'''
+
+[tasks."vt:debug"]
+description = "Build and run bare-metal TTY/DRM debug kylver + kylver-shell"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build -p kylver -p kylver-shell -p kylverctl
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+export KYLVER_SHELL_BIN="${target_dir}/debug/kylver-shell"
+export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
+exec "${target_dir}/debug/kylver" --backend drm "$@"
+'''
+
+[tasks."vt:release"]
+description = "Build and run bare-metal TTY/DRM release kylver + kylver-shell"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --release -p kylver -p kylver-shell -p kylverctl
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+export KYLVER_SHELL_BIN="${target_dir}/release/kylver-shell"
+export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
+exec "${target_dir}/release/kylver" --backend drm "$@"
+'''
 
 [tasks.dev]
-description = "Launch an isolated nested kylver dev compositor window with a terminal"
+description = "Launch an isolated nested debug kylver dev compositor window with a terminal"
 raw_args = true
-run = "./scripts/kylver-dev.sh"
+run = "KYLVER_PROFILE=debug ./scripts/kylver-dev.sh"
+
+[tasks."dev:debug"]
+description = "Launch an isolated nested debug kylver dev compositor window with a terminal"
+raw_args = true
+run = "KYLVER_PROFILE=debug ./scripts/kylver-dev.sh"
+
+[tasks."dev:release"]
+description = "Launch an isolated nested release kylver dev compositor window with a terminal"
+raw_args = true
+run = "KYLVER_PROFILE=release ./scripts/kylver-dev.sh"
 
 [tasks.dev-compositor]
-description = "Run the kylver compositor binary directly"
+description = "Run the debug kylver compositor binary directly"
 raw_args = true
 run = "cargo run -p kylver --"
 
 [tasks.dev-shell]
-description = "Run the kylver-shell daemon binary"
+description = "Run the debug kylver-shell daemon binary"
 raw_args = true
 run = "cargo run -p kylver-shell --"
 
 [tasks.ctl]
-description = "Run the kylverctl CLI"
+description = "Run the debug kylverctl CLI"
 raw_args = true
 run = "cargo run -p kylverctl --"
+
+[tasks."ctl:debug"]
+description = "Run the debug kylverctl CLI"
+raw_args = true
+run = "cargo run -p kylverctl --"
+
+[tasks."ctl:release"]
+description = "Run the release kylverctl CLI"
+raw_args = true
+run = "cargo run --release -p kylverctl --"
