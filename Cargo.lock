@@ -1678,6 +1678,18 @@ dependencies = [
 [[package]]
 name = "kylver-shell-ui"
 version = "0.1.0"
+dependencies = [
+ "kylver-kit",
+ "kylver-protocol",
+ "kylver-services",
+ "kylver-shell-core",
+ "kylver-tokens",
+ "rune",
+ "rune-kit",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
 
 [[package]]
 name = "kylver-ssd"
