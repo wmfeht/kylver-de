@@ -12,11 +12,16 @@ use std::{
 
 use anyhow::Context;
 use kylver_core::Size;
-use kylver_gpu::{MemfdPanelHost, VulkanHostContext};
+use kylver_gpu::{DecorationRenderHost, MemfdPanelHost, VulkanHostContext};
 use smithay::{
     backend::{
         egl::EGLDevice,
-        renderer::{Frame, ImportDma, Renderer, gles::GlesRenderer, utils::draw_render_elements},
+        renderer::{
+            Frame, ImportDma, Renderer,
+            gles::GlesRenderer,
+            sync::SyncPoint,
+            utils::{Buffer as SmithayBuffer, draw_render_elements},
+        },
         winit::{self, WinitEvent, WinitInput},
     },
     reexports::{
@@ -30,7 +35,10 @@ use tracing::{info, warn};
 
 use crate::{
     CompositorConfig, SdNotifyGuard,
-    backend::render::{BG_COLOR, SceneRenderState, build_scene_elements, sync_memfd_panels},
+    backend::render::{
+        SceneRenderState, build_scene_elements, collect_client_buffers, sync_memfd_panels,
+        sync_window_decorations, theme_clear_color,
+    },
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
     shell_protocol::spawn_trusted_shell,
@@ -64,7 +72,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let initial_phys = backend.window_size();
     let initial_size = Size::new(initial_phys.w, initial_phys.h);
 
-    let mut state = KylverState::new(
+    let theme_store = match config.user_theme_path.clone() {
+        Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
+        None => kylver_tokens::ThemeStore::load_default(),
+    };
+    let mut state = KylverState::new_with_theme_store(
         display_handle,
         socket_name.clone(),
         initial_size,
@@ -72,6 +84,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.layouts_dir.as_deref(),
         config.workflows_dir.as_deref(),
         config.active_layout.as_deref(),
+        theme_store,
     )?;
 
     let control_socket_path =
@@ -84,20 +97,27 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
     };
 
-    let mut panel_host = match VulkanHostContext::new() {
+    let (mut panel_host, mut decoration_host) = match VulkanHostContext::new() {
         Ok(ctx) => {
             info!(
                 dmabuf_export = ctx.supports_dmabuf_export(),
-                "initialized Stage A MemfdPanelHost for nested backend"
+                "initialized Stage A MemfdPanelHost & DecorationRenderHost for nested backend"
             );
-            Some(MemfdPanelHost::new(ctx))
+            let deco_host = match DecorationRenderHost::new(&ctx) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize DecorationRenderHost on nested; using fallback borders");
+                    None
+                }
+            };
+            (Some(MemfdPanelHost::new(ctx)), deco_host)
         }
         Err(err) => {
             warn!(
                 error = %err,
-                "failed to initialize VulkanHostContext; out-of-process shell panel rendering disabled"
+                "failed to initialize VulkanHostContext; out-of-process shell & Rune SSD rendering disabled"
             );
-            None
+            (None, None)
         }
     };
 
@@ -167,12 +187,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut clients = Vec::new();
     let mut scene = SceneRenderState::new();
+    let mut pending_frame_buffers: Vec<(SyncPoint, Vec<SmithayBuffer>)> = Vec::new();
     let mut needs_redraw = true;
 
     const NESTED_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
     while !state.should_quit {
         let loop_start = Instant::now();
+        pending_frame_buffers.retain(|(sync, _)| !sync.is_reached());
         let status = winit.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
                 let new_size = Size::new(size.w, size.h);
@@ -198,6 +220,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         state.poll_plugin_reloads();
         let _ = state.poll_capture_completions();
+        if state.take_pending_output_change().is_some() {
+            needs_redraw = true;
+        }
 
         // Accept any pending Wayland client connections.
         while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
@@ -244,14 +269,28 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             needs_redraw = true;
         }
 
-        let should_render =
-            needs_redraw || animating || panels_updated || scene.has_active_crossfades();
+        let deco_updated = if let (Some(host), Some(deco_host)) =
+            (panel_host.as_ref(), decoration_host.as_mut())
+        {
+            sync_window_decorations(&state, host, deco_host, &mut scene, backend.renderer())
+        } else {
+            false
+        };
+
+        let wallpaper_updated = scene.sync_wallpaper(&state);
+
+        let should_render = needs_redraw
+            || animating
+            || panels_updated
+            || deco_updated
+            || wallpaper_updated
+            || scene.has_active_crossfades();
 
         if should_render {
             let size = backend.window_size();
             let damage = Rectangle::from_size(size);
 
-            {
+            let (frame_sync, client_buffers) = {
                 let (renderer, mut framebuffer) = backend
                     .bind()
                     .map_err(|err| anyhow::anyhow!("failed to bind winit framebuffer: {err}"))?;
@@ -259,21 +298,28 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 // `build_scene_elements` returns front-to-back order (for DrmCompositor); reverse
                 // to back-to-front painter's order for direct `draw_render_elements`.
                 let mut elements = build_scene_elements(renderer, &state, &mut scene, None)?;
+                let client_buffers = collect_client_buffers(renderer, &elements);
                 elements.reverse();
 
                 let mut frame = renderer
                     .render(&mut framebuffer, size, Transform::Flipped180)
                     .map_err(|err| anyhow::anyhow!("failed to start frame: {err}"))?;
+                let clear_color = theme_clear_color(&state);
                 frame
-                    .clear(BG_COLOR, &[damage])
+                    .clear(clear_color, &[damage])
                     .map_err(|err| anyhow::anyhow!("failed to clear frame: {err}"))?;
                 draw_render_elements::<GlesRenderer, _, _>(&mut frame, 1.0, &elements, &[damage])
                     .map_err(|err| anyhow::anyhow!("failed to draw scene elements: {err}"))?;
-                let _ = frame
+                let sync = frame
                     .finish()
                     .map_err(|err| anyhow::anyhow!("failed to finish frame: {err}"))?;
+                (sync, client_buffers)
+            };
+            if !client_buffers.is_empty() && !frame_sync.is_reached() {
+                pending_frame_buffers.push((frame_sync, client_buffers));
             }
 
+            state.record_presented_frame();
             state.send_frame_callbacks();
             if let Err(err) = backend.submit(Some(&[damage])) {
                 warn!(error = %err, "winit buffer submit failed");

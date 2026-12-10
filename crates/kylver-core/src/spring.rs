@@ -479,6 +479,7 @@ mod tests {
             Action::BeginResize {
                 window: w1,
                 pointer: (400.0, 300.0),
+                edges: None,
             },
         );
         let _ = reduce(

@@ -96,6 +96,7 @@ fn main() -> anyhow::Result<()> {
         workflows_dir: cli.workflows_dir,
         active_layout: cli.layout,
         control_socket: cli.control_socket,
+        user_theme_path: None,
         spawn_shell: !cli.no_shell,
     };
 

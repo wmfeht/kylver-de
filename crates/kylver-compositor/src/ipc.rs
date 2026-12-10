@@ -20,9 +20,10 @@ use std::{
 use anyhow::Context;
 use kylver_core::{Action, WindowId};
 use kylver_protocol::ipc::{
-    CaptureAction, ControlRequest, ControlResponse, ThemeCommand, bind_listener,
-    socket_path_for_display,
+    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, MonitorCommand,
+    ThemeCommand, WallpaperCommand, bind_listener, socket_path_for_display,
 };
+use kylver_tokens::WallpaperFit;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
@@ -536,6 +537,13 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
         ControlRequest::Theme { command } => {
             DispatchOutcome::Immediate(handle_theme_command(state, command))
         }
+        ControlRequest::Decoration { command } => {
+            DispatchOutcome::Immediate(handle_decoration_command(state, command))
+        }
+        ControlRequest::Wallpaper { command } => handle_wallpaper_command(state, command),
+        ControlRequest::Monitor { command } => {
+            DispatchOutcome::Immediate(handle_monitor_command(state, command))
+        }
         ControlRequest::Launcher {
             action,
             route,
@@ -641,6 +649,16 @@ fn handle_theme_command(state: &mut KylverState, command: ThemeCommand) -> Contr
                 }),
             )
         }
+        ThemeCommand::List => {
+            let snap = state.theme_store.snapshot();
+            ControlResponse::ok_data(
+                "themes",
+                json!({
+                    "themes": state.theme_store.available_themes(),
+                    "active": snap.active_preset,
+                }),
+            )
+        }
         ThemeCommand::Reload => {
             let snap = state.reload_theme();
             ControlResponse::ok_data(
@@ -678,5 +696,239 @@ fn handle_theme_command(state: &mut KylverState, command: ThemeCommand) -> Contr
                 }),
             )
         }
+    }
+}
+
+fn handle_decoration_command(
+    state: &mut KylverState,
+    command: DecorationCommand,
+) -> ControlResponse {
+    match command {
+        DecorationCommand::Get => ControlResponse::ok_data(
+            "decoration",
+            json!({
+                "active_decoration": state.decoration_registry.active_id(),
+                "loaded": state.decoration_registry.is_plugin_loaded(),
+                "revision": state.decoration_registry.revision(),
+            }),
+        ),
+        DecorationCommand::List => ControlResponse::ok_data(
+            "decorations",
+            json!({
+                "decorations": state.decoration_registry.ordered_decoration_ids(),
+                "active": state.decoration_registry.active_id(),
+            }),
+        ),
+        DecorationCommand::Set { id } => match state.set_decoration_pack(&id) {
+            Ok(canonical) => ControlResponse::ok_data(
+                format!("Decoration set to {canonical}"),
+                json!({
+                    "active_decoration": canonical,
+                    "revision": state.decoration_registry.revision(),
+                }),
+            ),
+            Err(err) => ControlResponse::err(err),
+        },
+        DecorationCommand::Reload => {
+            state.reload_decorations();
+            ControlResponse::ok_data(
+                format!(
+                    "Decorations reloaded ({}, rev {})",
+                    state.decoration_registry.active_id(),
+                    state.decoration_registry.revision()
+                ),
+                json!({
+                    "active_decoration": state.decoration_registry.active_id(),
+                    "decorations": state.decoration_registry.ordered_decoration_ids(),
+                    "revision": state.decoration_registry.revision(),
+                }),
+            )
+        }
+    }
+}
+
+fn handle_wallpaper_command(state: &mut KylverState, command: WallpaperCommand) -> DispatchOutcome {
+    match command {
+        WallpaperCommand::Get => {
+            let snap = state.theme_store.snapshot();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                "wallpaper",
+                json!({
+                    "wallpaper": snap.tokens.wallpaper,
+                    "fit": snap.tokens.wallpaper_fit.as_str(),
+                    "theme": snap.active_preset,
+                    "revision": snap.revision,
+                }),
+            ))
+        }
+        WallpaperCommand::List { all } => {
+            let snap = state.theme_store.snapshot();
+            let active = snap.tokens.wallpaper.as_deref();
+            let entries: Vec<serde_json::Value> = state
+                .list_wallpapers(all)
+                .into_iter()
+                .map(|entry| {
+                    let path_str = entry.path.to_string_lossy().into_owned();
+                    let is_active = active.is_some_and(|a| a == path_str);
+                    json!({
+                        "path": path_str,
+                        "filename": entry.filename,
+                        "label": entry.label,
+                        "theme_slug": entry.theme_slug,
+                        "is_user": entry.is_user,
+                        "is_active": is_active,
+                    })
+                })
+                .collect();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                "wallpapers",
+                json!({
+                    "wallpapers": entries,
+                    "active": snap.tokens.wallpaper,
+                    "theme": snap.active_preset,
+                }),
+            ))
+        }
+        WallpaperCommand::Set { path, fit } => {
+            let parsed_fit = match fit.as_deref() {
+                Some(raw) => match WallpaperFit::parse_str(raw) {
+                    Some(f) => Some(f),
+                    None => {
+                        return DispatchOutcome::Immediate(ControlResponse::err(format!(
+                            "unknown wallpaper fit mode `{raw}` (expected cover, contain, stretch, or center)"
+                        )));
+                    }
+                },
+                None => None,
+            };
+            match state.set_wallpaper(&path, parsed_fit) {
+                Ok(snap) => DispatchOutcome::Immediate(ControlResponse::ok_data(
+                    format!(
+                        "Wallpaper set to {}",
+                        snap.tokens.wallpaper.as_deref().unwrap_or(&path)
+                    ),
+                    json!({
+                        "wallpaper": snap.tokens.wallpaper,
+                        "fit": snap.tokens.wallpaper_fit.as_str(),
+                        "theme": snap.active_preset,
+                        "revision": snap.revision,
+                    }),
+                )),
+                Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+            }
+        }
+        WallpaperCommand::Next => match state.cycle_wallpaper(1) {
+            Ok(snap) => DispatchOutcome::Immediate(ControlResponse::ok_data(
+                format!(
+                    "Wallpaper set to {}",
+                    snap.tokens.wallpaper.as_deref().unwrap_or("none")
+                ),
+                json!({
+                    "wallpaper": snap.tokens.wallpaper,
+                    "fit": snap.tokens.wallpaper_fit.as_str(),
+                    "theme": snap.active_preset,
+                    "revision": snap.revision,
+                }),
+            )),
+            Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+        },
+        WallpaperCommand::Prev => match state.cycle_wallpaper(-1) {
+            Ok(snap) => DispatchOutcome::Immediate(ControlResponse::ok_data(
+                format!(
+                    "Wallpaper set to {}",
+                    snap.tokens.wallpaper.as_deref().unwrap_or("none")
+                ),
+                json!({
+                    "wallpaper": snap.tokens.wallpaper,
+                    "fit": snap.tokens.wallpaper_fit.as_str(),
+                    "theme": snap.active_preset,
+                    "revision": snap.revision,
+                }),
+            )),
+            Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+        },
+        WallpaperCommand::Clear => {
+            let snap = state.clear_wallpaper();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                "Wallpaper cleared",
+                json!({
+                    "wallpaper": snap.tokens.wallpaper,
+                    "theme": snap.active_preset,
+                    "revision": snap.revision,
+                }),
+            ))
+        }
+        WallpaperCommand::Picker => relay_shell_command(
+            state,
+            "luau-modal",
+            "toggle",
+            &["kylver.wallpaper-picker".to_owned()],
+        ),
+    }
+}
+
+fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> ControlResponse {
+    match command {
+        MonitorCommand::List => {
+            let outputs = vec![state.output_info.clone()];
+            match serde_json::to_value(&outputs) {
+                Ok(data) => ControlResponse::ok_data("monitors", data),
+                Err(err) => ControlResponse::err(format!("failed to serialize monitors: {err}")),
+            }
+        }
+        MonitorCommand::Get { name } => {
+            if let Some(ref requested) = name
+                && !requested.trim().is_empty()
+                && requested.trim() != state.output_info.name
+            {
+                return ControlResponse::err(format!(
+                    "unknown monitor `{}` (connected: {})",
+                    requested.trim(),
+                    state.output_info.name
+                ));
+            }
+            match serde_json::to_value(&state.output_info) {
+                Ok(data) => ControlResponse::ok_data(state.output_info.name.clone(), data),
+                Err(err) => ControlResponse::err(format!("failed to serialize monitor: {err}")),
+            }
+        }
+        MonitorCommand::Set {
+            name,
+            width,
+            height,
+            refresh_mhz,
+            scale_120,
+            transform,
+            x,
+            y,
+            mirror_of,
+        } => match state.apply_monitor_set(
+            &name,
+            width,
+            height,
+            refresh_mhz,
+            scale_120,
+            transform,
+            x,
+            y,
+            mirror_of,
+        ) {
+            Ok(updated) => match serde_json::to_value(&updated) {
+                Ok(data) => ControlResponse::ok_data(
+                    format!(
+                        "Monitor {} set to {}x{}@{:.2}Hz (scale {:.2}x, rot {}°)",
+                        updated.name,
+                        updated.width,
+                        updated.height,
+                        f64::from(updated.refresh_mhz) / 1000.0,
+                        f64::from(updated.scale_120) / 120.0,
+                        u16::from(updated.transform % 4) * 90,
+                    ),
+                    data,
+                ),
+                Err(err) => ControlResponse::err(format!("failed to serialize monitor: {err}")),
+            },
+            Err(err) => ControlResponse::err(err),
+        },
     }
 }

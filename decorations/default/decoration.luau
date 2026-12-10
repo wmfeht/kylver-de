@@ -1,0 +1,134 @@
+--!strict
+
+-- Default `kylver.default` window decoration pack.
+-- Pure declarative cascade compiled once on load/hot-reload into pure Rust (zero per-frame Luau).
+
+return {
+	base = {
+		radius = { token = "base_radius", scale = 2.0, continuous = true },
+		border = {
+			width = 2,
+			placement = "outside",
+			color = "border.subtle",
+		},
+		shadows = {
+			{
+				x = 0,
+				y = 8,
+				blur = 20,
+				spread = 0,
+				color = "#000000",
+				opacity = 0.38,
+				punch_out = true,
+			},
+		},
+		glow = {},
+		transition = { enabled = true, stiffness = 420, damping = 34 },
+	},
+	rules = {
+		{
+			when = { focused = true },
+			border = {
+				width = 2,
+				placement = "outside",
+				color = "border.accent",
+			},
+			glow = {
+				{
+					placement = "outer",
+					blur = 18,
+					spread = 1,
+					color = "surface.accent",
+					opacity = 0.26,
+				},
+				{
+					placement = "inner",
+					blur = 4,
+					spread = 0,
+					color = "border.accent",
+					opacity = 0.14,
+				},
+			},
+		},
+		{
+			when = { grabbed = true },
+			border = {
+				width = 3,
+				placement = "outside",
+				color = "text.warning",
+			},
+			shadows = {
+				{
+					x = 0,
+					y = 16,
+					blur = 32,
+					spread = 2,
+					color = "#000000",
+					opacity = 0.55,
+					punch_out = true,
+				},
+			},
+			glow = {
+				{
+					placement = "outer",
+					blur = 22,
+					spread = 2,
+					color = "text.warning",
+					opacity = 0.32,
+				},
+			},
+		},
+		{
+			when = { drop_target = true },
+			border = {
+				width = 3,
+				placement = "outside",
+				style = "dashed",
+				dash = 10,
+				gap = 6,
+				speed = 28,
+				color = "text.success",
+			},
+			glow = {
+				{
+					placement = "outer",
+					blur = 16,
+					spread = 1,
+					color = "text.success",
+					opacity = 0.30,
+				},
+			},
+		},
+		{
+			when = { floating = true },
+			shadows = {
+				{
+					x = 0,
+					y = 14,
+					blur = 30,
+					spread = 0,
+					color = "#000000",
+					opacity = 0.48,
+					punch_out = true,
+				},
+				{
+					x = 0,
+					y = 3,
+					blur = 8,
+					spread = 0,
+					color = "#000000",
+					opacity = 0.28,
+					punch_out = true,
+				},
+			},
+		},
+		{
+			when = { fullscreen = true },
+			enabled = false,
+		},
+		{
+			when = { decoration_style = "none" },
+			enabled = false,
+		},
+	},
+}

@@ -9,9 +9,9 @@ use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
 use kylver_luau::{ExtensionManager, ModalChrome, ModalCtx, ModalPlacement, ModalSpec};
 use kylver_services::ServiceSlice;
 use kylver_shell_core::{
-    ActiveModalState, ComponentHost, KeyboardMode, LUAU_MODAL_SURFACE_ID, LogicalRect, PanelRole,
-    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement,
-    SurfaceSpec,
+    ActiveModal, ActiveModalState, ComponentHost, KeyboardMode, LUAU_MODAL_SURFACE_ID, LogicalRect,
+    PanelRole, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer,
+    SurfacePlacement, SurfaceSpec,
 };
 use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
 
@@ -146,6 +146,87 @@ impl ShellComponent for LuauModalSurface {
 
     fn on_hide(&mut self) {
         self.image_pool.clear();
+    }
+
+    fn on_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<serde_json::Value, String> {
+        match action {
+            "close" | "hide" => {
+                self.dismiss_active("command", dispatcher);
+                Ok(serde_json::json!({ "visible": false }))
+            }
+            "open" | "show" | "toggle" => {
+                let requested = args
+                    .first()
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("luau-modal `{action}` requires a modal ID"))?;
+                let is_toggle = action == "toggle";
+                let (resolved_id, spec) = {
+                    let mgr = self
+                        .extensions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let resolved = mgr
+                        .resolve_modal_id(requested)
+                        .ok_or_else(|| format!("unknown modal `{requested}`"))?;
+                    let spec = mgr.modal_spec(&resolved).unwrap_or_default();
+                    (resolved, spec)
+                };
+
+                if is_toggle && self.active_modal.is_active(&resolved_id) {
+                    self.dismiss_active("toggle", dispatcher);
+                    return Ok(serde_json::json!({
+                        "modal_id": resolved_id,
+                        "visible": false,
+                    }));
+                }
+
+                let previous = self.active_modal.set(ActiveModal {
+                    ext_id: resolved_id.clone(),
+                    args: serde_json::json!({}),
+                    monitor: None,
+                    spec,
+                });
+
+                self.open_generation = self.open_generation.saturating_add(1);
+                let modal_ctx = ModalCtx {
+                    monitor_name: "primary".to_owned(),
+                    monitor_width: 1920,
+                    monitor_height: 1080,
+                    scale: 1.0,
+                    font_scale: 1.0,
+                    corner_radius: 10.0,
+                    reduce_motion: false,
+                    is_light: false,
+                    args: serde_json::json!({}),
+                    open_generation: self.open_generation,
+                };
+                {
+                    let mut mgr = self
+                        .extensions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(prev) = previous
+                        && prev.ext_id != resolved_id
+                    {
+                        mgr.on_modal_close(&prev.ext_id, "replaced");
+                    }
+                    let _ = mgr.on_modal_open(&resolved_id, serde_json::json!({}), &modal_ctx);
+                }
+                dispatcher.dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                dispatcher.dispatch(ShellAction::RequestRedraw);
+                Ok(serde_json::json!({
+                    "modal_id": resolved_id,
+                    "visible": true,
+                }))
+            }
+            other => Err(format!("unsupported luau-modal command `{other}`")),
+        }
     }
 
     fn on_key(

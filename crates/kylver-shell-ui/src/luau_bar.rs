@@ -136,15 +136,21 @@ impl LuauBarExtensions {
         ids.into_iter().map(|(_, id)| id).collect()
     }
 
-    /// Builds a [`RightIndicatorsHook`] that renders active Luau bar extensions inside
-    /// [`crate::bar::StatusBar`]'s right zone (falling back to an empty `Vec` when no extensions
-    /// are loaded).
+    /// Builds a [`RightIndicatorsHook`] that renders active `right`-section Luau bar extensions
+    /// inside [`crate::bar::StatusBar`]'s right zone (falling back to an empty `Vec` when no
+    /// right-section extensions are loaded).
     #[must_use]
     pub fn right_indicators_hook(&self) -> RightIndicatorsHook {
         let composer = self.clone();
         Arc::new(
             move |ctx: &SurfaceContext, look: &KylverLook, edge: BarEdge, metrics: BarMetrics| {
-                composer.render_section_for::<StatusBarState>(ctx, look, edge, metrics, None)
+                composer.render_section_for::<StatusBarState>(
+                    ctx,
+                    look,
+                    edge,
+                    metrics,
+                    Some(BarSection::Right),
+                )
             },
         )
     }
@@ -483,6 +489,67 @@ return ext
         assert!(
             anchors.any_for_owner("test.hello").is_some(),
             "bar extension must record anchor rect into BarAnchorRegistry"
+        );
+    }
+
+    #[test]
+    fn right_indicators_hook_excludes_left_and_center_bar_extensions() {
+        let tmp = TempDir::new().expect("tempdir");
+        for (id, section) in [
+            ("test.left", "left"),
+            ("test.center", "center"),
+            ("test.right", "right"),
+        ] {
+            let ext_dir = tmp.path().join(id);
+            std::fs::create_dir_all(&ext_dir).expect("mkdir");
+            std::fs::write(
+                ext_dir.join("manifest.toml"),
+                format!(
+                    r#"
+id = "{id}"
+name = "{id}"
+version = "0.1.0"
+kinds = ["bar"]
+[defaults]
+section = "{section}"
+"#
+                ),
+            )
+            .expect("write manifest");
+            std::fs::write(
+                ext_dir.join("init.luau"),
+                r#"
+local ext = {}
+function ext.render_bar(_state, _ctx)
+    return ui.text("widget")
+end
+return ext
+"#,
+            )
+            .expect("write script");
+        }
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let mgr = Arc::new(Mutex::new(mgr));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let composer = LuauBarExtensions::new(mgr, anchors, ShellDispatcher::noop());
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let ctx = SurfaceContext::new("bar:DP-1", snap, None, (1280.0, 30.0), 1.0, true);
+        let look = KylverLook::default();
+        let hook = composer.right_indicators_hook();
+        let rendered = hook(&ctx, &look, BarEdge::Top, BarMetrics::from_look(&look));
+        assert_eq!(
+            rendered.len(),
+            1,
+            "right_indicators_hook must only render right-section extensions"
         );
     }
 }

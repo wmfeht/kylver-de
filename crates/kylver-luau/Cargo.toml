@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 kylver-core.workspace = true
+kylver-tokens.workspace = true
 mlua.workspace = true
 notify.workspace = true
 serde.workspace = true

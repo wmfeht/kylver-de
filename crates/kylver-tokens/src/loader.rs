@@ -1,6 +1,7 @@
 //! Sparse TOML theme overrides, layered system/user config loading, and atomic [`ThemeStore`]
 //! reloads.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,11 +12,17 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::color::Rgba;
 use crate::error::TokenError;
-use crate::presets::{DEFAULT_PRESET_NAME, preset_by_name};
+use crate::presets::{BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, preset_by_name};
 use crate::tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
+use crate::wallpaper::{
+    WallpaperFit, WallpaperState, default_wallpaper_dirs, user_wallpaper_state_path,
+};
 
 /// Immutable distribution-level theme override file path.
 pub const SYSTEM_THEME_PATH: &str = "/usr/share/kylver/theme.toml";
+
+/// Immutable distribution-level directory containing named `.toml` themes.
+pub const SYSTEM_THEMES_DIR: &str = "/usr/share/kylver/themes";
 
 /// Resolves the per-user theme override path: `$XDG_CONFIG_HOME/kylver/theme.toml` or
 /// `~/.config/kylver/theme.toml`.
@@ -26,6 +33,141 @@ pub fn user_theme_path() -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     Some(PathBuf::from(home).join(".config/kylver/theme.toml"))
+}
+
+/// Resolves the per-user named themes directory: `$XDG_CONFIG_HOME/kylver/themes` or
+/// `~/.config/kylver/themes`.
+#[must_use]
+pub fn user_themes_dir() -> Option<PathBuf> {
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(config_home).join("kylver/themes"));
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".config/kylver/themes"))
+}
+
+/// Returns the default named theme search directories in ascending precedence order
+/// (`/usr/share/kylver/themes`, then `~/.config/kylver/themes`).
+#[must_use]
+pub fn default_themes_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from(SYSTEM_THEMES_DIR)];
+    if let Some(user_dir) = user_themes_dir()
+        && !dirs.contains(&user_dir)
+    {
+        dirs.push(user_dir);
+    }
+    dirs
+}
+
+/// Derives companion `themes/` directories alongside optional system and user `theme.toml` paths
+/// (preserving ascending precedence so user themes override system themes).
+#[must_use]
+pub fn themes_dirs_for_paths(system_path: Option<&Path>, user_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for path in [system_path, user_path].into_iter().flatten() {
+        if let Some(parent) = path.parent() {
+            let candidate = parent.join("themes");
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+/// Normalizes a theme slug (trimmed, lowercase, `_` replaced with `-`).
+#[must_use]
+pub fn normalize_theme_slug(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+/// Discovers named `.toml` themes across `dirs` (ascending precedence: later directories override
+/// earlier directories on slug collision).
+#[must_use]
+pub fn discover_themes_in_dirs(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let slug = normalize_theme_slug(stem);
+            if !slug.is_empty() {
+                discovered.insert(slug, path);
+            }
+        }
+    }
+    discovered.into_iter().collect()
+}
+
+/// Returns all available theme slugs (built-in presets in canonical order followed by discovered
+/// custom `.toml` themes from `dirs`, deduplicated).
+#[must_use]
+pub fn available_theme_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<String> = BUNDLED_PRESET_NAMES
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect();
+    for (slug, _) in discover_themes_in_dirs(dirs) {
+        if !names.iter().any(|existing| existing == &slug) {
+            names.push(slug);
+        }
+    }
+    names
+}
+
+/// Resolves a theme by slug against custom `.toml` files in `dirs` (highest precedence wins)
+/// before falling back to built-in presets.
+#[must_use]
+pub fn resolve_theme_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<(String, SemanticTokens)> {
+    let mut visited = HashSet::new();
+    resolve_theme_recursive(name, dirs, &mut visited)
+}
+
+/// Resolves a theme by slug against the default system and user `themes/` directories and
+/// built-in presets.
+#[must_use]
+pub fn resolve_theme_default(name: &str) -> Option<(String, SemanticTokens)> {
+    resolve_theme_in_dirs(name, &default_themes_dirs())
+}
+
+fn resolve_theme_recursive(
+    name: &str,
+    dirs: &[PathBuf],
+    visited: &mut HashSet<String>,
+) -> Option<(String, SemanticTokens)> {
+    let slug = normalize_theme_slug(name);
+    if slug.is_empty() {
+        return None;
+    }
+
+    if !visited.contains(&slug)
+        && let Some((_, path)) = discover_themes_in_dirs(dirs)
+            .into_iter()
+            .find(|(candidate, _)| candidate == &slug)
+        && let Ok(ov) = ThemeOverride::from_toml_file(&path)
+    {
+        visited.insert(slug.clone());
+        let mut tokens = SemanticTokens::dark_default();
+        let _ = ov.apply_to_with_visited(&mut tokens, dirs, visited);
+        if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+            tokens.name = slug.clone();
+        }
+        visited.remove(&slug);
+        return Some((slug, tokens.normalized()));
+    }
+
+    preset_by_name(&slug).map(|preset| (preset.name.clone(), preset))
 }
 
 /// Sparse surface color overrides (`[surface]`).
@@ -223,6 +365,16 @@ pub struct ThemeOverride {
         deserialize_with = "deserialize_optional_roundness"
     )]
     pub roundness: Option<f32>,
+    /// Optional window decoration pack identifier override (e.g. `"kylver.default"`,
+    /// `"kylver.neon"`, `"kylver.minimal"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoration: Option<String>,
+    /// Optional desktop wallpaper image path override (empty string clears wallpaper).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallpaper: Option<String>,
+    /// Optional desktop wallpaper scaling/alignment fit mode override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallpaper_fit: Option<WallpaperFit>,
     /// Sparse surface color overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<SurfaceOverride>,
@@ -278,11 +430,34 @@ impl ThemeOverride {
     ///
     /// Returns the canonical preset slug when [`Self::preset`] resolved to a known preset.
     pub fn apply_to(&self, tokens: &mut SemanticTokens) -> Option<String> {
+        self.apply_to_with_dirs(tokens, &[])
+    }
+
+    /// Applies this sparse override onto `tokens`, resolving [`Self::preset`] against custom
+    /// `.toml` themes in `themes_dirs` before falling back to built-in presets.
+    ///
+    /// Returns the canonical theme/preset slug when [`Self::preset`] resolved.
+    pub fn apply_to_with_dirs(
+        &self,
+        tokens: &mut SemanticTokens,
+        themes_dirs: &[PathBuf],
+    ) -> Option<String> {
+        let mut visited = HashSet::new();
+        self.apply_to_with_visited(tokens, themes_dirs, &mut visited)
+    }
+
+    fn apply_to_with_visited(
+        &self,
+        tokens: &mut SemanticTokens,
+        themes_dirs: &[PathBuf],
+        visited: &mut HashSet<String>,
+    ) -> Option<String> {
         let mut resolved_preset = None;
         if let Some(preset_name) = self.preset.as_deref()
-            && let Some(preset_tokens) = preset_by_name(preset_name)
+            && let Some((slug, preset_tokens)) =
+                resolve_theme_recursive(preset_name, themes_dirs, visited)
         {
-            resolved_preset = Some(preset_tokens.name.clone());
+            resolved_preset = Some(slug);
             *tokens = preset_tokens;
         }
 
@@ -300,6 +475,19 @@ impl ThemeOverride {
         }
         if let Some(roundness) = self.roundness {
             tokens.roundness = clamp_roundness(roundness);
+        }
+        if let Some(decoration) = self.decoration.as_deref() {
+            let trimmed = decoration.trim();
+            if !trimmed.is_empty() {
+                tokens.decoration = trimmed.to_owned();
+            }
+        }
+        if let Some(wallpaper) = self.wallpaper.as_deref() {
+            let trimmed = wallpaper.trim();
+            tokens.wallpaper = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(fit) = self.wallpaper_fit {
+            tokens.wallpaper_fit = fit;
         }
 
         if let Some(surface) = &self.surface {
@@ -463,7 +651,8 @@ pub struct ThemeSnapshot {
 }
 
 /// Loads layered theme overrides from `system_path` and `user_path` onto the built-in default
-/// (`kylver-dark`).
+/// (`kylver-dark`), resolving named themes from companion `themes/` directories alongside each
+/// path.
 ///
 /// Missing, unreadable, or malformed TOML files are skipped gracefully so a broken edit never
 /// prevents the compositor or shell from rendering with a valid theme.
@@ -472,21 +661,59 @@ pub fn load_merged_from_paths(
     system_path: Option<&Path>,
     user_path: Option<&Path>,
 ) -> ThemeSnapshot {
+    let themes_dirs = themes_dirs_for_paths(system_path, user_path);
+    load_merged_from_paths_with_dirs(system_path, user_path, &themes_dirs)
+}
+
+/// Loads layered theme overrides from `system_path` and `user_path` using explicit named-theme
+/// search directories `themes_dirs`.
+#[must_use]
+pub fn load_merged_from_paths_with_dirs(
+    system_path: Option<&Path>,
+    user_path: Option<&Path>,
+    themes_dirs: &[PathBuf],
+) -> ThemeSnapshot {
+    load_merged_from_paths_with_state(system_path, user_path, themes_dirs, None)
+}
+
+/// Loads layered theme overrides from `system_path` and `user_path`, resolving named themes from
+/// `themes_dirs` and applying remembered per-theme wallpaper selections from `wallpaper_state_path`
+/// unless `user_path` explicitly overrides `wallpaper`.
+#[must_use]
+pub fn load_merged_from_paths_with_state(
+    system_path: Option<&Path>,
+    user_path: Option<&Path>,
+    themes_dirs: &[PathBuf],
+    wallpaper_state_path: Option<&Path>,
+) -> ThemeSnapshot {
     let mut tokens = SemanticTokens::dark_default();
     let mut active_preset = DEFAULT_PRESET_NAME.to_owned();
+    let mut user_overrode_wallpaper = false;
 
     if let Some(path) = system_path
         && let Ok(ov) = ThemeOverride::from_toml_file(path)
-        && let Some(preset) = ov.apply_to(&mut tokens)
+        && let Some(preset) = ov.apply_to_with_dirs(&mut tokens, themes_dirs)
     {
         active_preset = preset;
     }
 
     if let Some(path) = user_path
         && let Ok(ov) = ThemeOverride::from_toml_file(path)
-        && let Some(preset) = ov.apply_to(&mut tokens)
     {
-        active_preset = preset;
+        user_overrode_wallpaper = ov.wallpaper.is_some();
+        if let Some(preset) = ov.apply_to_with_dirs(&mut tokens, themes_dirs) {
+            active_preset = preset;
+        }
+    }
+
+    if !user_overrode_wallpaper && let Some(state_path) = wallpaper_state_path {
+        let state = WallpaperState::load_from_file(state_path);
+        if let Some(entry) = state.get(&active_preset)
+            && !entry.path.trim().is_empty()
+        {
+            tokens.wallpaper = Some(entry.path.clone());
+            tokens.wallpaper_fit = entry.fit;
+        }
     }
 
     ThemeSnapshot {
@@ -496,12 +723,16 @@ pub fn load_merged_from_paths(
     }
 }
 
-/// Thread-safe, atomic theme store supporting lock-light reads and live TOML reloads.
+/// Thread-safe, atomic theme store supporting lock-light reads, named personal themes, live TOML
+/// reloads, per-theme wallpapers, and atomic user override persistence.
 #[derive(Debug, Clone)]
 pub struct ThemeStore {
     snapshot: Arc<RwLock<Arc<ThemeSnapshot>>>,
     system_path: Option<PathBuf>,
     user_path: Option<PathBuf>,
+    themes_dirs: Vec<PathBuf>,
+    wallpaper_state_path: Option<PathBuf>,
+    wallpaper_dirs: Vec<PathBuf>,
 }
 
 impl Default for ThemeStore {
@@ -522,31 +753,152 @@ impl ThemeStore {
             revision: 1,
             active_preset,
         });
+        let system_path = Some(PathBuf::from(SYSTEM_THEME_PATH));
+        let user_path = user_theme_path();
+        let themes_dirs = themes_dirs_for_paths(system_path.as_deref(), user_path.as_deref());
         Self {
             snapshot: Arc::new(RwLock::new(initial)),
-            system_path: Some(PathBuf::from(SYSTEM_THEME_PATH)),
-            user_path: user_theme_path(),
+            system_path,
+            user_path,
+            themes_dirs,
+            wallpaper_state_path: user_wallpaper_state_path(),
+            wallpaper_dirs: default_wallpaper_dirs(),
         }
     }
 
-    /// Loads the layered theme from [`SYSTEM_THEME_PATH`] and [`user_theme_path`].
+    /// Loads the layered theme from [`SYSTEM_THEME_PATH`], [`user_theme_path`], and
+    /// [`user_wallpaper_state_path`].
     #[must_use]
     pub fn load_default() -> Self {
-        Self::load_from_paths(Some(PathBuf::from(SYSTEM_THEME_PATH)), user_theme_path())
+        let system_path = Some(PathBuf::from(SYSTEM_THEME_PATH));
+        let user_path = user_theme_path();
+        let themes_dirs = themes_dirs_for_paths(system_path.as_deref(), user_path.as_deref());
+        Self::load_from_paths_full(
+            system_path,
+            user_path,
+            themes_dirs,
+            user_wallpaper_state_path(),
+            default_wallpaper_dirs(),
+        )
     }
 
-    /// Loads the layered theme from explicit system and user override paths.
+    /// Loads the layered theme from explicit system and user override paths, automatically
+    /// searching sibling `themes/` and `wallpapers/` directories and a sibling `wallpapers.toml`
+    /// state file alongside `user_path` (hermetic for isolated tests).
     #[must_use]
     pub fn load_from_paths(system_path: Option<PathBuf>, user_path: Option<PathBuf>) -> Self {
-        let initial = Arc::new(load_merged_from_paths(
+        let themes_dirs = themes_dirs_for_paths(system_path.as_deref(), user_path.as_deref());
+        let wallpaper_state_path = user_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|p| p.join("wallpapers.toml"));
+        let mut wallpaper_dirs = Vec::new();
+        for path in [user_path.as_deref(), system_path.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(parent) = path.parent() {
+                let candidate = parent.join("wallpapers");
+                if !wallpaper_dirs.contains(&candidate) {
+                    wallpaper_dirs.push(candidate);
+                }
+            }
+        }
+        Self::load_from_paths_full(
+            system_path,
+            user_path,
+            themes_dirs,
+            wallpaper_state_path,
+            wallpaper_dirs,
+        )
+    }
+
+    /// Loads the layered theme from explicit system/user paths and named-theme directories.
+    #[must_use]
+    pub fn load_from_paths_with_dirs(
+        system_path: Option<PathBuf>,
+        user_path: Option<PathBuf>,
+        themes_dirs: Vec<PathBuf>,
+    ) -> Self {
+        let wallpaper_state_path = user_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|p| p.join("wallpapers.toml"));
+        Self::load_from_paths_full(
+            system_path,
+            user_path,
+            themes_dirs,
+            wallpaper_state_path,
+            Vec::new(),
+        )
+    }
+
+    /// Loads the layered theme with explicit theme, wallpaper-state, and wallpaper-search paths.
+    #[must_use]
+    pub fn load_from_paths_full(
+        system_path: Option<PathBuf>,
+        user_path: Option<PathBuf>,
+        themes_dirs: Vec<PathBuf>,
+        wallpaper_state_path: Option<PathBuf>,
+        wallpaper_dirs: Vec<PathBuf>,
+    ) -> Self {
+        let initial = Arc::new(load_merged_from_paths_with_state(
             system_path.as_deref(),
             user_path.as_deref(),
+            &themes_dirs,
+            wallpaper_state_path.as_deref(),
         ));
         Self {
             snapshot: Arc::new(RwLock::new(initial)),
             system_path,
             user_path,
+            themes_dirs,
+            wallpaper_state_path,
+            wallpaper_dirs,
         }
+    }
+
+    /// Returns the configured system override path, if any.
+    #[must_use]
+    pub fn system_path(&self) -> Option<&Path> {
+        self.system_path.as_deref()
+    }
+
+    /// Returns the configured per-user override path, if any.
+    #[must_use]
+    pub fn user_path(&self) -> Option<&Path> {
+        self.user_path.as_deref()
+    }
+
+    /// Returns the configured named-theme directories in ascending precedence order.
+    #[must_use]
+    pub fn themes_dirs(&self) -> &[PathBuf] {
+        &self.themes_dirs
+    }
+
+    /// Returns the configured per-theme wallpaper state path (`wallpapers.toml`), if any.
+    #[must_use]
+    pub fn wallpaper_state_path(&self) -> Option<&Path> {
+        self.wallpaper_state_path.as_deref()
+    }
+
+    /// Returns the configured wallpaper discovery roots.
+    #[must_use]
+    pub fn wallpaper_dirs(&self) -> &[PathBuf] {
+        &self.wallpaper_dirs
+    }
+
+    /// Returns all available theme slugs (built-in presets plus discovered `.toml` themes in
+    /// [`Self::themes_dirs`]).
+    #[must_use]
+    pub fn available_themes(&self) -> Vec<String> {
+        available_theme_names_in_dirs(&self.themes_dirs)
+    }
+
+    /// Resolves a named theme (checking [`Self::themes_dirs`] before built-in presets).
+    #[must_use]
+    pub fn resolve_theme(&self, name: &str) -> Option<(String, SemanticTokens)> {
+        resolve_theme_in_dirs(name, &self.themes_dirs)
     }
 
     /// Returns a cheap cloned handle to the current immutable [`ThemeSnapshot`].
@@ -565,11 +917,16 @@ impl ThemeStore {
         self.snapshot().revision
     }
 
-    /// Reloads the configured system and user TOML paths, atomically swaps the active snapshot,
-    /// and bumps [`ThemeSnapshot::revision`].
+    /// Reloads the configured system and user TOML paths (and per-theme wallpaper state),
+    /// atomically swaps the active snapshot, and bumps [`ThemeSnapshot::revision`].
     #[must_use]
     pub fn reload(&self) -> Arc<ThemeSnapshot> {
-        let loaded = load_merged_from_paths(self.system_path.as_deref(), self.user_path.as_deref());
+        let loaded = load_merged_from_paths_with_state(
+            self.system_path.as_deref(),
+            self.user_path.as_deref(),
+            &self.themes_dirs,
+            self.wallpaper_state_path.as_deref(),
+        );
         let mut guard = self
             .snapshot
             .write()
@@ -593,7 +950,7 @@ impl ThemeStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut tokens = guard.tokens.clone();
         let active_preset = ov
-            .apply_to(&mut tokens)
+            .apply_to_with_dirs(&mut tokens, &self.themes_dirs)
             .unwrap_or_else(|| guard.active_preset.clone());
         let next = Arc::new(ThemeSnapshot {
             tokens,
@@ -604,13 +961,45 @@ impl ThemeStore {
         next
     }
 
+    /// Resolves and activates a named theme (custom `.toml` in [`Self::themes_dirs`] or built-in
+    /// preset) in memory without writing to disk, applying any remembered per-theme wallpaper.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::UnknownPreset`] if `name` does not match any custom or built-in theme.
+    pub fn set_theme(&self, name: &str) -> Result<Arc<ThemeSnapshot>, TokenError> {
+        let Some((slug, mut tokens)) = self.resolve_theme(name) else {
+            return Err(TokenError::UnknownPreset(name.to_owned()));
+        };
+        if let Some(state_path) = self.wallpaper_state_path.as_deref() {
+            let state = WallpaperState::load_from_file(state_path);
+            if let Some(entry) = state.get(&slug)
+                && !entry.path.trim().is_empty()
+            {
+                tokens.wallpaper = Some(entry.path.clone());
+                tokens.wallpaper_fit = entry.fit;
+            }
+        }
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = Arc::new(ThemeSnapshot {
+            tokens: tokens.normalized(),
+            revision: guard.revision.saturating_add(1),
+            active_preset: slug,
+        });
+        *guard = Arc::clone(&next);
+        Ok(next)
+    }
+
     /// Replaces the stored tokens directly, atomically swapping and bumping
     /// [`ThemeSnapshot::revision`].
     #[must_use]
     pub fn replace(&self, tokens: SemanticTokens) -> Arc<ThemeSnapshot> {
         let normalized = tokens.normalized();
-        let active_preset = preset_by_name(&normalized.name)
-            .map_or_else(|| DEFAULT_PRESET_NAME.to_owned(), |preset| preset.name);
+        let active_preset = self
+            .resolve_theme(&normalized.name)
+            .map_or_else(|| DEFAULT_PRESET_NAME.to_owned(), |(slug, _)| slug);
         let mut guard = self
             .snapshot
             .write()
@@ -622,6 +1011,159 @@ impl ThemeStore {
         });
         *guard = Arc::clone(&next);
         next
+    }
+
+    /// Persists `preset = "<preset_name>"` into the configured user `theme.toml` (when present)
+    /// and clears any stale top-level `decoration` or `wallpaper` override so the chosen theme's
+    /// own decoration pack and remembered per-theme wallpaper apply cleanly.
+    ///
+    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] if the existing file cannot be
+    /// parsed or written atomically.
+    pub fn persist_user_preset(&self, preset_name: &str) -> Result<(), TokenError> {
+        let slug = normalize_theme_slug(preset_name);
+        self.update_user_toml_table(|table| {
+            table.insert("preset".to_owned(), toml::Value::String(slug));
+            table.remove("decoration");
+            table.remove("wallpaper");
+            table.remove("wallpaper_fit");
+        })
+    }
+
+    /// Persists a per-theme wallpaper selection into `wallpapers.toml` (and clears any stale
+    /// global `wallpaper` override in `theme.toml` if present). Passing `path = None` clears the
+    /// remembered wallpaper for `theme_slug`.
+    ///
+    /// Returns `Ok(())` as a no-op when [`Self::wallpaper_state_path`] is `None`.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on write failure.
+    pub fn persist_user_wallpaper(
+        &self,
+        theme_slug: &str,
+        path: Option<&str>,
+        fit: Option<WallpaperFit>,
+    ) -> Result<(), TokenError> {
+        if let Some(state_path) = self.wallpaper_state_path.as_deref() {
+            let mut state = WallpaperState::load_from_file(state_path);
+            match path.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    let effective_fit = fit.unwrap_or_else(|| {
+                        state
+                            .get(theme_slug)
+                            .map_or(WallpaperFit::Cover, |existing| existing.fit)
+                    });
+                    state.set(theme_slug, p.to_owned(), effective_fit);
+                }
+                None => {
+                    state.clear(theme_slug);
+                }
+            }
+            state.save_to_file(state_path)?;
+        }
+        if let Some(user_path) = self.user_path.as_deref()
+            && user_path.exists()
+        {
+            let _ = self.update_user_toml_table(|table| {
+                table.remove("wallpaper");
+                table.remove("wallpaper_fit");
+            });
+        }
+        Ok(())
+    }
+
+    /// Persists `decoration = "<decoration_id>"` into the configured user `theme.toml`.
+    ///
+    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
+    pub fn persist_user_decoration(&self, decoration_id: &str) -> Result<(), TokenError> {
+        let trimmed = decoration_id.trim().to_owned();
+        self.update_user_toml_table(|table| {
+            table.insert("decoration".to_owned(), toml::Value::String(trimmed));
+        })
+    }
+
+    /// Persists `roundness = <0..=200>` into the configured user `theme.toml`.
+    ///
+    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
+    pub fn persist_user_roundness(&self, roundness: f32) -> Result<(), TokenError> {
+        let percent = i64::from((clamp_roundness(roundness) * 100.0).round() as u16);
+        self.update_user_toml_table(|table| {
+            table.insert("roundness".to_owned(), toml::Value::Integer(percent));
+        })
+    }
+
+    /// Persists `[typography] base_size = <px>` into the configured user `theme.toml`.
+    ///
+    /// Clamps `px` to `[8.0, 28.0]`. Returns `Ok(())` as a no-op when [`Self::user_path`] is
+    /// `None`.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
+    pub fn persist_user_base_size(&self, px: f32) -> Result<(), TokenError> {
+        let clamped = f64::from(px.clamp(8.0, 28.0));
+        self.update_user_toml_table(|table| {
+            let entry = table
+                .entry("typography".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !entry.is_table() {
+                *entry = toml::Value::Table(toml::Table::new());
+            }
+            if let Some(typo) = entry.as_table_mut() {
+                typo.insert("base_size".to_owned(), toml::Value::Float(clamped));
+            }
+        })
+    }
+
+    fn update_user_toml_table(
+        &self,
+        mutate: impl FnOnce(&mut toml::Table),
+    ) -> Result<(), TokenError> {
+        let Some(path) = self.user_path.as_deref() else {
+            return Ok(());
+        };
+        let mut table = if path.exists() {
+            let raw = fs::read_to_string(path).map_err(|err| TokenError::Io {
+                path: path.display().to_string(),
+                message: err.to_string(),
+            })?;
+            toml::from_str::<toml::Table>(&raw)
+                .map_err(|err| TokenError::InvalidToml(err.to_string()))?
+        } else {
+            toml::Table::new()
+        };
+
+        mutate(&mut table);
+
+        let serialized = toml::to_string_pretty(&table)
+            .map_err(|err| TokenError::InvalidToml(err.to_string()))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| TokenError::Io {
+                path: parent.display().to_string(),
+                message: err.to_string(),
+            })?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("theme.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, serialized).map_err(|err| TokenError::Io {
+            path: tmp_path.display().to_string(),
+            message: err.to_string(),
+        })?;
+        fs::rename(&tmp_path, path).map_err(|err| TokenError::Io {
+            path: path.display().to_string(),
+            message: err.to_string(),
+        })?;
+        Ok(())
     }
 }
 

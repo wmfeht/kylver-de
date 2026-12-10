@@ -42,6 +42,7 @@ kylver-core = { version = "0.1.0", path = "crates/kylver-core" }
 kylver-luau = { version = "0.1.0", path = "crates/kylver-luau" }
 kylver-kit = { version = "0.1.0", path = "crates/kylver-kit" }
 kylver-gpu = { version = "0.1.0", path = "crates/kylver-gpu" }
+kylver-ssd = { version = "0.1.0", path = "crates/kylver-ssd" }
 kylver-compositor = { version = "0.1.0", path = "crates/kylver-compositor" }
 kylver-services = { version = "0.1.0", path = "crates/kylver-services" }
 kylver-shell-core = { version = "0.1.0", path = "crates/kylver-shell-core" }

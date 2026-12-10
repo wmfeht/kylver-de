@@ -11,3 +11,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+kylver-tokens.workspace = true

@@ -22,6 +22,8 @@ type KylverActions = {
 	swap_master: () -> ActionSpec,
 	toggle_floating: () -> ActionSpec,
 	toggle_launcher: () -> ActionSpec,
+	open_wallpaper_picker: () -> ActionSpec,
+	next_wallpaper: () -> ActionSpec,
 	open_capture_overlay: (mode: string?) -> ActionSpec,
 	toggle_recording: () -> ActionSpec,
 	quit: () -> ActionSpec,
@@ -53,6 +55,14 @@ function Keybinds.setup(kylver: KylverApi)
 	-- Application launcher (Rune Start Menu)
 	kylver.bind("Mod+Space", function(_ctx)
 		return { kylver.action.toggle_launcher() }
+	end)
+
+	-- Wallpaper switcher modal and quick cycle
+	kylver.bind("Mod+Shift+W", function(_ctx)
+		return { kylver.action.open_wallpaper_picker() }
+	end)
+	kylver.bind("Mod+Ctrl+Space", function(_ctx)
+		return { kylver.action.next_wallpaper() }
 	end)
 
 	-- Screen & video capture overlay and quick recording toggle

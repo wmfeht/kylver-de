@@ -34,6 +34,10 @@ struct TestHarness {
 
 impl TestHarness {
     fn start(size: Size) -> Self {
+        Self::start_with_layout(size, None)
+    }
+
+    fn start_with_layout(size: Size, active_layout: Option<&str>) -> Self {
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
         let sock = tmp.path().join("kylver-test.sock");
         let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
@@ -44,6 +48,8 @@ impl TestHarness {
             initial_size: size,
             layouts_dir: Some(layouts_dir),
             workflows_dir: Some(workflows_dir),
+            active_layout: active_layout.map(ToOwned::to_owned),
+            user_theme_path: Some(tmp.path().join("theme.toml")),
             ..CompositorConfig::default()
         };
         let handle = spawn_headless(config).expect("spawn headless compositor");
@@ -870,6 +876,126 @@ fn drag_and_drop_transfers_file_uri_between_two_clients() {
     let _ = w1_cleanup_noop(&mut queue_a, &mut state_a);
     let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
     harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn layout_focus_policy_hover_for_tiling_and_click_for_floating() {
+    // 1. Tiling layout (`kylver.master`, focus_policy = "hover"): mouseover focuses without click.
+    {
+        let harness = TestHarness::start_with_layout(Size::new(1000, 600), Some("kylver.master"));
+        let (_conn, mut queue, mut state) = harness.connect();
+        let qh = queue.handle();
+
+        let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+        });
+        w1.ack_and_attach(&mut state);
+        queue.roundtrip(&mut state).expect("roundtrip w1");
+
+        let w2 = ManagedTestWindow::create(2, &mut state, &qh);
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+        });
+        w2.ack_and_attach(&mut state);
+        queue.roundtrip(&mut state).expect("roundtrip w2");
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&2).is_some_and(|w| w.activated)
+        });
+        // Wait briefly for the tiling split spring animation to settle so w1 occupies the left
+        // half and w2 occupies the right half cleanly before probing hover coordinates.
+        std::thread::sleep(Duration::from_millis(250));
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip tiling settle");
+
+        // Move pointer over Window 1 (left master pane) without clicking -> Window 1 activates.
+        harness
+            .handle
+            .send_pointer_motion(200.0, 300.0)
+            .expect("hover w1");
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&1).is_some_and(|w| w.activated)
+                && s.windows.get(&2).is_some_and(|w| !w.activated)
+        });
+
+        // Move pointer over Window 2 (right stack pane) without clicking -> Window 2 activates.
+        harness
+            .handle
+            .send_pointer_motion(800.0, 300.0)
+            .expect("hover w2");
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&2).is_some_and(|w| w.activated)
+                && s.windows.get(&1).is_some_and(|w| !w.activated)
+        });
+
+        w2.destroy();
+        w1.destroy();
+        let _ = w1_cleanup_noop(&mut queue, &mut state);
+        harness.handle.stop().expect("clean tiling shutdown");
+    }
+
+    // 2. Floating layout (`kylver.floating`, focus_policy = "click"): mouseover does NOT steal
+    //    focus; clicking activates the window.
+    {
+        let harness = TestHarness::start_with_layout(Size::new(1000, 600), Some("kylver.floating"));
+        let (_conn, mut queue, mut state) = harness.connect();
+        let qh = queue.handle();
+
+        let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+        });
+        w1.ack_and_attach(&mut state);
+        queue.roundtrip(&mut state).expect("roundtrip float w1");
+
+        let w2 = ManagedTestWindow::create(2, &mut state, &qh);
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+        });
+        w2.ack_and_attach(&mut state);
+        queue.roundtrip(&mut state).expect("roundtrip w2");
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&2).is_some_and(|w| w.activated)
+        });
+
+        // Wait briefly for the floating cascade spring animation to settle so w1's top-left
+        // corner `(150..186, 100..136)` is cleanly exposed beside w2 `(186.., 136..)`.
+        std::thread::sleep(Duration::from_millis(250));
+        queue.roundtrip(&mut state).expect("roundtrip settle");
+
+        let w1_x = 158.0;
+        let w1_y = 108.0;
+        harness
+            .handle
+            .send_pointer_motion(w1_x, w1_y)
+            .expect("hover float w1");
+        std::thread::sleep(Duration::from_millis(80));
+        queue.roundtrip(&mut state).expect("roundtrip after hover");
+        assert!(
+            state.windows[&2].activated && !state.windows[&1].activated,
+            "floating layout must NOT focus on hover"
+        );
+
+        // Clicking exposed w1 MUST activate w1.
+        harness
+            .handle
+            .send_pointer_button(0x110, true)
+            .expect("click float w1");
+        harness
+            .handle
+            .send_pointer_button(0x110, false)
+            .expect("release float w1");
+        pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+            s.windows.get(&1).is_some_and(|w| w.activated)
+                && s.windows.get(&2).is_some_and(|w| !w.activated)
+        });
+
+        w2.destroy();
+        w1.destroy();
+        let _ = w1_cleanup_noop(&mut queue, &mut state);
+        harness.handle.stop().expect("clean floating shutdown");
+    }
 }
 
 impl Dispatch<xdg_positioner::XdgPositioner, ()> for TestClient {

@@ -5,11 +5,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::color::Rgba;
+use crate::wallpaper::WallpaperFit;
 
 /// Minimum allowed parametric roundness multiplier (`0%`, square corners).
 pub const MIN_ROUNDNESS: f32 = 0.0;
 /// Maximum allowed parametric roundness multiplier (`200%`, double base radius).
 pub const MAX_ROUNDNESS: f32 = 2.0;
+/// Default bundled window decoration pack identifier.
+pub const DEFAULT_DECORATION_ID: &str = "kylver.default";
 
 /// Surface background tokens (`surface.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -395,6 +398,15 @@ pub struct SemanticTokens {
     pub base_radius: f32,
     /// Parametric roundness multiplier in `[0.0, 2.0]` (`0–200%`).
     pub roundness: f32,
+    /// Active window decoration pack ID (e.g. `"kylver.default"`, `"kylver.neon"`,
+    /// `"kylver.minimal"`).
+    pub decoration: String,
+    /// Optional active desktop wallpaper image path associated with this theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper: Option<String>,
+    /// Scaling and alignment mode applied to [`Self::wallpaper`].
+    #[serde(default)]
+    pub wallpaper_fit: WallpaperFit,
     /// Surface backgrounds.
     pub surface: SurfaceTokens,
     /// Hairline and focus borders.
@@ -428,6 +440,9 @@ impl SemanticTokens {
             is_light: false,
             base_radius: 4.0,
             roundness: 1.0,
+            decoration: DEFAULT_DECORATION_ID.to_owned(),
+            wallpaper: None,
+            wallpaper_fit: WallpaperFit::Cover,
             surface: SurfaceTokens::dark_default(),
             border: BorderTokens::dark_default(),
             text: TextTokens::dark_default(),
@@ -443,6 +458,7 @@ impl SemanticTokens {
     #[must_use]
     pub fn normalized(self) -> Self {
         let name = self.name.trim();
+        let decoration = self.decoration.trim();
         Self {
             name: if name.is_empty() {
                 "kylver-dark".to_owned()
@@ -452,6 +468,16 @@ impl SemanticTokens {
             is_light: self.is_light,
             base_radius: clamp_finite(self.base_radius, 0.0, 32.0, 4.0),
             roundness: clamp_roundness(self.roundness),
+            decoration: if decoration.is_empty() {
+                DEFAULT_DECORATION_ID.to_owned()
+            } else {
+                decoration.to_owned()
+            },
+            wallpaper: self.wallpaper.and_then(|raw| {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
+            wallpaper_fit: self.wallpaper_fit,
             surface: self.surface,
             border: self.border,
             text: self.text,

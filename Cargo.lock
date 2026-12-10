@@ -1832,8 +1832,11 @@ dependencies = [
  "kylver-gpu",
  "kylver-luau",
  "kylver-protocol",
+ "kylver-ssd",
  "kylver-tokens",
+ "notify",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
  "smithay",
  "tempfile",
@@ -1848,6 +1851,9 @@ dependencies = [
 [[package]]
 name = "kylver-core"
 version = "0.1.0"
+dependencies = [
+ "kylver-tokens",
+]
 
 [[package]]
 name = "kylver-gpu"
@@ -1882,6 +1888,7 @@ name = "kylver-luau"
 version = "0.1.0"
 dependencies = [
  "kylver-core",
+ "kylver-tokens",
  "mlua",
  "notify",
  "serde",
@@ -1990,6 +1997,14 @@ dependencies = [
 [[package]]
 name = "kylver-ssd"
 version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "kylver-core",
+ "kylver-kit",
+ "kylver-tokens",
+ "rune",
+ "tracing",
+]
 
 [[package]]
 name = "kylver-tokens"

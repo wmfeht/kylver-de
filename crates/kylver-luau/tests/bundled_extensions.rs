@@ -10,19 +10,22 @@ use std::{
 
 use kylver_luau::{
     ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostResult, ManifestSource,
-    MonitorCtx, OverlayCtx, PanelCtx, ServiceDomain, UiCommand, ViewNode,
+    ModalCtx, MonitorCtx, OverlayCtx, PanelCtx, ServiceDomain, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
-const BUNDLED_EXTENSION_IDS: [&str; 9] = [
+const BUNDLED_EXTENSION_IDS: [&str; 12] = [
     "kylver.audio",
     "kylver.capture",
     "kylver.clock",
+    "kylver.monitor",
     "kylver.network",
     "kylver.notifications",
     "kylver.osd",
+    "kylver.perf",
     "kylver.power",
     "kylver.tray",
+    "kylver.wallpaper-picker",
     "kylver.workspaces",
 ];
 
@@ -167,10 +170,24 @@ impl MockHostState {
                     "height": 1440,
                     "refresh_mhz": 144_000,
                     "scale_120": 120,
-                    "focused": true
+                    "focused": true,
+                    "x": 0,
+                    "y": 0,
+                    "transform": 0,
+                    "physical_width_mm": 600,
+                    "physical_height_mm": 340,
+                    "internal": false,
+                    "description": "Studio Display DP-1",
+                    "available_modes": [
+                        { "width": 2560, "height": 1440, "refresh_mhz": 144_000 },
+                        { "width": 2560, "height": 1440, "refresh_mhz": 60_000 },
+                        { "width": 1920, "height": 1080, "refresh_mhz": 144_000 }
+                    ]
                 }
             ],
-            "panels": []
+            "panels": [],
+            "compositor_fps": 144,
+            "compositor_cpu_tenths": 34
         })
     }
 
@@ -398,6 +415,18 @@ impl HostBridge for RealisticMockHostBridge {
 
         match (domain, method) {
             (ServiceDomain::Compositor, "snapshot") => Ok(s.compositor_snapshot()),
+            (ServiceDomain::Compositor, "outputs") => {
+                Ok(s.compositor_snapshot()["outputs"].clone())
+            }
+            (ServiceDomain::Compositor, "set_monitor") => Ok(json!({ "ok": true })),
+            (ServiceDomain::Compositor, "brightness_get") => {
+                Ok(json!({ "available": true, "percent": 75, "device": "intel_backlight" }))
+            }
+            (ServiceDomain::Compositor, "brightness_set" | "brightness_adjust") => {
+                Ok(json!({ "available": true, "percent": 80, "device": "intel_backlight" }))
+            }
+            (ServiceDomain::Theme, "text_size") => Ok(json!(13.0)),
+            (ServiceDomain::Theme, "set_text_size") => Ok(json!({ "ok": true, "base_size": 14.0 })),
             (ServiceDomain::Compositor, "workspaces") => {
                 Ok(s.compositor_snapshot()["workspaces"].clone())
             }
@@ -581,6 +610,36 @@ impl HostBridge for RealisticMockHostBridge {
             })),
             (ServiceDomain::Capture, _) => Ok(json!({ "ok": true })),
             (ServiceDomain::Power, "top_up_once") => Ok(json!({ "ok": true })),
+            (ServiceDomain::Theme, "backgrounds") => Ok(json!([
+                {
+                    "path": "/home/tester/.config/kylver/wallpapers/everforest/01-forest.png",
+                    "filename": "01-forest.png",
+                    "label": "Forest",
+                    "theme_slug": "everforest",
+                    "is_user": true,
+                    "is_video": false,
+                    "is_active": true,
+                    "thumbnail_path": "/cache/thumbs/forest.jpg",
+                    "width": 1920,
+                    "height": 1080,
+                    "file_size": 500_000
+                },
+                {
+                    "path": "/home/tester/.config/kylver/wallpapers/02-ridge.webp",
+                    "filename": "02-ridge.webp",
+                    "label": "Ridge",
+                    "theme_slug": "",
+                    "is_user": true,
+                    "is_video": false,
+                    "is_active": false,
+                    "thumbnail_path": null,
+                    "width": 2560,
+                    "height": 1440,
+                    "file_size": 2_000_000
+                }
+            ])),
+            (ServiceDomain::Theme, "set_background") => Ok(json!({ "ok": true })),
+            (ServiceDomain::Theme, "prefetch_thumbnails") => Ok(json!({ "ok": true, "queued": 2 })),
 
             _ => Ok(json!({ "ok": true })),
         }
@@ -1430,4 +1489,163 @@ fn capture_extension_idle_bar_recording_pill_timer_and_panel_work() {
         panel_texts.contains(&"Screen & Video Capture"),
         "expected panel header, got {panel_texts:?}; node={panel:?}"
     );
+}
+
+#[test]
+fn wallpaper_picker_modal_renders_carousel_and_applies_selection() {
+    let bridge = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    let load_errors = mgr.discover_and_load();
+    assert!(
+        load_errors.is_empty(),
+        "bundled extensions must load cleanly: {load_errors:?}"
+    );
+
+    assert_eq!(
+        mgr.resolve_modal_id("picker.wallpaper").as_deref(),
+        Some("kylver.wallpaper-picker")
+    );
+
+    let modal_ctx = ModalCtx {
+        monitor_name: "DP-1".to_owned(),
+        monitor_width: 1920,
+        monitor_height: 1080,
+        scale: 1.0,
+        font_scale: 1.0,
+        corner_radius: 8.0,
+        reduce_motion: false,
+        is_light: false,
+        args: json!({}),
+        open_generation: 1,
+    };
+    let open = mgr
+        .on_modal_open("kylver.wallpaper-picker", json!({}), &modal_ctx)
+        .expect("wallpaper picker on_open");
+    assert!(!open.cancel);
+
+    let modal_tree = mgr
+        .render_modal("kylver.wallpaper-picker", &modal_ctx)
+        .expect("wallpaper picker render_modal");
+    assert!(count_nodes(&modal_tree) >= 4);
+
+    // ArrowRight moves selection to the second wallpaper, Enter applies it & closes modal.
+    assert!(mgr.on_modal_key("kylver.wallpaper-picker", json!({ "key": "ArrowRight" })));
+    assert!(mgr.on_modal_key("kylver.wallpaper-picker", json!({ "key": "Enter" })));
+
+    let state = bridge.lock_state();
+    assert!(
+        state.service_calls.iter().any(|(ext, dom, method, _)| {
+            ext == "kylver.wallpaper-picker"
+                && *dom == ServiceDomain::Theme
+                && method == "set_background"
+        }),
+        "Enter must invoke shell.theme.set_background; calls={:?}",
+        state.service_calls
+    );
+    assert!(
+        state.ui_commands.iter().any(|(ext, cmd)| {
+            ext == "kylver.wallpaper-picker"
+                && matches!(cmd, UiCommand::CloseModal { modal_id, .. } if modal_id.as_deref() == Some("kylver.wallpaper-picker"))
+        }),
+        "Enter must close modal; ui_commands={:?}",
+        state.ui_commands
+    );
+}
+
+#[test]
+fn perf_and_monitor_bundled_extensions_render_and_dispatch_actions() {
+    let bridge = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    let load_errors = mgr.discover_and_load();
+    assert!(
+        load_errors.is_empty(),
+        "bundled extensions must load cleanly: {load_errors:?}"
+    );
+
+    let mon_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 2560,
+        height: 1440,
+        scale: 1.0,
+        bar_position: "top".to_owned(),
+        bar_thickness: 30.0,
+        font_scale: 1.0,
+        vertical: false,
+        panel_open: false,
+        fullscreen: false,
+        reduce_motion: false,
+    };
+
+    // 1. kylver.perf renders FPS and CPU% from CompositorSnapshot.
+    let perf_bar = mgr
+        .render_bar("kylver.perf", &mon_ctx)
+        .expect("kylver.perf bar node");
+    let mut perf_texts = Vec::new();
+    collect_texts(&perf_bar, &mut perf_texts);
+    assert!(
+        perf_texts.iter().any(|t| t.contains("144 FPS")),
+        "expected FPS text, got {perf_texts:?}"
+    );
+    assert!(
+        perf_texts.iter().any(|t| t.contains("3.4%")),
+        "expected CPU% text, got {perf_texts:?}"
+    );
+
+    // 2. kylver.monitor renders bar icon + panel with Scale, Resolution, Refresh Rate, Arrangement.
+    let monitor_bar = mgr
+        .render_bar("kylver.monitor", &mon_ctx)
+        .expect("kylver.monitor bar node");
+    assert!(count_nodes(&monitor_bar) >= 1);
+
+    let panel_ctx = PanelCtx {
+        panel_id: Some("kylver.monitor".to_owned()),
+        monitor_name: "DP-1".to_owned(),
+        width: 340.0,
+        max_height: 540.0,
+        font_scale: 1.0,
+        reduce_motion: false,
+    };
+    let monitor_panel = mgr
+        .render_panel("kylver.monitor", &panel_ctx)
+        .expect("kylver.monitor panel node");
+    let mut panel_texts = Vec::new();
+    collect_texts(&monitor_panel, &mut panel_texts);
+    for expected in [
+        "Studio Display DP-1",
+        "Scale",
+        "Resolution",
+        "Refresh Rate",
+        "Arrangement",
+    ] {
+        assert!(
+            panel_texts.contains(&expected),
+            "expected '{expected}' in kylver.monitor panel, got {panel_texts:?}"
+        );
+    }
+
+    // 3. Actions forward cleanly to shell.compositor.set_monitor and shell.theme.set_text_size.
+    mgr.on_action(
+        "kylver.monitor",
+        "set_scale",
+        json!({ "monitor": "DP-1", "scale": 1.25, "scale_120": 150 }),
+    )
+    .expect("set_scale action");
+    mgr.on_action("kylver.monitor", "text_size_commit", json!({ "value": 5 }))
+        .expect("text_size_commit action");
+
+    let state = bridge.lock_state();
+    assert!(state.service_calls.iter().any(|(ext, dom, method, _)| {
+        ext == "kylver.monitor" && *dom == ServiceDomain::Compositor && method == "set_monitor"
+    }));
+    assert!(state.service_calls.iter().any(|(ext, dom, method, _)| {
+        ext == "kylver.monitor" && *dom == ServiceDomain::Theme && method == "set_text_size"
+    }));
 }

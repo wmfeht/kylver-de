@@ -22,7 +22,10 @@ use kylver_luau::{
     ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand,
     XdgPaths,
 };
-use kylver_protocol::ipc::{CaptureAction, CaptureAudioMode, CaptureTarget};
+use kylver_protocol::ipc::{
+    CaptureAction, CaptureAudioMode, CaptureTarget, ControlRequest, ControlResponse,
+    MonitorCommand, default_socket_path, send_request, socket_path_for_display,
+};
 use kylver_services::io_host::{
     self, HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec, TcpSocketManager, UnixSocketManager,
 };
@@ -782,6 +785,101 @@ impl RealHostBridge {
                 self.dispatcher.dispatch(ShellAction::ToggleFloat(win_id));
                 Ok(json!({ "ok": true, "window_id": win_id }))
             }
+            "set_monitor" => {
+                let name = extract_str(&params, &["name", "monitor"])
+                    .or_else(|| snap.compositor.focused_output().map(|o| o.name.as_str()))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("set_monitor requires monitor name".to_owned())
+                    })?
+                    .to_owned();
+                let width = extract_u64(&params, &["width"]).and_then(|v| u32::try_from(v).ok());
+                let height = extract_u64(&params, &["height"]).and_then(|v| u32::try_from(v).ok());
+                let refresh_mhz = extract_u64(&params, &["refresh_mhz"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| {
+                        extract_f64(&params, &["refresh", "hz"]).and_then(|hz| {
+                            if hz.is_finite() && hz >= 1.0 {
+                                Some((hz * 1000.0).round() as u32)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                let scale_120 = extract_u64(&params, &["scale_120"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| {
+                        extract_f64(&params, &["scale"]).and_then(|s| {
+                            if s.is_finite() && (0.5..=4.0).contains(&s) {
+                                Some((s * 120.0).round() as u32)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                let transform = extract_u64(&params, &["transform"])
+                    .and_then(|v| u8::try_from(v).ok())
+                    .map(|t| t % 4);
+                let x = extract_i64(&params, &["x"]).and_then(|v| i32::try_from(v).ok());
+                let y = extract_i64(&params, &["y"]).and_then(|v| i32::try_from(v).ok());
+                let mirror_of = params
+                    .get("mirror_of")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+
+                let req = ControlRequest::Monitor {
+                    command: MonitorCommand::Set {
+                        name: name.clone(),
+                        width,
+                        height,
+                        refresh_mhz,
+                        scale_120,
+                        transform,
+                        x,
+                        y,
+                        mirror_of,
+                    },
+                };
+                let sock = resolve_compositor_control_socket(&snap);
+                match send_request(&sock, &req) {
+                    Ok(ControlResponse::Ok { message, data }) => Ok(json!({
+                        "ok": true,
+                        "message": message,
+                        "monitor": data,
+                    })),
+                    Ok(ControlResponse::Err { message }) => {
+                        Err(HostError::OperationFailed(message))
+                    }
+                    Err(err) => Err(HostError::OperationFailed(format!(
+                        "failed to send monitor settings to compositor: {err}"
+                    ))),
+                }
+            }
+            "brightness_get" => {
+                let status = kylver_services::read_backlight_status();
+                serialize_json(&status)
+            }
+            "brightness_set" => {
+                let pct = extract_u64(&params, &["percent", "value", "brightness"])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "brightness_set requires percent (1..=100)".to_owned(),
+                        )
+                    })?;
+                let status = kylver_services::set_backlight_percent(pct)
+                    .map_err(HostError::OperationFailed)?;
+                serialize_json(&status)
+            }
+            "brightness_adjust" => {
+                let delta = extract_i64(&params, &["delta", "step"])
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("brightness_adjust requires delta".to_owned())
+                    })?;
+                let status = kylver_services::adjust_backlight_percent(delta)
+                    .map_err(HostError::OperationFailed)?;
+                serialize_json(&status)
+            }
             other => Err(HostError::Unsupported(format!(
                 "service.compositor.{other}"
             ))),
@@ -791,8 +889,17 @@ impl RealHostBridge {
     fn handle_theme_call(&self, method: &str, params: Value) -> HostResult<Value> {
         let snap = self.hub.snapshot();
         match method {
-            "snapshot" | "status" | "read" => snapshot_domain_to_json(&snap, ServiceDomain::Theme),
-            "list" => Ok(json!(ThemeService::available_presets())),
+            "snapshot" | "status" | "read" => {
+                let mut value = snapshot_domain_to_json(&snap, ServiceDomain::Theme)?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "available_presets".to_owned(),
+                        json!(self.hub.available_themes()),
+                    );
+                }
+                Ok(value)
+            }
+            "list" => Ok(json!(self.hub.available_themes())),
             "current" => Ok(json!(snap.theme.active_preset)),
             "reload" => {
                 self.dispatcher.dispatch(ShellAction::ReloadTheme);
@@ -813,9 +920,92 @@ impl RealHostBridge {
                 Ok(json!({ "ok": true, "preset": next.active_preset }))
             }
             "preview_colors" => self.theme_tokens(),
-            "backgrounds" => Ok(json!([])),
-            "current_background" => Ok(Value::Null),
-            "prefetch_thumbnails" => Ok(json!({ "ok": true, "queued": 0 })),
+            "backgrounds" => {
+                let (theme_override, all_themes) = extract_background_query(&params);
+                let entries = self.hub.list_wallpapers(theme_override, all_themes);
+                serialize_json(&entries)
+            }
+            "current_background" => Ok(match self.hub.current_wallpaper() {
+                Some(path) => json!(path),
+                None => Value::Null,
+            }),
+            "set_background" => {
+                let path =
+                    extract_str(&params, &["path", "wallpaper", "file"]).ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "theme.set_background requires image path".to_owned(),
+                        )
+                    })?;
+                let fit = extract_background_fit(&params);
+                let next = self
+                    .hub
+                    .set_wallpaper(path, fit)
+                    .map_err(service_err_to_host)?;
+                self.dispatcher.dispatch(ShellAction::ReloadTheme);
+                Ok(json!({
+                    "ok": true,
+                    "wallpaper": next.tokens.wallpaper,
+                    "fit": next.tokens.wallpaper_fit.as_str(),
+                    "preset": next.active_preset,
+                }))
+            }
+            "next_background" => {
+                let next = self.hub.cycle_wallpaper(1).map_err(service_err_to_host)?;
+                self.dispatcher.dispatch(ShellAction::ReloadTheme);
+                Ok(json!({
+                    "ok": true,
+                    "wallpaper": next.tokens.wallpaper,
+                    "fit": next.tokens.wallpaper_fit.as_str(),
+                    "preset": next.active_preset,
+                }))
+            }
+            "prefetch_thumbnails" => {
+                let (paths, max_px) = extract_prefetch_args(&params);
+                let queued = paths.len();
+                if queued > 0 {
+                    let weak_ext = self
+                        .extensions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let dispatcher = self.dispatcher.clone();
+                    self.hub
+                        .prefetch_wallpaper_thumbnails(paths, max_px, move |ready| {
+                            if let Some(ext_arc) = weak_ext.as_ref().and_then(Weak::upgrade) {
+                                let payload = json!({
+                                    "source_path": ready.source_path.to_string_lossy(),
+                                    "thumbnail_path": ready.thumbnail_path.to_string_lossy(),
+                                });
+                                let mut mgr = ext_arc
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let touched = mgr.deliver_event("theme.thumbnail_ready", payload);
+                                drop(mgr);
+                                if !touched.is_empty() {
+                                    dispatcher.dispatch(ShellAction::RequestRedraw);
+                                }
+                            }
+                        });
+                }
+                Ok(json!({ "ok": true, "queued": queued }))
+            }
+            "text_size" => Ok(json!(snap.theme.tokens.typography.base_size)),
+            "set_text_size" => {
+                let px = extract_f64(&params, &["size", "px", "base_size", "value"]).ok_or_else(
+                    || {
+                        HostError::InvalidArgument(
+                            "theme.set_text_size requires numeric px size".to_owned(),
+                        )
+                    },
+                )? as f32;
+                let next = self.hub.set_text_size(px).map_err(service_err_to_host)?;
+                self.dispatcher.dispatch(ShellAction::ReloadTheme);
+                Ok(json!({
+                    "ok": true,
+                    "base_size": next.tokens.typography.base_size,
+                    "revision": next.revision,
+                }))
+            }
             other => Err(HostError::Unsupported(format!("service.theme.{other}"))),
         }
     }
@@ -2427,7 +2617,9 @@ pub fn wire_service_events_to_extensions(
     let active = Arc::new(AtomicBool::new(true));
     let active_sub = Arc::clone(&active);
     let active_worker = Arc::clone(&active);
-    let initial_slices = hub.snapshot().slices;
+    let initial_snap = hub.snapshot();
+    let initial_slices = initial_snap.slices;
+    let initial_wallpaper = initial_snap.theme.tokens.wallpaper;
     let weak_ext = Arc::downgrade(&extensions);
     let (tx, rx) = mpsc::channel::<Option<ShellSnapshot>>();
     let sub_tx = tx.clone();
@@ -2436,6 +2628,7 @@ pub fn wire_service_events_to_extensions(
         .name("kylver-ext-events".to_owned())
         .spawn(move || {
             let mut prev_slices = initial_slices;
+            let mut prev_wallpaper = initial_wallpaper;
             while let Ok(Some(snap)) = rx.recv() {
                 if !active_worker.load(Ordering::Relaxed) {
                     break;
@@ -2465,6 +2658,15 @@ pub fn wire_service_events_to_extensions(
                     if slice == ServiceSlice::Theme {
                         mgr.invalidate_all_bar_caches();
                         any_delivered = true;
+                        if snap.theme.tokens.wallpaper != prev_wallpaper {
+                            prev_wallpaper.clone_from(&snap.theme.tokens.wallpaper);
+                            let bg_payload = json!({
+                                "wallpaper": snap.theme.tokens.wallpaper,
+                                "fit": snap.theme.tokens.wallpaper_fit.as_str(),
+                                "theme": snap.theme.active_preset,
+                            });
+                            let _ = mgr.deliver_event("background.changed", bg_payload);
+                        }
                     }
                 }
                 drop(mgr);
@@ -2691,6 +2893,8 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "available_layouts": snap.compositor.available_layouts(),
             "panels": snap.compositor.panels(),
             "theme_name": snap.compositor.theme_name(),
+            "compositor_fps": snap.compositor.compositor_fps(),
+            "compositor_cpu_tenths": snap.compositor.compositor_cpu_tenths(),
         })),
         ServiceDomain::Theme => Ok(json!({
             "preset": snap.theme.active_preset,
@@ -2903,6 +3107,88 @@ fn expand_tilde(raw: &str, home: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(raw)
+}
+
+fn resolve_compositor_control_socket(snap: &ShellSnapshot) -> PathBuf {
+    if let Some(explicit) = std::env::var_os("KYLVER_SOCKET").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    let display = snap.compositor.wayland_display();
+    if !display.is_empty() {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        return socket_path_for_display(runtime_dir.as_deref(), Some(display));
+    }
+    default_socket_path()
+}
+
+fn extract_background_query(params: &Value) -> (Option<&str>, bool) {
+    let target = match params {
+        Value::Array(arr) => arr.first().unwrap_or(params),
+        other => other,
+    };
+    if let Some(s) = target.as_str() {
+        return (Some(s), false);
+    }
+    if let Some(obj) = target.as_object() {
+        let theme = obj
+            .get("theme")
+            .or_else(|| obj.get("preset"))
+            .and_then(Value::as_str);
+        let all = obj
+            .get("all_themes")
+            .or_else(|| obj.get("all"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return (theme, all);
+    }
+    (None, false)
+}
+
+fn extract_background_fit(params: &Value) -> Option<kylver_services::WallpaperFit> {
+    if let Some(obj) = params.as_object()
+        && let Some(raw) = obj.get("fit").and_then(Value::as_str)
+    {
+        return kylver_services::WallpaperFit::parse_str(raw);
+    }
+    if let Some(arr) = params.as_array()
+        && let Some(raw) = arr.get(1).and_then(Value::as_str)
+    {
+        return kylver_services::WallpaperFit::parse_str(raw);
+    }
+    None
+}
+
+fn extract_prefetch_args(params: &Value) -> (Vec<PathBuf>, u32) {
+    let mut paths = Vec::new();
+    let mut max_px: u32 = 960;
+
+    let push_list = |arr: &[Value], out: &mut Vec<PathBuf>| {
+        for item in arr {
+            if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                out.push(PathBuf::from(s));
+            }
+        }
+    };
+
+    if let Some(obj) = params.as_object() {
+        if let Some(arr) = obj.get("paths").and_then(Value::as_array) {
+            push_list(arr, &mut paths);
+        }
+        if let Some(px) = obj.get("max_px").and_then(Value::as_u64) {
+            max_px = u32::try_from(px).unwrap_or(960);
+        }
+    } else if let Some(arr) = params.as_array() {
+        if let Some(first_arr) = arr.first().and_then(Value::as_array) {
+            push_list(first_arr, &mut paths);
+            if let Some(px) = arr.get(1).and_then(Value::as_u64) {
+                max_px = u32::try_from(px).unwrap_or(960);
+            }
+        } else {
+            push_list(arr, &mut paths);
+        }
+    }
+
+    (paths, max_px)
 }
 
 fn extract_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {

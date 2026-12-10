@@ -575,7 +575,7 @@ mod tests {
             sample_app("alpha-edit", "Alpha Editor", &[]),
             sample_app("alpha-extra", "Alpha Extras", &[]),
         ];
-        let tied_tree = build_kylver_menu_tree(&tied_apps, &[]);
+        let tied_tree = build_kylver_menu_tree::<&str>(&tied_apps, &[]);
         let pinned_second = PinStore::from_ids(["apps.alpha-extra".to_owned()]);
         let tied_rows =
             build_display_rows(&tied_tree, &pinned_second, &[], &[], "root", "alpha", true);

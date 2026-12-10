@@ -1,0 +1,22 @@
+id = "kylver.monitor"
+name = "Display & Monitor"
+version = "1.0.0"
+description = "Display resolution, refresh rate, fractional scale, brightness, text size, rotation, and arrangement panel"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["compositor", "theme", "config", "ui", "ipc", "timer"]
+
+[defaults]
+section = "right"
+priority = -5
+brightness_step = 5
+
+[[settings_schema]]
+key = "brightness_step"
+label = "Scroll brightness step (%)"
+description = "Brightness percentage change per mouse-wheel step on the monitor bar icon"
+section = "Bar"
+type = "int"
+min = 1
+max = 25
+step = 1

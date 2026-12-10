@@ -4,6 +4,7 @@ version = "0.1.0"
 kind = "layout"
 entry = "layout.luau"
 icon = "layout-scroll"
+focus_policy = "hover"
 description = "Niri-inspired horizontal scrolling column strip centered on the focused window."
 
 [defaults]

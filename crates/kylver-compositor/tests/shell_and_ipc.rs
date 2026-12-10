@@ -18,8 +18,8 @@ use kylver_compositor::{BackendKind, CompositorConfig, HeadlessHandle, spawn_hea
 use kylver_core::{KeyChord, Size};
 use kylver_protocol::{
     ipc::{
-        BarAction, CompositorSnapshot, ControlRequest, ControlResponse, LauncherAction,
-        PanelSummary, ThemeCommand, WindowSummary, send_request,
+        BarAction, CompositorSnapshot, ControlRequest, ControlResponse, DecorationCommand,
+        LauncherAction, PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, send_request,
     },
     shm_ring::{RingLayout, ShmRingWriter},
     wayland::client::{
@@ -47,6 +47,7 @@ impl Harness {
         let tmp = TempDir::new().expect("create temp dir");
         let wayland_sock = tmp.path().join("kylver-wayland.sock");
         let control_sock = tmp.path().join("kylver-control.sock");
+        let user_theme_path = tmp.path().join("theme.toml");
         let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
         let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
         let config = CompositorConfig {
@@ -56,6 +57,7 @@ impl Harness {
             layouts_dir: Some(layouts_dir),
             workflows_dir: Some(workflows_dir),
             control_socket: Some(control_sock),
+            user_theme_path: Some(user_theme_path),
             spawn_shell: false,
             ..CompositorConfig::default()
         };
@@ -1282,6 +1284,224 @@ fn theme_set_and_roundness_ipc_broadcast_theme_changed_toml() {
         "expected roundness 1.6, got {}",
         parsed_after_round.roundness
     );
+
+    // Decoration::List / Get / Set / Reload -> Set updates theme_changed TOML `decoration`.
+    let count_after_round = shell.theme_payloads.len();
+    let list_resp = send_request(
+        sock,
+        &ControlRequest::Decoration {
+            command: DecorationCommand::List,
+        },
+    )
+    .expect("decoration list");
+    assert!(list_resp.is_ok());
+
+    let set_deco = send_request(
+        sock,
+        &ControlRequest::Decoration {
+            command: DecorationCommand::Set {
+                id: "neon".to_owned(),
+            },
+        },
+    )
+    .expect("decoration set neon");
+    if set_deco.is_ok() {
+        pump_until(
+            &mut trusted_queue,
+            &mut shell,
+            Duration::from_secs(2),
+            |s| s.theme_payloads.len() > count_after_round,
+        );
+        let after_deco_toml = shell
+            .theme_payloads
+            .last()
+            .expect("theme_changed after decoration set");
+        let parsed_after_deco: SemanticTokens =
+            toml::from_str(after_deco_toml).expect("valid SemanticTokens TOML after DecorationSet");
+        assert_eq!(parsed_after_deco.decoration, "kylver.neon");
+    }
+
+    let get_deco = send_request(
+        sock,
+        &ControlRequest::Decoration {
+            command: DecorationCommand::Get,
+        },
+    )
+    .expect("decoration get");
+    assert!(get_deco.is_ok());
+
+    let reload_deco = send_request(
+        sock,
+        &ControlRequest::Decoration {
+            command: DecorationCommand::Reload,
+        },
+    )
+    .expect("decoration reload");
+    assert!(reload_deco.is_ok());
+
+    // Verify Theme::Set / Roundness / Decoration::Set persisted cleanly to isolated `theme.toml`.
+    let persisted = std::fs::read_to_string(harness._tmp.path().join("theme.toml"))
+        .expect("read persisted theme.toml");
+    assert!(persisted.contains("preset = \"tokyo-night\""));
+    assert!(persisted.contains("roundness = 160"));
+    if set_deco.is_ok() {
+        assert!(persisted.contains("decoration = \"kylver.neon\""));
+    }
+
+    // Custom named theme in `themes/everforest.toml` is listed, selectable, and persisted.
+    let themes_dir = harness._tmp.path().join("themes");
+    std::fs::create_dir_all(&themes_dir).expect("mkdir themes");
+    std::fs::write(
+        themes_dir.join("everforest.toml"),
+        "name = \"everforest\"\ndecoration = \"kylver.minimal\"\n[surface]\naccent = \"#7fbbb3\"\n",
+    )
+    .expect("write everforest.toml");
+
+    let list_themes = send_request(
+        sock,
+        &ControlRequest::Theme {
+            command: ThemeCommand::List,
+        },
+    )
+    .expect("theme list");
+    assert!(list_themes.is_ok());
+    let list_json = serde_json::to_string(&list_themes).expect("serialize theme list");
+    assert!(
+        list_json.contains("everforest"),
+        "theme list must include custom theme everforest: {list_json}"
+    );
+
+    let count_before_custom = shell.theme_payloads.len();
+    let set_custom = send_request(
+        sock,
+        &ControlRequest::Theme {
+            command: ThemeCommand::Set {
+                name: "everforest".to_owned(),
+            },
+        },
+    )
+    .expect("theme set everforest");
+    assert!(set_custom.is_ok());
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.theme_payloads.len() > count_before_custom,
+    );
+    let after_custom: SemanticTokens = toml::from_str(
+        shell
+            .theme_payloads
+            .last()
+            .expect("theme_changed after custom set"),
+    )
+    .expect("valid SemanticTokens TOML after custom set");
+    assert_eq!(after_custom.name, "everforest");
+    assert_eq!(after_custom.surface.accent.to_hex_rgb(), "#7fbbb3");
+
+    // Editing `theme.toml` directly on disk triggers ThemeWatcher auto-reload without IPC Reload.
+    let count_before_watch = shell.theme_payloads.len();
+    std::fs::write(
+        harness._tmp.path().join("theme.toml"),
+        "preset = \"nord\"\n",
+    )
+    .expect("write nord to theme.toml");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(3),
+        |s| s.theme_payloads.len() > count_before_watch,
+    );
+    let after_watch: SemanticTokens = toml::from_str(
+        shell
+            .theme_payloads
+            .last()
+            .expect("theme_changed after file watch"),
+    )
+    .expect("valid SemanticTokens TOML after file watch");
+    assert_eq!(after_watch.name, "nord");
+
+    // Wallpaper::List / Set / Get / Next / Clear + per-theme persistence across theme switches.
+    let wp_dir = harness._tmp.path().join("wallpapers");
+    std::fs::create_dir_all(&wp_dir).expect("mkdir wallpapers");
+    let wp1 = wp_dir.join("01-pine.png");
+    let wp2 = wp_dir.join("02-moss.png");
+    std::fs::write(&wp1, b"fake").expect("write wp1");
+    std::fs::write(&wp2, b"fake").expect("write wp2");
+
+    let list_wp = send_request(
+        sock,
+        &ControlRequest::Wallpaper {
+            command: WallpaperCommand::List { all: false },
+        },
+    )
+    .expect("wallpaper list");
+    assert!(list_wp.is_ok());
+    let list_wp_json = serde_json::to_string(&list_wp).expect("serialize wallpaper list");
+    assert!(list_wp_json.contains("01-pine.png") && list_wp_json.contains("02-moss.png"));
+
+    let count_before_wp = shell.theme_payloads.len();
+    let set_wp = send_request(
+        sock,
+        &ControlRequest::Wallpaper {
+            command: WallpaperCommand::Set {
+                path: wp1.to_string_lossy().into_owned(),
+                fit: Some("contain".to_owned()),
+            },
+        },
+    )
+    .expect("wallpaper set");
+    assert!(set_wp.is_ok());
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.theme_payloads.len() > count_before_wp,
+    );
+    let after_wp: SemanticTokens = toml::from_str(
+        shell
+            .theme_payloads
+            .last()
+            .expect("theme_changed after wallpaper set"),
+    )
+    .expect("valid SemanticTokens TOML after wallpaper set");
+    assert_eq!(
+        after_wp.wallpaper.as_deref(),
+        Some(
+            std::fs::canonicalize(&wp1)
+                .unwrap_or_else(|_| wp1.clone())
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(after_wp.wallpaper_fit, kylver_tokens::WallpaperFit::Contain);
+
+    let next_wp = send_request(
+        sock,
+        &ControlRequest::Wallpaper {
+            command: WallpaperCommand::Next,
+        },
+    )
+    .expect("wallpaper next");
+    assert!(next_wp.is_ok());
+    let get_wp = send_request(
+        sock,
+        &ControlRequest::Wallpaper {
+            command: WallpaperCommand::Get,
+        },
+    )
+    .expect("wallpaper get");
+    assert!(get_wp.is_ok());
+    let get_wp_json = serde_json::to_string(&get_wp).expect("serialize wallpaper get");
+    assert!(get_wp_json.contains("02-moss.png"));
+
+    let clear_wp = send_request(
+        sock,
+        &ControlRequest::Wallpaper {
+            command: WallpaperCommand::Clear,
+        },
+    )
+    .expect("wallpaper clear");
+    assert!(clear_wp.is_ok());
 
     harness.handle.stop().expect("clean shutdown");
 }

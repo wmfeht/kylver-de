@@ -1794,12 +1794,16 @@ impl StartMenuState {
             }
             LauncherActionKind::SwitchTheme { preset } => {
                 self.active_theme_name = preset.clone();
-                if let Some(tokens) = kylver_services::preset_by_name(preset) {
+                if let Some((_, tokens)) = kylver_services::resolve_theme_default(preset) {
                     self.look = KylverLook::from_tokens(&tokens);
                 }
                 self.status_hint = Some(format!("Applied theme {preset}"));
                 self.rebuild_tree_rows();
                 self.queue_action(ShellAction::ApplyThemePreset(preset.clone()));
+            }
+            LauncherActionKind::OpenModal { modal_id } => {
+                self.queue_action(ShellAction::OpenModal(modal_id.clone()));
+                self.dismiss(tx);
             }
             LauncherActionKind::PowerAction { action } => {
                 self.trigger_power_action(*action, tx);

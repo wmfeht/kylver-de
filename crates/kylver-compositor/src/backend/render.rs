@@ -7,11 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_core::{Size, WindowId};
+use kylver_core::{GradientKind, Size, WindowId};
 use kylver_gpu::{
-    ExportedDmabuf, GpuError, MemfdPanelHost, PanelId, PanelRenderOutput, VulkanHostContext,
+    DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, ExportedDmabuf, GpuError,
+    GradientRingDraw, MemfdPanelHost, PanelId, PanelRenderOutput, VulkanHostContext,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
+use kylver_ssd::{CompiledPass, DecorationPass, RenderMode};
 use kylver_tokens::SemanticTokens;
 use smithay::{
     backend::{
@@ -20,36 +22,47 @@ use smithay::{
             dmabuf::{Dmabuf, DmabufFlags},
         },
         renderer::{
-            Color32F, ImportAll, ImportDma, ImportMem, Renderer, Texture,
+            Color32F, ImportDma, ImportMem, Renderer, Texture,
             element::{
-                Id, Kind,
+                Id, Kind, RenderElement, UnderlyingStorage,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::SolidColorRenderElement,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
                 texture::{TextureBuffer, TextureRenderBuffer, TextureRenderElement},
                 utils::{CropRenderElement, RescaleRenderElement},
             },
-            gles::{GlesRenderer, GlesTexture},
-            utils::{CommitCounter, with_renderer_surface_state},
+            gles::{GlesRenderer, GlesTexProgram, GlesTexture},
+            utils::{Buffer as SmithayBuffer, CommitCounter, with_renderer_surface_state},
         },
     },
     desktop::PopupManager,
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
-    reexports::wayland_server::Resource,
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     render_elements,
-    utils::{Buffer as BufferCoord, IsAlive, Physical, Rectangle, Scale, Transform},
-    wayland::compositor::with_states,
+    utils::{Buffer as BufferCoord, IsAlive, Logical, Physical, Rectangle, Scale, Transform},
+    wayland::compositor::{TraversalAction, with_states, with_surface_tree_downward},
 };
 use tracing::warn;
 
 use crate::{
+    backend::rounded::{
+        RoundedTextureElement, build_rounded_surface_tree, compile_rounded_corner_shader,
+    },
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     state::{KylverState, window_geometry_offset},
+    wallpaper::WallpaperRenderer,
     xwayland::ManagedWindow,
 };
 
-/// Compositor background clear color (dark slate matching `kylver-tokens`).
+/// Compositor background clear color fallback (dark slate matching `kylver-tokens`).
 pub const BG_COLOR: Color32F = Color32F::new(0.06, 0.07, 0.10, 1.0);
+
+/// Returns the active theme's `surface.base` color as an opaque [`Color32F`] clear color.
+#[must_use]
+pub fn theme_clear_color(state: &KylverState) -> Color32F {
+    let base = state.theme_store.snapshot().tokens.surface.base;
+    Color32F::new(base.r, base.g, base.b, 1.0)
+}
 
 const FOCUSED_BORDER: Color32F = Color32F::new(0.45, 0.67, 1.0, 1.0);
 const UNFOCUSED_BORDER: Color32F = Color32F::new(0.22, 0.26, 0.34, 1.0);
@@ -68,19 +81,72 @@ pub const CURSOR_HEIGHT: i32 = 22;
 
 render_elements! {
     /// Unified front-to-back render element enum consumed by `DrmCompositor` and nested drawing.
-    pub KylverRenderElement<R> where R: ImportAll + ImportMem, R::TextureId: Texture + Clone + 'static;
-    /// Software cursor overlay or RGBA8 panel buffer (out-of-process fallback).
-    Memory = MemoryRenderBufferRenderElement<R>,
-    /// Zero-copy imported DMA-BUF texture from `MemfdPanelHost` (`kylver-shell` panels).
-    Texture = TextureRenderElement<R::TextureId>,
-    /// Crisp outer window border strips, backdrop scrim, and exposed grow-pad strips.
+    pub KylverRenderElement<=GlesRenderer>;
+    /// Software cursor overlay or RGBA8 panel/decoration buffer (out-of-process / Offscreen fallback).
+    Memory = MemoryRenderBufferRenderElement<GlesRenderer>,
+    /// Zero-copy imported DMA-BUF texture from `MemfdPanelHost` or `DecorationRenderHost`.
+    Texture = TextureRenderElement<GlesTexture>,
+    /// Crisp fallback border strips, backdrop scrim, and exposed grow-pad strips.
     Solid = SolidColorRenderElement,
     /// Unclipped Wayland popups, X11 override-redirect menus/tooltips, and client cursors.
-    Popup = WaylandSurfaceRenderElement<R>,
+    Popup = WaylandSurfaceRenderElement<GlesRenderer>,
     /// Fading previous 1:1 client texture shown briefly across resize reflow transitions.
-    Crossfade = CropRenderElement<RescaleRenderElement<TextureRenderElement<R::TextureId>>>,
+    Crossfade = CropRenderElement<RescaleRenderElement<TextureRenderElement<GlesTexture>>>,
     /// Live 1:1 Wayland client surface clipped cleanly to the animated window rect.
-    Surface = CropRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
+    Surface = CropRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    /// Live 1:1 Wayland client surface clipped with anti-aliased rounded corners via GLES2 shader.
+    Rounded = RoundedTextureElement,
+}
+
+impl KylverRenderElement {
+    /// Returns a cloned handle to the underlying client Wayland [`SmithayBuffer`] when this
+    /// element samples a Wayland surface (including rounded-corner surfaces and popups).
+    ///
+    /// Retaining these handles until the GPU composite pass signals prevents premature
+    /// `wl_buffer.release` and `linux-drm-syncobj-v1` release-point signaling while the GPU is
+    /// still reading client DMA-BUFs.
+    pub fn client_buffer(&self, renderer: &mut GlesRenderer) -> Option<SmithayBuffer> {
+        match self {
+            Self::Rounded(elem) => Some(elem.wayland_buffer().clone()),
+            other => match other.underlying_storage(renderer) {
+                Some(UnderlyingStorage::Wayland(buf)) => Some(buf.clone()),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Collects cloned Wayland client [`SmithayBuffer`] handles from all Wayland-backed scene elements
+/// so the active backend can keep them alive until the GPU finishes reading them.
+#[must_use]
+pub fn collect_client_buffers(
+    renderer: &mut GlesRenderer,
+    elements: &[KylverRenderElement],
+) -> Vec<SmithayBuffer> {
+    elements
+        .iter()
+        .filter_map(|elem| elem.client_buffer(renderer))
+        .collect()
+}
+
+fn surface_has_subsurfaces(surface: &WlSurface) -> bool {
+    let root_id = surface.id();
+    let has_child = std::cell::Cell::new(false);
+    with_surface_tree_downward(
+        surface,
+        (),
+        |surf, _, &()| {
+            if surf.id() != root_id {
+                has_child.set(true);
+                TraversalAction::Break
+            } else {
+                TraversalAction::DoChildren(())
+            }
+        },
+        |_, _, &()| {},
+        |_, _, &()| !has_child.get(),
+    );
+    has_child.get()
 }
 
 enum ShellPanelBacking {
@@ -99,23 +165,42 @@ struct WindowSnapshot {
     commit: CommitCounter,
     committed_size: Size,
     buffer: TextureBuffer<GlesTexture>,
+    wayland_buffer: SmithayBuffer,
 }
 
 struct ResizeCrossfade {
     old_buffer: TextureBuffer<GlesTexture>,
+    _wayland_buffer: SmithayBuffer,
     started_at: Instant,
     duration: Duration,
 }
 
+#[derive(Clone, Copy)]
+struct WindowDecorationPlan {
+    client_radii: [f32; 4],
+    continuous_corners: bool,
+    underlay: Option<(DecorationSurfaceId, RenderMode)>,
+    overlay: Option<(DecorationSurfaceId, RenderMode)>,
+}
+
 /// Persistent per-window render bookkeeping shared across frames by both `nested` and `drm`
-/// backends: stable element IDs for borders/pad strips, zero-copy resize crossfade snapshots, and
-/// cached DMA-BUF / RGBA8 backings for out-of-process `kylver-shell` panels.
+/// backends: stable element IDs for borders/pad strips, zero-copy resize crossfade snapshots,
+/// cached DMA-BUF / RGBA8 backings for out-of-process `kylver-shell` panels and Rune window
+/// decorations, and the lazily compiled GLES2 rounded-corner client shader.
 pub struct SceneRenderState {
     border_ids: HashMap<WindowId, [Id; 4]>,
     pad_ids: HashMap<WindowId, [Id; 2]>,
     snapshots: HashMap<WindowId, WindowSnapshot>,
     crossfades: HashMap<WindowId, ResizeCrossfade>,
     shell_panels: HashMap<PanelId, ShellPanelBacking>,
+    decoration_backings: HashMap<DecorationSurfaceId, ShellPanelBacking>,
+    window_decorations: HashMap<WindowId, WindowDecorationPlan>,
+    deco_ctx_generation: u64,
+    rounded_program: Option<GlesTexProgram>,
+    rounded_program_attempted: bool,
+    solid_white_texture: Option<GlesTexture>,
+    solid_white_attempted: bool,
+    wallpaper: WallpaperRenderer,
 }
 
 impl Default for SceneRenderState {
@@ -134,7 +219,61 @@ impl SceneRenderState {
             snapshots: HashMap::new(),
             crossfades: HashMap::new(),
             shell_panels: HashMap::new(),
+            decoration_backings: HashMap::new(),
+            window_decorations: HashMap::new(),
+            deco_ctx_generation: 0,
+            rounded_program: None,
+            rounded_program_attempted: false,
+            solid_white_texture: None,
+            solid_white_attempted: false,
+            wallpaper: WallpaperRenderer::new(),
         }
+    }
+
+    /// Lazily compiles and returns the GLES2 rounded-corner client clipping program.
+    fn rounded_corner_program(&mut self, renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
+        if !self.rounded_program_attempted {
+            self.rounded_program_attempted = true;
+            match compile_rounded_corner_shader(renderer) {
+                Ok(prog) => self.rounded_program = Some(prog),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to compile GLES2 rounded-corner client shader; falling back to rectangular client clipping"
+                    );
+                }
+            }
+        }
+        self.rounded_program.clone()
+    }
+
+    /// Lazily uploads a 1x1 opaque white RGBA8 texture used to render `wp_single_pixel_buffer_v1`
+    /// subsurfaces through the rounded-corner shader without dropping back to square corners.
+    fn solid_white_texture(&mut self, renderer: &mut GlesRenderer) -> Option<GlesTexture> {
+        if !self.solid_white_attempted {
+            self.solid_white_attempted = true;
+            match renderer.import_memory(
+                &[255, 255, 255, 255],
+                Fourcc::Abgr8888,
+                (1, 1).into(),
+                false,
+            ) {
+                Ok(tex) => self.solid_white_texture = Some(tex),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to upload 1x1 white texture for rounded single-pixel subsurfaces"
+                    );
+                }
+            }
+        }
+        self.solid_white_texture.clone()
+    }
+
+    /// Clears all cached Rune window decoration backings (e.g. after `GPU_LOST` recovery).
+    pub fn clear_decorations(&mut self) {
+        self.decoration_backings.clear();
+        self.window_decorations.clear();
     }
 
     /// Removes any cached GPU/CPU texture backing for a destroyed out-of-process shell panel.
@@ -257,10 +396,28 @@ impl SceneRenderState {
         }
     }
 
-    /// Returns `true` while any window has an in-flight resize texture crossfade.
+    /// Synchronizes the compositor-native wallpaper renderer against the active theme snapshot
+    /// and current output size. Returns `true` when a newly decoded wallpaper or crossfade step
+    /// requires a redraw.
+    pub fn sync_wallpaper(&mut self, state: &KylverState) -> bool {
+        let snap = state.theme_store.snapshot();
+        let out = state.core.output_size();
+        let base = snap.tokens.surface.base;
+        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        self.wallpaper.sync(
+            snap.tokens.wallpaper.as_deref(),
+            snap.tokens.wallpaper_fit,
+            out.width.max(1) as u32,
+            out.height.max(1) as u32,
+            [to_u8(base.r), to_u8(base.g), to_u8(base.b), 255],
+        )
+    }
+
+    /// Returns `true` while any window has an in-flight resize texture crossfade or a wallpaper
+    /// decode/crossfade transition is active.
     #[must_use]
     pub fn has_active_crossfades(&self) -> bool {
-        !self.crossfades.is_empty()
+        !self.crossfades.is_empty() || self.wallpaper.is_animating()
     }
 
     fn prune_closed(&mut self, live: &HashSet<WindowId>) {
@@ -268,6 +425,7 @@ impl SceneRenderState {
         self.pad_ids.retain(|id, _| live.contains(id));
         self.snapshots.retain(|id, _| live.contains(id));
         self.crossfades.retain(|id, _| live.contains(id));
+        self.window_decorations.retain(|id, _| live.contains(id));
     }
 
     fn snapshot_matches_commit(&self, win_id: WindowId, commit: CommitCounter, size: Size) -> bool {
@@ -276,12 +434,18 @@ impl SceneRenderState {
             .is_some_and(|s| s.commit == commit && s.committed_size == size)
     }
 
+    fn clear_snapshot(&mut self, win_id: WindowId) {
+        self.snapshots.remove(&win_id);
+        self.crossfades.remove(&win_id);
+    }
+
     fn update_snapshot(
         &mut self,
         win_id: WindowId,
         commit: CommitCounter,
         committed_size: Size,
         buffer: TextureBuffer<GlesTexture>,
+        wayland_buffer: SmithayBuffer,
         now: Instant,
     ) {
         if let Some(prev) = self.snapshots.get(&win_id)
@@ -295,6 +459,7 @@ impl SceneRenderState {
                 win_id,
                 ResizeCrossfade {
                     old_buffer: prev.buffer.clone(),
+                    _wayland_buffer: prev.wayland_buffer.clone(),
                     started_at: now,
                     duration: RESIZE_CROSSFADE_DURATION,
                 },
@@ -307,6 +472,7 @@ impl SceneRenderState {
                 commit,
                 committed_size,
                 buffer,
+                wayland_buffer,
             },
         );
     }
@@ -664,6 +830,571 @@ fn switch_panel_host_to_offscreen(
     true
 }
 
+/// Synchronizes compiled Rune SSD decorations for every visible window onto `decoration_host`
+/// (sharing `panel_host`'s single [`VulkanHostContext`]) and imports/updates cached DMA-BUF or
+/// RGBA8 backings inside `scene`.
+///
+/// Returns `true` if any decoration texture was newly rendered or replaced.
+pub fn sync_window_decorations(
+    state: &KylverState,
+    panel_host: &MemfdPanelHost,
+    decoration_host: &mut DecorationRenderHost,
+    scene: &mut SceneRenderState,
+    renderer: &mut GlesRenderer,
+) -> bool {
+    let ctx = panel_host.context();
+    if ctx.gpu_lost() {
+        return false;
+    }
+
+    let ctx_gen = panel_host.context_generation();
+    if scene.deco_ctx_generation != 0 && scene.deco_ctx_generation != ctx_gen {
+        if let Err(err) = decoration_host.handle_gpu_reset(ctx) {
+            warn!(error = %err, "failed to rebuild DecorationRenderHost after GPU reset");
+            return false;
+        }
+        scene.clear_decorations();
+    }
+    scene.deco_ctx_generation = ctx_gen;
+
+    decoration_host.begin_frame();
+    let live_ids: HashSet<WindowId> = state.windows.keys().copied().collect();
+    for removed in decoration_host.prune_windows(&live_ids) {
+        scene.decoration_backings.remove(&removed);
+    }
+
+    let animations_enabled = state
+        .theme_store
+        .snapshot()
+        .tokens
+        .motion
+        .animations_enabled;
+    let mut updated = false;
+    let mut next_plans = HashMap::new();
+
+    for win in state.core.windows_back_to_front() {
+        let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
+        let vis_w = (pose.rect.width * pose.scale).round().max(1.0) as u32;
+        let vis_h = (pose.rect.height * pose.scale).round().max(1.0) as u32;
+        let compiled = state
+            .ssd_engine
+            .compile_window(win.id, vis_w, vis_h, animations_enabled);
+
+        let underlay = compiled.underlay.as_ref().and_then(|pass| {
+            sync_single_decoration_pass(
+                ctx,
+                decoration_host,
+                scene,
+                renderer,
+                win.id,
+                pass,
+                &mut updated,
+            )
+            .map(|id| (id, pass.mode))
+        });
+
+        let overlay = compiled.overlay.as_ref().and_then(|pass| {
+            sync_single_decoration_pass(
+                ctx,
+                decoration_host,
+                scene,
+                renderer,
+                win.id,
+                pass,
+                &mut updated,
+            )
+            .map(|id| (id, pass.mode))
+        });
+
+        next_plans.insert(
+            win.id,
+            WindowDecorationPlan {
+                client_radii: compiled.client_radii,
+                continuous_corners: compiled.continuous_corners,
+                underlay,
+                overlay,
+            },
+        );
+    }
+
+    scene.window_decorations = next_plans;
+    updated
+}
+
+fn sync_single_decoration_pass(
+    ctx: &VulkanHostContext,
+    decoration_host: &mut DecorationRenderHost,
+    scene: &mut SceneRenderState,
+    renderer: &mut GlesRenderer,
+    window_id: WindowId,
+    pass: &CompiledPass,
+    updated: &mut bool,
+) -> Option<DecorationSurfaceId> {
+    let gradient_draws: Vec<GradientRingDraw> = pass
+        .gradient_effects
+        .iter()
+        .map(|eff| GradientRingDraw {
+            rect: eff.rect,
+            radii: eff.radii,
+            widths: eff.widths,
+            is_conic: eff.kind == GradientKind::Conic,
+            angle_rad: eff.angle_rad,
+            stop_count: eff.stop_count,
+            stops: eff.stops,
+        })
+        .collect();
+
+    let pass_tag = match pass.pass {
+        DecorationPass::Underlay => 0_u8,
+        DecorationPass::Overlay => 1_u8,
+    };
+
+    let draw_meta = match pass.mode {
+        RenderMode::NineSlice {
+            patch_width,
+            patch_height,
+            cache_key,
+            ..
+        } => match decoration_host.ensure_nine_slice_patch(
+            ctx,
+            cache_key,
+            patch_width,
+            patch_height,
+            &pass.instances,
+            &gradient_draws,
+        ) {
+            Ok((meta, evicted)) => {
+                for id in evicted {
+                    scene.decoration_backings.remove(&id);
+                }
+                meta
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to render 9-slice Rune decoration patch");
+                return None;
+            }
+        },
+        RenderMode::FullFrame {
+            width,
+            height,
+            cache_key,
+            ..
+        } => match decoration_host.render_window_full_frame(
+            ctx,
+            window_id,
+            pass_tag,
+            cache_key,
+            width,
+            height,
+            &pass.instances,
+            &gradient_draws,
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(error = %err, "failed to render full-frame Rune window decoration");
+                return None;
+            }
+        },
+    };
+
+    if sync_decoration_backing(decoration_host, scene, renderer, draw_meta, updated) {
+        return Some(draw_meta.surface_id);
+    }
+
+    // If DMA-BUF import failed on this EGL driver, switch DecorationRenderHost to Offscreen
+    // RGBA8 readback transparently and retry once.
+    if decoration_host.prefers_dmabuf() {
+        decoration_host.switch_to_offscreen();
+        scene.decoration_backings.clear();
+        let retry_meta = match pass.mode {
+            RenderMode::NineSlice {
+                patch_width,
+                patch_height,
+                cache_key,
+                ..
+            } => decoration_host
+                .ensure_nine_slice_patch(
+                    ctx,
+                    cache_key,
+                    patch_width,
+                    patch_height,
+                    &pass.instances,
+                    &gradient_draws,
+                )
+                .ok()
+                .map(|(m, _)| m),
+            RenderMode::FullFrame {
+                width,
+                height,
+                cache_key,
+                ..
+            } => decoration_host
+                .render_window_full_frame(
+                    ctx,
+                    window_id,
+                    pass_tag,
+                    cache_key,
+                    width,
+                    height,
+                    &pass.instances,
+                    &gradient_draws,
+                )
+                .ok(),
+        }?;
+        if sync_decoration_backing(decoration_host, scene, renderer, retry_meta, updated) {
+            return Some(retry_meta.surface_id);
+        }
+    }
+
+    None
+}
+
+fn sync_decoration_backing(
+    decoration_host: &DecorationRenderHost,
+    scene: &mut SceneRenderState,
+    renderer: &mut GlesRenderer,
+    meta: DecorationDrawOutput,
+    updated: &mut bool,
+) -> bool {
+    let has_backing = scene.decoration_backings.contains_key(&meta.surface_id);
+    if !meta.rendered && has_backing {
+        return true;
+    }
+
+    let Some(output) = decoration_host.output(meta.surface_id) else {
+        return has_backing;
+    };
+
+    match output {
+        PanelRenderOutput::Dmabuf(exported) => {
+            let same_gen = matches!(
+                scene.decoration_backings.get(&meta.surface_id),
+                Some(ShellPanelBacking::Dmabuf {
+                    target_generation,
+                    ..
+                }) if *target_generation == meta.target_generation
+            );
+            if same_gen {
+                if let Some(ShellPanelBacking::Dmabuf { buffer, .. }) =
+                    scene.decoration_backings.get_mut(&meta.surface_id)
+                {
+                    let mut ctx = buffer.render();
+                    let _ =
+                        ctx.draw(
+                            |tex| -> Result<
+                                Vec<Rectangle<i32, BufferCoord>>,
+                                std::convert::Infallible,
+                            > {
+                                Ok(vec![Rectangle::from_size(tex.size())])
+                            },
+                        );
+                }
+                *updated = true;
+                true
+            } else {
+                match import_exported_dmabuf_texture(renderer, exported) {
+                    Ok(tex) => {
+                        update_backing_dmabuf(
+                            &mut scene.decoration_backings,
+                            meta.surface_id,
+                            meta.target_generation,
+                            renderer,
+                            tex,
+                        );
+                        *updated = true;
+                        true
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "failed to import decoration DMA-BUF into GlesRenderer; switching to Offscreen RGBA8"
+                        );
+                        false
+                    }
+                }
+            }
+        }
+        PanelRenderOutput::Pixels {
+            width,
+            height,
+            rgba,
+        } => {
+            update_backing_pixels(
+                &mut scene.decoration_backings,
+                meta.surface_id,
+                *width,
+                *height,
+                rgba,
+            );
+            *updated = true;
+            true
+        }
+    }
+}
+
+fn update_backing_dmabuf<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, ShellPanelBacking>,
+    key: K,
+    target_generation: u64,
+    renderer: &GlesRenderer,
+    texture: GlesTexture,
+) {
+    if let Some(ShellPanelBacking::Dmabuf {
+        buffer,
+        target_generation: cur_gen,
+    }) = map.get_mut(&key)
+    {
+        buffer.update_from_texture(renderer, texture, 1, Transform::Normal, None);
+        *cur_gen = target_generation;
+        let mut ctx = buffer.render();
+        let _ = ctx.draw(
+            |tex| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                Ok(vec![Rectangle::from_size(tex.size())])
+            },
+        );
+    } else {
+        let mut buffer =
+            TextureRenderBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+        {
+            let mut ctx = buffer.render();
+            let _ = ctx.draw(
+                |tex| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                    Ok(vec![Rectangle::from_size(tex.size())])
+                },
+            );
+        }
+        map.insert(
+            key,
+            ShellPanelBacking::Dmabuf {
+                buffer,
+                target_generation,
+            },
+        );
+    }
+}
+
+fn update_backing_pixels<K: Copy + Eq + std::hash::Hash>(
+    map: &mut HashMap<K, ShellPanelBacking>,
+    key: K,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) {
+    let w = i32::try_from(width.max(1)).unwrap_or(1);
+    let h = i32::try_from(height.max(1)).unwrap_or(1);
+    let needs_new = !matches!(map.get(&key), Some(ShellPanelBacking::Memory { .. }));
+    if needs_new {
+        let buffer = MemoryRenderBuffer::new(Fourcc::Abgr8888, (w, h), 1, Transform::Normal, None);
+        map.insert(
+            key,
+            ShellPanelBacking::Memory {
+                buffer,
+                width: width.max(1),
+                height: height.max(1),
+            },
+        );
+    }
+    if let Some(ShellPanelBacking::Memory {
+        buffer,
+        width: cur_w,
+        height: cur_h,
+    }) = map.get_mut(&key)
+    {
+        let mut ctx = buffer.render();
+        if *cur_w != width.max(1) || *cur_h != height.max(1) {
+            ctx.resize((w, h));
+            *cur_w = width.max(1);
+            *cur_h = height.max(1);
+        }
+        let _ = ctx.draw(
+            |dst| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
+                let len = dst.len().min(rgba.len());
+                dst[..len].copy_from_slice(&rgba[..len]);
+                Ok(vec![Rectangle::from_size((w, h).into())])
+            },
+        );
+    }
+}
+
+fn push_decoration_subquad(
+    elements: &mut Vec<KylverRenderElement>,
+    renderer: &mut GlesRenderer,
+    backing: &ShellPanelBacking,
+    src: Rectangle<f64, Logical>,
+    dst_pos: (f64, f64),
+    dst_size: (i32, i32),
+    alpha: f32,
+) -> anyhow::Result<()> {
+    if dst_size.0 <= 0 || dst_size.1 <= 0 || src.size.w <= 0.0 || src.size.h <= 0.0 {
+        return Ok(());
+    }
+    let size = smithay::utils::Size::<i32, Logical>::from(dst_size);
+    match backing {
+        ShellPanelBacking::Dmabuf { buffer, .. } => {
+            let elem = TextureRenderElement::from_texture_render_buffer(
+                dst_pos,
+                buffer,
+                Some(alpha),
+                Some(src),
+                Some(size),
+                Kind::Unspecified,
+            );
+            elements.push(KylverRenderElement::Texture(elem));
+        }
+        ShellPanelBacking::Memory { buffer, .. } => {
+            let elem = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                dst_pos,
+                buffer,
+                Some(alpha),
+                Some(src),
+                Some(size),
+                Kind::Unspecified,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!("failed to prepare Rune decoration render element: {err}")
+            })?;
+            elements.push(KylverRenderElement::Memory(elem));
+        }
+    }
+    Ok(())
+}
+
+fn push_decoration_pass_elements(
+    elements: &mut Vec<KylverRenderElement>,
+    renderer: &mut GlesRenderer,
+    scene: &SceneRenderState,
+    surface_id: DecorationSurfaceId,
+    mode: RenderMode,
+    clip_rect: Rectangle<i32, Physical>,
+    alpha: f32,
+) -> anyhow::Result<()> {
+    let Some(backing) = scene.decoration_backings.get(&surface_id) else {
+        return Ok(());
+    };
+    let x = clip_rect.loc.x;
+    let y = clip_rect.loc.y;
+    let vis_w = clip_rect.size.w;
+    let vis_h = clip_rect.size.h;
+
+    match mode {
+        RenderMode::NineSlice {
+            patch_width,
+            patch_height,
+            slice_left,
+            slice_top,
+            slice_right,
+            slice_bottom,
+            bleed,
+            ..
+        } => {
+            let ox = x - bleed.left as i32;
+            let oy = y - bleed.top as i32;
+            let ow = vis_w + (bleed.left + bleed.right) as i32;
+            let oh = vis_h + (bleed.top + bleed.bottom) as i32;
+            let sl = slice_left as i32;
+            let st = slice_top as i32;
+            let sr = slice_right as i32;
+            let sb = slice_bottom as i32;
+            let pw = patch_width as i32;
+            let ph = patch_height as i32;
+            let mid_src_w = (pw - sl - sr).max(1);
+            let mid_src_h = (ph - st - sb).max(1);
+            let mid_dst_w = ow - sl - sr;
+            let mid_dst_h = oh - st - sb;
+
+            let rect_f = |sx: i32, sy: i32, sw: i32, sh: i32| {
+                Rectangle::<f64, Logical>::new(
+                    (f64::from(sx), f64::from(sy)).into(),
+                    (f64::from(sw), f64::from(sh)).into(),
+                )
+            };
+
+            // 8 non-overlapping corner + edge quads (center intentionally omitted: 0 interior overdraw)
+            let slices = [
+                // Top-left corner
+                (
+                    rect_f(0, 0, sl, st),
+                    (f64::from(ox), f64::from(oy)),
+                    (sl, st),
+                ),
+                // Top edge
+                (
+                    rect_f(sl, 0, mid_src_w, st),
+                    (f64::from(ox + sl), f64::from(oy)),
+                    (mid_dst_w, st),
+                ),
+                // Top-right corner
+                (
+                    rect_f(pw - sr, 0, sr, st),
+                    (f64::from(ox + ow - sr), f64::from(oy)),
+                    (sr, st),
+                ),
+                // Left edge
+                (
+                    rect_f(0, st, sl, mid_src_h),
+                    (f64::from(ox), f64::from(oy + st)),
+                    (sl, mid_dst_h),
+                ),
+                // Right edge
+                (
+                    rect_f(pw - sr, st, sr, mid_src_h),
+                    (f64::from(ox + ow - sr), f64::from(oy + st)),
+                    (sr, mid_dst_h),
+                ),
+                // Bottom-left corner
+                (
+                    rect_f(0, ph - sb, sl, sb),
+                    (f64::from(ox), f64::from(oy + oh - sb)),
+                    (sl, sb),
+                ),
+                // Bottom edge
+                (
+                    rect_f(sl, ph - sb, mid_src_w, sb),
+                    (f64::from(ox + sl), f64::from(oy + oh - sb)),
+                    (mid_dst_w, sb),
+                ),
+                // Bottom-right corner
+                (
+                    rect_f(pw - sr, ph - sb, sr, sb),
+                    (f64::from(ox + ow - sr), f64::from(oy + oh - sb)),
+                    (sr, sb),
+                ),
+            ];
+            for (src, dst_pos, dst_size) in slices {
+                push_decoration_subquad(
+                    elements, renderer, backing, src, dst_pos, dst_size, alpha,
+                )?;
+            }
+        }
+        RenderMode::FullFrame {
+            width,
+            height,
+            bleed,
+            ..
+        } => {
+            let ox = x - bleed.left as i32;
+            let oy = y - bleed.top as i32;
+            let cw = width as i32;
+            let ch = height as i32;
+            let src = Rectangle::<f64, Logical>::new(
+                (0.0, 0.0).into(),
+                (f64::from(cw), f64::from(ch)).into(),
+            );
+            push_decoration_subquad(
+                elements,
+                renderer,
+                backing,
+                src,
+                (f64::from(ox), f64::from(oy)),
+                (cw, ch),
+                alpha,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn import_exported_dmabuf_texture(
     renderer: &mut GlesRenderer,
     exported: &ExportedDmabuf,
@@ -713,7 +1444,7 @@ impl SceneCaptureOptions {
 }
 
 fn push_shell_panel_elements_for_layer(
-    elements: &mut Vec<KylverRenderElement<GlesRenderer>>,
+    elements: &mut Vec<KylverRenderElement>,
     renderer: &mut GlesRenderer,
     state: &KylverState,
     scene: &SceneRenderState,
@@ -785,7 +1516,7 @@ pub fn build_scene_elements(
     state: &KylverState,
     scene: &mut SceneRenderState,
     cursor_buffer: Option<&MemoryRenderBuffer>,
-) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
+) -> anyhow::Result<Vec<KylverRenderElement>> {
     build_scene_elements_with_options(
         renderer,
         state,
@@ -805,7 +1536,7 @@ pub fn build_scene_elements_with_options(
     scene: &mut SceneRenderState,
     cursor_buffer: Option<&MemoryRenderBuffer>,
     options: SceneCaptureOptions,
-) -> anyhow::Result<Vec<KylverRenderElement<GlesRenderer>>> {
+) -> anyhow::Result<Vec<KylverRenderElement>> {
     let now = Instant::now();
     let mut elements = Vec::new();
     let isolating_window = options.only_window.is_some();
@@ -1024,8 +1755,23 @@ pub fn build_scene_elements_with_options(
         let vis_h = (vis_h_f.round() as i32).max(1);
         let clip_rect = Rectangle::<i32, Physical>::new((x, y).into(), (vis_w, vis_h).into());
 
-        // 5a. Outer non-overlapping 4-edge border strips (omitted for fullscreen windows).
-        if !is_fullscreen {
+        let deco_plan = scene.window_decorations.get(&win_id).copied();
+
+        // 5a. Overlay Rune decoration pass (borders + inner rim glow), or fallback solid 4-edge
+        // border strips when Vulkan SSD decorations are unavailable.
+        if let Some(plan) = deco_plan {
+            if let Some((surf_id, mode)) = plan.overlay {
+                push_decoration_pass_elements(
+                    &mut elements,
+                    renderer,
+                    scene,
+                    surf_id,
+                    mode,
+                    clip_rect,
+                    pose.opacity,
+                )?;
+            }
+        } else if !is_fullscreen {
             let (border_color, b) = if grabbed_id == Some(win_id) {
                 (GRABBED_BORDER, ACTIVE_BORDER_WIDTH_PX)
             } else if drop_target_id == Some(win_id) {
@@ -1062,6 +1808,21 @@ pub fn build_scene_elements_with_options(
         let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
         let surface_scale = Scale::from((pose_scale, pose_scale));
 
+        let client_radii = deco_plan.map_or([0.0; 4], |p| p.client_radii);
+        let continuous_corners = deco_plan.is_some_and(|p| p.continuous_corners);
+        let wants_rounded_client =
+            !is_fullscreen && client_radii.iter().copied().fold(0.0_f32, f32::max) > 0.5;
+        let rounded_prog = if wants_rounded_client {
+            scene.rounded_corner_program(renderer)
+        } else {
+            None
+        };
+        let solid_white_tex = if rounded_prog.is_some() {
+            scene.solid_white_texture(renderer)
+        } else {
+            None
+        };
+
         // 5b. Render live client surface tree anchored by subtracting any Wayland CSD window
         // geometry offset so Chromium / GTK4 content sits flush inside `clip_rect`.
         let mut live_surfaces = Vec::new();
@@ -1077,8 +1838,30 @@ pub fn build_scene_elements_with_options(
             surf_x = x - geo_offset.x;
             surf_y = y - geo_offset.y;
 
-            let raw_surfaces =
-                render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
+            let rounded_elems = rounded_prog.as_ref().and_then(|prog| {
+                build_rounded_surface_tree(
+                    renderer,
+                    &wl_surface,
+                    (surf_x, surf_y).into(),
+                    pose_scale,
+                    pose.opacity,
+                    clip_rect,
+                    client_radii,
+                    continuous_corners,
+                    solid_white_tex.as_ref(),
+                    prog,
+                )
+            });
+
+            if let Some(rounded) = rounded_elems {
+                for elem in rounded {
+                    live_surfaces.push(KylverRenderElement::Rounded(elem));
+                }
+            } else {
+                let raw_surfaces = render_elements_from_surface_tree::<
+                    _,
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
                     renderer,
                     &wl_surface,
                     (surf_x, surf_y),
@@ -1086,33 +1869,49 @@ pub fn build_scene_elements_with_options(
                     pose.opacity,
                     Kind::Unspecified,
                 );
-            for elem in raw_surfaces {
-                let scaled = RescaleRenderElement::from_element(
-                    elem,
-                    (surf_x, surf_y).into(),
-                    surface_scale,
-                );
-                if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
-                    live_surfaces.push(KylverRenderElement::Surface(cropped));
+                for elem in raw_surfaces {
+                    let scaled = RescaleRenderElement::from_element(
+                        elem,
+                        (surf_x, surf_y).into(),
+                        surface_scale,
+                    );
+                    if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
+                        live_surfaces.push(KylverRenderElement::Surface(cropped));
+                    }
                 }
             }
 
-            // Capture zero-copy Arc<GlesTexture> snapshot only when the client committed a new
-            // buffer or size (avoids per-frame TextureBuffer churn during pointer motion).
-            let ctx_id = renderer.context_id();
-            let current_commit = with_renderer_surface_state(&wl_surface, |rs| rs.current_commit());
-            if let Some(commit) = current_commit
-                && !scene.snapshot_matches_commit(win_id, commit, committed_size)
-            {
-                let current_tex = with_renderer_surface_state(&wl_surface, |rs| {
-                    rs.texture::<GlesTexture>(ctx_id)
-                        .map(|tex| (tex.clone(), rs.buffer_scale().max(1), rs.buffer_transform()))
-                })
-                .flatten();
-                if let Some((tex, buf_scale, buf_transform)) = current_tex {
-                    let tex_buf =
-                        TextureBuffer::from_texture(renderer, tex, buf_scale, buf_transform, None);
-                    scene.update_snapshot(win_id, commit, committed_size, tex_buf, now);
+            // Capture zero-copy Arc<GlesTexture> + Wayland `Buffer` snapshot only for single-surface
+            // windows when the client committed a new buffer or size. Multi-subsurface trees (such
+            // as Chromium with delegated overlays) cannot be represented by the root texture alone,
+            // and retaining the `Buffer` guarantees resize crossfades never sample a released DMA-BUF.
+            if surface_has_subsurfaces(&wl_surface) {
+                scene.clear_snapshot(win_id);
+            } else {
+                let ctx_id = renderer.context_id();
+                let current_commit =
+                    with_renderer_surface_state(&wl_surface, |rs| rs.current_commit());
+                if let Some(commit) = current_commit
+                    && !scene.snapshot_matches_commit(win_id, commit, committed_size)
+                {
+                    let current_tex = with_renderer_surface_state(&wl_surface, |rs| {
+                        let tex = rs.texture::<GlesTexture>(ctx_id)?.clone();
+                        let wl_buf = rs.buffer()?.clone();
+                        Some((tex, wl_buf, rs.buffer_scale().max(1), rs.buffer_transform()))
+                    })
+                    .flatten();
+                    if let Some((tex, wl_buf, buf_scale, buf_transform)) = current_tex {
+                        let tex_buf = TextureBuffer::from_texture(
+                            renderer,
+                            tex,
+                            buf_scale,
+                            buf_transform,
+                            None,
+                        );
+                        scene.update_snapshot(win_id, commit, committed_size, tex_buf, wl_buf, now);
+                    } else {
+                        scene.clear_snapshot(win_id);
+                    }
                 }
             }
         }
@@ -1158,6 +1957,22 @@ pub fn build_scene_elements_with_options(
                 )));
             }
         }
+
+        // 5f. Underlay Rune decoration pass (drop shadows + outer glow) cleanly behind this
+        // window's surface and above all lower-z windows and the desktop backdrop.
+        if let Some(plan) = deco_plan
+            && let Some((surf_id, mode)) = plan.underlay
+        {
+            push_decoration_pass_elements(
+                &mut elements,
+                renderer,
+                scene,
+                surf_id,
+                mode,
+                clip_rect,
+                pose.opacity,
+            )?;
+        }
     }
 
     // 6. Out-of-process `kylver-shell` Bottom & Background layer panels behind managed windows.
@@ -1178,6 +1993,13 @@ pub fn build_scene_elements_with_options(
             PanelLayer::Background,
             options.exclude_capture_ui,
         )?;
+
+        // 7. Compositor-native desktop wallpaper layer at the very bottom of the scene
+        //    (behind `PanelLayer::Background`, all managed windows, and their drop shadows).
+        let _ = scene.sync_wallpaper(state);
+        for wp_elem in scene.wallpaper.render_elements(renderer) {
+            elements.push(KylverRenderElement::Memory(wp_elem));
+        }
     }
 
     Ok(elements)

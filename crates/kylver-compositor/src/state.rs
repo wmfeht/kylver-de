@@ -6,11 +6,14 @@ use std::{
 };
 
 use kylver_core::{
-    Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, Size, SpringConfig,
-    SpringReconciler, WindowId, WindowPose,
+    Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, ResizeEdges, Size,
+    SpringConfig, SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::PanelId;
-use kylver_luau::{LayoutPluginRegistry, PluginWatcher, WorkflowContext, WorkflowRegistry};
+use kylver_luau::{
+    DecorationPluginRegistry, FocusPolicy, LayoutPluginRegistry, PluginWatcher, WorkflowContext,
+    WorkflowRegistry,
+};
 use kylver_protocol::{
     ipc::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
@@ -20,18 +23,26 @@ use kylver_protocol::{
         KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
     },
 };
-use kylver_tokens::{ThemeOverride, ThemeSnapshot, ThemeStore, preset_by_name};
+use kylver_ssd::SsdEngine;
+use kylver_tokens::{
+    ThemeOverride, ThemeSnapshot, ThemeStore, WallpaperEntry, WallpaperFit,
+    discover_wallpapers_in_dirs, is_supported_wallpaper_path,
+};
 use smithay::{
     backend::{
         allocator::{Format, dmabuf::Dmabuf},
+        drm::DrmDeviceFd,
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
             KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
-        renderer::utils::on_commit_buffer_handler,
+        renderer::{
+            sync::Fence,
+            utils::{on_commit_buffer_handler, with_renderer_surface_state},
+        },
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
+    delegate_drm_syncobj, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
     delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
     delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_keyboard_grab,
@@ -48,7 +59,7 @@ use smithay::{
             RelativeMotionEvent,
         },
     },
-    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
+    output::{Mode as OutputMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel},
     reexports::{
         calloop::LoopHandle,
         wayland_protocols::xdg::{
@@ -69,11 +80,16 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
-            TraversalAction, with_states, with_surface_tree_downward,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes, TraversalAction, add_blocker, add_pre_commit_hook, with_states,
+            with_surface_tree_downward,
         },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        drm_syncobj::{
+            DrmSyncPointSource, DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState,
+            supports_syncobj_eventfd,
+        },
         fractional_scale::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
@@ -102,7 +118,7 @@ use smithay::{
         shm::{ShmHandler, ShmState},
         single_pixel_buffer::SinglePixelBufferState,
         tablet_manager::TabletSeatHandler,
-        viewporter::ViewporterState,
+        viewporter::{ViewportCachedState, ViewporterState},
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
@@ -117,7 +133,13 @@ use crate::{
     backend::render::SceneRenderState,
     capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
+    monitors::{
+        MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, is_internal_connector,
+        logical_output_size, transform_from_quarter_turns,
+    },
+    perf::PerfMonitor,
     shell_protocol::{ShellProtocolState, panel_layer_rank},
+    theme_watch::ThemeWatcher,
     xwayland::ManagedWindow,
 };
 
@@ -178,14 +200,28 @@ pub struct KylverState {
     pub layout_registry: LayoutPluginRegistry,
     /// Capability-gated Luau keybind & workflow plugin registry (`kylver.keybinds` by default).
     pub workflow_registry: WorkflowRegistry,
-    /// Live `notify` filesystem watcher for `.luau` layout and workflow hot-reloads.
+    /// Sandboxed Luau window decoration pack registry (`kylver.default` by default).
+    pub decoration_registry: DecorationPluginRegistry,
+    /// Stateful Rune SSD engine (token look cache, spring transitions, Instance compiler).
+    pub ssd_engine: SsdEngine,
+    /// Live `notify` filesystem watcher for `.luau` layout, decoration, and workflow hot-reloads.
     pub plugin_watcher: Option<PluginWatcher>,
+    /// Live `notify` filesystem watcher for layered `theme.toml` and `themes/*.toml` reloads.
+    pub theme_watcher: Option<ThemeWatcher>,
     /// Atomic layered TOML theme store shared with control IPC and `kylver_shell_v1`.
     pub theme_store: ThemeStore,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
     /// Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` state.
     pub capture: CaptureManager,
+    /// Live presented FPS and compositor process CPU% sampler.
+    pub perf: PerfMonitor,
+    /// Persisted `~/.config/kylver/monitors.toml` display configuration store.
+    pub monitor_store: MonitorConfigStore,
+    /// Rich primary output metadata (physical modes, scale, transform, EDID dimensions).
+    pub output_info: OutputSummary,
+    /// Queued live output reconfiguration awaiting backend application (`drm` / `nested`).
+    pending_output_change: Option<PendingOutputChange>,
     /// Whether this compositor instance is running in `--backend headless` (no GLES context).
     pub headless_mode: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
@@ -210,6 +246,11 @@ pub struct KylverState {
     pub shm_state: ShmState,
     /// `zwp_linux_dmabuf_v1` global state (enabled by GPU-backed backends).
     pub dmabuf_state: DmabufState,
+    /// `wp_linux_drm_syncobj_manager_v1` global state (enabled on DRM backends supporting
+    /// `DRM_IOCTL_SYNCOBJ_EVENTFD` for explicit GPU synchronization).
+    pub syncobj_state: Option<DrmSyncobjState>,
+    /// Queued explicit-sync acquire-point `calloop` sources produced by surface pre-commit hooks.
+    pending_syncobj_sources: Vec<(Client, DrmSyncPointSource)>,
     /// `wl_output` / `xdg_output` global state.
     pub output_manager_state: OutputManagerState,
     /// `wl_seat` global state.
@@ -298,14 +339,77 @@ impl KylverState {
         workflows_dir: Option<&Path>,
         active_layout: Option<&str>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_theme_store(
+            display_handle,
+            socket_name,
+            initial_size,
+            track_renderer_buffers,
+            layouts_dir,
+            workflows_dir,
+            active_layout,
+            ThemeStore::load_default(),
+        )
+    }
+
+    /// Initializes Smithay protocol globals and the pure [`kylver_core`] model with an explicit
+    /// [`ThemeStore`] (useful for isolated tests or custom theme paths).
+    ///
+    /// # Errors
+    /// Returns an error if adding the XKB keyboard to the primary seat fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compositor startup wires explicit backend paths and theme store"
+    )]
+    pub fn new_with_theme_store(
+        display_handle: DisplayHandle,
+        socket_name: String,
+        initial_size: Size,
+        track_renderer_buffers: bool,
+        layouts_dir: Option<&Path>,
+        workflows_dir: Option<&Path>,
+        active_layout: Option<&str>,
+        theme_store: ThemeStore,
+    ) -> anyhow::Result<Self> {
+        let initial_theme = theme_store.snapshot();
+
+        let mut theme_files = Vec::new();
+        if let Some(p) = theme_store.system_path() {
+            theme_files.push(p.to_path_buf());
+        }
+        if let Some(p) = theme_store.user_path() {
+            theme_files.push(p.to_path_buf());
+        }
+        if let Some(p) = theme_store.wallpaper_state_path() {
+            theme_files.push(p.to_path_buf());
+        }
+        let theme_watcher = if theme_files.is_empty() && theme_store.themes_dirs().is_empty() {
+            None
+        } else {
+            match ThemeWatcher::new(theme_files, theme_store.themes_dirs().to_vec()) {
+                Ok(watcher) => Some(watcher),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize theme.toml hot-reload watcher");
+                    None
+                }
+            }
+        };
+
         let layout_roots = LayoutPluginRegistry::default_roots(layouts_dir);
         let layout_registry = LayoutPluginRegistry::discover(layout_roots, active_layout);
 
         let workflow_roots = WorkflowRegistry::default_roots(workflows_dir);
         let workflow_registry = WorkflowRegistry::discover(workflow_roots);
 
+        let decoration_roots = DecorationPluginRegistry::default_roots(None);
+        let decoration_registry = DecorationPluginRegistry::discover(
+            decoration_roots,
+            Some(&initial_theme.tokens.decoration),
+        );
+        let ssd_engine = SsdEngine::new(&initial_theme.tokens, initial_theme.revision);
+
         let mut watch_roots = layout_registry.roots().to_vec();
         watch_roots.extend(workflow_registry.roots().iter().cloned());
+        watch_roots.extend(decoration_registry.roots().iter().cloned());
         let plugin_watcher = match PluginWatcher::new(watch_roots) {
             Ok(watcher) => Some(watcher),
             Err(err) => {
@@ -337,7 +441,6 @@ impl KylverState {
         let _screencopy_global =
             display_handle.create_global::<Self, ZwlrScreencopyManagerV1, ()>(3, ());
         let popups = PopupManager::default();
-        let theme_store = ThemeStore::load_default();
         let shell = ShellProtocolState::new();
         let capture = CaptureManager::new();
 
@@ -383,6 +486,32 @@ impl KylverState {
             },
         );
 
+        let initial_w = u32::try_from(initial_size.width.max(1)).unwrap_or(1);
+        let initial_h = u32::try_from(initial_size.height.max(1)).unwrap_or(1);
+        let output_info = OutputSummary {
+            name: output.name(),
+            width: initial_w,
+            height: initial_h,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            focused: true,
+            x: 0,
+            y: 0,
+            transform: 0,
+            physical_width_mm: 0,
+            physical_height_mm: 0,
+            internal: false,
+            make: "Kylver".to_owned(),
+            model: "Virtual".to_owned(),
+            description: "Kylver Virtual".to_owned(),
+            mirror_of: None,
+            available_modes: vec![kylver_protocol::ipc::OutputModeSummary {
+                width: initial_w,
+                height: initial_h,
+                refresh_mhz: 60_000,
+            }],
+        };
+
         let now = Instant::now();
         Ok(Self {
             core,
@@ -391,10 +520,17 @@ impl KylverState {
             last_plugin_poll: now,
             layout_registry,
             workflow_registry,
+            decoration_registry,
+            ssd_engine,
             plugin_watcher,
+            theme_watcher,
             theme_store,
             shell,
             capture,
+            perf: PerfMonitor::new(),
+            monitor_store: MonitorConfigStore::load_default(),
+            output_info,
+            pending_output_change: None,
             headless_mode: false,
             state_revision: 1,
             default_top_inset: 0,
@@ -407,6 +543,8 @@ impl KylverState {
             xdg_decoration_state,
             shm_state,
             dmabuf_state,
+            syncobj_state: None,
+            pending_syncobj_sources: Vec::new(),
             output_manager_state,
             seat_state,
             data_device_state,
@@ -463,6 +601,29 @@ impl KylverState {
         }
     }
 
+    /// Advertises `wp_linux_drm_syncobj_manager_v1` when `drm_fd` supports kernel syncobj
+    /// `eventfd` notifications (`DRM_IOCTL_SYNCOBJ_EVENTFD`), enabling explicit GPU
+    /// synchronization (critical on NVIDIA Wayland clients such as Chromium).
+    ///
+    /// Returns `true` if explicit sync was enabled.
+    pub fn init_drm_syncobj(&mut self, drm_fd: DrmDeviceFd) -> bool {
+        if !supports_syncobj_eventfd(&drm_fd) {
+            warn!(
+                "DRM device does not support syncobj eventfd; leaving wp_linux_drm_syncobj_manager_v1 disabled"
+            );
+            return false;
+        }
+        self.syncobj_state = Some(DrmSyncobjState::new::<Self>(&self.display_handle, drm_fd));
+        info!("advertised wp_linux_drm_syncobj_manager_v1 explicit sync global");
+        true
+    }
+
+    /// Drains any explicit-sync acquire-point event sources queued by surface pre-commit hooks so
+    /// the active `calloop` event loop can register them and unblock transactions on signal.
+    pub fn take_pending_syncobj_sources(&mut self) -> Vec<(Client, DrmSyncPointSource)> {
+        std::mem::take(&mut self.pending_syncobj_sources)
+    }
+
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted [`Effect`]s.
     pub fn dispatch(&mut self, action: Action) {
@@ -493,7 +654,6 @@ impl KylverState {
     pub fn compositor_snapshot(&self) -> CompositorSnapshot {
         let theme = self.theme_store.snapshot();
         let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
-        let out_size = self.core.output_size();
 
         let workspaces = self
             .core
@@ -509,14 +669,8 @@ impl KylverState {
             })
             .collect();
 
-        let outputs = vec![OutputSummary {
-            name: self.output.name(),
-            width: u32::try_from(out_size.width.max(1)).unwrap_or(1),
-            height: u32::try_from(out_size.height.max(1)).unwrap_or(1),
-            refresh_mhz: u32::try_from(self.last_output_refresh_mhz.max(0)).unwrap_or(60_000),
-            scale_120: 120,
-            focused: true,
-        }];
+        let outputs = vec![self.output_info.clone()];
+        let perf_snap = self.perf.snapshot();
 
         CompositorSnapshot {
             wayland_display: self.socket_name.clone(),
@@ -532,6 +686,8 @@ impl KylverState {
             outputs,
             panels: self.shell.panel_summaries(),
             capture: self.capture.status_snapshot(),
+            compositor_fps: perf_snap.fps,
+            compositor_cpu_tenths: perf_snap.cpu_tenths,
         }
     }
 
@@ -595,6 +751,8 @@ impl KylverState {
     /// `state_snapshot` to any connected `kylver-shell`.
     pub fn reload_theme(&mut self) -> Arc<ThemeSnapshot> {
         let snap = self.theme_store.reload();
+        self.decoration_registry
+            .sync_from_theme(&snap.tokens.decoration);
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
@@ -602,16 +760,45 @@ impl KylverState {
         snap
     }
 
-    /// Switches the active theme to a recognized bundled preset (e.g. `"nord"`, `"tokyo-night"`)
-    /// and broadcasts `theme_changed` + `state_snapshot`.
+    /// Switches the active theme to a recognized custom theme (`~/.config/kylver/themes/*.toml`)
+    /// or bundled preset (e.g. `"everforest"`, `"nord"`, `"tokyo-night"`), persists `preset` into
+    /// the configured user `theme.toml`, and broadcasts `theme_changed` + `state_snapshot`.
     ///
     /// # Errors
-    /// Returns an error string if `name` does not match any bundled theme preset.
+    /// Returns an error string if `name` does not match any custom or built-in theme.
     pub fn set_theme_preset(&mut self, name: &str) -> Result<Arc<ThemeSnapshot>, String> {
-        let Some(preset) = preset_by_name(name) else {
+        let Some((slug, _)) = self.theme_store.resolve_theme(name) else {
             return Err(format!("unknown theme preset `{name}`"));
         };
-        let snap = self.theme_store.replace(preset);
+        let persisted = if self.theme_store.user_path().is_some() {
+            match self.theme_store.persist_user_preset(&slug) {
+                Ok(()) => {
+                    if let Some(watcher) = &self.theme_watcher {
+                        watcher.drain();
+                    }
+                    true
+                }
+                Err(err) => {
+                    warn!(
+                        preset = %slug,
+                        error = %err,
+                        "failed to persist theme preset to theme.toml; applying in memory"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let snap = if persisted {
+            self.theme_store.reload()
+        } else {
+            self.theme_store
+                .set_theme(&slug)
+                .map_err(|err| err.to_string())?
+        };
+        self.decoration_registry
+            .sync_from_theme(&snap.tokens.decoration);
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
@@ -619,11 +806,199 @@ impl KylverState {
         Ok(snap)
     }
 
-    /// Updates the `0–200%` parametric roundness multiplier in memory and broadcasts
-    /// `theme_changed` + `state_snapshot`.
+    /// Switches the active `.luau` window decoration pack by ID or short alias (e.g. `"neon"` ->
+    /// `"kylver.neon"`), persists `decoration` into user `theme.toml`, synchronizes the active
+    /// theme token snapshot, and triggers a redraw.
+    ///
+    /// # Errors
+    /// Returns an error message if no matching decoration pack exists or loading fails.
+    pub fn set_decoration_pack(&mut self, requested: &str) -> Result<String, String> {
+        let canonical = self
+            .decoration_registry
+            .set_active(requested)
+            .map_err(|err| err.to_string())?;
+        if let Err(err) = self.theme_store.persist_user_decoration(&canonical) {
+            warn!(
+                decoration = %canonical,
+                error = %err,
+                "failed to persist decoration pack to theme.toml; applying in memory"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
+        let snap = self.theme_store.apply_override(&ThemeOverride {
+            decoration: Some(canonical.clone()),
+            ..ThemeOverride::default()
+        });
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        Ok(canonical)
+    }
+
+    /// Rescans and reloads all `.luau` window decoration packs from disk.
+    pub fn reload_decorations(&mut self) {
+        self.decoration_registry.rescan_and_reload();
+        self.needs_redraw = true;
+    }
+
+    /// Lists discovered Kylver wallpapers for the active theme and global wallpaper folders.
+    #[must_use]
+    pub fn list_wallpapers(&self, include_all_themes: bool) -> Vec<WallpaperEntry> {
+        let active_theme = self.theme_store.snapshot().active_preset.clone();
+        discover_wallpapers_in_dirs(
+            self.theme_store.wallpaper_dirs(),
+            Some(&active_theme),
+            include_all_themes,
+        )
+    }
+
+    /// Sets the active theme's desktop wallpaper to `path` (with optional `fit`), persists the
+    /// per-theme selection to `wallpapers.toml`, and broadcasts `theme_changed` + `state_snapshot`.
+    ///
+    /// # Errors
+    /// Returns an error string if `path` does not exist or is not a supported still-image format.
+    pub fn set_wallpaper(
+        &mut self,
+        path: &str,
+        fit: Option<WallpaperFit>,
+    ) -> Result<Arc<ThemeSnapshot>, String> {
+        let raw = Path::new(path.trim());
+        if !raw.is_file() {
+            return Err(format!("wallpaper file not found: {}", raw.display()));
+        }
+        if !is_supported_wallpaper_path(raw) {
+            return Err(format!(
+                "unsupported wallpaper format (expected png, jpg, jpeg, webp, bmp, or gif): {}",
+                raw.display()
+            ));
+        }
+        let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+        let canon_str = canonical.to_string_lossy().into_owned();
+        let active_preset = self.theme_store.snapshot().active_preset.clone();
+        let persisted = if self.theme_store.wallpaper_state_path().is_some() {
+            match self
+                .theme_store
+                .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
+            {
+                Ok(()) => {
+                    if let Some(watcher) = &self.theme_watcher {
+                        watcher.drain();
+                    }
+                    true
+                }
+                Err(err) => {
+                    warn!(
+                        wallpaper = %canon_str,
+                        error = %err,
+                        "failed to persist wallpaper selection; applying in memory"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let snap = if persisted {
+            self.theme_store.reload()
+        } else {
+            self.theme_store.apply_override(&ThemeOverride {
+                wallpaper: Some(canon_str),
+                wallpaper_fit: fit,
+                ..ThemeOverride::default()
+            })
+        };
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        Ok(snap)
+    }
+
+    /// Clears the active theme's wallpaper back to the solid theme backdrop (`surface.base`).
+    pub fn clear_wallpaper(&mut self) -> Arc<ThemeSnapshot> {
+        let active_preset = self.theme_store.snapshot().active_preset.clone();
+        if let Err(err) = self
+            .theme_store
+            .persist_user_wallpaper(&active_preset, None, None)
+        {
+            warn!(
+                theme = %active_preset,
+                error = %err,
+                "failed to clear persisted wallpaper selection"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
+        let snap = self.theme_store.apply_override(&ThemeOverride {
+            wallpaper: Some(String::new()),
+            ..ThemeOverride::default()
+        });
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        snap
+    }
+
+    /// Cycles forward (`delta > 0`) or backward (`delta < 0`) through discovered wallpapers for
+    /// the active theme and global folders.
+    ///
+    /// # Errors
+    /// Returns an error string if no wallpapers are found in the configured Kylver directories.
+    pub fn cycle_wallpaper(&mut self, delta: isize) -> Result<Arc<ThemeSnapshot>, String> {
+        let entries = self.list_wallpapers(false);
+        if entries.is_empty() {
+            return Err(
+                "no wallpapers found in ~/.config/kylver/wallpapers or ~/Pictures/Wallpapers"
+                    .to_owned(),
+            );
+        }
+        let current = self.theme_store.snapshot().tokens.wallpaper.clone();
+        let current_idx = current.as_deref().and_then(|cur| {
+            let cur_canon = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.into());
+            entries
+                .iter()
+                .position(|e| e.path == cur_canon || e.path.to_string_lossy() == cur)
+        });
+        let len = entries.len() as isize;
+        let next_idx = match current_idx {
+            Some(idx) => ((idx as isize + delta).rem_euclid(len)) as usize,
+            None if delta < 0 => entries.len() - 1,
+            None => 0,
+        };
+        let target = entries[next_idx].path.to_string_lossy().into_owned();
+        self.set_wallpaper(&target, None)
+    }
+
+    /// Requests `kylver-shell` to toggle the interactive `kylver.wallpaper-picker` modal.
+    pub fn open_wallpaper_picker(&mut self) -> bool {
+        if !self.shell.is_connected() {
+            debug!("ignoring OpenWallpaperPicker while kylver-shell is not connected");
+            return false;
+        }
+        let seq = self.shell.next_command_seq();
+        let args_json = r#"["kylver.wallpaper-picker"]"#;
+        self.shell
+            .send_shell_command(seq, "luau-modal", "toggle", args_json);
+        true
+    }
+
+    /// Updates the `0–200%` parametric roundness multiplier, persists it to user `theme.toml`,
+    /// and broadcasts `theme_changed` + `state_snapshot`.
     pub fn set_theme_roundness(&mut self, percent: u16) -> Arc<ThemeSnapshot> {
         let clamped_pct = percent.min(200);
         let roundness = f32::from(clamped_pct) / 100.0;
+        if let Err(err) = self.theme_store.persist_user_roundness(roundness) {
+            warn!(
+                roundness_percent = clamped_pct,
+                error = %err,
+                "failed to persist roundness to theme.toml; applying in memory"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
         let snap = self.theme_store.apply_override(&ThemeOverride {
             roundness: Some(roundness),
             ..ThemeOverride::default()
@@ -830,13 +1205,67 @@ impl KylverState {
         std::mem::replace(&mut self.needs_redraw, false)
     }
 
-    /// Advances critically damped window springs by elapsed frame time. Returns `true` if any
-    /// animation is still in progress.
+    /// Advances critically damped window pose and SSD decoration springs by elapsed frame time.
+    /// Returns `true` if any animation is still in progress.
     pub fn tick_animations(&mut self) -> bool {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
-        self.reconciler.reconcile(&self.core, dt)
+        let pose_anim = self.reconciler.reconcile(&self.core, dt);
+        let ssd_anim = self.update_window_decorations(dt);
+        pose_anim || ssd_anim
+    }
+
+    /// Evaluates active `.luau` window decoration rules for every visible window on the active
+    /// workspace, advances decoration springs/clocks by `dt_secs`, and prunes closed windows.
+    pub fn update_window_decorations(&mut self, dt_secs: f32) -> bool {
+        let snap = self.theme_store.snapshot();
+        let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
+        let focused_id = self.core.focused_window();
+        let grabbed_id = self.core.grabbed_window();
+        let drop_target_id = self.core.active_drop_target();
+        let layout_id = self.core.active_layout_id().to_owned();
+        let visible_windows = self.core.windows_back_to_front();
+        let window_count = visible_windows.len();
+
+        let live_ids: std::collections::HashSet<WindowId> = self.windows.keys().copied().collect();
+        self.ssd_engine.prune_closed(&live_ids);
+
+        for win in visible_windows {
+            let (app_id, title, xwayland) = match self.windows.get(&win.id) {
+                Some(managed) => {
+                    let (a, t) = managed_window_metadata(managed);
+                    (a, t, matches!(managed, ManagedWindow::X11(_)))
+                }
+                None => (String::new(), String::new(), false),
+            };
+            let ctx = WindowDecorationContext {
+                window_id: win.id,
+                focused: focused_id == Some(win.id),
+                grabbed: grabbed_id == Some(win.id),
+                drop_target: drop_target_id == Some(win.id),
+                floating: win.floating,
+                fullscreen: win.fullscreen,
+                urgent: false,
+                xwayland,
+                is_light: snap.tokens.is_light,
+                decoration_style: win.desired_pose.decorations,
+                layout_id: layout_id.clone(),
+                workspace: win.workspace,
+                window_count,
+                app_id,
+                title,
+            };
+            self.ssd_engine.update_window(
+                &mut self.decoration_registry,
+                &ctx,
+                &snap.tokens,
+                theme_rev,
+            );
+        }
+
+        self.ssd_engine
+            .tick(dt_secs, snap.tokens.motion.animations_enabled)
     }
 
     /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose.
@@ -871,10 +1300,13 @@ impl KylverState {
         if changed {
             info!(
                 active_layout = %self.layout_registry.active_id(),
-                "detected Luau plugin change; reloading layouts and workflows"
+                active_decoration = %self.decoration_registry.active_id(),
+                "detected Luau plugin change; reloading layouts, decorations, and workflows"
             );
             self.layout_registry.rescan_and_reload();
             self.workflow_registry.rescan_and_reload();
+            self.decoration_registry.rescan_and_reload();
+            self.needs_redraw = true;
             let available_layouts = self.layout_registry.ordered_layout_ids();
             let default_layout = self.layout_registry.active_id().to_owned();
             self.dispatch(Action::SetAvailableLayouts {
@@ -883,6 +1315,38 @@ impl KylverState {
             });
             self.dispatch(Action::Relayout);
         }
+
+        let theme_changed = self
+            .theme_watcher
+            .as_ref()
+            .is_some_and(ThemeWatcher::poll_changed);
+        if theme_changed {
+            let prev = self.theme_store.snapshot();
+            let next = self.theme_store.reload();
+            if prev.tokens != next.tokens || prev.active_preset != next.active_preset {
+                info!(
+                    theme = %next.tokens.name,
+                    active_preset = %next.active_preset,
+                    decoration = %next.tokens.decoration,
+                    "detected theme.toml change; reloaded compositor theme"
+                );
+                self.decoration_registry
+                    .sync_from_theme(&next.tokens.decoration);
+                let payload = toml::to_string_pretty(&next.tokens).unwrap_or_default();
+                self.shell.broadcast_theme_changed(&payload);
+                self.push_shell_state_snapshot();
+                self.needs_redraw = true;
+            }
+        }
+
+        if self.perf.poll() {
+            self.push_shell_state_snapshot();
+        }
+    }
+
+    /// Records a presented compositor frame for live FPS telemetry.
+    pub fn record_presented_frame(&mut self) {
+        self.perf.record_frame();
     }
 
     /// Evaluates `chord` against the active `.luau` workflow plugins and dispatches any emitted
@@ -1039,6 +1503,14 @@ impl KylverState {
                     debug!("ignoring ToggleLauncher effect while kylver-shell is not connected");
                 }
             }
+            Effect::OpenWallpaperPicker => {
+                let _ = self.open_wallpaper_picker();
+            }
+            Effect::NextWallpaper => {
+                if let Err(err) = self.cycle_wallpaper(1) {
+                    debug!(error = %err, "NextWallpaper skipped");
+                }
+            }
             Effect::OpenCaptureOverlay { mode } => {
                 let parsed = match mode.as_deref() {
                     Some("video") => CaptureOverlayMode::Video,
@@ -1170,20 +1642,198 @@ impl KylverState {
         let clamped = Size::new(size.width.max(1), size.height.max(1));
         let refresh = refresh_mhz.max(1_000);
         self.last_output_refresh_mhz = refresh;
+        self.output_info.width = u32::try_from(clamped.width).unwrap_or(1);
+        self.output_info.height = u32::try_from(clamped.height).unwrap_or(1);
+        self.output_info.refresh_mhz = u32::try_from(refresh).unwrap_or(60_000);
+        self.apply_output_info_to_wayland();
+    }
+
+    /// Populates rich primary display metadata (connector name, EDID physical size, supported
+    /// modes, fractional scale, and rotation) from the active backend (`drm` / `nested`).
+    pub fn configure_primary_output(&mut self, mut info: OutputSummary) {
+        if info.scale_120 == 0 {
+            info.scale_120 = 120;
+        }
+        info.transform %= 4;
+        info.focused = true;
+        if info.description.trim().is_empty() {
+            info.description = if !info.make.is_empty() && !info.model.is_empty() {
+                format!("{} {}", info.make, info.model)
+            } else if !info.model.is_empty() {
+                info.model.clone()
+            } else {
+                info.name.clone()
+            };
+        }
+        if !info.internal {
+            info.internal = is_internal_connector(&info.name);
+        }
+        self.last_output_refresh_mhz = i32::try_from(info.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        self.output_info = info;
+        self.apply_output_info_to_wayland();
+        self.push_shell_state_snapshot();
+    }
+
+    /// Applies a `MonitorCommand::Set` update to the active output, persists it to
+    /// `~/.config/kylver/monitors.toml`, updates Wayland/shell logical geometry, and queues a
+    /// [`PendingOutputChange`] for the active hardware backend.
+    ///
+    /// # Errors
+    /// Returns an error string if the target connector name is unknown or parameters are invalid.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "maps MonitorCommand::Set fields directly without intermediate wrapper boilerplate"
+    )]
+    pub fn apply_monitor_set(
+        &mut self,
+        name: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        refresh_mhz: Option<u32>,
+        scale_120: Option<u32>,
+        transform: Option<u8>,
+        x: Option<i32>,
+        y: Option<i32>,
+        mirror_of: Option<String>,
+    ) -> Result<OutputSummary, String> {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && trimmed != self.output_info.name {
+            return Err(format!(
+                "unknown monitor `{trimmed}` (connected: {})",
+                self.output_info.name
+            ));
+        }
+
+        let mut next = self.output_info.clone();
+        if let Some(w) = width {
+            if w == 0 {
+                return Err("monitor width must be > 0".to_owned());
+            }
+            next.width = w;
+        }
+        if let Some(h) = height {
+            if h == 0 {
+                return Err("monitor height must be > 0".to_owned());
+            }
+            next.height = h;
+        }
+        if let Some(hz) = refresh_mhz {
+            if hz < 1_000 {
+                return Err("monitor refresh_mhz must be >= 1000".to_owned());
+            }
+            next.refresh_mhz = hz;
+        } else if (width.is_some() || height.is_some())
+            && !next.available_modes.is_empty()
+            && let Some(best) = next
+                .available_modes
+                .iter()
+                .filter(|m| m.width == next.width && m.height == next.height)
+                .max_by_key(|m| m.refresh_mhz)
+        {
+            next.refresh_mhz = best.refresh_mhz;
+        }
+        if let Some(s120) = scale_120 {
+            if !(60..=480).contains(&s120) {
+                return Err(format!(
+                    "monitor scale_120 must be in 60..=480 (0.5x..=4.0x), got {s120}"
+                ));
+            }
+            next.scale_120 = s120;
+        }
+        if let Some(t) = transform {
+            if t > 3 {
+                return Err(format!("monitor transform must be 0..=3, got {t}"));
+            }
+            next.transform = t;
+        }
+        if let Some(nx) = x {
+            next.x = nx;
+        }
+        if let Some(ny) = y {
+            next.y = ny;
+        }
+        if let Some(mirror) = mirror_of {
+            let trimmed_m = mirror.trim();
+            next.mirror_of = if trimmed_m.is_empty() {
+                None
+            } else {
+                Some(trimmed_m.to_owned())
+            };
+        }
+
+        self.output_info = next.clone();
+        self.last_output_refresh_mhz = i32::try_from(next.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        self.apply_output_info_to_wayland();
+
+        self.pending_output_change = Some(PendingOutputChange {
+            name: next.name.clone(),
+            width: next.width,
+            height: next.height,
+            refresh_mhz: next.refresh_mhz,
+            scale_120: next.scale_120,
+            transform: next.transform,
+            x: next.x,
+            y: next.y,
+        });
+
+        let saved = SavedMonitorConfig {
+            name: next.name.clone(),
+            width: Some(next.width),
+            height: Some(next.height),
+            refresh_mhz: Some(next.refresh_mhz),
+            scale_120: Some(next.scale_120),
+            transform: Some(next.transform),
+            x: Some(next.x),
+            y: Some(next.y),
+            mirror_of: next.mirror_of.clone(),
+        };
+        if let Err(err) = self.monitor_store.upsert_and_save(saved) {
+            warn!(error = %err, "failed to persist monitors.toml");
+        }
+
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        Ok(next)
+    }
+
+    /// Consumes a queued live output reconfiguration request for the active backend.
+    #[must_use]
+    pub fn take_pending_output_change(&mut self) -> Option<PendingOutputChange> {
+        self.pending_output_change.take()
+    }
+
+    fn apply_output_info_to_wayland(&mut self) {
+        let phys_w = i32::try_from(self.output_info.width.max(1)).unwrap_or(1);
+        let phys_h = i32::try_from(self.output_info.height.max(1)).unwrap_or(1);
+        let refresh = i32::try_from(self.output_info.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        let scale_120 = self.output_info.scale_120.max(60);
+        let scale_f64 = f64::from(scale_120) / 120.0;
+        let transform = transform_from_quarter_turns(self.output_info.transform);
         let mode = OutputMode {
-            size: (clamped.width, clamped.height).into(),
+            size: (phys_w, phys_h).into(),
             refresh,
         };
-        self.output
-            .change_current_state(Some(mode), None, None, None);
-        self.output.set_preferred(mode);
-        self.shell.configure_all_panels(
-            u32::try_from(clamped.width).unwrap_or(1),
-            u32::try_from(clamped.height).unwrap_or(1),
-            120,
-            &self.output.name(),
+        self.output.change_current_state(
+            Some(mode),
+            Some(transform),
+            Some(OutputScale::Fractional(scale_f64)),
+            Some((self.output_info.x, self.output_info.y).into()),
         );
-        self.dispatch(Action::OutputResized(clamped));
+        self.output.set_preferred(mode);
+
+        let logical = logical_output_size(
+            self.output_info.width,
+            self.output_info.height,
+            scale_120,
+            self.output_info.transform,
+        );
+        self.shell.configure_all_panels(
+            u32::try_from(logical.width.max(1)).unwrap_or(1),
+            u32::try_from(logical.height.max(1)).unwrap_or(1),
+            scale_120,
+            &self.output_info.name,
+        );
+        self.dispatch(Action::OutputResized(logical));
     }
 
     /// Consumes a pending virtual terminal switch target (`1..=12`) triggered via `Ctrl+Alt+F1..F12`.
@@ -1319,6 +1969,46 @@ impl KylverState {
                 c.activate();
             }
         });
+    }
+
+    /// Returns the active workspace layout's declared [`FocusPolicy`] (`Hover` for tiling layouts,
+    /// `Click` for floating layouts).
+    #[must_use]
+    pub fn active_focus_policy(&self) -> FocusPolicy {
+        self.layout_registry
+            .focus_policy_for(self.core.active_layout_id())
+    }
+
+    fn maybe_focus_on_hover(&mut self, under: Option<&FocusTarget>, serial: Serial) {
+        if self.active_focus_policy() != FocusPolicy::Hover {
+            return;
+        }
+        if self.pointer.is_grabbed()
+            || self.core.active_grab().is_some()
+            || self.shell.exclusive_keyboard_surface().is_some()
+            || self.popup_surface_under_pointer().is_some()
+        {
+            return;
+        }
+        if !matches!(under, Some(FocusTarget::Wayland(_) | FocusTarget::X11(_))) {
+            return;
+        }
+        let px = self.pointer_location.x as f32;
+        let py = self.pointer_location.y as f32;
+        let Some((win_id, _, _)) = self.window_at_visual(px, py) else {
+            return;
+        };
+        if self.core.focused_window() == Some(win_id) {
+            return;
+        }
+        self.dispatch(Action::FocusWindow { id: win_id });
+        let expected = self.focused_window_target();
+        if self.shell.exclusive_keyboard_surface().is_none()
+            && self.keyboard.current_focus() != expected
+        {
+            let keyboard = self.keyboard.clone();
+            keyboard.set_focus(self, expected, serial);
+        }
     }
 
     /// Processes a relative pointer device motion event (`libinput` / hardware mouse) with full
@@ -1461,6 +2151,9 @@ impl KylverState {
         if let Some((ref target, origin)) = under {
             self.try_activate_pointer_constraint(target, origin);
         }
+        if delta.x != 0.0 || delta.y != 0.0 {
+            self.maybe_focus_on_hover(under.as_ref().map(|(t, _)| t), serial);
+        }
         true
     }
 
@@ -1512,6 +2205,47 @@ impl KylverState {
         if let Some((ref target, origin)) = under {
             self.try_activate_pointer_constraint(target, origin);
         }
+        if delta.x != 0.0 || delta.y != 0.0 {
+            self.maybe_focus_on_hover(under.as_ref().map(|(t, _)| t), serial);
+        }
+    }
+
+    /// Returns `true` if any mapped window, popup, override-redirect surface, cursor, or DnD icon
+    /// currently has pending `wl_surface.frame` callbacks waiting to be signaled.
+    #[must_use]
+    pub fn has_pending_frame_callbacks(&self) -> bool {
+        for window in self.windows.values() {
+            if let Some(wl) = window.wl_surface() {
+                if surface_tree_has_frame_callbacks(&wl) {
+                    return true;
+                }
+                if window.as_wayland().is_some() {
+                    for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
+                        if surface_tree_has_frame_callbacks(popup.wl_surface()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        for or_win in &self.override_redirect_windows {
+            if let Some(wl) = or_win.wl_surface()
+                && surface_tree_has_frame_callbacks(&wl)
+            {
+                return true;
+            }
+        }
+        if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status
+            && surface_tree_has_frame_callbacks(cursor_surface)
+        {
+            return true;
+        }
+        if let Some(ref dnd_icon) = self.dnd_icon
+            && surface_tree_has_frame_callbacks(&dnd_icon.surface)
+        {
+            return true;
+        }
+        false
     }
 
     /// Sends Wayland frame-done callbacks to every mapped toplevel, X11 surface, override-redirect
@@ -1638,6 +2372,7 @@ impl KylverState {
                         self.dispatch(Action::BeginResize {
                             window: win_id,
                             pointer: (px, py),
+                            edges: None,
                         });
                     }
                     return;
@@ -2000,6 +2735,35 @@ impl KylverState {
     }
 }
 
+fn surface_tree_has_frame_callbacks(surface: &WlSurface) -> bool {
+    let found = std::cell::Cell::new(false);
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| {
+            if found.get() {
+                TraversalAction::Break
+            } else {
+                TraversalAction::DoChildren(())
+            }
+        },
+        |_surf, states, &()| {
+            if !found.get()
+                && !states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .frame_callbacks
+                    .is_empty()
+            {
+                found.set(true);
+            }
+        },
+        |_, _, &()| !found.get(),
+    );
+    found.get()
+}
+
 fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
     with_surface_tree_downward(
         surface,
@@ -2035,19 +2799,56 @@ impl CompositorHandler for KylverState {
             .compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            if state.syncobj_state.is_none() {
+                return;
+            }
+            let Some(client) = surface.client() else {
+                return;
+            };
+            let maybe_acquire = with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                let has_new_buffer =
+                    matches!(attrs.pending().buffer, Some(BufferAssignment::NewBuffer(_)));
+                if !has_new_buffer {
+                    return None;
+                }
+                let mut sync_state = states.cached_state.get::<DrmSyncobjCachedState>();
+                let pending = sync_state.pending();
+                pending.release_point.as_ref()?;
+                pending.acquire_point.clone()
+            });
+            let Some(acquire_point) = maybe_acquire else {
+                return;
+            };
+            if acquire_point.is_signaled() {
+                return;
+            }
+            match acquire_point.generate_blocker() {
+                Ok((blocker, source)) => {
+                    add_blocker(surface, blocker);
+                    state.pending_syncobj_sources.push((client, source));
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to create DRM syncobj acquire blocker");
+                }
+            }
+        });
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         self.needs_redraw = true;
-        // Read committed logical buffer dimensions and surface delta BEFORE
-        // `on_commit_buffer_handler` takes the buffer assignment out of `SurfaceAttributes`.
-        let (committed_size, buffer_delta) =
+        // Read buffer delta (and fallback raw buffer dimensions for headless mode where
+        // `on_commit_buffer_handler` is disabled) BEFORE `on_commit_buffer_handler` takes the
+        // buffer assignment out of `SurfaceAttributes`.
+        let (fallback_size, buffer_delta) =
             smithay::wayland::compositor::with_states(surface, |states| {
                 let mut guard = states.cached_state.get::<SurfaceAttributes>();
                 let attrs = guard.current();
                 let scale = attrs.buffer_scale.max(1);
                 let size = attrs.buffer.as_ref().and_then(|assignment| {
-                    if let smithay::wayland::compositor::BufferAssignment::NewBuffer(buf) =
-                        assignment
-                    {
+                    if let BufferAssignment::NewBuffer(buf) = assignment {
                         smithay::backend::renderer::buffer_dimensions(buf)
                             .map(|dims| Size::new((dims.w / scale).max(1), (dims.h / scale).max(1)))
                     } else {
@@ -2088,7 +2889,18 @@ impl CompositorHandler for KylverState {
             toplevel.send_configure();
         }
 
-        if let Some(size) = committed_size {
+        // Resolve logical committed size honoring `xdg_surface::set_window_geometry` and
+        // `wp_viewporter` destination size so Chromium delegated overlays (which may attach a 1x1
+        // `wp_single_pixel_buffer_v1` stretched via `wp_viewport` to the root surface) do not
+        // report bogus 1x1 window sizes or trigger spurious resize crossfades.
+        let committed_size =
+            resolve_committed_surface_size(surface, self.track_renderer_buffers, fallback_size);
+        if let Some(size) = committed_size
+            && self
+                .core
+                .window(win_id)
+                .is_none_or(|w| w.committed_size != size)
+        {
             self.dispatch(Action::WindowCommittedSize { id: win_id, size });
         }
     }
@@ -2118,6 +2930,12 @@ impl DmabufHandler for KylverState {
         if notifier.successful::<Self>().is_err() {
             debug!("client disconnected before dmabuf import confirmation");
         }
+    }
+}
+
+impl DrmSyncobjHandler for KylverState {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.syncobj_state.as_mut()
     }
 }
 
@@ -2231,6 +3049,37 @@ impl XdgShellHandler for KylverState {
             self.dispatch(Action::BeginMove {
                 window: id,
                 pointer,
+            });
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        _serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            let pointer = (
+                self.pointer_location.x as f32,
+                self.pointer_location.y as f32,
+            );
+            let mapped = match edges {
+                xdg_toplevel::ResizeEdge::Top => Some(ResizeEdges::TOP),
+                xdg_toplevel::ResizeEdge::Bottom => Some(ResizeEdges::BOTTOM),
+                xdg_toplevel::ResizeEdge::Left => Some(ResizeEdges::LEFT),
+                xdg_toplevel::ResizeEdge::Right => Some(ResizeEdges::RIGHT),
+                xdg_toplevel::ResizeEdge::TopLeft => Some(ResizeEdges::TOP_LEFT),
+                xdg_toplevel::ResizeEdge::TopRight => Some(ResizeEdges::TOP_RIGHT),
+                xdg_toplevel::ResizeEdge::BottomLeft => Some(ResizeEdges::BOTTOM_LEFT),
+                xdg_toplevel::ResizeEdge::BottomRight => Some(ResizeEdges::BOTTOM_RIGHT),
+                _ => None,
+            };
+            self.dispatch(Action::BeginResize {
+                window: id,
+                pointer,
+                edges: mapped,
             });
         }
     }
@@ -2520,6 +3369,7 @@ impl PointerConstraintsHandler for KylverState {
 delegate_compositor!(KylverState);
 delegate_shm!(KylverState);
 delegate_dmabuf!(KylverState);
+delegate_drm_syncobj!(KylverState);
 delegate_output!(KylverState);
 delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
@@ -2535,6 +3385,50 @@ delegate_relative_pointer!(KylverState);
 delegate_pointer_constraints!(KylverState);
 delegate_xwayland_shell!(KylverState);
 delegate_xwayland_keyboard_grab!(KylverState);
+
+/// Resolves a committed surface's logical size, preferring `xdg_surface::set_window_geometry`
+/// when positive, then `wp_viewporter`-adjusted `RendererSurfaceState::surface_size` (or
+/// `ViewportCachedState::size` in headless mode), and finally raw buffer dimensions divided by
+/// `buffer_scale`.
+#[must_use]
+pub fn resolve_committed_surface_size(
+    surface: &WlSurface,
+    track_renderer_buffers: bool,
+    fallback_buffer_size: Option<Size>,
+) -> Option<Size> {
+    let xdg_geo_size = with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .and_then(|geo| {
+                (geo.size.w > 0 && geo.size.h > 0).then(|| Size::new(geo.size.w, geo.size.h))
+            })
+    });
+    if xdg_geo_size.is_some() {
+        return xdg_geo_size;
+    }
+
+    if track_renderer_buffers
+        && let Some(surf_size) = with_renderer_surface_state(surface, |rs| rs.surface_size())
+            .flatten()
+            .filter(|sz| sz.w > 0 && sz.h > 0)
+    {
+        return Some(Size::new(surf_size.w, surf_size.h));
+    }
+
+    let viewport_dst = with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<ViewportCachedState>()
+            .current()
+            .size()
+            .filter(|sz| sz.w > 0 && sz.h > 0)
+            .map(|sz| Size::new(sz.w, sz.h))
+    });
+    viewport_dst.or(fallback_buffer_size)
+}
 
 /// Returns the client-declared `xdg_surface::set_window_geometry` top-left offset (used to align
 /// CSD-shadowed clients like Chromium/GTK4 flush against compositor borders and popups).

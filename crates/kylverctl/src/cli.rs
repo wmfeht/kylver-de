@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
-    LauncherAction, ThemeCommand, default_socket_path,
+    DecorationCommand, LauncherAction, MonitorCommand, ThemeCommand, WallpaperCommand,
+    default_socket_path,
 };
 use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
 
@@ -108,6 +109,27 @@ pub enum Command {
         command: ThemeSubcommand,
     },
 
+    /// Inspect, switch, or reload `.luau` window decoration packs.
+    Decoration {
+        /// Decoration action to run.
+        #[command(subcommand)]
+        command: DecorationSubcommand,
+    },
+
+    /// Inspect, switch, cycle, or open the interactive picker for desktop wallpapers.
+    Wallpaper {
+        /// Wallpaper action to run.
+        #[command(subcommand)]
+        command: WallpaperSubcommand,
+    },
+
+    /// Inspect and reconfigure connected display monitors.
+    Monitor {
+        /// Monitor action to run.
+        #[command(subcommand)]
+        command: MonitorSubcommand,
+    },
+
     /// Inspect and dispatch commands to out-of-process `kylver-shell` panels.
     Shell {
         /// Shell action to run.
@@ -139,6 +161,9 @@ impl Command {
             Self::Launcher { command } => command.to_request(),
             Self::Bar { command } => command.to_request(),
             Self::Theme { command } => command.to_request(),
+            Self::Decoration { command } => command.to_request(),
+            Self::Wallpaper { command } => command.to_request(),
+            Self::Monitor { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
             Self::Capture { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
@@ -329,6 +354,9 @@ pub enum ThemeSubcommand {
     /// Display active theme metadata and semantic token summary.
     Get,
 
+    /// List all available themes (built-in presets and custom `~/.config/kylver/themes/*.toml`).
+    List,
+
     /// Reload TOML theme files from disk and broadcast updates atomically.
     Reload,
 
@@ -354,11 +382,251 @@ impl ThemeSubcommand {
     pub fn to_request(&self) -> ControlRequest {
         let command = match self {
             Self::Get => ThemeCommand::Get,
+            Self::List => ThemeCommand::List,
             Self::Reload => ThemeCommand::Reload,
             Self::Set { name } => ThemeCommand::Set { name: name.clone() },
             Self::Roundness { percent } => ThemeCommand::Roundness { percent: *percent },
         };
         ControlRequest::Theme { command }
+    }
+}
+
+/// Subcommands under `kylverctl decoration`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DecorationSubcommand {
+    /// Print the active window decoration pack ID.
+    Get,
+
+    /// List all discovered window decoration packs.
+    List,
+
+    /// Switch the active window decoration pack (for example: `default`, `neon`, `minimal`).
+    Set {
+        /// Decoration pack ID.
+        #[arg(value_name = "ID", value_parser = parse_non_empty)]
+        id: String,
+    },
+
+    /// Reload all `.luau` window decoration packs from disk.
+    Reload,
+}
+
+impl DecorationSubcommand {
+    /// Converts this decoration subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::Get => DecorationCommand::Get,
+            Self::List => DecorationCommand::List,
+            Self::Set { id } => DecorationCommand::Set { id: id.clone() },
+            Self::Reload => DecorationCommand::Reload,
+        };
+        ControlRequest::Decoration { command }
+    }
+}
+
+/// Fit mode CLI argument for `kylverctl wallpaper set --fit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WallpaperFitArg {
+    /// Scale preserving aspect ratio to completely fill the output (default).
+    Cover,
+    /// Scale preserving aspect ratio to fit inside the output.
+    Contain,
+    /// Stretch to fill the exact output dimensions.
+    Stretch,
+    /// Display centered at native pixel size.
+    Center,
+}
+
+impl WallpaperFitArg {
+    /// Returns the canonical wire string for this fit mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+            Self::Stretch => "stretch",
+            Self::Center => "center",
+        }
+    }
+}
+
+/// Subcommands under `kylverctl wallpaper`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum WallpaperSubcommand {
+    /// Print the active wallpaper path and fit mode.
+    Get,
+
+    /// List discovered Kylver wallpapers (`~/.config/kylver/wallpapers`, `~/Pictures/Wallpapers`).
+    List {
+        /// Include wallpapers from other theme subdirectories as well.
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Set the active theme's desktop wallpaper to an image file.
+    Set {
+        /// Path to a PNG, JPEG, WebP, BMP, or GIF image.
+        #[arg(value_name = "PATH", value_parser = parse_non_empty)]
+        path: String,
+
+        /// Scaling/alignment fit mode (`cover`, `contain`, `stretch`, `center`).
+        #[arg(long, value_enum)]
+        fit: Option<WallpaperFitArg>,
+    },
+
+    /// Cycle to the next discovered wallpaper.
+    Next,
+
+    /// Cycle to the previous discovered wallpaper.
+    Prev,
+
+    /// Clear the active theme's wallpaper back to the solid theme backdrop.
+    Clear,
+
+    /// Open or toggle the interactive `kylver-shell` wallpaper picker modal.
+    Picker,
+}
+
+impl WallpaperSubcommand {
+    /// Converts this wallpaper subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::Get => WallpaperCommand::Get,
+            Self::List { all } => WallpaperCommand::List { all: *all },
+            Self::Set { path, fit } => WallpaperCommand::Set {
+                path: path.clone(),
+                fit: fit.map(|f| f.as_str().to_owned()),
+            },
+            Self::Next => WallpaperCommand::Next,
+            Self::Prev => WallpaperCommand::Prev,
+            Self::Clear => WallpaperCommand::Clear,
+            Self::Picker => WallpaperCommand::Picker,
+        };
+        ControlRequest::Wallpaper { command }
+    }
+}
+
+/// Subcommands under `kylverctl monitor`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum MonitorSubcommand {
+    /// List connected monitors with resolution, refresh rate, scale, and rotation.
+    List,
+
+    /// Show details for a single monitor (or the primary/focused monitor when omitted).
+    Get {
+        /// Optional connector name (e.g. `DP-1`, `eDP-1`).
+        #[arg(value_name = "NAME", value_parser = parse_non_empty)]
+        name: Option<String>,
+    },
+
+    /// Apply and persist display resolution, refresh rate, fractional scale, rotation, or layout.
+    Set {
+        /// Target connector name (e.g. `DP-1`, `eDP-1`).
+        #[arg(value_name = "NAME", value_parser = parse_non_empty)]
+        name: String,
+
+        /// Physical mode width in pixels.
+        #[arg(long)]
+        width: Option<u32>,
+
+        /// Physical mode height in pixels.
+        #[arg(long)]
+        height: Option<u32>,
+
+        /// Refresh rate in Hz (e.g. `60`, `144`, `239.96`).
+        #[arg(long, value_parser = parse_refresh_mhz)]
+        refresh: Option<u32>,
+
+        /// Fractional scale factor (e.g. `1`, `1.25`, `1.5`, `1.6`, `2`).
+        #[arg(long, value_parser = parse_scale_120)]
+        scale: Option<u32>,
+
+        /// Quarter-turn rotation in degrees (`0`, `90`, `180`, `270`).
+        #[arg(long, value_parser = parse_rotation_turns)]
+        rotate: Option<u8>,
+
+        /// Logical X position in multi-monitor layout.
+        #[arg(long, allow_hyphen_values = true)]
+        x: Option<i32>,
+
+        /// Logical Y position in multi-monitor layout.
+        #[arg(long, allow_hyphen_values = true)]
+        y: Option<i32>,
+
+        /// Mirror target connector name (pass empty string `""` to disable mirroring).
+        #[arg(long = "mirror-of")]
+        mirror_of: Option<String>,
+    },
+}
+
+impl MonitorSubcommand {
+    /// Converts this monitor subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::List => MonitorCommand::List,
+            Self::Get { name } => MonitorCommand::Get { name: name.clone() },
+            Self::Set {
+                name,
+                width,
+                height,
+                refresh,
+                scale,
+                rotate,
+                x,
+                y,
+                mirror_of,
+            } => MonitorCommand::Set {
+                name: name.clone(),
+                width: *width,
+                height: *height,
+                refresh_mhz: *refresh,
+                scale_120: *scale,
+                transform: *rotate,
+                x: *x,
+                y: *y,
+                mirror_of: mirror_of.clone(),
+            },
+        };
+        ControlRequest::Monitor { command }
+    }
+}
+
+fn parse_refresh_mhz(raw: &str) -> Result<u32, String> {
+    let hz: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid refresh rate `{raw}` (expected Hz, e.g. 144)"))?;
+    if !hz.is_finite() || !(1.0..=1000.0).contains(&hz) {
+        return Err(format!(
+            "refresh rate must be between 1 and 1000 Hz, got `{raw}`"
+        ));
+    }
+    Ok((hz * 1000.0).round() as u32)
+}
+
+fn parse_scale_120(raw: &str) -> Result<u32, String> {
+    let scale: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid scale `{raw}` (expected factor like 1, 1.25, 2)"))?;
+    if !scale.is_finite() || !(0.5..=4.0).contains(&scale) {
+        return Err(format!("scale must be between 0.5 and 4.0, got `{raw}`"));
+    }
+    Ok((scale * 120.0).round() as u32)
+}
+
+fn parse_rotation_turns(raw: &str) -> Result<u8, String> {
+    match raw.trim() {
+        "0" => Ok(0),
+        "90" | "1" => Ok(1),
+        "180" | "2" => Ok(2),
+        "270" | "3" => Ok(3),
+        other => Err(format!(
+            "invalid rotation `{other}` (expected 0, 90, 180, or 270)"
+        )),
     }
 }
 
@@ -1016,6 +1284,109 @@ mod tests {
             parse(&["theme", "get"]).expect("theme get").to_request(),
             ControlRequest::Theme {
                 command: ThemeCommand::Get,
+            }
+        );
+        assert_eq!(
+            parse(&["theme", "list"]).expect("theme list").to_request(),
+            ControlRequest::Theme {
+                command: ThemeCommand::List,
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "get"])
+                .expect("wallpaper get")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::Get,
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "list", "--all"])
+                .expect("wallpaper list --all")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::List { all: true },
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "set", "/tmp/wall.png", "--fit", "contain"])
+                .expect("wallpaper set")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::Set {
+                    path: "/tmp/wall.png".to_owned(),
+                    fit: Some("contain".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "next"])
+                .expect("wallpaper next")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::Next,
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "picker"])
+                .expect("wallpaper picker")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::Picker,
+            }
+        );
+        assert_eq!(
+            parse(&["monitor", "list"])
+                .expect("monitor list")
+                .to_request(),
+            ControlRequest::Monitor {
+                command: MonitorCommand::List,
+            }
+        );
+        assert_eq!(
+            parse(&["monitor", "get", "DP-1"])
+                .expect("monitor get")
+                .to_request(),
+            ControlRequest::Monitor {
+                command: MonitorCommand::Get {
+                    name: Some("DP-1".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "monitor",
+                "set",
+                "DP-1",
+                "--width",
+                "2560",
+                "--height",
+                "1440",
+                "--refresh",
+                "144",
+                "--scale",
+                "1.25",
+                "--rotate",
+                "90",
+                "--x",
+                "0",
+                "--y",
+                "0",
+            ])
+            .expect("monitor set")
+            .to_request(),
+            ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-1".to_owned(),
+                    width: Some(2560),
+                    height: Some(1440),
+                    refresh_mhz: Some(144_000),
+                    scale_120: Some(150),
+                    transform: Some(1),
+                    x: Some(0),
+                    y: Some(0),
+                    mirror_of: None,
+                },
             }
         );
         assert_eq!(

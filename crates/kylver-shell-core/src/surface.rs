@@ -679,6 +679,9 @@ pub enum ShellAction {
     UnpinItem(String),
     /// Apply a named bundled theme preset locally in `ServiceHub`.
     ApplyThemePreset(String),
+    /// Open a standalone Luau modal extension by ID or command alias (e.g.
+    /// `"kylver.wallpaper-picker"`).
+    OpenModal(String),
     /// Dismiss the currently active anchored popup/panel and clear its bar owner highlight.
     DismissPopout,
     /// Display a shell tooltip for `owner`.

@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 use crate::{
     error::LuauError,
-    manifest::{DefaultValue, PluginKind, PluginManifest},
+    manifest::{DefaultValue, FocusPolicy, PluginKind, PluginManifest},
     sandbox::{DEFAULT_LAYOUT_BUDGET, create_sandboxed_vm, run_with_budget},
 };
 
@@ -256,6 +256,26 @@ impl LayoutPluginRegistry {
     #[must_use]
     pub fn manifest_for(&self, layout_id: &str) -> Option<&PluginManifest> {
         self.loaded.get(layout_id).map(LuauLayoutPlugin::manifest)
+    }
+
+    /// Returns the declared [`FocusPolicy`] for `layout_id` (defaults to [`FocusPolicy::Click`]
+    /// for unloaded floating layout IDs and [`FocusPolicy::Hover`] for tiling layouts).
+    #[must_use]
+    pub fn focus_policy_for(&self, layout_id: &str) -> FocusPolicy {
+        if let Some(manifest) = self.manifest_for(layout_id) {
+            return manifest.focus_policy;
+        }
+        if layout_id.ends_with(".floating") || layout_id == "floating" {
+            FocusPolicy::Click
+        } else {
+            FocusPolicy::Hover
+        }
+    }
+
+    /// Returns the declared [`FocusPolicy`] for the currently active layout plugin.
+    #[must_use]
+    pub fn active_focus_policy(&self) -> FocusPolicy {
+        self.focus_policy_for(&self.active_id)
     }
 
     /// Switches the active layout plugin by `manifest.id`.

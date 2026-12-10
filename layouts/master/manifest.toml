@@ -4,6 +4,7 @@ version = "0.1.0"
 kind = "layout"
 entry = "layout.luau"
 icon = "layout-master"
+focus_policy = "hover"
 description = "Default master-stack tiling layout emitting transform-rich WindowPose tables."
 
 [defaults]

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, Rect, WindowId};
+use kylver_core::{Action, Rect, ResizeEdges, WindowId};
 use smithay::{
     reexports::{
         calloop::EventLoop,
@@ -384,16 +384,27 @@ impl XwmHandler for KylverState {
         _xwm: XwmId,
         window: X11Surface,
         _button: u32,
-        _resize_edge: ResizeEdge,
+        resize_edge: ResizeEdge,
     ) {
         if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
             let pointer = (
                 self.pointer_location.x as f32,
                 self.pointer_location.y as f32,
             );
+            let edges = match resize_edge {
+                ResizeEdge::Top => ResizeEdges::TOP,
+                ResizeEdge::Bottom => ResizeEdges::BOTTOM,
+                ResizeEdge::Left => ResizeEdges::LEFT,
+                ResizeEdge::Right => ResizeEdges::RIGHT,
+                ResizeEdge::TopLeft => ResizeEdges::TOP_LEFT,
+                ResizeEdge::TopRight => ResizeEdges::TOP_RIGHT,
+                ResizeEdge::BottomLeft => ResizeEdges::BOTTOM_LEFT,
+                ResizeEdge::BottomRight => ResizeEdges::BOTTOM_RIGHT,
+            };
             self.dispatch(Action::BeginResize {
                 window: id,
                 pointer,
+                edges: Some(edges),
             });
         }
     }

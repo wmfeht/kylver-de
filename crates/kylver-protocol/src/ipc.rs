@@ -354,6 +354,8 @@ pub enum CaptureEventPayload {
 pub enum ThemeCommand {
     /// Return the active theme metadata and token summary.
     Get,
+    /// List all available themes (built-in presets plus custom `.toml` themes).
+    List,
     /// Reload theme TOML files from disk and broadcast updates.
     Reload,
     /// Switch to a named theme preset.
@@ -365,6 +367,97 @@ pub enum ThemeCommand {
     Roundness {
         /// Parametric roundness percentage (`0..=200`).
         percent: u16,
+    },
+}
+
+/// Window decoration pack inspection and live update subcommands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum DecorationCommand {
+    /// Return the active window decoration pack ID and status.
+    Get,
+    /// List all discovered `.luau` window decoration packs.
+    List,
+    /// Switch to a named window decoration pack (e.g. `"kylver.default"`, `"kylver.neon"`).
+    Set {
+        /// Decoration pack identifier.
+        id: String,
+    },
+    /// Rescan and reload all `.luau` window decoration packs from disk.
+    Reload,
+}
+
+/// Wallpaper inspection, switching, and picker subcommands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum WallpaperCommand {
+    /// Return the active wallpaper path, fit mode, and active theme.
+    Get,
+    /// List discovered Kylver wallpapers for the active theme and global folders.
+    List {
+        /// Include wallpapers from other theme subdirectories as well.
+        #[serde(default)]
+        all: bool,
+    },
+    /// Set the active theme's wallpaper to `path` (with optional `fit` mode:
+    /// `"cover"`, `"contain"`, `"stretch"`, `"center"`).
+    Set {
+        /// Filesystem path to a supported still image.
+        path: String,
+        /// Optional fit mode override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit: Option<String>,
+    },
+    /// Cycle forward to the next discovered wallpaper.
+    Next,
+    /// Cycle backward to the previous discovered wallpaper.
+    Prev,
+    /// Clear the active theme's wallpaper back to the solid theme backdrop (`surface.base`).
+    Clear,
+    /// Toggle the interactive `kylver-shell` wallpaper picker modal.
+    Picker,
+}
+
+/// Display monitor inspection and live reconfiguration subcommands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum MonitorCommand {
+    /// List all connected display outputs with available modes and geometry.
+    List,
+    /// Query a single output by connector name (or the focused/primary output when omitted).
+    Get {
+        /// Optional Wayland connector name (e.g. `"DP-1"`, `"eDP-1"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Apply and persist display mode, fractional scale, rotation, position, or mirroring.
+    Set {
+        /// Target connector name (e.g. `"DP-1"`, `"eDP-1"`).
+        name: String,
+        /// Optional physical mode width in pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        /// Optional physical mode height in pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        /// Optional refresh rate in millihertz (e.g. `144_000` for 144 Hz).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_mhz: Option<u32>,
+        /// Optional fractional scale numerator in 1/120th units (`120` = 1.0x, `150` = 1.25x).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_120: Option<u32>,
+        /// Optional quarter-turn rotation (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<u8>,
+        /// Optional horizontal logical layout coordinate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        /// Optional vertical logical layout coordinate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+        /// Optional mirror target connector name (empty string clears mirroring).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror_of: Option<String>,
     },
 }
 
@@ -431,6 +524,21 @@ pub enum ControlRequest {
     Theme {
         /// Theme operation.
         command: ThemeCommand,
+    },
+    /// Query, switch, or reload `.luau` window decoration packs.
+    Decoration {
+        /// Decoration operation.
+        command: DecorationCommand,
+    },
+    /// Query, switch, cycle, or open the picker for desktop wallpapers.
+    Wallpaper {
+        /// Wallpaper operation.
+        command: WallpaperCommand,
+    },
+    /// Query or reconfigure connected display monitors.
+    Monitor {
+        /// Monitor operation.
+        command: MonitorCommand,
     },
     /// List shell panels registered by `kylver-shell`.
     ShellList,
@@ -573,14 +681,26 @@ pub struct WindowSummary {
     pub geometry: [i32; 4],
 }
 
+/// Single supported display mode reported for an output.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputModeSummary {
+    /// Physical mode width in pixels.
+    pub width: u32,
+    /// Physical mode height in pixels.
+    pub height: u32,
+    /// Refresh rate in millihertz (e.g. `144_000` for 144 Hz).
+    #[serde(default)]
+    pub refresh_mhz: u32,
+}
+
 /// Summary of a connected display output in [`CompositorSnapshot`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputSummary {
     /// Wayland output connector name (e.g. `"DP-1"`).
     pub name: String,
-    /// Logical width in pixels.
+    /// Physical mode width in pixels.
     pub width: u32,
-    /// Logical height in pixels.
+    /// Physical mode height in pixels.
     pub height: u32,
     /// Refresh rate in millihertz (e.g. `120_000` for 120 Hz).
     #[serde(default)]
@@ -591,6 +711,39 @@ pub struct OutputSummary {
     /// Whether this output currently holds pointer/workspace focus.
     #[serde(default)]
     pub focused: bool,
+    /// Logical X coordinate in the multi-monitor desktop layout.
+    #[serde(default)]
+    pub x: i32,
+    /// Logical Y coordinate in the multi-monitor desktop layout.
+    #[serde(default)]
+    pub y: i32,
+    /// Quarter-turn rotation (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
+    #[serde(default)]
+    pub transform: u8,
+    /// Physical panel width in millimeters (from EDID / DRM connector), if known.
+    #[serde(default)]
+    pub physical_width_mm: u32,
+    /// Physical panel height in millimeters (from EDID / DRM connector), if known.
+    #[serde(default)]
+    pub physical_height_mm: u32,
+    /// Whether this connector is an integrated/internal panel (`eDP-*`, `LVDS-*`, `DSI-*`).
+    #[serde(default)]
+    pub internal: bool,
+    /// Optional monitor manufacturer string.
+    #[serde(default)]
+    pub make: String,
+    /// Optional monitor model string.
+    #[serde(default)]
+    pub model: String,
+    /// Human-readable display description.
+    #[serde(default)]
+    pub description: String,
+    /// Connector name being mirrored when mirror mode is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_of: Option<String>,
+    /// Supported display modes reported by the backend.
+    #[serde(default)]
+    pub available_modes: Vec<OutputModeSummary>,
 }
 
 /// Summary of a registered `kylver_shell_panel_v1` surface in [`CompositorSnapshot`].
@@ -659,6 +812,12 @@ pub struct CompositorSnapshot {
     /// Live screen/video capture state.
     #[serde(default)]
     pub capture: CaptureStatusSnapshot,
+    /// Recent compositor presented frame rate (frames per second).
+    #[serde(default)]
+    pub compositor_fps: u32,
+    /// Recent `kylver` compositor process CPU load in tenths of a percent (`34` = `3.4%`).
+    #[serde(default)]
+    pub compositor_cpu_tenths: u32,
 }
 
 const fn default_scale_120() -> u32 {
@@ -913,6 +1072,27 @@ mod tests {
             ControlRequest::Theme {
                 command: ThemeCommand::Roundness { percent: 150 },
             },
+            ControlRequest::Monitor {
+                command: MonitorCommand::List,
+            },
+            ControlRequest::Monitor {
+                command: MonitorCommand::Get {
+                    name: Some("DP-1".to_owned()),
+                },
+            },
+            ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-1".to_owned(),
+                    width: Some(2560),
+                    height: Some(1440),
+                    refresh_mhz: Some(144_000),
+                    scale_120: Some(150),
+                    transform: Some(1),
+                    x: Some(0),
+                    y: Some(0),
+                    mirror_of: None,
+                },
+            },
             ControlRequest::ShellList,
             ControlRequest::ShellShow {
                 id: "bar:DP-1".to_owned(),
@@ -989,6 +1169,12 @@ mod tests {
                 refresh_mhz: 240_000,
                 scale_120: 120,
                 focused: true,
+                available_modes: vec![OutputModeSummary {
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: 240_000,
+                }],
+                ..OutputSummary::default()
             }],
             panels: vec![PanelSummary {
                 panel_id: "bar:DP-1".to_owned(),
@@ -1000,6 +1186,8 @@ mod tests {
                 height: 30,
             }],
             capture: CaptureStatusSnapshot::default(),
+            compositor_fps: 144,
+            compositor_cpu_tenths: 34,
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");

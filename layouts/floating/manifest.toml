@@ -4,6 +4,7 @@ version = "0.1.0"
 kind = "layout"
 entry = "layout.luau"
 icon = "layout-floating"
+focus_policy = "click"
 description = "Free-floating cascaded window layout with per-window position/size memory and focus raise."
 
 [defaults]

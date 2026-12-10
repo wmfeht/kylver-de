@@ -2,6 +2,7 @@
 //! user workflow runtime, declarative shell extension [`ViewNode`] IR, [`HostBridge`] API,
 //! [`ExtensionManager`], and live hot-reload filesystem watchers.
 
+pub mod decoration;
 pub mod error;
 pub mod ext_api;
 pub mod ext_manifest;
@@ -15,6 +16,9 @@ pub mod view_node;
 pub mod watcher;
 pub mod workflow;
 
+pub use decoration::{
+    DecorationPluginRegistry, LuauDecorationPlugin, MINIMAL_DECORATION_ID, NEON_DECORATION_ID,
+};
 pub use error::{HostError, HostResult, LuauError};
 pub use ext_api::{ExtensionBindings, register_shell_module};
 pub use ext_manifest::{
@@ -35,8 +39,8 @@ pub use layout::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
     DEFAULT_SCROLL_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin,
 };
-pub use manifest::{Capability, DefaultValue, PluginKind, PluginManifest};
-pub use sandbox::DEFAULT_LAYOUT_BUDGET;
+pub use manifest::{Capability, DefaultValue, FocusPolicy, PluginKind, PluginManifest};
+pub use sandbox::{DEFAULT_DECORATION_BUDGET, DEFAULT_LAYOUT_BUDGET};
 pub use view_node::{
     ActionBinding, ActionRef, Align, BarSlotKind, BoxShadowSpec, ButtonVariant, CanvasOp,
     CanvasPoint, ChoiceOption, EdgeInsets, EffectSequencePreset, EffectSequenceSpec, FontWeight,

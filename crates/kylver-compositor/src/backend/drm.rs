@@ -10,12 +10,13 @@ use std::{
     os::fd::AsFd,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
 use kylver_core::Size;
-use kylver_gpu::{MemfdPanelHost, VulkanHostContext};
+use kylver_gpu::{DecorationRenderHost, MemfdPanelHost, VulkanHostContext};
+use kylver_protocol::ipc::{OutputModeSummary, OutputSummary};
 use smithay::{
     backend::{
         allocator::{
@@ -30,30 +31,42 @@ use smithay::{
         egl::{EGLContext, EGLDisplay},
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{ImportDma, element::memory::MemoryRenderBuffer, gles::GlesRenderer},
+        renderer::{
+            ImportDma, element::memory::MemoryRenderBuffer, gles::GlesRenderer, sync::SyncPoint,
+            utils::Buffer as SmithayBuffer,
+        },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev,
     },
     output::OutputModeSource,
     reexports::{
-        calloop::{EventLoop, Interest, Mode as TriggerMode, PostAction, generic::Generic, ping},
+        calloop::{
+            EventLoop, Interest, LoopHandle, Mode as TriggerMode, PostAction, generic::Generic,
+            ping,
+        },
         drm::control::{Device as ControlDevice, Mode, ModeTypeFlags, connector, crtc},
         input::Libinput,
         rustix::fs::OFlags,
-        wayland_server::{Display, ListeningSocket},
+        wayland_server::{Display, DisplayHandle, ListeningSocket},
     },
-    utils::{DeviceFd, Scale, Transform},
+    utils::{DeviceFd, Scale},
     wayland::dmabuf::DmabufFeedbackBuilder,
+    xwayland::XWaylandClientData,
 };
 use tracing::{debug, info, warn};
 
 use crate::{
     CompositorConfig, SdNotifyGuard,
     backend::render::{
-        BG_COLOR, SceneRenderState, build_scene_elements, create_cursor_buffer, sync_memfd_panels,
+        SceneRenderState, build_scene_elements, collect_client_buffers, create_cursor_buffer,
+        sync_memfd_panels, sync_window_decorations, theme_clear_color,
     },
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
+    monitors::{
+        MonitorConfigStore, PendingOutputChange, is_internal_connector, logical_output_size,
+        transform_from_quarter_turns,
+    },
     shell_protocol::spawn_trusted_shell,
     state::{ClientState, KylverState},
     xwayland::XWaylandHost,
@@ -66,27 +79,36 @@ struct SelectedConnector {
     connector: connector::Handle,
     crtc: crtc::Handle,
     mode: Mode,
+    available_modes: Vec<Mode>,
     name: String,
     refresh_mhz: i32,
+    physical_width_mm: u32,
+    physical_height_mm: u32,
 }
 
 struct DrmRuntime {
     state: KylverState,
+    display_handle: DisplayHandle,
+    loop_handle: LoopHandle<'static, Self>,
     session: LibSeatSession,
     libinput_context: Libinput,
     drm: DrmDevice,
     compositor: GbmDrmCompositor,
     renderer: GlesRenderer,
     crtc: crtc::Handle,
+    available_modes: Vec<Mode>,
+    current_mode: Mode,
     cursor_buffer: MemoryRenderBuffer,
     scene: SceneRenderState,
     panel_host: Option<MemfdPanelHost>,
+    decoration_host: Option<DecorationRenderHost>,
     ipc_server: Option<IpcServer>,
     dbus_bridge: DbusBridge,
     session_active: bool,
     vblank_pending: bool,
     needs_redraw: bool,
     first_frame: bool,
+    last_client_frame_cb: Instant,
 }
 
 /// Runs the bare-metal TTY DRM/KMS compositor loop until exit (`Mod+Shift+E` or shutdown).
@@ -129,14 +151,44 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         .and_then(Result::ok)
         .unwrap_or(primary_node);
 
-    let selected = pick_primary_connector(&drm)?;
+    let saved_monitors = MonitorConfigStore::load_default();
+    let mut selected = pick_primary_connector(&drm)?;
+    let saved_cfg = saved_monitors.get(&selected.name).cloned();
+    if let Some(ref saved) = saved_cfg
+        && let (Some(sw), Some(sh)) = (saved.width, saved.height)
+        && let Some(matched) =
+            find_matching_drm_mode(&selected.available_modes, sw, sh, saved.refresh_mhz)
+    {
+        selected.mode = matched;
+        selected.refresh_mhz = mode_refresh_mhz(&matched);
+    }
+    let initial_scale_120 = saved_cfg
+        .as_ref()
+        .and_then(|c| c.scale_120)
+        .filter(|&s| (60..=480).contains(&s))
+        .unwrap_or(120);
+    let initial_transform = saved_cfg
+        .as_ref()
+        .and_then(|c| c.transform)
+        .map_or(0, |t| t % 4);
+    let initial_x = saved_cfg.as_ref().and_then(|c| c.x).unwrap_or(0);
+    let initial_y = saved_cfg.as_ref().and_then(|c| c.y).unwrap_or(0);
+    let initial_mirror = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
     let (mode_w, mode_h) = selected.mode.size();
     let output_size = Size::new(i32::from(mode_w), i32::from(mode_h));
+    let logical_size = logical_output_size(
+        u32::from(mode_w),
+        u32::from(mode_h),
+        initial_scale_120,
+        initial_transform,
+    );
     info!(
         connector = %selected.name,
         width = output_size.width,
         height = output_size.height,
         refresh_hz = f64::from(selected.refresh_mhz) / 1000.0,
+        scale = f64::from(initial_scale_120) / 120.0,
+        transform = initial_transform,
         "selected primary DRM output mode"
     );
 
@@ -164,8 +216,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let compositor = DrmCompositor::new(
         OutputModeSource::Static {
             size: (output_size.width, output_size.height).into(),
-            scale: Scale::from(1.0),
-            transform: Transform::Normal,
+            scale: Scale::from(f64::from(initial_scale_120) / 120.0),
+            transform: transform_from_quarter_turns(initial_transform),
         },
         drm_surface,
         None,
@@ -191,19 +243,54 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         .context("bound Wayland socket has non-UTF-8 name")?
         .to_owned();
 
-    let mut state = KylverState::new(
+    let theme_store = match config.user_theme_path.clone() {
+        Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
+        None => kylver_tokens::ThemeStore::load_default(),
+    };
+    let mut state = KylverState::new_with_theme_store(
         display.handle(),
         socket_name.clone(),
-        output_size,
+        logical_size,
         true,
         config.layouts_dir.as_deref(),
         config.workflows_dir.as_deref(),
         config.active_layout.as_deref(),
+        theme_store,
     )?;
-    state.resize_output_with_refresh(output_size, selected.refresh_mhz);
+    let available_mode_summaries: Vec<OutputModeSummary> = selected
+        .available_modes
+        .iter()
+        .map(|m| {
+            let (w, h) = m.size();
+            OutputModeSummary {
+                width: u32::from(w),
+                height: u32::from(h),
+                refresh_mhz: u32::try_from(mode_refresh_mhz(m).max(1_000)).unwrap_or(60_000),
+            }
+        })
+        .collect();
+    state.configure_primary_output(OutputSummary {
+        name: selected.name.clone(),
+        width: u32::from(mode_w),
+        height: u32::from(mode_h),
+        refresh_mhz: u32::try_from(selected.refresh_mhz.max(1_000)).unwrap_or(60_000),
+        scale_120: initial_scale_120,
+        focused: true,
+        x: initial_x,
+        y: initial_y,
+        transform: initial_transform,
+        physical_width_mm: selected.physical_width_mm,
+        physical_height_mm: selected.physical_height_mm,
+        internal: is_internal_connector(&selected.name),
+        make: String::new(),
+        model: String::new(),
+        description: selected.name.clone(),
+        mirror_of: initial_mirror,
+        available_modes: available_mode_summaries,
+    });
     state.pointer_location = (
-        f64::from(output_size.width) * 0.5,
-        f64::from(output_size.height) * 0.5,
+        f64::from(logical_size.width) * 0.5,
+        f64::from(logical_size.height) * 0.5,
     )
         .into();
 
@@ -217,29 +304,38 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
     };
 
-    let panel_host = match VulkanHostContext::new() {
+    let (panel_host, decoration_host) = match VulkanHostContext::new() {
         Ok(ctx) => {
             info!(
                 dmabuf_export = ctx.supports_dmabuf_export(),
-                "initialized Stage A MemfdPanelHost for DRM backend"
+                "initialized Stage A MemfdPanelHost & DecorationRenderHost for DRM backend"
             );
-            Some(MemfdPanelHost::new(ctx))
+            let deco_host = match DecorationRenderHost::new(&ctx) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize DecorationRenderHost on DRM; using fallback borders");
+                    None
+                }
+            };
+            (Some(MemfdPanelHost::new(ctx)), deco_host)
         }
         Err(err) => {
             warn!(
                 error = %err,
-                "failed to initialize VulkanHostContext on DRM; out-of-process shell GPU rendering disabled"
+                "failed to initialize VulkanHostContext on DRM; out-of-process shell & Rune SSD GPU rendering disabled"
             );
-            None
+            (None, None)
         }
     };
 
-    // Advertise zwp_linux_dmabuf_v1 with render-node feedback so GPU clients work seamlessly.
+    // Advertise zwp_linux_dmabuf_v1 with render-node feedback so GPU clients work seamlessly,
+    // plus wp_linux_drm_syncobj_manager_v1 for explicit GPU synchronization (required on NVIDIA).
     let dmabuf_formats = renderer.dmabuf_formats();
     let default_feedback = DmabufFeedbackBuilder::new(render_node.dev_id(), dmabuf_formats.clone())
         .build()
         .ok();
     state.init_dmabuf(dmabuf_formats, default_feedback.as_ref());
+    let explicit_sync = state.init_drm_syncobj(drm_fd);
 
     let mut xwayland = match XWaylandHost::start(&mut state) {
         Ok(xw) => Some(xw),
@@ -296,7 +392,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     warn!(error = %err, "failed to mark DRM frame submitted");
                 }
                 rt.vblank_pending = false;
+                rt.state.record_presented_frame();
                 rt.state.send_frame_callbacks();
+                rt.last_client_frame_cb = Instant::now();
                 rt.state.shell.flush_frame_dones();
             }
             DrmEvent::VBlank(_) => {}
@@ -395,6 +493,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         connector = %selected.name,
         width = output_size.width,
         height = output_size.height,
+        explicit_sync,
         active_layout = %state.layout_registry.active_id(),
         luau_layout_loaded = state.layout_registry.is_plugin_loaded(),
         workflows = ?state.workflow_registry.loaded_ids(),
@@ -406,21 +505,27 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut rt = DrmRuntime {
         state,
+        display_handle: display.handle(),
+        loop_handle: handle.clone(),
         session,
         libinput_context,
         drm,
         compositor,
         renderer,
         crtc: selected.crtc,
+        available_modes: selected.available_modes,
+        current_mode: selected.mode,
         cursor_buffer,
         scene: SceneRenderState::new(),
         panel_host,
+        decoration_host,
         ipc_server,
         dbus_bridge,
         session_active: true,
         vblank_pending: false,
         needs_redraw: true,
         first_frame: true,
+        last_client_frame_cb: Instant::now(),
     };
 
     let mut clients = Vec::new();
@@ -453,7 +558,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             // Completely idle: sleep in epoll_wait (4 Hz wake solely for `.luau` file reloads).
             Duration::from_millis(250)
         };
-        let wait_timeout = if rt.session_active {
+        let mut wait_timeout = if rt.session_active {
             match rt.state.capture.next_recording_wait() {
                 Some(rec_wait) => base_timeout.min(rec_wait),
                 None => base_timeout,
@@ -461,6 +566,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         } else {
             base_timeout
         };
+        if rt.session_active && !rt.vblank_pending && rt.state.has_pending_frame_callbacks() {
+            let interval = drm_frame_interval(rt.state.output_info.refresh_mhz);
+            let remaining = interval.saturating_sub(rt.last_client_frame_cb.elapsed());
+            wait_timeout = wait_timeout.min(remaining);
+        }
 
         event_loop
             .dispatch(Some(wait_timeout), &mut rt)
@@ -484,6 +594,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         display
             .dispatch_clients(&mut rt.state)
             .context("Wayland client dispatch failed")?;
+        register_pending_syncobj_sources(&mut rt);
 
         if let Some(ref mut xw) = xwayland {
             xw.dispatch(&mut rt.state);
@@ -501,6 +612,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         rt.state.poll_plugin_reloads();
         let _ = rt.state.poll_capture_completions();
+
+        if let Some(change) = rt.state.take_pending_output_change() {
+            apply_drm_output_change(&mut rt, &change);
+        }
 
         if rt.state.take_needs_redraw() {
             rt.needs_redraw = true;
@@ -525,9 +640,21 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.needs_redraw = true;
             }
 
+            let deco_updated = if let (Some(host), Some(deco_host)) =
+                (rt.panel_host.as_ref(), rt.decoration_host.as_mut())
+            {
+                sync_window_decorations(&rt.state, host, deco_host, &mut rt.scene, &mut rt.renderer)
+            } else {
+                false
+            };
+
+            let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
+
             let should_render = rt.needs_redraw
                 || animating
                 || panels_updated
+                || deco_updated
+                || wallpaper_updated
                 || rt.scene.has_active_crossfades()
                 || rt.first_frame;
 
@@ -544,10 +671,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             }
 
             // If no DRM pageflip was queued (e.g. empty damage or render error), release any
-            // deferred panel `frame_done` acknowledgements immediately so `kylver-shell` never
-            // waits for a VBlank that was not scheduled.
+            // deferred panel `frame_done` acknowledgements immediately and pace pending Wayland
+            // client `wl_surface.frame` callbacks to monitor refresh so empty-damage commits never
+            // stall client animations.
             if !rt.vblank_pending {
                 rt.state.shell.flush_frame_dones();
+                if rt.state.has_pending_frame_callbacks()
+                    && rt.last_client_frame_cb.elapsed()
+                        >= drm_frame_interval(rt.state.output_info.refresh_mhz)
+                {
+                    rt.state.send_frame_callbacks();
+                    rt.last_client_frame_cb = Instant::now();
+                }
             }
         } else if !rt.session_active {
             // While switched away to another VT, never leave `kylver-shell` blocked on pending
@@ -576,6 +711,60 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
     rt.needs_redraw = true;
 }
 
+fn drm_frame_interval(refresh_mhz: u32) -> Duration {
+    let hz_milli = u64::from(refresh_mhz.max(1_000));
+    Duration::from_micros((1_000_000_000 / hz_milli).max(1_000))
+}
+
+fn register_pending_syncobj_sources(rt: &mut DrmRuntime) {
+    let sources = rt.state.take_pending_syncobj_sources();
+    for (client, source) in sources {
+        let handle = rt.loop_handle.clone();
+        if let Err(err) = handle.insert_source(source, move |(), &mut (), rt| {
+            let dh = rt.display_handle.clone();
+            if let Some(client_state) = client.get_data::<ClientState>() {
+                client_state
+                    .compositor_state
+                    .blocker_cleared(&mut rt.state, &dh);
+            } else if let Some(xw_state) = client.get_data::<XWaylandClientData>() {
+                xw_state
+                    .compositor_state
+                    .blocker_cleared(&mut rt.state, &dh);
+            }
+            register_pending_syncobj_sources(rt);
+            Ok(())
+        }) {
+            warn!(error = %err, "failed to insert DRM syncobj blocker source into calloop");
+        }
+    }
+}
+
+fn defer_buffer_release(
+    loop_handle: &LoopHandle<'static, DrmRuntime>,
+    sync: &SyncPoint,
+    mut buffers: Vec<SmithayBuffer>,
+) {
+    if buffers.is_empty() || sync.is_reached() {
+        return;
+    }
+    if let Some(sync_fd) = sync.export() {
+        let source = Generic::new(sync_fd, Interest::READ, TriggerMode::OneShot);
+        if let Err(err) = loop_handle.insert_source(source, move |_, _, _rt| {
+            buffers.clear();
+            Ok(PostAction::Remove)
+        }) {
+            warn!(
+                error = %err,
+                "failed to register GPU sync fence for buffer release; waiting synchronously"
+            );
+            let _ = sync.wait();
+            drop(err);
+        }
+    } else {
+        let _ = sync.wait();
+    }
+}
+
 fn render_drm_frame(rt: &mut DrmRuntime) {
     let elements = match build_scene_elements(
         &mut rt.renderer,
@@ -589,20 +778,31 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
             return;
         }
     };
+    let client_buffers = collect_client_buffers(&mut rt.renderer, &elements);
 
-    match rt
-        .compositor
-        .render_frame(&mut rt.renderer, &elements, BG_COLOR, FrameFlags::empty())
-    {
+    let clear_color = theme_clear_color(&rt.state);
+    match rt.compositor.render_frame(
+        &mut rt.renderer,
+        &elements,
+        clear_color,
+        FrameFlags::empty(),
+    ) {
         Ok(res) => {
+            let swapchain_sync = match res.primary_element {
+                PrimaryPlaneElement::Swapchain(ref elem) => Some(elem.sync.clone()),
+                _ => None,
+            };
             if res.needs_sync()
-                && let PrimaryPlaneElement::Swapchain(ref elem) = res.primary_element
-                && let Err(err) = elem.sync.wait()
+                && let Some(ref sync) = swapchain_sync
+                && let Err(err) = sync.wait()
             {
                 debug!(error = %err, "DRM swapchain fence wait returned error");
             }
 
             if !res.is_empty || rt.first_frame {
+                if let Some(ref sync) = swapchain_sync {
+                    defer_buffer_release(&rt.loop_handle, sync, client_buffers);
+                }
                 match rt.compositor.queue_frame(()) {
                     Ok(()) => {
                         rt.vblank_pending = true;
@@ -688,12 +888,16 @@ fn pick_primary_connector(drm: &DrmDevice) -> anyhow::Result<SelectedConnector> 
 
         let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
         let refresh_mhz = mode_refresh_mhz(&mode);
+        let (physical_width_mm, physical_height_mm) = conn.size().unwrap_or((0, 0));
         return Ok(SelectedConnector {
             connector: conn_handle,
             crtc: crtc_handle,
             mode,
+            available_modes: conn.modes().to_vec(),
             name,
             refresh_mhz,
+            physical_width_mm,
+            physical_height_mm,
         });
     }
 
@@ -745,5 +949,101 @@ fn mode_refresh_mhz(mode: &Mode) -> i32 {
         ((clock_khz * 1_000_000) / (htotal * vtotal)).clamp(1_000, i32::MAX as u64) as i32
     } else {
         i32::try_from(mode.vrefresh()).unwrap_or(60).max(1) * 1_000
+    }
+}
+
+fn find_matching_drm_mode(
+    modes: &[Mode],
+    width: u32,
+    height: u32,
+    refresh_mhz: Option<u32>,
+) -> Option<Mode> {
+    let matching: Vec<Mode> = modes
+        .iter()
+        .copied()
+        .filter(|m| {
+            let (w, h) = m.size();
+            u32::from(w) == width && u32::from(h) == height
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    if let Some(target_mhz) = refresh_mhz {
+        let target = i64::from(target_mhz);
+        matching
+            .into_iter()
+            .min_by_key(|m| (i64::from(mode_refresh_mhz(m)) - target).abs())
+    } else {
+        matching.into_iter().max_by_key(mode_refresh_mhz)
+    }
+}
+
+fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
+    let target_mode = find_matching_drm_mode(
+        &rt.available_modes,
+        change.width,
+        change.height,
+        Some(change.refresh_mhz),
+    );
+    if let Some(new_mode) = target_mode
+        && new_mode != rt.current_mode
+    {
+        match rt.compositor.use_mode(new_mode) {
+            Ok(()) => {
+                rt.current_mode = new_mode;
+                let (w, h) = new_mode.size();
+                let actual_refresh = u32::try_from(mode_refresh_mhz(&new_mode).max(1_000))
+                    .unwrap_or(change.refresh_mhz);
+                rt.state.output_info.width = u32::from(w);
+                rt.state.output_info.height = u32::from(h);
+                rt.state.output_info.refresh_mhz = actual_refresh;
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to switch DRM display mode");
+            }
+        }
+    }
+
+    let (phys_w, phys_h) = rt.current_mode.size();
+    let scale = f64::from(change.scale_120.max(60)) / 120.0;
+    let transform = transform_from_quarter_turns(change.transform);
+    rt.compositor
+        .set_output_mode_source(OutputModeSource::Static {
+            size: (i32::from(phys_w), i32::from(phys_h)).into(),
+            scale: Scale::from(scale),
+            transform,
+        });
+    rt.compositor.reset_buffers();
+    rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
+    rt.vblank_pending = false;
+    rt.needs_redraw = true;
+    rt.first_frame = true;
+    info!(
+        connector = %change.name,
+        width = phys_w,
+        height = phys_h,
+        refresh_mhz = rt.state.output_info.refresh_mhz,
+        scale,
+        transform = change.transform,
+        "applied live DRM monitor settings"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drm_frame_interval_matches_refresh_rate_and_clamps_floor() {
+        let hz_60 = drm_frame_interval(60_000);
+        assert_eq!(hz_60, Duration::from_micros(16_666));
+
+        let hz_144 = drm_frame_interval(144_050);
+        assert_eq!(hz_144, Duration::from_micros(6_942));
+
+        // Zero or tiny refresh rate clamps cleanly to 1 Hz (never divides by zero).
+        let clamped = drm_frame_interval(0);
+        assert_eq!(clamped, Duration::from_secs(1));
     }
 }

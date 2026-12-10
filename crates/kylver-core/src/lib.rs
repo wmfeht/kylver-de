@@ -3,10 +3,21 @@
 //! reconciliation ([`SpringReconciler`]), inverse hit-testing, interactive move/resize grab state
 //! machines, and pluggable [`LayoutEngine`] support.
 
+pub mod decoration;
 pub mod spring;
 
 use std::collections::BTreeMap;
 
+pub use decoration::{
+    BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,
+    BorderWidths, ColorRef, CompiledDecorationSet, CornerRadiusSpec, DecorationPatch,
+    DecorationProvider, DecorationRule, DecorationSpec, DecorationTransitionSpec, GlowLayerSpec,
+    GlowPlacement, GlowPulseSpec, GradientKind, GradientStopSpec, MAX_BLEED_PX, MAX_BLUR_PX,
+    MAX_BORDER_WIDTH_PX, MAX_DECORATION_BORDERS, MAX_DECORATION_GLOWS,
+    MAX_DECORATION_GRADIENT_STOPS, MAX_DECORATION_RULES, MAX_DECORATION_SHADOWS, MAX_OFFSET_PX,
+    MAX_RADIUS_PX, MAX_SPREAD_PX, MIN_SPREAD_PX, RadiusKind, RulePredicate, ShadowLayerSpec,
+    StringMatcher, WindowDecorationContext,
+};
 pub use spring::{SpringConfig, SpringReconciler, SpringScalar};
 
 /// Unique compositor-assigned identifier for a managed toplevel window.
@@ -351,6 +362,113 @@ pub struct StackDividerGrab {
     pub stack_count: usize,
 }
 
+/// Edges actively pulled during an interactive window resize grab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ResizeEdges {
+    /// Pulling the left edge (adjusts `x` and `width`, keeping right edge anchored).
+    pub left: bool,
+    /// Pulling the right edge (adjusts `width`, keeping left edge anchored).
+    pub right: bool,
+    /// Pulling the top edge (adjusts `y` and `height`, keeping bottom edge anchored).
+    pub top: bool,
+    /// Pulling the bottom edge (adjusts `height`, keeping top edge anchored).
+    pub bottom: bool,
+}
+
+impl ResizeEdges {
+    /// Top edge only.
+    pub const TOP: Self = Self {
+        left: false,
+        right: false,
+        top: true,
+        bottom: false,
+    };
+    /// Bottom edge only.
+    pub const BOTTOM: Self = Self {
+        left: false,
+        right: false,
+        top: false,
+        bottom: true,
+    };
+    /// Left edge only.
+    pub const LEFT: Self = Self {
+        left: true,
+        right: false,
+        top: false,
+        bottom: false,
+    };
+    /// Right edge only.
+    pub const RIGHT: Self = Self {
+        left: false,
+        right: true,
+        top: false,
+        bottom: false,
+    };
+    /// Top-left corner.
+    pub const TOP_LEFT: Self = Self {
+        left: true,
+        right: false,
+        top: true,
+        bottom: false,
+    };
+    /// Top-right corner.
+    pub const TOP_RIGHT: Self = Self {
+        left: false,
+        right: true,
+        top: true,
+        bottom: false,
+    };
+    /// Bottom-left corner.
+    pub const BOTTOM_LEFT: Self = Self {
+        left: true,
+        right: false,
+        top: false,
+        bottom: true,
+    };
+    /// Bottom-right corner.
+    pub const BOTTOM_RIGHT: Self = Self {
+        left: false,
+        right: true,
+        top: false,
+        bottom: true,
+    };
+
+    /// Returns `true` when no edges are selected.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.left && !self.right && !self.top && !self.bottom
+    }
+
+    /// Resolves which edges/corners to pull from a pointer position inside `rect` using a 3×3
+    /// edge/corner grid (falling back to the nearest corner quadrant in the center cell).
+    #[must_use]
+    pub fn from_pointer(rect: Rect, pointer: (f32, f32)) -> Self {
+        let rx = ((pointer.0 - rect.x) / rect.width.max(1.0)).clamp(0.0, 1.0);
+        let ry = ((pointer.1 - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
+
+        let left = rx < (1.0 / 3.0);
+        let right = rx > (2.0 / 3.0);
+        let top = ry < (1.0 / 3.0);
+        let bottom = ry > (2.0 / 3.0);
+
+        if left || right || top || bottom {
+            Self {
+                left,
+                right,
+                top,
+                bottom,
+            }
+        } else {
+            Self {
+                left: rx < 0.5,
+                right: rx >= 0.5,
+                top: ry < 0.5,
+                bottom: ry >= 0.5,
+            }
+        }
+    }
+}
+
 /// Active interactive pointer grab state (`Mod+LeftClick-drag` or `Mod+RightClick-drag`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActiveGrab {
@@ -381,6 +499,8 @@ pub enum ActiveGrab {
         start_master_ratio: f32,
         /// Adjacent stack divider pair when resizing a stack window vertically, if any.
         stack_divider: Option<StackDividerGrab>,
+        /// Edges actively pulled during this resize grab.
+        edges: ResizeEdges,
         /// Whether the resize operates in free-floating mode vs tiled layout parameters.
         floating_mode: bool,
     },
@@ -835,12 +955,16 @@ pub enum Action {
         /// Pointer coordinates at grab start.
         pointer: (f32, f32),
     },
-    /// Begin an interactive resize grab (`Mod+RightClick-drag`).
+    /// Begin an interactive resize grab (`Mod+RightClick-drag`, `xdg_toplevel::resize`, or X11
+    /// `_NET_WM_MOVERESIZE`). When `edges` is `None`, edges are inferred from `pointer` within
+    /// the window's 3×3 edge/corner grid.
     BeginResize {
         /// Grabbed window ID.
         window: WindowId,
         /// Pointer coordinates at grab start.
         pointer: (f32, f32),
+        /// Optional explicit edges requested by the client; inferred from `pointer` when `None`.
+        edges: Option<ResizeEdges>,
     },
     /// Update an active move or resize grab with new pointer coordinates.
     UpdateGrab {
@@ -853,6 +977,10 @@ pub enum Action {
     Relayout,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Toggle the interactive desktop wallpaper switcher modal (`Mod+Shift+W`).
+    OpenWallpaperPicker,
+    /// Cycle to the next discovered desktop wallpaper for the active theme (`Mod+Ctrl+Space`).
+    NextWallpaper,
     /// Open the interactive Rune screen/video capture overlay (`Print` / `Mod+Shift+S`).
     OpenCaptureOverlay {
         /// Optional initial mode (`"screenshot"` or `"video"`).
@@ -923,6 +1051,10 @@ pub enum Effect {
     QuitCompositor,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Toggle the interactive desktop wallpaper switcher modal (`Mod+Shift+W`).
+    OpenWallpaperPicker,
+    /// Cycle to the next discovered desktop wallpaper for the active theme (`Mod+Ctrl+Space`).
+    NextWallpaper,
     /// Open the interactive Rune screen/video capture overlay (`Print` / `Mod+Shift+S`).
     OpenCaptureOverlay {
         /// Optional initial mode (`"screenshot"` or `"video"`).
@@ -1167,17 +1299,32 @@ pub fn reduce_with_layout(
                 apply_active_move_pose(state);
             }
         }
-        Action::BeginResize { window, pointer } => {
+        Action::BeginResize {
+            window,
+            pointer,
+            edges,
+        } => {
             if let Some(win) = state.windows.get(&window) {
                 let start_rect = win.desired_pose.rect;
                 let floating_layout = state.is_floating_layout();
                 let floating_mode =
                     win.floating || floating_layout || state.tiled_window_count() <= 1;
-                let stack_divider = if floating_mode {
-                    None
-                } else {
-                    compute_stack_divider_grab(state, window, start_rect, pointer.1)
-                };
+                let resolved_edges = edges
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| ResizeEdges::from_pointer(start_rect, pointer));
+                let stack_divider =
+                    if floating_mode || !(resolved_edges.top || resolved_edges.bottom) {
+                        None
+                    } else {
+                        let probe_y = if resolved_edges.top && !resolved_edges.bottom {
+                            start_rect.y
+                        } else if resolved_edges.bottom && !resolved_edges.top {
+                            start_rect.y + start_rect.height
+                        } else {
+                            pointer.1
+                        };
+                        compute_stack_divider_grab(state, window, start_rect, probe_y)
+                    };
                 state.focused = Some(window);
                 if floating_mode && let Some(win_mut) = state.windows.get_mut(&window) {
                     if !floating_layout {
@@ -1191,6 +1338,7 @@ pub fn reduce_with_layout(
                     start_rect,
                     start_master_ratio: state.master_ratio,
                     stack_divider,
+                    edges: resolved_edges,
                     floating_mode,
                 });
             }
@@ -1225,17 +1373,32 @@ pub fn reduce_with_layout(
                     start_rect,
                     start_master_ratio,
                     stack_divider,
+                    edges,
                     floating_mode,
                 }) => {
                     let dx = pointer.0 - start_pointer.0;
                     let dy = pointer.1 - start_pointer.1;
                     if floating_mode {
-                        let new_rect = Rect::new(
-                            start_rect.x,
-                            start_rect.y,
-                            (start_rect.width + dx).max(MIN_WINDOW_WIDTH),
-                            (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
-                        );
+                        let (new_x, new_w) = if edges.left && !edges.right {
+                            let w = (start_rect.width - dx).max(MIN_WINDOW_WIDTH);
+                            (start_rect.x + start_rect.width - w, w)
+                        } else if edges.right && !edges.left {
+                            (start_rect.x, (start_rect.width + dx).max(MIN_WINDOW_WIDTH))
+                        } else {
+                            (start_rect.x, start_rect.width)
+                        };
+                        let (new_y, new_h) = if edges.top && !edges.bottom {
+                            let h = (start_rect.height - dy).max(MIN_WINDOW_HEIGHT);
+                            (start_rect.y + start_rect.height - h, h)
+                        } else if edges.bottom && !edges.top {
+                            (
+                                start_rect.y,
+                                (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
+                            )
+                        } else {
+                            (start_rect.y, start_rect.height)
+                        };
+                        let new_rect = Rect::new(new_x, new_y, new_w, new_h);
                         let keep_tiled_membership = state.is_floating_layout();
                         if let Some(win) = state.windows.get_mut(&window) {
                             if !keep_tiled_membership {
@@ -1247,11 +1410,13 @@ pub fn reduce_with_layout(
                         }
                         configure_dirty = true;
                     } else {
-                        // Tiled horizontal resize: exact 1:1 tracking against available split width.
-                        let usable_w = (state.output_size.width - state.outer_gap * 2).max(1);
-                        let avail_w = (usable_w - state.inner_gap).max(2) as f32;
-                        state.master_ratio = (start_master_ratio + dx / avail_w)
-                            .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                        // Tiled horizontal resize: exact 1:1 tracking when pulling left/right edges.
+                        if edges.left || edges.right {
+                            let usable_w = (state.output_size.width - state.outer_gap * 2).max(1);
+                            let avail_w = (usable_w - state.inner_gap).max(2) as f32;
+                            state.master_ratio = (start_master_ratio + dx / avail_w)
+                                .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                        }
 
                         // Tiled vertical resize: transfer weight conservatively between the two
                         // stack windows sharing the moved horizontal divider so `total_weight`
@@ -1334,6 +1499,12 @@ pub fn reduce_with_layout(
         }
         Action::ToggleLauncher => {
             effects.push(Effect::ToggleLauncher);
+        }
+        Action::OpenWallpaperPicker => {
+            effects.push(Effect::OpenWallpaperPicker);
+        }
+        Action::NextWallpaper => {
+            effects.push(Effect::NextWallpaper);
         }
         Action::OpenCaptureOverlay { mode } => {
             effects.push(Effect::OpenCaptureOverlay { mode });
@@ -1785,6 +1956,7 @@ mod tests {
             Action::BeginResize {
                 window: w1,
                 pointer: (400.0, 300.0),
+                edges: None,
             },
         );
         let effects = reduce(
@@ -1827,6 +1999,7 @@ mod tests {
             Action::BeginResize {
                 window: top,
                 pointer: (750.0, 150.0),
+                edges: None,
             },
         );
         let _ = reduce(
@@ -1860,6 +2033,7 @@ mod tests {
             Action::BeginResize {
                 window: bottom,
                 pointer: (750.0, 480.0),
+                edges: None,
             },
         );
         let _ = reduce(
@@ -1914,23 +2088,80 @@ mod tests {
         assert!((moved.x - (start.x + 60.0)).abs() < 0.01);
         assert!((moved.y - (start.y + 40.0)).abs() < 0.01);
 
+        // Grabbing bottom-right corner grows width & height while keeping top-left anchored.
+        let br_x = moved.x + moved.width - 20.0;
+        let br_y = moved.y + moved.height - 20.0;
         let _ = reduce(
             &mut state,
             Action::BeginResize {
                 window: w1,
-                pointer: (300.0, 300.0),
+                pointer: (br_x, br_y),
+                edges: None,
             },
         );
         let _ = reduce(
             &mut state,
             Action::UpdateGrab {
-                pointer: (380.0, 350.0),
+                pointer: (br_x + 80.0, br_y + 50.0),
             },
         );
         let _ = reduce(&mut state, Action::EndGrab);
         let resized = state.window(w1).expect("w1").desired_pose.rect;
+        assert!((resized.x - moved.x).abs() < 0.01);
+        assert!((resized.y - moved.y).abs() < 0.01);
         assert!((resized.width - (moved.width + 80.0)).abs() < 0.01);
         assert!((resized.height - (moved.height + 50.0)).abs() < 0.01);
+
+        // Grabbing top-left corner moves x/y while anchoring bottom-right corner.
+        let tl_x = resized.x + 20.0;
+        let tl_y = resized.y + 20.0;
+        let anchor_r = resized.x + resized.width;
+        let anchor_b = resized.y + resized.height;
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (tl_x, tl_y),
+                edges: None,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (tl_x - 40.0, tl_y - 30.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let after_tl = state.window(w1).expect("w1").desired_pose.rect;
+        assert!((after_tl.x - (resized.x - 40.0)).abs() < 0.01);
+        assert!((after_tl.y - (resized.y - 30.0)).abs() < 0.01);
+        assert!(((after_tl.x + after_tl.width) - anchor_r).abs() < 0.01);
+        assert!(((after_tl.y + after_tl.height) - anchor_b).abs() < 0.01);
+
+        // Grabbing top-center edge adjusts ONLY y/height (leaves x/width untouched) and clamps
+        // safely at MIN_WINDOW_HEIGHT without sliding the anchored bottom edge.
+        let tc_x = after_tl.x + after_tl.width * 0.5;
+        let tc_y = after_tl.y + 15.0;
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (tc_x, tc_y),
+                edges: None,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (tc_x + 90.0, tc_y + 1000.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let after_top = state.window(w1).expect("w1").desired_pose.rect;
+        assert!((after_top.x - after_tl.x).abs() < 0.01);
+        assert!((after_top.width - after_tl.width).abs() < 0.01);
+        assert!((after_top.height - MIN_WINDOW_HEIGHT).abs() < 0.01);
+        assert!(((after_top.y + after_top.height) - anchor_b).abs() < 0.01);
     }
 
     #[test]

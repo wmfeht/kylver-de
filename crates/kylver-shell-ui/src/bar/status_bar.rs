@@ -1676,9 +1676,12 @@ mod tests {
                 refresh_mhz: 60_000,
                 scale_120: 120,
                 focused: true,
+                ..OutputSummary::default()
             }],
             panels: Vec::new(),
             capture: Default::default(),
+            compositor_fps: 60,
+            compositor_cpu_tenths: 10,
         });
         let mut snap = hub.snapshot();
         snap.config.bar.background = background;

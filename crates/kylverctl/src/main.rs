@@ -144,6 +144,7 @@ mod tests {
                 refresh_mhz: 60_000,
                 scale_120: 120,
                 focused: true,
+                ..OutputSummary::default()
             }],
             panels: vec![PanelSummary {
                 panel_id: "bar:HDMI-A-1".to_owned(),
@@ -155,6 +156,8 @@ mod tests {
                 height: 30,
             }],
             capture: Default::default(),
+            compositor_fps: 60,
+            compositor_cpu_tenths: 15,
         };
         let reply = ControlResponse::ok_data(
             "status",

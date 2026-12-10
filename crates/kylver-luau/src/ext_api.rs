@@ -514,6 +514,8 @@ fn build_theme_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         "next_background",
         "remove",
         "prefetch_thumbnails",
+        "text_size",
+        "set_text_size",
     ] {
         let c = ctx.clone();
         t.set(
@@ -1749,6 +1751,10 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "focus_window",
             "close_window",
             "toggle_float",
+            "set_monitor",
+            "brightness_get",
+            "brightness_set",
+            "brightness_adjust",
         ],
         "compositor.changed",
     )?;

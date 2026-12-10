@@ -1165,7 +1165,7 @@ mod tests {
         use smithay::reexports::wayland_server::Display;
 
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
-        let mut state = KylverState::new(
+        let mut state = KylverState::new_with_theme_store(
             display.handle(),
             "kylver-dbus-poll-test".to_owned(),
             Size::new(1280, 720),
@@ -1173,6 +1173,7 @@ mod tests {
             None,
             None,
             None,
+            kylver_tokens::ThemeStore::load_from_paths(None, None),
         )
         .expect("init KylverState");
 

@@ -1224,9 +1224,32 @@ impl<T: HostTransport> HostRuntime<T> {
                     tracing::warn!(item_id = %id, error = %err, "failed to unpin launcher item");
                 }
             }
-            ShellAction::ApplyThemePreset(preset) => {
-                if let Err(err) = self.hub.apply_theme_preset(&preset) {
+            ShellAction::ApplyThemePreset(preset) => match self.hub.apply_theme_preset(&preset) {
+                Ok(_) => {
+                    self.wayland.reload_theme();
+                }
+                Err(err) => {
                     tracing::warn!(preset = %preset, error = %err, "failed to apply theme preset");
+                }
+            },
+            ShellAction::OpenModal(modal_id) => {
+                if let Some(panel) = self.panels.get_mut(LUAU_MODAL_SURFACE_ID) {
+                    if let Err(err) = panel.driver.on_command(
+                        "open",
+                        std::slice::from_ref(&modal_id),
+                        &self.dispatcher,
+                    ) {
+                        tracing::warn!(
+                            modal_id = %modal_id,
+                            error = %err,
+                            "failed to open Luau modal"
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        modal_id = %modal_id,
+                        "cannot open Luau modal: luau-modal surface is not mounted"
+                    );
                 }
             }
             ShellAction::DismissPopout => {

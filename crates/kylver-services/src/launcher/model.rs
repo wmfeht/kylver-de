@@ -143,6 +143,11 @@ pub enum LauncherActionKind {
         /// Preset slug (e.g. `"tokyo-night"`).
         preset: String,
     },
+    /// Open or toggle a standalone Luau shell modal (e.g. `"kylver.wallpaper-picker"`).
+    OpenModal {
+        /// Modal extension ID or command alias.
+        modal_id: String,
+    },
     /// Execute a session/power operation.
     PowerAction {
         /// Specific power action to invoke.

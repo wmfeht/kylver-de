@@ -8,22 +8,33 @@ pub mod error;
 pub mod loader;
 pub mod presets;
 pub mod tokens;
+pub mod wallpaper;
 
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
 pub use error::TokenError;
 pub use loader::{
-    BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SpaceOverride, SurfaceEffectsOverride,
-    SurfaceOverride, TextOverride, ThemeOverride, ThemeSnapshot, ThemeStore, TransparencyOverride,
-    TypeOverride, load_merged_from_paths, user_theme_path,
+    BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, SpaceOverride,
+    SurfaceEffectsOverride, SurfaceOverride, TextOverride, ThemeOverride, ThemeSnapshot,
+    ThemeStore, TransparencyOverride, TypeOverride, available_theme_names_in_dirs,
+    default_themes_dirs, discover_themes_in_dirs, load_merged_from_paths,
+    load_merged_from_paths_with_dirs, load_merged_from_paths_with_state, normalize_theme_slug,
+    resolve_theme_default, resolve_theme_in_dirs, themes_dirs_for_paths, user_theme_path,
+    user_themes_dir,
 };
 pub use presets::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, bundled_preset_names, bundled_presets,
     catppuccin_mocha, gruvbox_dark, kylver_dark, kylver_light, nord, preset_by_name, tokyo_night,
 };
 pub use tokens::{
-    BorderTokens, MAX_ROUNDNESS, MIN_ROUNDNESS, MotionTokens, SemanticTokens, SpaceTokens,
-    SurfaceEffectsTokens, SurfaceTokens, TextTokens, TransparencyTokens, TypeTokens,
-    clamp_roundness,
+    BorderTokens, DEFAULT_DECORATION_ID, MAX_ROUNDNESS, MIN_ROUNDNESS, MotionTokens,
+    SemanticTokens, SpaceTokens, SurfaceEffectsTokens, SurfaceTokens, TextTokens,
+    TransparencyTokens, TypeTokens, clamp_roundness,
+};
+pub use wallpaper::{
+    SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_WALLPAPERS_DIR, ThemeWallpaperSelection, WallpaperEntry,
+    WallpaperFit, WallpaperState, default_wallpaper_dirs, discover_wallpapers_in_dirs,
+    format_wallpaper_label, is_supported_wallpaper_path, pictures_wallpapers_dir,
+    user_wallpaper_state_path, user_wallpapers_dir,
 };
 
 #[cfg(test)]
@@ -372,5 +383,142 @@ animations_enabled = false
         let preset = ov.apply_to(&mut tokens);
         assert_eq!(preset.as_deref(), Some("kylver-dark"));
         assert_eq!(tokens, SemanticTokens::dark_default());
+    }
+
+    #[test]
+    fn named_custom_themes_and_persistence_roundtrip() {
+        let dir = TempDir::new().expect("tempdir");
+        let themes_dir = dir.path().join("themes");
+        fs::create_dir_all(&themes_dir).expect("mkdir themes");
+        let user_path = dir.path().join("theme.toml");
+
+        fs::write(
+            themes_dir.join("everforest.toml"),
+            r##"
+name = "everforest"
+decoration = "everforest"
+[surface]
+base = "#2d353b"
+accent = "#7fbbb3"
+[effects]
+shadow_blur = 16.0
+shadow_spread = -1.0
+shadow_offset_y = 5.0
+glow_blur = 0.0
+"##,
+        )
+        .expect("write everforest.toml");
+
+        fs::write(&user_path, "preset = \"everforest\"\n").expect("write theme.toml");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        assert!(store.available_themes().contains(&"everforest".to_owned()));
+        let snap = store.snapshot();
+        assert_eq!(snap.active_preset, "everforest");
+        assert_eq!(snap.tokens.name, "everforest");
+        assert_eq!(snap.tokens.decoration, "everforest");
+        assert_eq!(snap.tokens.surface.base.to_hex_rgb(), "#2d353b");
+        assert_eq!(snap.tokens.surface.accent.to_hex_rgb(), "#7fbbb3");
+
+        // Persisting roundness & decoration survives reload.
+        store
+            .persist_user_roundness(1.5)
+            .expect("persist roundness");
+        store
+            .persist_user_decoration("kylver.neon")
+            .expect("persist decoration");
+        let reloaded = store.reload();
+        assert_eq!(reloaded.active_preset, "everforest");
+        assert!((reloaded.tokens.roundness - 1.5).abs() < 1e-6);
+        assert_eq!(reloaded.tokens.decoration, "kylver.neon");
+
+        // Switching preset clears stale top-level decoration override while preserving roundness.
+        store
+            .persist_user_preset("tokyo-night")
+            .expect("persist preset");
+        let switched = store.reload();
+        assert_eq!(switched.active_preset, "tokyo-night");
+        assert_eq!(switched.tokens.decoration, DEFAULT_DECORATION_ID);
+        assert!((switched.tokens.roundness - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wallpaper_discovery_and_per_theme_persistence_work_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let themes_dir = dir.path().join("themes");
+        let wp_dir = dir.path().join("wallpapers");
+        let ef_wp_dir = wp_dir.join("everforest");
+        let nord_wp_dir = wp_dir.join("nord");
+        fs::create_dir_all(&themes_dir).expect("mkdir themes");
+        fs::create_dir_all(&ef_wp_dir).expect("mkdir ef wp");
+        fs::create_dir_all(&nord_wp_dir).expect("mkdir nord wp");
+
+        let ef_img = ef_wp_dir.join("01-misty_pines.png");
+        let global_img = wp_dir.join("alpine-lake.webp");
+        let nord_img = nord_wp_dir.join("fjord.jpg");
+        fs::write(&ef_img, b"fake").expect("write ef img");
+        fs::write(&global_img, b"fake").expect("write global img");
+        fs::write(&nord_img, b"fake").expect("write nord img");
+        fs::write(wp_dir.join("readme.txt"), b"ignore").expect("write txt");
+
+        // Active theme `everforest` lists theme-specific wallpapers first, then global; excludes `nord`.
+        let ef_list =
+            discover_wallpapers_in_dirs(std::slice::from_ref(&wp_dir), Some("everforest"), false);
+        assert_eq!(ef_list.len(), 2);
+        assert_eq!(ef_list[0].theme_slug, "everforest");
+        assert_eq!(ef_list[0].label, "Misty Pines");
+        assert_eq!(ef_list[1].theme_slug, "");
+        assert_eq!(ef_list[1].label, "Alpine Lake");
+
+        // With `include_all_themes = true`, other theme subdirectories are included too.
+        let all_list =
+            discover_wallpapers_in_dirs(std::slice::from_ref(&wp_dir), Some("everforest"), true);
+        assert_eq!(all_list.len(), 3);
+        assert_eq!(all_list[2].theme_slug, "nord");
+
+        // Per-theme remembered wallpaper switches automatically when changing themes.
+        fs::write(
+            themes_dir.join("everforest.toml"),
+            "name = \"everforest\"\n",
+        )
+        .expect("write everforest.toml");
+        let user_path = dir.path().join("theme.toml");
+        fs::write(&user_path, "preset = \"everforest\"\n").expect("write theme.toml");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path));
+        store
+            .persist_user_wallpaper("everforest", Some(&ef_img.to_string_lossy()), None)
+            .expect("persist ef wp");
+        store
+            .persist_user_wallpaper(
+                "nord",
+                Some(&nord_img.to_string_lossy()),
+                Some(WallpaperFit::Contain),
+            )
+            .expect("persist nord wp");
+
+        let ef_snap = store.reload();
+        assert_eq!(
+            ef_snap.tokens.wallpaper.as_deref(),
+            Some(ef_img.to_string_lossy().as_ref())
+        );
+        assert_eq!(ef_snap.tokens.wallpaper_fit, WallpaperFit::Cover);
+
+        store.persist_user_preset("nord").expect("switch to nord");
+        let nord_snap = store.reload();
+        assert_eq!(
+            nord_snap.tokens.wallpaper.as_deref(),
+            Some(nord_img.to_string_lossy().as_ref())
+        );
+        assert_eq!(nord_snap.tokens.wallpaper_fit, WallpaperFit::Contain);
+
+        store
+            .persist_user_preset("everforest")
+            .expect("switch back to everforest");
+        let back_snap = store.reload();
+        assert_eq!(
+            back_snap.tokens.wallpaper.as_deref(),
+            Some(ef_img.to_string_lossy().as_ref())
+        );
     }
 }

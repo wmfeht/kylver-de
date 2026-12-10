@@ -1,0 +1,6 @@
+id = "kylver.default"
+name = "Kylver Default"
+version = "0.1.0"
+kind = "decoration"
+entry = "decoration.luau"
+description = "Token-driven continuous rounded borders, soft elevation shadows, focused accent glow, and dashed drop-target highlight."

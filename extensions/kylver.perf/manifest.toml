@@ -1,0 +1,27 @@
+id = "kylver.perf"
+name = "Compositor Performance"
+version = "1.0.0"
+description = "Displays live compositor frame rate (FPS) and kylver process CPU load on the status bar"
+entry = "init.luau"
+kinds = ["bar"]
+capabilities = ["compositor"]
+
+[defaults]
+section = "right"
+priority = -10
+show_fps = true
+show_cpu = true
+
+[[settings_schema]]
+key = "show_fps"
+label = "Show frame rate (FPS)"
+description = "Display live presented compositor frames per second"
+section = "Bar"
+type = "bool"
+
+[[settings_schema]]
+key = "show_cpu"
+label = "Show compositor CPU load"
+description = "Display CPU usage of the kylver compositor process"
+section = "Bar"
+type = "bool"

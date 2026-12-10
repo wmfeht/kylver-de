@@ -437,6 +437,14 @@ fn build_kylver_api(
         lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_launcher"))?,
     )?;
     action_tbl.set(
+        "open_wallpaper_picker",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "open_wallpaper_picker"))?,
+    )?;
+    action_tbl.set(
+        "next_wallpaper",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "next_wallpaper"))?,
+    )?;
+    action_tbl.set(
         "open_capture_overlay",
         lua.create_function(|lua_ctx, mode: Option<String>| {
             let tbl = lua_ctx.create_table()?;
@@ -583,6 +591,8 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
         "swap_master" => Ok(Action::SwapMaster),
         "toggle_floating" => Ok(Action::ToggleFocusedFloating),
         "toggle_launcher" => Ok(Action::ToggleLauncher),
+        "open_wallpaper_picker" => Ok(Action::OpenWallpaperPicker),
+        "next_wallpaper" => Ok(Action::NextWallpaper),
         "open_capture_overlay" => {
             let mode: Option<String> = tbl.get("mode")?;
             Ok(Action::OpenCaptureOverlay { mode })

@@ -7,8 +7,12 @@ pub mod capture;
 pub mod dbus;
 pub mod focus;
 pub mod ipc;
+pub mod monitors;
+pub mod perf;
 pub mod shell_protocol;
 pub mod state;
+pub mod theme_watch;
+pub mod wallpaper;
 pub mod xwayland;
 
 use std::{
@@ -76,6 +80,9 @@ pub struct CompositorConfig {
     pub active_layout: Option<String>,
     /// Optional explicit Unix domain socket path for `kylverctl` control IPC.
     pub control_socket: Option<PathBuf>,
+    /// Optional explicit per-user `theme.toml` override path (primarily for isolated tests; when
+    /// `None`, loads from `/usr/share/kylver/theme.toml` and `~/.config/kylver/theme.toml`).
+    pub user_theme_path: Option<PathBuf>,
     /// Whether to automatically spawn the trusted out-of-process `kylver-shell` daemon on startup.
     pub spawn_shell: bool,
 }
@@ -92,6 +99,7 @@ impl Default for CompositorConfig {
             workflows_dir: None,
             active_layout: None,
             control_socket: None,
+            user_theme_path: None,
             spawn_shell: false,
         }
     }
@@ -318,5 +326,336 @@ mod tests {
             disp.starts_with(':'),
             "expected X11 DISPLAY like `:1`, got `{disp}`"
         );
+    }
+
+    #[test]
+    fn committed_size_honors_viewport_and_xdg_geometry_over_single_pixel_buffer() {
+        use std::{os::unix::net::UnixStream, sync::Arc};
+
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_buffer, wl_callback, wl_compositor, wl_registry, wl_subcompositor,
+                wl_subsurface, wl_surface,
+            },
+        };
+        use wayland_protocols::wp::{
+            single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1,
+            viewporter::client::{wp_viewport, wp_viewporter},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        use crate::state::{ClientState, KylverState};
+
+        #[derive(Default)]
+        struct MiniClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            viewporter: Option<wp_viewporter::WpViewporter>,
+            spb: Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
+            last_configure_serial: Option<u32>,
+            frame_done_count: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for MiniClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_subcompositor" => {
+                            state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wp_viewporter" => {
+                            state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "wp_single_pixel_buffer_manager_v1" => {
+                            state.spb = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_subcompositor::WlSubcompositor,
+                _: wl_subcompositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_subsurface::WlSubsurface, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_subsurface::WlSubsurface,
+                _: wl_subsurface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for MiniClient {
+            fn event(
+                state: &mut Self,
+                xdg_surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surf.ack_configure(serial);
+                    state.last_configure_serial = Some(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wp_viewporter::WpViewporter, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wp_viewporter::WpViewporter,
+                _: wp_viewporter::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wp_viewport::WpViewport, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wp_viewport::WpViewport,
+                _: wp_viewport::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1,
+                _: wp_single_pixel_buffer_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_callback::WlCallback, ()> for MiniClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                event: wl_callback::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(event, wl_callback::Event::Done { .. }) {
+                    state.frame_done_count += 1;
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-viewport-committed-size-test".to_owned(),
+            Size::new(3840, 2160),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<MiniClient>();
+        let qh = queue.handle();
+        let mut client = MiniClient::default();
+
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<MiniClient>,
+                    client: &mut MiniClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor bound");
+        let subcompositor = client
+            .subcompositor
+            .clone()
+            .expect("wl_subcompositor bound");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
+        let viewporter = client.viewporter.clone().expect("wp_viewporter bound");
+        let spb = client
+            .spb
+            .clone()
+            .expect("wp_single_pixel_buffer_manager_v1 bound");
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.last_configure_serial.is_some(),
+            "initial xdg_surface configure must be sent"
+        );
+
+        // Simulate Chromium delegated overlay mode: attach a 1x1 `wp_single_pixel_buffer_v1`
+        // stretched to 1920x1080 via `wp_viewport.set_destination`.
+        let viewport = viewporter.get_viewport(&surface, &qh, ());
+        viewport.set_destination(1920, 1080);
+        let one_px = spb.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &qh, ());
+        surface.attach(Some(&one_px), 0, 0);
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let win_id = *state.windows.keys().next().expect("toplevel registered");
+        assert_eq!(
+            state
+                .core
+                .window(win_id)
+                .expect("core window")
+                .committed_size,
+            Size::new(1920, 1080),
+            "committed_size must use wp_viewport destination size instead of 1x1 raw buffer size"
+        );
+
+        // When `xdg_surface.set_window_geometry` is set, it takes precedence even with a 1x1 buffer.
+        xdg_surface.set_window_geometry(10, 10, 1600, 900);
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            state
+                .core
+                .window(win_id)
+                .expect("core window")
+                .committed_size,
+            Size::new(1600, 900),
+            "committed_size must honor xdg_surface.set_window_geometry"
+        );
+
+        // Verify `has_pending_frame_callbacks` detects callbacks on child subsurfaces too.
+        assert!(!state.has_pending_frame_callbacks());
+        let child_surface = compositor.create_surface(&qh, ());
+        let _subsurface = subcompositor.get_subsurface(&child_surface, &surface, &qh, ());
+        let _cb = child_surface.frame(&qh, ());
+        child_surface.commit();
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(
+            state.has_pending_frame_callbacks(),
+            "has_pending_frame_callbacks must detect pending callbacks on child subsurfaces"
+        );
+        state.send_frame_callbacks();
+        assert!(
+            !state.has_pending_frame_callbacks(),
+            "has_pending_frame_callbacks must clear once send_frame_callbacks drains them"
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.frame_done_count, 1);
     }
 }

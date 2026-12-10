@@ -2,9 +2,10 @@
 
 use crate::color::Rgba;
 use crate::tokens::{
-    BorderTokens, MotionTokens, SemanticTokens, SpaceTokens, SurfaceEffectsTokens, SurfaceTokens,
-    TextTokens, TransparencyTokens, TypeTokens,
+    BorderTokens, DEFAULT_DECORATION_ID, MotionTokens, SemanticTokens, SpaceTokens,
+    SurfaceEffectsTokens, SurfaceTokens, TextTokens, TransparencyTokens, TypeTokens,
 };
+use crate::wallpaper::WallpaperFit;
 
 /// Canonical slug of the default built-in dark theme.
 pub const DEFAULT_PRESET_NAME: &str = "kylver-dark";
@@ -67,6 +68,9 @@ pub fn tokyo_night() -> SemanticTokens {
         is_light: false,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0x1a, 0x1b, 0x26),
             raised: Rgba::from_rgb8(0x24, 0x28, 0x3b),
@@ -113,6 +117,9 @@ pub fn catppuccin_mocha() -> SemanticTokens {
         is_light: false,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0x1e, 0x1e, 0x2e),
             raised: Rgba::from_rgb8(0x26, 0x26, 0x37),
@@ -159,6 +166,9 @@ pub fn nord() -> SemanticTokens {
         is_light: false,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0x2e, 0x34, 0x40),
             raised: Rgba::from_rgb8(0x35, 0x3c, 0x4a),
@@ -205,6 +215,9 @@ pub fn gruvbox_dark() -> SemanticTokens {
         is_light: false,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0x28, 0x28, 0x28),
             raised: Rgba::from_rgb8(0x32, 0x30, 0x2f),
@@ -251,6 +264,9 @@ pub fn kylver_light() -> SemanticTokens {
         is_light: true,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0xf4, 0xf6, 0xfa),
             raised: Rgba::from_rgb8(0xff, 0xff, 0xff),
