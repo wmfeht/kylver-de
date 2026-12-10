@@ -81,6 +81,7 @@ pub(crate) fn spawn_initial_command(cmd: &[String], socket_name: &str) {
     if let Err(err) = Command::new(program)
         .args(args)
         .env("WAYLAND_DISPLAY", socket_name)
+        .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY")
         .spawn()
     {

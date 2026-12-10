@@ -2,30 +2,38 @@
 set -euo pipefail
 
 # Launches an isolated nested kylver development compositor window and spawns a terminal inside it.
-# Usage: ./scripts/kylver-dev.sh [extra cargo/kylver args...]
+# Usage: ./scripts/kylver-dev.sh [extra kylver args...]
+# Override terminal via KYLVER_DEV_TERMINAL (e.g. KYLVER_DEV_TERMINAL=ghostty).
 
 width="${KYLVER_DEV_WIDTH:-1440}"
 height="${KYLVER_DEV_HEIGHT:-900}"
 
-terminal="${TERMINAL:-}"
-if [[ -z "$terminal" ]]; then
-  for candidate in foot ghostty kitty alacritty; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-      terminal="$candidate"
-      break
-    fi
-  done
+declare -a term_cmd=()
+if [[ -n "${KYLVER_DEV_TERMINAL:-}" ]]; then
+  # shellcheck disable=SC2206
+  term_cmd=(${KYLVER_DEV_TERMINAL})
+elif command -v foot >/dev/null 2>&1; then
+  term_cmd=(foot)
+elif command -v ghostty >/dev/null 2>&1; then
+  term_cmd=(ghostty --gtk-single-instance=false)
+elif command -v kitty >/dev/null 2>&1; then
+  term_cmd=(kitty --single-instance=no)
+elif command -v alacritty >/dev/null 2>&1; then
+  term_cmd=(alacritty)
 fi
 
 echo "==> Starting nested kylver dev compositor (${width}x${height})"
+if [[ ${#term_cmd[@]} -gt 0 ]]; then
+  echo "    Auto-spawning: ${term_cmd[*]}"
+fi
 echo "    Shortcuts: Alt+Return (terminal) | Alt+Tab (focus) | Alt+Q (close) | Alt+Shift+E (quit)"
 
-if [[ -n "$terminal" ]]; then
+if [[ ${#term_cmd[@]} -gt 0 ]]; then
   exec cargo run -p kylver -- \
     --backend nested \
     --width "$width" \
     --height "$height" \
-    "$@" -- "$terminal"
+    "$@" -- "${term_cmd[@]}"
 else
   exec cargo run -p kylver -- \
     --backend nested \

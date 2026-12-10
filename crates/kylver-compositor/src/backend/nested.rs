@@ -4,14 +4,15 @@
 //! without switching TTYs. Will later be joined by the DRM/KMS + `kylver-gpu` (`ash`/`wgpu`)
 //! production backend.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, os::unix::fs::MetadataExt, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use kylver_core::Size;
+use kylver_core::{Size, WindowId};
 use smithay::{
     backend::{
+        egl::EGLDevice,
         renderer::{
-            Color32F, Frame, Renderer,
+            Color32F, Frame, ImportDma, Renderer,
             element::{
                 Id, Kind,
                 solid::SolidColorRenderElement,
@@ -27,6 +28,7 @@ use smithay::{
         winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::WindowAttributes},
     },
     utils::{Physical, Rectangle, Transform},
+    wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::{info, warn};
 
@@ -68,6 +70,25 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut state = KylverState::new(display_handle, socket_name.clone(), initial_size, true)?;
 
+    // Advertise zwp_linux_dmabuf_v1 (with default DRM render-node feedback when available) so
+    // hardware-accelerated Wayland clients (Ghostty, Kitty, Strata, browsers) render cleanly.
+    let dmabuf_formats = backend.renderer().dmabuf_formats();
+    let default_feedback =
+        EGLDevice::device_for_display(backend.renderer().egl_context().display())
+            .ok()
+            .and_then(|dev| {
+                dev.render_device_path()
+                    .ok()
+                    .or_else(|| dev.drm_device_path().ok())
+            })
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| {
+                DmabufFeedbackBuilder::new(meta.rdev(), dmabuf_formats.clone())
+                    .build()
+                    .ok()
+            });
+    state.init_dmabuf(dmabuf_formats, default_feedback.as_ref());
+
     if let Some(path) = config.ready_file.as_deref() {
         write_ready_file(path, &socket_name)?;
     }
@@ -76,12 +97,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         wayland_display = %socket_name,
         width = initial_size.width,
         height = initial_size.height,
+        dmabuf_feedback = default_feedback.is_some(),
         "kylver nested dev compositor started (Alt+Return: terminal, Alt+Tab: focus, Alt+Q: close, Alt+Shift+E: quit)"
     );
     crate::spawn_initial_command(&config.spawn_command, &socket_name);
 
     let mut clients = Vec::new();
-    let border_id = Id::new();
+    let mut border_ids: HashMap<WindowId, Id> = HashMap::new();
 
     while !state.should_quit {
         let status = winit.dispatch_new_events(|event| match event {
@@ -131,7 +153,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 Vec::with_capacity(ordered.len());
             let mut surface_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
 
-            for win in &ordered {
+            // Smithay's `draw_render_elements` expects front-to-back order.
+            for win in ordered.iter().rev() {
                 let rect = win.desired_pose.rect;
                 let x = rect.x.round() as i32;
                 let y = rect.y.round() as i32;
@@ -147,8 +170,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     (x - BORDER_PX, y - BORDER_PX).into(),
                     (w + BORDER_PX * 2, h + BORDER_PX * 2).into(),
                 );
+                let win_border_id = border_ids.entry(win.id).or_insert_with(Id::new).clone();
                 border_elements.push(SolidColorRenderElement::new(
-                    border_id.clone(),
+                    win_border_id,
                     border_rect,
                     CommitCounter::default(),
                     border_color,

@@ -5,14 +5,15 @@ use std::{collections::HashMap, os::unix::io::OwnedFd, process::Command, time::I
 use kylver_core::{Action, CompositorState as CoreState, Effect, Size, WindowId};
 use smithay::{
     backend::{
+        allocator::{Format, dmabuf::Dmabuf},
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
             KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
         },
         renderer::utils::on_commit_buffer_handler,
     },
-    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat,
+    delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keysym, ModifiersState, XkbConfig, keysyms},
@@ -37,6 +38,7 @@ use smithay::{
             CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
             TraversalAction, with_surface_tree_downward,
         },
+        dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         output::{OutputHandler, OutputManagerState},
         selection::{
             SelectionHandler,
@@ -86,6 +88,8 @@ pub struct KylverState {
     pub xdg_decoration_state: XdgDecorationState,
     /// `wl_shm` global state.
     pub shm_state: ShmState,
+    /// `zwp_linux_dmabuf_v1` global state (enabled by GPU-backed backends).
+    pub dmabuf_state: DmabufState,
     /// `wl_output` / `xdg_output` global state.
     pub output_manager_state: OutputManagerState,
     /// `wl_seat` global state.
@@ -131,6 +135,7 @@ impl KylverState {
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let shm_state = ShmState::new::<Self>(&display_handle, Vec::new());
+        let dmabuf_state = DmabufState::new();
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
@@ -163,7 +168,8 @@ impl KylverState {
         output.set_preferred(mode);
         let _output_global = output.create_global::<Self>(&display_handle);
 
-        let terminal_cmd = std::env::var("TERMINAL").unwrap_or_else(|_| "foot".to_owned());
+        let terminal_cmd =
+            std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
 
         Ok(Self {
             core: CoreState::new(initial_size),
@@ -173,6 +179,7 @@ impl KylverState {
             xdg_shell_state,
             xdg_decoration_state,
             shm_state,
+            dmabuf_state,
             output_manager_state,
             seat_state,
             data_device_state,
@@ -188,6 +195,23 @@ impl KylverState {
             track_renderer_buffers,
             terminal_cmd,
         })
+    }
+
+    /// Advertises `zwp_linux_dmabuf_v1` for GPU-accelerated Wayland clients.
+    pub fn init_dmabuf(
+        &mut self,
+        formats: impl IntoIterator<Item = Format>,
+        default_feedback: Option<&DmabufFeedback>,
+    ) {
+        if let Some(feedback) = default_feedback {
+            let _global = self
+                .dmabuf_state
+                .create_global_with_default_feedback::<Self>(&self.display_handle, feedback);
+        } else {
+            let _global = self
+                .dmabuf_state
+                .create_global::<Self>(&self.display_handle, formats);
+        }
     }
 
     /// Dispatches an [`Action`] through [`kylver_core::reduce`] and executes emitted [`Effect`]s.
@@ -392,6 +416,7 @@ impl KylverState {
                 );
                 if let Err(err) = Command::new(&self.terminal_cmd)
                     .env("WAYLAND_DISPLAY", &self.socket_name)
+                    .env_remove("WAYLAND_SOCKET")
                     .env_remove("DISPLAY")
                     .spawn()
                 {
@@ -504,6 +529,23 @@ impl ShmHandler for KylverState {
     }
 }
 
+impl DmabufHandler for KylverState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        _dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        if notifier.successful::<Self>().is_err() {
+            debug!("client disconnected before dmabuf import confirmation");
+        }
+    }
+}
+
 impl OutputHandler for KylverState {}
 
 impl XdgShellHandler for KylverState {
@@ -513,7 +555,9 @@ impl XdgShellHandler for KylverState {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let id = self.core.allocate_window_id();
-        let wl_id = surface.wl_surface().id();
+        let wl_surface = surface.wl_surface().clone();
+        let wl_id = wl_surface.id();
+        self.output.enter(&wl_surface);
         self.windows.insert(id, surface);
         self.surface_to_window.insert(wl_id, id);
         info!(?id, "new xdg_toplevel");
@@ -607,6 +651,7 @@ impl ServerDndGrabHandler for KylverState {
 
 delegate_compositor!(KylverState);
 delegate_shm!(KylverState);
+delegate_dmabuf!(KylverState);
 delegate_output!(KylverState);
 delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
