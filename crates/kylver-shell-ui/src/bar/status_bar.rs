@@ -1680,6 +1680,7 @@ mod tests {
             }],
             panels: Vec::new(),
             capture: Default::default(),
+            overview: None,
             compositor_fps: 60,
             compositor_cpu_tenths: 10,
         });

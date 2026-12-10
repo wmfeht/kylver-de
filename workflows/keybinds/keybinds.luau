@@ -4,6 +4,9 @@
 -- Binds compositor key chords to pure declarative actions routed through `kylver-core`'s Elm
 -- reducer (`(State, Action) -> (DesiredState, Effects[])`).
 
+type LayoutValue = boolean | number | string | { LayoutValue } | { [string]: LayoutValue }
+type Direction = "left" | "right" | "up" | "down"
+
 type ActionSpec = { [string]: any }
 
 type WorkflowContext = {
@@ -12,6 +15,8 @@ type WorkflowContext = {
 	window_count: number,
 	master_ratio: number,
 	focused_floating: boolean,
+	active_layout: string,
+	overview_active: boolean,
 	defaults: { [string]: any },
 }
 
@@ -32,6 +37,14 @@ type KylverActions = {
 	switch_workspace: (workspace: number) -> ActionSpec,
 	move_to_workspace: (workspace: number) -> ActionSpec,
 	spawn: (program: string, args: { string }?) -> ActionSpec,
+	toggle_overview: () -> ActionSpec,
+	focus_direction: (dir: Direction) -> ActionSpec,
+	move_direction: (dir: Direction) -> ActionSpec,
+	toggle_fullscreen: () -> ActionSpec,
+	switch_focus_floating_tiling: () -> ActionSpec,
+	focus_workspace_delta: (delta: number) -> ActionSpec,
+	focus_workspace_previous: () -> ActionSpec,
+	layout_command: (command: string, args: { [string]: LayoutValue }?) -> ActionSpec,
 }
 
 type KylverApi = {
@@ -40,6 +53,12 @@ type KylverApi = {
 	defaults: { [string]: any },
 }
 
+local SCROLL_LAYOUT_ID = "kylver.scroll"
+
+local function is_scroll(ctx: WorkflowContext): boolean
+	return ctx.active_layout == SCROLL_LAYOUT_ID
+end
+
 local Keybinds = {}
 
 function Keybinds.setup(kylver: KylverApi)
@@ -47,9 +66,25 @@ function Keybinds.setup(kylver: KylverApi)
 		then kylver.defaults.resize_step_px
 		else 64
 
-	-- Window lifecycle
+	local function bind_scroll_cmd(
+		chord: string,
+		command: string,
+		args: { [string]: LayoutValue }?
+	)
+		kylver.bind(chord, function(ctx)
+			if is_scroll(ctx) then
+				return { kylver.action.layout_command(command, args) }
+			end
+			return nil
+		end)
+	end
+
+	-- Window lifecycle & global overview
 	kylver.bind("Mod+W", function(_ctx)
 		return { kylver.action.close_focused() }
+	end)
+	kylver.bind("Mod+O", function(_ctx)
+		return { kylver.action.toggle_overview() }
 	end)
 
 	-- Application launcher (Rune Start Menu)
@@ -81,18 +116,70 @@ function Keybinds.setup(kylver: KylverApi)
 		return { kylver.action.spawn(ctx.terminal) }
 	end)
 
-	-- Keyboard resize effects (1:1 master split & stack divider resize, or floating resize)
-	kylver.bind("Mod+Left", function(_ctx)
+	-- Arrow keys: spatial focus on `kylver.scroll`, incremental resize on other layouts
+	kylver.bind("Mod+Left", function(ctx)
+		if is_scroll(ctx) then
+			return { kylver.action.focus_direction("left") }
+		end
 		return { kylver.action.resize_focused(-step, 0) }
 	end)
-	kylver.bind("Mod+Right", function(_ctx)
+	kylver.bind("Mod+Right", function(ctx)
+		if is_scroll(ctx) then
+			return { kylver.action.focus_direction("right") }
+		end
 		return { kylver.action.resize_focused(step, 0) }
 	end)
-	kylver.bind("Mod+Up", function(_ctx)
+	kylver.bind("Mod+Up", function(ctx)
+		if is_scroll(ctx) then
+			return { kylver.action.focus_direction("up") }
+		end
 		return { kylver.action.resize_focused(0, -step) }
 	end)
-	kylver.bind("Mod+Down", function(_ctx)
+	kylver.bind("Mod+Down", function(ctx)
+		if is_scroll(ctx) then
+			return { kylver.action.focus_direction("down") }
+		end
 		return { kylver.action.resize_focused(0, step) }
+	end)
+
+	-- Vim-style directional focus (spatial on `kylver.scroll`, cycle fallback elsewhere)
+	kylver.bind("Mod+H", function(_ctx)
+		return { kylver.action.focus_direction("left") }
+	end)
+	kylver.bind("Mod+L", function(_ctx)
+		return { kylver.action.focus_direction("right") }
+	end)
+	kylver.bind("Mod+J", function(_ctx)
+		return { kylver.action.focus_direction("down") }
+	end)
+	kylver.bind("Mod+K", function(_ctx)
+		return { kylver.action.focus_direction("up") }
+	end)
+
+	-- Directional window/column movement (Mod+Ctrl+HJKL and Mod+Ctrl+Arrows)
+	kylver.bind("Mod+Ctrl+H", function(_ctx)
+		return { kylver.action.move_direction("left") }
+	end)
+	kylver.bind("Mod+Ctrl+L", function(_ctx)
+		return { kylver.action.move_direction("right") }
+	end)
+	kylver.bind("Mod+Ctrl+J", function(_ctx)
+		return { kylver.action.move_direction("down") }
+	end)
+	kylver.bind("Mod+Ctrl+K", function(_ctx)
+		return { kylver.action.move_direction("up") }
+	end)
+	kylver.bind("Mod+Ctrl+Left", function(_ctx)
+		return { kylver.action.move_direction("left") }
+	end)
+	kylver.bind("Mod+Ctrl+Right", function(_ctx)
+		return { kylver.action.move_direction("right") }
+	end)
+	kylver.bind("Mod+Ctrl+Down", function(_ctx)
+		return { kylver.action.move_direction("down") }
+	end)
+	kylver.bind("Mod+Ctrl+Up", function(_ctx)
+		return { kylver.action.move_direction("up") }
 	end)
 
 	-- Vim-style resize aliases (Mod+Shift+H/J/K/L)
@@ -109,7 +196,22 @@ function Keybinds.setup(kylver: KylverApi)
 		return { kylver.action.resize_focused(0, step) }
 	end)
 
-	-- Focus, master promotion, floating, and session exit
+	-- Niri-ergonomic scrollable column controls (`kylver.scroll`)
+	bind_scroll_cmd("Mod+Home", "focus_column_first")
+	bind_scroll_cmd("Mod+End", "focus_column_last")
+	bind_scroll_cmd("Mod+BracketLeft", "consume_or_expel_left")
+	bind_scroll_cmd("Mod+BracketRight", "consume_or_expel_right")
+	bind_scroll_cmd("Mod+R", "switch_preset_column_width")
+	bind_scroll_cmd("Mod+Minus", "set_column_width", { spec = "-10%" })
+	bind_scroll_cmd("Mod+Equal", "set_column_width", { spec = "+10%" })
+	bind_scroll_cmd("Mod+Shift+Minus", "set_window_height", { spec = "-10%" })
+	bind_scroll_cmd("Mod+Shift+Equal", "set_window_height", { spec = "+10%" })
+	bind_scroll_cmd("Mod+Ctrl+F", "expand_column_to_available_width")
+	bind_scroll_cmd("Mod+C", "center_column")
+	bind_scroll_cmd("Mod+Ctrl+C", "center_visible_columns")
+	bind_scroll_cmd("Mod+T", "toggle_column_tabbed_display")
+
+	-- Focus, master promotion, fullscreen, floating, and session exit
 	kylver.bind("Mod+Tab", function(_ctx)
 		return { kylver.action.focus_next() }
 	end)
@@ -119,9 +221,42 @@ function Keybinds.setup(kylver: KylverApi)
 	kylver.bind("Mod+Shift+Return", function(_ctx)
 		return { kylver.action.swap_master() }
 	end)
-	kylver.bind("Mod+F", function(_ctx)
+	kylver.bind("Mod+F", function(ctx)
+		if is_scroll(ctx) then
+			return { kylver.action.layout_command("maximize_column") }
+		end
 		return { kylver.action.toggle_floating() }
 	end)
+	kylver.bind("Mod+Shift+F", function(_ctx)
+		return { kylver.action.toggle_fullscreen() }
+	end)
+	kylver.bind("Mod+V", function(_ctx)
+		return { kylver.action.toggle_floating() }
+	end)
+	kylver.bind("Mod+Shift+V", function(_ctx)
+		return { kylver.action.switch_focus_floating_tiling() }
+	end)
+
+	-- Relative workspace navigation (XKB canonical `Prior`/`Next` for PageUp/PageDown, plus aliases)
+	local function focus_ws_prev(_ctx: WorkflowContext)
+		return { kylver.action.focus_workspace_delta(-1) }
+	end
+	local function focus_ws_next(_ctx: WorkflowContext)
+		return { kylver.action.focus_workspace_delta(1) }
+	end
+	kylver.bind("Mod+Prior", focus_ws_prev)
+	kylver.bind("Mod+Page_Up", focus_ws_prev)
+	kylver.bind("Mod+U", focus_ws_prev)
+	kylver.bind("Mod+Next", focus_ws_next)
+	kylver.bind("Mod+Page_Down", focus_ws_next)
+	kylver.bind("Mod+I", focus_ws_next)
+
+	-- Move entire column between workspaces on `kylver.scroll`
+	bind_scroll_cmd("Mod+Ctrl+Prior", "move_column_to_workspace", { target = "up" })
+	bind_scroll_cmd("Mod+Ctrl+Page_Up", "move_column_to_workspace", { target = "up" })
+	bind_scroll_cmd("Mod+Ctrl+Next", "move_column_to_workspace", { target = "down" })
+	bind_scroll_cmd("Mod+Ctrl+Page_Down", "move_column_to_workspace", { target = "down" })
+
 	for ws = 1, 5 do
 		kylver.bind("Mod+" .. tostring(ws), function(_ctx)
 			return { kylver.action.switch_workspace(ws) }

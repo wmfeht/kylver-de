@@ -57,13 +57,14 @@ fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::thread;
 
     use kylver_protocol::ipc::{
         BarAction, CompositorSnapshot, ControlRequest, ControlResponse, LauncherAction,
-        OutputSummary, PanelSummary, ThemeCommand, WindowSummary, WorkspaceSnapshot, bind_listener,
-        read_request, write_response,
+        OutputSummary, OverviewAction, PanelSummary, ThemeCommand, WindowSummary,
+        WorkspaceSnapshot, bind_listener, read_request, write_response,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -156,6 +157,7 @@ mod tests {
                 height: 30,
             }],
             capture: Default::default(),
+            overview: None,
             compositor_fps: 60,
             compositor_cpu_tenths: 15,
         };
@@ -370,5 +372,72 @@ mod tests {
             decoded,
             ControlResponse::Err { ref message } if message.contains("does-not-exist.sock")
         ));
+    }
+
+    #[test]
+    fn mock_socket_overview_and_layout_cmd_round_trip() {
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Overview {
+                    action: OverviewAction::Toggle,
+                },
+                ControlResponse::ok_data(
+                    "Overview opened",
+                    json!({
+                        "active": true,
+                        "workspace": 1,
+                        "selected_window_id": 7,
+                        "window_ids": [7, 9],
+                    }),
+                ),
+            ),
+            (
+                ControlRequest::Overview {
+                    action: OverviewAction::Close { confirm: false },
+                },
+                ControlResponse::ok_data(
+                    "Overview cancelled",
+                    json!({
+                        "active": false,
+                        "workspace": 1,
+                        "selected_window_id": null,
+                        "window_ids": [],
+                    }),
+                ),
+            ),
+            (
+                ControlRequest::LayoutCommand {
+                    command: "set_column_width".to_owned(),
+                    args: BTreeMap::from([("spec".to_owned(), json!("+10%"))]),
+                },
+                ControlResponse::ok_data(
+                    "Dispatched layout command set_column_width",
+                    json!({
+                        "command": "set_column_width",
+                        "active_layout": "kylver.scroll",
+                    }),
+                ),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["overview", "toggle"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Overview opened");
+
+        let (code, out, err) = run_cli(&sock_path, &["overview", "close", "--cancel"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Overview cancelled");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &["layout", "cmd", "set_column_width", "spec=+10%"],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Dispatched layout command set_column_width");
+
+        server.join().expect("server thread finished");
     }
 }
