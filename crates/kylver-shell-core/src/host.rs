@@ -1,0 +1,2128 @@
+//! Multi-monitor GPU-free `calloop` event loop host for `kylver-shell`.
+//!
+//! [`ShellHost`] mounts per-output status bars (via a bar factory) and global overlay panels
+//! (such as the Start Menu launcher), routes `kylver_shell_v1` events, `wl_seat` input,
+//! [`ServiceHub`] reactive snapshots, and [`ShellAction`]s on a single `calloop` loop, and
+//! signals readiness/shutdown via `sd_notify`.
+
+use std::collections::BTreeMap;
+use std::os::fd::BorrowedFd;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use calloop::EventLoop;
+use calloop::channel::{self, Channel, Event as ChannelEvent, Sender};
+use calloop_wayland_source::WaylandSource;
+use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
+use kylver_protocol::shm_ring::FrameCommitMeta;
+use kylver_services::launcher::actions::{
+    detect_terminal_command, open_recent_file, reap_exited_children,
+};
+use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions};
+use rune::KeyEvent;
+use thiserror::Error;
+use wayland_client::Connection;
+use wayland_client::backend::ObjectId;
+
+use crate::cutout::DisplayCutouts;
+use crate::overlay_host::{BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager};
+use crate::panel_runtime::PanelRuntimeError;
+use crate::surface::{
+    BarEdge, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent,
+    OutputInfo, PanelDriver, PanelRole, ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
+    SurfacePlacement,
+};
+use crate::wayland::{
+    KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
+    WaylandShellState,
+};
+
+/// Canonical `panel_id` used for the built-in launcher panel (`StartMenu`).
+pub const DEFAULT_LAUNCHER_PANEL_ID: &str = "launcher";
+
+/// Factory producing a per-output status bar [`PanelDriver`] whenever a `wl_output` connects.
+pub type BarDriverFactory =
+    Box<dyn Fn(&OutputInfo, ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError>>;
+
+/// Errors returned by [`ShellHost::run`] and [`ShellHost::run_with_connection`].
+#[derive(Debug, Error)]
+pub enum ShellHostError {
+    /// Connecting to or communicating with the Wayland compositor failed.
+    #[error("Wayland client error: {0}")]
+    Wayland(#[from] WaylandClientError),
+    /// Creating or stepping a panel's CPU-only Rune runtime or `memfd` ring failed.
+    #[error("panel runtime error: {0}")]
+    PanelRuntime(#[from] PanelRuntimeError),
+    /// Initializing or dispatching the `calloop` event loop failed.
+    #[error("event loop error: {0}")]
+    EventLoop(#[from] calloop::Error),
+}
+
+/// Internal transport-agnostic panel surface identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SurfaceKey {
+    Wayland(ObjectId),
+    #[cfg(test)]
+    Mock(u64),
+}
+
+/// Internal abstraction over a per-panel protocol handle (`WaylandPanelHandle` in production,
+/// mock recorder in isolated unit tests).
+trait PanelTransport {
+    fn surface_key(&self) -> SurfaceKey;
+    fn attach_ring(&self, memfd: BorrowedFd<'_>, byte_size: u32);
+    fn set_geometry(&self, x: i32, y: i32, width: u32, height: u32);
+    fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>);
+    fn set_keyboard_interactivity(&self, mode: KeyboardMode);
+    fn set_visible(&self, visible: bool);
+    fn commit_frame(&self, meta: &FrameCommitMeta);
+}
+
+impl PanelTransport for WaylandPanelHandle {
+    fn surface_key(&self) -> SurfaceKey {
+        SurfaceKey::Wayland(self.surface_id())
+    }
+
+    fn attach_ring(&self, memfd: BorrowedFd<'_>, byte_size: u32) {
+        WaylandPanelHandle::attach_ring(self, memfd, byte_size);
+    }
+
+    fn set_geometry(&self, x: i32, y: i32, width: u32, height: u32) {
+        WaylandPanelHandle::set_geometry(self, x, y, width, height);
+    }
+
+    fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>) {
+        WaylandPanelHandle::set_exclusive_zone(self, zone);
+    }
+
+    fn set_keyboard_interactivity(&self, mode: KeyboardMode) {
+        WaylandPanelHandle::set_keyboard_interactivity(self, mode);
+    }
+
+    fn set_visible(&self, visible: bool) {
+        WaylandPanelHandle::set_visible(self, visible);
+    }
+
+    fn commit_frame(&self, meta: &FrameCommitMeta) {
+        WaylandPanelHandle::commit_frame(self, meta);
+    }
+}
+
+/// Internal abstraction over compositor protocol state (`WaylandShellState` in production,
+/// mock transport in isolated unit tests).
+trait HostTransport {
+    fn drain_events(&mut self) -> Vec<WaylandEvent>;
+    fn panel_id_for_surface(&self, surface_key: &SurfaceKey) -> Option<&str>;
+    fn unregister_surface(&mut self, surface_key: &SurfaceKey);
+    fn repeat_info(&self) -> KeyRepeatInfo;
+    fn create_panel(
+        &mut self,
+        panel_id: String,
+        output_global_name: Option<u32>,
+        role: PanelRole,
+        layer: SurfaceLayer,
+    ) -> Result<Box<dyn PanelTransport>, WaylandClientError>;
+    fn switch_workspace(&self, workspace_id: u32);
+    fn cycle_layout(&self);
+    fn set_layout(&self, layout_id: &str);
+    fn focus_window(&self, window_id: u64);
+    fn close_window(&self, window_id: u64);
+    fn toggle_float(&self, window_id: u64);
+    fn reload_theme(&self);
+    fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str);
+}
+
+impl HostTransport for WaylandShellState {
+    fn drain_events(&mut self) -> Vec<WaylandEvent> {
+        WaylandShellState::drain_events(self)
+    }
+
+    fn panel_id_for_surface(&self, surface_key: &SurfaceKey) -> Option<&str> {
+        match surface_key {
+            SurfaceKey::Wayland(id) => WaylandShellState::panel_id_for_surface(self, id),
+            #[cfg(test)]
+            SurfaceKey::Mock(_) => None,
+        }
+    }
+
+    fn unregister_surface(&mut self, surface_key: &SurfaceKey) {
+        match surface_key {
+            SurfaceKey::Wayland(id) => WaylandShellState::unregister_surface(self, id),
+            #[cfg(test)]
+            SurfaceKey::Mock(_) => {}
+        }
+    }
+
+    fn repeat_info(&self) -> KeyRepeatInfo {
+        WaylandShellState::repeat_info(self)
+    }
+
+    fn create_panel(
+        &mut self,
+        panel_id: String,
+        output_global_name: Option<u32>,
+        role: PanelRole,
+        layer: SurfaceLayer,
+    ) -> Result<Box<dyn PanelTransport>, WaylandClientError> {
+        let handle =
+            WaylandShellState::create_panel(self, panel_id, output_global_name, role, layer)?;
+        Ok(Box::new(handle))
+    }
+
+    fn switch_workspace(&self, workspace_id: u32) {
+        WaylandShellState::switch_workspace(self, workspace_id);
+    }
+
+    fn cycle_layout(&self) {
+        WaylandShellState::cycle_layout(self);
+    }
+
+    fn set_layout(&self, layout_id: &str) {
+        WaylandShellState::set_layout(self, layout_id);
+    }
+
+    fn focus_window(&self, window_id: u64) {
+        WaylandShellState::focus_window(self, window_id);
+    }
+
+    fn close_window(&self, window_id: u64) {
+        WaylandShellState::close_window(self, window_id);
+    }
+
+    fn toggle_float(&self, window_id: u64) {
+        WaylandShellState::toggle_float(self, window_id);
+    }
+
+    fn reload_theme(&self) {
+        WaylandShellState::reload_theme(self);
+    }
+
+    fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str) {
+        WaylandShellState::shell_reply(self, seq, ok, json_payload);
+    }
+}
+
+struct MountedPanel {
+    panel_id: String,
+    output_global_name: Option<u32>,
+    output: Option<OutputInfo>,
+    logical_size: (f32, f32),
+    scale: f32,
+    last_geometry: Option<(i32, i32, u32, u32)>,
+    last_exclusive_zone: Option<(BarEdge, u32)>,
+    last_keyboard_mode: Option<KeyboardMode>,
+    last_visible: Option<bool>,
+    last_frame_time: Instant,
+    in_flight_seq: Option<u32>,
+    wayland: Box<dyn PanelTransport>,
+    driver: Box<dyn PanelDriver>,
+}
+
+struct HeldRepeatKey {
+    surface_key: SurfaceKey,
+    raw_keycode: u32,
+    event: KeyEvent,
+    next_fire: Instant,
+}
+
+/// Out-of-process GPU-free Kylver shell daemon host.
+pub struct ShellHost {
+    hub: ServiceHub,
+    bar_factory: Option<BarDriverFactory>,
+    global_panels: Vec<Box<dyn PanelDriver>>,
+    cutouts: DisplayCutouts,
+    bar_anchors: Arc<BarAnchorRegistry>,
+    launcher_panel_id: String,
+    action_tx: Sender<ShellAction>,
+    action_rx: Option<Channel<ShellAction>>,
+}
+
+impl ShellHost {
+    /// Creates a new [`ShellHost`] wired to `hub`.
+    #[must_use]
+    pub fn new(hub: ServiceHub) -> Self {
+        let (action_tx, action_rx) = channel::channel();
+        Self {
+            hub,
+            bar_factory: None,
+            global_panels: Vec::new(),
+            cutouts: DisplayCutouts::load_default(),
+            bar_anchors: Arc::new(BarAnchorRegistry::new()),
+            launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
+            action_tx,
+            action_rx: Some(action_rx),
+        }
+    }
+
+    /// Returns a cloneable, thread-safe [`ShellDispatcher`] targeting this host's `calloop` loop.
+    #[must_use]
+    pub fn dispatcher(&self) -> ShellDispatcher {
+        ShellDispatcher::from_calloop(self.action_tx.clone())
+    }
+
+    /// Returns the shared [`ServiceHub`] handle.
+    #[must_use]
+    pub fn service_hub(&self) -> &ServiceHub {
+        &self.hub
+    }
+
+    /// Returns the shared [`BarAnchorRegistry`] for widget layout anchor capture.
+    #[must_use]
+    pub fn bar_anchors(&self) -> Arc<BarAnchorRegistry> {
+        Arc::clone(&self.bar_anchors)
+    }
+
+    /// Configures the per-output bar factory invoked for every connected (and hotplugged) Wayland
+    /// output.
+    #[must_use]
+    pub fn with_bar_factory(
+        mut self,
+        factory: impl Fn(
+            &OutputInfo,
+            ShellDispatcher,
+        ) -> Result<Box<dyn PanelDriver>, PanelRuntimeError>
+        + 'static,
+    ) -> Self {
+        self.bar_factory = Some(Box::new(factory));
+        self
+    }
+
+    /// Registers a global overlay panel (such as `StartMenu`) mounted once across the session.
+    #[must_use]
+    pub fn with_panel(mut self, panel: Box<dyn PanelDriver>) -> Self {
+        self.global_panels.push(panel);
+        self
+    }
+
+    /// Registers a global overlay panel mutably before [`Self::run`].
+    pub fn register_panel(&mut self, panel: Box<dyn PanelDriver>) {
+        self.global_panels.push(panel);
+    }
+
+    /// Overrides the hardware [`DisplayCutouts`] table (useful in tests).
+    #[must_use]
+    pub fn with_cutouts(mut self, cutouts: DisplayCutouts) -> Self {
+        self.cutouts = cutouts;
+        self
+    }
+
+    /// Overrides the panel ID targeted by `launcher_command` and launcher [`ShellAction`]s
+    /// (defaults to [`DEFAULT_LAUNCHER_PANEL_ID`]).
+    #[must_use]
+    pub fn with_launcher_panel_id(mut self, panel_id: impl Into<String>) -> Self {
+        self.launcher_panel_id = panel_id.into();
+        self
+    }
+
+    /// Connects to the compositor via `WAYLAND_SOCKET` or `WAYLAND_DISPLAY` and runs the shell
+    /// `calloop` event loop until [`ShellAction::Quit`] or compositor disconnect.
+    ///
+    /// # Errors
+    /// Returns [`ShellHostError`] if connecting, binding `kylver_shell_manager_v1`, or running
+    /// the event loop fails.
+    pub fn run(self) -> Result<(), ShellHostError> {
+        let client = WaylandShellClient::connect_to_env()?;
+        self.run_with_client(client)
+    }
+
+    /// Runs the shell event loop on an already-connected Wayland [`Connection`] (ideal for
+    /// socketpair integration tests).
+    ///
+    /// # Errors
+    /// Returns [`ShellHostError`] if initial protocol setup or loop dispatch fails.
+    pub fn run_with_connection(self, connection: Connection) -> Result<(), ShellHostError> {
+        let client = WaylandShellClient::from_connection(connection)?;
+        self.run_with_client(client)
+    }
+
+    fn run_with_client(mut self, client: WaylandShellClient) -> Result<(), ShellHostError> {
+        let (connection, event_queue, wayland_state) = client.into_parts();
+        let mut event_loop: EventLoop<HostRuntime<WaylandShellState>> = EventLoop::try_new()?;
+        let loop_handle = event_loop.handle();
+
+        let action_rx = self
+            .action_rx
+            .take()
+            .unwrap_or_else(|| channel::channel().1);
+        let dispatcher = self.dispatcher();
+
+        let (snapshot_tx, snapshot_rx) = channel::channel::<Arc<ShellSnapshot>>();
+        self.hub.subscribe(move |snap| {
+            let _ = snapshot_tx.send(Arc::new(snap.clone()));
+        });
+        self.hub.start_background_watchers();
+
+        let initial_snapshot = Arc::new(self.hub.snapshot());
+        let initial_slices = initial_snapshot.slices;
+        let initial_outputs = wayland_state.outputs();
+
+        let mut runtime = HostRuntime {
+            hub: self.hub.clone(),
+            wayland: wayland_state,
+            dispatcher,
+            bar_factory: self.bar_factory.take(),
+            cutouts: self.cutouts,
+            bar_anchors: self.bar_anchors,
+            popups: PopupCoordinator::new(),
+            tooltips: TooltipManager::new(),
+            launcher_panel_id: self.launcher_panel_id,
+            outputs: initial_outputs.clone(),
+            panels: BTreeMap::new(),
+            latest_snapshot: initial_snapshot,
+            last_slices: initial_slices,
+            bar_hidden: false,
+            held_repeat: None,
+            should_quit: false,
+        };
+
+        // Mount registered global panels (e.g. StartMenu) and per-output status bars.
+        for driver in self.global_panels.drain(..) {
+            runtime.mount_panel(driver, None)?;
+        }
+        for output in initial_outputs.values() {
+            runtime.mount_bar_for_output(output);
+        }
+
+        // Process any events captured during the initial roundtrip (e.g. initial state_snapshot or
+        // theme_changed) before entering the steady-state loop.
+        runtime.process_wayland_events();
+        runtime.commit_pending_frames();
+        let _ = connection.flush();
+
+        let wayland_source = WaylandSource::new(connection.clone(), event_queue);
+        loop_handle
+            .insert_source(
+                wayland_source,
+                |_, queue, rt: &mut HostRuntime<WaylandShellState>| {
+                    let count = queue.dispatch_pending(&mut rt.wayland)?;
+                    rt.process_wayland_events();
+                    Ok(count)
+                },
+            )
+            .map_err(|err| err.error)?;
+
+        loop_handle
+            .insert_source(
+                action_rx,
+                |event, _, rt: &mut HostRuntime<WaylandShellState>| match event {
+                    ChannelEvent::Msg(action) => rt.handle_action(action),
+                    ChannelEvent::Closed => rt.should_quit = true,
+                },
+            )
+            .map_err(|err| err.error)?;
+
+        loop_handle
+            .insert_source(
+                snapshot_rx,
+                |event, _, rt: &mut HostRuntime<WaylandShellState>| {
+                    if let ChannelEvent::Msg(snapshot) = event {
+                        rt.apply_service_snapshot(snapshot);
+                    }
+                },
+            )
+            .map_err(|err| err.error)?;
+
+        sd_notify_ready("kylver-shell running");
+
+        let mut loop_result = Ok(());
+        while !runtime.should_quit {
+            let timeout = runtime.next_timeout(Instant::now());
+            if let Err(err) = event_loop.dispatch(timeout, &mut runtime) {
+                tracing::info!(error = %err, "Wayland/calloop dispatch ended; shutting down shell");
+                loop_result = Err(ShellHostError::EventLoop(err));
+                break;
+            }
+
+            let now = Instant::now();
+            runtime.tick_timers(now);
+            runtime.process_wayland_events();
+            runtime.commit_pending_frames();
+            let _ = reap_exited_children();
+            reap_host_children();
+
+            if let Err(err) = connection.flush() {
+                tracing::info!(error = %err, "Wayland connection closed; shutting down shell");
+                break;
+            }
+        }
+
+        sd_notify_stopping();
+        runtime.shutdown();
+        let _ = connection.flush();
+
+        if runtime.should_quit {
+            Ok(())
+        } else {
+            loop_result
+        }
+    }
+}
+
+struct HostRuntime<T: HostTransport> {
+    hub: ServiceHub,
+    wayland: T,
+    dispatcher: ShellDispatcher,
+    bar_factory: Option<BarDriverFactory>,
+    cutouts: DisplayCutouts,
+    bar_anchors: Arc<BarAnchorRegistry>,
+    popups: PopupCoordinator,
+    tooltips: TooltipManager,
+    launcher_panel_id: String,
+    outputs: BTreeMap<u32, OutputInfo>,
+    panels: BTreeMap<String, MountedPanel>,
+    latest_snapshot: Arc<ShellSnapshot>,
+    last_slices: SliceRevisions,
+    bar_hidden: bool,
+    held_repeat: Option<HeldRepeatKey>,
+    should_quit: bool,
+}
+
+impl<T: HostTransport> HostRuntime<T> {
+    fn clear_held_repeat_for_surface(&mut self, surface_key: &SurfaceKey) {
+        if self
+            .held_repeat
+            .as_ref()
+            .is_some_and(|held| &held.surface_key == surface_key)
+        {
+            self.held_repeat = None;
+        }
+    }
+
+    fn mount_bar_for_output(&mut self, output: &OutputInfo) {
+        let Some(factory) = &self.bar_factory else {
+            return;
+        };
+        let already_mounted = self.panels.values().any(|p| {
+            p.driver.spec().role == PanelRole::Bar
+                && p.output_global_name == Some(output.global_name)
+        });
+        let panel_id = format!("bar:{}", output.connector_name);
+        if already_mounted || self.panels.contains_key(&panel_id) {
+            return;
+        }
+        match factory(output, self.dispatcher.clone()) {
+            Ok(driver) => {
+                if let Err(err) = self.mount_panel(driver, Some(output.clone())) {
+                    tracing::warn!(
+                        panel_id = %panel_id,
+                        error = %err,
+                        "failed to mount status bar for output"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    output = %output.connector_name,
+                    error = %err,
+                    "bar factory failed to create panel driver"
+                );
+            }
+        }
+    }
+
+    fn mount_panel(
+        &mut self,
+        mut driver: Box<dyn PanelDriver>,
+        output: Option<OutputInfo>,
+    ) -> Result<(), ShellHostError> {
+        let spec = driver.spec().clone();
+        let panel_id = spec.panel_id.clone();
+        let output_gid = output.as_ref().map(|o| o.global_name);
+
+        let wayland_panel =
+            self.wayland
+                .create_panel(panel_id.clone(), output_gid, spec.role, spec.layer)?;
+
+        // Attach the initial double-buffered memfd ring before configuring geometry or visibility.
+        let _ = driver.take_ring_reattach();
+        wayland_panel.attach_ring(driver.ring_fd(), driver.ring_byte_size());
+
+        let output_size = output.as_ref().map_or(
+            (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+            OutputInfo::logical_size,
+        );
+        let scale = output.as_ref().map_or(1.0, |o| o.scale);
+
+        let floating = self.latest_snapshot.config.bar.floating;
+        let rect = self.compute_panel_rect(&*driver, output.as_ref(), output_size, floating);
+        driver.set_viewport((rect.width, rect.height), scale);
+
+        let initial_visible = if spec.role == PanelRole::Bar && self.bar_hidden {
+            false
+        } else {
+            driver.is_visible()
+        };
+        driver.set_visible(initial_visible);
+
+        let ctx = self.build_context(
+            &panel_id,
+            output.clone(),
+            (rect.width, rect.height),
+            scale,
+            initial_visible,
+        );
+        driver.on_context(&ctx);
+
+        let mut mounted = MountedPanel {
+            panel_id: panel_id.clone(),
+            output_global_name: output_gid,
+            output,
+            logical_size: (rect.width, rect.height),
+            scale,
+            last_geometry: None,
+            last_exclusive_zone: None,
+            last_keyboard_mode: None,
+            last_visible: None,
+            last_frame_time: Instant::now(),
+            in_flight_seq: None,
+            wayland: wayland_panel,
+            driver,
+        };
+        self.sync_panel_properties(&mut mounted, rect);
+        if let Some(old) = self.panels.insert(panel_id, mounted) {
+            let old_key = old.wayland.surface_key();
+            self.clear_held_repeat_for_surface(&old_key);
+            self.wayland.unregister_surface(&old_key);
+            drop(old.wayland);
+        }
+        Ok(())
+    }
+
+    fn compute_panel_rect(
+        &self,
+        driver: &dyn PanelDriver,
+        output: Option<&OutputInfo>,
+        output_size: (f32, f32),
+        floating: bool,
+    ) -> LogicalRect {
+        let mut rect = driver.desired_geometry(output_size, floating);
+        if let SurfacePlacement::Bar { edge, .. } = driver.spec().placement
+            && let Some(connector) = output.map(|o| o.connector_name.as_str())
+        {
+            if edge.is_horizontal() {
+                let old_h = rect.height;
+                let new_h = self.cutouts.effective_bar_size(connector, edge, old_h);
+                if new_h > old_h {
+                    rect.height = new_h;
+                    if edge == BarEdge::Bottom {
+                        rect.y = (rect.y - (new_h - old_h)).max(0.0);
+                    }
+                }
+            } else {
+                let old_w = rect.width;
+                let new_w = self.cutouts.effective_bar_size(connector, edge, old_w);
+                if new_w > old_w {
+                    rect.width = new_w;
+                    if edge == BarEdge::Right {
+                        rect.x = (rect.x - (new_w - old_w)).max(0.0);
+                    }
+                }
+            }
+        }
+        rect
+    }
+
+    fn sync_panel_properties(&self, panel: &mut MountedPanel, rect: LogicalRect) {
+        let geom = rect.to_protocol_geometry();
+        if panel.last_geometry != Some(geom) {
+            panel.wayland.set_geometry(geom.0, geom.1, geom.2, geom.3);
+            panel.last_geometry = Some(geom);
+        }
+
+        let floating = self.latest_snapshot.config.bar.floating;
+        let mut zone = panel.driver.desired_exclusive_zone(floating);
+        if let Some((edge, size)) = zone
+            && let Some(connector) = panel.output.as_ref().map(|o| o.connector_name.as_str())
+        {
+            let raised = self
+                .cutouts
+                .effective_bar_size(connector, edge, size as f32)
+                .ceil() as u32;
+            zone = Some((edge, raised));
+        }
+        if panel.last_exclusive_zone != zone {
+            panel.wayland.set_exclusive_zone(zone);
+            panel.last_exclusive_zone = zone;
+        }
+
+        let visible = panel.driver.is_visible();
+        let kb_mode = if visible {
+            panel.driver.keyboard_mode()
+        } else {
+            KeyboardMode::None
+        };
+        if panel.last_keyboard_mode != Some(kb_mode) {
+            panel.wayland.set_keyboard_interactivity(kb_mode);
+            panel.last_keyboard_mode = Some(kb_mode);
+        }
+
+        if panel.last_visible != Some(visible) {
+            panel.wayland.set_visible(visible);
+            panel.last_visible = Some(visible);
+        }
+    }
+
+    fn build_context(
+        &self,
+        panel_id: &str,
+        output: Option<OutputInfo>,
+        logical_size: (f32, f32),
+        scale: f32,
+        visible: bool,
+    ) -> SurfaceContext {
+        let mut ctx = SurfaceContext::new(
+            panel_id.to_owned(),
+            Arc::clone(&self.latest_snapshot),
+            output,
+            logical_size,
+            scale,
+            visible,
+        );
+        ctx.active_popout_owner = self.effective_active_popout_owner();
+        ctx
+    }
+
+    fn effective_active_popout_owner(&self) -> Option<String> {
+        self.popups
+            .active_popout_owner()
+            .map(str::to_owned)
+            .or_else(|| {
+                self.panels
+                    .get(&self.launcher_panel_id)
+                    .filter(|p| p.driver.is_visible())
+                    .map(|_| self.launcher_panel_id.clone())
+            })
+    }
+
+    fn apply_service_snapshot(&mut self, snapshot: Arc<ShellSnapshot>) {
+        let prev_slices = self.last_slices;
+        let config_changed = snapshot
+            .slices
+            .any_changed(&prev_slices, &[ServiceSlice::Config]);
+        self.last_slices = snapshot.slices;
+        self.latest_snapshot = Arc::clone(&snapshot);
+
+        let panel_ids: Vec<String> = self.panels.keys().cloned().collect();
+        let floating = self.latest_snapshot.config.bar.floating;
+        let popout_owner = self.effective_active_popout_owner();
+
+        for id in panel_ids {
+            let Some(panel) = self.panels.get(&id) else {
+                continue;
+            };
+            let interested = snapshot
+                .slices
+                .any_changed(&prev_slices, panel.driver.interested_slices());
+            if !interested && !config_changed {
+                continue;
+            }
+            let output_size = panel.output.as_ref().map_or(
+                (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+                OutputInfo::logical_size,
+            );
+            let rect = self.compute_panel_rect(
+                &*panel.driver,
+                panel.output.as_ref(),
+                output_size,
+                floating,
+            );
+            let ctx = SurfaceContext {
+                panel_id: id.clone(),
+                snapshot: Arc::clone(&self.latest_snapshot),
+                output: panel.output.clone(),
+                logical_size: (rect.width, rect.height),
+                scale: panel.scale,
+                visible: panel.driver.is_visible(),
+                active_popout_owner: popout_owner.clone(),
+            };
+            if let Some(panel) = self.panels.get_mut(&id) {
+                if config_changed {
+                    panel.logical_size = (rect.width, rect.height);
+                    panel.driver.set_viewport(panel.logical_size, panel.scale);
+                }
+                if interested {
+                    panel.driver.on_context(&ctx);
+                }
+            }
+            if config_changed && let Some(mut panel) = self.panels.remove(&id) {
+                self.sync_panel_properties(&mut panel, rect);
+                self.panels.insert(id, panel);
+            }
+        }
+    }
+
+    fn process_wayland_events(&mut self) {
+        let events = self.wayland.drain_events();
+        for event in events {
+            match event {
+                WaylandEvent::OutputChanged(change) => self.handle_output_change(change),
+                WaylandEvent::StateSnapshot(snapshot) => {
+                    self.hub.update_compositor_snapshot(snapshot);
+                }
+                WaylandEvent::ThemeChanged(toml_payload) => {
+                    if let Err(err) = self.hub.apply_theme_toml(&toml_payload) {
+                        tracing::warn!(error = %err, "failed to apply theme_changed payload");
+                    }
+                }
+                WaylandEvent::LauncherCommand { action, route } => {
+                    self.handle_launcher_command(&action, route.as_deref());
+                }
+                WaylandEvent::BarCommand { action } => {
+                    self.handle_bar_command(&action);
+                }
+                WaylandEvent::ShellCommand {
+                    seq,
+                    target,
+                    action,
+                    args_json,
+                } => {
+                    self.handle_shell_command(seq, &target, &action, &args_json);
+                }
+                WaylandEvent::GpuReset => {
+                    tracing::info!("received compositor gpu_reset; resyncing all panel atlases");
+                    for panel in self.panels.values_mut() {
+                        panel.in_flight_seq = None;
+                        panel.driver.on_gpu_reset();
+                    }
+                }
+                WaylandEvent::PanelConfigure {
+                    panel_id,
+                    width,
+                    height,
+                    scale_120,
+                    output_name,
+                } => {
+                    self.handle_panel_configure(&panel_id, width, height, scale_120, &output_name);
+                }
+                WaylandEvent::PanelFrameDone {
+                    panel_id,
+                    slot_idx,
+                    frame_seq,
+                } => {
+                    if let Some(panel) = self.panels.get_mut(&panel_id) {
+                        if panel.in_flight_seq == Some(frame_seq) {
+                            panel.in_flight_seq = None;
+                        }
+                        panel.driver.on_frame_done(slot_idx, frame_seq);
+                    }
+                }
+                WaylandEvent::PanelClosed { panel_id } => {
+                    if let Some(panel) = self.panels.remove(&panel_id) {
+                        let surface_key = panel.wayland.surface_key();
+                        self.clear_held_repeat_for_surface(&surface_key);
+                        self.wayland.unregister_surface(&surface_key);
+                        drop(panel.wayland);
+                    }
+                }
+                WaylandEvent::PointerMove { surface_id, x, y } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                    {
+                        panel.driver.on_pointer_move(x, y);
+                    }
+                }
+                WaylandEvent::PointerLeave { surface_id } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                    {
+                        panel.driver.on_pointer_leave();
+                    }
+                }
+                WaylandEvent::PointerButton {
+                    surface_id,
+                    x,
+                    y,
+                    button,
+                    pressed,
+                } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                    {
+                        panel.driver.on_pointer_button(x, y, button, pressed);
+                    }
+                }
+                WaylandEvent::PointerScroll {
+                    surface_id,
+                    x,
+                    y,
+                    dx,
+                    dy,
+                } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                    {
+                        panel.driver.on_pointer_scroll(x, y, dx, dy);
+                    }
+                }
+                WaylandEvent::KeyboardEnter { surface_id } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                    {
+                        panel.driver.on_keyboard_enter();
+                    }
+                }
+                WaylandEvent::KeyboardLeave { surface_id } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    self.clear_held_repeat_for_surface(&key);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                    {
+                        panel.driver.on_keyboard_leave();
+                    }
+                }
+                WaylandEvent::KeyboardKey {
+                    surface_id,
+                    raw_keycode,
+                    event,
+                    pressed,
+                    repeats,
+                } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    self.handle_keyboard_key(key, raw_keycode, event, pressed, repeats);
+                }
+                WaylandEvent::KeyboardModifiers {
+                    surface_id,
+                    mods,
+                    mod_state,
+                } => {
+                    if let Some(sid) = surface_id {
+                        let key = SurfaceKey::Wayland(sid);
+                        if let Some(panel_id) =
+                            self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                            && let Some(panel) = self.panels.get_mut(&panel_id)
+                        {
+                            panel.driver.on_modifiers(mods, mod_state);
+                        }
+                    }
+                }
+                WaylandEvent::KeyboardRepeatInfo(KeyRepeatInfo { rate_hz, .. }) => {
+                    if rate_hz <= 0 {
+                        self.held_repeat = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_keyboard_key(
+        &mut self,
+        surface_key: SurfaceKey,
+        raw_keycode: u32,
+        event: KeyEvent,
+        pressed: bool,
+        repeats: bool,
+    ) {
+        if pressed {
+            let repeat_info = self.wayland.repeat_info();
+            if repeats && repeat_info.rate_hz > 0 {
+                let delay = Duration::from_millis(repeat_info.delay_ms.max(1) as u64);
+                self.held_repeat = Some(HeldRepeatKey {
+                    surface_key: surface_key.clone(),
+                    raw_keycode,
+                    event: event.clone(),
+                    next_fire: Instant::now() + delay,
+                });
+            } else {
+                self.held_repeat = None;
+            }
+        } else if self
+            .held_repeat
+            .as_ref()
+            .is_some_and(|held| held.raw_keycode == raw_keycode)
+        {
+            self.held_repeat = None;
+        }
+
+        if let Some(panel_id) = self
+            .wayland
+            .panel_id_for_surface(&surface_key)
+            .map(str::to_owned)
+            && let Some(panel) = self.panels.get_mut(&panel_id)
+        {
+            let _ = panel.driver.on_key(event, pressed, false, &self.dispatcher);
+        }
+    }
+
+    fn handle_output_change(&mut self, change: OutputChangeEvent) {
+        match change {
+            OutputChangeEvent::Added(info) => {
+                self.outputs.insert(info.global_name, info.clone());
+                self.mount_bar_for_output(&info);
+            }
+            OutputChangeEvent::Updated(info) => {
+                let gid = info.global_name;
+                self.outputs.insert(gid, info.clone());
+                let affected: Vec<String> = self
+                    .panels
+                    .iter()
+                    .filter(|(_, p)| p.output_global_name == Some(gid))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let floating = self.latest_snapshot.config.bar.floating;
+                for id in affected {
+                    if let Some(mut panel) = self.panels.remove(&id) {
+                        panel.output = Some(info.clone());
+                        panel.scale = info.scale;
+                        let rect = self.compute_panel_rect(
+                            &*panel.driver,
+                            panel.output.as_ref(),
+                            info.logical_size(),
+                            floating,
+                        );
+                        panel.logical_size = (rect.width, rect.height);
+                        panel.driver.set_viewport(panel.logical_size, panel.scale);
+                        let ctx = self.build_context(
+                            &id,
+                            panel.output.clone(),
+                            panel.logical_size,
+                            panel.scale,
+                            panel.driver.is_visible(),
+                        );
+                        panel.driver.on_context(&ctx);
+                        self.sync_panel_properties(&mut panel, rect);
+                        self.panels.insert(id, panel);
+                    }
+                }
+            }
+            OutputChangeEvent::Removed {
+                global_name,
+                connector_name,
+            } => {
+                self.outputs.remove(&global_name);
+                self.bar_anchors.clear_monitor(&connector_name);
+                self.bar_anchors.clear_monitor_global_id(global_name);
+                let _ = self.popups.dismiss_for_monitor(global_name);
+                self.popups.clear_bar_targets_for_monitor(Some(global_name));
+
+                let doomed: Vec<String> = self
+                    .panels
+                    .iter()
+                    .filter(|(_, p)| p.output_global_name == Some(global_name))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in doomed {
+                    if let Some(panel) = self.panels.remove(&id) {
+                        let surface_key = panel.wayland.surface_key();
+                        self.clear_held_repeat_for_surface(&surface_key);
+                        self.wayland.unregister_surface(&surface_key);
+                        drop(panel.wayland);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_panel_configure(
+        &mut self,
+        panel_id: &str,
+        width: u32,
+        height: u32,
+        scale_120: u32,
+        output_name: &str,
+    ) {
+        let Some(mut panel) = self.panels.remove(panel_id) else {
+            return;
+        };
+        let scale = if scale_120 > 0 {
+            (scale_120 as f32) / 120.0
+        } else {
+            panel.scale
+        };
+        let out_w = if width > 0 {
+            width as f32
+        } else {
+            DEFAULT_OUTPUT_WIDTH
+        };
+        let out_h = if height > 0 {
+            height as f32
+        } else {
+            DEFAULT_OUTPUT_HEIGHT
+        };
+
+        let existing_gid = panel.output_global_name.unwrap_or(0);
+        let refresh_mhz = panel.output.as_ref().map_or(0, |o| o.refresh_mhz);
+        let updated_output = OutputInfo::new(
+            existing_gid,
+            if output_name.is_empty() {
+                panel
+                    .output
+                    .as_ref()
+                    .map_or_else(String::new, |o| o.connector_name.clone())
+            } else {
+                output_name.to_owned()
+            },
+            out_w,
+            out_h,
+            scale,
+            refresh_mhz,
+        );
+        panel.output = Some(updated_output);
+        panel.scale = scale;
+
+        let floating = self.latest_snapshot.config.bar.floating;
+        let rect = self.compute_panel_rect(
+            &*panel.driver,
+            panel.output.as_ref(),
+            (out_w, out_h),
+            floating,
+        );
+        panel.logical_size = (rect.width, rect.height);
+        panel.driver.set_viewport(panel.logical_size, panel.scale);
+        let ctx = self.build_context(
+            panel_id,
+            panel.output.clone(),
+            panel.logical_size,
+            panel.scale,
+            panel.driver.is_visible(),
+        );
+        panel.driver.on_context(&ctx);
+        self.sync_panel_properties(&mut panel, rect);
+        self.panels.insert(panel_id.to_owned(), panel);
+    }
+
+    fn handle_action(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::SwitchWorkspace(id) => self.wayland.switch_workspace(id),
+            ShellAction::CycleLayout => self.wayland.cycle_layout(),
+            ShellAction::SetLayout(layout_id) => self.wayland.set_layout(&layout_id),
+            ShellAction::FocusWindow(id) => self.wayland.focus_window(id),
+            ShellAction::CloseWindow(id) => self.wayland.close_window(id),
+            ShellAction::ToggleFloat(id) => self.wayland.toggle_float(id),
+            ShellAction::ReloadTheme => {
+                let _ = self.hub.reload_theme();
+                self.wayland.reload_theme();
+            }
+            ShellAction::ShowPanel(id) => self.set_panel_visibility(&id, true),
+            ShellAction::HidePanel(id) => self.set_panel_visibility(&id, false),
+            ShellAction::TogglePanel(id) => {
+                let currently_visible = self
+                    .panels
+                    .get(&id)
+                    .is_some_and(|panel| panel.driver.is_visible());
+                self.set_panel_visibility(&id, !currently_visible);
+            }
+            ShellAction::ToggleLauncher(route) => {
+                self.handle_launcher_command("toggle", route.as_deref());
+            }
+            ShellAction::ShowLauncher(route) => {
+                self.handle_launcher_command("show", route.as_deref());
+            }
+            ShellAction::HideLauncher => {
+                self.handle_launcher_command("close", None);
+            }
+            ShellAction::SetPanelVisibility { id, visible } => {
+                self.set_panel_visibility(&id, visible);
+            }
+            ShellAction::SetKeyboardMode { id, mode } => {
+                if let Some(panel) = self.panels.get_mut(&id) {
+                    panel.wayland.set_keyboard_interactivity(mode);
+                    panel.last_keyboard_mode = Some(mode);
+                }
+            }
+            ShellAction::LaunchApp {
+                program,
+                args,
+                terminal,
+            } => {
+                self.hub.spawn_blocking(move || {
+                    if let Err(err) = spawn_detached_app(&program, &args, terminal) {
+                        tracing::warn!(program = %program, error = %err, "failed to launch app");
+                    }
+                });
+            }
+            ShellAction::OpenFile(path) => {
+                self.hub.spawn_blocking(move || {
+                    let path_buf = PathBuf::from(&path);
+                    if let Err(err) = open_recent_file(&path_buf, None) {
+                        tracing::warn!(path = %path, error = %err, "failed to open file");
+                    }
+                });
+            }
+            ShellAction::PinItem(id) => {
+                if let Err(err) = self.hub.pin_item(&id) {
+                    tracing::warn!(item_id = %id, error = %err, "failed to pin launcher item");
+                }
+            }
+            ShellAction::UnpinItem(id) => {
+                if let Err(err) = self.hub.unpin_item(&id) {
+                    tracing::warn!(item_id = %id, error = %err, "failed to unpin launcher item");
+                }
+            }
+            ShellAction::ApplyThemePreset(preset) => {
+                if let Err(err) = self.hub.apply_theme_preset(&preset) {
+                    tracing::warn!(preset = %preset, error = %err, "failed to apply theme preset");
+                }
+            }
+            ShellAction::Quit => {
+                self.should_quit = true;
+            }
+        }
+    }
+
+    fn set_panel_visibility(&mut self, panel_id: &str, visible: bool) {
+        let Some(mut panel) = self.panels.remove(panel_id) else {
+            return;
+        };
+        let was_visible = panel.driver.is_visible();
+        if was_visible != visible {
+            // Clear any in-flight frame wait across visibility transitions so hiding while a frame
+            // is pending cannot deadlock subsequent commits when re-shown.
+            panel.in_flight_seq = None;
+        }
+        if !visible {
+            let surface_key = panel.wayland.surface_key();
+            self.clear_held_repeat_for_surface(&surface_key);
+        }
+        panel.driver.set_visible(visible);
+        let output_size = panel.output.as_ref().map_or(
+            (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+            OutputInfo::logical_size,
+        );
+        let floating = self.latest_snapshot.config.bar.floating;
+        let rect =
+            self.compute_panel_rect(&*panel.driver, panel.output.as_ref(), output_size, floating);
+        let ctx = self.build_context(
+            panel_id,
+            panel.output.clone(),
+            panel.logical_size,
+            panel.scale,
+            visible,
+        );
+        panel.driver.on_context(&ctx);
+        self.sync_panel_properties(&mut panel, rect);
+        self.panels.insert(panel_id.to_owned(), panel);
+        self.refresh_bar_popout_owners();
+    }
+
+    fn refresh_bar_popout_owners(&mut self) {
+        let owner = self.effective_active_popout_owner();
+        let bar_ids: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, p)| p.driver.spec().role == PanelRole::Bar)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in bar_ids {
+            if let Some(panel) = self.panels.get_mut(&id) {
+                let mut ctx = SurfaceContext::new(
+                    id.clone(),
+                    Arc::clone(&self.latest_snapshot),
+                    panel.output.clone(),
+                    panel.logical_size,
+                    panel.scale,
+                    panel.driver.is_visible(),
+                );
+                ctx.active_popout_owner = owner.clone();
+                panel.driver.on_context(&ctx);
+            }
+        }
+    }
+
+    fn handle_launcher_command(&mut self, action: &str, route: Option<&str>) {
+        let id = self.launcher_panel_id.clone();
+        match action {
+            "toggle" => {
+                let was_visible = self.panels.get(&id).is_some_and(|p| p.driver.is_visible());
+                if was_visible {
+                    self.set_panel_visibility(&id, false);
+                    if let Some(panel) = self.panels.get_mut(&id) {
+                        let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                    }
+                } else {
+                    let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
+                    if let Some(panel) = self.panels.get_mut(&id) {
+                        let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                    }
+                    self.set_panel_visibility(&id, true);
+                }
+            }
+            "show" => {
+                let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
+                if let Some(panel) = self.panels.get_mut(&id) {
+                    let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                }
+                self.set_panel_visibility(&id, true);
+            }
+            "close" | "hide" => {
+                self.set_panel_visibility(&id, false);
+                if let Some(panel) = self.panels.get_mut(&id) {
+                    let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                }
+            }
+            "refresh" => {
+                self.hub.refresh_launcher();
+                if let Some(panel) = self.panels.get_mut(&id) {
+                    let _ = panel.driver.on_command("refresh", &[], &self.dispatcher);
+                }
+            }
+            "pin" => {
+                if let Some(item_id) = route
+                    && let Err(err) = self.hub.pin_item(item_id)
+                {
+                    tracing::warn!(item_id, error = %err, "failed to pin item from launcher_command");
+                }
+            }
+            "unpin" => {
+                if let Some(item_id) = route
+                    && let Err(err) = self.hub.unpin_item(item_id)
+                {
+                    tracing::warn!(item_id, error = %err, "failed to unpin item from launcher_command");
+                }
+            }
+            other => {
+                let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
+                if let Some(panel) = self.panels.get_mut(&id) {
+                    let _ = panel.driver.on_command(other, &args, &self.dispatcher);
+                }
+            }
+        }
+    }
+
+    fn handle_bar_command(&mut self, action: &str) {
+        let next_hidden = match action {
+            "show" => false,
+            "hide" => true,
+            "toggle" => !self.bar_hidden,
+            other => {
+                tracing::warn!(action = other, "ignoring unknown bar_command action");
+                return;
+            }
+        };
+        self.bar_hidden = next_hidden;
+        let bar_ids: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, p)| p.driver.spec().role == PanelRole::Bar)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in bar_ids {
+            self.set_panel_visibility(&id, !next_hidden);
+        }
+    }
+
+    fn handle_shell_command(&mut self, seq: u32, target: &str, action: &str, args_json: &str) {
+        let args = parse_command_args(args_json);
+        let result: Result<serde_json::Value, String> = match target {
+            "shell" => self.handle_builtin_shell_command(action, &args),
+            "bar" => {
+                self.handle_bar_command(action);
+                Ok(serde_json::json!({ "bar_hidden": self.bar_hidden }))
+            }
+            t if t == self.launcher_panel_id => {
+                self.handle_launcher_command(action, args.first().map(String::as_str));
+                let visible = self
+                    .panels
+                    .get(&self.launcher_panel_id)
+                    .is_some_and(|p| p.driver.is_visible());
+                Ok(serde_json::json!({ "panel_id": self.launcher_panel_id, "visible": visible }))
+            }
+            panel_id => match self.panels.get_mut(panel_id) {
+                Some(panel) => panel.driver.on_command(action, &args, &self.dispatcher),
+                None => Err(format!("unknown shell panel `{panel_id}`")),
+            },
+        };
+
+        match result {
+            Ok(val) => {
+                let payload = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                self.wayland.shell_reply(seq, true, &payload);
+            }
+            Err(err_msg) => {
+                let payload = serde_json::json!({ "error": err_msg }).to_string();
+                self.wayland.shell_reply(seq, false, &payload);
+            }
+        }
+    }
+
+    fn handle_builtin_shell_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> Result<serde_json::Value, String> {
+        match action {
+            "list" => {
+                let summaries: Vec<PanelSummary> = self
+                    .panels
+                    .values()
+                    .map(|panel| {
+                        let spec = panel.driver.spec();
+                        PanelSummary {
+                            panel_id: panel.panel_id.clone(),
+                            role: spec.role.as_str().to_owned(),
+                            layer: spec.layer.as_str().to_owned(),
+                            output_name: panel.output.as_ref().map(|o| o.connector_name.clone()),
+                            visible: panel.driver.is_visible(),
+                            width: panel.logical_size.0.round().max(0.0) as u32,
+                            height: panel.logical_size.1.round().max(0.0) as u32,
+                        }
+                    })
+                    .collect();
+                serde_json::to_value(summaries).map_err(|err| err.to_string())
+            }
+            "show" => {
+                let id = args
+                    .first()
+                    .ok_or_else(|| "missing panel_id argument for `show`".to_owned())?;
+                if !self.panels.contains_key(id) {
+                    return Err(format!("unknown shell panel `{id}`"));
+                }
+                self.set_panel_visibility(id, true);
+                Ok(serde_json::json!({ "panel_id": id, "visible": true }))
+            }
+            "hide" => {
+                let id = args
+                    .first()
+                    .ok_or_else(|| "missing panel_id argument for `hide`".to_owned())?;
+                if !self.panels.contains_key(id) {
+                    return Err(format!("unknown shell panel `{id}`"));
+                }
+                self.set_panel_visibility(id, false);
+                Ok(serde_json::json!({ "panel_id": id, "visible": false }))
+            }
+            "toggle" => {
+                let id = args
+                    .first()
+                    .ok_or_else(|| "missing panel_id argument for `toggle`".to_owned())?;
+                let current = self
+                    .panels
+                    .get(id)
+                    .ok_or_else(|| format!("unknown shell panel `{id}`"))?
+                    .driver
+                    .is_visible();
+                self.set_panel_visibility(id, !current);
+                Ok(serde_json::json!({ "panel_id": id, "visible": !current }))
+            }
+            "reload" => {
+                let _ = self.hub.reload_config();
+                let _ = self.hub.reload_theme();
+                self.hub.refresh_launcher();
+                Ok(serde_json::json!({ "reloaded": true }))
+            }
+            other => Err(format!("unknown shell command `{other}`")),
+        }
+    }
+
+    fn next_timeout(&self, now: Instant) -> Option<Duration> {
+        let mut earliest: Option<Instant> = None;
+        if let Some(held) = &self.held_repeat {
+            earliest = Some(held.next_fire);
+        }
+        if let Some(tt_deadline) = self.tooltips.next_deadline() {
+            earliest = Some(earliest.map_or(tt_deadline, |prev| prev.min(tt_deadline)));
+        }
+        earliest.map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    fn tick_timers(&mut self, now: Instant) {
+        if let Some(held) = &mut self.held_repeat
+            && now >= held.next_fire
+        {
+            let repeat_info = self.wayland.repeat_info();
+            if repeat_info.rate_hz > 0 {
+                let surface_key = held.surface_key.clone();
+                let ev = held.event.clone();
+                let target_panel_id = self
+                    .wayland
+                    .panel_id_for_surface(&surface_key)
+                    .map(str::to_owned);
+                let target_alive = target_panel_id
+                    .as_deref()
+                    .and_then(|id| self.panels.get(id))
+                    .is_some_and(|panel| panel.driver.is_visible());
+
+                if target_alive && let Some(panel_id) = target_panel_id {
+                    let interval = Duration::from_secs_f64(1.0 / (repeat_info.rate_hz as f64));
+                    held.next_fire = now + interval;
+                    if let Some(panel) = self.panels.get_mut(&panel_id) {
+                        let _ = panel.driver.on_key(ev, true, true, &self.dispatcher);
+                    }
+                } else {
+                    self.held_repeat = None;
+                }
+            } else {
+                self.held_repeat = None;
+            }
+        }
+
+        if let Some(tt_deadline) = self.tooltips.next_deadline()
+            && now >= tt_deadline
+        {
+            if self.tooltips.is_visible() {
+                let _ = self.tooltips.watchdog_tick(now, true);
+            } else {
+                let _ = self.tooltips.tick(now);
+            }
+        }
+    }
+
+    fn commit_pending_frames(&mut self) {
+        let now = Instant::now();
+        for panel in self.panels.values_mut() {
+            if !panel.driver.is_visible()
+                || panel.in_flight_seq.is_some()
+                || !panel.driver.needs_frame()
+            {
+                continue;
+            }
+            let dt = now
+                .saturating_duration_since(panel.last_frame_time)
+                .as_secs_f64()
+                .clamp(0.0, 0.05);
+            panel.last_frame_time = now;
+
+            match panel.driver.step_frame(dt, &self.dispatcher) {
+                Ok(Some(meta)) => {
+                    if panel.driver.take_ring_reattach() {
+                        panel
+                            .wayland
+                            .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
+                    }
+                    panel.wayland.commit_frame(&meta);
+                    panel.in_flight_seq = Some(meta.frame_seq);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        panel_id = %panel.panel_id,
+                        error = %err,
+                        "failed to step panel frame"
+                    );
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.held_repeat = None;
+        self.hub.stop();
+        let panels: Vec<MountedPanel> = std::mem::take(&mut self.panels).into_values().collect();
+        for panel in panels {
+            let key = panel.wayland.surface_key();
+            self.wayland.unregister_surface(&key);
+            drop(panel.wayland);
+        }
+    }
+}
+
+fn parse_command_args(args_json: &str) -> Vec<String> {
+    let trimmed = args_json.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .collect(),
+        Ok(serde_json::Value::String(s)) => vec![s],
+        Ok(serde_json::Value::Null) => Vec::new(),
+        Ok(other) => vec![other.to_string()],
+        Err(_) => vec![trimmed.to_owned()],
+    }
+}
+
+static HOST_SPAWNED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+fn reap_host_children() {
+    let mut guard = HOST_SPAWNED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+fn spawn_detached_app(program: &str, args: &[String], terminal: bool) -> Result<(), String> {
+    if program.trim().is_empty() {
+        return Err("empty program name".to_owned());
+    }
+    let mut cmd = if terminal {
+        let (term_bin, term_args) = detect_terminal_command()
+            .ok_or_else(|| "no terminal emulator found in $TERMINAL or $PATH".to_owned())?;
+        let mut c = Command::new(term_bin);
+        c.args(term_args).arg(program).args(args);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+    let mut guard = HOST_SPAWNED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain_mut(|existing| matches!(existing.try_wait(), Ok(None)));
+    guard.push(child);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+
+    use rune::{Color, Cx, El, Key, el, text};
+
+    use super::*;
+    use crate::cutout::NotchSpec;
+    use crate::overlay_host::{
+        BarSection, BarWidgetAnchor, TOOLTIP_INITIAL_DELAY, TOOLTIP_WARM_WINDOW,
+        TOOLTIP_WATCHDOG_INTERVAL, TooltipRequest,
+    };
+    use crate::panel_runtime::RunePanelComponent;
+    use crate::surface::SurfaceSpec;
+
+    #[derive(Default)]
+    struct MockRecords {
+        created_panels: Vec<String>,
+        destroyed_panels: Vec<String>,
+        commits: Vec<(String, FrameCommitMeta)>,
+        geometries: Vec<(String, (i32, i32, u32, u32))>,
+        visibilities: Vec<(String, bool)>,
+        shell_replies: Vec<(u32, bool, String)>,
+    }
+
+    struct MockPanelHandle {
+        panel_id: String,
+        surface_key: SurfaceKey,
+        records: Arc<Mutex<MockRecords>>,
+    }
+
+    impl PanelTransport for MockPanelHandle {
+        fn surface_key(&self) -> SurfaceKey {
+            self.surface_key.clone()
+        }
+
+        fn attach_ring(&self, _memfd: BorrowedFd<'_>, _byte_size: u32) {}
+
+        fn set_geometry(&self, x: i32, y: i32, width: u32, height: u32) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .geometries
+                .push((self.panel_id.clone(), (x, y, width, height)));
+        }
+
+        fn set_exclusive_zone(&self, _zone: Option<(BarEdge, u32)>) {}
+
+        fn set_keyboard_interactivity(&self, _mode: KeyboardMode) {}
+
+        fn set_visible(&self, visible: bool) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .visibilities
+                .push((self.panel_id.clone(), visible));
+        }
+
+        fn commit_frame(&self, meta: &FrameCommitMeta) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .commits
+                .push((self.panel_id.clone(), *meta));
+        }
+    }
+
+    impl Drop for MockPanelHandle {
+        fn drop(&mut self) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .destroyed_panels
+                .push(self.panel_id.clone());
+        }
+    }
+
+    struct MockHostTransport {
+        next_surface_id: u64,
+        events: VecDeque<WaylandEvent>,
+        surface_to_panel: HashMap<SurfaceKey, String>,
+        repeat_info: KeyRepeatInfo,
+        records: Arc<Mutex<MockRecords>>,
+    }
+
+    impl MockHostTransport {
+        fn new() -> (Self, Arc<Mutex<MockRecords>>) {
+            let records = Arc::new(Mutex::new(MockRecords::default()));
+            (
+                Self {
+                    next_surface_id: 1,
+                    events: VecDeque::new(),
+                    surface_to_panel: HashMap::new(),
+                    repeat_info: KeyRepeatInfo {
+                        rate_hz: 20,
+                        delay_ms: 50,
+                    },
+                    records: Arc::clone(&records),
+                },
+                records,
+            )
+        }
+
+        fn push_event(&mut self, event: WaylandEvent) {
+            self.events.push_back(event);
+        }
+    }
+
+    impl HostTransport for MockHostTransport {
+        fn drain_events(&mut self) -> Vec<WaylandEvent> {
+            self.events.drain(..).collect()
+        }
+
+        fn panel_id_for_surface(&self, surface_key: &SurfaceKey) -> Option<&str> {
+            self.surface_to_panel.get(surface_key).map(String::as_str)
+        }
+
+        fn unregister_surface(&mut self, surface_key: &SurfaceKey) {
+            self.surface_to_panel.remove(surface_key);
+        }
+
+        fn repeat_info(&self) -> KeyRepeatInfo {
+            self.repeat_info
+        }
+
+        fn create_panel(
+            &mut self,
+            panel_id: String,
+            _output_global_name: Option<u32>,
+            _role: PanelRole,
+            _layer: SurfaceLayer,
+        ) -> Result<Box<dyn PanelTransport>, WaylandClientError> {
+            let key = SurfaceKey::Mock(self.next_surface_id);
+            self.next_surface_id += 1;
+            self.surface_to_panel.insert(key.clone(), panel_id.clone());
+            self.records
+                .lock()
+                .expect("records lock")
+                .created_panels
+                .push(panel_id.clone());
+            Ok(Box::new(MockPanelHandle {
+                panel_id,
+                surface_key: key,
+                records: Arc::clone(&self.records),
+            }))
+        }
+
+        fn switch_workspace(&self, _workspace_id: u32) {}
+        fn cycle_layout(&self) {}
+        fn set_layout(&self, _layout_id: &str) {}
+        fn focus_window(&self, _window_id: u64) {}
+        fn close_window(&self, _window_id: u64) {}
+        fn toggle_float(&self, _window_id: u64) {}
+        fn reload_theme(&self) {}
+
+        fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .shell_replies
+                .push((seq, ok, json_payload.to_owned()));
+        }
+    }
+
+    #[derive(Default)]
+    struct MockPanelState {
+        label: String,
+        commands: Vec<String>,
+        key_hits: usize,
+    }
+
+    fn mock_panel_view(state: &MockPanelState, _cx: &mut Cx<MockPanelState>) -> El {
+        el().w_full()
+            .h_full()
+            .child(text(&state.label).color(Color::WHITE))
+    }
+
+    fn build_mock_panel(spec: SurfaceSpec, label: &str) -> Box<dyn PanelDriver> {
+        let panel = RunePanelComponent::new(
+            spec,
+            MockPanelState {
+                label: label.to_owned(),
+                commands: Vec::new(),
+                key_hits: 0,
+            },
+            mock_panel_view,
+        )
+        .expect("build mock rune panel")
+        .with_on_key(|s, _ev, _tx| {
+            s.key_hits += 1;
+            true
+        })
+        .with_on_command(|s, action, args, _disp| {
+            s.commands.push(format!("{action}:{args:?}"));
+            s.label = format!("cmd:{action}");
+            Ok(serde_json::json!({ "handled": action, "args": args }))
+        });
+        Box::new(panel)
+    }
+
+    fn new_test_host(
+        cutouts: DisplayCutouts,
+    ) -> (HostRuntime<MockHostTransport>, Arc<Mutex<MockRecords>>) {
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let slices = snap.slices;
+        let (transport, records) = MockHostTransport::new();
+        let runtime = HostRuntime {
+            hub,
+            wayland: transport,
+            dispatcher: ShellDispatcher::noop(),
+            bar_factory: Some(Box::new(|out, _disp| {
+                let spec =
+                    SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
+                Ok(build_mock_panel(spec, &out.connector_name))
+            })),
+            cutouts,
+            bar_anchors: Arc::new(BarAnchorRegistry::new()),
+            popups: PopupCoordinator::new(),
+            tooltips: TooltipManager::new(),
+            launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
+            outputs: BTreeMap::new(),
+            panels: BTreeMap::new(),
+            latest_snapshot: snap,
+            last_slices: slices,
+            bar_hidden: false,
+            held_repeat: None,
+            should_quit: false,
+        };
+        (runtime, records)
+    }
+
+    #[test]
+    fn parses_shell_command_args_variants() {
+        assert!(parse_command_args("").is_empty());
+        assert!(parse_command_args("null").is_empty());
+        assert_eq!(parse_command_args(r#"["a", "b"]"#), vec!["a", "b"]);
+        assert_eq!(parse_command_args(r#""apps""#), vec!["apps"]);
+        assert_eq!(parse_command_args("raw-arg"), vec!["raw-arg"]);
+    }
+
+    #[test]
+    fn shell_host_builder_wires_dispatcher_and_anchors_without_wayland() {
+        let hub = ServiceHub::offline();
+        let host = ShellHost::new(hub)
+            .with_cutouts(DisplayCutouts::empty())
+            .with_launcher_panel_id("launcher");
+        assert!(host.bar_anchors().is_empty());
+        let dispatcher = host.dispatcher();
+        dispatcher.dispatch(ShellAction::CycleLayout);
+        dispatcher.dispatch(ShellAction::Quit);
+        let rx = host.action_rx.expect("action channel present");
+        assert_eq!(rx.try_recv().expect("action 1"), ShellAction::CycleLayout);
+        assert_eq!(rx.try_recv().expect("action 2"), ShellAction::Quit);
+    }
+
+    #[test]
+    fn host_runtime_handles_shell_command_gpu_reset_and_frame_done_hide_show_without_deadlock() {
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+        let mut launcher_spec = SurfaceSpec::launcher("launcher");
+        launcher_spec.initially_visible = true;
+        host.mount_panel(build_mock_panel(launcher_spec, "Launcher Initial"), None)
+            .expect("mount launcher");
+
+        // 1. Initial frame commit sets in_flight_seq = Some(1).
+        host.commit_pending_frames();
+        assert_eq!(records.lock().expect("lock").commits.len(), 1);
+        let first_seq = records.lock().expect("lock").commits[0].1.frame_seq;
+        assert_eq!(first_seq, 1);
+
+        // Stale frame_done for an unrelated seq must NOT unblock commits.
+        host.wayland.push_event(WaylandEvent::PanelFrameDone {
+            panel_id: "launcher".to_owned(),
+            slot_idx: 0,
+            frame_seq: 999,
+        });
+        host.process_wayland_events();
+        assert_eq!(host.panels["launcher"].in_flight_seq, Some(1));
+
+        // Matching frame_done clears in_flight_seq cleanly.
+        host.wayland.push_event(WaylandEvent::PanelFrameDone {
+            panel_id: "launcher".to_owned(),
+            slot_idx: 0,
+            frame_seq: 1,
+        });
+        host.process_wayland_events();
+        assert_eq!(host.panels["launcher"].in_flight_seq, None);
+
+        // 2. shell_command -> shell_reply for list, panel command, and unknown panel.
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 10,
+            target: "shell".to_owned(),
+            action: "list".to_owned(),
+            args_json: String::new(),
+        });
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 11,
+            target: "launcher".to_owned(),
+            action: "show".to_owned(),
+            args_json: r#"["apps"]"#.to_owned(),
+        });
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 12,
+            target: "missing-panel".to_owned(),
+            action: "ping".to_owned(),
+            args_json: String::new(),
+        });
+        host.process_wayland_events();
+
+        let replies = records.lock().expect("lock").shell_replies.clone();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0].0, 10);
+        assert!(replies[0].1);
+        assert!(replies[0].2.contains("\"launcher\""));
+        assert_eq!(replies[1].0, 11);
+        assert!(replies[1].1);
+        assert_eq!(replies[2].0, 12);
+        assert!(!replies[2].1);
+
+        // 3. Commit frame 2 (leaves in_flight_seq = Some(2)), then hide + show WITHOUT frame_done:
+        // must clear in_flight_seq so frame 3 commits immediately without deadlock!
+        host.commit_pending_frames();
+        assert_eq!(records.lock().expect("lock").commits.len(), 2);
+        assert!(host.panels["launcher"].in_flight_seq.is_some());
+
+        host.set_panel_visibility("launcher", false);
+        assert_eq!(host.panels["launcher"].in_flight_seq, None);
+        host.set_panel_visibility("launcher", true);
+        host.commit_pending_frames();
+        assert_eq!(
+            records.lock().expect("lock").commits.len(),
+            3,
+            "re-showing a panel hidden while a frame was in flight must not deadlock"
+        );
+
+        // 4. gpu_reset clears in_flight_seq and forces a full 0..max_seen_row atlas resync.
+        host.wayland.push_event(WaylandEvent::GpuReset);
+        host.process_wayland_events();
+        assert_eq!(host.panels["launcher"].in_flight_seq, None);
+        host.commit_pending_frames();
+        let commits = records.lock().expect("lock").commits.clone();
+        assert_eq!(commits.len(), 4);
+        assert_eq!(commits[3].1.atlas_dirty_y_start, 0);
+        assert!(
+            commits[3].1.atlas_dirty_y_end > 0,
+            "gpu_reset must upload full R8 atlas rows 0..max_seen_row"
+        );
+    }
+
+    #[test]
+    fn host_runtime_output_lifecycle_deduplicates_bars_and_clears_repeat_on_remove_or_hide() {
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+        let dp1 = OutputInfo::new(7, "DP-1", 1920.0, 1080.0, 1.0, 120_000);
+
+        // Duplicate Added events for the same output global must only mount one bar.
+        host.wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Added(
+                dp1.clone(),
+            )));
+        host.wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Added(
+                dp1.clone(),
+            )));
+        host.process_wayland_events();
+        assert_eq!(host.panels.len(), 1);
+        assert_eq!(records.lock().expect("lock").created_panels.len(), 1);
+
+        // Record an anchor on DP-1 and start a held key repeat on its bar surface.
+        host.bar_anchors.record(BarWidgetAnchor {
+            owner_id: "clock".to_owned(),
+            monitor_name: "DP-1".to_owned(),
+            monitor_global_id: Some(7),
+            section: BarSection::Center,
+            order: 0,
+            rect: LogicalRect {
+                x: 900.0,
+                y: 0.0,
+                width: 80.0,
+                height: 30.0,
+            },
+            has_panel: false,
+        });
+        let surface_key = host.panels["bar:DP-1"].wayland.surface_key();
+        host.handle_keyboard_key(
+            surface_key.clone(),
+            30,
+            KeyEvent::from(Key::Text("a".to_owned())),
+            true,
+            true,
+        );
+        assert!(host.held_repeat.is_some());
+
+        // Hiding the panel clears its held repeat timer immediately.
+        host.set_panel_visibility("bar:DP-1", false);
+        assert!(host.held_repeat.is_none());
+
+        // Re-show and update output resolution -> bar geometry updates cleanly.
+        host.set_panel_visibility("bar:DP-1", true);
+        let dp1_4k = OutputInfo::new(7, "DP-1", 2560.0, 1440.0, 1.5, 144_000);
+        host.wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Updated(
+                dp1_4k,
+            )));
+        host.process_wayland_events();
+        assert_eq!(host.panels["bar:DP-1"].logical_size, (2560.0, 30.0));
+
+        // Re-arm held repeat, then unplug DP-1 -> panel destroyed, anchors cleared, repeat cleared.
+        host.handle_keyboard_key(
+            surface_key,
+            30,
+            KeyEvent::from(Key::Text("a".to_owned())),
+            true,
+            true,
+        );
+        assert!(host.held_repeat.is_some());
+        host.wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Removed {
+                global_name: 7,
+                connector_name: "DP-1".to_owned(),
+            }));
+        host.process_wayland_events();
+        assert!(host.panels.is_empty());
+        assert!(host.bar_anchors.is_empty());
+        assert!(host.held_repeat.is_none());
+        assert_eq!(
+            records.lock().expect("lock").destroyed_panels,
+            vec!["bar:DP-1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn host_runtime_tooltip_watchdog_advances_without_busy_spin() {
+        let (mut host, _records) = new_test_host(DisplayCutouts::empty());
+        let t0 = Instant::now();
+        let req = TooltipRequest {
+            owner_id: "ws-1".to_owned(),
+            text: "Workspace 1".to_owned(),
+            anchor_rect: LogicalRect {
+                x: 20.0,
+                y: 0.0,
+                width: 30.0,
+                height: 30.0,
+            },
+            bar_edge: BarEdge::Top,
+            is_panel: false,
+            monitor_size: (1920.0, 1080.0),
+            monitor_global_id: Some(1),
+        };
+
+        let _ = host.tooltips.hover_enter(req, t0);
+        assert!(!host.tooltips.is_visible());
+
+        // Reveal after initial 400ms delay.
+        let t_show = t0 + TOOLTIP_INITIAL_DELAY;
+        host.tick_timers(t_show);
+        assert!(host.tooltips.is_visible());
+        assert_eq!(host.next_timeout(t_show), Some(TOOLTIP_WATCHDOG_INTERVAL));
+
+        // Watchdog fires at +100ms -> transitions to Cooldown (400ms) instead of spinning at 0ms!
+        let t_watchdog = t_show + TOOLTIP_WATCHDOG_INTERVAL;
+        host.tick_timers(t_watchdog);
+        assert!(!host.tooltips.is_visible());
+        assert_eq!(host.next_timeout(t_watchdog), Some(TOOLTIP_WARM_WINDOW));
+
+        // Cooldown expires at +400ms -> Idle (`next_timeout == None`, 0% CPU).
+        let t_idle = t_watchdog + TOOLTIP_WARM_WINDOW;
+        host.tick_timers(t_idle);
+        assert_eq!(host.next_timeout(t_idle), None);
+    }
+
+    #[test]
+    fn compute_panel_rect_preserves_floating_margins_on_bottom_and_right_bars_with_cutouts() {
+        let mut cutouts = DisplayCutouts::empty();
+        cutouts.insert(NotchSpec {
+            connector: "eDP-1".to_owned(),
+            height: 40.0,
+            width: 180.0,
+            edge: BarEdge::Bottom,
+            notch_floor: None,
+        });
+        cutouts.insert(NotchSpec {
+            connector: "eDP-2".to_owned(),
+            height: 44.0,
+            width: 180.0,
+            edge: BarEdge::Right,
+            notch_floor: None,
+        });
+        let (host, _records) = new_test_host(cutouts);
+
+        // Floating bottom bar on an output WITHOUT cutout keeps its outer floating_margin_y (6px).
+        let dp1 = OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let bottom_bar = build_mock_panel(
+            SurfaceSpec::bar("bar:DP-1", BarEdge::Bottom, 30.0),
+            "bottom",
+        );
+        let rect_no_cutout =
+            host.compute_panel_rect(&*bottom_bar, Some(&dp1), (1920.0, 1080.0), true);
+        assert_eq!(
+            rect_no_cutout,
+            LogicalRect {
+                x: 8.0,
+                y: 1080.0 - 30.0 - 6.0,
+                width: 1904.0,
+                height: 30.0,
+            }
+        );
+
+        // Floating bottom bar on eDP-1 (40px bottom cutout) grows by +10px inward while keeping 6px outer margin.
+        let edp1 = OutputInfo::new(2, "eDP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let rect_with_cutout =
+            host.compute_panel_rect(&*bottom_bar, Some(&edp1), (1920.0, 1080.0), true);
+        assert_eq!(
+            rect_with_cutout,
+            LogicalRect {
+                x: 8.0,
+                y: 1080.0 - 40.0 - 6.0,
+                width: 1904.0,
+                height: 40.0,
+            }
+        );
+
+        // Floating right bar without cutout keeps outer floating_margin_x (8px); with 44px cutout grows inward by +12px.
+        let right_bar = build_mock_panel(
+            SurfaceSpec::bar("bar:DP-1-r", BarEdge::Right, 32.0),
+            "right",
+        );
+        let right_no_cutout =
+            host.compute_panel_rect(&*right_bar, Some(&dp1), (1920.0, 1080.0), true);
+        assert_eq!(
+            right_no_cutout,
+            LogicalRect {
+                x: 1920.0 - 32.0 - 8.0,
+                y: 6.0,
+                width: 32.0,
+                height: 1068.0,
+            }
+        );
+        let edp2 = OutputInfo::new(3, "eDP-2", 1920.0, 1080.0, 1.0, 60_000);
+        let right_with_cutout =
+            host.compute_panel_rect(&*right_bar, Some(&edp2), (1920.0, 1080.0), true);
+        assert_eq!(
+            right_with_cutout,
+            LogicalRect {
+                x: 1920.0 - 44.0 - 8.0,
+                y: 6.0,
+                width: 44.0,
+                height: 1068.0,
+            }
+        );
+    }
+}

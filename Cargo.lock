@@ -1647,6 +1647,23 @@ version = "0.1.0"
 [[package]]
 name = "kylver-shell-core"
 version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "calloop 0.13.0",
+ "calloop-wayland-source",
+ "kylver-protocol",
+ "kylver-services",
+ "kylver-tokens",
+ "rune",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "wayland-client",
+ "xkbcommon",
+]
 
 [[package]]
 name = "kylver-shell-ui"

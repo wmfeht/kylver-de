@@ -1,0 +1,1398 @@
+//! GPU-free CPU-only [`rune::Runtime`] panel host streaming 128-byte [`rune::render::Instance`]
+//! slices and incremental `R8` glyph atlas rows into double-buffered Linux `memfd` rings.
+//!
+//! Every [`CpuPanelRuntime`] enforces [`FontSmoothing::Off`] so glyph rasterization stays 100%
+//! CPU-side and `kylver-shell` never initializes Vulkan or `wgpu`.
+
+use std::os::fd::{BorrowedFd, OwnedFd};
+
+use kylver_protocol::shm_ring::{
+    DEFAULT_MAX_INSTANCES, FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, RING_SLOTS,
+    RingLayout, ShmRingError, ShmRingWriter,
+};
+use kylver_services::ServiceSlice;
+use rune::render::Instance;
+use rune::text::ATLAS_SIZE;
+use rune::{
+    Cx, El, Env, FontSmoothing, KeyEvent, KeyModifierState, Mods, Picked, PointerButton, Runtime,
+    Tx,
+};
+use thiserror::Error;
+
+use crate::surface::{
+    ComponentHost, PanelDriver, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceSpec,
+};
+
+const _: () = assert!(std::mem::size_of::<Instance>() == INSTANCE_BYTE_SIZE);
+
+/// Errors emitted by [`CpuPanelRuntime`] when allocating or writing `memfd` ring buffers.
+#[derive(Debug, Error)]
+pub enum PanelRuntimeError {
+    /// Underlying `memfd` ring creation, bounds validation, or I/O error.
+    #[error("panel shm ring error: {0}")]
+    ShmRing(#[from] ShmRingError),
+    /// Instance or atlas count overflowed protocol 32-bit bounds.
+    #[error("panel ring capacity overflow: {reason}")]
+    CapacityOverflow {
+        /// Human-readable description of the overflow.
+        reason: &'static str,
+    },
+}
+
+/// CPU-only Rune runtime paired with a double-buffered [`ShmRingWriter`] and incremental `R8`
+/// glyph atlas dirty-row tracking.
+pub struct CpuPanelRuntime<S: 'static> {
+    panel_id: String,
+    runtime: Runtime<S>,
+    ring: ShmRingWriter,
+    ring_needs_reattach: bool,
+    next_slot: usize,
+    frame_seq: u32,
+    in_flight_seq: Option<u32>,
+    last_hover: Option<Picked>,
+    dirty: bool,
+    wants_next_frame: bool,
+    max_seen_row: u32,
+    last_atlas_height: u32,
+    last_atlas_resets: u64,
+    force_full_atlas_resync: bool,
+    logical_size: (f32, f32),
+    scale: f32,
+}
+
+impl<S: 'static> CpuPanelRuntime<S> {
+    /// Creates a new CPU-only [`CpuPanelRuntime`] with [`FontSmoothing::Off`] and a default
+    /// `memfd` ring sized for Rune's `2048 × 2048` `R8` glyph atlas.
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if creating the `memfd` ring fails.
+    pub fn new(
+        panel_id: impl Into<String>,
+        state: S,
+        view: fn(&S, &mut Cx<S>) -> El,
+        logical_size: (f32, f32),
+        scale: f32,
+    ) -> Result<Self, PanelRuntimeError> {
+        let layout = RingLayout::new(DEFAULT_MAX_INSTANCES, ATLAS_SIZE, ATLAS_SIZE)?;
+        Self::with_ring_layout(panel_id, state, view, logical_size, scale, layout)
+    }
+
+    /// Creates a new CPU-only [`CpuPanelRuntime`] with an explicit initial [`RingLayout`].
+    ///
+    /// If future frames exceed `layout.max_instances()` or `layout.atlas_max_height()`, the ring
+    /// automatically grows and signals [`Self::take_ring_reattach`].
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if `layout.atlas_width() != rune::text::ATLAS_SIZE` or if
+    /// creating the `memfd` ring fails.
+    pub fn with_ring_layout(
+        panel_id: impl Into<String>,
+        state: S,
+        view: fn(&S, &mut Cx<S>) -> El,
+        logical_size: (f32, f32),
+        scale: f32,
+        layout: RingLayout,
+    ) -> Result<Self, PanelRuntimeError> {
+        if layout.atlas_width() != ATLAS_SIZE {
+            return Err(PanelRuntimeError::ShmRing(
+                ShmRingError::AtlasWidthMismatch {
+                    expected: ATLAS_SIZE,
+                    actual: layout.atlas_width(),
+                },
+            ));
+        }
+
+        let panel_id = panel_id.into();
+        let safe_w = if logical_size.0.is_finite() && logical_size.0 >= 1.0 {
+            logical_size.0
+        } else {
+            1.0
+        };
+        let safe_h = if logical_size.1.is_finite() && logical_size.1 >= 1.0 {
+            logical_size.1
+        } else {
+            1.0
+        };
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+
+        let mut runtime = Runtime::new(state, view, (safe_w, safe_h), Env::new(true, safe_scale));
+        // Keep glyph rasterization 100% CPU-side (`rt.text.atlas.data`), zero GPU init.
+        runtime.set_font_smoothing(FontSmoothing::Off);
+        runtime.set_transparent(true);
+
+        let memfd_name = sanitize_memfd_name(&panel_id);
+        let ring = ShmRingWriter::create(&memfd_name, layout)?;
+        let last_atlas_resets = runtime.text.atlas.resets();
+
+        Ok(Self {
+            panel_id,
+            runtime,
+            ring,
+            ring_needs_reattach: true,
+            next_slot: 0,
+            frame_seq: 0,
+            in_flight_seq: None,
+            last_hover: None,
+            dirty: true,
+            wants_next_frame: false,
+            max_seen_row: 0,
+            last_atlas_height: 0,
+            last_atlas_resets,
+            force_full_atlas_resync: false,
+            logical_size: (safe_w, safe_h),
+            scale: safe_scale,
+        })
+    }
+
+    /// Returns the stable panel identifier.
+    #[must_use]
+    pub fn panel_id(&self) -> &str {
+        &self.panel_id
+    }
+
+    /// Returns a shared reference to the underlying CPU-only [`rune::Runtime<S>`].
+    #[must_use]
+    pub const fn runtime(&self) -> &Runtime<S> {
+        &self.runtime
+    }
+
+    /// Returns a mutable reference to the underlying CPU-only [`rune::Runtime<S>`].
+    #[must_use]
+    pub const fn runtime_mut(&mut self) -> &mut Runtime<S> {
+        &mut self.runtime
+    }
+
+    /// Returns the active [`FontSmoothing`] mode (always [`FontSmoothing::Off`]).
+    #[must_use]
+    pub fn font_smoothing(&self) -> FontSmoothing {
+        self.runtime.font_smoothing()
+    }
+
+    /// Returns the most recently built 128-byte Rune draw instances.
+    #[must_use]
+    pub fn instances(&self) -> &[Instance] {
+        &self.runtime.instances
+    }
+
+    /// Returns the current backing [`RingLayout`].
+    #[must_use]
+    pub const fn ring_layout(&self) -> &RingLayout {
+        self.ring.layout()
+    }
+
+    /// Returns a borrowed `memfd` file descriptor for `kylver_shell_panel_v1.attach_ring`.
+    #[must_use]
+    pub fn ring_fd(&self) -> BorrowedFd<'_> {
+        self.ring.as_fd()
+    }
+
+    /// Duplicates the backing `memfd` descriptor into an owned handle (useful for tests).
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError::ShmRing`] if duplicating the descriptor fails.
+    pub fn try_clone_ring_fd(&self) -> Result<OwnedFd, PanelRuntimeError> {
+        Ok(self.ring.try_clone_fd()?)
+    }
+
+    /// Returns the total byte length of the active `memfd` ring.
+    #[must_use]
+    pub fn ring_byte_size(&self) -> u32 {
+        self.ring.byte_size_u32()
+    }
+
+    /// Returns `true` and clears the reattach flag when the `memfd` ring was created or grown and
+    /// needs `kylver_shell_panel_v1.attach_ring`.
+    pub fn take_ring_reattach(&mut self) -> bool {
+        std::mem::replace(&mut self.ring_needs_reattach, false)
+    }
+
+    /// Returns the last committed monotonic frame sequence number (`0` before the first commit).
+    #[must_use]
+    pub const fn frame_seq(&self) -> u32 {
+        self.frame_seq
+    }
+
+    /// Returns the highest page-0 `R8` glyph atlas row observed so far.
+    #[must_use]
+    pub const fn max_seen_atlas_row(&self) -> u32 {
+        self.max_seen_row
+    }
+
+    /// Marks the panel dirty so the next [`Self::step_frame`] builds and commits a frame.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Forces a full `0..max_seen_row` `R8` glyph atlas upload on the next committed frame
+    /// (called after compositor `gpu_reset` or ring re-attachment).
+    pub fn force_full_atlas_resync(&mut self) {
+        self.force_full_atlas_resync = true;
+        self.dirty = true;
+    }
+
+    /// Updates logical viewport size and scale, marking the panel dirty when changed.
+    pub fn set_viewport(&mut self, logical_size: (f32, f32), scale: f32) {
+        let safe_w = if logical_size.0.is_finite() && logical_size.0 >= 1.0 {
+            logical_size.0
+        } else {
+            self.logical_size.0
+        };
+        let safe_h = if logical_size.1.is_finite() && logical_size.1 >= 1.0 {
+            logical_size.1
+        } else {
+            self.logical_size.1
+        };
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            self.scale
+        };
+
+        if (self.logical_size.0 - safe_w).abs() < 0.01
+            && (self.logical_size.1 - safe_h).abs() < 0.01
+            && (self.scale - safe_scale).abs() < 0.001
+        {
+            return;
+        }
+        self.logical_size = (safe_w, safe_h);
+        self.scale = safe_scale;
+        self.runtime.set_viewport((safe_w, safe_h), safe_scale);
+        self.dirty = true;
+    }
+
+    /// Mutates Rune state `S` via `f`, marking the panel dirty when `f` returns `true`.
+    pub fn update_state(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> bool {
+        let changed = self.runtime.update_if(f);
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Inspects or drains side effects from state `S` without forcing a redraw.
+    pub fn inspect_state<R>(&mut self, f: impl FnOnce(&mut S) -> R) -> R {
+        let mut out = None;
+        let _ = self.runtime.update_if(|state, _tx| {
+            out = Some(f(state));
+            false
+        });
+        out.expect("update_if closure always runs")
+    }
+
+    /// Forwards a panel-local pointer motion event into Rune.
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        self.runtime.pointer_move(x, y);
+        let next_hover = self.runtime.element_at(x, y);
+        if next_hover != self.last_hover
+            || self.runtime.pressing()
+            || self.runtime.has_pending_input()
+        {
+            self.last_hover = next_hover;
+            self.dirty = true;
+        }
+    }
+
+    /// Forwards a panel-local pointer button press or release into Rune.
+    pub fn pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        match (button, pressed) {
+            (PointerButton::Primary, true) => self.runtime.pointer_down(x, y),
+            (PointerButton::Primary, false) => self.runtime.pointer_up(x, y),
+            (PointerButton::Secondary, true) => self.runtime.secondary_down(x, y),
+            (PointerButton::Secondary, false) => self.runtime.secondary_up(x, y),
+            (other, true) => self.runtime.button_down(x, y, other),
+            (other, false) => self.runtime.button_up(x, y, other),
+        }
+        self.dirty = true;
+    }
+
+    /// Forwards a panel-local scroll delta `(dx, dy)` into Rune.
+    pub fn pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        self.runtime.wheel_xy(x, y, dx, dy);
+        self.dirty = true;
+    }
+
+    /// Notifies Rune that the pointer left this panel surface.
+    pub fn pointer_leave(&mut self) {
+        self.runtime.pointer_leave();
+        if self.last_hover.take().is_some()
+            || self.runtime.pressing()
+            || self.runtime.has_pending_input()
+        {
+            self.dirty = true;
+        }
+    }
+
+    /// Notifies Rune of Wayland keyboard focus entry or loss.
+    pub fn set_keyboard_focus(&mut self, focused: bool) {
+        self.runtime.window_focus(focused);
+        self.dirty = true;
+    }
+
+    /// Forwards a translated keyboard press, repeat, or release event into Rune.
+    pub fn key_event(&mut self, event: KeyEvent, pressed: bool, repeat: bool) -> bool {
+        let handled = if pressed {
+            if repeat {
+                self.runtime.repeat_key(event);
+            } else {
+                self.runtime.key(event);
+            }
+            true
+        } else {
+            self.runtime.key_up(event)
+        };
+        self.dirty = true;
+        handled
+    }
+
+    /// Updates Rune's extended keyboard modifier and lock state.
+    pub fn set_modifiers(&mut self, _mods: Mods, mod_state: KeyModifierState) {
+        self.runtime.set_key_modifier_state(mod_state);
+    }
+
+    /// Acknowledges compositor completion of `(slot_idx, frame_seq)`.
+    pub fn on_frame_done(&mut self, _slot_idx: u32, frame_seq: u32) {
+        if self.in_flight_seq == Some(frame_seq) {
+            self.in_flight_seq = None;
+        }
+    }
+
+    /// Returns `true` if a committed frame is awaiting `frame_done` from the compositor.
+    #[must_use]
+    pub const fn has_frame_in_flight(&self) -> bool {
+        self.in_flight_seq.is_some()
+    }
+
+    /// Returns `true` when this runtime has pending work requiring a [`Self::step_frame`] call.
+    #[must_use]
+    pub fn needs_frame(&self) -> bool {
+        self.dirty
+            || self.wants_next_frame
+            || self.force_full_atlas_resync
+            || self.runtime.has_pending_input()
+    }
+
+    /// Steps Rune by `dt` seconds only when dirty, animating, or resyncing, writes raw 128-byte
+    /// instances and dirty `R8` atlas rows into the alternating `memfd` ring slot, and returns
+    /// `Ok(Some(meta))` for `kylver_shell_panel_v1.commit_frame` (or `Ok(None)` when idle).
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if growing or writing the `memfd` ring fails.
+    pub fn step_frame(
+        &mut self,
+        dt: f64,
+        glass: PanelGlassSpec,
+    ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
+        if !self.needs_frame() {
+            return Ok(None);
+        }
+
+        let safe_dt = if dt.is_finite() && dt >= 0.0 {
+            dt.min(0.1)
+        } else {
+            0.0
+        };
+        let animating = self.runtime.frame(safe_dt);
+
+        let instance_count = self.runtime.instances.len();
+        let atlas_data_len = self.runtime.text.atlas.data.len();
+        let atlas_height = u32::try_from(atlas_data_len / ATLAS_SIZE as usize).map_err(|_| {
+            PanelRuntimeError::CapacityOverflow {
+                reason: "glyph atlas height overflowed u32",
+            }
+        })?;
+
+        self.ensure_ring_capacity(instance_count, atlas_height)?;
+
+        let current_resets = self.runtime.text.atlas.resets();
+        if current_resets != self.last_atlas_resets {
+            self.last_atlas_resets = current_resets;
+            self.max_seen_row = 0;
+            self.force_full_atlas_resync = true;
+        }
+
+        let raw_dirty = self.runtime.text.atlas.dirty.take();
+        if let Some((_, y1)) = raw_dirty {
+            self.max_seen_row = self.max_seen_row.max(y1).min(atlas_height);
+        }
+        if atlas_height > self.last_atlas_height && self.last_atlas_height > 0 {
+            // Resend all previously populated rows when Rune's page-0 atlas grows.
+            self.force_full_atlas_resync = true;
+        }
+        self.last_atlas_height = atlas_height;
+
+        let (atlas_dirty_y_start, atlas_dirty_y_end) = if self.force_full_atlas_resync {
+            self.force_full_atlas_resync = false;
+            if atlas_height > 0 && self.max_seen_row > 0 {
+                (0, self.max_seen_row.min(atlas_height))
+            } else {
+                (0, 0)
+            }
+        } else if let Some((y0, y1)) = raw_dirty {
+            let start = y0.min(atlas_height);
+            let end = y1.min(atlas_height);
+            if end > start { (start, end) } else { (0, 0) }
+        } else {
+            (0, 0)
+        };
+
+        let slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % RING_SLOTS;
+        self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
+
+        let instance_bytes: &[u8] = bytemuck::cast_slice(&self.runtime.instances);
+        let written_instances = self.ring.write_slot_instances(slot, instance_bytes)?;
+
+        if atlas_dirty_y_end > atlas_dirty_y_start {
+            let start_byte = (atlas_dirty_y_start as usize) * (ATLAS_SIZE as usize);
+            let end_byte = (atlas_dirty_y_end as usize) * (ATLAS_SIZE as usize);
+            let dirty_slice = &self.runtime.text.atlas.data[start_byte..end_byte];
+            self.ring.write_slot_atlas_rows(
+                slot,
+                atlas_dirty_y_start,
+                atlas_dirty_y_end,
+                dirty_slice,
+            )?;
+        }
+
+        self.dirty = false;
+        self.wants_next_frame = animating;
+        self.in_flight_seq = Some(self.frame_seq);
+
+        Ok(Some(FrameCommitMeta {
+            slot_idx: slot as u32,
+            frame_seq: self.frame_seq,
+            instance_count: written_instances,
+            atlas_dirty_y_start,
+            atlas_dirty_y_end,
+            atlas_width: ATLAS_SIZE,
+            atlas_height,
+            glass,
+            wants_next_frame: animating,
+        }))
+    }
+
+    fn ensure_ring_capacity(
+        &mut self,
+        needed_instances: usize,
+        needed_atlas_height: u32,
+    ) -> Result<(), PanelRuntimeError> {
+        let cur = *self.ring.layout();
+        let needs_instances_growth = needed_instances > cur.max_instances() as usize;
+        let needs_atlas_growth = needed_atlas_height > cur.atlas_max_height();
+        if !needs_instances_growth && !needs_atlas_growth {
+            return Ok(());
+        }
+
+        let next_instances_usize = if needs_instances_growth {
+            needed_instances
+                .checked_next_power_of_two()
+                .ok_or(PanelRuntimeError::CapacityOverflow {
+                    reason: "instance capacity overflowed usize",
+                })?
+                .max(cur.max_instances() as usize)
+        } else {
+            cur.max_instances() as usize
+        };
+        let next_instances = u32::try_from(next_instances_usize).map_err(|_| {
+            PanelRuntimeError::CapacityOverflow {
+                reason: "instance capacity overflowed u32",
+            }
+        })?;
+
+        let next_atlas_height = if needs_atlas_growth {
+            needed_atlas_height
+                .checked_next_power_of_two()
+                .unwrap_or(ATLAS_SIZE)
+                .min(ATLAS_SIZE)
+                .max(cur.atlas_max_height())
+        } else {
+            cur.atlas_max_height()
+        };
+
+        let next_layout = RingLayout::new(next_instances, ATLAS_SIZE, next_atlas_height)?;
+        let memfd_name = sanitize_memfd_name(&self.panel_id);
+        self.ring = ShmRingWriter::create(&memfd_name, next_layout)?;
+        self.ring_needs_reattach = true;
+        self.force_full_atlas_resync = true;
+        self.next_slot = 0;
+        tracing::debug!(
+            panel_id = %self.panel_id,
+            max_instances = next_instances,
+            atlas_max_height = next_atlas_height,
+            byte_size = self.ring.byte_size(),
+            "grew panel memfd ring"
+        );
+        Ok(())
+    }
+}
+
+fn sanitize_memfd_name(panel_id: &str) -> String {
+    let mut name = String::from("kylver-");
+    for ch in panel_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':') {
+            name.push(ch);
+        } else {
+            name.push('_');
+        }
+        if name.len() >= 48 {
+            break;
+        }
+    }
+    name
+}
+
+type SnapshotHook<S> = Box<dyn FnMut(&mut S, &SurfaceContext) -> bool>;
+type CommandHook<S> =
+    Box<dyn FnMut(&mut S, &str, &[String], &ShellDispatcher) -> Result<serde_json::Value, String>>;
+type ActionDrainHook<S> = Box<dyn FnMut(&mut S, &ShellDispatcher)>;
+type LifecycleHook<S> = Box<dyn FnMut(&mut S)>;
+type GlassHook<S> = Box<dyn Fn(&S, &SurfaceSpec) -> PanelGlassSpec>;
+type KeyboardModeHook<S> = Box<dyn Fn(&S, &SurfaceSpec) -> crate::surface::KeyboardMode>;
+
+/// Generic [`PanelDriver`] wrapper hosting any concrete Rune state type `S` inside a CPU-only
+/// [`CpuPanelRuntime<S>`] without requiring components to touch Wayland or `memfd` plumbing.
+pub struct RunePanelComponent<S: 'static> {
+    spec: SurfaceSpec,
+    runtime: CpuPanelRuntime<S>,
+    visible: bool,
+    interested_slices: &'static [ServiceSlice],
+    on_snapshot: Option<SnapshotHook<S>>,
+    on_command: Option<CommandHook<S>>,
+    on_action_drain: Option<ActionDrainHook<S>>,
+    on_show: Option<LifecycleHook<S>>,
+    on_hide: Option<LifecycleHook<S>>,
+    glass_fn: Option<GlassHook<S>>,
+    keyboard_mode_fn: Option<KeyboardModeHook<S>>,
+}
+
+impl<S: 'static> RunePanelComponent<S> {
+    /// Creates a [`RunePanelComponent`] from `(spec, initial_state, view_fn)` using the spec's
+    /// default initial geometry.
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
+    pub fn new(
+        spec: SurfaceSpec,
+        initial_state: S,
+        view_fn: fn(&S, &mut Cx<S>) -> El,
+    ) -> Result<Self, PanelRuntimeError> {
+        let initial_rect = spec.resolve_geometry(
+            (
+                crate::surface::DEFAULT_OUTPUT_WIDTH,
+                crate::surface::DEFAULT_OUTPUT_HEIGHT,
+            ),
+            false,
+        );
+        let initially_visible = spec.initially_visible;
+        let runtime = CpuPanelRuntime::new(
+            spec.panel_id.clone(),
+            initial_state,
+            view_fn,
+            (initial_rect.width, initial_rect.height),
+            1.0,
+        )?;
+        Ok(Self {
+            spec,
+            runtime,
+            visible: initially_visible,
+            interested_slices: &ServiceSlice::ALL,
+            on_snapshot: None,
+            on_command: None,
+            on_action_drain: None,
+            on_show: None,
+            on_hide: None,
+            glass_fn: None,
+            keyboard_mode_fn: None,
+        })
+    }
+
+    /// Limits which [`ServiceSlice`] updates wake this panel.
+    #[must_use]
+    pub const fn with_interested_slices(mut self, slices: &'static [ServiceSlice]) -> Self {
+        self.interested_slices = slices;
+        self
+    }
+
+    /// Installs a snapshot/context update hook invoked whenever [`SurfaceContext`] changes.
+    /// Return `true` when state mutated and requires a Rune view rebuild.
+    #[must_use]
+    pub fn with_on_snapshot(
+        mut self,
+        hook: impl FnMut(&mut S, &SurfaceContext) -> bool + 'static,
+    ) -> Self {
+        self.on_snapshot = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a Rune fallback keyboard handler (`runtime.on_key`) for keys unhandled by focused
+    /// text inputs or controls.
+    #[must_use]
+    pub fn with_on_key(mut self, handler: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
+        self.runtime.runtime_mut().on_key = Some(handler);
+        self
+    }
+
+    /// Installs an IPC command handler for `launcher_command`, `bar_command`, and `shell_command`.
+    #[must_use]
+    pub fn with_on_command(
+        mut self,
+        hook: impl FnMut(&mut S, &str, &[String], &ShellDispatcher) -> Result<serde_json::Value, String>
+        + 'static,
+    ) -> Self {
+        self.on_command = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs an action drain hook invoked after input and frame stepping so actions queued
+    /// inside `S` by Rune event handlers are forwarded through [`ShellDispatcher`].
+    #[must_use]
+    pub fn with_on_action_drain(
+        mut self,
+        hook: impl FnMut(&mut S, &ShellDispatcher) + 'static,
+    ) -> Self {
+        self.on_action_drain = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a lifecycle hook invoked when this panel transitions from hidden to visible.
+    #[must_use]
+    pub fn with_on_show(mut self, hook: impl FnMut(&mut S) + 'static) -> Self {
+        self.on_show = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a lifecycle hook invoked when this panel transitions from visible to hidden.
+    #[must_use]
+    pub fn with_on_hide(mut self, hook: impl FnMut(&mut S) + 'static) -> Self {
+        self.on_hide = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a dynamic [`PanelGlassSpec`] resolver reading from state `S`.
+    #[must_use]
+    pub fn with_glass_fn(
+        mut self,
+        hook: impl Fn(&S, &SurfaceSpec) -> PanelGlassSpec + 'static,
+    ) -> Self {
+        self.glass_fn = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a dynamic [`crate::surface::KeyboardMode`] resolver reading from state `S`.
+    #[must_use]
+    pub fn with_keyboard_mode_fn(
+        mut self,
+        hook: impl Fn(&S, &SurfaceSpec) -> crate::surface::KeyboardMode + 'static,
+    ) -> Self {
+        self.keyboard_mode_fn = Some(Box::new(hook));
+        self
+    }
+
+    /// Returns a shared reference to the inner [`CpuPanelRuntime<S>`].
+    #[must_use]
+    pub const fn cpu_runtime(&self) -> &CpuPanelRuntime<S> {
+        &self.runtime
+    }
+
+    /// Returns a mutable reference to the inner [`CpuPanelRuntime<S>`].
+    #[must_use]
+    pub const fn cpu_runtime_mut(&mut self) -> &mut CpuPanelRuntime<S> {
+        &mut self.runtime
+    }
+
+    fn drain_actions(&mut self, dispatcher: &ShellDispatcher) {
+        if let Some(drain) = &mut self.on_action_drain {
+            self.runtime.inspect_state(|state| drain(state, dispatcher));
+        }
+    }
+}
+
+impl<S: 'static> PanelDriver for RunePanelComponent<S> {
+    fn spec(&self) -> &SurfaceSpec {
+        &self.spec
+    }
+
+    fn interested_slices(&self) -> &'static [ServiceSlice] {
+        self.interested_slices
+    }
+
+    fn ring_fd(&self) -> BorrowedFd<'_> {
+        self.runtime.ring_fd()
+    }
+
+    fn ring_byte_size(&self) -> u32 {
+        self.runtime.ring_byte_size()
+    }
+
+    fn take_ring_reattach(&mut self) -> bool {
+        self.runtime.take_ring_reattach()
+    }
+
+    fn set_viewport(&mut self, logical_size: (f32, f32), scale: f32) {
+        self.runtime.set_viewport(logical_size, scale);
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            if let Some(on_show) = &mut self.on_show {
+                let _ = self.runtime.update_state(|state, _tx| {
+                    on_show(state);
+                    true
+                });
+            }
+            self.runtime.mark_dirty();
+        } else if let Some(on_hide) = &mut self.on_hide {
+            let _ = self.runtime.update_state(|state, _tx| {
+                on_hide(state);
+                true
+            });
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn on_context(&mut self, ctx: &SurfaceContext) {
+        if let Some(hook) = &mut self.on_snapshot {
+            let _ = self.runtime.update_state(|state, _tx| hook(state, ctx));
+        }
+    }
+
+    fn on_pointer_move(&mut self, x: f32, y: f32) {
+        self.runtime.pointer_move(x, y);
+    }
+
+    fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        self.runtime.pointer_button(x, y, button, pressed);
+    }
+
+    fn on_pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.runtime.pointer_scroll(x, y, dx, dy);
+    }
+
+    fn on_pointer_leave(&mut self) {
+        self.runtime.pointer_leave();
+    }
+
+    fn on_keyboard_enter(&mut self) {
+        self.runtime.set_keyboard_focus(true);
+    }
+
+    fn on_keyboard_leave(&mut self) {
+        self.runtime.set_keyboard_focus(false);
+    }
+
+    fn on_key(
+        &mut self,
+        event: KeyEvent,
+        pressed: bool,
+        repeat: bool,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
+        let handled = self.runtime.key_event(event, pressed, repeat);
+        self.drain_actions(dispatcher);
+        handled
+    }
+
+    fn on_modifiers(&mut self, mods: Mods, mod_state: KeyModifierState) {
+        self.runtime.set_modifiers(mods, mod_state);
+    }
+
+    fn on_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<serde_json::Value, String> {
+        let Some(hook) = &mut self.on_command else {
+            return Err(format!(
+                "panel `{}` does not handle command `{action}`",
+                self.spec.panel_id
+            ));
+        };
+        let mut result = None;
+        let _ = self.runtime.update_state(|state, _tx| {
+            let res = hook(state, action, args, dispatcher);
+            let ok = res.is_ok();
+            result = Some(res);
+            ok
+        });
+        self.drain_actions(dispatcher);
+        result.unwrap_or_else(|| Err("command hook did not run".to_owned()))
+    }
+
+    fn on_gpu_reset(&mut self) {
+        self.runtime.force_full_atlas_resync();
+    }
+
+    fn on_frame_done(&mut self, slot_idx: u32, frame_seq: u32) {
+        self.runtime.on_frame_done(slot_idx, frame_seq);
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.runtime.needs_frame()
+    }
+
+    fn step_frame(
+        &mut self,
+        dt: f64,
+        dispatcher: &ShellDispatcher,
+    ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
+        let glass = self.glass_spec();
+        let meta = self.runtime.step_frame(dt, glass)?;
+        self.drain_actions(dispatcher);
+        Ok(meta)
+    }
+
+    fn glass_spec(&self) -> PanelGlassSpec {
+        match &self.glass_fn {
+            Some(f) => f(&self.runtime.runtime().state, &self.spec),
+            None => self.spec.glass_spec(),
+        }
+    }
+
+    fn keyboard_mode(&self) -> crate::surface::KeyboardMode {
+        match &self.keyboard_mode_fn {
+            Some(f) => f(&self.runtime.runtime().state, &self.spec),
+            None => self.spec.keyboard_mode,
+        }
+    }
+}
+
+fn component_host_view(host: &ComponentHost, cx: &mut Cx<ComponentHost>) -> El {
+    host.component.view(&host.ctx, cx)
+}
+
+fn component_host_on_key(host: &mut ComponentHost, key: &KeyEvent, tx: &mut Tx) -> bool {
+    host.component.on_key(&host.ctx, key, tx, &host.dispatcher)
+}
+
+/// [`PanelDriver`] adapter hosting any [`ShellComponent`] trait object on a CPU-only
+/// [`CpuPanelRuntime<ComponentHost>`].
+pub struct ComponentPanelDriver {
+    spec: SurfaceSpec,
+    interested_slices: &'static [ServiceSlice],
+    runtime: CpuPanelRuntime<ComponentHost>,
+    visible: bool,
+}
+
+impl ComponentPanelDriver {
+    /// Wraps `component` into a CPU-only [`PanelDriver`].
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if creating the `memfd` ring fails.
+    pub fn new(
+        component: Box<dyn ShellComponent>,
+        initial_ctx: SurfaceContext,
+        dispatcher: ShellDispatcher,
+    ) -> Result<Self, PanelRuntimeError> {
+        let spec = component.spec();
+        let interested_slices = component.interested_slices();
+        let visible = spec.initially_visible;
+        let logical_size = initial_ctx.logical_size;
+        let scale = initial_ctx.scale;
+        let host = ComponentHost::new(component, initial_ctx, dispatcher);
+        let mut runtime = CpuPanelRuntime::new(
+            spec.panel_id.clone(),
+            host,
+            component_host_view,
+            logical_size,
+            scale,
+        )?;
+        runtime.runtime_mut().on_key = Some(component_host_on_key);
+        Ok(Self {
+            spec,
+            interested_slices,
+            runtime,
+            visible,
+        })
+    }
+}
+
+impl PanelDriver for ComponentPanelDriver {
+    fn spec(&self) -> &SurfaceSpec {
+        &self.spec
+    }
+
+    fn interested_slices(&self) -> &'static [ServiceSlice] {
+        self.interested_slices
+    }
+
+    fn ring_fd(&self) -> BorrowedFd<'_> {
+        self.runtime.ring_fd()
+    }
+
+    fn ring_byte_size(&self) -> u32 {
+        self.runtime.ring_byte_size()
+    }
+
+    fn take_ring_reattach(&mut self) -> bool {
+        self.runtime.take_ring_reattach()
+    }
+
+    fn set_viewport(&mut self, logical_size: (f32, f32), scale: f32) {
+        self.runtime.set_viewport(logical_size, scale);
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        let _ = self.runtime.update_state(|host, _tx| {
+            host.ctx.visible = visible;
+            if visible {
+                host.component.on_show();
+            } else {
+                host.component.on_hide();
+            }
+            true
+        });
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn on_context(&mut self, ctx: &SurfaceContext) {
+        let next = ctx.clone();
+        let _ = self.runtime.update_state(|host, _tx| {
+            host.ctx = next;
+            true
+        });
+    }
+
+    fn on_pointer_move(&mut self, x: f32, y: f32) {
+        self.runtime.pointer_move(x, y);
+    }
+
+    fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        self.runtime.pointer_button(x, y, button, pressed);
+    }
+
+    fn on_pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.runtime.pointer_scroll(x, y, dx, dy);
+    }
+
+    fn on_pointer_leave(&mut self) {
+        self.runtime.pointer_leave();
+    }
+
+    fn on_keyboard_enter(&mut self) {
+        self.runtime.set_keyboard_focus(true);
+    }
+
+    fn on_keyboard_leave(&mut self) {
+        self.runtime.set_keyboard_focus(false);
+    }
+
+    fn on_key(
+        &mut self,
+        event: KeyEvent,
+        pressed: bool,
+        repeat: bool,
+        _dispatcher: &ShellDispatcher,
+    ) -> bool {
+        self.runtime.key_event(event, pressed, repeat)
+    }
+
+    fn on_modifiers(&mut self, mods: Mods, mod_state: KeyModifierState) {
+        self.runtime.set_modifiers(mods, mod_state);
+    }
+
+    fn on_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<serde_json::Value, String> {
+        let mut result = None;
+        let _ = self.runtime.update_state(|host, _tx| {
+            let res = host.component.on_command(action, args, dispatcher);
+            let ok = res.is_ok();
+            result = Some(res);
+            ok
+        });
+        result.unwrap_or_else(|| Err("command hook did not run".to_owned()))
+    }
+
+    fn on_gpu_reset(&mut self) {
+        self.runtime.force_full_atlas_resync();
+    }
+
+    fn on_frame_done(&mut self, slot_idx: u32, frame_seq: u32) {
+        self.runtime.on_frame_done(slot_idx, frame_seq);
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.runtime.needs_frame()
+    }
+
+    fn step_frame(
+        &mut self,
+        dt: f64,
+        _dispatcher: &ShellDispatcher,
+    ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
+        self.runtime.step_frame(dt, self.spec.glass_spec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use kylver_protocol::shm_ring::ShmRingReader;
+    use rune::{Color, Key, col, el, text};
+
+    use super::*;
+    use crate::surface::{BarEdge, ShellAction};
+
+    #[derive(Default)]
+    struct TestState {
+        label: String,
+        clicks: usize,
+        queued_actions: Vec<ShellAction>,
+    }
+
+    fn test_view(state: &TestState, _cx: &mut Cx<TestState>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.1,
+                g: 0.12,
+                b: 0.16,
+                a: 1.0,
+            })
+            .px(8.0)
+            .py(8.0)
+            .child(
+                el().key("btn")
+                    .w(120.0)
+                    .h(28.0)
+                    .fill(Color {
+                        r: 0.25,
+                        g: 0.45,
+                        b: 0.85,
+                        a: 1.0,
+                    })
+                    .on_press(|s: &mut TestState| {
+                        s.clicks += 1;
+                        s.label = format!("Clicked {}", s.clicks);
+                        s.queued_actions.push(ShellAction::CycleLayout);
+                    })
+                    .child(text(&state.label).color(Color::WHITE)),
+            )
+    }
+
+    #[test]
+    fn cpu_panel_runtime_rasterizes_cpu_atlas_writes_memfd_suppresses_idle_and_resyncs() {
+        let state = TestState {
+            label: "Kylver Bar 12:34".to_owned(),
+            clicks: 0,
+            queued_actions: Vec::new(),
+        };
+        let mut rt = CpuPanelRuntime::new("bar:DP-1", state, test_view, (400.0, 48.0), 1.0)
+            .expect("create cpu panel runtime");
+
+        assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+        assert!(rt.take_ring_reattach());
+        assert!(!rt.take_ring_reattach());
+
+        let glass = PanelGlassSpec {
+            blur_px: 12,
+            opacity_u8: 220,
+        };
+
+        // Frame 1: builds instances + CPU glyph atlas rows and writes into slot 0.
+        let meta1 = rt
+            .step_frame(0.0, glass)
+            .expect("step frame 1")
+            .expect("frame 1 commits");
+        assert_eq!(meta1.slot_idx, 0);
+        assert_eq!(meta1.frame_seq, 1);
+        assert!(meta1.instance_count > 0, "expected non-empty instances");
+        assert_eq!(meta1.atlas_width, ATLAS_SIZE);
+        assert!(meta1.atlas_height > 0, "expected CPU atlas allocation");
+        assert!(
+            meta1.atlas_dirty_y_end > meta1.atlas_dirty_y_start,
+            "expected dirty R8 glyph atlas rows on first text render"
+        );
+        assert_eq!(meta1.glass, glass);
+
+        // Verify ShmRingReader reads back identical instance and dirty R8 atlas bytes!
+        let reader_fd = rt.try_clone_ring_fd().expect("clone memfd");
+        let reader =
+            ShmRingReader::from_fd(reader_fd, rt.ring_byte_size() as usize).expect("open reader");
+        reader
+            .layout()
+            .validate_commit(&meta1)
+            .expect("valid commit metadata");
+
+        let mut read_instances = Vec::new();
+        reader
+            .read_slot_instances(
+                meta1.slot_idx as usize,
+                meta1.instance_count,
+                &mut read_instances,
+            )
+            .expect("read instances");
+        let expected_instances: &[u8] = bytemuck::cast_slice(rt.instances());
+        assert_eq!(read_instances.as_slice(), expected_instances);
+
+        let mut read_atlas = Vec::new();
+        reader
+            .read_slot_atlas_rows(
+                meta1.slot_idx as usize,
+                meta1.atlas_dirty_y_start,
+                meta1.atlas_dirty_y_end,
+                &mut read_atlas,
+            )
+            .expect("read dirty atlas rows");
+        let start_b = meta1.atlas_dirty_y_start as usize * ATLAS_SIZE as usize;
+        let end_b = meta1.atlas_dirty_y_end as usize * ATLAS_SIZE as usize;
+        assert_eq!(
+            read_atlas.as_slice(),
+            &rt.runtime().text.atlas.data[start_b..end_b]
+        );
+        assert!(
+            read_atlas.iter().any(|&px| px > 0),
+            "CPU glyph rasterization must produce non-zero alpha coverage bytes"
+        );
+
+        // Settle any pending initial animations if Rune requested another frame, then verify idle returns None.
+        let mut settle_steps = 0;
+        while rt.needs_frame() && settle_steps < 120 {
+            let _ = rt.step_frame(1.0 / 60.0, glass).expect("settle step");
+            settle_steps += 1;
+        }
+        assert!(
+            rt.step_frame(1.0 / 60.0, glass)
+                .expect("idle step")
+                .is_none(),
+            "idle panel must produce None without redundant memfd commits"
+        );
+
+        // Mutate text with brand-new glyphs and verify the next commit alternates to slot 1
+        // (when frame 1 settled in slot 0) and writes incremental dirty R8 atlas rows readable by
+        // ShmRingReader.
+        let prev_slot = rt.frame_seq() % (RING_SLOTS as u32);
+        let expected_next_slot = prev_slot % (RING_SLOTS as u32);
+        assert!(rt.update_state(|s, _tx| {
+            s.label = "Quartz Sphinx 9876 @#%!".to_owned();
+            true
+        }));
+        let meta2 = rt
+            .step_frame(1.0 / 60.0, glass)
+            .expect("step frame 2")
+            .expect("frame 2 with new glyphs commits");
+        assert_eq!(meta2.slot_idx, expected_next_slot);
+        assert_eq!(
+            meta2.slot_idx, 1,
+            "second committed frame should alternate to ring slot 1"
+        );
+        assert!(meta2.frame_seq > meta1.frame_seq);
+        assert!(meta2.instance_count > 0);
+        assert!(
+            meta2.atlas_dirty_y_end > meta2.atlas_dirty_y_start,
+            "mutating text with new glyphs must emit incremental dirty R8 atlas rows"
+        );
+        reader
+            .layout()
+            .validate_commit(&meta2)
+            .expect("valid commit 2 metadata");
+
+        let mut read_instances2 = Vec::new();
+        reader
+            .read_slot_instances(
+                meta2.slot_idx as usize,
+                meta2.instance_count,
+                &mut read_instances2,
+            )
+            .expect("read slot 1 instances");
+        let expected_instances2: &[u8] = bytemuck::cast_slice(rt.instances());
+        assert_eq!(read_instances2.as_slice(), expected_instances2);
+
+        let mut read_atlas2 = Vec::new();
+        reader
+            .read_slot_atlas_rows(
+                meta2.slot_idx as usize,
+                meta2.atlas_dirty_y_start,
+                meta2.atlas_dirty_y_end,
+                &mut read_atlas2,
+            )
+            .expect("read slot 1 incremental dirty atlas rows");
+        let start_b2 = meta2.atlas_dirty_y_start as usize * ATLAS_SIZE as usize;
+        let end_b2 = meta2.atlas_dirty_y_end as usize * ATLAS_SIZE as usize;
+        assert_eq!(
+            read_atlas2.as_slice(),
+            &rt.runtime().text.atlas.data[start_b2..end_b2]
+        );
+        assert!(
+            read_atlas2.iter().any(|&px| px > 0),
+            "incremental dirty atlas strip must carry non-zero rasterized glyph coverage"
+        );
+
+        // Simulate compositor gpu_reset: force_full_atlas_resync must re-upload 0..max_seen_row.
+        let max_row = rt.max_seen_atlas_row();
+        assert!(max_row > 0);
+        rt.force_full_atlas_resync();
+        let meta_resync = rt
+            .step_frame(0.0, glass)
+            .expect("resync step")
+            .expect("resync commits");
+        assert_eq!(meta_resync.atlas_dirty_y_start, 0);
+        assert_eq!(meta_resync.atlas_dirty_y_end, max_row);
+
+        let mut full_rows = Vec::new();
+        reader
+            .read_slot_atlas_rows(
+                meta_resync.slot_idx as usize,
+                meta_resync.atlas_dirty_y_start,
+                meta_resync.atlas_dirty_y_end,
+                &mut full_rows,
+            )
+            .expect("read resynced atlas rows");
+        assert_eq!(
+            full_rows.as_slice(),
+            &rt.runtime().text.atlas.data[0..(max_row as usize * ATLAS_SIZE as usize)]
+        );
+    }
+
+    #[test]
+    fn cpu_panel_runtime_grows_ring_automatically_when_instances_exceed_capacity() {
+        let tiny_layout = RingLayout::new(1, ATLAS_SIZE, 128).expect("tiny ring layout");
+        let state = TestState {
+            label: "Grow Ring".to_owned(),
+            clicks: 0,
+            queued_actions: Vec::new(),
+        };
+        let mut rt = CpuPanelRuntime::with_ring_layout(
+            "test-grow",
+            state,
+            test_view,
+            (300.0, 48.0),
+            1.0,
+            tiny_layout,
+        )
+        .expect("create with tiny ring");
+        assert!(rt.take_ring_reattach());
+
+        let meta = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("step triggers growth")
+            .expect("commit after growth");
+        assert!(meta.instance_count > 1);
+        assert!(
+            rt.take_ring_reattach(),
+            "growing memfd ring must request attach_ring"
+        );
+        assert!(rt.ring_layout().max_instances() >= meta.instance_count);
+    }
+
+    #[test]
+    fn rune_panel_component_routes_pointer_keyboard_and_drains_actions() {
+        let spec = SurfaceSpec::bar("bar:test", BarEdge::Top, 48.0);
+        let state = TestState {
+            label: "Click Me".to_owned(),
+            clicks: 0,
+            queued_actions: Vec::new(),
+        };
+        let mut panel = RunePanelComponent::new(spec, state, test_view)
+            .expect("create rune panel component")
+            .with_on_key(|s, ev, _tx| {
+                if ev.key == Key::Escape {
+                    s.queued_actions.push(ShellAction::HideLauncher);
+                    true
+                } else {
+                    false
+                }
+            })
+            .with_on_action_drain(|s, disp| {
+                for action in s.queued_actions.drain(..) {
+                    disp.dispatch(action);
+                }
+            });
+
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        panel.set_viewport((400.0, 48.0), 1.0);
+        let _ = panel
+            .step_frame(0.0, &dispatcher)
+            .expect("initial layout frame");
+
+        // Click inside the "btn" element at (40, 20).
+        panel.on_pointer_move(40.0, 20.0);
+        panel.on_pointer_button(40.0, 20.0, PointerButton::Primary, true);
+        panel.on_pointer_button(40.0, 20.0, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(0.0, &dispatcher)
+            .expect("frame after click");
+        assert_eq!(
+            rx.try_recv().expect("click action"),
+            ShellAction::CycleLayout
+        );
+
+        // Press Escape and verify on_key fires + drains HideLauncher.
+        panel.on_keyboard_enter();
+        panel.on_key(KeyEvent::from(Key::Escape), true, false, &dispatcher);
+        let _ = panel
+            .step_frame(0.0, &dispatcher)
+            .expect("frame after escape");
+        assert_eq!(
+            rx.try_recv().expect("escape action"),
+            ShellAction::HideLauncher
+        );
+    }
+
+    struct SimpleBarComponent {
+        spec: SurfaceSpec,
+    }
+
+    impl ShellComponent for SimpleBarComponent {
+        fn spec(&self) -> SurfaceSpec {
+            self.spec.clone()
+        }
+
+        fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
+            el().w_full()
+                .h_full()
+                .child(text(ctx.panel_id.as_str()).color(Color::WHITE))
+        }
+    }
+
+    #[test]
+    fn component_panel_driver_renders_shell_component_to_memfd() {
+        let hub = kylver_services::ServiceHub::offline();
+        let snap = std::sync::Arc::new(hub.snapshot());
+        let spec = SurfaceSpec::bar("bar:simple", BarEdge::Top, 30.0);
+        let ctx = SurfaceContext::new("bar:simple", snap, None, (320.0, 30.0), 1.0, true);
+        let dispatcher = ShellDispatcher::noop();
+        let mut driver = ComponentPanelDriver::new(
+            Box::new(SimpleBarComponent { spec }),
+            ctx,
+            dispatcher.clone(),
+        )
+        .expect("create component panel driver");
+
+        let meta = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step frame")
+            .expect("initial commit");
+        assert!(meta.instance_count > 0);
+        assert!(meta.atlas_dirty_y_end > meta.atlas_dirty_y_start);
+    }
+}

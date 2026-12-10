@@ -1,0 +1,1012 @@
+//! Declarative shell panel specs, reactive [`SurfaceContext`], [`ShellAction`] dispatch,
+//! [`ShellComponent`], and [`PanelDriver`] abstractions for `kylver_shell_v1`.
+
+use std::os::fd::BorrowedFd;
+use std::sync::{Arc, mpsc};
+
+use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec};
+use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+    Edge as ProtocolEdge, KeyboardInteractivity as ProtocolKeyboardInteractivity,
+    PanelLayer as ProtocolPanelLayer, PanelRole as ProtocolPanelRole,
+};
+pub use kylver_services::BarEdge;
+use kylver_services::{ServiceSlice, ShellSnapshot};
+use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
+use serde::{Deserialize, Serialize};
+
+use crate::overlay_host::LogicalRect;
+use crate::panel_runtime::PanelRuntimeError;
+
+/// Default logical output width used before the first `wl_output` / `configure` event arrives.
+pub const DEFAULT_OUTPUT_WIDTH: f32 = 1440.0;
+/// Default logical output height used before the first `wl_output` / `configure` event arrives.
+pub const DEFAULT_OUTPUT_HEIGHT: f32 = 900.0;
+
+/// Converts a [`BarEdge`] into its `kylver_shell_manager_v1::Edge` wire enum.
+#[must_use]
+pub const fn bar_edge_to_protocol(edge: BarEdge) -> ProtocolEdge {
+    match edge {
+        BarEdge::Top => ProtocolEdge::Top,
+        BarEdge::Bottom => ProtocolEdge::Bottom,
+        BarEdge::Left => ProtocolEdge::Left,
+        BarEdge::Right => ProtocolEdge::Right,
+    }
+}
+
+/// Parses a case-insensitive screen edge name (`"top"`, `"bottom"`, `"left"`, `"right"`).
+#[must_use]
+pub fn parse_bar_edge(raw: &str) -> Option<BarEdge> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "top" => Some(BarEdge::Top),
+        "bottom" => Some(BarEdge::Bottom),
+        "left" => Some(BarEdge::Left),
+        "right" => Some(BarEdge::Right),
+        _ => None,
+    }
+}
+
+/// Live Wayland output descriptor tracked from `wl_output` globals and panel `configure` events.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutputInfo {
+    /// Wayland registry global name for this `wl_output`.
+    pub global_name: u32,
+    /// Connector name reported by the compositor (e.g. `"DP-1"`, `"eDP-1"`).
+    pub connector_name: String,
+    /// Logical output width in Wayland points (accounting for scale and 90°/270° transforms).
+    pub logical_width: f32,
+    /// Logical output height in Wayland points (accounting for scale and 90°/270° transforms).
+    pub logical_height: f32,
+    /// Effective output scale factor (integer or fractional, always `> 0.0`).
+    pub scale: f32,
+    /// Refresh rate in millihertz (e.g. `120_000` for 120 Hz), or `0` if unknown.
+    pub refresh_mhz: u32,
+}
+
+impl OutputInfo {
+    /// Creates an [`OutputInfo`] with normalized finite dimensions and scale.
+    #[must_use]
+    pub fn new(
+        global_name: u32,
+        connector_name: impl Into<String>,
+        logical_width: f32,
+        logical_height: f32,
+        scale: f32,
+        refresh_mhz: u32,
+    ) -> Self {
+        let name = connector_name.into();
+        let connector_name = if name.trim().is_empty() {
+            format!("wl-output-{global_name}")
+        } else {
+            name
+        };
+        let eff_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let eff_w = if logical_width.is_finite() && logical_width > 0.0 {
+            logical_width
+        } else {
+            DEFAULT_OUTPUT_WIDTH
+        };
+        let eff_h = if logical_height.is_finite() && logical_height > 0.0 {
+            logical_height
+        } else {
+            DEFAULT_OUTPUT_HEIGHT
+        };
+        Self {
+            global_name,
+            connector_name,
+            logical_width: eff_w,
+            logical_height: eff_h,
+            scale: eff_scale,
+            refresh_mhz,
+        }
+    }
+
+    /// Returns the output's logical `(width, height)` in points.
+    #[must_use]
+    pub const fn logical_size(&self) -> (f32, f32) {
+        (self.logical_width, self.logical_height)
+    }
+
+    /// Returns the output's scale factor encoded in Wayland `1/120` fractional units.
+    #[must_use]
+    pub fn scale_120(&self) -> u32 {
+        let scaled = (self.scale * 120.0).round();
+        if scaled.is_finite() && scaled >= 1.0 {
+            scaled as u32
+        } else {
+            120
+        }
+    }
+}
+
+/// Lifecycle notification emitted whenever the Wayland `wl_output` topology changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutputChangeEvent {
+    /// A new Wayland output became available.
+    Added(OutputInfo),
+    /// An existing Wayland output changed geometry, scale, transform, or name.
+    Updated(OutputInfo),
+    /// A Wayland output was removed by the compositor.
+    Removed {
+        /// Registry global name of the removed output.
+        global_name: u32,
+        /// Connector name of the removed output.
+        connector_name: String,
+    },
+}
+
+/// Compositor Z-ordering layer for a `kylver_shell_panel_v1` surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SurfaceLayer {
+    /// Wallpaper and desktop background layer.
+    Background,
+    /// Below regular client windows.
+    Bottom,
+    /// Docked status bar layer above tiled windows.
+    #[default]
+    Bar,
+    /// Above regular windows and the status bar.
+    Top,
+    /// Topmost overlay layer above fullscreen windows.
+    Overlay,
+}
+
+impl SurfaceLayer {
+    /// Converts this layer into its `kylver_shell_manager_v1::PanelLayer` wire value.
+    #[must_use]
+    pub const fn to_protocol(self) -> ProtocolPanelLayer {
+        match self {
+            Self::Background => ProtocolPanelLayer::Background,
+            Self::Bottom => ProtocolPanelLayer::Bottom,
+            Self::Bar => ProtocolPanelLayer::Bar,
+            Self::Top => ProtocolPanelLayer::Top,
+            Self::Overlay => ProtocolPanelLayer::Overlay,
+        }
+    }
+
+    /// Returns the canonical lowercase string label matching `PanelSummary::layer`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Bottom => "bottom",
+            Self::Bar => "bar",
+            Self::Top => "top",
+            Self::Overlay => "overlay",
+        }
+    }
+}
+
+/// Semantic desktop chrome role for a `kylver_shell_panel_v1` surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PanelRole {
+    /// Edge-docked or floating status bar.
+    #[default]
+    Bar,
+    /// Centered start menu or application launcher.
+    Launcher,
+    /// Anchored popup or quick-settings panel.
+    Panel,
+    /// Centered modal dialog or picker.
+    Modal,
+    /// Non-interactive on-screen display or HUD.
+    Hud,
+    /// Notification toast overlay.
+    Notification,
+}
+
+impl PanelRole {
+    /// Converts this role into its `kylver_shell_manager_v1::PanelRole` wire value.
+    #[must_use]
+    pub const fn to_protocol(self) -> ProtocolPanelRole {
+        match self {
+            Self::Bar => ProtocolPanelRole::Bar,
+            Self::Launcher => ProtocolPanelRole::Launcher,
+            Self::Panel => ProtocolPanelRole::Panel,
+            Self::Modal => ProtocolPanelRole::Modal,
+            Self::Hud => ProtocolPanelRole::Hud,
+            Self::Notification => ProtocolPanelRole::Notification,
+        }
+    }
+
+    /// Returns the canonical lowercase string label matching `PanelSummary::role`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bar => "bar",
+            Self::Launcher => "launcher",
+            Self::Panel => "panel",
+            Self::Modal => "modal",
+            Self::Hud => "hud",
+            Self::Notification => "notification",
+        }
+    }
+}
+
+/// Keyboard focus policy for a `kylver_shell_panel_v1` surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyboardMode {
+    /// Panel never takes keyboard focus (e.g. status bar, passive HUD).
+    #[default]
+    None,
+    /// Panel takes keyboard focus when clicked or activated.
+    OnDemand,
+    /// Panel holds an exclusive keyboard grab while visible (e.g. Start Menu launcher).
+    Exclusive,
+}
+
+impl KeyboardMode {
+    /// Converts this mode into its `kylver_shell_manager_v1::KeyboardInteractivity` wire value.
+    #[must_use]
+    pub const fn to_protocol(self) -> ProtocolKeyboardInteractivity {
+        match self {
+            Self::None => ProtocolKeyboardInteractivity::None,
+            Self::OnDemand => ProtocolKeyboardInteractivity::OnDemand,
+            Self::Exclusive => ProtocolKeyboardInteractivity::Exclusive,
+        }
+    }
+
+    /// Returns `true` when this mode accepts compositor keyboard focus.
+    #[must_use]
+    pub const fn takes_keys(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Declarative screen placement for a `kylver_shell_panel_v1` surface.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SurfacePlacement {
+    /// Edge-anchored horizontal or vertical bar spanning the output edge.
+    Bar {
+        /// Screen edge where the bar is attached.
+        edge: BarEdge,
+        /// Bar thickness in logical pixels (height for top/bottom, width for left/right).
+        thickness: f32,
+        /// Horizontal inset applied on both ends when floating bar mode is active.
+        floating_margin_x: f32,
+        /// Vertical inset applied when floating bar mode is active.
+        floating_margin_y: f32,
+    },
+    /// Explicitly positioned output-local logical rectangle.
+    Rect(LogicalRect),
+    /// Full-output overlay covering `(0, 0, output_width, output_height)`.
+    FullScreen,
+}
+
+impl SurfacePlacement {
+    /// Returns `true` if this placement describes a screen-edge bar.
+    #[must_use]
+    pub const fn is_bar(&self) -> bool {
+        matches!(self, Self::Bar { .. })
+    }
+
+    /// Returns the anchored [`BarEdge`] for bar placements, or `None` otherwise.
+    #[must_use]
+    pub const fn bar_edge(&self) -> Option<BarEdge> {
+        match *self {
+            Self::Bar { edge, .. } => Some(edge),
+            Self::Rect(_) | Self::FullScreen => None,
+        }
+    }
+
+    /// Resolves this placement into an output-local [`LogicalRect`] for `output_size`.
+    #[must_use]
+    pub fn resolve_rect(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
+        let mon_w = if output_size.0.is_finite() && output_size.0 >= 1.0 {
+            output_size.0
+        } else {
+            DEFAULT_OUTPUT_WIDTH
+        };
+        let mon_h = if output_size.1.is_finite() && output_size.1 >= 1.0 {
+            output_size.1
+        } else {
+            DEFAULT_OUTPUT_HEIGHT
+        };
+
+        match *self {
+            Self::Bar {
+                edge,
+                thickness,
+                floating_margin_x,
+                floating_margin_y,
+            } => {
+                let t = if thickness.is_finite() && thickness > 0.0 {
+                    thickness
+                } else {
+                    30.0
+                };
+                let fx = if floating && floating_margin_x.is_finite() {
+                    floating_margin_x.max(0.0)
+                } else {
+                    0.0
+                };
+                let fy = if floating && floating_margin_y.is_finite() {
+                    floating_margin_y.max(0.0)
+                } else {
+                    0.0
+                };
+                match edge {
+                    BarEdge::Top => {
+                        let w = (mon_w - 2.0 * fx).max(1.0);
+                        LogicalRect {
+                            x: ((mon_w - w) * 0.5).max(0.0),
+                            y: fy,
+                            width: w,
+                            height: t.min(mon_h),
+                        }
+                    }
+                    BarEdge::Bottom => {
+                        let w = (mon_w - 2.0 * fx).max(1.0);
+                        let h = t.min(mon_h);
+                        LogicalRect {
+                            x: ((mon_w - w) * 0.5).max(0.0),
+                            y: (mon_h - h - fy).max(0.0),
+                            width: w,
+                            height: h,
+                        }
+                    }
+                    BarEdge::Left => {
+                        let h = (mon_h - 2.0 * fy).max(1.0);
+                        LogicalRect {
+                            x: fx,
+                            y: ((mon_h - h) * 0.5).max(0.0),
+                            width: t.min(mon_w),
+                            height: h,
+                        }
+                    }
+                    BarEdge::Right => {
+                        let h = (mon_h - 2.0 * fy).max(1.0);
+                        let w = t.min(mon_w);
+                        LogicalRect {
+                            x: (mon_w - w - fx).max(0.0),
+                            y: ((mon_h - h) * 0.5).max(0.0),
+                            width: w,
+                            height: h,
+                        }
+                    }
+                }
+            }
+            Self::Rect(rect) => LogicalRect {
+                x: if rect.x.is_finite() { rect.x } else { 0.0 },
+                y: if rect.y.is_finite() { rect.y } else { 0.0 },
+                width: if rect.width.is_finite() && rect.width >= 1.0 {
+                    rect.width
+                } else {
+                    1.0
+                },
+                height: if rect.height.is_finite() && rect.height >= 1.0 {
+                    rect.height
+                } else {
+                    1.0
+                },
+            },
+            Self::FullScreen => LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: mon_w,
+                height: mon_h,
+            },
+        }
+    }
+}
+
+/// Declarative metadata describing a managed `kylver_shell_panel_v1` surface.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceSpec {
+    /// Stable shell panel identifier (e.g. `"bar:DP-1"`, `"launcher"`).
+    pub panel_id: String,
+    /// Semantic role of the panel.
+    pub role: PanelRole,
+    /// Compositor Z-ordering layer.
+    pub layer: SurfaceLayer,
+    /// Edge or geometric placement strategy on its assigned output.
+    pub placement: SurfacePlacement,
+    /// Optional exclusive zone reservation `(edge, thickness_px)`.
+    pub exclusive_zone: Option<(BarEdge, u32)>,
+    /// Keyboard focus policy while the panel is visible.
+    pub keyboard_mode: KeyboardMode,
+    /// Whether the panel starts visible immediately upon mounting.
+    pub initially_visible: bool,
+    /// Frosted-glass backdrop blur radius in logical pixels (`0` disables blur).
+    pub glass_blur_px: u32,
+    /// Surface opacity in `0..=255` (`255` = fully opaque).
+    pub glass_opacity_u8: u8,
+}
+
+impl SurfaceSpec {
+    /// Builds a default docked status bar specification for `panel_id`, `edge`, and `thickness`.
+    #[must_use]
+    pub fn bar(panel_id: impl Into<String>, edge: BarEdge, thickness: f32) -> Self {
+        let zone_px = if thickness.is_finite() && thickness > 0.0 {
+            thickness.ceil() as u32
+        } else {
+            30
+        };
+        Self {
+            panel_id: panel_id.into(),
+            role: PanelRole::Bar,
+            layer: SurfaceLayer::Bar,
+            placement: SurfacePlacement::Bar {
+                edge,
+                thickness: thickness.max(1.0),
+                floating_margin_x: 8.0,
+                floating_margin_y: 6.0,
+            },
+            exclusive_zone: Some((edge, zone_px)),
+            keyboard_mode: KeyboardMode::None,
+            initially_visible: true,
+            glass_blur_px: 0,
+            glass_opacity_u8: u8::MAX,
+        }
+    }
+
+    /// Builds a default fullscreen interactive launcher specification (hidden on start,
+    /// `Overlay` layer, `Exclusive` keyboard grab while visible).
+    #[must_use]
+    pub fn launcher(panel_id: impl Into<String>) -> Self {
+        Self {
+            panel_id: panel_id.into(),
+            role: PanelRole::Launcher,
+            layer: SurfaceLayer::Overlay,
+            placement: SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::Exclusive,
+            initially_visible: false,
+            glass_blur_px: 18,
+            glass_opacity_u8: 235,
+        }
+    }
+
+    /// Builds a fixed-rectangle panel specification.
+    #[must_use]
+    pub fn rect(
+        panel_id: impl Into<String>,
+        role: PanelRole,
+        layer: SurfaceLayer,
+        rect: LogicalRect,
+    ) -> Self {
+        Self {
+            panel_id: panel_id.into(),
+            role,
+            layer,
+            placement: SurfacePlacement::Rect(rect),
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::OnDemand,
+            initially_visible: false,
+            glass_blur_px: 14,
+            glass_opacity_u8: 240,
+        }
+    }
+
+    /// Returns the default [`PanelGlassSpec`] declared by this surface spec.
+    #[must_use]
+    pub const fn glass_spec(&self) -> PanelGlassSpec {
+        PanelGlassSpec {
+            blur_px: self.glass_blur_px,
+            opacity_u8: self.glass_opacity_u8,
+        }
+    }
+
+    /// Resolves this panel's output-local logical rectangle for `output_size` and floating mode.
+    #[must_use]
+    pub fn resolve_geometry(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
+        self.placement.resolve_rect(output_size, floating)
+    }
+}
+
+/// Immutable reactive state snapshot and geometry context delivered to a shell panel.
+#[derive(Clone, Debug)]
+pub struct SurfaceContext {
+    /// Stable panel identifier.
+    pub panel_id: String,
+    /// Shared immutable snapshot of all reactive shell services.
+    pub snapshot: Arc<ShellSnapshot>,
+    /// Assigned Wayland output info, if bound to a specific output.
+    pub output: Option<OutputInfo>,
+    /// Current logical panel viewport `(width, height)` in points.
+    pub logical_size: (f32, f32),
+    /// Active fractional or integer output scale factor.
+    pub scale: f32,
+    /// Whether this panel is currently visible.
+    pub visible: bool,
+    /// Identifier of the bar widget currently owning an active popup/panel, if any.
+    pub active_popout_owner: Option<String>,
+}
+
+impl SurfaceContext {
+    /// Creates a new [`SurfaceContext`] for `panel_id`.
+    #[must_use]
+    pub fn new(
+        panel_id: impl Into<String>,
+        snapshot: Arc<ShellSnapshot>,
+        output: Option<OutputInfo>,
+        logical_size: (f32, f32),
+        scale: f32,
+        visible: bool,
+    ) -> Self {
+        Self {
+            panel_id: panel_id.into(),
+            snapshot,
+            output,
+            logical_size,
+            scale: if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            },
+            visible,
+            active_popout_owner: None,
+        }
+    }
+
+    /// Returns `true` if `owner_id` currently owns an open popup or panel.
+    #[must_use]
+    pub fn is_popout_owner(&self, owner_id: &str) -> bool {
+        self.active_popout_owner.as_deref() == Some(owner_id)
+    }
+
+    /// Returns the connector name of this panel's assigned output, if known.
+    #[must_use]
+    pub fn output_name(&self) -> Option<&str> {
+        self.output.as_ref().map(|o| o.connector_name.as_str())
+    }
+
+    /// Returns the assigned output's logical `(width, height)`, falling back to the panel's own
+    /// logical size or default monitor dimensions.
+    #[must_use]
+    pub fn output_size(&self) -> (f32, f32) {
+        self.output.as_ref().map_or_else(
+            || {
+                let w = if self.logical_size.0.is_finite() && self.logical_size.0 >= 1.0 {
+                    self.logical_size.0
+                } else {
+                    DEFAULT_OUTPUT_WIDTH
+                };
+                let h = if self.logical_size.1.is_finite() && self.logical_size.1 >= 1.0 {
+                    self.logical_size.1
+                } else {
+                    DEFAULT_OUTPUT_HEIGHT
+                };
+                (w, h)
+            },
+            OutputInfo::logical_size,
+        )
+    }
+}
+
+/// Typed actions emitted by shell components to drive the compositor, services, or [`crate::ShellHost`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellAction {
+    /// Activate a 1-based compositor workspace.
+    SwitchWorkspace(u32),
+    /// Cycle the active workspace to the next registered layout plugin.
+    CycleLayout,
+    /// Select a named layout plugin on the active workspace.
+    SetLayout(String),
+    /// Focus a compositor top-level window by 64-bit identifier.
+    FocusWindow(u64),
+    /// Request closure of a compositor top-level window by 64-bit identifier.
+    CloseWindow(u64),
+    /// Toggle floating mode on a compositor top-level window by 64-bit identifier.
+    ToggleFloat(u64),
+    /// Reload theme TOML files locally and notify the compositor.
+    ReloadTheme,
+    /// Reveal a mounted shell panel by `panel_id`.
+    ShowPanel(String),
+    /// Hide a mounted shell panel by `panel_id`.
+    HidePanel(String),
+    /// Toggle visibility of a mounted shell panel by `panel_id`.
+    TogglePanel(String),
+    /// Toggle the launcher panel, optionally navigating to `route`.
+    ToggleLauncher(Option<String>),
+    /// Reveal the launcher panel, optionally navigating to `route`.
+    ShowLauncher(Option<String>),
+    /// Hide the launcher panel and release its keyboard grab.
+    HideLauncher,
+    /// Explicitly set visibility on panel `id`.
+    SetPanelVisibility {
+        /// Stable panel identifier.
+        id: String,
+        /// Target visibility state.
+        visible: bool,
+    },
+    /// Dynamically update keyboard interactivity on panel `id`.
+    SetKeyboardMode {
+        /// Stable panel identifier.
+        id: String,
+        /// New keyboard focus policy.
+        mode: KeyboardMode,
+    },
+    /// Spawn a detached desktop application inheriting `WAYLAND_DISPLAY` / `DISPLAY`.
+    LaunchApp {
+        /// Executable name or path.
+        program: String,
+        /// Command-line arguments passed directly to `program`.
+        args: Vec<String>,
+        /// When `true`, wrap `program` inside the user's terminal emulator.
+        terminal: bool,
+    },
+    /// Open a local file or directory path via `xdg-open`.
+    OpenFile(String),
+    /// Pin a launcher item identifier in `pins.toml`.
+    PinItem(String),
+    /// Unpin a launcher item identifier in `pins.toml`.
+    UnpinItem(String),
+    /// Apply a named bundled theme preset locally in `ServiceHub`.
+    ApplyThemePreset(String),
+    /// Gracefully shut down the `kylver-shell` daemon.
+    Quit,
+}
+
+/// Thread-safe handle allowing any component event handler to queue [`ShellAction`]s back to
+/// [`crate::ShellHost`].
+#[derive(Clone)]
+pub struct ShellDispatcher {
+    handler: Arc<dyn Fn(ShellAction) + Send + Sync>,
+}
+
+impl std::fmt::Debug for ShellDispatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellDispatcher").finish_non_exhaustive()
+    }
+}
+
+impl ShellDispatcher {
+    /// Creates a new dispatcher backed by `handler`.
+    #[must_use]
+    pub fn new(handler: impl Fn(ShellAction) + Send + Sync + 'static) -> Self {
+        Self {
+            handler: Arc::new(handler),
+        }
+    }
+
+    /// Creates a dispatcher that forwards [`ShellAction`]s into a `calloop` channel.
+    #[must_use]
+    pub fn from_calloop(sender: calloop::channel::Sender<ShellAction>) -> Self {
+        Self::new(move |action| {
+            if let Err(err) = sender.send(action) {
+                tracing::debug!(error = %err, "shell action channel closed");
+            }
+        })
+    }
+
+    /// Creates a dispatcher that forwards [`ShellAction`]s into a standard `mpsc` channel.
+    #[must_use]
+    pub fn from_mpsc(sender: mpsc::Sender<ShellAction>) -> Self {
+        Self::new(move |action| {
+            let _ = sender.send(action);
+        })
+    }
+
+    /// Creates a no-op dispatcher (useful for isolated unit tests and previews).
+    #[must_use]
+    pub fn noop() -> Self {
+        Self::new(|_| {})
+    }
+
+    /// Dispatches a [`ShellAction`] to the shell host.
+    pub fn dispatch(&self, action: ShellAction) {
+        (self.handler)(action);
+    }
+}
+
+/// Object-safe runtime driver hosted by [`crate::ShellHost`] for each mounted shell panel.
+///
+/// Implemented automatically by [`crate::RunePanelComponent`] (for stateful concrete Rune
+/// state types `S`) and [`crate::ComponentPanelDriver`] (for [`ShellComponent`] trait objects).
+pub trait PanelDriver: 'static {
+    /// Returns this panel's declarative [`SurfaceSpec`].
+    fn spec(&self) -> &SurfaceSpec;
+
+    /// Returns the reactive [`ServiceSlice`] domains that wake this panel on update.
+    fn interested_slices(&self) -> &'static [ServiceSlice] {
+        &ServiceSlice::ALL
+    }
+
+    /// Returns a borrowed `memfd` file descriptor for `kylver_shell_panel_v1.attach_ring`.
+    fn ring_fd(&self) -> BorrowedFd<'_>;
+
+    /// Returns the total byte length of the active `memfd` ring.
+    fn ring_byte_size(&self) -> u32;
+
+    /// Returns `true` (and resets the flag) if the backing `memfd` ring was recreated (e.g. grew
+    /// to hold more instances) and must be re-attached via `attach_ring`.
+    fn take_ring_reattach(&mut self) -> bool;
+
+    /// Updates the panel's logical viewport `(width, height)` and fractional/integer scale.
+    fn set_viewport(&mut self, logical_size: (f32, f32), scale: f32);
+
+    /// Updates panel visibility and invokes component show/hide hooks when visibility changes.
+    fn set_visible(&mut self, visible: bool);
+
+    /// Returns `true` when this panel is currently visible.
+    fn is_visible(&self) -> bool;
+
+    /// Applies an updated reactive [`SurfaceContext`].
+    fn on_context(&mut self, ctx: &SurfaceContext);
+
+    /// Forwards a panel-local pointer motion event into the CPU-only Rune runtime.
+    fn on_pointer_move(&mut self, x: f32, y: f32);
+
+    /// Forwards a panel-local pointer button press/release into the CPU-only Rune runtime.
+    fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool);
+
+    /// Forwards a panel-local scroll delta `(dx, dy)` (Rune sign convention) into the runtime.
+    fn on_pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32);
+
+    /// Notifies the runtime that the pointer left this panel surface.
+    fn on_pointer_leave(&mut self);
+
+    /// Notifies the runtime that this panel gained Wayland keyboard focus.
+    fn on_keyboard_enter(&mut self);
+
+    /// Notifies the runtime that this panel lost Wayland keyboard focus.
+    fn on_keyboard_leave(&mut self);
+
+    /// Forwards a translated keyboard press, auto-repeat, or release event.
+    fn on_key(
+        &mut self,
+        event: KeyEvent,
+        pressed: bool,
+        repeat: bool,
+        dispatcher: &ShellDispatcher,
+    ) -> bool;
+
+    /// Updates active keyboard modifiers and lock state.
+    fn on_modifiers(&mut self, mods: Mods, mod_state: KeyModifierState);
+
+    /// Handles a relayed `launcher_command`, `bar_command`, or `shell_command` IPC action.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message sent back via `shell_reply`.
+    fn on_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<serde_json::Value, String>;
+
+    /// Invalidates cached atlas tracking after a compositor `gpu_reset` so the next commit uploads
+    /// all live `R8` glyph atlas rows (`0..max_seen_row`).
+    fn on_gpu_reset(&mut self);
+
+    /// Acknowledges compositor completion of `(slot_idx, frame_seq)`.
+    fn on_frame_done(&mut self, slot_idx: u32, frame_seq: u32);
+
+    /// Returns `true` when this panel is dirty, animating, or needs an atlas resync.
+    fn needs_frame(&self) -> bool;
+
+    /// Steps Rune by `dt` seconds when needed, writes 128-byte instances and dirty `R8` atlas rows
+    /// into the alternating `memfd` ring slot, drains queued component actions, and returns
+    /// `Ok(Some(meta))` when a new frame should be committed (or `Ok(None)` when idle).
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if `memfd` ring I/O or allocation fails.
+    fn step_frame(
+        &mut self,
+        dt: f64,
+        dispatcher: &ShellDispatcher,
+    ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError>;
+
+    /// Returns the panel's current [`PanelGlassSpec`] (may vary dynamically with theme/config).
+    fn glass_spec(&self) -> PanelGlassSpec {
+        self.spec().glass_spec()
+    }
+
+    /// Returns the panel's current [`KeyboardMode`].
+    fn keyboard_mode(&self) -> KeyboardMode {
+        self.spec().keyboard_mode
+    }
+
+    /// Computes this panel's desired output-local logical rectangle on `output_size`.
+    fn desired_geometry(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
+        self.spec().resolve_geometry(output_size, floating)
+    }
+
+    /// Returns the panel's desired exclusive zone reservation `(edge, size_px)`, or `None` when
+    /// hidden, floating, or non-bar.
+    fn desired_exclusive_zone(&self, floating: bool) -> Option<(BarEdge, u32)> {
+        if !self.is_visible() || (self.spec().placement.is_bar() && floating) {
+            None
+        } else {
+            self.spec().exclusive_zone
+        }
+    }
+}
+
+/// Rune state container hosted inside [`crate::ComponentPanelDriver`] for [`ShellComponent`]
+/// implementations.
+pub struct ComponentHost {
+    /// Mounted shell component.
+    pub component: Box<dyn ShellComponent>,
+    /// Latest reactive surface context.
+    pub ctx: SurfaceContext,
+    /// Action dispatcher back to [`crate::ShellHost`].
+    pub dispatcher: ShellDispatcher,
+}
+
+impl ComponentHost {
+    /// Creates a new [`ComponentHost`].
+    #[must_use]
+    pub fn new(
+        component: Box<dyn ShellComponent>,
+        ctx: SurfaceContext,
+        dispatcher: ShellDispatcher,
+    ) -> Self {
+        Self {
+            component,
+            ctx,
+            dispatcher,
+        }
+    }
+
+    /// Emits a [`ShellAction`] through the host dispatcher.
+    pub fn dispatch(&self, action: ShellAction) {
+        self.dispatcher.dispatch(action);
+    }
+}
+
+/// Modular desktop shell component rendered through a shared [`ComponentHost`] Rune state.
+///
+/// For components that benefit from owning a dedicated concrete Rune state type `S` (such as a
+/// text-input-heavy launcher or rich status bar), see [`crate::RunePanelComponent`].
+pub trait ShellComponent: 'static {
+    /// Declares this component's panel role, layer, placement, and glass defaults.
+    fn spec(&self) -> SurfaceSpec;
+
+    /// Renders this component's Rune element tree from the latest [`SurfaceContext`].
+    fn view(&self, ctx: &SurfaceContext, cx: &mut Cx<ComponentHost>) -> El;
+
+    /// Returns the reactive [`ServiceSlice`] domains this component subscribes to.
+    fn interested_slices(&self) -> &'static [ServiceSlice] {
+        &ServiceSlice::ALL
+    }
+
+    /// Optional lifecycle hook invoked when this panel is shown.
+    fn on_show(&mut self) {}
+
+    /// Optional lifecycle hook invoked when this panel is hidden.
+    fn on_hide(&mut self) {}
+
+    /// Optional keyboard handler for focusable panels (`KeyboardMode::OnDemand` / `Exclusive`).
+    fn on_key(
+        &mut self,
+        _ctx: &SurfaceContext,
+        _key: &KeyEvent,
+        _tx: &mut Tx,
+        _dispatcher: &ShellDispatcher,
+    ) -> bool {
+        false
+    }
+
+    /// Optional IPC command handler (`kylverctl shell dispatch <panel_id> <action> [args...]`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error message when `action` is unsupported or invalid.
+    fn on_command(
+        &mut self,
+        action: &str,
+        _args: &[String],
+        _dispatcher: &ShellDispatcher,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!(
+            "panel `{}` does not handle command `{action}`",
+            self.spec().panel_id
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn surface_enums_map_to_protocol_wire_values() {
+        assert_eq!(SurfaceLayer::Background.to_protocol() as u32, 0);
+        assert_eq!(SurfaceLayer::Bottom.to_protocol() as u32, 1);
+        assert_eq!(SurfaceLayer::Bar.to_protocol() as u32, 2);
+        assert_eq!(SurfaceLayer::Top.to_protocol() as u32, 3);
+        assert_eq!(SurfaceLayer::Overlay.to_protocol() as u32, 4);
+
+        assert_eq!(PanelRole::Bar.to_protocol() as u32, 0);
+        assert_eq!(PanelRole::Launcher.to_protocol() as u32, 1);
+        assert_eq!(PanelRole::Panel.to_protocol() as u32, 2);
+        assert_eq!(PanelRole::Modal.to_protocol() as u32, 3);
+        assert_eq!(PanelRole::Hud.to_protocol() as u32, 4);
+        assert_eq!(PanelRole::Notification.to_protocol() as u32, 5);
+
+        assert_eq!(KeyboardMode::None.to_protocol() as u32, 0);
+        assert_eq!(KeyboardMode::OnDemand.to_protocol() as u32, 1);
+        assert_eq!(KeyboardMode::Exclusive.to_protocol() as u32, 2);
+        assert!(!KeyboardMode::None.takes_keys());
+        assert!(KeyboardMode::OnDemand.takes_keys());
+        assert!(KeyboardMode::Exclusive.takes_keys());
+
+        assert_eq!(bar_edge_to_protocol(BarEdge::Top) as u32, 1);
+        assert_eq!(bar_edge_to_protocol(BarEdge::Bottom) as u32, 2);
+        assert_eq!(bar_edge_to_protocol(BarEdge::Left) as u32, 3);
+        assert_eq!(bar_edge_to_protocol(BarEdge::Right) as u32, 4);
+        assert_eq!(parse_bar_edge("TOP"), Some(BarEdge::Top));
+        assert_eq!(parse_bar_edge("left"), Some(BarEdge::Left));
+        assert_eq!(parse_bar_edge("invalid"), None);
+    }
+
+    #[test]
+    fn bar_placement_resolves_docked_and_floating_geometry() {
+        let top_bar = SurfaceSpec::bar("bar:DP-1", BarEdge::Top, 32.0);
+        assert_eq!(
+            top_bar.resolve_geometry((1920.0, 1080.0), false),
+            LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 32.0,
+            }
+        );
+        assert_eq!(
+            top_bar.resolve_geometry((1920.0, 1080.0), true),
+            LogicalRect {
+                x: 8.0,
+                y: 6.0,
+                width: 1904.0,
+                height: 32.0,
+            }
+        );
+
+        let right_bar = SurfaceSpec::bar("bar:DP-2", BarEdge::Right, 40.0);
+        assert_eq!(
+            right_bar.resolve_geometry((1920.0, 1080.0), false),
+            LogicalRect {
+                x: 1880.0,
+                y: 0.0,
+                width: 40.0,
+                height: 1080.0,
+            }
+        );
+    }
+
+    #[test]
+    fn shell_dispatcher_forwards_actions_via_mpsc_and_calloop() {
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        dispatcher.dispatch(ShellAction::SwitchWorkspace(3));
+        dispatcher.dispatch(ShellAction::CycleLayout);
+        dispatcher.dispatch(ShellAction::LaunchApp {
+            program: "foot".to_owned(),
+            args: vec!["--title".to_owned(), "Shell".to_owned()],
+            terminal: false,
+        });
+        dispatcher.dispatch(ShellAction::Quit);
+
+        assert_eq!(
+            rx.recv().expect("action 1"),
+            ShellAction::SwitchWorkspace(3)
+        );
+        assert_eq!(rx.recv().expect("action 2"), ShellAction::CycleLayout);
+        assert_eq!(
+            rx.recv().expect("action 3"),
+            ShellAction::LaunchApp {
+                program: "foot".to_owned(),
+                args: vec!["--title".to_owned(), "Shell".to_owned()],
+                terminal: false,
+            }
+        );
+        assert_eq!(rx.recv().expect("action 4"), ShellAction::Quit);
+
+        let (calloop_tx, calloop_rx) = calloop::channel::channel();
+        let calloop_disp = ShellDispatcher::from_calloop(calloop_tx);
+        calloop_disp.dispatch(ShellAction::ToggleLauncher(Some("apps".to_owned())));
+        assert_eq!(
+            calloop_rx.try_recv().expect("calloop action"),
+            ShellAction::ToggleLauncher(Some("apps".to_owned()))
+        );
+    }
+}
