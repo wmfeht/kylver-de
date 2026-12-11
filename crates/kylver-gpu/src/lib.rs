@@ -2,6 +2,8 @@
 //! zero-copy DMA-BUF export bridge, and out-of-process Rune panel renderer host.
 
 pub mod atlas_mirror;
+pub mod backdrop_blur;
+pub mod capture_readback;
 pub mod client_import;
 pub mod device;
 pub mod direct_scanout;
@@ -12,6 +14,14 @@ pub mod format_table;
 pub mod panel_host;
 
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
+pub use backdrop_blur::{
+    BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, MAX_BLUR_RADIUS_PX,
+    MAX_SHADOW_RADIUS_PX, compute_scissor_rect,
+};
+pub use capture_readback::{
+    AsyncCaptureReadback, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
+    CaptureSlotTicket, DEFAULT_CAPTURE_SLOT_COUNT, aligned_bytes_per_row,
+};
 pub use client_import::{
     ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
     DmabufPlaneDesc, ImportedClientTexture, MAX_DMABUF_PLANES, ShmTextureCache,
