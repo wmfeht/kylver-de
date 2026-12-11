@@ -3,6 +3,7 @@
 
 pub mod atlas_mirror;
 pub mod device;
+pub mod direct_scanout;
 pub mod dmabuf_bridge;
 pub mod error;
 pub mod panel_host;
@@ -10,6 +11,11 @@ pub mod panel_host;
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
 pub use device::{
     DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
+};
+pub use direct_scanout::{
+    DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats, OutputScanoutCaps,
+    OutputTransform, OverlayBlocker, OverlayBlockerKind, ScanoutCandidateSurface,
+    ScanoutFormatModifier, evaluate_direct_scanout,
 };
 pub use dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
