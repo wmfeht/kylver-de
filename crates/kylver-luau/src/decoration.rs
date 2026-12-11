@@ -153,7 +153,7 @@ impl LuauDecorationPlugin {
     /// Returns [`LuauError`] if an exported `resolve(ctx)` hook fails or exceeds the budget.
     pub fn resolve_spec(
         &mut self,
-        ctx: &WindowDecorationContext,
+        ctx: &WindowDecorationContext<'_>,
         theme_revision: u64,
     ) -> Result<DecorationSpec, LuauError> {
         let Some(lua) = self.dynamic_vm.as_ref() else {
@@ -202,7 +202,11 @@ impl LuauDecorationPlugin {
 }
 
 impl DecorationProvider for LuauDecorationPlugin {
-    fn resolve(&mut self, ctx: &WindowDecorationContext, theme_revision: u64) -> DecorationSpec {
+    fn resolve(
+        &mut self,
+        ctx: &WindowDecorationContext<'_>,
+        theme_revision: u64,
+    ) -> DecorationSpec {
         match self.resolve_spec(ctx, theme_revision) {
             Ok(spec) => spec,
             Err(err) => {
@@ -457,7 +461,11 @@ impl DecorationPluginRegistry {
 }
 
 impl DecorationProvider for DecorationPluginRegistry {
-    fn resolve(&mut self, ctx: &WindowDecorationContext, theme_revision: u64) -> DecorationSpec {
+    fn resolve(
+        &mut self,
+        ctx: &WindowDecorationContext<'_>,
+        theme_revision: u64,
+    ) -> DecorationSpec {
         if let Some(plugin) = self.loaded.get_mut(&self.active_id) {
             return plugin.resolve(ctx, theme_revision);
         }
@@ -476,7 +484,7 @@ fn user_decorations_dir() -> Option<PathBuf> {
 
 fn build_decoration_ctx(
     lua: &Lua,
-    ctx: &WindowDecorationContext,
+    ctx: &WindowDecorationContext<'_>,
     defaults: &BTreeMap<String, DefaultValue>,
 ) -> mlua::Result<Table> {
     let tbl = lua.create_table()?;
@@ -495,11 +503,11 @@ fn build_decoration_ctx(
         "decoration_style",
         decoration_style_str(ctx.decoration_style),
     )?;
-    tbl.set("layout_id", ctx.layout_id.as_str())?;
+    tbl.set("layout_id", ctx.layout_id)?;
     tbl.set("workspace", ctx.workspace)?;
     tbl.set("window_count", ctx.window_count)?;
-    tbl.set("app_id", ctx.app_id.as_str())?;
-    tbl.set("title", ctx.title.as_str())?;
+    tbl.set("app_id", ctx.app_id)?;
+    tbl.set("title", ctx.title)?;
     tbl.set("in_overview", ctx.in_overview)?;
     tbl.set("overview_selected", ctx.overview_selected)?;
     tbl.set("overview_hovered", ctx.overview_hovered)?;
@@ -1205,7 +1213,7 @@ return {
         let ctx = WindowDecorationContext {
             window_id: WindowId(1),
             focused: true,
-            app_id: "com.mitchellh.ghostty".to_owned(),
+            app_id: "com.mitchellh.ghostty",
             ..WindowDecorationContext::default()
         };
         let spec = plugin.resolve(&ctx, 1);

@@ -224,6 +224,11 @@ pub struct KylverState {
     pub decoration_registry: DecorationPluginRegistry,
     /// Stateful Rune SSD engine (token look cache, spring transitions, Instance compiler).
     pub ssd_engine: SsdEngine,
+    /// Set to `true` whenever decoration-relevant window, layout, theme, or plugin state changes.
+    decorations_dirty: bool,
+    /// Counts `sync_window_decorations_state` invocations in unit tests.
+    #[cfg(test)]
+    decoration_sync_count: usize,
     /// Live `notify` filesystem watcher for `.luau` layout, decoration, and workflow hot-reloads.
     pub plugin_watcher: Option<PluginWatcher>,
     /// Live `notify` filesystem watcher for layered `theme.toml` and `themes/*.toml` reloads.
@@ -549,6 +554,9 @@ impl KylverState {
             workflow_registry,
             decoration_registry,
             ssd_engine,
+            decorations_dirty: true,
+            #[cfg(test)]
+            decoration_sync_count: 0,
             plugin_watcher,
             theme_watcher,
             theme_store,
@@ -735,6 +743,7 @@ impl KylverState {
         if should_broadcast {
             self.push_shell_state_snapshot();
         }
+        self.decorations_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -923,6 +932,7 @@ impl KylverState {
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         snap
     }
@@ -969,6 +979,7 @@ impl KylverState {
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         Ok(snap)
     }
@@ -1000,6 +1011,7 @@ impl KylverState {
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         Ok(canonical)
     }
@@ -1007,6 +1019,7 @@ impl KylverState {
     /// Rescans and reloads all `.luau` window decoration packs from disk.
     pub fn reload_decorations(&mut self) {
         self.decoration_registry.rescan_and_reload();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -1079,6 +1092,7 @@ impl KylverState {
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         Ok(snap)
     }
@@ -1105,6 +1119,7 @@ impl KylverState {
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         snap
     }
@@ -1173,6 +1188,7 @@ impl KylverState {
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         snap
     }
@@ -1375,8 +1391,15 @@ impl KylverState {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
+        let scale_was_animating = self.reconciler.is_scale_animating();
         let pose_anim = self.reconciler.reconcile(&self.core, dt);
-        let ssd_anim = self.update_window_decorations(dt);
+        let snap = self.theme_store.snapshot();
+        if self.decorations_dirty || scale_was_animating || self.reconciler.is_scale_animating() {
+            self.sync_window_decorations_state(&snap);
+        }
+        let ssd_anim = self
+            .ssd_engine
+            .tick(dt, snap.tokens.motion.animations_enabled);
         pose_anim || ssd_anim
     }
 
@@ -1384,30 +1407,36 @@ impl KylverState {
     /// workspace, advances decoration springs/clocks by `dt_secs`, and prunes closed windows.
     pub fn update_window_decorations(&mut self, dt_secs: f32) -> bool {
         let snap = self.theme_store.snapshot();
+        self.sync_window_decorations_state(&snap);
+        self.ssd_engine
+            .tick(dt_secs, snap.tokens.motion.animations_enabled)
+    }
+
+    fn sync_window_decorations_state(&mut self, snap: &ThemeSnapshot) {
+        #[cfg(test)]
+        {
+            self.decoration_sync_count += 1;
+        }
         let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
         let focused_id = self.core.focused_window();
         let grabbed_id = self.core.grabbed_window();
         let drop_target_id = self.core.active_drop_target();
-        let layout_id = self.core.active_layout_id().to_owned();
+        let layout_id = self.core.active_layout_id();
+        let overview = self.core.overview();
         let visible_windows = self.core.windows_back_to_front();
         let window_count = visible_windows.len();
 
-        let live_ids: std::collections::HashSet<WindowId> = self.windows.keys().copied().collect();
-        self.ssd_engine.prune_closed(&live_ids);
+        let windows = &self.windows;
+        let core = &self.core;
+        self.ssd_engine
+            .prune_closed_with(|id| windows.contains_key(&id) || core.window(id).is_some());
 
         for win in visible_windows {
-            let (app_id, title, xwayland) = match self.windows.get(&win.id) {
-                Some(managed) => {
-                    let (a, t) = managed_window_metadata(managed);
-                    (a, t, matches!(managed, ManagedWindow::X11(_)))
-                }
-                None => (String::new(), String::new(), false),
-            };
-            let overview = self.core.overview();
-            let pose = self
+            let xwayland = matches!(self.windows.get(&win.id), Some(ManagedWindow::X11(_)));
+            let scale = self
                 .reconciler
-                .visual_pose(win.id)
-                .unwrap_or_else(|| win.desired_pose.clone());
+                .visual_scale(win.id)
+                .unwrap_or(win.desired_pose.scale);
             let ctx = WindowDecorationContext {
                 window_id: win.id,
                 focused: focused_id == Some(win.id),
@@ -1419,16 +1448,16 @@ impl KylverState {
                 xwayland,
                 is_light: snap.tokens.is_light,
                 decoration_style: win.desired_pose.decorations,
-                layout_id: layout_id.clone(),
+                layout_id,
                 workspace: win.workspace,
                 window_count,
-                app_id,
-                title,
+                app_id: &win.app_id,
+                title: &win.title,
                 in_overview: overview.active,
                 overview_selected: overview.active && overview.selected == Some(win.id),
                 overview_hovered: overview.active && overview.hovered == Some(win.id),
-                scale: pose.scale,
-                tab_strip: win.desired_pose.tab_strip.clone(),
+                scale,
+                tab_strip: win.desired_pose.tab_strip.as_ref(),
             };
             self.ssd_engine.update_window(
                 &mut self.decoration_registry,
@@ -1438,8 +1467,7 @@ impl KylverState {
             );
         }
 
-        self.ssd_engine
-            .tick(dt_secs, snap.tokens.motion.animations_enabled)
+        self.decorations_dirty = false;
     }
 
     /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose.
@@ -1480,6 +1508,7 @@ impl KylverState {
             self.layout_registry.rescan_and_reload();
             self.workflow_registry.rescan_and_reload();
             self.decoration_registry.rescan_and_reload();
+            self.decorations_dirty = true;
             self.needs_redraw = true;
             let available_layouts = self.layout_registry.ordered_layout_ids();
             let default_layout = self.layout_registry.active_id().to_owned();
@@ -1509,6 +1538,7 @@ impl KylverState {
                 let payload = toml::to_string_pretty(&next.tokens).unwrap_or_default();
                 self.shell.broadcast_theme_changed(&payload);
                 self.push_shell_state_snapshot();
+                self.decorations_dirty = true;
                 self.needs_redraw = true;
             }
         }
@@ -3668,6 +3698,7 @@ impl XdgShellHandler for KylverState {
         self.surface_to_window.insert(wl_id, id);
         info!(?id, "new xdg_toplevel");
         self.dispatch(Action::WindowAdded { id });
+        let _ = self.sync_window_metadata(id);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -4257,5 +4288,206 @@ mod tests {
         let empty_err = state.set_layout("   ").expect_err("reject empty layout");
         assert!(empty_err.contains("not registered"));
         assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+    }
+
+    #[test]
+    fn decorations_dirty_skips_idle_and_geometry_ticks_and_tracks_all_mutations_and_overview_scale()
+    {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-state-deco-dirty-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            None,
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        let step_16ms = |state: &mut KylverState| -> bool {
+            state.last_tick = Instant::now()
+                .checked_sub(std::time::Duration::from_millis(16))
+                .unwrap_or(state.last_tick);
+            state.tick_animations()
+        };
+
+        // 1. Starts dirty, clears on first tick, stays clean across idle ticks.
+        assert!(state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, 0);
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, 1);
+
+        for _ in 0..5 {
+            assert!(!step_16ms(&mut state));
+        }
+        assert!(!state.decorations_dirty);
+        assert_eq!(
+            state.decoration_sync_count, 1,
+            "idle ticks must not re-sync decorations"
+        );
+
+        // 2. Add two windows and settle their spawn scale pop-in.
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        assert!(state.decorations_dirty);
+
+        for _ in 0..180 {
+            if !step_16ms(&mut state) {
+                break;
+            }
+        }
+        assert!(!state.reconciler.is_animating());
+        assert!(!state.reconciler.is_scale_animating());
+        assert!(!state.decorations_dirty);
+        let count_after_spawn = state.decoration_sync_count;
+        for _ in 0..5 {
+            assert!(!step_16ms(&mut state));
+        }
+        assert_eq!(
+            state.decoration_sync_count, count_after_spawn,
+            "settled windows must not trigger decoration sync on idle ticks"
+        );
+
+        // 3. Pure geometry resize springs must sync once (from dispatch), NOT on subsequent
+        //    geometry-only spring frames.
+        state.dispatch(Action::ResizeFocused { dx: 120.0, dy: 0.0 });
+        assert!(state.decorations_dirty);
+        assert!(step_16ms(&mut state));
+        assert!(!state.decorations_dirty);
+        let count_after_resize_first_tick = state.decoration_sync_count;
+        assert_eq!(count_after_resize_first_tick, count_after_spawn + 1);
+        assert!(state.reconciler.is_animating());
+        assert!(!state.reconciler.is_scale_animating());
+
+        let mut extra_geometry_frames = 0_usize;
+        for _ in 0..120 {
+            let animating = step_16ms(&mut state);
+            extra_geometry_frames += 1;
+            if !animating {
+                break;
+            }
+        }
+        assert!(extra_geometry_frames > 1);
+        assert_eq!(
+            state.decoration_sync_count, count_after_resize_first_tick,
+            "pure geometry springs must not needlessly re-sync decorations"
+        );
+
+        // 4. Focus change re-dirties decorations.
+        state.dispatch(Action::FocusWindow { id: w1 });
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        // 5. Layout change re-dirties decorations.
+        let _ = state.set_layout("dwindle").expect("switch layout");
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        // 6. Theme / roundness / decoration reload re-dirty decorations.
+        let _ = state.set_theme_roundness(150);
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        let _ = state.reload_theme();
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        state.reload_decorations();
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        // 7. Window metadata change re-dirties decorations.
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "com.mitchellh.ghostty".to_owned(),
+            title: "Ghostty".to_owned(),
+        });
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        // Settle any pending springs before overview transition test.
+        for _ in 0..180 {
+            if !step_16ms(&mut state) {
+                break;
+            }
+        }
+
+        // 8. Overview zoom-in and zoom-out keep syncing through the EXACT final settling frame,
+        //    then stop on subsequent idle ticks.
+        state.dispatch(Action::OpenOverview);
+        assert!(state.decorations_dirty);
+        let mut synced_on_overview_settle = false;
+        for _ in 0..240 {
+            let scale_was_anim = state.reconciler.is_scale_animating();
+            let before = state.decoration_sync_count;
+            let _ = step_16ms(&mut state);
+            if scale_was_anim && !state.reconciler.is_scale_animating() {
+                assert_eq!(
+                    state.decoration_sync_count,
+                    before + 1,
+                    "overview zoom-in settling frame must sync final scale"
+                );
+                synced_on_overview_settle = true;
+                break;
+            }
+        }
+        assert!(synced_on_overview_settle);
+        let count_settled_in = state.decoration_sync_count;
+        for _ in 0..5 {
+            let _ = step_16ms(&mut state);
+        }
+        assert_eq!(
+            state.decoration_sync_count, count_settled_in,
+            "settled overview must skip redundant decoration syncs"
+        );
+
+        state.dispatch(Action::CloseOverview { confirm: false });
+        assert!(state.decorations_dirty);
+        let mut synced_on_close_settle = false;
+        for _ in 0..240 {
+            let scale_was_anim = state.reconciler.is_scale_animating();
+            let before = state.decoration_sync_count;
+            let _ = step_16ms(&mut state);
+            if scale_was_anim && !state.reconciler.is_scale_animating() {
+                assert_eq!(
+                    state.decoration_sync_count,
+                    before + 1,
+                    "overview zoom-out settling frame must sync final scale = 1.0"
+                );
+                assert_eq!(state.reconciler.visual_scale(w1), Some(1.0));
+                synced_on_close_settle = true;
+                break;
+            }
+        }
+        assert!(synced_on_close_settle);
+        let count_settled_out = state.decoration_sync_count;
+        for _ in 0..5 {
+            let _ = step_16ms(&mut state);
+        }
+        assert_eq!(state.decoration_sync_count, count_settled_out);
     }
 }

@@ -28,6 +28,7 @@ struct WindowAnimState {
     progress: SpringScalar,
     omega: f32,
     last_resolved: ResolvedDecoration,
+    settled: bool,
 }
 
 impl WindowAnimState {
@@ -39,6 +40,7 @@ impl WindowAnimState {
             progress: SpringScalar::new(1.0),
             omega,
             last_resolved: initial,
+            settled: true,
         }
     }
 
@@ -59,10 +61,12 @@ impl WindowAnimState {
             self.target = next.clone();
             self.progress.snap(1.0);
             self.last_resolved = next;
+            self.settled = true;
         } else {
             self.from = self.last_resolved.clone();
             self.target = next;
             self.progress.snap(0.0);
+            self.settled = false;
         }
     }
 
@@ -72,25 +76,30 @@ impl WindowAnimState {
     }
 
     fn step(&mut self, dt_secs: f32) -> bool {
+        if self.settled {
+            return false;
+        }
         if self.is_settled() {
             self.progress.snap(1.0);
             self.last_resolved = self.target.clone();
+            self.settled = true;
             return false;
         }
         let still_moving = self
             .progress
             .step(1.0, self.omega, dt_secs, PROGRESS_EPS, VELOCITY_EPS);
         let t = self.progress.value.clamp(0.0, 1.0);
-        self.last_resolved = if !still_moving {
-            self.target.clone()
+        if !still_moving {
+            self.last_resolved = self.target.clone();
+            self.settled = true;
         } else {
-            blend_decoration(&self.from, &self.target, t)
-        };
+            self.last_resolved = blend_decoration(&self.from, &self.target, t);
+        }
         still_moving
     }
 
     fn is_transitioning(&self) -> bool {
-        !self.is_settled()
+        !self.settled && !self.is_settled()
     }
 }
 
@@ -109,9 +118,17 @@ impl DecorationAnimator {
         Self::default()
     }
 
+    /// Removes animation state for closed windows using a caller-supplied liveness predicate.
+    pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) {
+        self.windows.retain(|&id, _| is_live(id));
+        if self.windows.is_empty() {
+            self.any_continuous = false;
+        }
+    }
+
     /// Removes animation state for closed windows.
     pub fn prune_closed(&mut self, live: &HashSet<WindowId>) {
-        self.windows.retain(|id, _| live.contains(id));
+        self.prune_closed_with(|id| live.contains(&id));
     }
 
     /// Updates a window's target [`ResolvedDecoration`], starting or snapping its spring
