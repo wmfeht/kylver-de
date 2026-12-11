@@ -524,6 +524,17 @@ fn collect_tab_strip_items(
     tabs
 }
 
+/// Maps Smithay 0.7's `X11Surface::is_decorated()` to `client_prefers_csd`.
+///
+/// In Smithay 0.7 (`smithay::xwayland::xwm::surface::X11Surface::is_decorated`), the method
+/// returns `true` when the X11 client explicitly set `_MOTIF_WM_HINTS` with
+/// `MWM_HINTS_DECORATIONS_FIELD == 0` ("Returns true if the window is client-side decorated",
+/// e.g. Steam/Electron/borderless apps) and `false` for standard X11 apps expecting WM SSD.
+#[must_use]
+pub(crate) const fn x11_client_prefers_csd(smithay_x11_is_decorated: bool) -> bool {
+    smithay_x11_is_decorated
+}
+
 fn extract_managed_window_ssd_info(window: &ManagedWindow) -> (String, String, bool, bool) {
     match window {
         ManagedWindow::Wayland(toplevel) => {
@@ -549,7 +560,7 @@ fn extract_managed_window_ssd_info(window: &ManagedWindow) -> (String, String, b
         ManagedWindow::X11(x11) => (
             x11.class(),
             x11.title(),
-            x11.is_decorated(),
+            x11_client_prefers_csd(x11.is_decorated()),
             x11.is_maximized(),
         ),
     }
@@ -917,5 +928,92 @@ mod tests {
                 close_window: true,
             }
         );
+    }
+
+    #[test]
+    fn negotiation_policy_modes_and_x11_csd_mapping_behave_consistently() {
+        use kylver_ssd::SsdNegotiationMode;
+
+        // Verify Smithay 0.7 `X11Surface::is_decorated()` mapping:
+        // `false` (default X11 window without Motif no-decor hint) -> wants SSD (`prefers_csd = false`).
+        // `true` (Motif `decorations == 0`, i.e. client-side decorated/borderless) -> `prefers_csd = true`.
+        let legacy_x11_prefers_csd = x11_client_prefers_csd(false);
+        let csd_x11_prefers_csd = x11_client_prefers_csd(true);
+        assert!(!legacy_x11_prefers_csd);
+        assert!(csd_x11_prefers_csd);
+
+        let prefer_ssd = SsdNegotiationPolicy::new(SsdNegotiationMode::PreferSsd);
+        let force_ssd = SsdNegotiationPolicy::new(SsdNegotiationMode::ForceSsd);
+        let allow_csd = SsdNegotiationPolicy::new(SsdNegotiationMode::AllowCsd);
+
+        // Legacy X11 window receives full FloatingTitlebar under every non-fullscreen policy.
+        for policy in [prefer_ssd, force_ssd, allow_csd] {
+            assert_eq!(
+                policy.negotiate(
+                    DecorationStyle::FloatingTitlebar,
+                    legacy_x11_prefers_csd,
+                    false
+                ),
+                DecorationStyle::FloatingTitlebar
+            );
+        }
+
+        // CSD X11/Wayland client:
+        // - PreferSsd downgrades FloatingTitlebar -> TilingBorder (no double titlebars)
+        // - ForceSsd retains FloatingTitlebar
+        // - AllowCsd disables SSD (DecorationStyle::None)
+        assert_eq!(
+            prefer_ssd.negotiate(
+                DecorationStyle::FloatingTitlebar,
+                csd_x11_prefers_csd,
+                false
+            ),
+            DecorationStyle::TilingBorder
+        );
+        assert_eq!(
+            force_ssd.negotiate(
+                DecorationStyle::FloatingTitlebar,
+                csd_x11_prefers_csd,
+                false
+            ),
+            DecorationStyle::FloatingTitlebar
+        );
+        assert_eq!(
+            allow_csd.negotiate(
+                DecorationStyle::FloatingTitlebar,
+                csd_x11_prefers_csd,
+                false
+            ),
+            DecorationStyle::None
+        );
+
+        // Fullscreen always resolves to DecorationStyle::None across all policies.
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let win_id = add_floating_window(&mut state, Rect::new(100.0, 80.0, 480.0, 320.0));
+        for policy in [prefer_ssd, force_ssd, allow_csd] {
+            let spec = build_ssd_window_spec_with_policy(&state, win_id, None, policy)
+                .expect("floating window spec");
+            assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+        }
+
+        state.dispatch(Action::SetFullscreen {
+            id: win_id,
+            fullscreen: true,
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+        for policy in [prefer_ssd, force_ssd, allow_csd] {
+            let spec = build_ssd_window_spec_with_policy(&state, win_id, None, policy)
+                .expect("fullscreen window spec");
+            assert_eq!(spec.style, DecorationStyle::None);
+            // Fullscreen window routes clicks at top-left directly to ClientArea.
+            assert_eq!(
+                route_ssd_button_press_with_policy(&state, 16.0, 12.0, true, policy),
+                SsdPointerOutcome::ClientArea { window_id: win_id }
+            );
+        }
     }
 }

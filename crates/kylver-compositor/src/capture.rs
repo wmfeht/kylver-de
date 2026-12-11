@@ -10,7 +10,7 @@
 //!   color pickers, etc.) capture Kylver outputs and regions directly over Wayland `wl_shm`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -132,9 +132,12 @@ enum AsyncCaptureCompletion {
 }
 
 struct ActiveRecording {
+    session_id: u64,
     target: CaptureTarget,
     only_window: Option<WindowId>,
     region: [i32; 4],
+    width: u32,
+    height: u32,
     audio: CaptureAudioMode,
     fps: u32,
     include_cursor: bool,
@@ -153,9 +156,11 @@ struct ActiveRecording {
 /// Compositor-owned screen/video capture engine and `zwlr_screencopy_manager_v1` coordinator.
 pub struct CaptureManager {
     next_screencopy_id: u64,
+    next_recording_session_id: u64,
     screencopy_frames: HashMap<ScreencopyFrameId, ScreencopyFrameSpec>,
     pending_screenshots: Vec<PendingScreenshot>,
     active_recording: Option<ActiveRecording>,
+    pending_async_recording_sessions: VecDeque<u64>,
     async_tx: mpsc::Sender<AsyncCaptureCompletion>,
     async_rx: mpsc::Receiver<AsyncCaptureCompletion>,
     detected_encoder: Option<String>,
@@ -177,9 +182,11 @@ impl CaptureManager {
         let (async_tx, async_rx) = mpsc::channel();
         Self {
             next_screencopy_id: 1,
+            next_recording_session_id: 1,
             screencopy_frames: HashMap::new(),
             pending_screenshots: Vec::new(),
             active_recording: None,
+            pending_async_recording_sessions: VecDeque::new(),
             async_tx,
             async_rx,
             detected_encoder: None,
@@ -486,10 +493,15 @@ impl CaptureManager {
 
         let path_str = path.to_string_lossy().into_owned();
         let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let session_id = self.next_recording_session_id;
+        self.next_recording_session_id = self.next_recording_session_id.wrapping_add(1).max(1);
         self.active_recording = Some(ActiveRecording {
+            session_id,
             target,
             only_window,
             region,
+            width,
+            height,
             audio,
             fps,
             include_cursor,
@@ -1127,7 +1139,10 @@ impl CaptureManager {
             let now = Instant::now();
             if now >= rec.next_frame_at {
                 Some((
+                    rec.session_id,
                     rec.region,
+                    rec.width,
+                    rec.height,
                     rec.include_cursor,
                     rec.only_window,
                     rec.frame_interval,
@@ -1137,8 +1152,24 @@ impl CaptureManager {
             }
         });
 
-        if let Some((region, include_cursor, only_window, interval)) = rec_params {
+        if let Some((session_id, region, rec_w, rec_h, include_cursor, only_window, interval)) =
+            rec_params
+        {
             let crop = clamp_region_to_crop(region, out_w, out_h);
+            // Skip queueing a frame if output resized smaller than the active ffmpeg pipe dims.
+            if crop.width != rec_w || crop.height != rec_h {
+                debug!(
+                    expected_w = rec_w,
+                    expected_h = rec_h,
+                    crop_w = crop.width,
+                    crop_h = crop.height,
+                    "skipping async wgpu recording frame due to output/recording dimension mismatch"
+                );
+                if let Some(rec) = self.active_recording.as_mut() {
+                    rec.next_frame_at = Instant::now() + interval;
+                }
+                return;
+            }
             let opts = StageBRenderOptions {
                 include_cursor,
                 exclude_capture_ui: true,
@@ -1154,6 +1185,7 @@ impl CaptureManager {
                 include_software_cursor,
             ) {
                 Ok(Some(_ticket)) => {
+                    self.pending_async_recording_sessions.push_back(session_id);
                     if let Some(rec) = self.active_recording.as_mut() {
                         let now = Instant::now();
                         rec.next_frame_at = (rec.next_frame_at + interval).max(now);
@@ -1179,27 +1211,55 @@ impl CaptureManager {
         panel_host: &MemfdPanelHost,
         scene: &mut StageBSceneHost,
     ) {
+        if scene.capture_readback.in_flight_count() == 0 {
+            self.pending_async_recording_sessions.clear();
+            return;
+        }
         let ctx = panel_host.context();
         loop {
             match scene.capture_readback.try_poll_ready(ctx) {
                 Ok(Some(result)) => {
-                    if let Some(rec) = self.active_recording.as_mut()
-                        && let Some(tx) = &rec.frame_tx
-                    {
-                        match tx.try_send(result.rgba) {
-                            Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                            Err(mpsc::TrySendError::Disconnected(_)) => {
-                                rec.alive.store(false, Ordering::Relaxed);
+                    let frame_session = self.pending_async_recording_sessions.pop_front();
+                    if let Some(rec) = self.active_recording.as_mut() {
+                        let expected_bytes = (rec.width as usize)
+                            .saturating_mul(rec.height as usize)
+                            .saturating_mul(4);
+                        let session_matches = frame_session == Some(rec.session_id);
+                        let dims_match = result.width == rec.width
+                            && result.height == rec.height
+                            && result.rgba.len() == expected_bytes;
+                        if !session_matches || !dims_match {
+                            debug!(
+                                ?frame_session,
+                                active_session = rec.session_id,
+                                frame_w = result.width,
+                                frame_h = result.height,
+                                expected_w = rec.width,
+                                expected_h = rec.height,
+                                "dropping stale or dimension-mismatched async wgpu recording frame"
+                            );
+                            continue;
+                        }
+                        if let Some(tx) = &rec.frame_tx {
+                            match tx.try_send(result.rgba) {
+                                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    rec.alive.store(false, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
                 }
                 Ok(None) => break,
                 Err(err) => {
+                    let _ = self.pending_async_recording_sessions.pop_front();
                     warn!(error = %err, "non-blocking wgpu recording capture poll failed");
                     break;
                 }
             }
+        }
+        if scene.capture_readback.in_flight_count() == 0 {
+            self.pending_async_recording_sessions.clear();
         }
     }
 }

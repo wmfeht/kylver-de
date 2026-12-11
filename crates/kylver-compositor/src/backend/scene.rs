@@ -37,7 +37,7 @@ use rune::render::Instance;
 use smithay::{
     backend::{
         allocator::Buffer as AllocatorBuffer,
-        renderer::utils::{CommitCounter, with_renderer_surface_state},
+        renderer::utils::{Buffer as RendererBuffer, CommitCounter, with_renderer_surface_state},
     },
     desktop::PopupManager,
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
@@ -53,7 +53,7 @@ use smithay::{
             with_states, with_surface_tree_downward,
         },
         dmabuf::get_dmabuf,
-        shm::with_buffer_contents,
+        shm::{BufferData, with_buffer_contents},
         single_pixel_buffer::get_single_pixel_buffer,
     },
 };
@@ -131,20 +131,22 @@ pub struct StageBFrameReport {
 
 /// Resolved GPU texture metadata for a single committed Wayland surface after
 /// [`StageBSceneHost::sync_surface_buffers`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedSurfaceBuffer {
     /// Texture lookup key in [`SceneCompositor`]'s caches.
     pub texture_key: SceneTextureKey,
-    /// Stable compositor buffer ID (for cache eviction and scanout lookup).
-    pub buffer_id: ClientBufferId,
+    /// Stable compositor buffer ID for DMA-BUF / `wl_shm` buffers (`None` for transient
+    /// `wp_single_pixel_buffer_v1` buffers cached by color value).
+    pub buffer_id: Option<ClientBufferId>,
     /// Backing buffer dimensions in buffer pixels.
     pub buffer_size: (u32, u32),
     /// Logical surface destination dimensions (`wp_viewport` or `buffer_size / buffer_scale`).
     pub surface_size: (i32, i32),
     /// Normalized `[0.0, 1.0]` UV source rectangle (honoring `wp_viewport::set_source`).
     pub src_uv: Rect,
-    /// Surface commit counter captured when inspecting `RendererSurfaceState`.
-    pub commit: CommitCounter,
+    /// Surface commit counter captured when inspecting `RendererSurfaceState` (`None` on fallback
+    /// `SurfaceAttributes` path).
+    pub commit: Option<CommitCounter>,
     /// Whether this surface is backed by a zero-copy imported Linux DMA-BUF.
     pub is_dmabuf: bool,
     /// DRM `(fourcc, modifier)` format pair when `is_dmabuf` is `true`.
@@ -153,6 +155,10 @@ pub struct ResolvedSurfaceBuffer {
     pub buffer_transform: OutputTransform,
     /// Whether the surface is fully opaque (opaque pixel format or full-surface opaque region).
     pub is_opaque: bool,
+    /// Retained Smithay `Buffer` (`Arc<InnerBuffer>`) handle for zero-copy DMA-BUF surfaces so
+    /// resize crossfades keep the previous DMA-BUF alive (delaying `wl_buffer::release`) until the
+    /// fade expires.
+    held_buffer: Option<RendererBuffer>,
 }
 
 /// Snapshot of synchronized client surface textures produced by
@@ -225,22 +231,24 @@ impl PooledRenderTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct StageBWindowSnapshot {
-    commit: CommitCounter,
+    commit: Option<CommitCounter>,
     committed_size: Size,
     texture_key: SceneTextureKey,
     surface_size: (i32, i32),
     src_uv: Rect,
     geo_offset: Point<i32, Logical>,
+    held_buffer: Option<RendererBuffer>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct StageBResizeCrossfade {
     old_texture_key: SceneTextureKey,
     old_surface_size: (i32, i32),
     old_src_uv: Rect,
     old_geo_offset: Point<i32, Logical>,
+    _held_buffer: Option<RendererBuffer>,
     started_at: Instant,
     duration: Duration,
 }
@@ -287,7 +295,8 @@ pub struct StageBSceneHost {
     ssd_negotiation: SsdNegotiationPolicy,
     buffer_ids: HashMap<ObjectId, ClientBufferId>,
     next_buffer_id: u64,
-    shm_commits: HashMap<ObjectId, CommitCounter>,
+    shm_commits: HashMap<(ObjectId, ClientBufferId), CommitCounter>,
+    fallback_surfaces: HashMap<ObjectId, ResolvedSurfaceBuffer>,
     window_snapshots: HashMap<WindowId, StageBWindowSnapshot>,
     crossfades: HashMap<WindowId, StageBResizeCrossfade>,
     cursor_uploaded: bool,
@@ -318,6 +327,7 @@ impl StageBSceneHost {
             buffer_ids: HashMap::new(),
             next_buffer_id: 1,
             shm_commits: HashMap::new(),
+            fallback_surfaces: HashMap::new(),
             window_snapshots: HashMap::new(),
             crossfades: HashMap::new(),
             cursor_uploaded: false,
@@ -377,6 +387,9 @@ impl StageBSceneHost {
                 .evict_texture(SceneTextureKey::ShmBuffer(id));
         }
         self.buffer_ids.retain(|_, cid| !id_set.contains(cid));
+        self.shm_commits.retain(|(_, cid), _| !id_set.contains(cid));
+        self.fallback_surfaces
+            .retain(|_, res| res.buffer_id.is_none_or(|cid| !id_set.contains(&cid)));
         self.crossfades
             .retain(|_, fade| match fade.old_texture_key {
                 SceneTextureKey::ClientBuffer(id) | SceneTextureKey::ShmBuffer(id) => {
@@ -462,16 +475,21 @@ impl StageBSceneHost {
 
         for surface in &all_surfaces {
             if let Some(resolved) = self.sync_single_surface(ctx, surface) {
-                if resolved.is_dmabuf && active_dmabuf_set.insert(resolved.buffer_id) {
-                    synced.active_dmabuf_ids.push(resolved.buffer_id);
+                if resolved.is_dmabuf
+                    && let Some(buf_id) = resolved.buffer_id
+                    && active_dmabuf_set.insert(buf_id)
+                {
+                    synced.active_dmabuf_ids.push(buf_id);
                 }
                 synced.surfaces.insert(surface.id(), resolved);
             }
         }
 
-        // Prune SHM commit tracking for dead surfaces.
+        // Prune SHM commit and fallback tracking for dead surfaces.
         self.shm_commits
-            .retain(|id, _| visited_surfaces.contains(id));
+            .retain(|(surf_id, _), _| visited_surfaces.contains(surf_id));
+        self.fallback_surfaces
+            .retain(|surf_id, _| visited_surfaces.contains(surf_id));
 
         synced
     }
@@ -487,6 +505,7 @@ impl StageBSceneHost {
         let mut blockers = Vec::new();
 
         let has_fullscreen = state.core.has_active_fullscreen();
+        let phys_scale = caps.scale.max(0.05);
 
         // 1. Capture & global interactive drag/crossfade blockers.
         if state.capture.has_work_due() || state.capture.is_recording() {
@@ -509,7 +528,8 @@ impl StageBSceneHost {
             });
         }
 
-        // 2. Obstructing visible shell panels (layers above managed windows).
+        // 2. Obstructing visible shell panels (layers above managed windows), scaled into physical
+        //    output coordinates to match `caps.output_size`.
         for panel in state.shell.visible_panels_front_to_back() {
             let hidden_by_fullscreen =
                 has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
@@ -530,7 +550,7 @@ impl StageBSceneHost {
             };
             blockers.push(OverlayBlocker {
                 kind,
-                rect: panel_geometry_rect(panel),
+                rect: scale_rect(panel_geometry_rect(panel), phys_scale),
                 visible: panel.visible,
                 blur_px: panel.last_glass.blur_px,
                 opacity_u8: panel.last_glass.opacity_u8,
@@ -546,11 +566,14 @@ impl StageBSceneHost {
             if geo.size.w > 0 && geo.size.h > 0 {
                 blockers.push(OverlayBlocker {
                     kind: OverlayBlockerKind::ShellPanel,
-                    rect: Rect::new(
-                        geo.loc.x as f32,
-                        geo.loc.y as f32,
-                        geo.size.w as f32,
-                        geo.size.h as f32,
+                    rect: scale_rect(
+                        Rect::new(
+                            geo.loc.x as f32,
+                            geo.loc.y as f32,
+                            geo.size.w as f32,
+                            geo.size.h as f32,
+                        ),
+                        phys_scale,
                     ),
                     visible: true,
                     blur_px: 0,
@@ -567,11 +590,14 @@ impl StageBSceneHost {
         if !cursor_hidden {
             blockers.push(OverlayBlocker {
                 kind: OverlayBlockerKind::SoftwareCursor,
-                rect: Rect::new(
-                    state.pointer_location.x as f32,
-                    state.pointer_location.y as f32,
-                    CURSOR_WIDTH as f32,
-                    CURSOR_HEIGHT as f32,
+                rect: scale_rect(
+                    Rect::new(
+                        state.pointer_location.x as f32,
+                        state.pointer_location.y as f32,
+                        CURSOR_WIDTH as f32,
+                        CURSOR_HEIGHT as f32,
+                    ),
+                    phys_scale,
                 ),
                 visible: true,
                 blur_px: 0,
@@ -628,13 +654,7 @@ impl StageBSceneHost {
                         || (dp.rect.height - pose.rect.height).abs() > 0.5
                 });
 
-            let scale = caps.scale.max(0.05);
-            let phys_rect = Rect::new(
-                pose.rect.x * scale,
-                pose.rect.y * scale,
-                pose.rect.width * scale,
-                pose.rect.height * scale,
-            );
+            let phys_rect = scale_rect(pose.rect, phys_scale);
 
             candidates.push(ScanoutCandidateSurface {
                 window_id: win_id,
@@ -720,11 +740,9 @@ impl StageBSceneHost {
         let live_ids: HashSet<WindowId> = state.core.window_order().iter().copied().collect();
         self.prune_closed_windows(&live_ids);
 
-        // 1. Sync pending `kylver-shell` panel registrations, resizes, rings, and commits, then
-        //    encode dirty Rune panels directly into the shared CommandEncoder before borrowing
-        //    `panel_host` immutably for scene compositing.
-        self.sync_shell_panels_to_host(state, panel_host)?;
-
+        // 1. Sync pending `kylver-shell` panel registrations, resizes, rings, and commits, and
+        //    encode each dirty Rune panel with per-panel error isolation directly into the shared
+        //    CommandEncoder before borrowing `panel_host` immutably for scene compositing.
         let mut encoder =
             panel_host
                 .context()
@@ -732,7 +750,8 @@ impl StageBSceneHost {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kylver-stage-b-frame-encoder"),
                 });
-        let dirty_panels_encoded = panel_host.encode_dirty_panels(&mut encoder)?;
+        let dirty_panels_encoded =
+            self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
 
         // From here onward `panel_host` is strictly immutable, allowing simultaneous borrows of
         // `ctx = panel_host.context()` and `panels: Some(&*panel_host)`.
@@ -1071,13 +1090,19 @@ impl StageBSceneHost {
         // Layer 4: Docked status bar panels (above windows, hidden during fullscreen).
         emit_panel_layer!(PanelLayer::Bar);
 
-        // Layer 5: Active `xdg_popup` trees (unclipped by parent window bounds).
+        // Layer 5: Active `xdg_popup` trees anchored to each window's SSD client content origin
+        // (unclipped by parent window bounds).
         for &(win_id, pose, _, _) in &ordered_windows {
             let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
                 continue;
             };
-            let win_x = pose.rect.x.round() as i32;
-            let win_y = pose.rect.y.round() as i32;
+            let insets = window_ssd_specs
+                .get(&win_id)
+                .map(|(spec, _)| ssd_metrics.insets(spec.style, spec.state))
+                .unwrap_or(kylver_ssd::SsdInsets::ZERO);
+            let content_rect = insets.content_rect(pose.rect);
+            let win_x = content_rect.x.round() as i32;
+            let win_y = content_rect.y.round() as i32;
             for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                 let popup_geo_loc = popup.geometry().loc;
                 let px = win_x + popup_loc.x - popup_geo_loc.x;
@@ -1265,6 +1290,7 @@ impl StageBSceneHost {
         self.scanout_stats.reset();
         self.buffer_ids.clear();
         self.shm_commits.clear();
+        self.fallback_surfaces.clear();
         self.window_snapshots.clear();
         self.crossfades.clear();
         self.cursor_uploaded = false;
@@ -1407,17 +1433,21 @@ impl StageBSceneHost {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("kylver-capture-async-copy-offscreen"),
                         });
-                let ticket = self.capture_readback.encode_copy(
+                match self.capture_readback.encode_copy(
                     ctx,
                     &mut encoder,
                     &target.texture,
                     target.format,
                     (target.width, target.height),
                     crop,
-                )?;
-                let _submission = ctx.queue().submit([encoder.finish()]);
-                self.capture_readback.begin_map(ticket);
-                Ok(Some(ticket))
+                ) {
+                    Ok(ticket) => {
+                        let _submission = ctx.queue().submit([encoder.finish()]);
+                        self.capture_readback.begin_map(ticket);
+                        Ok(Some(ticket))
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Err(err) => Err(err),
         };
@@ -1522,11 +1552,12 @@ impl StageBSceneHost {
             .retain_ssd_windows(|id| live_ids.contains(&id));
     }
 
-    fn sync_shell_panels_to_host(
+    fn sync_and_encode_shell_panels(
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-    ) -> Result<(), GpuError> {
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<usize, GpuError> {
         for removed_id in state.shell.take_removed_panel_ids() {
             let _ = panel_host.unregister_panel(removed_id);
             let _ = self
@@ -1534,7 +1565,10 @@ impl StageBSceneHost {
                 .evict_texture(SceneTextureKey::ShellPanel(removed_id));
         }
 
+        let mut dirty_encoded = 0_usize;
         let mut deferred_frame_dones: Vec<(PanelId, u32, u32)> = Vec::new();
+        let mut device_lost = false;
+
         for panel in state.shell.panels_mut() {
             if !panel.visible && panel.pending_commit.is_none() {
                 continue;
@@ -1546,8 +1580,14 @@ impl StageBSceneHost {
                 if let Err(err) =
                     panel_host.register_panel(panel.id, &panel.panel_key, width, height)
                 {
+                    if let Some(commit) = panel.pending_commit.take()
+                        && panel.resource.is_alive()
+                    {
+                        panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                    }
                     if matches!(err, GpuError::DeviceLost) {
-                        return Err(GpuError::DeviceLost);
+                        device_lost = true;
+                        break;
                     }
                     warn!(
                         panel = %panel.id,
@@ -1555,11 +1595,6 @@ impl StageBSceneHost {
                         error = %err,
                         "failed to register out-of-process shell panel on Stage B MemfdPanelHost"
                     );
-                    if let Some(commit) = panel.pending_commit.take()
-                        && panel.resource.is_alive()
-                    {
-                        panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
-                    }
                     continue;
                 }
             } else if panel_host
@@ -1568,7 +1603,13 @@ impl StageBSceneHost {
                 && let Err(err) = panel_host.resize(panel.id, width, height)
             {
                 if matches!(err, GpuError::DeviceLost) {
-                    return Err(GpuError::DeviceLost);
+                    if let Some(commit) = panel.pending_commit.take()
+                        && panel.resource.is_alive()
+                    {
+                        panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                    device_lost = true;
+                    break;
                 }
                 warn!(panel = %panel.id, width, height, error = %err, "failed to resize shell panel");
             }
@@ -1580,8 +1621,11 @@ impl StageBSceneHost {
             }
 
             if let Some(commit) = panel.pending_commit.take() {
-                match panel_host.queue_commit(panel.id, commit) {
-                    Ok(()) => {
+                match panel_host.ingest_commit_into_encoder(panel.id, &commit, encoder) {
+                    Ok(encoded) => {
+                        if encoded {
+                            dirty_encoded += 1;
+                        }
                         panel.last_frame_seq = Some(commit.frame_seq);
                         if panel.visible {
                             deferred_frame_dones.push((
@@ -1593,13 +1637,21 @@ impl StageBSceneHost {
                             panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                         }
                     }
-                    Err(GpuError::DeviceLost) => return Err(GpuError::DeviceLost),
+                    Err(GpuError::DeviceLost) => {
+                        if panel.resource.is_alive() {
+                            panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                        device_lost = true;
+                        break;
+                    }
                     Err(err) => {
+                        // Isolate faulty/unattached panels so one broken panel never aborts the
+                        // rest of the desktop frame, and emit frame_done to avoid stalling shell.
                         warn!(
                             panel = %panel.id,
                             frame_seq = commit.frame_seq,
                             error = %err,
-                            "failed to queue shell panel commit on Stage B MemfdPanelHost"
+                            "skipping faulty shell panel commit on Stage B MemfdPanelHost"
                         );
                         if panel.resource.is_alive() {
                             panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
@@ -1609,11 +1661,29 @@ impl StageBSceneHost {
             }
         }
 
+        // Always flush/queue deferred `frame_done` acknowledgements collected before any error so
+        // earlier panels whose `pending_commit` was consumed are never stalled.
         for (panel_id, slot_idx, frame_seq) in deferred_frame_dones {
             state.shell.queue_frame_done(panel_id, slot_idx, frame_seq);
         }
+        if device_lost {
+            state.shell.flush_frame_dones();
+            return Err(GpuError::DeviceLost);
+        }
 
-        Ok(())
+        // Also encode any commits queued directly on `panel_host` outside `state.shell`.
+        match panel_host.encode_dirty_panels(encoder) {
+            Ok(extra) => dirty_encoded += extra,
+            Err(GpuError::DeviceLost) => {
+                state.shell.flush_frame_dones();
+                return Err(GpuError::DeviceLost);
+            }
+            Err(err) => {
+                warn!(error = %err, "skipping directly-queued dirty panel error");
+            }
+        }
+
+        Ok(dirty_encoded)
     }
 
     fn sync_single_surface(
@@ -1622,12 +1692,58 @@ impl StageBSceneHost {
         surface: &WlSurface,
     ) -> Option<ResolvedSurfaceBuffer> {
         let surface_id = surface.id();
-        let prev_shm_commit = self.shm_commits.get(&surface_id).copied();
 
-        let extracted = extract_surface_buffer_state(surface, prev_shm_commit)?;
+        let extracted = match extract_surface_buffer_state(surface) {
+            SurfaceBufferExtract::Renderer(buf) => {
+                self.fallback_surfaces.remove(&surface_id);
+                buf
+            }
+            SurfaceBufferExtract::FallbackNew(buf) => buf,
+            SurfaceBufferExtract::FallbackRemoved => {
+                self.fallback_surfaces.remove(&surface_id);
+                return None;
+            }
+            SurfaceBufferExtract::FallbackUnchanged => {
+                return self.fallback_surfaces.get(&surface_id).cloned();
+            }
+            SurfaceBufferExtract::None => return None,
+        };
+
+        let is_fallback = extracted.commit.is_none();
+
+        // 1. Check `wp_single_pixel_buffer_v1` BEFORE assigning a `ClientBufferId` so transient
+        //    single-pixel buffers never allocate or retain entries in `self.buffer_ids`.
+        if let Ok(spb) = get_single_pixel_buffer(&extracted.wl_buffer) {
+            let rgba = SinglePixelTextureCache::rgba8_from_wp_u32(spb.r, spb.g, spb.b, spb.a);
+            if is_fallback {
+                extracted.wl_buffer.release();
+            }
+            if let Err(err) = self.single_pixel_cache.get_or_create(ctx, rgba) {
+                debug!(error = %err, "single-pixel texture cache creation failed");
+                return None;
+            }
+            let resolved = ResolvedSurfaceBuffer {
+                texture_key: SceneTextureKey::SinglePixel(rgba),
+                buffer_id: None,
+                buffer_size: (1, 1),
+                surface_size: extracted.surface_size,
+                src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                commit: extracted.commit,
+                is_dmabuf: false,
+                dmabuf_format: None,
+                buffer_transform: extracted.buffer_transform,
+                is_opaque: rgba[3] == u8::MAX,
+                held_buffer: None,
+            };
+            if is_fallback {
+                self.fallback_surfaces.insert(surface_id, resolved.clone());
+            }
+            return Some(resolved);
+        }
+
         let buffer_id = self.get_or_assign_buffer_id(&extracted.wl_buffer.id());
 
-        // 1. DMA-BUF fast path (zero-copy external memory import).
+        // 2. DMA-BUF fast path (zero-copy external memory import).
         if let Ok(dmabuf) = get_dmabuf(&extracted.wl_buffer) {
             let width = u32::try_from(dmabuf.size().w).ok()?;
             let height = u32::try_from(dmabuf.size().h).ok()?;
@@ -1658,9 +1774,9 @@ impl StageBSceneHost {
             match self.dmabuf_cache.get_or_import(ctx, buffer_id, &desc) {
                 Ok(imported) => {
                     let is_opaque = extracted.is_opaque || imported.format().is_opaque;
-                    return Some(ResolvedSurfaceBuffer {
+                    let resolved = ResolvedSurfaceBuffer {
                         texture_key: SceneTextureKey::ClientBuffer(buffer_id),
-                        buffer_id,
+                        buffer_id: Some(buffer_id),
                         buffer_size: (width, height),
                         surface_size: extracted.surface_size,
                         src_uv: extracted.src_uv,
@@ -1669,7 +1785,12 @@ impl StageBSceneHost {
                         dmabuf_format: Some((fourcc, modifier)),
                         buffer_transform: extracted.buffer_transform,
                         is_opaque,
-                    });
+                        held_buffer: extracted.held_buffer,
+                    };
+                    if is_fallback {
+                        self.fallback_surfaces.insert(surface_id, resolved.clone());
+                    }
+                    return Some(resolved);
                 }
                 Err(err) => {
                     debug!(
@@ -1682,34 +1803,18 @@ impl StageBSceneHost {
             }
         }
 
-        // 2. `wp_single_pixel_buffer_v1` fast path (cached 1×1 texture).
-        if let Ok(spb) = get_single_pixel_buffer(&extracted.wl_buffer) {
-            let rgba = SinglePixelTextureCache::rgba8_from_wp_u32(spb.r, spb.g, spb.b, spb.a);
-            if let Err(err) = self.single_pixel_cache.get_or_create(ctx, rgba) {
-                debug!(error = %err, "single-pixel texture cache creation failed");
-                return None;
-            }
-            return Some(ResolvedSurfaceBuffer {
-                texture_key: SceneTextureKey::SinglePixel(rgba),
-                buffer_id,
-                buffer_size: (1, 1),
-                surface_size: extracted.surface_size,
-                src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
-                commit: extracted.commit,
-                is_dmabuf: false,
-                dmabuf_format: None,
-                buffer_transform: extracted.buffer_transform,
-                is_opaque: rgba[3] == u8::MAX,
-            });
-        }
-
-        // 3. `wl_shm` CPU buffer path (skip upload if commit unchanged and already cached).
-        let already_current =
-            prev_shm_commit == Some(extracted.commit) && self.shm_cache.contains(buffer_id);
+        // 3. `wl_shm` CPU buffer path.
+        //    Key commit tracking by `(surface_id, buffer_id)` so double-buffered clients
+        //    alternating between buffers with partial damage never lose prior damage!
+        let shm_key = (surface_id.clone(), buffer_id);
+        let prev_shm_commit = self.shm_commits.get(&shm_key).copied();
+        let already_current = extracted.commit.is_some()
+            && prev_shm_commit == extracted.commit
+            && self.shm_cache.contains(buffer_id);
         if already_current && let Some(cached) = self.shm_cache.get(buffer_id) {
             return Some(ResolvedSurfaceBuffer {
                 texture_key: SceneTextureKey::ShmBuffer(buffer_id),
-                buffer_id,
+                buffer_id: Some(buffer_id),
                 buffer_size: (cached.width(), cached.height()),
                 surface_size: extracted.surface_size,
                 src_uv: extracted.src_uv,
@@ -1718,40 +1823,61 @@ impl StageBSceneHost {
                 dmabuf_format: None,
                 buffer_transform: extracted.buffer_transform,
                 is_opaque: extracted.is_opaque || cached.format().is_opaque,
+                held_buffer: None,
             });
         }
 
-        match copy_wl_shm_buffer_bytes(&extracted.wl_buffer) {
+        let damage_rects = if let Some(prev) = prev_shm_commit {
+            collect_surface_damage_since(surface, Some(prev))
+        } else {
+            Vec::new()
+        };
+
+        let copy_res = copy_wl_shm_buffer_bytes(&extracted.wl_buffer);
+        // When `track_renderer_buffers == false`, we took `NewBuffer` out of `SurfaceAttributes`
+        // and finished reading the CPU pixels, so release the `wl_buffer` immediately so
+        // single-buffered `wl_shm` clients never stall. When `track_renderer_buffers == true`,
+        // Smithay's `RendererSurfaceState` owns `Arc<InnerBuffer>` and sends `wl_buffer::release`
+        // on replacement/destruction (calling it manually here would emit a duplicate release).
+        if is_fallback {
+            extracted.wl_buffer.release();
+        }
+
+        match copy_res {
             Ok(shm_copy) => {
-                let upload_res =
-                    if !extracted.damage_rects.is_empty() && self.shm_cache.contains(buffer_id) {
-                        self.shm_cache.upload_damage(
-                            ctx,
-                            buffer_id,
-                            shm_copy.width,
-                            shm_copy.height,
-                            shm_copy.stride,
-                            shm_copy.format,
-                            &shm_copy.bytes,
-                            &extracted.damage_rects,
-                        )
-                    } else {
-                        self.shm_cache.upload_full(
-                            ctx,
-                            buffer_id,
-                            shm_copy.width,
-                            shm_copy.height,
-                            shm_copy.stride,
-                            shm_copy.format,
-                            &shm_copy.bytes,
-                        )
-                    };
+                let upload_res = if prev_shm_commit.is_some()
+                    && !damage_rects.is_empty()
+                    && self.shm_cache.contains(buffer_id)
+                {
+                    self.shm_cache.upload_damage(
+                        ctx,
+                        buffer_id,
+                        shm_copy.width,
+                        shm_copy.height,
+                        shm_copy.stride,
+                        shm_copy.format,
+                        &shm_copy.bytes,
+                        &damage_rects,
+                    )
+                } else {
+                    self.shm_cache.upload_full(
+                        ctx,
+                        buffer_id,
+                        shm_copy.width,
+                        shm_copy.height,
+                        shm_copy.stride,
+                        shm_copy.format,
+                        &shm_copy.bytes,
+                    )
+                };
                 match upload_res {
                     Ok(imported) => {
-                        self.shm_commits.insert(surface_id, extracted.commit);
-                        Some(ResolvedSurfaceBuffer {
+                        if let Some(commit) = extracted.commit {
+                            self.shm_commits.insert(shm_key, commit);
+                        }
+                        let resolved = ResolvedSurfaceBuffer {
                             texture_key: SceneTextureKey::ShmBuffer(buffer_id),
-                            buffer_id,
+                            buffer_id: Some(buffer_id),
                             buffer_size: (shm_copy.width, shm_copy.height),
                             surface_size: extracted.surface_size,
                             src_uv: extracted.src_uv,
@@ -1760,7 +1886,12 @@ impl StageBSceneHost {
                             dmabuf_format: None,
                             buffer_transform: extracted.buffer_transform,
                             is_opaque: extracted.is_opaque || imported.format().is_opaque,
-                        })
+                            held_buffer: None,
+                        };
+                        if is_fallback {
+                            self.fallback_surfaces.insert(surface_id, resolved.clone());
+                        }
+                        Some(resolved)
                     }
                     Err(err) => {
                         trace!(buffer = %buffer_id, error = %err, "wl_shm upload failed");
@@ -1821,6 +1952,7 @@ impl StageBSceneHost {
                         old_surface_size: prev.surface_size,
                         old_src_uv: prev.src_uv,
                         old_geo_offset: prev.geo_offset,
+                        _held_buffer: prev.held_buffer.clone(),
                         started_at: now,
                         duration: RESIZE_CROSSFADE_DURATION,
                     },
@@ -1836,6 +1968,7 @@ impl StageBSceneHost {
                     surface_size: resolved.surface_size,
                     src_uv: resolved.src_uv,
                     geo_offset,
+                    held_buffer: resolved.held_buffer.clone(),
                 },
             );
         }
@@ -2043,6 +2176,15 @@ fn panel_geometry_rect(panel: &ShellPanelRecord) -> Rect {
         panel.geometry.y as f32,
         panel.geometry.width as f32,
         panel.geometry.height as f32,
+    )
+}
+
+const fn scale_rect(rect: Rect, scale: f32) -> Rect {
+    Rect::new(
+        rect.x * scale,
+        rect.y * scale,
+        rect.width * scale,
+        rect.height * scale,
     )
 }
 
@@ -2297,21 +2439,26 @@ fn push_software_cursor_item(
 
 struct ExtractedSurfaceBuffer {
     wl_buffer: WlBuffer,
+    held_buffer: Option<RendererBuffer>,
     surface_size: (i32, i32),
     src_uv: Rect,
-    commit: CommitCounter,
-    damage_rects: Vec<(u32, u32, u32, u32)>,
+    commit: Option<CommitCounter>,
     buffer_transform: OutputTransform,
     is_opaque: bool,
 }
 
-fn extract_surface_buffer_state(
-    surface: &WlSurface,
-    prev_commit: Option<CommitCounter>,
-) -> Option<ExtractedSurfaceBuffer> {
-    if let Some(Some(extracted)) = with_renderer_surface_state(surface, |rs| {
-        let buffer = rs.buffer()?;
-        let wl_buffer: WlBuffer = (**buffer).clone();
+enum SurfaceBufferExtract {
+    Renderer(ExtractedSurfaceBuffer),
+    FallbackNew(ExtractedSurfaceBuffer),
+    FallbackRemoved,
+    FallbackUnchanged,
+    None,
+}
+
+fn extract_surface_buffer_state(surface: &WlSurface) -> SurfaceBufferExtract {
+    if let Some(maybe_buf) = with_renderer_surface_state(surface, |rs| {
+        let buffer = rs.buffer()?.clone();
+        let wl_buffer: WlBuffer = (*buffer).clone();
         let buf_logical = rs.buffer_size()?;
         let view = rs.view();
         let dst = view.map(|v| v.dst).unwrap_or(buf_logical);
@@ -2332,18 +2479,6 @@ fn extract_surface_buffer_state(
         };
 
         let commit = rs.current_commit();
-        let damage_rects: Vec<(u32, u32, u32, u32)> = rs
-            .damage_since(prev_commit)
-            .into_iter()
-            .filter_map(|r| {
-                let x = u32::try_from(r.loc.x.max(0)).ok()?;
-                let y = u32::try_from(r.loc.y.max(0)).ok()?;
-                let w = u32::try_from(r.size.w).ok()?;
-                let h = u32::try_from(r.size.h).ok()?;
-                (w > 0 && h > 0).then_some((x, y, w, h))
-            })
-            .collect();
-
         let is_opaque = rs.opaque_regions().is_some_and(|regions| {
             regions
                 .iter()
@@ -2352,39 +2487,68 @@ fn extract_surface_buffer_state(
 
         Some(ExtractedSurfaceBuffer {
             wl_buffer,
+            held_buffer: Some(buffer),
             surface_size: (dst.w.max(1), dst.h.max(1)),
             src_uv,
-            commit,
-            damage_rects,
+            commit: Some(commit),
             buffer_transform: map_smithay_transform(rs.buffer_transform()),
             is_opaque,
         })
     }) {
-        return Some(extracted);
+        return match maybe_buf {
+            Some(buf) => SurfaceBufferExtract::Renderer(buf),
+            None => SurfaceBufferExtract::None,
+        };
     }
 
-    // Fallback when `track_renderer_buffers == false` (e.g., headless unit tests): read buffer
-    // directly from `SurfaceAttributes` without consuming it.
+    // Fallback when `track_renderer_buffers == false` (e.g., headless unit tests): take newly
+    // attached buffers out of `SurfaceAttributes` so copied SHM/single-pixel buffers are released
+    // cleanly without fabricating a fake `CommitCounter`.
     with_states(surface, |states| {
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
         let attrs = guard.current();
-        let BufferAssignment::NewBuffer(ref wl_buffer) = *attrs.buffer.as_ref()? else {
-            return None;
-        };
-        let dims = smithay::backend::renderer::buffer_dimensions(wl_buffer)?;
-        let scale = attrs.buffer_scale.max(1);
-        let logical_w = (dims.w / scale).max(1);
-        let logical_h = (dims.h / scale).max(1);
-        Some(ExtractedSurfaceBuffer {
-            wl_buffer: wl_buffer.clone(),
-            surface_size: (logical_w, logical_h),
-            src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
-            commit: CommitCounter::default(),
-            damage_rects: Vec::new(),
-            buffer_transform: map_smithay_transform(attrs.buffer_transform.into()),
-            is_opaque: false,
-        })
+        match attrs.buffer.take() {
+            Some(BufferAssignment::NewBuffer(wl_buffer)) => {
+                let Some(dims) = smithay::backend::renderer::buffer_dimensions(&wl_buffer) else {
+                    wl_buffer.release();
+                    return SurfaceBufferExtract::None;
+                };
+                let scale = attrs.buffer_scale.max(1);
+                let logical_w = (dims.w / scale).max(1);
+                let logical_h = (dims.h / scale).max(1);
+                SurfaceBufferExtract::FallbackNew(ExtractedSurfaceBuffer {
+                    wl_buffer,
+                    held_buffer: None,
+                    surface_size: (logical_w, logical_h),
+                    src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    commit: None,
+                    buffer_transform: map_smithay_transform(attrs.buffer_transform.into()),
+                    is_opaque: false,
+                })
+            }
+            Some(BufferAssignment::Removed) => SurfaceBufferExtract::FallbackRemoved,
+            None => SurfaceBufferExtract::FallbackUnchanged,
+        }
     })
+}
+
+fn collect_surface_damage_since(
+    surface: &WlSurface,
+    prev_commit: Option<CommitCounter>,
+) -> Vec<(u32, u32, u32, u32)> {
+    with_renderer_surface_state(surface, |rs| {
+        rs.damage_since(prev_commit)
+            .into_iter()
+            .filter_map(|r| {
+                let x = u32::try_from(r.loc.x.max(0)).ok()?;
+                let y = u32::try_from(r.loc.y.max(0)).ok()?;
+                let w = u32::try_from(r.size.w).ok()?;
+                let h = u32::try_from(r.size.h).ok()?;
+                (w > 0 && h > 0).then_some((x, y, w, h))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 struct SurfaceScanoutInfo {
@@ -2396,18 +2560,50 @@ struct SurfaceScanoutInfo {
 }
 
 fn inspect_surface_scanout_info(surface: &WlSurface) -> Option<SurfaceScanoutInfo> {
-    let extracted = extract_surface_buffer_state(surface, None)?;
-    let dmabuf = get_dmabuf(&extracted.wl_buffer).ok()?;
+    // Non-destructively inspect the committed buffer without mutating `SurfaceAttributes`.
+    let (wl_buffer, buffer_transform, is_opaque) = if let Some(Some(info)) =
+        with_renderer_surface_state(surface, |rs| {
+            let buffer = rs.buffer()?;
+            let wl_buffer: WlBuffer = (**buffer).clone();
+            let dst = rs.surface_size().or_else(|| rs.buffer_size())?;
+            let is_opaque = rs.opaque_regions().is_some_and(|regions| {
+                regions
+                    .iter()
+                    .any(|r| r.loc.x <= 0 && r.loc.y <= 0 && r.size.w >= dst.w && r.size.h >= dst.h)
+            });
+            Some((
+                wl_buffer,
+                map_smithay_transform(rs.buffer_transform()),
+                is_opaque,
+            ))
+        }) {
+        info
+    } else {
+        with_states(surface, |states| {
+            let mut guard = states.cached_state.get::<SurfaceAttributes>();
+            let attrs = guard.current();
+            let BufferAssignment::NewBuffer(ref wl_buffer) = *attrs.buffer.as_ref()? else {
+                return None;
+            };
+            Some((
+                wl_buffer.clone(),
+                map_smithay_transform(attrs.buffer_transform.into()),
+                false,
+            ))
+        })?
+    };
+
+    let dmabuf = get_dmabuf(&wl_buffer).ok()?;
     let fmt = dmabuf.format();
     let fourcc = fmt.code as u32;
     let modifier = u64::from(fmt.modifier);
     let format_opaque = kylver_gpu::fourcc_to_client_format(fourcc).is_some_and(|f| f.is_opaque);
     Some(SurfaceScanoutInfo {
-        buffer_object_id: extracted.wl_buffer.id(),
+        buffer_object_id: wl_buffer.id(),
         fourcc,
         modifier,
-        buffer_transform: extracted.buffer_transform,
-        is_opaque: extracted.is_opaque || format_opaque,
+        buffer_transform,
+        is_opaque: is_opaque || format_opaque,
     })
 }
 
@@ -2432,6 +2628,50 @@ struct CopiedShmBuffer {
     bytes: Vec<u8>,
 }
 
+struct ValidatedShmCopy {
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: usize,
+    byte_len: usize,
+    format: ShmPixelFormat,
+}
+
+fn validate_shm_copy_params(data: BufferData, pool_len: usize) -> Result<ValidatedShmCopy, String> {
+    let format = map_wl_shm_format(data.format)
+        .ok_or_else(|| format!("unsupported wl_shm format {:?}", data.format))?;
+    let width = u32::try_from(data.width).map_err(|_| "negative wl_shm width".to_owned())?;
+    let height = u32::try_from(data.height).map_err(|_| "negative wl_shm height".to_owned())?;
+    let stride = u32::try_from(data.stride).map_err(|_| "negative wl_shm stride".to_owned())?;
+    let offset = usize::try_from(data.offset).map_err(|_| "negative wl_shm offset".to_owned())?;
+    if width == 0 || height == 0 {
+        return Err("empty wl_shm buffer dimensions".to_owned());
+    }
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| "wl_shm row byte overflow".to_owned())?;
+    if stride < row_bytes {
+        return Err("wl_shm stride smaller than row bytes".to_owned());
+    }
+    let byte_len = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "wl_shm buffer byte length overflow".to_owned())?;
+    let end = offset
+        .checked_add(byte_len)
+        .ok_or_else(|| "wl_shm pool end overflow".to_owned())?;
+    if end > pool_len {
+        return Err("wl_shm buffer exceeds shm pool bounds".to_owned());
+    }
+    Ok(ValidatedShmCopy {
+        width,
+        height,
+        stride,
+        offset,
+        byte_len,
+        format,
+    })
+}
+
 /// Copies a client `wl_shm` buffer into an owned tightly-bounded `Vec<u8>` without constructing a
 /// `&[u8]` slice over client-mutable shared memory.
 #[expect(
@@ -2440,46 +2680,22 @@ struct CopiedShmBuffer {
 )]
 fn copy_wl_shm_buffer_bytes(buffer: &WlBuffer) -> Result<CopiedShmBuffer, String> {
     with_buffer_contents(buffer, |ptr, pool_len, data| {
-        let format = map_wl_shm_format(data.format)
-            .ok_or_else(|| format!("unsupported wl_shm format {:?}", data.format))?;
-        let width = u32::try_from(data.width).map_err(|_| "negative wl_shm width".to_owned())?;
-        let height = u32::try_from(data.height).map_err(|_| "negative wl_shm height".to_owned())?;
-        let stride = u32::try_from(data.stride).map_err(|_| "negative wl_shm stride".to_owned())?;
-        let offset =
-            usize::try_from(data.offset).map_err(|_| "negative wl_shm offset".to_owned())?;
-        if width == 0 || height == 0 {
-            return Err("empty wl_shm buffer dimensions".to_owned());
-        }
-        let row_bytes = width
-            .checked_mul(4)
-            .ok_or_else(|| "wl_shm row byte overflow".to_owned())?;
-        if stride < row_bytes {
-            return Err("wl_shm stride smaller than row bytes".to_owned());
-        }
-        let byte_len = (stride as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| "wl_shm buffer byte length overflow".to_owned())?;
-        let end = offset
-            .checked_add(byte_len)
-            .ok_or_else(|| "wl_shm pool end overflow".to_owned())?;
-        if end > pool_len {
-            return Err("wl_shm buffer exceeds shm pool bounds".to_owned());
-        }
-
-        let mut bytes = vec![0_u8; byte_len];
-        let src_ptr = ptr.wrapping_add(offset);
-        // SAFETY: `offset + byte_len <= pool_len` was verified above, `src_ptr` points inside the
-        // SIGBUS-guarded shm pool mapping held for this closure's duration, and `bytes` is a
-        // freshly allocated disjoint Rust Vec of exact length `byte_len`.
+        let validated = validate_shm_copy_params(data, pool_len)?;
+        let mut bytes = vec![0_u8; validated.byte_len];
+        let src_ptr = ptr.wrapping_add(validated.offset);
+        // SAFETY: `validated.offset + validated.byte_len <= pool_len` was verified by
+        // `validate_shm_copy_params`, `src_ptr` points inside the SIGBUS-guarded shm pool mapping
+        // held for this closure's duration, and `bytes` is a freshly allocated disjoint Rust Vec
+        // of exact length `validated.byte_len`.
         unsafe {
-            std::ptr::copy_nonoverlapping(src_ptr, bytes.as_mut_ptr(), byte_len);
+            std::ptr::copy_nonoverlapping(src_ptr, bytes.as_mut_ptr(), validated.byte_len);
         }
 
         Ok(CopiedShmBuffer {
-            width,
-            height,
-            stride,
-            format,
+            width: validated.width,
+            height: validated.height,
+            stride: validated.stride,
+            format: validated.format,
             bytes,
         })
     })
@@ -3235,5 +3451,1082 @@ mod tests {
             .reset_for_gpu_lost(&mut panel_host)
             .expect("GPU reset recovery must succeed cleanly");
         assert_eq!(scene_host.scanout_stats.total_frames, 0);
+    }
+
+    #[test]
+    fn validate_shm_copy_params_rejects_negative_zero_overflow_and_unsupported_formats() {
+        let valid = BufferData {
+            offset: 64,
+            width: 8,
+            height: 4,
+            stride: 40,
+            format: wl_shm::Format::Argb8888,
+        };
+        let ok = validate_shm_copy_params(valid, 64 + 40 * 4).expect("valid shm params");
+        assert_eq!(
+            (ok.width, ok.height, ok.stride, ok.offset, ok.byte_len),
+            (8, 4, 40, 64, 160)
+        );
+        assert_eq!(ok.format, ShmPixelFormat::Argb8888);
+
+        // Negative width/height/stride/offset.
+        assert!(validate_shm_copy_params(BufferData { width: -1, ..valid }, 1024).is_err());
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    height: -2,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    stride: -16,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    offset: -4,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+
+        // Zero width/height.
+        assert!(validate_shm_copy_params(BufferData { width: 0, ..valid }, 1024).is_err());
+        assert!(validate_shm_copy_params(BufferData { height: 0, ..valid }, 1024).is_err());
+
+        // Stride smaller than width * 4.
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    stride: 28,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+
+        // Row byte overflow (i32::MAX * 4 overflows u32).
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    width: i32::MAX,
+                    stride: i32::MAX,
+                    height: 1,
+                    offset: 0,
+                    format: wl_shm::Format::Argb8888,
+                },
+                usize::MAX
+            )
+            .is_err()
+        );
+
+        // Exceeds pool bounds.
+        assert!(validate_shm_copy_params(valid, 64 + 40 * 4 - 1).is_err());
+
+        // Unsupported format.
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    format: wl_shm::Format::Rgb565,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn double_buffered_wl_shm_partial_damage_and_single_pixel_buffer_id_hygiene() {
+        use std::{
+            fs::File,
+            io::{Seek, SeekFrom, Write},
+            os::fd::AsFd,
+        };
+        use wayland_client::protocol::{
+            wl_buffer as c_wl_buffer, wl_shm as c_wl_shm, wl_shm_pool as c_wl_shm_pool,
+        };
+        use wayland_protocols::{
+            wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::{
+                self, WpSinglePixelBufferManagerV1,
+            },
+            xdg::shell::client::{
+                xdg_surface as c_xdg_surface, xdg_toplevel as c_xdg_toplevel,
+                xdg_wm_base as c_xdg_wm_base,
+            },
+        };
+
+        #[derive(Default)]
+        struct ShmTestClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<c_wl_shm::WlShm>,
+            wm_base: Option<c_xdg_wm_base::XdgWmBase>,
+            spb_mgr: Option<WpSinglePixelBufferManagerV1>,
+            configured: bool,
+        }
+
+        impl Dispatch<WlRegistry, ()> for ShmTestClient {
+            fn event(
+                s: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            s.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_shm" => {
+                            s.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            s.wm_base = Some(reg.bind(name, version.min(3), qh, ()));
+                        }
+                        "wp_single_pixel_buffer_manager_v1" => {
+                            s.spb_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm::WlShm, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm_pool::WlShmPool, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_buffer::WlBuffer, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                _: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WpSinglePixelBufferManagerV1, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &WpSinglePixelBufferManagerV1,
+                _: wp_single_pixel_buffer_manager_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_xdg_wm_base::XdgWmBase, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                wm: &c_xdg_wm_base::XdgWmBase,
+                ev: c_xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<c_xdg_surface::XdgSurface, ()> for ShmTestClient {
+            fn event(
+                s: &mut Self,
+                xs: &c_xdg_surface::XdgSurface,
+                ev: c_xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_xdg_surface::Event::Configure { serial } = ev {
+                    xs.ack_configure(serial);
+                    s.configured = true;
+                }
+            }
+        }
+        impl Dispatch<c_xdg_toplevel::XdgToplevel, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &c_xdg_toplevel::XdgToplevel,
+                _: c_xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<ShmTestClient>,
+                    client: &mut ShmTestClient| {
+            for _ in 0..6 {
+                conn.flush().expect("flush");
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shm-test".to_owned(),
+            Size::new(320, 200),
+            true, // track_renderer_buffers = true
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("pair");
+        let _sc = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(client_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<ShmTestClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = ShmTestClient::default();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let comp = client.compositor.as_ref().expect("compositor").clone();
+        let shm = client.shm.as_ref().expect("wl_shm").clone();
+        let wm = client.wm_base.as_ref().expect("xdg_wm_base").clone();
+        let spb_mgr = client.spb_mgr.as_ref().expect("spb").clone();
+
+        // Create toplevel surface + configure handshake.
+        let surf = comp.create_surface(&qh, ());
+        let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.configured);
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        // 1. Attach a single-pixel buffer first and verify zero `buffer_ids` entries are allocated!
+        let spb_buf = spb_mgr.create_u32_rgba_buffer(u32::MAX, 0, 0, u32::MAX, &qh, ());
+        surf.attach(Some(&spb_buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let synced_spb = scene_host.sync_surface_buffers(panel_host.context(), &state);
+        assert_eq!(synced_spb.surfaces.len(), 1);
+        assert!(
+            scene_host.buffer_ids.is_empty(),
+            "single-pixel buffers must never allocate entries in buffer_ids"
+        );
+
+        // 2. Create a double-buffered wl_shm pool (offset 32, padded stride 24 for 4x4 ARGB8888).
+        let w = 4_i32;
+        let h = 4_i32;
+        let stride = 24_i32; // padded beyond 4 * 4 = 16
+        let buf_bytes = (stride * h) as usize;
+        let offset1 = 32_usize;
+        let offset2 = offset1 + buf_bytes;
+        let total_pool = offset2 + buf_bytes;
+
+        let mut shm_file: File = tempfile::tempfile().expect("shm tempfile");
+        let mut pool_data = vec![0_u8; total_pool];
+        // Fill B1 with solid blue (BGRA: B=255, G=0, R=0, A=255).
+        for row in 0..(h as usize) {
+            for col in 0..(w as usize) {
+                let p = offset1 + row * (stride as usize) + col * 4;
+                pool_data[p..p + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        // Fill B2 with solid green (BGRA: B=0, G=255, R=0, A=255).
+        for row in 0..(h as usize) {
+            for col in 0..(w as usize) {
+                let p = offset2 + row * (stride as usize) + col * 4;
+                pool_data[p..p + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        shm_file.write_all(&pool_data).expect("write shm pool");
+        shm_file.flush().expect("flush shm pool");
+
+        let pool = shm.create_pool(shm_file.as_fd(), total_pool as i32, &qh, ());
+        let b1 = pool.create_buffer(
+            offset1 as i32,
+            w,
+            h,
+            stride,
+            c_wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+        let b2 = pool.create_buffer(
+            offset2 as i32,
+            w,
+            h,
+            stride,
+            c_wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+
+        // Commit 1: B1 full buffer (blue).
+        surf.attach(Some(&b1), 0, 0);
+        surf.damage_buffer(0, 0, w, h);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let synced1 = scene_host.sync_surface_buffers(panel_host.context(), &state);
+        let b1_id = synced1
+            .surfaces
+            .values()
+            .next()
+            .and_then(|r| r.buffer_id)
+            .expect("B1 buffer_id");
+        assert_eq!(scene_host.shm_commits.len(), 1);
+
+        // Verify `copy_wl_shm_buffer_bytes` directly on the server's committed WlBuffer (non-zero
+        // offset + padded stride).
+        let server_surf = state
+            .windows
+            .values()
+            .next()
+            .and_then(ManagedWindow::wl_surface)
+            .expect("server wl_surface");
+        let copied = with_renderer_surface_state(&server_surf, |rs| {
+            let b = rs.buffer().expect("attached wl_buffer");
+            copy_wl_shm_buffer_bytes(b).expect("copy_wl_shm_buffer_bytes")
+        })
+        .expect("renderer surface state");
+        assert_eq!((copied.width, copied.height, copied.stride), (4, 4, 24));
+        assert_eq!(&copied.bytes[0..4], &[255, 0, 0, 255]);
+
+        // Commit 2: B2 full buffer (green) with partial damage rect (0, 0, 2, 2).
+        surf.attach(Some(&b2), 0, 0);
+        surf.damage_buffer(0, 0, 2, 2);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let synced2 = scene_host.sync_surface_buffers(panel_host.context(), &state);
+        let b2_id = synced2
+            .surfaces
+            .values()
+            .next()
+            .and_then(|r| r.buffer_id)
+            .expect("B2 buffer_id");
+        assert_ne!(b1_id, b2_id);
+        assert_eq!(
+            scene_host.shm_commits.len(),
+            2,
+            "double-buffered wl_shm must track commits per (surface, buffer_id)"
+        );
+
+        // Commit 3: Mutate B1 pixel (0, 0) (which was damaged during Commit 2!) AND pixel (3, 3)
+        // (damaged in Commit 3) to red, and commit B1 with ONLY Commit 3's damage (3, 3, 1, 1).
+        // Because `shm_commits` is keyed by `(surface, B1)`, `damage_since(commit1)` unions
+        // Commit 2's `(0, 0, 2, 2)` AND Commit 3's `(3, 3, 1, 1)` so BOTH updated pixels upload!
+        shm_file
+            .seek(SeekFrom::Start(offset1 as u64))
+            .expect("seek B1 (0,0)");
+        shm_file
+            .write_all(&[0, 0, 255, 255])
+            .expect("write red (0,0)");
+        shm_file
+            .seek(SeekFrom::Start(
+                (offset1 + 3 * (stride as usize) + 3 * 4) as u64,
+            ))
+            .expect("seek B1 (3,3)");
+        shm_file
+            .write_all(&[0, 0, 255, 255])
+            .expect("write red (3,3)");
+        shm_file.flush().expect("flush");
+
+        surf.attach(Some(&b1), 0, 0);
+        surf.damage_buffer(3, 3, 1, 1);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let _synced3 = scene_host.sync_surface_buffers(panel_host.context(), &state);
+
+        // Read back B1's uploaded GPU texture (Bgra8Unorm) and verify BOTH (0,0) and (3,3) are red!
+        let b1_tex = scene_host.shm_cache.get(b1_id).expect("B1 in shm_cache");
+        let b1_gpu = readback_texture_rgba(panel_host.context(), b1_tex.texture(), 4, 4)
+            .expect("readback B1 GPU texture");
+        // Bgra8Unorm stores [B, G, R, A]; red is [0, 0, 255, 255].
+        assert_eq!(
+            pixel_at(&b1_gpu, 4, 0, 0),
+            [0, 0, 255, 255],
+            "Commit 2 damage must be replayed onto B1 on Commit 3"
+        );
+        assert_eq!(
+            pixel_at(&b1_gpu, 4, 3, 3),
+            [0, 0, 255, 255],
+            "Commit 3 damage must upload onto B1"
+        );
+        assert_eq!(
+            pixel_at(&b1_gpu, 4, 2, 2),
+            [255, 0, 0, 255],
+            "undamaged interior pixel stays blue"
+        );
+
+        // Evicting B1 must prune its entry from `shm_commits` while keeping B2 intact.
+        scene_host.evict_client_buffers(&[b1_id]);
+        assert_eq!(scene_host.shm_commits.len(), 1);
+        assert!(!scene_host.shm_cache.contains(b1_id));
+        assert!(scene_host.shm_cache.contains(b2_id));
+    }
+
+    #[test]
+    fn stage_b_wgpu_captures_cover_async_recording_screencopy_and_window_isolation() {
+        use kylver_protocol::ipc::CaptureAudioMode;
+        use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
+            zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1 as ServerScFrame,
+            zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 as ServerScMgr,
+        };
+        use std::{
+            fs::File,
+            io::{Read, Seek, SeekFrom, Write},
+            os::fd::AsFd,
+            sync::{Arc as StdArc, Mutex},
+        };
+        use wayland_client::{
+            Proxy,
+            backend::{
+                Backend, ObjectData, ObjectId as ClientObjectId,
+                protocol::{Argument, Message},
+            },
+            protocol::{
+                wl_buffer as c_wl_buffer, wl_output as c_wl_output, wl_shm as c_wl_shm,
+                wl_shm_pool as c_wl_shm_pool,
+            },
+        };
+
+        let out_w = 240_u32;
+        let out_h = 160_u32;
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-wgpu-capture-suite".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        // Add a floating window at (20, 20, 120, 90) for CaptureTarget::Window isolation test.
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(20.0, 20.0, 120.0, 90.0),
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Mount a bright red overlay panel covering the window + a faulty unattached panel to also
+        // verify per-panel error isolation!
+        let (shell_conn, shell_queue, shell_client) = connect_mock_shell(&mut display, &mut state);
+        let shell_qh = shell_queue.handle();
+        let _cover_panel = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &shell_conn,
+            &shell_qh,
+            &shell_client,
+            MockPanelSpec {
+                panel_key: "red-overlay",
+                layer: PanelLayer::Overlay,
+                role: PanelRole::Panel,
+                geom: (10, 10, 160, 110),
+                bg: Color {
+                    r: 0.95,
+                    g: 0.05,
+                    b: 0.05,
+                    a: 1.0,
+                },
+                label: "COVER",
+                glass: PanelGlassSpec {
+                    blur_px: 0,
+                    opacity_u8: 255,
+                },
+            },
+        );
+        // Faulty panel: commits a frame WITHOUT attaching a memfd ring.
+        let faulty_surf = shell_client
+            .compositor
+            .as_ref()
+            .expect("comp")
+            .create_surface(&shell_qh, ());
+        let faulty_panel = shell_client.manager.as_ref().expect("mgr").create_panel(
+            &faulty_surf,
+            None,
+            PanelRole::Panel,
+            PanelLayer::Overlay,
+            "faulty-no-ring".to_owned(),
+            &shell_qh,
+            (),
+        );
+        faulty_panel.set_geometry(0, 0, 40, 20);
+        faulty_panel.set_visible(1);
+        faulty_panel.commit_frame(0, 1, 1, 0, 0, 2048, 256, 0, 255, 0);
+        shell_conn.flush().expect("flush faulty panel");
+        display
+            .dispatch_clients(&mut state)
+            .expect("dispatch faulty");
+        display.flush_clients().expect("flush server");
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let (out_tex, out_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+
+        // Per-panel error isolation: faulty panel (RingNotAttached) is skipped while valid panel
+        // still renders cleanly (`dirty_panels_encoded == 1`).
+        let report = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &out_view,
+                Some(&out_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions::display(),
+            )
+            .expect("faulty panel must not abort desktop frame");
+        assert_eq!(report.dirty_panels_encoded, 1);
+
+        // HiDPI scanout blocker scaling check: at scale = 2.0 on 480x320 physical output,
+        // red-overlay logical (10, 10, 160, 110) maps to physical (20, 20, 320, 220) and obstructs.
+        let hidpi_caps = OutputScanoutCaps {
+            output_size: Size::new((out_w * 2) as i32, (out_h * 2) as i32),
+            scale: 2.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: Vec::new(),
+            supports_explicit_sync: false,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+        };
+        assert_eq!(
+            scene_host.evaluate_output_scanout(&state, &hidpi_caps),
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ShellPanel
+                )
+            }
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // (a) CaptureTarget::Window isolation: must capture exact 120x90 window bounds and
+        //     EXCLUDE the bright red overlay panel sitting over it!
+        let win_png = dir.path().join("window-isolated.png");
+        let _ = state
+            .execute_capture_action(CaptureAction::Screenshot {
+                target: CaptureTarget::Window { id: win_id.0 },
+                include_cursor: false,
+                copy_to_clipboard: false,
+                save_path: Some(win_png.to_string_lossy().into_owned()),
+            })
+            .expect("queue window screenshot");
+        state.process_wgpu_captures(
+            &mut scene_host,
+            &mut panel_host,
+            Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut win_saved = false;
+        while Instant::now() < deadline {
+            if state.capture.poll_completions().into_iter().any(|e| {
+                matches!(
+                    e,
+                    CaptureEventPayload::ScreenshotSaved {
+                        width: 120,
+                        height: 90,
+                        ..
+                    }
+                )
+            }) {
+                win_saved = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            win_saved,
+            "CaptureTarget::Window screenshot must save 120x90 PNG"
+        );
+        let win_img = image::open(&win_png).expect("open window PNG").to_rgba8();
+        assert_eq!(win_img.dimensions(), (120, 90));
+        let center_px = win_img.get_pixel(60, 60).0;
+        assert!(
+            center_px[0] < 80 && center_px[3] == 255,
+            "isolated window capture must exclude bright red overlay panel, got {center_px:?}"
+        );
+
+        // (b) Async video recording lifecycle: RecordStart -> process_wgpu_captures -> drained
+        //     frames -> RecordStop + mismatched-session/dimension guard!
+        let rec_path = dir.path().join("stage-b-rec.mp4");
+        let _ = state
+            .execute_capture_action(CaptureAction::RecordStart {
+                target: CaptureTarget::Region {
+                    x: 10,
+                    y: 10,
+                    width: 64,
+                    height: 48,
+                },
+                fps: 60,
+                audio: CaptureAudioMode::None,
+                include_cursor: false,
+                save_path: Some(rec_path.to_string_lossy().into_owned()),
+            })
+            .expect("start recording");
+
+        for _ in 0..8 {
+            state.process_wgpu_captures(
+                &mut scene_host,
+                &mut panel_host,
+                Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+                false,
+            );
+            thread::sleep(Duration::from_millis(18));
+        }
+
+        // Stop session 1 and immediately start session 2 with DIFFERENT dimensions (80x60);
+        // verify any leftover async readback from session 1 is dropped cleanly and session 2
+        // writes valid frames without panicking or corrupting dimensions.
+        let stop_msg = state
+            .execute_capture_action(CaptureAction::RecordStop)
+            .expect("stop session 1");
+        assert!(stop_msg.contains("Recording stopped"), "msg={stop_msg}");
+
+        let rec_path_2 = dir.path().join("stage-b-rec-2.mp4");
+        let _ = state
+            .execute_capture_action(CaptureAction::RecordStart {
+                target: CaptureTarget::Region {
+                    x: 0,
+                    y: 0,
+                    width: 80,
+                    height: 60,
+                },
+                fps: 60,
+                audio: CaptureAudioMode::None,
+                include_cursor: false,
+                save_path: Some(rec_path_2.to_string_lossy().into_owned()),
+            })
+            .expect("start session 2");
+
+        for _ in 0..5 {
+            state.process_wgpu_captures(
+                &mut scene_host,
+                &mut panel_host,
+                Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+                false,
+            );
+            thread::sleep(Duration::from_millis(18));
+        }
+        let _ = state
+            .execute_capture_action(CaptureAction::RecordStop)
+            .expect("stop session 2");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (!rec_path.exists() || !rec_path_2.exists()) {
+            let _ = state.capture.poll_completions();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rec1_text = std::fs::read_to_string(&rec_path).expect("read session 1 mock recording");
+        let rec2_text =
+            std::fs::read_to_string(&rec_path_2).expect("read session 2 mock recording");
+        assert!(
+            rec1_text.starts_with("kylver-headless-recording 64x48 frames="),
+            "unexpected session 1 header: {rec1_text:?}"
+        );
+        let rec1_frames: u64 = rec1_text
+            .trim()
+            .rsplit_once("frames=")
+            .and_then(|(_, n)| n.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            rec1_frames >= 1,
+            "session 1 async wgpu recording must drain >= 1 frame, got {rec1_text:?}"
+        );
+        assert!(
+            rec2_text.starts_with("kylver-headless-recording 80x60 frames="),
+            "unexpected session 2 header: {rec2_text:?}"
+        );
+        let rec2_frames: u64 = rec2_text
+            .trim()
+            .rsplit_once("frames=")
+            .and_then(|(_, n)| n.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            rec2_frames >= 1,
+            "session 2 async wgpu recording must drain >= 1 frame without stale session 1 corruption, got {rec2_text:?}"
+        );
+
+        // (c) `zwlr_screencopy_v1` over `process_wgpu_captures`: real Wayland wire client binds
+        //     `wl_shm`, `wl_output`, and `zwlr_screencopy_manager_v1`, requests a 64x48 region
+        //     over `red-overlay`, supplies a `wl_shm` buffer, and verifies `Ready` + pixel copy!
+        #[derive(Default)]
+        struct ScFrameLog {
+            buffer_dims: Option<(u32, u32, u32)>,
+            ready: bool,
+            failed: bool,
+        }
+        struct ScFrameData(StdArc<Mutex<ScFrameLog>>);
+        impl ObjectData for ScFrameData {
+            fn event(
+                self: StdArc<Self>,
+                _backend: &Backend,
+                msg: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<StdArc<dyn ObjectData>> {
+                let mut log = self.0.lock().expect("lock frame log");
+                match msg.opcode {
+                    0 => {
+                        // buffer(format, width, height, stride)
+                        if let [
+                            Argument::Uint(_fmt),
+                            Argument::Uint(w),
+                            Argument::Uint(h),
+                            Argument::Uint(stride),
+                        ] = msg.args.as_slice()
+                        {
+                            log.buffer_dims = Some((*w, *h, *stride));
+                        }
+                    }
+                    2 => log.ready = true,
+                    3 => log.failed = true,
+                    _ => {}
+                }
+                None
+            }
+            fn destroyed(&self, _: ClientObjectId) {}
+        }
+
+        struct NoopObjData;
+        impl ObjectData for NoopObjData {
+            fn event(
+                self: StdArc<Self>,
+                _: &Backend,
+                _: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<StdArc<dyn ObjectData>> {
+                None
+            }
+            fn destroyed(&self, _: ClientObjectId) {}
+        }
+
+        #[derive(Default)]
+        struct ScClient {
+            shm: Option<c_wl_shm::WlShm>,
+            output: Option<c_wl_output::WlOutput>,
+            sc_global: Option<(u32, u32)>,
+        }
+        impl Dispatch<WlRegistry, ()> for ScClient {
+            fn event(
+                s: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_shm" => s.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                        "wl_output" => s.output = Some(reg.bind(name, version.min(3), qh, ())),
+                        "zwlr_screencopy_manager_v1" => s.sc_global = Some((name, version.min(3))),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<c_wl_shm::WlShm, ()> for ScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm_pool::WlShmPool, ()> for ScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_buffer::WlBuffer, ()> for ScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                _: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_output::WlOutput, ()> for ScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_output::WlOutput,
+                _: c_wl_output::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let (sc_server_sock, sc_client_sock) = UnixStream::pair().expect("sc pair");
+        let _sc_srv = display
+            .handle()
+            .insert_client(sc_server_sock, Arc::new(ClientState::default()))
+            .expect("insert sc client");
+        let sc_conn = Connection::from_socket(sc_client_sock).expect("sc conn");
+        let mut sc_queue = sc_conn.new_event_queue::<ScClient>();
+        let sc_qh = sc_queue.handle();
+        let sc_reg = sc_conn.display().get_registry(&sc_qh, ());
+        let mut sc_client = ScClient::default();
+
+        for _ in 0..8 {
+            sc_conn.flush().expect("sc flush");
+            display.dispatch_clients(&mut state).expect("srv dispatch");
+            display.flush_clients().expect("srv flush");
+            if let Some(g) = sc_conn.prepare_read() {
+                let _ = g.read();
+            }
+            sc_queue
+                .dispatch_pending(&mut sc_client)
+                .expect("sc dispatch");
+        }
+        let (sc_name, sc_ver) = sc_client.sc_global.expect("screencopy manager global");
+        let sc_output = sc_client.output.as_ref().expect("wl_output").clone();
+        let sc_shm = sc_client.shm.as_ref().expect("wl_shm").clone();
+
+        // Bind `zwlr_screencopy_manager_v1` via raw registry.bind request (opcode 0).
+        let backend = sc_conn.backend();
+        let mgr_id = backend
+            .send_request(
+                Message {
+                    sender_id: sc_reg.id(),
+                    opcode: 0,
+                    args: [
+                        Argument::Uint(sc_name),
+                        Argument::Str(Some(Box::new(
+                            std::ffi::CString::new("zwlr_screencopy_manager_v1").expect("cstring"),
+                        ))),
+                        Argument::Uint(sc_ver),
+                        Argument::NewId(ClientObjectId::null()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(StdArc::new(NoopObjData)),
+                Some((ServerScMgr::interface(), sc_ver)),
+            )
+            .expect("bind zwlr_screencopy_manager_v1");
+
+        // Issue `capture_output_region` (opcode 1) over (20, 20, 64, 48) inside `red-overlay`.
+        let frame_log = StdArc::new(Mutex::new(ScFrameLog::default()));
+        let frame_id = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id,
+                    opcode: 1,
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0), // overlay_cursor = 0
+                        Argument::Object(sc_output.id()),
+                        Argument::Int(20),
+                        Argument::Int(20),
+                        Argument::Int(64),
+                        Argument::Int(48),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(StdArc::new(ScFrameData(StdArc::clone(&frame_log)))),
+                Some((ServerScFrame::interface(), sc_ver)),
+            )
+            .expect("capture_output_region");
+
+        for _ in 0..6 {
+            sc_conn.flush().expect("sc flush");
+            display.dispatch_clients(&mut state).expect("srv dispatch");
+            display.flush_clients().expect("srv flush");
+            if let Some(g) = sc_conn.prepare_read() {
+                let _ = g.read();
+            }
+            sc_queue
+                .dispatch_pending(&mut sc_client)
+                .expect("sc dispatch");
+        }
+        let (sc_w, sc_h, sc_stride) = frame_log
+            .lock()
+            .expect("lock")
+            .buffer_dims
+            .expect("screencopy Buffer event must advertise dimensions");
+        assert_eq!((sc_w, sc_h, sc_stride), (64, 48, 64 * 4));
+
+        // Create wl_shm buffer and send `copy` (opcode 0) on zwlr_screencopy_frame_v1.
+        let sc_bytes_len = (sc_stride * sc_h) as usize;
+        let mut sc_file: File = tempfile::tempfile().expect("sc shm file");
+        sc_file
+            .write_all(&vec![0_u8; sc_bytes_len])
+            .expect("zero sc shm");
+        sc_file.flush().expect("flush sc shm");
+        let sc_pool = sc_shm.create_pool(sc_file.as_fd(), sc_bytes_len as i32, &sc_qh, ());
+        let sc_buf = sc_pool.create_buffer(
+            0,
+            sc_w as i32,
+            sc_h as i32,
+            sc_stride as i32,
+            c_wl_shm::Format::Argb8888,
+            &sc_qh,
+            (),
+        );
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: frame_id,
+                    opcode: 0,
+                    args: [Argument::Object(sc_buf.id())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send screencopy copy");
+
+        sc_conn.flush().expect("sc flush copy");
+        display
+            .dispatch_clients(&mut state)
+            .expect("srv dispatch copy");
+
+        // Execute Stage B wgpu capture -> fulfills zwlr_screencopy_frame_v1 into `sc_buf`!
+        state.process_wgpu_captures(
+            &mut scene_host,
+            &mut panel_host,
+            Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+            false,
+        );
+
+        for _ in 0..6 {
+            display.flush_clients().expect("srv flush ready");
+            if let Some(g) = sc_conn.prepare_read() {
+                let _ = g.read();
+            }
+            sc_queue
+                .dispatch_pending(&mut sc_client)
+                .expect("sc dispatch ready");
+        }
+        let final_log = frame_log.lock().expect("lock final");
+        assert!(
+            final_log.ready && !final_log.failed,
+            "zwlr_screencopy_v1 must deliver Ready event via process_wgpu_captures"
+        );
+
+        // Verify the client's `wl_shm` file now contains opaque BGRA pixels of `red-overlay`!
+        sc_file.seek(SeekFrom::Start(0)).expect("seek sc shm");
+        let mut out_bytes = vec![0_u8; sc_bytes_len];
+        sc_file.read_exact(&mut out_bytes).expect("read sc shm");
+        let mid_idx = ((24 * sc_w + 32) * 4) as usize;
+        // ARGB8888 little-endian = [B, G, R, A]: red-overlay has high R (>200) and A == 255.
+        assert!(
+            out_bytes[mid_idx + 2] > 200 && out_bytes[mid_idx + 3] == 255,
+            "screencopy shm pixel must contain bright red overlay in BGRA8, got {:?}",
+            &out_bytes[mid_idx..mid_idx + 4]
+        );
     }
 }
