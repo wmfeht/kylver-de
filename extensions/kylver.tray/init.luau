@@ -508,13 +508,20 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 		end
 		local orientation = "vertical"
 		local delta = 0
-		if type(p.step_x) == "number" and p.step_x ~= 0 and (type(p.step_y) ~= "number" or p.step_y == 0) then
+		local sx = tonumber(p.steps_x) or tonumber(p.step_x)
+		local sy = tonumber(p.steps_y) or tonumber(p.step_y)
+		if sx ~= nil and sx ~= 0 and (sy == nil or sy == 0) then
 			orientation = "horizontal"
-			delta = p.step_x
-		elseif type(p.step_y) == "number" and p.step_y ~= 0 then
-			delta = p.step_y
+			delta = sx
+		elseif sy ~= nil and sy ~= 0 then
+			delta = sy
 		elseif type(p.steps) == "number" and p.steps ~= 0 then
 			delta = p.steps
+		elseif type(p.dy) == "number" and p.dy ~= 0 then
+			delta = p.dy
+		elseif type(p.dx) == "number" and p.dx ~= 0 then
+			orientation = "horizontal"
+			delta = p.dx
 		elseif type(p.delta) == "number" and p.delta ~= 0 then
 			delta = p.delta
 		end

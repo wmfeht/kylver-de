@@ -285,8 +285,33 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		local step = if type(state.config.brightness_step) == "number"
 			then math.clamp(math.floor(state.config.brightness_step + 0.5), 1, 25)
 			else 5
-		local dy = if type(payload) == "table" and type(payload.delta_y) == "number" then payload.delta_y else 0
-		local delta = if dy < 0 then step elseif dy > 0 then -step else 0
+		local steps = 0
+		if type(payload) == "number" then
+			steps = if payload > 0 then 1 elseif payload < 0 then -1 else 0
+		elseif type(payload) == "table" then
+			local dir = payload.direction
+			if dir == "up" or dir == "right" then
+				local mag = math.abs(
+					tonumber(payload.steps_y) or tonumber(payload.step_y) or tonumber(payload.steps) or 1
+				)
+				steps = math.max(1, math.floor(mag + 0.5))
+			elseif dir == "down" or dir == "left" then
+				local mag = math.abs(
+					tonumber(payload.steps_y) or tonumber(payload.step_y) or tonumber(payload.steps) or 1
+				)
+				steps = -math.max(1, math.floor(mag + 0.5))
+			else
+				local sy = tonumber(payload.steps_y) or tonumber(payload.step_y) or tonumber(payload.steps)
+				if sy ~= nil and sy ~= 0 then
+					local mag = math.max(1, math.floor(math.abs(sy) + 0.5))
+					steps = if sy > 0 then mag else -mag
+				else
+					local dy = tonumber(payload.dy) or tonumber(payload.delta_y) or tonumber(payload.delta) or 0
+					steps = if dy > 0 then 1 elseif dy < 0 then -1 else 0
+				end
+			end
+		end
+		local delta = steps * step
 		if delta ~= 0 then
 			local ok, status = pcall(shell.compositor.brightness_adjust, { delta = delta })
 			if ok and type(status) == "table" and type(status.percent) == "number" then

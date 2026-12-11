@@ -203,16 +203,18 @@ impl LuauBarExtensions {
     /// right-section extensions are loaded).
     #[must_use]
     pub fn right_indicators_hook(&self) -> RightIndicatorsHook {
+        self.right_indicators_hook_for::<StatusBarState>()
+    }
+
+    /// Builds a [`RightIndicatorsHook`] targeting an arbitrary [`LuauHostTarget`] runtime state `S`
+    /// (for example [`ComponentHost`] when hosting [`crate::bar::StatusBar`] via
+    /// [`ShellComponent`]).
+    #[must_use]
+    pub fn right_indicators_hook_for<S: LuauHostTarget>(&self) -> RightIndicatorsHook {
         let composer = self.clone();
         Arc::new(
             move |ctx: &SurfaceContext, look: &KylverLook, edge: BarEdge, metrics: BarMetrics| {
-                composer.render_section_for::<StatusBarState>(
-                    ctx,
-                    look,
-                    edge,
-                    metrics,
-                    Some(BarSection::Right),
-                )
+                composer.render_section_for::<S>(ctx, look, edge, metrics, Some(BarSection::Right))
             },
         )
     }
@@ -298,7 +300,18 @@ impl LuauBarExtensions {
                     .extensions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                mgr.render_bar(&ext_id, &monitor_ctx)
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mgr.render_bar(&ext_id, &monitor_ctx)
+                })) {
+                    Ok(node) => node,
+                    Err(_) => {
+                        tracing::error!(
+                            extension = %ext_id,
+                            "isolated panic inside Luau extension render_bar; skipping widget"
+                        );
+                        None
+                    }
+                }
             };
 
             let Some(view_node) = maybe_node else {

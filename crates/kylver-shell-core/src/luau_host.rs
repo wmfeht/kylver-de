@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
 use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -223,6 +224,13 @@ struct ActiveTimer {
     handle: TokioJoinHandle<()>,
 }
 
+struct VirtualTimer {
+    ext_id: String,
+    topic: String,
+    next_due_ms: u64,
+    interval_ms: Option<u64>,
+}
+
 /// Cached modal extension specs and command aliases allowing [`RealHostBridge`] to resolve modal
 /// commands without ever locking [`ExtensionManager`] synchronously during a re-entrant callback.
 #[derive(Clone, Debug, Default)]
@@ -274,6 +282,9 @@ pub struct RealHostBridge {
     ipc_owners: Mutex<HashMap<String, String>>,
     ext_configs: Mutex<HashMap<String, serde_json::Map<String, Value>>>,
     timers: Arc<Mutex<HashMap<String, ActiveTimer>>>,
+    virtual_timers_enabled: bool,
+    virtual_now_ms: AtomicU64,
+    virtual_timers: Mutex<HashMap<String, VirtualTimer>>,
     next_timer_id: AtomicU64,
     hud_input_mode: Mutex<OverlayInputMode>,
     tcp_pool: TcpSocketManager,
@@ -318,6 +329,9 @@ impl RealHostBridge {
             ipc_owners: Mutex::new(HashMap::new()),
             ext_configs: Mutex::new(HashMap::new()),
             timers: Arc::new(Mutex::new(HashMap::new())),
+            virtual_timers_enabled: false,
+            virtual_now_ms: AtomicU64::new(0),
+            virtual_timers: Mutex::new(HashMap::new()),
             next_timer_id: AtomicU64::new(1),
             hud_input_mode: Mutex::new(OverlayInputMode::None),
             tcp_pool: TcpSocketManager::new(rt_handle.clone()),
@@ -348,6 +362,76 @@ impl RealHostBridge {
     pub const fn with_offline_io_sandbox(mut self, offline: bool) -> Self {
         self.offline_io_sandbox = offline;
         self
+    }
+
+    /// Enables or disables deterministic virtual-clock timers for `shell.timer.*` (when `true`,
+    /// timers are queued in-memory rather than spawned on Tokio wall-clock tasks and fired via
+    /// [`Self::advance_virtual_timers`]).
+    #[must_use]
+    pub const fn with_virtual_timers(mut self, enabled: bool) -> Self {
+        self.virtual_timers_enabled = enabled;
+        self
+    }
+
+    /// Advances the deterministic virtual timer clock to `elapsed_ms`, firing every due timer
+    /// scheduled through `shell.timer.*` on the attached [`ExtensionManager`].
+    ///
+    /// Returns the number of timer firings delivered.
+    pub fn advance_virtual_timers(&self, elapsed_ms: u64) -> usize {
+        if !self.virtual_timers_enabled {
+            return 0;
+        }
+        let now_ms = self
+            .virtual_now_ms
+            .fetch_max(elapsed_ms, Ordering::SeqCst)
+            .max(elapsed_ms);
+
+        let Some(weak_mgr) = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return 0;
+        };
+
+        let mut fired_total = 0usize;
+        // Bounded loop prevents pathological zero-interval loops while allowing chained timers.
+        for _ in 0..32 {
+            let mut due: Vec<(String, String)> = Vec::new();
+            {
+                let mut vtimers = self
+                    .virtual_timers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut to_remove = Vec::new();
+                for (timer_id, entry) in vtimers.iter_mut() {
+                    if entry.next_due_ms <= now_ms {
+                        due.push((timer_id.clone(), entry.topic.clone()));
+                        if let Some(interval) = entry.interval_ms {
+                            let step = interval.max(1);
+                            entry.next_due_ms = now_ms.saturating_add(step);
+                        } else {
+                            to_remove.push(timer_id.clone());
+                        }
+                    }
+                }
+                for key in to_remove {
+                    vtimers.remove(&key);
+                }
+            }
+
+            if due.is_empty() {
+                break;
+            }
+            due.sort_by(|a, b| a.0.cmp(&b.0));
+            for (timer_id, topic) in due {
+                if deliver_timer_topic(&weak_mgr, &topic, &timer_id, &self.dispatcher) {
+                    fired_total += 1;
+                }
+            }
+        }
+        fired_total
     }
 
     /// Overrides the reported [`XdgPaths`] (ideal for isolated tests).
@@ -448,22 +532,30 @@ impl RealHostBridge {
             .and_then(Weak::upgrade)
     }
 
-    fn block_on<F>(&self, fut: F) -> F::Output
+    fn try_block_on<F>(&self, fut: F) -> HostResult<F::Output>
     where
         F: Future + Send,
         F::Output: Send,
     {
         let handle = self.hub.runtime_handle();
-        if tokio::runtime::Handle::try_current().is_ok() {
+        let outcome = if tokio::runtime::Handle::try_current().is_ok() {
             thread::scope(|scope| {
                 scope
-                    .spawn(move || handle.block_on(fut))
+                    .spawn(move || catch_unwind(AssertUnwindSafe(|| handle.block_on(fut))))
                     .join()
-                    .unwrap_or_else(|_| std::process::abort())
+                    .unwrap_or_else(Err)
             })
         } else {
-            handle.block_on(fut)
-        }
+            catch_unwind(AssertUnwindSafe(|| handle.block_on(fut)))
+        };
+        outcome.map_err(|payload| {
+            let detail = panic_payload_message(payload.as_ref());
+            tracing::error!(
+                panic = %detail,
+                "isolated panic inside async host bridge operation"
+            );
+            HostError::OperationFailed(format!("host operation panicked: {detail}"))
+        })
     }
 
     fn open_or_toggle_panel(
@@ -980,11 +1072,21 @@ impl RealHostBridge {
                                     "source_path": ready.source_path.to_string_lossy(),
                                     "thumbnail_path": ready.thumbnail_path.to_string_lossy(),
                                 });
-                                let mut mgr = ext_arc
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let touched = mgr.deliver_event("theme.thumbnail_ready", payload);
-                                drop(mgr);
+                                let touched = match catch_unwind(AssertUnwindSafe(|| {
+                                    let mut mgr = ext_arc
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    mgr.deliver_event("theme.thumbnail_ready", payload)
+                                })) {
+                                    Ok(ids) => ids,
+                                    Err(err_payload) => {
+                                        tracing::error!(
+                                            panic = %panic_payload_message(err_payload.as_ref()),
+                                            "isolated panic delivering theme.thumbnail_ready event"
+                                        );
+                                        Vec::new()
+                                    }
+                                };
                                 if !touched.is_empty() {
                                     dispatcher.dispatch(ShellAction::RequestRedraw);
                                 }
@@ -1090,32 +1192,33 @@ impl RealHostBridge {
             "snapshot" | "status" | "read" => snapshot_domain_to_json(&snap, ServiceDomain::Tray),
             "items" => Ok(snap.tray.items_json()),
             "activate" => {
-                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                let id = extract_str_at(&params, &["id", "item_id"], 0).ok_or_else(|| {
                     HostError::InvalidArgument("tray.activate requires id".to_owned())
                 })?;
-                let x = extract_i64(&params, &["x"]).unwrap_or(0) as i32;
-                let y = extract_i64(&params, &["y"]).unwrap_or(0) as i32;
-                self.block_on(self.hub.tray().activate(id, x, y))
+                let x = extract_i64_at(&params, &["x"], 1).unwrap_or(0) as i32;
+                let y = extract_i64_at(&params, &["y"], 2).unwrap_or(0) as i32;
+                self.try_block_on(self.hub.tray().activate(id, x, y))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "secondary_activate" => {
-                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                let id = extract_str_at(&params, &["id", "item_id"], 0).ok_or_else(|| {
                     HostError::InvalidArgument("tray.secondary_activate requires id".to_owned())
                 })?;
-                let x = extract_i64(&params, &["x"]).unwrap_or(0) as i32;
-                let y = extract_i64(&params, &["y"]).unwrap_or(0) as i32;
-                self.block_on(self.hub.tray().secondary_activate(id, x, y))
+                let x = extract_i64_at(&params, &["x"], 1).unwrap_or(0) as i32;
+                let y = extract_i64_at(&params, &["y"], 2).unwrap_or(0) as i32;
+                self.try_block_on(self.hub.tray().secondary_activate(id, x, y))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "scroll" => {
-                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                let id = extract_str_at(&params, &["id", "item_id"], 0).ok_or_else(|| {
                     HostError::InvalidArgument("tray.scroll requires id".to_owned())
                 })?;
-                let delta = extract_i64(&params, &["delta"]).unwrap_or(0) as i32;
-                let orientation = extract_str(&params, &["orientation"]).unwrap_or("vertical");
-                self.block_on(self.hub.tray().scroll(id, delta, orientation))
+                let delta = extract_i64_at(&params, &["delta"], 1).unwrap_or(0) as i32;
+                let orientation =
+                    extract_str_at(&params, &["orientation"], 2).unwrap_or("vertical");
+                self.try_block_on(self.hub.tray().scroll(id, delta, orientation))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1124,28 +1227,28 @@ impl RealHostBridge {
                     HostError::InvalidArgument("tray.open_dbusmenu requires id".to_owned())
                 })?;
                 let menu = self
-                    .block_on(self.hub.tray().open_dbusmenu(id))
+                    .try_block_on(self.hub.tray().open_dbusmenu(id))?
                     .map_err(service_err_to_host)?;
                 serialize_json(&menu)
             }
             "click_menu_item" => {
-                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                let id = extract_str_at(&params, &["id", "item_id"], 0).ok_or_else(|| {
                     HostError::InvalidArgument("tray.click_menu_item requires id".to_owned())
                 })?;
-                let menu_id = extract_i64(&params, &["menu_id"]).ok_or_else(|| {
+                let menu_id = extract_i64_at(&params, &["menu_id"], 1).ok_or_else(|| {
                     HostError::InvalidArgument("tray.click_menu_item requires menu_id".to_owned())
                 })? as i32;
-                self.block_on(self.hub.tray().click_menu_item(id, menu_id))
+                self.try_block_on(self.hub.tray().click_menu_item(id, menu_id))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "context_menu_fallback" => {
-                let id = extract_str(&params, &["id", "item_id"]).ok_or_else(|| {
+                let id = extract_str_at(&params, &["id", "item_id"], 0).ok_or_else(|| {
                     HostError::InvalidArgument("tray.context_menu_fallback requires id".to_owned())
                 })?;
-                let x = extract_i64(&params, &["x"]).unwrap_or(0) as i32;
-                let y = extract_i64(&params, &["y"]).unwrap_or(0) as i32;
-                self.block_on(self.hub.tray().context_menu_fallback(id, x, y))
+                let x = extract_i64_at(&params, &["x"], 1).unwrap_or(0) as i32;
+                let y = extract_i64_at(&params, &["y"], 2).unwrap_or(0) as i32;
+                self.try_block_on(self.hub.tray().context_menu_fallback(id, x, y))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1172,27 +1275,27 @@ impl RealHostBridge {
                 serialize_json(&next)
             }
             "play_pause" => {
-                self.block_on(self.hub.media().play_pause())
+                self.try_block_on(self.hub.media().play_pause())?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "play" => {
-                self.block_on(self.hub.media().play())
+                self.try_block_on(self.hub.media().play())?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "pause" => {
-                self.block_on(self.hub.media().pause())
+                self.try_block_on(self.hub.media().pause())?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "next" => {
-                self.block_on(self.hub.media().next())
+                self.try_block_on(self.hub.media().next())?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "previous" => {
-                self.block_on(self.hub.media().previous())
+                self.try_block_on(self.hub.media().previous())?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1217,7 +1320,7 @@ impl RealHostBridge {
                 serialize_json(&stats)
             }
             "scan" => {
-                self.block_on(self.hub.network().request_scan())
+                self.try_block_on(self.hub.network().request_scan())?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1225,22 +1328,22 @@ impl RealHostBridge {
                 let enabled = extract_bool(&params, &["enabled", "value"]).ok_or_else(|| {
                     HostError::InvalidArgument("network.set_radio requires enabled bool".to_owned())
                 })?;
-                self.block_on(self.hub.network().set_wireless_enabled(enabled))
+                self.try_block_on(self.hub.network().set_wireless_enabled(enabled))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true, "enabled": enabled }))
             }
             "connect" => {
-                let ssid = extract_str(&params, &["ssid"]).ok_or_else(|| {
+                let ssid = extract_str_at(&params, &["ssid"], 0).ok_or_else(|| {
                     HostError::InvalidArgument("network.connect requires ssid".to_owned())
                 })?;
-                let password = extract_str(&params, &["password"]);
-                self.block_on(self.hub.network().wifi_connect(ssid, password))
+                let password = extract_str_at(&params, &["password"], 1);
+                self.try_block_on(self.hub.network().wifi_connect(ssid, password))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "disconnect" => {
                 let iface = extract_str(&params, &["iface", "interface"]);
-                self.block_on(self.hub.network().disconnect(iface))
+                self.try_block_on(self.hub.network().disconnect(iface))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1249,7 +1352,7 @@ impl RealHostBridge {
                     HostError::InvalidArgument("network.forget requires ssid".to_owned())
                 })?;
                 let out = self
-                    .block_on(self.hub.network().wifi_forget(ssid))
+                    .try_block_on(self.hub.network().wifi_forget(ssid))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true, "output": out }))
             }
@@ -1269,7 +1372,7 @@ impl RealHostBridge {
                 let profile = extract_str(&params, &["profile", "name"]).ok_or_else(|| {
                     HostError::InvalidArgument("power.set_profile requires profile name".to_owned())
                 })?;
-                self.block_on(self.hub.power().set_power_profile(profile))
+                self.try_block_on(self.hub.power().set_power_profile(profile))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true, "profile": profile }))
             }
@@ -1296,9 +1399,20 @@ impl RealHostBridge {
                             "pipewire.set_default_sink requires id".to_owned(),
                         )
                     })?;
+                if self.offline_io_sandbox {
+                    let mut next = self.hub.pipewire().snapshot();
+                    next.default_sink_id = Some(id);
+                    for sink in &mut next.sinks {
+                        sink.is_default = sink.id == id;
+                    }
+                    self.hub.pipewire().set_snapshot(next.clone());
+                    self.hub.sync_service_snapshots();
+                    return serialize_json(&next);
+                }
                 let next = self
-                    .block_on(self.hub.pipewire().set_default_sink(id))
+                    .try_block_on(self.hub.pipewire().set_default_sink(id))?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "set_default_source" => {
@@ -1309,41 +1423,145 @@ impl RealHostBridge {
                             "pipewire.set_default_source requires id".to_owned(),
                         )
                     })?;
+                if self.offline_io_sandbox {
+                    let mut next = self.hub.pipewire().snapshot();
+                    next.default_source_id = Some(id);
+                    for src in &mut next.sources {
+                        src.is_default = src.id == id;
+                    }
+                    self.hub.pipewire().set_snapshot(next.clone());
+                    self.hub.sync_service_snapshots();
+                    return serialize_json(&next);
+                }
                 let next = self
-                    .block_on(self.hub.pipewire().set_default_source(id))
+                    .try_block_on(self.hub.pipewire().set_default_source(id))?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "set_volume" => {
-                let id = extract_u64(&params, &["id", "node_id"])
-                    .and_then(|v| u32::try_from(v).ok())
-                    .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
-                    .ok_or_else(|| {
+                let (id, volume) = if let Some(arr) = params.as_array() {
+                    if arr.len() >= 2 {
+                        let id = extract_u64_at(&params, &["id", "node_id"], 0)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "pipewire.set_volume requires node id".to_owned(),
+                                )
+                            })?;
+                        let volume =
+                            extract_f64_at(&params, &["volume", "value"], 1).ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "pipewire.set_volume requires volume".to_owned(),
+                                )
+                            })?;
+                        (id, volume)
+                    } else {
+                        let id = snap.pipewire.default_sink().map(|d| d.id).ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "pipewire.set_volume requires node id".to_owned(),
+                            )
+                        })?;
+                        let volume =
+                            extract_f64_at(&params, &["volume", "value"], 0).ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "pipewire.set_volume requires volume".to_owned(),
+                                )
+                            })?;
+                        (id, volume)
+                    }
+                } else if params.is_number() {
+                    let id = snap.pipewire.default_sink().map(|d| d.id).ok_or_else(|| {
                         HostError::InvalidArgument(
                             "pipewire.set_volume requires node id".to_owned(),
                         )
                     })?;
-                let volume = extract_f64(&params, &["volume", "value"]).ok_or_else(|| {
-                    HostError::InvalidArgument("pipewire.set_volume requires volume".to_owned())
-                })?;
+                    let volume = params.as_f64().ok_or_else(|| {
+                        HostError::InvalidArgument("pipewire.set_volume requires volume".to_owned())
+                    })?;
+                    (id, volume)
+                } else {
+                    let id = extract_u64(&params, &["id", "node_id"])
+                        .and_then(|v| u32::try_from(v).ok())
+                        .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
+                        .ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "pipewire.set_volume requires node id".to_owned(),
+                            )
+                        })?;
+                    let volume = extract_f64(&params, &["volume", "value"]).ok_or_else(|| {
+                        HostError::InvalidArgument("pipewire.set_volume requires volume".to_owned())
+                    })?;
+                    (id, volume)
+                };
+                if self.offline_io_sandbox {
+                    let next = apply_offline_pipewire_volume(&self.hub, id, volume);
+                    return serialize_json(&next);
+                }
+                if self.hub.pipewire().is_live() {
+                    let next = self.hub.pipewire().set_volume_optimistic(
+                        &self.hub.runtime_handle(),
+                        id,
+                        volume,
+                    );
+                    self.hub.sync_service_snapshots();
+                    return serialize_json(&next);
+                }
                 let next = self
-                    .block_on(self.hub.pipewire().set_volume(id, volume))
+                    .try_block_on(self.hub.pipewire().set_volume(id, volume))?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "set_muted" => {
-                let id = extract_u64(&params, &["id", "node_id"])
-                    .and_then(|v| u32::try_from(v).ok())
-                    .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
-                    .ok_or_else(|| {
+                let (id, muted) = if let Some(arr) = params.as_array()
+                    && arr.len() >= 2
+                {
+                    let id = extract_u64_at(&params, &["id", "node_id"], 0)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
+                        .ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "pipewire.set_muted requires node id".to_owned(),
+                            )
+                        })?;
+                    let muted =
+                        extract_bool_at(&params, &["muted", "value"], 1).ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "pipewire.set_muted requires muted bool".to_owned(),
+                            )
+                        })?;
+                    (id, muted)
+                } else if let Some(muted) = params.as_bool() {
+                    let id = snap.pipewire.default_sink().map(|d| d.id).ok_or_else(|| {
                         HostError::InvalidArgument("pipewire.set_muted requires node id".to_owned())
                     })?;
-                let muted = extract_bool(&params, &["muted", "value"]).ok_or_else(|| {
-                    HostError::InvalidArgument("pipewire.set_muted requires muted bool".to_owned())
-                })?;
+                    (id, muted)
+                } else {
+                    let id = extract_u64(&params, &["id", "node_id"])
+                        .and_then(|v| u32::try_from(v).ok())
+                        .or_else(|| snap.pipewire.default_sink().map(|d| d.id))
+                        .ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "pipewire.set_muted requires node id".to_owned(),
+                            )
+                        })?;
+                    let muted = extract_bool(&params, &["muted", "value"]).ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "pipewire.set_muted requires muted bool".to_owned(),
+                        )
+                    })?;
+                    (id, muted)
+                };
+                if self.offline_io_sandbox {
+                    let next = apply_offline_pipewire_muted(&self.hub, id, Some(muted));
+                    return serialize_json(&next);
+                }
                 let next = self
-                    .block_on(self.hub.pipewire().set_muted(id, muted))
+                    .try_block_on(self.hub.pipewire().set_muted(id, muted))?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "toggle_mute" => {
@@ -1355,45 +1573,69 @@ impl RealHostBridge {
                             "pipewire.toggle_mute requires node id".to_owned(),
                         )
                     })?;
+                if self.offline_io_sandbox {
+                    let next = apply_offline_pipewire_muted(&self.hub, id, None);
+                    return serialize_json(&next);
+                }
                 let next = self
-                    .block_on(self.hub.pipewire().toggle_mute(id))
+                    .try_block_on(self.hub.pipewire().toggle_mute(id))?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "set_stream_volume" => {
-                let id = extract_u64(&params, &["id", "stream_id", "node_id"])
+                let id = extract_u64_at(&params, &["id", "stream_id", "node_id"], 0)
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| {
                         HostError::InvalidArgument(
                             "pipewire.set_stream_volume requires stream id".to_owned(),
                         )
                     })?;
-                let volume = extract_f64(&params, &["volume", "value"]).ok_or_else(|| {
+                let volume = extract_f64_at(&params, &["volume", "value"], 1).ok_or_else(|| {
                     HostError::InvalidArgument(
                         "pipewire.set_stream_volume requires volume".to_owned(),
                     )
                 })?;
+                if self.offline_io_sandbox {
+                    let next = apply_offline_pipewire_volume(&self.hub, id, volume);
+                    return serialize_json(&next);
+                }
+                if self.hub.pipewire().is_live() {
+                    let next = self.hub.pipewire().set_volume_optimistic(
+                        &self.hub.runtime_handle(),
+                        id,
+                        volume,
+                    );
+                    self.hub.sync_service_snapshots();
+                    return serialize_json(&next);
+                }
                 let next = self
-                    .block_on(self.hub.pipewire().set_stream_volume(id, volume))
+                    .try_block_on(self.hub.pipewire().set_stream_volume(id, volume))?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "set_stream_muted" => {
-                let id = extract_u64(&params, &["id", "stream_id", "node_id"])
+                let id = extract_u64_at(&params, &["id", "stream_id", "node_id"], 0)
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| {
                         HostError::InvalidArgument(
                             "pipewire.set_stream_muted requires stream id".to_owned(),
                         )
                     })?;
-                let muted = extract_bool(&params, &["muted", "value"]).ok_or_else(|| {
+                let muted = extract_bool_at(&params, &["muted", "value"], 1).ok_or_else(|| {
                     HostError::InvalidArgument(
                         "pipewire.set_stream_muted requires muted bool".to_owned(),
                     )
                 })?;
+                if self.offline_io_sandbox {
+                    let next = apply_offline_pipewire_muted(&self.hub, id, Some(muted));
+                    return serialize_json(&next);
+                }
                 let next = self
-                    .block_on(self.hub.pipewire().set_stream_muted(id, muted))
+                    .try_block_on(self.hub.pipewire().set_stream_muted(id, muted))?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             other => Err(HostError::Unsupported(format!("service.pipewire.{other}"))),
@@ -1413,13 +1655,13 @@ impl RealHostBridge {
                         HostError::InvalidArgument("idle.set_inhibited requires boolean".to_owned())
                     })?;
                 let next = self
-                    .block_on(self.hub.idle().set_inhibited(enabled))
+                    .try_block_on(self.hub.idle().set_inhibited(enabled))?
                     .map_err(service_err_to_host)?;
                 serialize_json(&next)
             }
             "toggle" | "toggle_stay_awake" | "toggle_enabled" => {
                 let next = self
-                    .block_on(self.hub.idle().toggle())
+                    .try_block_on(self.hub.idle().toggle())?
                     .map_err(service_err_to_host)?;
                 serialize_json(&next)
             }
@@ -1435,7 +1677,7 @@ impl RealHostBridge {
             }
             "cycle" => {
                 let next = self
-                    .block_on(self.hub.fcitx5().next_input_method())
+                    .try_block_on(self.hub.fcitx5().next_input_method())?
                     .map_err(service_err_to_host)?;
                 serialize_json(&next)
             }
@@ -1456,7 +1698,7 @@ impl RealHostBridge {
                             "bluetooth.set_powered requires powered bool".to_owned(),
                         )
                     })?;
-                self.block_on(self.hub.bluetooth().set_powered(powered))
+                self.try_block_on(self.hub.bluetooth().set_powered(powered))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true, "powered": powered }))
             }
@@ -1467,7 +1709,7 @@ impl RealHostBridge {
                             "bluetooth.set_discovery requires discovering bool".to_owned(),
                         )
                     })?;
-                self.block_on(self.hub.bluetooth().set_discovery(discovering))
+                self.try_block_on(self.hub.bluetooth().set_discovery(discovering))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true, "discovering": discovering }))
             }
@@ -1475,7 +1717,7 @@ impl RealHostBridge {
                 let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
                     HostError::InvalidArgument("bluetooth.connect requires address".to_owned())
                 })?;
-                self.block_on(self.hub.bluetooth().connect(address))
+                self.try_block_on(self.hub.bluetooth().connect(address))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1483,7 +1725,7 @@ impl RealHostBridge {
                 let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
                     HostError::InvalidArgument("bluetooth.disconnect requires address".to_owned())
                 })?;
-                self.block_on(self.hub.bluetooth().disconnect(address))
+                self.try_block_on(self.hub.bluetooth().disconnect(address))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1491,7 +1733,7 @@ impl RealHostBridge {
                 let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
                     HostError::InvalidArgument("bluetooth.pair requires address".to_owned())
                 })?;
-                self.block_on(self.hub.bluetooth().pair(address))
+                self.try_block_on(self.hub.bluetooth().pair(address))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1499,20 +1741,21 @@ impl RealHostBridge {
                 let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
                     HostError::InvalidArgument("bluetooth.remove requires address".to_owned())
                 })?;
-                self.block_on(self.hub.bluetooth().remove(address))
+                self.try_block_on(self.hub.bluetooth().remove(address))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
             "set_trusted" => {
-                let address = extract_str(&params, &["address", "mac"]).ok_or_else(|| {
+                let address = extract_str_at(&params, &["address", "mac"], 0).ok_or_else(|| {
                     HostError::InvalidArgument("bluetooth.set_trusted requires address".to_owned())
                 })?;
-                let trusted = extract_bool(&params, &["trusted", "value"]).ok_or_else(|| {
-                    HostError::InvalidArgument(
-                        "bluetooth.set_trusted requires trusted bool".to_owned(),
-                    )
-                })?;
-                self.block_on(self.hub.bluetooth().set_trusted(address, trusted))
+                let trusted =
+                    extract_bool_at(&params, &["trusted", "value"], 1).ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "bluetooth.set_trusted requires trusted bool".to_owned(),
+                        )
+                    })?;
+                self.try_block_on(self.hub.bluetooth().set_trusted(address, trusted))?
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
@@ -1604,19 +1847,20 @@ impl RealHostBridge {
                 Ok(json!(self.notifications_invoke(ext_id, id)?))
             }
             "invoke_action" => {
-                let id = extract_u64(&params, &["id"])
+                let id = extract_u64_at(&params, &["id"], 0)
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| {
                         HostError::InvalidArgument(
                             "notifications.invoke_action requires id".to_owned(),
                         )
                     })?;
-                let key =
-                    extract_str(&params, &["key", "action", "action_key"]).ok_or_else(|| {
+                let key = extract_str_at(&params, &["key", "action", "action_key"], 1).ok_or_else(
+                    || {
                         HostError::InvalidArgument(
                             "notifications.invoke_action requires action key".to_owned(),
                         )
-                    })?;
+                    },
+                )?;
                 Ok(json!(self.notifications_invoke_action(ext_id, id, key)?))
             }
             "mark_all_read" => {
@@ -1638,12 +1882,13 @@ impl RealHostBridge {
                 Ok(json!({ "ok": true }))
             }
             "set_app_muted" => {
-                let app_name = extract_str(&params, &["app_name", "app"]).ok_or_else(|| {
-                    HostError::InvalidArgument(
-                        "notifications.set_app_muted requires app_name".to_owned(),
-                    )
-                })?;
-                let muted = extract_bool(&params, &["muted", "value"]).ok_or_else(|| {
+                let app_name =
+                    extract_str_at(&params, &["app_name", "app"], 0).ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "notifications.set_app_muted requires app_name".to_owned(),
+                        )
+                    })?;
+                let muted = extract_bool_at(&params, &["muted", "value"], 1).ok_or_else(|| {
                     HostError::InvalidArgument(
                         "notifications.set_app_muted requires muted".to_owned(),
                     )
@@ -1790,7 +2035,7 @@ impl RealHostBridge {
             return Ok(());
         }
         let owned = text.to_owned();
-        self.block_on(async move { io_host::clipboard_copy(&owned).await })
+        self.try_block_on(async move { io_host::clipboard_copy(&owned).await })?
             .map_err(service_err_to_host)
     }
 
@@ -1937,7 +2182,7 @@ impl HostBridge for RealHostBridge {
                     return Ok(json!(latest));
                 }
                 let text = self
-                    .block_on(io_host::clipboard_read())
+                    .try_block_on(io_host::clipboard_read())?
                     .map_err(service_err_to_host)?;
                 Ok(json!(text))
             }
@@ -2041,6 +2286,45 @@ impl HostBridge for RealHostBridge {
     }
 
     fn timer_schedule(&self, ext_id: &str, spec: TimerSpec) -> HostResult<String> {
+        let clamped = spec.clamp_with_warn(ext_id);
+
+        if self.virtual_timers_enabled {
+            let mut vtimers = self
+                .virtual_timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let existing_for_ext = vtimers.values().filter(|t| t.ext_id == ext_id).count();
+            if existing_for_ext >= MAX_TIMERS_PER_EXT {
+                return Err(HostError::InvalidArgument(format!(
+                    "extension `{ext_id}` exceeded max timers ({MAX_TIMERS_PER_EXT})"
+                )));
+            }
+            let seq = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
+            let timer_id = format!("vtimer:{ext_id}:{seq}");
+            let now_ms = self.virtual_now_ms.load(Ordering::SeqCst);
+            let topic = clamped.topic().to_owned();
+            let (delay_ms, interval_ms) = match clamped {
+                TimerSpec::AfterMs { delay_ms, .. } => (delay_ms, None),
+                TimerSpec::EveryMs { interval_ms, .. } => (interval_ms, Some(interval_ms.max(1))),
+                TimerSpec::WallClock { step_ms, .. } => {
+                    let step = step_ms.max(1);
+                    let rem = now_ms % step;
+                    let wait = if rem == 0 { step } else { step - rem };
+                    (wait, Some(step))
+                }
+            };
+            vtimers.insert(
+                timer_id.clone(),
+                VirtualTimer {
+                    ext_id: ext_id.to_owned(),
+                    topic,
+                    next_due_ms: now_ms.saturating_add(delay_ms),
+                    interval_ms,
+                },
+            );
+            return Ok(timer_id);
+        }
+
         let Some(weak_mgr) = self
             .extensions
             .lock()
@@ -2051,7 +2335,6 @@ impl HostBridge for RealHostBridge {
             return Err(HostError::Unsupported("timer_schedule".to_owned()));
         };
 
-        let clamped = spec.clamp_with_warn(ext_id);
         let mut timers = self
             .timers
             .lock()
@@ -2129,6 +2412,19 @@ impl HostBridge for RealHostBridge {
     }
 
     fn timer_cancel(&self, ext_id: &str, timer_id: &str) -> HostResult<bool> {
+        if self.virtual_timers_enabled {
+            let mut vtimers = self
+                .virtual_timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = vtimers.get(timer_id)
+                && entry.ext_id != ext_id
+            {
+                return Ok(false);
+            }
+            return Ok(vtimers.remove(timer_id).is_some());
+        }
+
         let mut timers = self
             .timers
             .lock()
@@ -2147,6 +2443,16 @@ impl HostBridge for RealHostBridge {
     }
 
     fn timer_cancel_all(&self, ext_id: &str) -> HostResult<usize> {
+        if self.virtual_timers_enabled {
+            let mut vtimers = self
+                .virtual_timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = vtimers.len();
+            vtimers.retain(|_, t| t.ext_id != ext_id);
+            return Ok(before.saturating_sub(vtimers.len()));
+        }
+
         let mut timers = self
             .timers
             .lock()
@@ -2266,7 +2572,7 @@ impl HostBridge for RealHostBridge {
             env: request.env,
         };
         let result = self
-            .block_on(io_host::process_run(spec))
+            .try_block_on(io_host::process_run(spec))?
             .map_err(service_err_to_host)?;
         Ok(ProcessRunOutput {
             exit_code: result.exit_code,
@@ -2304,7 +2610,7 @@ impl HostBridge for RealHostBridge {
             timeout_ms: request.timeout_ms,
         };
         let resp = self
-            .block_on(async move { io_host::http_get(&rt, req).await })
+            .try_block_on(async move { io_host::http_get(&rt, req).await })?
             .map_err(service_err_to_host)?;
         Ok(HttpResponse {
             status: resp.status,
@@ -2323,9 +2629,9 @@ impl HostBridge for RealHostBridge {
         let cache_dir = self.cache_dir.clone();
         let url_owned = url.to_owned();
         let path = self
-            .block_on(async move {
+            .try_block_on(async move {
                 io_host::http_download_cached(&rt, &cache_dir, &url_owned, ttl_secs).await
-            })
+            })?
             .map_err(service_err_to_host)?;
         Ok(path.to_string_lossy().into_owned())
     }
@@ -2342,7 +2648,7 @@ impl HostBridge for RealHostBridge {
                 "socket_tcp_connect disabled in offline sandbox".to_owned(),
             ));
         }
-        self.block_on(self.tcp_pool.connect(host, port, nodelay))
+        self.try_block_on(self.tcp_pool.connect(host, port, nodelay))?
             .map_err(service_err_to_host)
     }
 
@@ -2352,7 +2658,7 @@ impl HostBridge for RealHostBridge {
         handle: &str,
         bytes: &[u8],
     ) -> HostResult<usize> {
-        self.block_on(self.tcp_pool.send_bytes(handle, bytes))
+        self.try_block_on(self.tcp_pool.send_bytes(handle, bytes))?
             .map_err(service_err_to_host)
     }
 
@@ -2363,7 +2669,7 @@ impl HostBridge for RealHostBridge {
         max_bytes: usize,
         timeout_ms: Option<u64>,
     ) -> HostResult<Vec<u8>> {
-        self.block_on(self.tcp_pool.recv_bytes(handle, max_bytes, timeout_ms))
+        self.try_block_on(self.tcp_pool.recv_bytes(handle, max_bytes, timeout_ms))?
             .map_err(service_err_to_host)
     }
 
@@ -2378,7 +2684,7 @@ impl HostBridge for RealHostBridge {
             ));
         }
         let target = self.validate_fs_path(path)?;
-        self.block_on(self.unix_pool.connect(&target))
+        self.try_block_on(self.unix_pool.connect(&target))?
             .map_err(service_err_to_host)
     }
 
@@ -2388,7 +2694,7 @@ impl HostBridge for RealHostBridge {
         handle: &str,
         bytes: &[u8],
     ) -> HostResult<usize> {
-        self.block_on(self.unix_pool.send_bytes(handle, bytes))
+        self.try_block_on(self.unix_pool.send_bytes(handle, bytes))?
             .map_err(service_err_to_host)
     }
 
@@ -2399,7 +2705,7 @@ impl HostBridge for RealHostBridge {
         max_bytes: usize,
         timeout_ms: Option<u64>,
     ) -> HostResult<Vec<u8>> {
-        self.block_on(self.unix_pool.recv_bytes(handle, max_bytes, timeout_ms))
+        self.try_block_on(self.unix_pool.recv_bytes(handle, max_bytes, timeout_ms))?
             .map_err(service_err_to_host)
     }
 
@@ -2431,23 +2737,24 @@ impl HostBridge for RealHostBridge {
                 Ok(json!(offset))
             }
             "format" => {
-                let iana = extract_str(&params, &["zone", "iana", "tz"]).ok_or_else(|| {
-                    HostError::InvalidArgument("tz.format requires `zone`".to_owned())
-                })?;
-                let fmt = extract_str(&params, &["format", "fmt"]).unwrap_or("%H:%M");
+                let iana =
+                    extract_str_at(&params, &["zone", "iana", "tz"], 0).ok_or_else(|| {
+                        HostError::InvalidArgument("tz.format requires `zone`".to_owned())
+                    })?;
+                let fmt = extract_str_at(&params, &["format", "fmt"], 1).unwrap_or("%H:%M");
                 let formatted = tz::format_in_zone(iana, now_secs, fmt).ok_or_else(|| {
                     HostError::InvalidArgument(format!("unknown timezone `{iana}`"))
                 })?;
                 Ok(json!(formatted))
             }
             "solar" | "solar_position" => {
-                let lat = extract_f64(&params, &["lat", "latitude"]).unwrap_or(0.0);
-                let lon = extract_f64(&params, &["lon", "longitude"]).unwrap_or(0.0);
+                let lat = extract_f64_at(&params, &["lat", "latitude"], 0).unwrap_or(0.0);
+                let lon = extract_f64_at(&params, &["lon", "longitude"], 1).unwrap_or(0.0);
                 serialize_json(&tz::solar_position(now_secs, lat, lon))
             }
             "daylight" | "daylight_times" => {
-                let lat = extract_f64(&params, &["lat", "latitude"]).unwrap_or(0.0);
-                let lon = extract_f64(&params, &["lon", "longitude"]).unwrap_or(0.0);
+                let lat = extract_f64_at(&params, &["lat", "latitude"], 0).unwrap_or(0.0);
+                let lon = extract_f64_at(&params, &["lon", "longitude"], 1).unwrap_or(0.0);
                 serialize_json(&tz::daylight_times(now_secs, lat, lon))
             }
             "lunar" | "lunar_phase" => serialize_json(&tz::lunar_phase(now_secs)),
@@ -2774,44 +3081,55 @@ pub fn wire_service_events_to_extensions(
                     continue;
                 }
 
-                let mut any_delivered = false;
-                let mut mgr = ext_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for slice in changed {
-                    if slice == ServiceSlice::Config && snap.config.extensions != prev_ext_cfg {
-                        if sync_extensions_config_diff(
-                            &mut mgr,
-                            &prev_ext_cfg,
-                            &snap.config.extensions,
-                        ) {
-                            any_delivered = true;
+                let any_delivered = match catch_unwind(AssertUnwindSafe(|| {
+                    let mut delivered = false;
+                    let mut mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for slice in changed {
+                        if slice == ServiceSlice::Config && snap.config.extensions != prev_ext_cfg {
+                            if sync_extensions_config_diff(
+                                &mut mgr,
+                                &prev_ext_cfg,
+                                &snap.config.extensions,
+                            ) {
+                                delivered = true;
+                            }
+                            prev_ext_cfg = snap.config.extensions.clone();
                         }
-                        prev_ext_cfg = snap.config.extensions.clone();
-                    }
-                    let domain = slice_to_domain(slice);
-                    let topic = service_event_topic(slice);
-                    if let Ok(payload) = snapshot_domain_to_json(&snap, domain) {
-                        let touched = mgr.deliver_event(topic, payload);
-                        if !touched.is_empty() {
-                            any_delivered = true;
+                        let domain = slice_to_domain(slice);
+                        let topic = service_event_topic(slice);
+                        if let Ok(payload) = snapshot_domain_to_json(&snap, domain) {
+                            let touched = mgr.deliver_event(topic, payload);
+                            if !touched.is_empty() {
+                                delivered = true;
+                            }
+                        }
+                        if slice == ServiceSlice::Theme {
+                            mgr.invalidate_all_bar_caches();
+                            delivered = true;
+                            if snap.theme.tokens.wallpaper != prev_wallpaper {
+                                prev_wallpaper.clone_from(&snap.theme.tokens.wallpaper);
+                                let bg_payload = json!({
+                                    "wallpaper": snap.theme.tokens.wallpaper,
+                                    "fit": snap.theme.tokens.wallpaper_fit.as_str(),
+                                    "theme": snap.theme.active_preset,
+                                });
+                                let _ = mgr.deliver_event("background.changed", bg_payload);
+                            }
                         }
                     }
-                    if slice == ServiceSlice::Theme {
-                        mgr.invalidate_all_bar_caches();
-                        any_delivered = true;
-                        if snap.theme.tokens.wallpaper != prev_wallpaper {
-                            prev_wallpaper.clone_from(&snap.theme.tokens.wallpaper);
-                            let bg_payload = json!({
-                                "wallpaper": snap.theme.tokens.wallpaper,
-                                "fit": snap.theme.tokens.wallpaper_fit.as_str(),
-                                "theme": snap.theme.active_preset,
-                            });
-                            let _ = mgr.deliver_event("background.changed", bg_payload);
-                        }
+                    delivered
+                })) {
+                    Ok(delivered) => delivered,
+                    Err(err_payload) => {
+                        tracing::error!(
+                            panic = %panic_payload_message(err_payload.as_ref()),
+                            "isolated panic in Luau extension service event worker"
+                        );
+                        false
                     }
-                }
-                drop(mgr);
+                };
 
                 if any_delivered {
                     dispatcher.dispatch(ShellAction::RequestRedraw);
@@ -2903,37 +3221,48 @@ pub fn spawn_extension_hot_reload_with_bridge(
 
                 let mut pending = vec![event];
                 pending.extend(watcher.drain_events());
-                let mut mgr = ext_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut reloaded_any = false;
-                for ev in pending {
-                    if let Some(ext_id) = mgr.extension_id_for_path(&ev.path) {
-                        match mgr.reload_extension(&ext_id) {
-                            Ok(()) => {
-                                tracing::info!(extension = %ext_id, "hot-reloaded Luau extension");
-                                reloaded_any = true;
+                let reloaded_any = match catch_unwind(AssertUnwindSafe(|| {
+                    let mut mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut reloaded = false;
+                    for ev in pending {
+                        if let Some(ext_id) = mgr.extension_id_for_path(&ev.path) {
+                            match mgr.reload_extension(&ext_id) {
+                                Ok(()) => {
+                                    tracing::info!(extension = %ext_id, "hot-reloaded Luau extension");
+                                    reloaded = true;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        extension = %ext_id,
+                                        error = %err,
+                                        "hot-reload failed for Luau extension"
+                                    );
+                                }
                             }
-                            Err(err) => {
-                                tracing::warn!(
-                                    extension = %ext_id,
-                                    error = %err,
-                                    "hot-reload failed for Luau extension"
-                                );
+                        } else {
+                            let errs = mgr.discover_and_load();
+                            for err in errs {
+                                tracing::warn!(error = %err, "extension rediscovery error");
                             }
+                            reloaded = true;
                         }
-                    } else {
-                        let errs = mgr.discover_and_load();
-                        for err in errs {
-                            tracing::warn!(error = %err, "extension rediscovery error");
-                        }
-                        reloaded_any = true;
                     }
-                }
-                if reloaded_any && let Some(br) = weak_bridge.as_ref().and_then(Weak::upgrade) {
-                    br.refresh_modal_cache_from(&mgr);
-                }
-                drop(mgr);
+                    if reloaded && let Some(br) = weak_bridge.as_ref().and_then(Weak::upgrade) {
+                        br.refresh_modal_cache_from(&mgr);
+                    }
+                    reloaded
+                })) {
+                    Ok(reloaded) => reloaded,
+                    Err(err_payload) => {
+                        tracing::error!(
+                            panic = %panic_payload_message(err_payload.as_ref()),
+                            "isolated panic in Luau extension hot-reload worker"
+                        );
+                        false
+                    }
+                };
 
                 if reloaded_any {
                     dispatcher.dispatch(ShellAction::RequestRedraw);
@@ -2957,11 +3286,22 @@ fn deliver_timer_topic(
     let Some(mgr_arc) = weak_mgr.upgrade() else {
         return false;
     };
-    let touched = {
+    let touched = match catch_unwind(AssertUnwindSafe(|| {
         let mut mgr = mgr_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         mgr.deliver_event(topic, json!({ "timer_id": timer_id, "topic": topic }))
+    })) {
+        Ok(ids) => ids,
+        Err(err_payload) => {
+            tracing::error!(
+                topic,
+                timer_id,
+                panic = %panic_payload_message(err_payload.as_ref()),
+                "isolated panic delivering Luau extension timer event"
+            );
+            Vec::new()
+        }
     };
     if !touched.is_empty() {
         dispatcher.dispatch(ShellAction::RequestRedraw);
@@ -3333,8 +3673,81 @@ fn extract_prefetch_args(params: &Value) -> (Vec<PathBuf>, u32) {
     (paths, max_px)
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+fn apply_offline_pipewire_volume(
+    hub: &ServiceHub,
+    node_id: u32,
+    volume: f64,
+) -> kylver_services::pipewire::PipeWireSnapshot {
+    let clamped = kylver_services::pipewire::clamp_volume(volume);
+    let pct = kylver_services::pipewire::volume_to_percent(clamped);
+    let mut next = hub.pipewire().snapshot();
+    for sink in &mut next.sinks {
+        if sink.id == node_id {
+            sink.volume = clamped;
+            sink.volume_pct = pct;
+        }
+    }
+    for source in &mut next.sources {
+        if source.id == node_id {
+            source.volume = clamped;
+            source.volume_pct = pct;
+        }
+    }
+    for stream in &mut next.streams {
+        if stream.id == node_id {
+            stream.volume = clamped;
+            stream.volume_pct = pct;
+        }
+    }
+    hub.pipewire().set_snapshot(next.clone());
+    hub.sync_service_snapshots();
+    next
+}
+
+fn apply_offline_pipewire_muted(
+    hub: &ServiceHub,
+    node_id: u32,
+    explicit: Option<bool>,
+) -> kylver_services::pipewire::PipeWireSnapshot {
+    let mut next = hub.pipewire().snapshot();
+    for sink in &mut next.sinks {
+        if sink.id == node_id {
+            sink.muted = explicit.unwrap_or(!sink.muted);
+        }
+    }
+    for source in &mut next.sources {
+        if source.id == node_id {
+            source.muted = explicit.unwrap_or(!source.muted);
+        }
+    }
+    for stream in &mut next.streams {
+        if stream.id == node_id {
+            stream.muted = explicit.unwrap_or(!stream.muted);
+        }
+    }
+    hub.pipewire().set_snapshot(next.clone());
+    hub.sync_service_snapshots();
+    next
+}
+
 fn extract_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    if let Some(s) = params.as_str() {
+    extract_str_at(params, keys, 0)
+}
+
+fn extract_str_at<'a>(params: &'a Value, keys: &[&str], pos: usize) -> Option<&'a str> {
+    if pos == 0
+        && let Some(s) = params.as_str()
+    {
         return Some(s);
     }
     if let Some(obj) = params.as_object() {
@@ -3345,7 +3758,7 @@ fn extract_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
         }
     }
     if let Some(arr) = params.as_array()
-        && let Some(s) = arr.first().and_then(Value::as_str)
+        && let Some(s) = arr.get(pos).and_then(Value::as_str)
     {
         return Some(s);
     }
@@ -3353,7 +3766,13 @@ fn extract_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 fn extract_u64(params: &Value, keys: &[&str]) -> Option<u64> {
-    if let Some(v) = params.as_u64() {
+    extract_u64_at(params, keys, 0)
+}
+
+fn extract_u64_at(params: &Value, keys: &[&str], pos: usize) -> Option<u64> {
+    if pos == 0
+        && let Some(v) = params.as_u64()
+    {
         return Some(v);
     }
     if let Some(obj) = params.as_object() {
@@ -3364,7 +3783,7 @@ fn extract_u64(params: &Value, keys: &[&str]) -> Option<u64> {
         }
     }
     if let Some(arr) = params.as_array()
-        && let Some(v) = arr.first().and_then(Value::as_u64)
+        && let Some(v) = arr.get(pos).and_then(Value::as_u64)
     {
         return Some(v);
     }
@@ -3372,7 +3791,13 @@ fn extract_u64(params: &Value, keys: &[&str]) -> Option<u64> {
 }
 
 fn extract_i64(params: &Value, keys: &[&str]) -> Option<i64> {
-    if let Some(v) = params.as_i64() {
+    extract_i64_at(params, keys, 0)
+}
+
+fn extract_i64_at(params: &Value, keys: &[&str], pos: usize) -> Option<i64> {
+    if pos == 0
+        && let Some(v) = params.as_i64()
+    {
         return Some(v);
     }
     if let Some(obj) = params.as_object() {
@@ -3383,7 +3808,7 @@ fn extract_i64(params: &Value, keys: &[&str]) -> Option<i64> {
         }
     }
     if let Some(arr) = params.as_array()
-        && let Some(v) = arr.first().and_then(Value::as_i64)
+        && let Some(v) = arr.get(pos).and_then(Value::as_i64)
     {
         return Some(v);
     }
@@ -3391,7 +3816,13 @@ fn extract_i64(params: &Value, keys: &[&str]) -> Option<i64> {
 }
 
 fn extract_f64(params: &Value, keys: &[&str]) -> Option<f64> {
-    if let Some(v) = params.as_f64() {
+    extract_f64_at(params, keys, 0)
+}
+
+fn extract_f64_at(params: &Value, keys: &[&str], pos: usize) -> Option<f64> {
+    if pos == 0
+        && let Some(v) = params.as_f64()
+    {
         return Some(v);
     }
     if let Some(obj) = params.as_object() {
@@ -3402,7 +3833,7 @@ fn extract_f64(params: &Value, keys: &[&str]) -> Option<f64> {
         }
     }
     if let Some(arr) = params.as_array()
-        && let Some(v) = arr.first().and_then(Value::as_f64)
+        && let Some(v) = arr.get(pos).and_then(Value::as_f64)
     {
         return Some(v);
     }
@@ -3410,7 +3841,13 @@ fn extract_f64(params: &Value, keys: &[&str]) -> Option<f64> {
 }
 
 fn extract_bool(params: &Value, keys: &[&str]) -> Option<bool> {
-    if let Some(v) = params.as_bool() {
+    extract_bool_at(params, keys, 0)
+}
+
+fn extract_bool_at(params: &Value, keys: &[&str], pos: usize) -> Option<bool> {
+    if pos == 0
+        && let Some(v) = params.as_bool()
+    {
         return Some(v);
     }
     if let Some(obj) = params.as_object() {
@@ -3421,7 +3858,7 @@ fn extract_bool(params: &Value, keys: &[&str]) -> Option<bool> {
         }
     }
     if let Some(arr) = params.as_array()
-        && let Some(v) = arr.first().and_then(Value::as_bool)
+        && let Some(v) = arr.get(pos).and_then(Value::as_bool)
     {
         return Some(v);
     }
@@ -4219,6 +4656,110 @@ return M
         assert!(
             active_with_override,
             "config reload must re-enable extension and deliver persisted settings"
+        );
+    }
+
+    #[test]
+    fn pipewire_positional_multi_args_and_try_block_on_panic_isolation() {
+        let (bridge, hub, _rx) = make_bridge();
+        let bridge = bridge.with_offline_io_sandbox(true);
+
+        // Seed a realistic PipeWire snapshot with sink id 42 (at 50%) and stream id 99 (at 80%).
+        let mut pw = kylver_services::pipewire::PipeWireSnapshot {
+            available: true,
+            default_sink_id: Some(42),
+            ..Default::default()
+        };
+        pw.sinks.push(kylver_services::pipewire::AudioDevice {
+            id: 42,
+            name: "alsa_output.test".to_owned(),
+            description: "Test Speakers".to_owned(),
+            volume: 0.50,
+            volume_pct: 50,
+            muted: false,
+            is_default: true,
+            active_port: None,
+            profile: None,
+            state: "RUNNING".to_owned(),
+        });
+        pw.streams.push(kylver_services::pipewire::AudioStream {
+            id: 99,
+            name: "Music".to_owned(),
+            description: "Music Player".to_owned(),
+            app_name: Some("Music".to_owned()),
+            direction: kylver_services::pipewire::AudioStreamDirection::Playback,
+            volume: 0.80,
+            volume_pct: 80,
+            muted: false,
+            state: "RUNNING".to_owned(),
+        });
+        hub.pipewire().set_snapshot(pw);
+        hub.sync_service_snapshots();
+
+        // Luau `shell.pipewire.set_volume(42, 0.35)` encodes as JSON array `[42, 0.35]`.
+        // Previously `extract_f64` read index 0 (`42.0`) and clamped it to `1.5` (150%)!
+        let res = bridge
+            .pipewire_call("kylver.audio", "set_volume", json!([42, 0.35]))
+            .expect("positional set_volume");
+        let vol = res["sinks"][0]["volume"].as_f64().expect("sink volume");
+        assert!(
+            (vol - 0.35).abs() < 1e-4,
+            "expected sink volume 0.35 (not node id 42 clamped to 1.5), got {vol}"
+        );
+
+        // Positional `set_muted(42, true)` and `set_muted(42, false)`.
+        let muted_res = bridge
+            .pipewire_call("kylver.audio", "set_muted", json!([42, true]))
+            .expect("positional set_muted true");
+        assert_eq!(muted_res["sinks"][0]["muted"], json!(true));
+        let unmuted_res = bridge
+            .pipewire_call("kylver.audio", "set_muted", json!([42, false]))
+            .expect("positional set_muted false");
+        assert_eq!(unmuted_res["sinks"][0]["muted"], json!(false));
+
+        // Positional `set_stream_volume(99, 0.25)` and `set_stream_muted(99, true)`.
+        let st_res = bridge
+            .pipewire_call("kylver.audio", "set_stream_volume", json!([99, 0.25]))
+            .expect("positional set_stream_volume");
+        let st_vol = st_res["streams"][0]["volume"]
+            .as_f64()
+            .expect("stream volume");
+        assert!(
+            (st_vol - 0.25).abs() < 1e-4,
+            "expected stream volume 0.25, got {st_vol}"
+        );
+        let st_mute = bridge
+            .pipewire_call("kylver.audio", "set_stream_muted", json!([99, true]))
+            .expect("positional set_stream_muted");
+        assert_eq!(st_mute["streams"][0]["muted"], json!(true));
+
+        // Positional `notifications.set_app_muted("Slack", true)`.
+        let notif_res = bridge
+            .notifications_call(
+                "kylver.notifications",
+                "set_app_muted",
+                json!(["Slack", true]),
+            )
+            .expect("positional set_app_muted");
+        assert_eq!(notif_res["ok"], json!(true));
+        assert!(
+            hub.notifications()
+                .snapshot()
+                .muted_apps
+                .iter()
+                .any(|app| app.eq_ignore_ascii_case("Slack")),
+            "Slack should be muted after positional set_app_muted"
+        );
+
+        // `try_block_on` must catch panics cleanly instead of calling `std::process::abort()`.
+        let err = bridge
+            .try_block_on(async {
+                panic!("simulated async future panic");
+            })
+            .expect_err("panicking future must return HostError instead of aborting");
+        assert!(
+            err.to_string().contains("simulated async future panic"),
+            "unexpected error: {err}"
         );
     }
 }

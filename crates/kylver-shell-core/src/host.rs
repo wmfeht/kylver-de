@@ -438,7 +438,14 @@ impl ShellHost {
 
         // Mount registered global panels (e.g. StartMenu) and per-output status bars.
         for driver in self.global_panels.drain(..) {
-            runtime.mount_panel(driver, None)?;
+            let panel_id = driver.spec().panel_id.clone();
+            if let Err(err) = runtime.mount_panel(driver, None) {
+                tracing::error!(
+                    panel_id = %panel_id,
+                    error = %err,
+                    "failed to mount global shell panel; continuing with remaining surfaces"
+                );
+            }
         }
         for output in initial_outputs.values() {
             runtime.mount_bar_for_output(output);
@@ -555,6 +562,41 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
+    fn recover_from_panel_panic(&mut self, panel_id: &str) {
+        if panel_id == LUAU_PANEL_SURFACE_ID {
+            let _ = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dismiss();
+            if let Some(panel) = self.panels.get_mut(panel_id) {
+                panel.in_flight_seq = None;
+                let _ = guard_panel_call(panel_id, "set_visible(false)", || {
+                    panel.driver.set_visible(false);
+                });
+                panel.wayland.set_visible(false);
+                panel.last_visible = Some(false);
+                panel.wayland.set_keyboard_interactivity(KeyboardMode::None);
+                panel.last_keyboard_mode = Some(KeyboardMode::None);
+            }
+            self.refresh_bar_popout_owners();
+        } else if panel_id == LUAU_MODAL_SURFACE_ID {
+            let _ = self.active_modal.clear();
+            if let Some(panel) = self.panels.get_mut(panel_id) {
+                panel.in_flight_seq = None;
+                let _ = guard_panel_call(panel_id, "set_visible(false)", || {
+                    panel.driver.set_visible(false);
+                });
+                panel.wayland.set_visible(false);
+                panel.last_visible = Some(false);
+                panel.wayland.set_keyboard_interactivity(KeyboardMode::None);
+                panel.last_keyboard_mode = Some(KeyboardMode::None);
+            }
+        } else if let Some(panel) = self.panels.get_mut(panel_id) {
+            panel.in_flight_seq = None;
+        }
+    }
+
     fn mount_bar_for_output(&mut self, output: &OutputInfo) {
         let Some(factory) = &self.bar_factory else {
             return;
@@ -567,8 +609,11 @@ impl<T: HostTransport> HostRuntime<T> {
         if already_mounted || self.panels.contains_key(&panel_id) {
             return;
         }
-        match factory(output, self.dispatcher.clone()) {
-            Ok(driver) => {
+        let created = guard_panel_call(&panel_id, "bar_factory", || {
+            factory(output, self.dispatcher.clone())
+        });
+        match created {
+            Some(Ok(driver)) => {
                 if let Err(err) = self.mount_panel(driver, Some(output.clone())) {
                     tracing::warn!(
                         panel_id = %panel_id,
@@ -577,13 +622,14 @@ impl<T: HostTransport> HostRuntime<T> {
                     );
                 }
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(
                     output = %output.connector_name,
                     error = %err,
                     "bar factory failed to create panel driver"
                 );
             }
+            None => {}
         }
     }
 
@@ -628,7 +674,7 @@ impl<T: HostTransport> HostRuntime<T> {
             scale,
             initial_visible,
         );
-        driver.on_context(&ctx);
+        let _ = guard_panel_call(&panel_id, "on_context", || driver.on_context(&ctx));
 
         let mut mounted = MountedPanel {
             panel_id: panel_id.clone(),
@@ -662,7 +708,16 @@ impl<T: HostTransport> HostRuntime<T> {
         output_size: (f32, f32),
         floating: bool,
     ) -> LogicalRect {
-        let mut rect = driver.desired_geometry(output_size, floating);
+        let panel_id = &driver.spec().panel_id;
+        let mut rect = guard_panel_call(panel_id, "desired_geometry", || {
+            driver.desired_geometry(output_size, floating)
+        })
+        .unwrap_or(LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: output_size.0.max(1.0),
+            height: 30.0,
+        });
         if self.latest_snapshot.config.bar.display_cutouts_enabled
             && driver.spec().role == PanelRole::Bar
             && let Some(connector) = output.map(|o| o.connector_name.as_str())
@@ -703,7 +758,10 @@ impl<T: HostTransport> HostRuntime<T> {
         }
 
         let floating = self.latest_snapshot.config.bar.floating;
-        let mut zone = panel.driver.desired_exclusive_zone(floating);
+        let mut zone = guard_panel_call(&panel.panel_id, "desired_exclusive_zone", || {
+            panel.driver.desired_exclusive_zone(floating)
+        })
+        .flatten();
         if self.latest_snapshot.config.bar.display_cutouts_enabled
             && let Some((edge, size)) = zone
             && let Some(connector) = panel.output.as_ref().map(|o| o.connector_name.as_str())
@@ -721,7 +779,10 @@ impl<T: HostTransport> HostRuntime<T> {
 
         let visible = panel.driver.is_visible();
         let kb_mode = if visible {
-            panel.driver.keyboard_mode()
+            guard_panel_call(&panel.panel_id, "keyboard_mode", || {
+                panel.driver.keyboard_mode()
+            })
+            .unwrap_or(KeyboardMode::None)
         } else {
             KeyboardMode::None
         };
@@ -824,6 +885,7 @@ impl<T: HostTransport> HostRuntime<T> {
             let scale = panel.scale;
             let visible = panel.driver.is_visible();
 
+            let mut panicked = false;
             if interested || config_changed {
                 let pre_ctx = SurfaceContext {
                     panel_id: id.clone(),
@@ -834,11 +896,17 @@ impl<T: HostTransport> HostRuntime<T> {
                     visible,
                     active_popout_owner: popout_owner.clone(),
                 };
-                if let Some(panel) = self.panels.get_mut(&id) {
-                    panel.driver.on_context(&pre_ctx);
+                if let Some(panel) = self.panels.get_mut(&id)
+                    && guard_panel_call(&id, "on_context", || panel.driver.on_context(&pre_ctx))
+                        .is_none()
+                {
+                    panicked = true;
                 }
             }
-
+            if panicked {
+                self.recover_from_panel_panic(&id);
+                continue;
+            }
             if config_changed && let Some(mut panel) = self.panels.remove(&id) {
                 let rect = self.compute_panel_rect(
                     &*panel.driver,
@@ -847,9 +915,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     floating,
                 );
                 let next_size = (rect.width, rect.height);
+                let mut resized_panicked = false;
                 if panel.logical_size != next_size {
                     panel.logical_size = next_size;
-                    panel.driver.set_viewport(next_size, panel.scale);
+                    let _ = guard_panel_call(&id, "set_viewport", || {
+                        panel.driver.set_viewport(next_size, panel.scale);
+                    });
                     let sized_ctx = SurfaceContext {
                         panel_id: id.clone(),
                         snapshot: Arc::clone(&self.latest_snapshot),
@@ -859,10 +930,17 @@ impl<T: HostTransport> HostRuntime<T> {
                         visible: panel.driver.is_visible(),
                         active_popout_owner: popout_owner.clone(),
                     };
-                    panel.driver.on_context(&sized_ctx);
+                    if guard_panel_call(&id, "on_context", || panel.driver.on_context(&sized_ctx))
+                        .is_none()
+                    {
+                        resized_panicked = true;
+                    }
                 }
                 self.sync_panel_properties(&mut panel, rect);
-                self.panels.insert(id, panel);
+                self.panels.insert(id.clone(), panel);
+                if resized_panicked {
+                    self.recover_from_panel_panic(&id);
+                }
             }
         }
     }
@@ -898,7 +976,10 @@ impl<T: HostTransport> HostRuntime<T> {
                     tracing::info!("received compositor gpu_reset; resyncing all panel atlases");
                     for panel in self.panels.values_mut() {
                         panel.in_flight_seq = None;
-                        panel.driver.on_gpu_reset();
+                        let id = panel.panel_id.clone();
+                        let _ = guard_panel_call(&id, "on_gpu_reset", || {
+                            panel.driver.on_gpu_reset();
+                        });
                     }
                 }
                 WaylandEvent::CaptureCommand { action, args_json } => {
@@ -925,7 +1006,9 @@ impl<T: HostTransport> HostRuntime<T> {
                         if panel.in_flight_seq == Some(frame_seq) {
                             panel.in_flight_seq = None;
                         }
-                        panel.driver.on_frame_done(slot_idx, frame_seq);
+                        let _ = guard_panel_call(&panel_id, "on_frame_done", || {
+                            panel.driver.on_frame_done(slot_idx, frame_seq);
+                        });
                     }
                 }
                 WaylandEvent::PanelClosed { panel_id } => {
@@ -941,8 +1024,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_pointer_move", || {
+                            panel.driver.on_pointer_move(x, y);
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_pointer_move(x, y);
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::PointerLeave { surface_id } => {
@@ -950,8 +1037,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_pointer_leave", || {
+                            panel.driver.on_pointer_leave();
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_pointer_leave();
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::PointerButton {
@@ -965,8 +1056,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_pointer_button", || {
+                            panel.driver.on_pointer_button(x, y, button, pressed);
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_pointer_button(x, y, button, pressed);
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::PointerScroll {
@@ -980,8 +1075,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_pointer_scroll", || {
+                            panel.driver.on_pointer_scroll(x, y, dx, dy);
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_pointer_scroll(x, y, dx, dy);
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::KeyboardEnter { surface_id } => {
@@ -989,8 +1088,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_keyboard_enter", || {
+                            panel.driver.on_keyboard_enter();
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_keyboard_enter();
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::KeyboardLeave { surface_id } => {
@@ -999,8 +1102,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_keyboard_leave", || {
+                            panel.driver.on_keyboard_leave();
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_keyboard_leave();
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::KeyboardKey {
@@ -1023,8 +1130,12 @@ impl<T: HostTransport> HostRuntime<T> {
                         if let Some(panel_id) =
                             self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                             && let Some(panel) = self.panels.get_mut(&panel_id)
+                            && guard_panel_call(&panel_id, "on_modifiers", || {
+                                panel.driver.on_modifiers(mods, mod_state);
+                            })
+                            .is_none()
                         {
-                            panel.driver.on_modifiers(mods, mod_state);
+                            self.recover_from_panel_panic(&panel_id);
                         }
                     }
                 }
@@ -1071,8 +1182,12 @@ impl<T: HostTransport> HostRuntime<T> {
             .panel_id_for_surface(&surface_key)
             .map(str::to_owned)
             && let Some(panel) = self.panels.get_mut(&panel_id)
+            && guard_panel_call(&panel_id, "on_key", || {
+                let _ = panel.driver.on_key(event, pressed, false, &self.dispatcher);
+            })
+            .is_none()
         {
-            let _ = panel.driver.on_key(event, pressed, false, &self.dispatcher);
+            self.recover_from_panel_panic(&panel_id);
         }
     }
 
@@ -1103,7 +1218,9 @@ impl<T: HostTransport> HostRuntime<T> {
                             floating,
                         );
                         panel.logical_size = (rect.width, rect.height);
-                        panel.driver.set_viewport(panel.logical_size, panel.scale);
+                        let _ = guard_panel_call(&id, "set_viewport", || {
+                            panel.driver.set_viewport(panel.logical_size, panel.scale);
+                        });
                         let ctx = self.build_context(
                             &id,
                             panel.output.clone(),
@@ -1111,7 +1228,9 @@ impl<T: HostTransport> HostRuntime<T> {
                             panel.scale,
                             panel.driver.is_visible(),
                         );
-                        panel.driver.on_context(&ctx);
+                        let _ = guard_panel_call(&id, "on_context", || {
+                            panel.driver.on_context(&ctx);
+                        });
                         self.sync_panel_properties(&mut panel, rect);
                         self.panels.insert(id, panel);
                     }
@@ -1206,7 +1325,9 @@ impl<T: HostTransport> HostRuntime<T> {
             floating,
         );
         panel.logical_size = (rect.width, rect.height);
-        panel.driver.set_viewport(panel.logical_size, panel.scale);
+        let _ = guard_panel_call(panel_id, "set_viewport", || {
+            panel.driver.set_viewport(panel.logical_size, panel.scale);
+        });
         let ctx = self.build_context(
             panel_id,
             panel.output.clone(),
@@ -1214,7 +1335,9 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.scale,
             panel.driver.is_visible(),
         );
-        panel.driver.on_context(&ctx);
+        let _ = guard_panel_call(panel_id, "on_context", || {
+            panel.driver.on_context(&ctx);
+        });
         self.sync_panel_properties(&mut panel, rect);
         self.panels.insert(panel_id.to_owned(), panel);
     }
@@ -1297,16 +1420,24 @@ impl<T: HostTransport> HostRuntime<T> {
             },
             ShellAction::OpenModal(modal_id) => {
                 if let Some(panel) = self.panels.get_mut(LUAU_MODAL_SURFACE_ID) {
-                    if let Err(err) = panel.driver.on_command(
-                        "open",
-                        std::slice::from_ref(&modal_id),
-                        &self.dispatcher,
-                    ) {
-                        tracing::warn!(
-                            modal_id = %modal_id,
-                            error = %err,
-                            "failed to open Luau modal"
-                        );
+                    match guard_panel_call(LUAU_MODAL_SURFACE_ID, "on_command(open)", || {
+                        panel.driver.on_command(
+                            "open",
+                            std::slice::from_ref(&modal_id),
+                            &self.dispatcher,
+                        )
+                    }) {
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            tracing::warn!(
+                                modal_id = %modal_id,
+                                error = %err,
+                                "failed to open Luau modal"
+                            );
+                        }
+                        None => {
+                            self.recover_from_panel_panic(LUAU_MODAL_SURFACE_ID);
+                        }
                     }
                 } else {
                     tracing::warn!(
@@ -1400,7 +1531,7 @@ impl<T: HostTransport> HostRuntime<T> {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            if let Some(panel) = self.panels.get_mut(&id) {
+            let panicked = if let Some(panel) = self.panels.get_mut(&id) {
                 let mut ctx = SurfaceContext::new(
                     id.clone(),
                     Arc::clone(&self.latest_snapshot),
@@ -1410,7 +1541,15 @@ impl<T: HostTransport> HostRuntime<T> {
                     true,
                 );
                 ctx.active_popout_owner = owner.clone();
-                panel.driver.on_context(&ctx);
+                guard_panel_call(&id, "on_context", || {
+                    panel.driver.on_context(&ctx);
+                })
+                .is_none()
+            } else {
+                false
+            };
+            if panicked {
+                self.recover_from_panel_panic(&id);
             }
         }
     }
@@ -1453,7 +1592,9 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.scale,
             visible,
         );
-        panel.driver.on_context(&ctx);
+        let _ = guard_panel_call(panel_id, "on_context", || {
+            panel.driver.on_context(&ctx);
+        });
         self.sync_panel_properties(&mut panel, rect);
         self.panels.insert(panel_id.to_owned(), panel);
         self.refresh_bar_popout_owners();
@@ -1478,7 +1619,9 @@ impl<T: HostTransport> HostRuntime<T> {
                     panel.driver.is_visible(),
                 );
                 ctx.active_popout_owner = owner.clone();
-                panel.driver.on_context(&ctx);
+                let _ = guard_panel_call(&id, "on_context", || {
+                    panel.driver.on_context(&ctx);
+                });
             }
         }
     }
@@ -1511,14 +1654,20 @@ impl<T: HostTransport> HostRuntime<T> {
                     })
                     .unwrap_or_else(|| "screenshot".to_owned());
                 if let Some(panel) = self.panels.get_mut(CAPTURE_OVERLAY_SURFACE_ID) {
-                    let _ = panel.driver.on_command("show", &[mode], &self.dispatcher);
+                    let _ =
+                        guard_panel_call(CAPTURE_OVERLAY_SURFACE_ID, "on_command(show)", || {
+                            let _ = panel.driver.on_command("show", &[mode], &self.dispatcher);
+                        });
                 }
                 self.set_panel_visibility(CAPTURE_OVERLAY_SURFACE_ID, true);
             }
             "close-overlay" | "close" | "hide" => {
                 self.set_panel_visibility(CAPTURE_OVERLAY_SURFACE_ID, false);
                 if let Some(panel) = self.panels.get_mut(CAPTURE_OVERLAY_SURFACE_ID) {
-                    let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                    let _ =
+                        guard_panel_call(CAPTURE_OVERLAY_SURFACE_ID, "on_command(close)", || {
+                            let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                        });
                 }
             }
             _ => {}
@@ -1533,12 +1682,16 @@ impl<T: HostTransport> HostRuntime<T> {
                 if was_visible {
                     self.set_panel_visibility(&id, false);
                     if let Some(panel) = self.panels.get_mut(&id) {
-                        let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                        let _ = guard_panel_call(&id, "on_command(close)", || {
+                            let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                        });
                     }
                 } else {
                     let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
                     if let Some(panel) = self.panels.get_mut(&id) {
-                        let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                        let _ = guard_panel_call(&id, "on_command(show)", || {
+                            let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                        });
                     }
                     self.set_panel_visibility(&id, true);
                 }
@@ -1546,20 +1699,26 @@ impl<T: HostTransport> HostRuntime<T> {
             "show" => {
                 let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
                 if let Some(panel) = self.panels.get_mut(&id) {
-                    let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                    let _ = guard_panel_call(&id, "on_command(show)", || {
+                        let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                    });
                 }
                 self.set_panel_visibility(&id, true);
             }
             "close" | "hide" => {
                 self.set_panel_visibility(&id, false);
                 if let Some(panel) = self.panels.get_mut(&id) {
-                    let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                    let _ = guard_panel_call(&id, "on_command(close)", || {
+                        let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                    });
                 }
             }
             "refresh" => {
                 self.hub.refresh_launcher();
                 if let Some(panel) = self.panels.get_mut(&id) {
-                    let _ = panel.driver.on_command("refresh", &[], &self.dispatcher);
+                    let _ = guard_panel_call(&id, "on_command(refresh)", || {
+                        let _ = panel.driver.on_command("refresh", &[], &self.dispatcher);
+                    });
                 }
             }
             "pin" => {
@@ -1579,7 +1738,9 @@ impl<T: HostTransport> HostRuntime<T> {
             other => {
                 let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
                 if let Some(panel) = self.panels.get_mut(&id) {
-                    let _ = panel.driver.on_command(other, &args, &self.dispatcher);
+                    let _ = guard_panel_call(&id, "on_command", || {
+                        let _ = panel.driver.on_command(other, &args, &self.dispatcher);
+                    });
                 }
             }
         }
@@ -1625,7 +1786,19 @@ impl<T: HostTransport> HostRuntime<T> {
                 Ok(serde_json::json!({ "panel_id": self.launcher_panel_id, "visible": visible }))
             }
             panel_id => match self.panels.get_mut(panel_id) {
-                Some(panel) => panel.driver.on_command(action, &args, &self.dispatcher),
+                Some(panel) => {
+                    match guard_panel_call(panel_id, "on_command", || {
+                        panel.driver.on_command(action, &args, &self.dispatcher)
+                    }) {
+                        Some(res) => res,
+                        None => {
+                            self.recover_from_panel_panic(panel_id);
+                            Err(format!(
+                                "panel `{panel_id}` panicked while handling command `{action}`"
+                            ))
+                        }
+                    }
+                }
                 None => Err(format!("unknown shell panel `{panel_id}`")),
             },
         };
@@ -1985,8 +2158,17 @@ impl<T: HostTransport> HostRuntime<T> {
                 if target_alive && let Some(panel_id) = target_panel_id {
                     let interval = Duration::from_secs_f64(1.0 / (repeat_info.rate_hz as f64));
                     held.next_fire = now + interval;
-                    if let Some(panel) = self.panels.get_mut(&panel_id) {
-                        let _ = panel.driver.on_key(ev, true, true, &self.dispatcher);
+                    let panicked = if let Some(panel) = self.panels.get_mut(&panel_id) {
+                        guard_panel_call(&panel_id, "on_key(repeat)", || {
+                            let _ = panel.driver.on_key(ev, true, true, &self.dispatcher);
+                        })
+                        .is_none()
+                    } else {
+                        false
+                    };
+                    if panicked {
+                        self.held_repeat = None;
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 } else {
                     self.held_repeat = None;
@@ -2009,11 +2191,18 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn commit_pending_frames(&mut self) {
         let now = Instant::now();
+        let mut panicked_panels = Vec::new();
         for panel in self.panels.values_mut() {
-            if !panel.driver.is_visible()
-                || panel.in_flight_seq.is_some()
-                || !panel.driver.needs_frame()
-            {
+            let panel_id = panel.panel_id.clone();
+            let visible = guard_panel_call(&panel_id, "is_visible", || panel.driver.is_visible())
+                .unwrap_or(false);
+            if !visible || panel.in_flight_seq.is_some() {
+                continue;
+            }
+            let needs_frame =
+                guard_panel_call(&panel_id, "needs_frame", || panel.driver.needs_frame())
+                    .unwrap_or(false);
+            if !needs_frame {
                 continue;
             }
             let dt = now
@@ -2022,8 +2211,11 @@ impl<T: HostTransport> HostRuntime<T> {
                 .clamp(0.0, 0.05);
             panel.last_frame_time = now;
 
-            match panel.driver.step_frame(dt, &self.dispatcher) {
-                Ok(Some(meta)) => {
+            let step_result = guard_panel_call(&panel_id, "step_frame", || {
+                panel.driver.step_frame(dt, &self.dispatcher)
+            });
+            match step_result {
+                Some(Ok(Some(meta))) => {
                     if panel.driver.take_ring_reattach() {
                         panel
                             .wayland
@@ -2032,15 +2224,21 @@ impl<T: HostTransport> HostRuntime<T> {
                     panel.wayland.commit_frame(&meta);
                     panel.in_flight_seq = Some(meta.frame_seq);
                 }
-                Ok(None) => {}
-                Err(err) => {
+                Some(Ok(None)) => {}
+                Some(Err(err)) => {
                     tracing::warn!(
                         panel_id = %panel.panel_id,
                         error = %err,
                         "failed to step panel frame"
                     );
                 }
+                None => {
+                    panicked_panels.push(panel_id);
+                }
             }
+        }
+        for panel_id in panicked_panels {
+            self.recover_from_panel_panic(&panel_id);
         }
     }
 
@@ -2127,6 +2325,32 @@ fn try_focus_running_settings(socket_path: &Path, page: Option<&str>) -> bool {
         .ok()
         .and_then(|v| v.get("ok").and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+fn guard_panel_call<R>(panel_id: &str, op: &str, f: impl FnOnce() -> R) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(val) => Some(val),
+        Err(payload) => {
+            let msg = panic_payload_message(payload.as_ref());
+            tracing::error!(
+                panel_id = %panel_id,
+                operation = op,
+                panic = %msg,
+                "isolated panic inside shell panel driver; keeping kylver-shell alive"
+            );
+            None
+        }
+    }
 }
 
 fn parse_command_args(args_json: &str) -> Vec<String> {
@@ -3020,6 +3244,146 @@ kinds = ["service"]
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(line.trim()).expect("json"),
             serde_json::json!({ "op": "focus", "page": "bar" })
+        );
+    }
+
+    #[test]
+    fn host_runtime_isolates_panicking_panel_driver_and_keeps_siblings_alive() {
+        struct PanickingDriver {
+            spec: SurfaceSpec,
+            visible: bool,
+            panic_on_step: bool,
+            ring_file: std::fs::File,
+        }
+
+        impl PanickingDriver {
+            fn new(panel_id: &str, panic_on_step: bool) -> Self {
+                let mut spec = SurfaceSpec::launcher(panel_id);
+                spec.initially_visible = true;
+                let tmp = tempfile::tempfile().expect("tmp memfd stand-in");
+                Self {
+                    spec,
+                    visible: true,
+                    panic_on_step,
+                    ring_file: tmp,
+                }
+            }
+        }
+
+        impl PanelDriver for PanickingDriver {
+            fn spec(&self) -> &SurfaceSpec {
+                &self.spec
+            }
+            fn ring_fd(&self) -> BorrowedFd<'_> {
+                use std::os::fd::AsFd;
+                self.ring_file.as_fd()
+            }
+            fn ring_byte_size(&self) -> u32 {
+                4096
+            }
+            fn take_ring_reattach(&mut self) -> bool {
+                false
+            }
+            fn is_visible(&self) -> bool {
+                self.visible
+            }
+            fn set_visible(&mut self, visible: bool) {
+                self.visible = visible;
+            }
+            fn set_viewport(&mut self, _size: (f32, f32), _scale: f32) {}
+            fn on_context(&mut self, _ctx: &SurfaceContext) {}
+            fn on_pointer_move(&mut self, _x: f32, _y: f32) {}
+            fn on_pointer_leave(&mut self) {}
+            fn on_pointer_button(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _button: rune::PointerButton,
+                _pressed: bool,
+            ) {
+                panic!("simulated widget pointer panic");
+            }
+            fn on_pointer_scroll(&mut self, _x: f32, _y: f32, _dx: f32, _dy: f32) {}
+            fn on_keyboard_enter(&mut self) {}
+            fn on_keyboard_leave(&mut self) {}
+            fn on_key(
+                &mut self,
+                _event: KeyEvent,
+                _pressed: bool,
+                _repeat: bool,
+                _dispatcher: &ShellDispatcher,
+            ) -> bool {
+                panic!("simulated widget key panic");
+            }
+            fn on_modifiers(&mut self, _mods: rune::Mods, _state: rune::KeyModifierState) {}
+            fn on_command(
+                &mut self,
+                _action: &str,
+                _args: &[String],
+                _dispatcher: &ShellDispatcher,
+            ) -> Result<serde_json::Value, String> {
+                panic!("simulated widget command panic");
+            }
+            fn on_gpu_reset(&mut self) {}
+            fn on_frame_done(&mut self, _slot_idx: u32, _frame_seq: u32) {}
+            fn needs_frame(&self) -> bool {
+                self.visible
+            }
+            fn step_frame(
+                &mut self,
+                _dt: f64,
+                _dispatcher: &ShellDispatcher,
+            ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
+                if self.panic_on_step {
+                    panic!("simulated widget render panic");
+                }
+                Ok(None)
+            }
+        }
+
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+
+        // Mount a healthy sibling bar and a panicking `luau-panel`.
+        let bar_spec = SurfaceSpec::bar("bar:DP-1", BarEdge::Top, 30.0);
+        host.mount_panel(build_mock_panel(bar_spec, "Healthy Bar"), None)
+            .expect("mount healthy bar");
+        host.mount_panel(
+            Box::new(PanickingDriver::new(LUAU_PANEL_SURFACE_ID, true)),
+            None,
+        )
+        .expect("mount panicking luau-panel");
+
+        // Stepping frames must catch the `luau-panel` panic, hide it to prevent panic loops,
+        // and still commit the healthy bar's frame!
+        host.commit_pending_frames();
+        assert!(
+            !host.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible(),
+            "panicking luau-panel must be hidden automatically to avoid panic loops"
+        );
+        assert!(
+            records
+                .lock()
+                .expect("records lock")
+                .commits
+                .iter()
+                .any(|(id, _)| id == "bar:DP-1"),
+            "healthy sibling bar must still commit frames after another panel panics"
+        );
+
+        // Sending a shell_command to a panicking panel must return an error reply instead of crashing.
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 42,
+            target: LUAU_PANEL_SURFACE_ID.to_owned(),
+            action: "boom".to_owned(),
+            args_json: String::new(),
+        });
+        host.process_wayland_events();
+        let replies = records.lock().expect("records lock").shell_replies.clone();
+        assert!(
+            replies
+                .iter()
+                .any(|(seq, ok, body)| *seq == 42 && !ok && body.contains("panicked")),
+            "expected error shell_reply for panicking panel command, got {replies:?}"
         );
     }
 }

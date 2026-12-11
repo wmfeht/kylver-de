@@ -183,6 +183,44 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 	local low = (state.battery.state == "discharging" and pct <= 10)
 	local label: string? = if state.show_percentage then string.format("%d%%", rounded) else nil
 
+	if monitor_ctx.vertical == true then
+		local fg_color: string? = if low then "urgent" elseif mon_open then "accent" else nil
+		local bar_w = if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
+			then monitor_ctx.bar_thickness
+			else 32
+		local col_children: { ViewNode } = {
+			ui.icon({
+				glyph = Panel.battery_glyph(state.battery),
+				size = 13,
+				color = fg_color,
+			}),
+		}
+		if label ~= nil then
+			table.insert(
+				col_children,
+				ui.text(label, {
+					font_size = 9.5,
+					font_weight = "medium",
+					color = fg_color or "bar.fg",
+				})
+			)
+		end
+		return ui.col({
+			key = "power_bar_btn",
+			width = bar_w,
+			align = "center",
+			justify = "center",
+			gap = 1,
+			padding = { v = 4, h = 2 },
+			radius = 6,
+			bg = if mon_open then "accent.bg" else nil,
+			hover_bg = "hover",
+			tooltip = Panel.bar_tooltip(state),
+			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
+			on_secondary_press = "toggle_show_percentage",
+		}, col_children)
+	end
+
 	return ui.bar_icon_button({
 		key = "power_bar_btn",
 		glyph = Panel.battery_glyph(state.battery),

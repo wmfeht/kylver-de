@@ -254,6 +254,11 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 	state.panel_open_by_monitor[mon] = monitor_ctx.panel_open == true
 	local active_on_monitor = monitor_ctx.panel_open == true
 
+	local is_vertical = monitor_ctx.vertical == true
+	local thickness = if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
+		then monitor_ctx.bar_thickness
+		else 30
+
 	local shot_btn = ui.bar_icon_button({
 		key = "capture_shot_btn",
 		glyph = CAMERA_GLYPH,
@@ -265,28 +270,116 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 	})
 
 	if state.recording then
+		local total_sec = math.max(0, math.floor(state.elapsed_ms / 1000))
+		local mins = math.floor(total_sec / 60)
+		local secs = total_sec % 60
 		local timer_text = "REC " .. format_mmss(state.elapsed_ms)
-		local mic_diameter = 8.0 + state.mic_level * 10.0
 		local mic_opacity = if state.audio == "mic" or state.audio == "both"
 			then 0.28 + state.mic_level * 0.55
 			else 0.35
+		local rec_tooltip = string.format(
+			"Recording (%s · %d FPS)\nLeft-click to stop · Right-click for Capture panel",
+			if state.encoder ~= "" then state.encoder else "H.264",
+			state.fps
+		)
+
+		if is_vertical then
+			local meter_size = 14.0
+			local mic_diameter = 8.0 + state.mic_level * 6.0
+			local halo_offset = (meter_size - mic_diameter) / 2.0
+
+			local v_indicator = ui.stack({
+				key = "capture_rec_meter",
+				width = meter_size,
+				height = meter_size,
+				align = "center",
+				justify = "center",
+			}, {
+				ui.dot({
+					key = "capture_rec_halo",
+					diameter = mic_diameter,
+					fill = "status.danger",
+					opacity = mic_opacity,
+					x = halo_offset,
+					y = halo_offset,
+				}),
+				ui.text(REC_GLYPH, {
+					key = "capture_rec_glyph",
+					font_size = 10,
+					color = "status.danger",
+				}),
+			})
+
+			local v_pill_w = math.max(24, thickness - 4)
+			local v_rec_pill = ui.box({
+				key = "capture_rec_pill",
+				width = v_pill_w,
+				padding = { v = 4, h = 2 },
+				align = "center",
+				justify = "center",
+				radius = 8,
+				bg = "status.danger.bg",
+				border_width = 1,
+				border_color = "status.danger",
+				tooltip = rec_tooltip,
+				on_press = "stop_recording",
+				on_secondary_press = ui.action("toggle_panel", { monitor = mon }),
+			}, {
+				ui.col({
+					key = "capture_rec_col",
+					align = "center",
+					gap = 1,
+				}, {
+					v_indicator,
+					ui.text(string.format("%02d", mins), {
+						key = "capture_rec_timer_min",
+						font_size = 9,
+						font_weight = "semibold",
+						font_family = "mono",
+						color = "status.danger",
+					}),
+					ui.text(string.format("%02d", secs), {
+						key = "capture_rec_timer_sec",
+						font_size = 9,
+						font_weight = "semibold",
+						font_family = "mono",
+						color = "status.danger",
+					}),
+				}),
+			})
+
+			return ui.col({
+				key = "capture_bar_group",
+				align = "center",
+				gap = 4,
+			}, {
+				shot_btn,
+				v_rec_pill,
+			})
+		end
+
+		local meter_size = 16.0
+		local mic_diameter = 8.0 + state.mic_level * 8.0
+		local halo_offset = (meter_size - mic_diameter) / 2.0
 
 		local indicator_dot = ui.stack({
 			key = "capture_rec_meter",
-			width = 18,
-			height = 18,
+			width = meter_size,
+			height = meter_size,
 			align = "center",
 			justify = "center",
 		}, {
 			ui.dot({
 				key = "capture_rec_halo",
-				size = mic_diameter,
-				color = "status.danger",
+				diameter = mic_diameter,
+				fill = "status.danger",
 				opacity = mic_opacity,
+				x = halo_offset,
+				y = halo_offset,
 			}),
 			ui.text(REC_GLYPH, {
 				key = "capture_rec_glyph",
-				font_size = 12,
+				font_size = 11,
 				color = "status.danger",
 			}),
 		})
@@ -294,23 +387,21 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 		local rec_pill = ui.box({
 			key = "capture_rec_pill",
 			height = 24,
-			padding = { 2, 8 },
+			padding = { v = 0, h = 8 },
+			align = "center",
+			justify = "center",
 			radius = 999,
 			bg = "status.danger.bg",
 			border_width = 1,
 			border_color = "status.danger",
-			tooltip = string.format(
-				"Recording (%s · %d FPS)\nLeft-click to stop · Right-click for Capture panel",
-				if state.encoder ~= "" then state.encoder else "H.264",
-				state.fps
-			),
+			tooltip = rec_tooltip,
 			on_press = "stop_recording",
 			on_secondary_press = ui.action("toggle_panel", { monitor = mon }),
 		}, {
 			ui.row({
 				key = "capture_rec_row",
 				align = "center",
-				gap = 5,
+				gap = 4,
 			}, {
 				indicator_dot,
 				ui.text(timer_text, {
@@ -344,6 +435,17 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 		on_secondary_press = ui.action("toggle_panel", { monitor = mon }),
 	})
 
+	if is_vertical then
+		return ui.col({
+			key = "capture_bar_group",
+			align = "center",
+			gap = 2,
+		}, {
+			shot_btn,
+			rec_btn,
+		})
+	end
+
 	return ui.row({
 		key = "capture_bar_group",
 		align = "center",
@@ -361,8 +463,8 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 
 	local panel_w = if type(panel_ctx.width) == "number" and panel_ctx.width > 200
 		then panel_ctx.width
-		else 340
-	local row_w = panel_w - 28
+		else 330
+	local row_w = panel_w
 
 	local children: { ViewNode } = {}
 
@@ -395,7 +497,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 	-- Active recording hero card (when recording)
 	if state.recording then
 		local dim_str = if state.region ~= nil
-			then string.format("%dx%d", state.region[3], state.region[4])
+			then string.format("%d×%d", state.region[3], state.region[4])
 			else "Full Screen"
 		local meta = string.format(
 			"%s · %d FPS · %s · %s",
@@ -404,6 +506,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 			audio_label(state.audio),
 			if state.encoder ~= "" then state.encoder else "H.264"
 		)
+		local hero_inner_w = row_w - 24
 
 		table.insert(
 			children,
@@ -416,9 +519,9 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 				border_width = 1,
 				border_color = "status.danger",
 			}, {
-				ui.col({ width = row_w - 24, gap = 8 }, {
-					ui.row({ width = row_w - 24, align = "center", gap = 8 }, {
-						ui.dot({ size = 8, color = "status.danger" }),
+				ui.col({ width = hero_inner_w, gap = 8 }, {
+					ui.row({ width = hero_inner_w, align = "center", gap = 8 }, {
+						ui.dot({ diameter = 8, fill = "status.danger" }),
 						ui.text("Recording  " .. format_mmss(state.elapsed_ms), {
 							font_size = 13,
 							font_weight = "semibold",
@@ -435,8 +538,9 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 						key = "capture_stop_btn",
 						label = "Stop Recording",
 						variant = "danger",
-						width = row_w - 24,
+						width = hero_inner_w,
 						height = 32,
+						justify = "center",
 						on_press = "stop_recording",
 					}),
 				}),
@@ -446,6 +550,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 
 	-- Quick Actions
 	local half_w = math.floor((row_w - 8) / 2)
+	local half_w_right = row_w - 8 - half_w
 	table.insert(children, ui.separator({ width = row_w }))
 	table.insert(
 		children,
@@ -467,6 +572,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 				variant = "primary",
 				width = half_w,
 				height = 32,
+				justify = "center",
 				tooltip = "Open interactive region/window capture overlay (Print)",
 				on_press = "open_overlay_screenshot",
 			}),
@@ -474,8 +580,9 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 				key = "capture_btn_fullscreen",
 				label = "Full Screenshot",
 				variant = "default",
-				width = half_w,
+				width = half_w_right,
 				height = 32,
+				justify = "center",
 				tooltip = "Capture the entire screen immediately and copy PNG to clipboard",
 				on_press = "screenshot_fullscreen",
 			}),
@@ -495,6 +602,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 				variant = "default",
 				width = half_w,
 				height = 30,
+				justify = "center",
 				disabled = state.recording,
 				tooltip = "Open capture overlay in Video recording mode",
 				on_press = "open_overlay_video",
@@ -503,8 +611,9 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 				key = "capture_btn_record_screen",
 				label = if state.recording then "Stop Rec" else "Record Screen",
 				variant = if state.recording then "danger" else "default",
-				width = half_w,
+				width = half_w_right,
 				height = 30,
+				justify = "center",
 				tooltip = "Start or stop full-screen recording (Mod+Shift+R)",
 				on_press = "toggle_record_screen",
 			}),
@@ -522,7 +631,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 			ui.button({
 				key = "capture_opt_audio",
 				label = "Audio: " .. audio_label(state.quick_audio),
-				variant = "ghost",
+				variant = "pill",
 				width = half_w,
 				height = 26,
 				tooltip = "Cycle recording audio source (Off / System / Mic / Sys+Mic)",
@@ -531,8 +640,8 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 			ui.button({
 				key = "capture_opt_fps",
 				label = string.format("%d FPS", state.quick_fps),
-				variant = "ghost",
-				width = half_w,
+				variant = "pill",
+				width = half_w_right,
 				height = 26,
 				tooltip = "Toggle quick-recording frame rate between 60 FPS and 30 FPS",
 				on_press = "toggle_quick_fps",
@@ -557,39 +666,88 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 	if #state.recent == 0 then
 		table.insert(
 			children,
-			ui.text("No screenshots or recordings saved in this session yet.", {
-				key = "capture_recent_empty",
-				font_size = 11,
-				color = "text.muted",
+			ui.box({
+				key = "capture_recent_empty_box",
+				width = row_w,
+				padding = { v = 10, h = 8 },
+				align = "center",
+				justify = "center",
+			}, {
+				ui.text("No screenshots or recordings saved in this session yet.", {
+					key = "capture_recent_empty",
+					font_size = 11,
+					color = "text.muted",
+				}),
 			})
 		)
 	else
 		local max_show = math.min(#state.recent, 6)
+		local recent_rows: { ViewNode } = {}
 		for i = 1, max_show do
 			local item = state.recent[i]
-			local badge = if item.kind == "recording" then "MP4" else "PNG"
+			local is_video = item.kind == "recording"
+			local badge = if is_video then "MP4" else "PNG"
 			local sub = if item.duration_ms ~= nil
-				then string.format("%dx%d · %s", item.width, item.height, format_mmss(item.duration_ms))
-				else string.format("%dx%d", item.width, item.height)
+				then string.format("%d×%d · %s", item.width, item.height, format_mmss(item.duration_ms))
+				else string.format("%d×%d", item.width, item.height)
 			table.insert(
-				children,
-				ui.button({
+				recent_rows,
+				ui.row({
 					key = "capture_recent_" .. tostring(i),
-					label = string.format("[%s] %s  (%s)", badge, item.filename, sub),
-					variant = "ghost",
 					width = row_w,
-					height = 28,
+					align = "center",
+					gap = 8,
+					padding = { v = 6, h = 8 },
+					radius = 6,
+					bg = "surface.raised",
+					hover_bg = "bg.hover",
+					border_width = 1,
+					border_color = "border.subtle",
 					tooltip = item.path,
 					on_press = ui.action("open_recent", { path = item.path }),
+				}, {
+					ui.box({
+						padding = { v = 1, h = 5 },
+						radius = 4,
+						bg = if is_video then "accent.bg" else "fill.muted",
+						align = "center",
+						justify = "center",
+					}, {
+						ui.text(badge, {
+							font_size = 9,
+							font_weight = "semibold",
+							font_family = "mono",
+							color = if is_video then "accent.fg" else "text.muted",
+						}),
+					}),
+					ui.text(item.filename, {
+						flex = 1,
+						min_width = 0,
+						font_size = 11,
+						color = "text.base",
+						ellipsize = true,
+					}),
+					ui.text(sub, {
+						font_size = 10,
+						font_family = "mono",
+						color = "text.muted",
+					}),
 				})
 			)
 		end
+		table.insert(
+			children,
+			ui.col({
+				key = "capture_recent_list",
+				width = row_w,
+				gap = 6,
+			}, recent_rows)
+		)
 	end
 
 	return ui.col({
 		key = "capture_panel_root",
 		width = panel_w,
-		padding = 14,
 		gap = 10,
 	}, children)
 end

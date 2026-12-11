@@ -334,14 +334,24 @@ local function parse_wheel_steps(payload: any): number
 
 	local dir = payload.direction
 	if dir == "up" or dir == "right" then
-		local mag = math.abs(tonumber(payload.steps) or tonumber(payload.step_y) or 1)
+		local mag = math.abs(
+			tonumber(payload.steps_y) or tonumber(payload.step_y) or tonumber(payload.steps) or 1
+		)
 		return math.max(1, math.floor(mag + 0.5))
 	elseif dir == "down" or dir == "left" then
-		local mag = math.abs(tonumber(payload.steps) or tonumber(payload.step_y) or 1)
+		local mag = math.abs(
+			tonumber(payload.steps_y) or tonumber(payload.step_y) or tonumber(payload.steps) or 1
+		)
 		return -math.max(1, math.floor(mag + 0.5))
 	end
 
-	local delta = tonumber(payload.delta) or tonumber(payload.delta_y) or tonumber(payload.y)
+	local step_y = tonumber(payload.steps_y) or tonumber(payload.step_y) or tonumber(payload.steps)
+	if step_y ~= nil and step_y ~= 0 then
+		local mag = math.max(1, math.floor(math.abs(step_y) + 0.5))
+		return if step_y > 0 then mag else -mag
+	end
+
+	local delta = tonumber(payload.dy) or tonumber(payload.delta_y) or tonumber(payload.delta) or tonumber(payload.y)
 	if delta ~= nil then
 		if delta > 0 then
 			return 1
@@ -349,15 +359,6 @@ local function parse_wheel_steps(payload: any): number
 			return -1
 		end
 		return 0
-	end
-
-	local step_y = tonumber(payload.step_y)
-	if step_y ~= nil then
-		if step_y < 0 then
-			return math.max(1, math.floor(math.abs(step_y) + 0.5))
-		elseif step_y > 0 then
-			return -math.max(1, math.floor(math.abs(step_y) + 0.5))
-		end
 	end
 
 	return 0

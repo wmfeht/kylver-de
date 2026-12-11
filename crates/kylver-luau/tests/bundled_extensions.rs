@@ -1649,3 +1649,71 @@ fn perf_and_monitor_bundled_extensions_render_and_dispatch_actions() {
         ext == "kylver.monitor" && *dom == ServiceDomain::Theme && method == "set_text_size"
     }));
 }
+
+#[test]
+fn audio_and_monitor_wheel_actions_follow_positive_up_convention() {
+    let bridge = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    // 1. Audio wheel UP (`steps_y = +1`, `direction = "up"`) increases volume; DOWN decreases it.
+    let vol_before = bridge.lock_state().sink_volume;
+    mgr.on_action(
+        "kylver.audio",
+        "wheel_volume",
+        json!({ "dx": 0.0, "dy": 15.0, "delta_y": 15.0, "steps_y": 1, "step_y": 1, "direction": "up" }),
+    )
+    .expect("audio wheel up");
+    let vol_after_up = bridge.lock_state().sink_volume;
+    assert!(
+        vol_after_up > vol_before + 0.01,
+        "wheel UP must increase audio volume: before={vol_before}, after_up={vol_after_up}"
+    );
+
+    mgr.on_action(
+        "kylver.audio",
+        "wheel_volume",
+        json!({ "dx": 0.0, "dy": -15.0, "delta_y": -15.0, "steps_y": -1, "step_y": -1, "direction": "down" }),
+    )
+    .expect("audio wheel down");
+    let vol_after_down = bridge.lock_state().sink_volume;
+    assert!(
+        (vol_after_down - vol_before).abs() < 1e-3,
+        "wheel DOWN must return audio volume to baseline: before={vol_before}, after_down={vol_after_down}"
+    );
+
+    // 2. Monitor brightness wheel UP (`steps_y = +1`) sends positive delta; DOWN sends negative delta.
+    mgr.on_action(
+        "kylver.monitor",
+        "bar_wheel",
+        json!({ "dx": 0.0, "dy": 15.0, "delta_y": 15.0, "steps_y": 1, "step_y": 1, "direction": "up" }),
+    )
+    .expect("monitor wheel up");
+    mgr.on_action(
+        "kylver.monitor",
+        "bar_wheel",
+        json!({ "dx": 0.0, "dy": -15.0, "delta_y": -15.0, "steps_y": -1, "step_y": -1, "direction": "down" }),
+    )
+    .expect("monitor wheel down");
+
+    let state = bridge.lock_state();
+    let deltas: Vec<i64> = state
+        .service_calls
+        .iter()
+        .filter(|(ext, dom, method, _)| {
+            ext == "kylver.monitor"
+                && *dom == ServiceDomain::Compositor
+                && method == "brightness_adjust"
+        })
+        .filter_map(|(_, _, _, params)| params.get("delta").and_then(serde_json::Value::as_i64))
+        .collect();
+    assert_eq!(
+        deltas,
+        vec![5, -5],
+        "monitor bar_wheel UP must emit +5 and DOWN must emit -5, got {deltas:?}"
+    );
+}

@@ -4,7 +4,9 @@
 //! rows, toggle switches, drag sliders, segmented controls, and tonal action buttons shared across
 //! shell popout panels, the Start Menu, and Slice 2 Luau extension panels.
 
-use rune::{Color, Cursor, Drag, El, Family, Icon, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{
+    Color, Cursor, Drag, El, Family, Icon, Phase, TextStyle, Tx, col, el, row, spacer, text,
+};
 
 use crate::fonts::active_nerd_font_family;
 use crate::icons::{IconName, icon_el, render_icon};
@@ -769,6 +771,21 @@ pub fn panel_slider_styled<S: 'static>(
     style: PanelStyle,
     on_change: impl Fn(&mut S, f32, &mut Tx) + 'static,
 ) -> El {
+    panel_slider_styled_with_phase(spec, look, style, move |state, value, _phase, tx| {
+        on_change(state, value, tx);
+    })
+}
+
+/// Horizontal slider respecting [`PanelStyle`] corner rounding and font scaling, forwarding the
+/// Rune drag [`Phase`] (`Down`, `Move`, `Up`) so callers can distinguish live scrubbing from final
+/// commit.
+#[must_use]
+pub fn panel_slider_styled_with_phase<S: 'static>(
+    spec: PanelSliderSpec<'_>,
+    look: &KylverLook,
+    style: PanelStyle,
+    on_change: impl Fn(&mut S, f32, Phase, &mut Tx) + 'static,
+) -> El {
     let kit = &look.kit;
     let clamped = if spec.value.is_finite() {
         spec.value.clamp(0.0, 1.0)
@@ -818,7 +835,7 @@ pub fn panel_slider_styled<S: 'static>(
         .drag_threshold(0.0)
         .on_drag(move |state: &mut S, drag: &mut Drag, tx: &mut Tx| {
             let next = normalize_slider_position(drag.x, drag.w);
-            on_change(state, next, tx);
+            on_change(state, next, drag.phase, tx);
         })
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)

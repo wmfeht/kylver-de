@@ -45,6 +45,7 @@
 | --- | --- | --- |
 | `crates/kylver` | `kylver` | `kylver-compositor` |
 | `crates/kylver-shell` | `kylver-shell` | `kylver-luau`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui` |
+| `crates/kylver-shell-harness` | `kylver-shell-harness` | `kylver-kit`, `kylver-luau`, `kylver-protocol`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-tokens` (dev-only headless Rune bar/widget test harness) |
 | `crates/kylverctl` | `kylverctl` | `kylver-protocol` (`client`), `kylver-tokens` |
 
 ## Dependency Graph

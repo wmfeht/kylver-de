@@ -2065,4 +2065,67 @@ return M
             "expected InterruptTimeout, got {timeout_err:?}"
         );
     }
+
+    #[test]
+    fn host_bridge_panic_is_caught_across_luau_ffi_boundary() {
+        struct PanickingBridge;
+        impl HostBridge for PanickingBridge {
+            fn pipewire_call(
+                &self,
+                _ext_id: &str,
+                _method: &str,
+                _params: serde_json::Value,
+            ) -> HostResult<serde_json::Value> {
+                panic!("simulated pipewire host panic");
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("panic_probe");
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.panic-probe"
+name = "Panic Probe"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["pipewire"]
+"#,
+            r#"
+local M = {}
+function M.init()
+    return { last_err = "" }
+end
+function M.on_action(state, action_id)
+    if action_id == "boom" then
+        local ok, err = pcall(shell.pipewire.set_volume, 42, 0.5)
+        state.last_err = if ok then "unexpected-ok" else tostring(err)
+    end
+end
+function M.render_bar(state)
+    return ui.text(state.last_err)
+end
+return M
+"#,
+        );
+
+        let mut mgr = ExtensionManager::new(Arc::new(PanickingBridge));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+            .expect("load panic_probe");
+        mgr.dispatch_action("kylver.panic-probe", "boom", serde_json::Value::Null)
+            .expect("panic inside HostBridge must be converted to a Luau error");
+
+        let node = mgr
+            .render_bar("kylver.panic-probe", &MonitorCtx::default())
+            .expect("render_bar after caught host panic");
+        match node {
+            ViewNode::Text { text, .. } => {
+                assert!(
+                    text.contains("simulated pipewire host panic"),
+                    "expected panic message in Luau pcall error, got `{text}`"
+                );
+            }
+            other => panic!("expected ViewNode::Text, got {other:?}"),
+        }
+    }
 }

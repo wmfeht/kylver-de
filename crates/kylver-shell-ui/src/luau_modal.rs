@@ -25,10 +25,33 @@ pub const LUAU_MODAL_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 /// Computes the output-local modal frame rectangle for `spec` on `output_size`.
 #[must_use]
 pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalRect {
-    let mon_w = output_size.0.max(320.0);
-    let mon_h = output_size.1.max(240.0);
-    let max_w = (mon_w * spec.max_width_fraction.clamp(0.1, 1.0)).max(240.0);
-    let max_h = (mon_h * spec.max_height_fraction.clamp(0.1, 1.0)).max(160.0);
+    let mon_w = if output_size.0.is_finite() {
+        output_size.0.max(320.0)
+    } else {
+        1920.0
+    };
+    let mon_h = if output_size.1.is_finite() {
+        output_size.1.max(240.0)
+    } else {
+        1080.0
+    };
+    let max_w_frac = if spec.max_width_fraction.is_finite() {
+        spec.max_width_fraction.clamp(0.1, 1.0)
+    } else {
+        0.9
+    };
+    let max_h_frac = if spec.max_height_fraction.is_finite() {
+        spec.max_height_fraction.clamp(0.1, 1.0)
+    } else {
+        0.9
+    };
+    let max_w = (mon_w * max_w_frac).max(240.0);
+    let max_h = (mon_h * max_h_frac).max(160.0);
+    let clamp_dim = |val: Option<f32>, default: f32, lo: f32, hi: f32| -> f32 {
+        val.filter(|v| v.is_finite())
+            .unwrap_or(default)
+            .clamp(lo, hi)
+    };
 
     match spec.placement {
         ModalPlacement::Fullscreen => LogicalRect {
@@ -38,8 +61,8 @@ pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalR
             height: mon_h,
         },
         ModalPlacement::Center => {
-            let w = spec.width.unwrap_or(560.0).clamp(240.0, max_w);
-            let h = spec.height.unwrap_or(420.0).clamp(160.0, max_h);
+            let w = clamp_dim(spec.width, 560.0, 240.0, max_w);
+            let h = clamp_dim(spec.height, 420.0, 160.0, max_h);
             LogicalRect {
                 x: ((mon_w - w) * 0.5).max(0.0),
                 y: ((mon_h - h) * 0.5).max(0.0),
@@ -48,8 +71,8 @@ pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalR
             }
         }
         ModalPlacement::TopDock => {
-            let w = spec.width.unwrap_or(620.0).clamp(240.0, max_w);
-            let h = spec.height.unwrap_or(360.0).clamp(160.0, max_h);
+            let w = clamp_dim(spec.width, 620.0, 240.0, max_w);
+            let h = clamp_dim(spec.height, 360.0, 160.0, max_h);
             LogicalRect {
                 x: ((mon_w - w) * 0.5).max(0.0),
                 y: 44.0_f32.min((mon_h - h).max(0.0)),
@@ -58,8 +81,8 @@ pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalR
             }
         }
         ModalPlacement::BottomDock => {
-            let w = spec.width.unwrap_or(620.0).clamp(240.0, max_w);
-            let h = spec.height.unwrap_or(320.0).clamp(160.0, max_h);
+            let w = clamp_dim(spec.width, 620.0, 240.0, max_w);
+            let h = clamp_dim(spec.height, 320.0, 160.0, max_h);
             LogicalRect {
                 x: ((mon_w - w) * 0.5).max(0.0),
                 y: (mon_h - h - 24.0).max(0.0),
@@ -111,7 +134,17 @@ impl LuauModalSurface {
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mgr.on_modal_close(&closed.ext_id, reason);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mgr.on_modal_close(&closed.ext_id, reason);
+            }))
+            .is_err()
+            {
+                tracing::error!(
+                    extension = %closed.ext_id,
+                    reason = reason,
+                    "isolated panic inside Luau extension on_modal_close"
+                );
+            }
             drop(mgr);
             self.image_pool.clear();
             dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
@@ -212,10 +245,26 @@ impl ShellComponent for LuauModalSurface {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(prev) = previous
                         && prev.ext_id != resolved_id
+                        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            mgr.on_modal_close(&prev.ext_id, "replaced");
+                        }))
+                        .is_err()
                     {
-                        mgr.on_modal_close(&prev.ext_id, "replaced");
+                        tracing::error!(
+                            extension = %prev.ext_id,
+                            "isolated panic inside Luau extension on_modal_close(replaced)"
+                        );
                     }
-                    let _ = mgr.on_modal_open(&resolved_id, serde_json::json!({}), &modal_ctx);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = mgr.on_modal_open(&resolved_id, serde_json::json!({}), &modal_ctx);
+                    }))
+                    .is_err()
+                    {
+                        tracing::error!(
+                            extension = %resolved_id,
+                            "isolated panic inside Luau extension on_modal_open"
+                        );
+                    }
                 }
                 dispatcher.dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
                 dispatcher.dispatch(ShellAction::RequestRedraw);
@@ -244,7 +293,18 @@ impl ShellComponent for LuauModalSurface {
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mgr.on_modal_key(&modal.ext_id, key_event_to_json(key))
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mgr.on_modal_key(&modal.ext_id, key_event_to_json(key))
+            })) {
+                Ok(h) => h,
+                Err(_) => {
+                    tracing::error!(
+                        extension = %modal.ext_id,
+                        "isolated panic inside Luau extension on_modal_key"
+                    );
+                    false
+                }
+            }
         };
         if handled {
             dispatcher.dispatch(ShellAction::RequestRedraw);
@@ -286,7 +346,18 @@ impl ShellComponent for LuauModalSurface {
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mgr.render_modal(&modal.ext_id, &modal_ctx)
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mgr.render_modal(&modal.ext_id, &modal_ctx)
+            })) {
+                Ok(node) => node,
+                Err(_) => {
+                    tracing::error!(
+                        extension = %modal.ext_id,
+                        "isolated panic inside Luau extension render_modal"
+                    );
+                    None
+                }
+            }
         };
 
         let Some(view_node) = maybe_node else {
@@ -348,7 +419,16 @@ impl ShellComponent for LuauModalSurface {
                     let mut mgr = exts
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    mgr.on_modal_close(&closed.ext_id, "outside_click");
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        mgr.on_modal_close(&closed.ext_id, "outside_click");
+                    }))
+                    .is_err()
+                    {
+                        tracing::error!(
+                            extension = %closed.ext_id,
+                            "isolated panic inside Luau extension on_modal_close(outside_click)"
+                        );
+                    }
                     drop(mgr);
                     pool.clear();
                     host.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
