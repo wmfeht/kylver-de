@@ -54,7 +54,6 @@ use crate::{
         route_ssd_button_press_with_policy,
     },
     state::{ClientState, KylverState},
-    syncobj::{SyncobjInitStatus, open_drm_device_fd},
     write_ready_file,
     xwayland::{ManagedWindow, XWaylandHost},
 };
@@ -1011,7 +1010,11 @@ pub fn apply_nested_event(
 /// SSD chrome (active window grab, popup/DnD grab, obstructing above-window shell panel, active
 /// `xdg_popup`, or X11 override-redirect popup).
 fn is_ssd_pointer_obstructed(state: &KylverState) -> bool {
-    if state.core.active_grab().is_some() || state.has_popup_grab() || state.dnd_active {
+    if state.core.is_overview_active()
+        || state.core.active_grab().is_some()
+        || state.has_popup_grab()
+        || state.dnd_active
+    {
         return true;
     }
 
@@ -1129,44 +1132,16 @@ fn find_render_node_in_dir(dir: &Path, predicate: impl Fn(u64) -> bool) -> Optio
     None
 }
 
-/// Synchronizes Vulkan-driven `zwp_linux_dmabuf_v1` and `wp_linux_drm_syncobj_manager_v1` globals
-/// against the active [`VulkanHostContext`] (used on startup and after `GPU_LOST` recovery).
-fn sync_vulkan_protocols(
-    state: &mut KylverState,
-    ctx: &VulkanHostContext,
-) -> (bool, SyncobjInitStatus) {
+/// Synchronizes Vulkan-driven `zwp_linux_dmabuf_v1` against the active [`VulkanHostContext`]
+/// (used on startup and after `GPU_LOST` recovery).
+///
+/// `wp_linux_drm_syncobj_manager_v1` is intentionally left unadvertised in the nested `winit`
+/// backend because nested dev mode runs a `winit` event loop without DRM `calloop` acquire-point
+/// blocker sources or `ExplicitSyncPool`.
+fn sync_vulkan_protocols(state: &mut KylverState, ctx: &VulkanHostContext) -> bool {
     let render_node = probe_nested_drm_render_node(ctx);
     let render_node_rdev = render_node.as_ref().map(|(_, rdev)| *rdev);
-    let dmabuf_advertised =
-        state.init_dmabuf_from_vulkan(ctx.drm_format_modifiers(), None, render_node_rdev);
-
-    let syncobj_status = if ctx.supports_explicit_sync() {
-        let drm_fd = render_node
-            .as_ref()
-            .and_then(|(path, _)| match open_drm_device_fd(path) {
-                Ok(fd) => Some(fd),
-                Err(err) => {
-                    debug!(
-                        path = %path.display(),
-                        error = %err,
-                        "failed to open DRM render node for nested linux-drm-syncobj-v1"
-                    );
-                    None
-                }
-            });
-        if state.has_drm_syncobj() {
-            if let Some(fd) = drm_fd {
-                let _ = state.update_drm_syncobj_device(fd);
-            }
-            SyncobjInitStatus::AlreadyAdvertised
-        } else {
-            state.init_drm_syncobj(drm_fd, true)
-        }
-    } else {
-        state.init_drm_syncobj(None, false)
-    };
-
-    (dmabuf_advertised, syncobj_status)
+    state.init_dmabuf_from_vulkan(ctx.drm_format_modifiers(), None, render_node_rdev)
 }
 
 /// Owned `wgpu::Surface<'static>` wrapper keeping configuration and clean teardown order explicit
@@ -1358,7 +1333,7 @@ fn recover_nested_gpu(
         .recreate(panel_host.context(), window, width, height)
         .context("failed to recreate nested wgpu::Surface after GPU_LOST")?;
 
-    let (dmabuf_advertised, syncobj_status) = sync_vulkan_protocols(state, panel_host.context());
+    let dmabuf_advertised = sync_vulkan_protocols(state, panel_host.context());
     state.shell.flush_frame_dones();
     state.shell.send_gpu_reset();
     state.rune_surfaces.flush_frame_dones();
@@ -1369,7 +1344,6 @@ fn recover_nested_gpu(
         adapter = %panel_host.context().capabilities().adapter_name,
         surface_format = ?surface_host.format(),
         dmabuf_advertised,
-        ?syncobj_status,
         resets = recovery.gpu_reset_count(),
         "completed Stage B nested GPU_LOST recovery"
     );
@@ -1459,8 +1433,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.settings_socket_path.clone(),
     )?;
 
-    let (dmabuf_advertised, syncobj_status) =
-        sync_vulkan_protocols(&mut state, panel_host.context());
+    let dmabuf_advertised = sync_vulkan_protocols(&mut state, panel_host.context());
 
     let control_socket_path =
         resolve_control_socket_path(config.control_socket.as_deref(), &socket_name);
@@ -1511,7 +1484,6 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         width = initial_size.width,
         height = initial_size.height,
         dmabuf_advertised,
-        ?syncobj_status,
         active_layout = %state.layout_registry.active_id(),
         luau_layout_loaded = state.layout_registry.is_plugin_loaded(),
         workflows = ?state.workflow_registry.loaded_ids(),
@@ -1806,10 +1778,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             }
         }
 
-        // Unconditionally flush any deferred shell `frame_done` acknowledgements (including from
-        // offscreen capture passes, skipped frames, or `GPU_LOST` recovery) before flushing the
-        // Wayland socket so `kylver-shell` never stalls.
+        // Unconditionally flush any deferred shell and Rune surface `frame_done` acknowledgements
+        // (including from offscreen capture passes, skipped frames, or `GPU_LOST` recovery) before
+        // flushing the Wayland socket so out-of-process clients never stall.
         state.shell.flush_frame_dones();
+        state.rune_surfaces.flush_frame_dones();
 
         display
             .flush_clients()
@@ -2919,5 +2892,56 @@ mod tests {
         );
         assert!((state.pointer_location.x - 960.0).abs() < 0.01);
         assert!((state.pointer_location.y - 540.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn overview_click_over_floating_window_selects_card_instead_of_ssd_grab() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::ToggleFloating { id: win_id });
+        state.dispatch(Action::OpenOverview);
+        for _ in 0..120 {
+            state.last_tick = state
+                .last_tick
+                .checked_sub(Duration::from_millis(16))
+                .unwrap_or(state.last_tick);
+            if !state.tick_animations() {
+                break;
+            }
+        }
+        assert!(state.core.is_overview_active());
+
+        let ov_pose = state.visual_pose(win_id).expect("overview pose");
+        let vis_w = ov_pose.rect.width * ov_pose.scale;
+        let vis_h = ov_pose.rect.height * ov_pose.scale;
+        let cx = ov_pose.rect.x + (ov_pose.rect.width - vis_w) * ov_pose.anchor.x + vis_w * 0.5;
+        let cy = ov_pose.rect.y + (ov_pose.rect.height - vis_h) * ov_pose.anchor.y + 8.0;
+
+        let adapter = NestedInputAdapter::new(1280, 720, false);
+        let mut hover = SsdHoverState::new();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let policy = SsdNegotiationPolicy::default();
+
+        let move_ev =
+            adapter.translate_cursor_moved(PhysicalPosition::new(f64::from(cx), f64::from(cy)), 1);
+        let _ = apply_nested_event(move_ev, &mut state, &mut hover, &mut ssd_buttons, policy);
+        assert!(is_ssd_pointer_obstructed(&state));
+
+        let press = adapter.translate_mouse_button(MouseButton::Left, ElementState::Pressed, 2);
+        let outcome = apply_nested_event(press, &mut state, &mut hover, &mut ssd_buttons, policy);
+        assert!(
+            !outcome.ssd_consumed,
+            "overview click must not be consumed by SSD chrome"
+        );
+        assert!(
+            state.core.active_grab().is_none(),
+            "overview click must not start an SSD window move/resize grab"
+        );
+        assert!(
+            !state.core.is_overview_active(),
+            "left click on overview card must select it and exit overview"
+        );
+        assert_eq!(state.core.focused_window(), Some(win_id));
     }
 }

@@ -1182,19 +1182,28 @@ impl DecorationRenderHost {
     /// Rebuilds the internal Rune renderer and gradient-ring pipeline on a freshly recovered
     /// [`VulkanHostContext`] and drops all cached targets cleanly (`GPU_LOST` recovery).
     ///
+    /// If `ctx.gpu_lost()` is `true` or rebuilding either GPU pipeline fails, `self` is left
+    /// untouched so cached targets never mix old and new `wgpu::Device` handles.
+    ///
     /// # Errors
-    /// Returns [`GpuError::RendererInit`] if rebuilding the renderer or pipeline fails.
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`, or
+    /// [`GpuError::RendererInit`] if rebuilding the renderer or pipeline fails.
     pub fn handle_gpu_reset(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
         info!(
             patches = self.patches.len(),
             window_surfaces = self.window_surfaces.len(),
             "rebuilding DecorationRenderHost after GPU_LOST"
         );
-        self.renderer =
+        let next_renderer =
             Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
-        self.gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
-        self.glyph_sync.invalidate();
+        let next_gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
         self.clear();
+        self.renderer = next_renderer;
+        self.gradient_pipeline = next_gradient_pipeline;
+        self.glyph_sync.invalidate();
         Ok(())
     }
 
@@ -2294,5 +2303,29 @@ mod tests {
             .render_window_nine_slice(&ctx, win, 1, 0xBEEF, 80, 80, &instances, &[])
             .expect("window 9-slice cache hit");
         assert!(!wmeta2.rendered);
+
+        // GPU_LOST recovery must reject a still-lost context without disturbing cached state,
+        // then atomically rebuild and render cleanly on a fresh VulkanHostContext.
+        ctx.mark_lost();
+        assert!(matches!(
+            host.handle_gpu_reset(&ctx),
+            Err(crate::GpuError::DeviceLost)
+        ));
+        assert_eq!(host.patch_cache_len(), 1);
+        assert_eq!(host.window_surface_count(), 1);
+
+        let fresh_ctx = VulkanHostContext::new().expect("init fresh VulkanHostContext");
+        host.clear();
+        host.handle_gpu_reset(&fresh_ctx)
+            .expect("rebuild InternalTexture DecorationRenderHost on fresh context");
+        assert_eq!(host.patch_cache_len(), 0);
+        assert_eq!(host.window_surface_count(), 0);
+        assert!(host.sampleable_view(meta1.surface_id).is_none());
+
+        let (rebuilt_meta, _) = host
+            .ensure_nine_slice_patch(&fresh_ctx, 0xCAFE, 80, 80, &instances, &[])
+            .expect("re-render patch after GPU reset");
+        assert!(rebuilt_meta.rendered);
+        assert!(host.sampleable_view(rebuilt_meta.surface_id).is_some());
     }
 }

@@ -39,10 +39,14 @@ struct WallpaperRequest {
 }
 
 struct DecodedWallpaper {
-    generation: u64,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+}
+
+struct WallpaperDecodeResult {
+    generation: u64,
+    decoded: Option<DecodedWallpaper>,
 }
 
 struct WallpaperLayer {
@@ -73,8 +77,8 @@ pub struct WallpaperRenderer {
     requested: Option<WallpaperRequest>,
     generation: Arc<AtomicU64>,
     in_flight_generation: Option<u64>,
-    tx: Sender<DecodedWallpaper>,
-    rx: Receiver<DecodedWallpaper>,
+    tx: Sender<WallpaperDecodeResult>,
+    rx: Receiver<WallpaperDecodeResult>,
     current: Option<WallpaperLayer>,
     previous: Option<WallpaperLayer>,
     crossfade_start: Option<Instant>,
@@ -136,8 +140,16 @@ impl WallpaperRenderer {
             let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
             match desired {
                 Some(req) => {
-                    self.in_flight_generation = Some(next_gen);
-                    spawn_decode_job(req, next_gen, Arc::clone(&self.generation), self.tx.clone());
+                    if spawn_decode_job(
+                        req,
+                        next_gen,
+                        Arc::clone(&self.generation),
+                        self.tx.clone(),
+                    ) {
+                        self.in_flight_generation = Some(next_gen);
+                    } else {
+                        self.in_flight_generation = None;
+                    }
                 }
                 None => {
                     self.in_flight_generation = None;
@@ -152,13 +164,16 @@ impl WallpaperRenderer {
 
         // Drain completed background decodes, committing only the latest matching generation.
         let latest_gen = self.generation.load(Ordering::Acquire);
-        while let Ok(decoded) = self.rx.try_recv() {
-            if decoded.generation != latest_gen {
+        while let Ok(result) = self.rx.try_recv() {
+            if result.generation != latest_gen {
                 continue;
             }
             self.in_flight_generation = None;
+            let Some(decoded) = result.decoded else {
+                continue;
+            };
             let new_layer = WallpaperLayer {
-                generation: decoded.generation,
+                generation: result.generation,
                 width: decoded.width.max(1),
                 height: decoded.height.max(1),
                 rgba: decoded.rgba,
@@ -240,34 +255,53 @@ fn spawn_decode_job(
     req: WallpaperRequest,
     job_gen: u64,
     latest_gen: Arc<AtomicU64>,
-    tx: Sender<DecodedWallpaper>,
-) {
-    let _ = thread::Builder::new()
+    tx: Sender<WallpaperDecodeResult>,
+) -> bool {
+    let path_for_err = req.path.clone();
+    match thread::Builder::new()
         .name("kylver-wallpaper-decode".to_owned())
         .spawn(move || {
             if latest_gen.load(Ordering::Acquire) != job_gen {
                 return;
             }
-            match decode_and_fit_wallpaper(&req.path, req.fit, req.width, req.height, req.bg_rgba) {
-                Ok(rgba) => {
-                    if latest_gen.load(Ordering::Acquire) == job_gen {
-                        let _ = tx.send(DecodedWallpaper {
-                            generation: job_gen,
-                            width: req.width,
-                            height: req.height,
-                            rgba,
-                        });
-                    }
-                }
+            let decoded = match decode_and_fit_wallpaper(
+                &req.path,
+                req.fit,
+                req.width,
+                req.height,
+                req.bg_rgba,
+            ) {
+                Ok(rgba) => Some(DecodedWallpaper {
+                    width: req.width,
+                    height: req.height,
+                    rgba,
+                }),
                 Err(err) => {
                     warn!(
                         path = %req.path.display(),
                         error = %err,
                         "failed to decode wallpaper image"
                     );
+                    None
                 }
+            };
+            if latest_gen.load(Ordering::Acquire) == job_gen {
+                let _ = tx.send(WallpaperDecodeResult {
+                    generation: job_gen,
+                    decoded,
+                });
             }
-        });
+        }) {
+        Ok(_) => true,
+        Err(err) => {
+            warn!(
+                path = %path_for_err.display(),
+                error = %err,
+                "failed to spawn wallpaper decode thread"
+            );
+            false
+        }
+    }
 }
 
 /// Decodes `path` with strict [`image::Limits`] and renders it into an exact `out_w × out_h`
@@ -439,5 +473,30 @@ mod tests {
             &contain[center_offset..center_offset + 4],
             &[0x7f, 0xbb, 0xb3, 0xff]
         );
+    }
+
+    #[test]
+    fn failed_wallpaper_decode_clears_in_flight_animation_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_path = dir.path().join("does-not-exist.png");
+        let corrupt_path = dir.path().join("corrupt.png");
+        std::fs::write(&corrupt_path, b"not a valid png file").expect("write corrupt file");
+
+        let mut renderer = WallpaperRenderer::new();
+        for path in [missing_path, corrupt_path] {
+            let path_str = path.to_string_lossy().into_owned();
+            let _ = renderer.sync(Some(&path_str), WallpaperFit::Cover, 64, 64, [0, 0, 0, 255]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while renderer.is_animating() && Instant::now() < deadline {
+                let _ = renderer.sync(Some(&path_str), WallpaperFit::Cover, 64, 64, [0, 0, 0, 255]);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                !renderer.is_animating(),
+                "is_animating must clear after failed wallpaper decode for {}",
+                path.display()
+            );
+            assert!(renderer.active_layers().is_empty());
+        }
     }
 }

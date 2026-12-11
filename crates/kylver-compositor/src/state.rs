@@ -1,7 +1,7 @@
 //! Shared Smithay Wayland protocol state wired to [`kylver_core`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Write},
     os::unix::{io::OwnedFd, net::UnixStream},
     path::{Path, PathBuf},
@@ -173,7 +173,7 @@ enum PendingBufferCommitKind {
 
 #[derive(Debug, Default)]
 struct PendingCommitBufferFlag {
-    kind: Mutex<PendingBufferCommitKind>,
+    kinds: Mutex<VecDeque<PendingBufferCommitKind>>,
 }
 
 /// Canonical Wayland `app_id` for the standalone Kylver Desktop Settings application.
@@ -4242,10 +4242,10 @@ impl CompositorHandler for KylverState {
                     .insert_if_missing_threadsafe(PendingCommitBufferFlag::default);
                 if let Some(flag) = states.data_map.get::<PendingCommitBufferFlag>() {
                     let mut guard = flag
-                        .kind
+                        .kinds
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = kind;
+                    guard.push_back(kind);
                 }
                 if !syncobj_enabled || kind != PendingBufferCommitKind::NewBuffer {
                     return None;
@@ -4285,12 +4285,12 @@ impl CompositorHandler for KylverState {
                 let commit_kind = states
                     .data_map
                     .get::<PendingCommitBufferFlag>()
-                    .map(|flag| {
+                    .and_then(|flag| {
                         let mut guard = flag
-                            .kind
+                            .kinds
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        std::mem::take(&mut *guard)
+                        guard.pop_front()
                     })
                     .unwrap_or(PendingBufferCommitKind::None);
 

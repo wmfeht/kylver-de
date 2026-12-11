@@ -591,7 +591,12 @@ impl StageBSceneHost {
         let overview_filter_query = overview.filter_query.clone();
 
         self.decoration_host.begin_frame();
-        let live_ids: HashSet<WindowId> = state.windows.keys().copied().collect();
+        let live_ids: HashSet<WindowId> = state
+            .windows
+            .keys()
+            .copied()
+            .chain(state.core.window_order().iter().copied())
+            .collect();
         for removed in self.decoration_host.prune_windows(&live_ids) {
             self.evict_decoration_view_id(removed);
         }
@@ -1106,22 +1111,20 @@ impl StageBSceneHost {
         state: &KylverState,
     ) -> Vec<(ClientBufferId, f32)> {
         let _ = self.sync_wallpaper(state);
-        let active: Vec<(u64, u32, u32, f32)> = self
-            .wallpaper
-            .active_layers()
-            .into_iter()
-            .map(|l| (l.generation, l.width, l.height, l.alpha))
-            .collect();
-        if active.is_empty() {
+        let layers = self.wallpaper.active_layers();
+        if layers.is_empty() {
             return Vec::new();
         }
-        let mut draws = Vec::with_capacity(active.len());
-        let active_gens: Vec<u64> = active.iter().map(|&(g, _, _, _)| g).collect();
-        for (generation, width, height, alpha) in active {
+        let active_gens: [Option<u64>; 2] = [
+            layers.first().map(|l| l.generation),
+            layers.get(1).map(|l| l.generation),
+        ];
+        let mut draws = Vec::with_capacity(layers.len());
+        for layer in &layers {
             let slot_idx = if let Some(idx) = self
                 .wallpaper_slots
                 .iter()
-                .position(|&(_, cached)| cached == Some(generation))
+                .position(|&(_, cached)| cached == Some(layer.generation))
             {
                 idx
             } else {
@@ -1129,32 +1132,25 @@ impl StageBSceneHost {
                 let idx = self
                     .wallpaper_slots
                     .iter()
-                    .position(|&(_, cached)| cached.is_none_or(|g| !active_gens.contains(&g)))
+                    .position(|&(_, cached)| cached.is_none_or(|g| !active_gens.contains(&Some(g))))
                     .unwrap_or(0);
                 let buf_id = self.wallpaper_slots[idx].0;
-                if let Some(layer) = self
-                    .wallpaper
-                    .active_layers()
-                    .into_iter()
-                    .find(|l| l.generation == generation)
-                {
-                    if let Err(err) = self.shm_cache.upload_full(
-                        ctx,
-                        buf_id,
-                        width,
-                        height,
-                        width.saturating_mul(4),
-                        ShmPixelFormat::Abgr8888,
-                        layer.rgba,
-                    ) {
-                        warn!(error = %err, "failed to upload decoded wallpaper RGBA8 texture");
-                        continue;
-                    }
-                    self.wallpaper_slots[idx].1 = Some(generation);
+                if let Err(err) = self.shm_cache.upload_full(
+                    ctx,
+                    buf_id,
+                    layer.width,
+                    layer.height,
+                    layer.width.saturating_mul(4),
+                    ShmPixelFormat::Abgr8888,
+                    layer.rgba,
+                ) {
+                    warn!(error = %err, "failed to upload decoded wallpaper RGBA8 texture");
+                    continue;
                 }
+                self.wallpaper_slots[idx].1 = Some(layer.generation);
                 idx
             };
-            draws.push((self.wallpaper_slots[slot_idx].0, alpha));
+            draws.push((self.wallpaper_slots[slot_idx].0, layer.alpha));
         }
         draws
     }
@@ -1578,7 +1574,12 @@ impl StageBSceneHost {
 
         // Prune closed windows from snapshots, crossfades, SSD builder, decoration host, and
         // compositor SSD cache.
-        let live_ids: HashSet<WindowId> = state.core.window_order().iter().copied().collect();
+        let live_ids: HashSet<WindowId> = state
+            .windows
+            .keys()
+            .copied()
+            .chain(state.core.window_order().iter().copied())
+            .collect();
         self.prune_closed_windows(&live_ids);
 
         // 1. Sync pending `kylver-shell` panels and unprivileged `kylver_rune_surface_v1` windows
@@ -1983,12 +1984,17 @@ impl StageBSceneHost {
                 );
             }
 
+            // Transform screen-space `viewport_clip` into `pose`'s unscaled coordinate space
+            // around its scaling pivot so grow pads and client surfaces clip in lockstep with
+            // scaled `visual_rect` and Luau decorations during scaled overview workspace slides.
+            let content_viewport_clip = viewport_clip.map(|vp| unscale_clip_for_pose(vp, pose));
+
             // 3a. Exposed growing backdrop pad strips (`surface.base`) behind client surfaces.
             for strip in compute_logical_pad_strips(content_rect, committed_size)
                 .into_iter()
                 .flatten()
             {
-                let clipped_strip = match viewport_clip {
+                let clipped_strip = match content_viewport_clip {
                     Some(vp) => {
                         let Some((r, _)) =
                             clip_rect_with_uv(strip, Rect::new(0.0, 0.0, 1.0, 1.0), vp)
@@ -2008,7 +2014,7 @@ impl StageBSceneHost {
 
             // 3b. Live client surface (or unprivileged `kylver_rune_surface_v1` memfd window, plus
             //     any attached subsurfaces) clipped 1:1 to content_rect (and workspace slide clip).
-            let effective_content_clip = match viewport_clip {
+            let effective_content_clip = match content_viewport_clip {
                 Some(vp) => clip_rect_with_uv(content_rect, Rect::new(0.0, 0.0, 1.0, 1.0), vp)
                     .map(|(r, _)| r),
                 None => Some(content_rect),
@@ -2473,6 +2479,9 @@ impl StageBSceneHost {
         self.wallpaper_slots[0].1 = None;
         self.wallpaper_slots[1].1 = None;
         self.clear_decorations();
+        // Drop all GPU backing textures owned by `decoration_host` BEFORE `panel_host` tears down
+        // the old `VulkanHostContext` / `VkDevice`.
+        self.decoration_host.clear();
         self.intermediate_target = None;
         self.capture_target = None;
 
@@ -3754,6 +3763,25 @@ fn push_decoration_pass_items(
             );
         }
     }
+}
+
+/// Transforms a screen-space clip rectangle into `pose`'s unscaled coordinate space around
+/// `pose`'s scaling pivot so unscaled child quads (client content, grow pads) rendered with
+/// [`child_pose_sharing_pivot`] clip accurately to the exact same screen-space boundary when
+/// `pose.scale != 1.0`.
+fn unscale_clip_for_pose(clip: Rect, pose: &WindowPose) -> Rect {
+    let scale = pose.scale;
+    if !scale.is_finite() || (scale - 1.0).abs() <= 1e-4 || scale <= 1e-4 {
+        return clip;
+    }
+    let pivot_x = pose.rect.x + pose.rect.width * pose.anchor.x;
+    let pivot_y = pose.rect.y + pose.rect.height * pose.anchor.y;
+    let inv_scale = 1.0 / scale;
+    let x0 = pivot_x + (clip.x - pivot_x) * inv_scale;
+    let y0 = pivot_y + (clip.y - pivot_y) * inv_scale;
+    let x1 = pivot_x + (clip.x + clip.width - pivot_x) * inv_scale;
+    let y1 = pivot_y + (clip.y + clip.height - pivot_y) * inv_scale;
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
 /// Computes a child [`WindowPose`] whose `rect` is `child_rect` while sharing the exact same
@@ -6836,5 +6864,40 @@ mod tests {
         rune_surface.destroy();
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert!(state.rune_surfaces.is_empty());
+    }
+
+    #[test]
+    fn unscale_clip_for_pose_aligns_scaled_content_with_screen_viewport_clip() {
+        let pose = WindowPose {
+            rect: Rect::new(100.0, -40.0, 600.0, 400.0),
+            scale: 0.5,
+            anchor: Anchor { x: 0.5, y: 0.5 },
+            ..WindowPose::default()
+        };
+        // Pivot is (400, 160). At scale 0.5, visual_rect spans y in [60, 260]; slide it up so it
+        // crosses top_inset = 36:
+        let sliding_pose = WindowPose {
+            rect: Rect::new(100.0, -140.0, 600.0, 400.0),
+            ..pose
+        };
+        // Pivot is (400, 60); visual_rect spans y in [-40, 160].
+        let screen_clip = Rect::new(0.0, 36.0, 1280.0, 684.0);
+        let pose_clip = unscale_clip_for_pose(screen_clip, &sliding_pose);
+        let (clipped, _) =
+            clip_rect_with_uv(sliding_pose.rect, Rect::new(0.0, 0.0, 1.0, 1.0), pose_clip)
+                .expect("clipped rect");
+
+        // Forward-transform clipped top/bottom edges around pivot (400, 60) with scale 0.5.
+        let pivot_y = sliding_pose.rect.y + sliding_pose.rect.height * sliding_pose.anchor.y;
+        let screen_top = pivot_y + (clipped.y - pivot_y) * sliding_pose.scale;
+        let screen_bottom = pivot_y + (clipped.y + clipped.height - pivot_y) * sliding_pose.scale;
+        assert!(
+            (screen_top - 36.0).abs() < 1e-3,
+            "scaled clipped top edge must land exactly on top_inset=36, got {screen_top}"
+        );
+        assert!(
+            (screen_bottom - 160.0).abs() < 1e-3,
+            "scaled clipped bottom edge must remain at visual bottom=160, got {screen_bottom}"
+        );
     }
 }

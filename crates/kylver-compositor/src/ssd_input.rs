@@ -294,6 +294,9 @@ pub fn hit_test_windows_ssd_with_policy(
     point_y: f32,
     policy: SsdNegotiationPolicy,
 ) -> Option<(WindowId, SsdHitZone)> {
+    if state.core.is_overview_active() {
+        return None;
+    }
     let theme = state.theme_store.snapshot();
     let ordered = active_windows_front_to_back(state);
 
@@ -1062,5 +1065,43 @@ mod tests {
                 SsdPointerOutcome::ClientArea { window_id: win_id }
             );
         }
+    }
+
+    #[test]
+    fn overview_mode_bypasses_ssd_hit_testing_and_button_routing_on_floating_windows() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+
+        let win_id = add_floating_window(&mut state, Rect::new(120.0, 80.0, 500.0, 360.0));
+        let floating_rect = state.visual_pose(win_id).expect("floating pose").rect;
+        let titlebar_x = floating_rect.x + floating_rect.width * 0.5;
+        let titlebar_y = floating_rect.y + 10.0;
+
+        // Outside overview, the floating titlebar is hit-testable as SSD chrome.
+        assert_eq!(
+            hit_test_windows_ssd(&state, titlebar_x, titlebar_y),
+            Some((win_id, SsdHitZone::TitlebarDrag))
+        );
+
+        // Entering overview suppresses all SSD hit-testing so clicks reach overview card selection.
+        state.dispatch(Action::OpenOverview);
+        for _ in 0..120 {
+            state.last_tick = state
+                .last_tick
+                .checked_sub(std::time::Duration::from_millis(16))
+                .unwrap_or(state.last_tick);
+            if !state.tick_animations() {
+                break;
+            }
+        }
+        assert!(state.core.is_overview_active());
+
+        let ov_rect = state.visual_pose(win_id).expect("overview pose").rect;
+        let probe_x = ov_rect.x + ov_rect.width * 0.5;
+        let probe_y = ov_rect.y + 10.0;
+        assert_eq!(hit_test_windows_ssd(&state, probe_x, probe_y), None);
+        assert_eq!(
+            route_ssd_button_press(&state, probe_x, probe_y, true),
+            SsdPointerOutcome::Miss
+        );
     }
 }

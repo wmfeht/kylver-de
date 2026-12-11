@@ -1886,6 +1886,9 @@ fn signal_all_client_releases(client_syncs: &[SurfaceSyncPoints]) {
 /// override-redirect window, or native `xdg_popup` lies beneath the current logical pointer
 /// position (in which case pointer clicks must target that overlay rather than window SSD chrome).
 fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
+    if state.core.is_overview_active() {
+        return true;
+    }
     let px = state.pointer_location.x;
     let py = state.pointer_location.y;
     let has_fullscreen = state.core.has_active_fullscreen();
@@ -2428,39 +2431,64 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         change.height,
         Some(change.refresh_mhz),
     );
-    if let Some(new_mode) = target_mode
-        && new_mode != rt.current_mode
-    {
-        match rt.drm_surface.use_mode(new_mode) {
+    let mut mode_switched = false;
+    match target_mode {
+        Some(new_mode) if new_mode != rt.current_mode => match rt.drm_surface.use_mode(new_mode) {
             Ok(()) => {
                 rt.current_mode = new_mode;
-                let (w, h) = new_mode.size();
-                let actual_refresh = u32::try_from(mode_refresh_mhz(&new_mode).max(1_000))
-                    .unwrap_or(change.refresh_mhz);
-                rt.state.output_info.width = u32::from(w);
-                rt.state.output_info.height = u32::from(h);
-                rt.state.output_info.refresh_mhz = actual_refresh;
+                mode_switched = true;
             }
             Err(err) => {
-                warn!(error = %err, "failed to switch DRM display mode");
+                warn!(error = %err, "failed to switch DRM display mode; keeping current mode");
             }
+        },
+        Some(_) => {}
+        None => {
+            warn!(
+                width = change.width,
+                height = change.height,
+                refresh_mhz = change.refresh_mhz,
+                "requested DRM mode unavailable; keeping current mode"
+            );
         }
     }
 
     let (phys_w, phys_h) = rt.current_mode.size();
+    let actual_w = u32::from(phys_w);
+    let actual_h = u32::from(phys_h);
+    let actual_refresh =
+        u32::try_from(mode_refresh_mhz(&rt.current_mode).max(1_000)).unwrap_or(change.refresh_mhz);
     let scale = f64::from(change.scale_120.max(60)) / 120.0;
-    rt.output_size = Size::new(i32::from(phys_w), i32::from(phys_h));
-    rt.gbm_swapchain
-        .resize(u32::from(phys_w), u32::from(phys_h));
-    rt.gbm_swapchain.reset_buffers();
-    rt.scanout_swapchain.clear();
-    rt.cpu_dumb_ring.clear();
-    rt.current_frame = None;
-    rt.pending_frame = None;
+
+    // Reconcile `output_info`, Wayland/core logical geometry, and shell snapshots whenever the
+    // actual hardware mode differs from the optimistically requested dimensions or refresh rate.
+    if rt.state.output_info.width != actual_w
+        || rt.state.output_info.height != actual_h
+        || rt.state.output_info.refresh_mhz != actual_refresh
+    {
+        let mut reconciled = rt.state.output_info.clone();
+        reconciled.width = actual_w;
+        reconciled.height = actual_h;
+        reconciled.refresh_mhz = actual_refresh;
+        rt.state.configure_primary_output(reconciled);
+    }
+
+    let new_output_size = Size::new(i32::from(phys_w), i32::from(phys_h));
+    let size_changed = rt.output_size != new_output_size;
+    rt.last_frame_direct_scanout = false;
+    if mode_switched || size_changed {
+        rt.output_size = new_output_size;
+        rt.gbm_swapchain.resize(actual_w, actual_h);
+        rt.gbm_swapchain.reset_buffers();
+        rt.scanout_swapchain.clear();
+        rt.cpu_dumb_ring.clear();
+        rt.current_frame = None;
+        rt.pending_frame = None;
+        rt.vblank_pending = false;
+        rt.first_frame = true;
+    }
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
-    rt.vblank_pending = false;
     rt.needs_redraw = true;
-    rt.first_frame = true;
     info!(
         connector = %change.name,
         width = phys_w,
@@ -2468,6 +2496,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         refresh_mhz = rt.state.output_info.refresh_mhz,
         scale,
         transform = change.transform,
+        mode_switched,
         "applied live DRM monitor settings"
     );
 }
