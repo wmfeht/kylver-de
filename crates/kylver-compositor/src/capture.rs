@@ -59,6 +59,7 @@ use tracing::{debug, info, warn};
 use crate::{
     backend::render::{
         BG_COLOR, SceneCaptureOptions, SceneRenderState, build_scene_elements_with_options,
+        theme_clear_color,
     },
     state::KylverState,
 };
@@ -878,7 +879,10 @@ impl CaptureManager {
             .ok_or_else(|| anyhow::anyhow!("capture offscreen texture missing"))?;
 
         // Build scene elements before binding the offscreen FBO (surface imports may switch GL state).
-        let mut elements = build_scene_elements_with_options(
+        // `build_scene_elements_with_options` returns front-to-back order, which is what Smithay's
+        // `draw_render_elements` expects (it culls against front opaque regions and reverses into
+        // back-to-front painter's order internally).
+        let elements = build_scene_elements_with_options(
             renderer,
             state,
             scene,
@@ -889,9 +893,9 @@ impl CaptureManager {
             },
             options,
         )?;
-        elements.reverse();
 
         let full_damage = Rectangle::from_size(out_size_phys);
+        let clear_color = theme_clear_color(state);
         let mut fb = renderer
             .bind(tex)
             .map_err(|err| anyhow::anyhow!("failed to bind offscreen capture texture: {err}"))?;
@@ -903,7 +907,7 @@ impl CaptureManager {
                 .render(&mut fb, out_size_phys, Transform::Normal)
                 .map_err(|err| anyhow::anyhow!("failed to begin offscreen capture frame: {err}"))?;
             frame
-                .clear(BG_COLOR, &[full_damage])
+                .clear(clear_color, &[full_damage])
                 .map_err(|err| anyhow::anyhow!("failed to clear offscreen capture frame: {err}"))?;
             draw_render_elements::<GlesRenderer, _, _>(&mut frame, 1.0, &elements, &[full_damage])
                 .map_err(|err| {

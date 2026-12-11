@@ -299,11 +299,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     .bind()
                     .map_err(|err| anyhow::anyhow!("failed to bind winit framebuffer: {err}"))?;
 
-                // `build_scene_elements` returns front-to-back order (for DrmCompositor); reverse
-                // to back-to-front painter's order for direct `draw_render_elements`.
-                let mut elements = build_scene_elements(renderer, &state, &mut scene, None)?;
+                // `build_scene_elements` returns front-to-back order, which is what Smithay's
+                // `draw_render_elements` expects (it culls against front opaque regions and
+                // reverses into back-to-front painter's order internally).
+                let elements = build_scene_elements(renderer, &state, &mut scene, None)?;
                 let client_buffers = collect_client_buffers(renderer, &elements);
-                elements.reverse();
 
                 let mut frame = renderer
                     .render(&mut framebuffer, size, Transform::Flipped180)
