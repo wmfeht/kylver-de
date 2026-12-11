@@ -27,6 +27,7 @@ use std::{
 use chrono::Local;
 use image::{ImageBuffer, ImageFormat, Rgba};
 use kylver_core::{Size as CoreSize, WindowId};
+use kylver_gpu::{CaptureCropRect, MemfdPanelHost};
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode,
     CaptureStatusSnapshot, CaptureTarget, WindowSummary,
@@ -57,8 +58,11 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::render::{
-        BG_COLOR, SceneCaptureOptions, SceneRenderState, build_scene_elements_with_options,
+    backend::{
+        render::{
+            BG_COLOR, SceneCaptureOptions, SceneRenderState, build_scene_elements_with_options,
+        },
+        scene::{StageBRenderOptions, StageBSceneHost},
     },
     state::KylverState,
 };
@@ -970,6 +974,253 @@ impl Drop for CaptureManager {
             }
         }
     }
+}
+
+impl KylverState {
+    /// Executes any due Stage B `wgpu` captures (screenshots, `zwlr_screencopy_v1`, and active
+    /// screen recording frames) using [`StageBSceneHost`] and [`kylver_gpu::AsyncCaptureReadback`].
+    ///
+    /// - Reuses `rendered_output` directly (zero redundant full-scene re-render) whenever no
+    ///   capture UI (`capture-overlay`, `capture-hud`) is visible, `rendered_output` supports
+    ///   [`wgpu::TextureUsages::COPY_SRC`], the capture is not single-window isolated, and cursor
+    ///   inclusion matches `include_software_cursor`.
+    /// - Otherwise renders a capture-filtered frame (`exclude_capture_ui: true`) into a pooled
+    ///   offscreen `Rgba8Unorm` capture texture on `scene` before reading back.
+    /// - Uses synchronous [`kylver_gpu::AsyncCaptureReadback::read_region_sync`] for instant
+    ///   screenshots and `zwlr_screencopy_v1`, and non-blocking async staging copies
+    ///   (`encode_copy` / `begin_map` / `try_poll_ready`) for active recordings so VSync never
+    ///   stalls.
+    pub fn process_wgpu_captures(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        include_software_cursor: bool,
+    ) {
+        let has_in_flight_async = scene.capture_readback.in_flight_count() > 0;
+        if !self.capture.has_work_due() && !has_in_flight_async {
+            return;
+        }
+
+        // Move `CaptureManager` out temporarily to avoid simultaneous `&mut self` and
+        // `&mut self.capture` borrows while calling `StageBSceneHost::render_frame_into_view`.
+        let mut capture = std::mem::take(&mut self.capture);
+        capture.process_wgpu_captures_inner(
+            self,
+            scene,
+            panel_host,
+            rendered_output,
+            include_software_cursor,
+        );
+        self.capture = capture;
+    }
+}
+
+impl CaptureManager {
+    fn process_wgpu_captures_inner(
+        &mut self,
+        state: &mut KylverState,
+        scene: &mut StageBSceneHost,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        include_software_cursor: bool,
+    ) {
+        // 0. Always drain any previously submitted non-blocking async recording readbacks first.
+        self.drain_async_wgpu_recording_frames(panel_host, scene);
+
+        if !self.has_work_due() {
+            return;
+        }
+
+        let out_size = state.core.output_size();
+        let out_w = u32::try_from(out_size.width.max(1)).unwrap_or(1);
+        let out_h = u32::try_from(out_size.height.max(1)).unwrap_or(1);
+        let output_dims = (out_w, out_h);
+
+        // 1. Drain pending instant screenshots synchronously via `read_region_sync`.
+        let screenshots = std::mem::take(&mut self.pending_screenshots);
+        for req in screenshots {
+            let crop = clamp_region_to_crop(req.region, out_w, out_h);
+            let opts = StageBRenderOptions {
+                include_cursor: req.include_cursor,
+                exclude_capture_ui: true,
+                only_window: req.only_window,
+            };
+            match scene.capture_region_sync_for_state(
+                state,
+                panel_host,
+                rendered_output,
+                output_dims,
+                crop,
+                opts,
+                include_software_cursor,
+            ) {
+                Ok(result) => {
+                    spawn_png_encoder_worker(
+                        result.rgba,
+                        result.width,
+                        result.height,
+                        req.save_path,
+                        req.copy_to_clipboard,
+                        req.wayland_display,
+                        self.async_tx.clone(),
+                    );
+                }
+                Err(err) => {
+                    let _ = self.async_tx.send(AsyncCaptureCompletion::Error {
+                        message: format!("wgpu screenshot capture failed: {err}"),
+                    });
+                }
+            }
+        }
+
+        // 2. Fulfill pending `zwlr_screencopy_frame_v1` requests synchronously.
+        let ready_ids: Vec<ScreencopyFrameId> = self
+            .screencopy_frames
+            .iter()
+            .filter_map(|(&id, spec)| spec.pending_buffer.is_some().then_some(id))
+            .collect();
+        for id in ready_ids {
+            let Some(mut spec) = self.screencopy_frames.remove(&id) else {
+                continue;
+            };
+            let Some(buffer) = spec.pending_buffer.take() else {
+                continue;
+            };
+            if !spec.resource.is_alive() {
+                continue;
+            }
+            let crop = clamp_region_to_crop(spec.region, out_w, out_h);
+            let opts = StageBRenderOptions {
+                include_cursor: spec.overlay_cursor,
+                exclude_capture_ui: true,
+                only_window: None,
+            };
+            match scene.capture_region_sync_for_state(
+                state,
+                panel_host,
+                rendered_output,
+                output_dims,
+                crop,
+                opts,
+                include_software_cursor,
+            ) {
+                Ok(result) => {
+                    fulfill_screencopy_frame(
+                        &spec.resource,
+                        &buffer,
+                        &result.rgba,
+                        result.width,
+                        result.height,
+                        spec.with_damage,
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "zwlr_screencopy wgpu capture failed");
+                    spec.resource.failed();
+                }
+            }
+        }
+
+        // 3. Queue a non-blocking async staging copy for the active recording if a frame is due.
+        let rec_params = self.active_recording.as_ref().and_then(|rec| {
+            let now = Instant::now();
+            if now >= rec.next_frame_at {
+                Some((
+                    rec.region,
+                    rec.include_cursor,
+                    rec.only_window,
+                    rec.frame_interval,
+                ))
+            } else {
+                None
+            }
+        });
+
+        if let Some((region, include_cursor, only_window, interval)) = rec_params {
+            let crop = clamp_region_to_crop(region, out_w, out_h);
+            let opts = StageBRenderOptions {
+                include_cursor,
+                exclude_capture_ui: true,
+                only_window,
+            };
+            match scene.start_capture_region_async_for_state(
+                state,
+                panel_host,
+                rendered_output,
+                output_dims,
+                crop,
+                opts,
+                include_software_cursor,
+            ) {
+                Ok(Some(_ticket)) => {
+                    if let Some(rec) = self.active_recording.as_mut() {
+                        let now = Instant::now();
+                        rec.next_frame_at = (rec.next_frame_at + interval).max(now);
+                    }
+                    // Opportunistically drain if the copy already finished (e.g. fast GPU/llvmpipe).
+                    self.drain_async_wgpu_recording_frames(panel_host, scene);
+                }
+                Ok(None) => {
+                    // All async staging slots are busy: apply backpressure without stalling VSync.
+                }
+                Err(err) => {
+                    warn!(error = %err, "video recording wgpu capture frame failed");
+                    if let Some(rec) = self.active_recording.as_mut() {
+                        rec.next_frame_at = Instant::now() + interval;
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_async_wgpu_recording_frames(
+        &mut self,
+        panel_host: &MemfdPanelHost,
+        scene: &mut StageBSceneHost,
+    ) {
+        let ctx = panel_host.context();
+        loop {
+            match scene.capture_readback.try_poll_ready(ctx) {
+                Ok(Some(result)) => {
+                    if let Some(rec) = self.active_recording.as_mut()
+                        && let Some(tx) = &rec.frame_tx
+                    {
+                        match tx.try_send(result.rgba) {
+                            Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                rec.alive.store(false, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(error = %err, "non-blocking wgpu recording capture poll failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn clamp_region_to_crop(region: [i32; 4], out_w: u32, out_h: u32) -> CaptureCropRect {
+    let max_x = i32::try_from(out_w.saturating_sub(1)).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(out_h.saturating_sub(1)).unwrap_or(i32::MAX);
+    let out_w_i32 = i32::try_from(out_w).unwrap_or(i32::MAX);
+    let out_h_i32 = i32::try_from(out_h).unwrap_or(i32::MAX);
+
+    let rx = region[0].clamp(0, max_x);
+    let ry = region[1].clamp(0, max_y);
+    let rw = region[2].clamp(1, (out_w_i32 - rx).max(1));
+    let rh = region[3].clamp(1, (out_h_i32 - ry).max(1));
+
+    CaptureCropRect::new(
+        u32::try_from(rx).unwrap_or(0),
+        u32::try_from(ry).unwrap_or(0),
+        u32::try_from(rw).unwrap_or(1),
+        u32::try_from(rh).unwrap_or(1),
+    )
 }
 
 /// Resolves a [`CaptureTarget`] into clamped output-local `[x, y, width, height]` bounds and an

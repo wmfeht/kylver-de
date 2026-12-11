@@ -1826,6 +1826,7 @@ name = "kylver-compositor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "chrono",
  "image",
  "kylver-core",
@@ -1834,6 +1835,7 @@ dependencies = [
  "kylver-protocol",
  "kylver-ssd",
  "kylver-tokens",
+ "rune",
  "rustix 1.1.6",
  "serde_json",
  "smithay",
@@ -1843,6 +1845,7 @@ dependencies = [
  "tracing",
  "wayland-client",
  "wayland-protocols",
+ "wgpu",
  "zbus",
 ]
 
