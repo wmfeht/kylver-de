@@ -3,6 +3,7 @@
 
 pub mod atlas_mirror;
 pub mod client_import;
+pub mod compositor;
 pub mod device;
 pub mod direct_scanout;
 pub mod dmabuf_bridge;
@@ -18,6 +19,11 @@ pub use client_import::{
     SinglePixelTextureCache, encode_foreign_queue_acquire, encode_foreign_queue_release,
     foreign_queue_acquire_barrier, foreign_queue_release_barrier, record_foreign_queue_acquire,
     record_foreign_queue_release,
+};
+pub use compositor::{
+    ExternalTextureRef, SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
+    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,
+    readback_texture_rgba,
 };
 pub use device::{
     DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
@@ -43,7 +49,7 @@ pub use format_table::{
     ShmPixelFormat, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888, fourcc_to_client_format,
     vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
-pub use panel_host::{MemfdPanelHost, MemfdPanelSurface, PanelId};
+pub use panel_host::{MemfdPanelHost, MemfdPanelSurface, PanelId, PanelTargetMode};
 
 #[cfg(test)]
 mod tests {

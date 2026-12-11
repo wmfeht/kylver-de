@@ -1,0 +1,2678 @@
+//! Single-pass `wgpu` scene compositor (`SceneCompositor`), Smithay-free scene IR, analytical
+//! rounded-rectangle SDF clipping, full 2D [`WindowPose`] transforms, and integrated in-compositor
+//! Rune SSD rendering.
+//!
+//! This module is 100% safe Rust (zero `unsafe` blocks) and strictly free of Smithay and
+//! `kylver-ssd` dependencies so crate layering invariants hold cleanly. Callers supply pure
+//! [`kylver_core`] poses, [`crate::client_import`] texture caches, [`crate::MemfdPanelHost`]
+//! panels, and optional `&[rune::render::Instance]` + `&mut rune::text::Atlas` streams for
+//! in-compositor SSD overlays.
+//!
+//! All passes (dirty SSD rasterization + base/overlay scene compositing) encode into a
+//! caller-provided `&mut wgpu::CommandEncoder` without submitting, enabling `WP-B6` backdrop blur
+//! and `WP-B9`/`WP-B10` presentation backends to batch an entire output VSync into **one**
+//! `wgpu::Queue::submit`.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fmt;
+use std::mem::size_of;
+use std::num::NonZeroU64;
+use std::sync::mpsc;
+
+use bytemuck::{Pod, Zeroable};
+use kylver_core::{Rect, WindowId, WindowPose};
+use rune::render::{Instance, OFFSCREEN_FORMAT, Renderer};
+use rune::text::Atlas;
+use tracing::trace;
+
+use crate::client_import::{
+    ClientBufferId, DmabufImportCache, ImportedClientTexture, ShmTextureCache,
+    SinglePixelTextureCache,
+};
+use crate::device::VulkanHostContext;
+use crate::error::GpuError;
+use crate::format_table::ClientFormatInfo;
+use crate::panel_host::{MemfdPanelHost, PanelId};
+
+/// WGSL source for the unified textured + solid-fill scene compositor shader.
+pub const SCENE_WGSL: &str = include_str!("shaders/scene.wgsl");
+
+/// Shader flag: draw `solid_color` (straight RGBA premultiplied in fragment shader) instead of
+/// sampling the bound texture.
+const FLAG_SOLID_COLOR: u32 = 1;
+/// Shader flag: ignore sampled alpha and force `alpha = 1.0` (`XRGB*` / `XBGR*` formats).
+const FLAG_FORCE_OPAQUE: u32 = 2;
+/// Shader flag: swap red and blue channels (`AR30` / `XR30` formats where
+/// `ClientFormatInfo::swaps_red_blue()` is `true`).
+const FLAG_SWAP_RB: u32 = 4;
+/// Shader flag: sampled texture holds straight (un-premultiplied) alpha and must be premultiplied.
+const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8;
+
+/// Initial number of draw slots pre-allocated in the dynamic uniform slab buffer.
+const INITIAL_UNIFORM_SLAB_CAPACITY: usize = 64;
+
+/// Uniform payload matching `QuadUniforms` in `crates/kylver-gpu/src/shaders/scene.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct QuadUniforms {
+    output_size: [f32; 2],
+    rect_origin: [f32; 2],
+    rect_size: [f32; 2],
+    anchor_px: [f32; 2],
+    scale: f32,
+    rotation: f32,
+    corner_radius_px: f32,
+    opacity: f32,
+    uv_origin: [f32; 2],
+    uv_size: [f32; 2],
+    solid_color: [f32; 4],
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+const _: () = {
+    assert!(size_of::<QuadUniforms>() == 96);
+    assert!(size_of::<QuadUniforms>().is_multiple_of(16));
+};
+
+/// Sampling and pixel-format conversion flags for a [`SceneQuad`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SceneQuadFlags {
+    /// Ignore the sampled alpha channel and force `alpha = 1.0` (for `XRGB*` / `XBGR*` formats).
+    pub force_opaque: bool,
+    /// Swap the red and blue channels in the fragment shader (for `AR30` / `XR30` formats where
+    /// [`ClientFormatInfo::swaps_red_blue`] returns `true`).
+    pub swap_rb: bool,
+    /// Premultiply `rgb` by `a` after sampling (set for straight-alpha textures; leave `false`
+    /// for premultiplied Wayland surfaces and Rune panel/SSD textures).
+    pub straight_alpha: bool,
+}
+
+impl SceneQuadFlags {
+    /// Derives [`SceneQuadFlags`] from a [`ClientFormatInfo`] (setting `force_opaque` for `XRGB*`
+    /// / `XBGR*` and `swap_rb` for `AR30` / `XR30`, assuming Wayland premultiplied alpha).
+    #[must_use]
+    pub const fn from_client_format(info: ClientFormatInfo) -> Self {
+        Self {
+            force_opaque: info.is_opaque,
+            swap_rb: info.swaps_red_blue(),
+            straight_alpha: false,
+        }
+    }
+
+    const fn to_bitmask(self) -> u32 {
+        let mut bits = 0_u32;
+        if self.force_opaque {
+            bits |= FLAG_FORCE_OPAQUE;
+        }
+        if self.swap_rb {
+            bits |= FLAG_SWAP_RB;
+        }
+        if self.straight_alpha {
+            bits |= FLAG_TEXTURE_IS_STRAIGHT_ALPHA;
+        }
+        bits
+    }
+}
+
+/// Geometry, UV crop, rounded-corner SDF radius, opacity, and sampling flags for a textured
+/// compositor quad.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneQuad {
+    /// Full 2D visual pose (`rect`, `scale`, `anchor`, `rotation`, `z_index`, `opacity`).
+    pub pose: WindowPose,
+    /// Rounded-rectangle SDF corner radius in window-local pixels (`0.0` = sharp corners).
+    pub corner_radius_px: f32,
+    /// Normalized `[0.0, 1.0]` UV source crop rectangle (defaults to full texture `0, 0, 1, 1`).
+    pub uv_rect: Rect,
+    /// Optional explicit opacity override in `[0.0, 1.0]` replacing `pose.opacity` when `Some`
+    /// (for example `Some(pose.opacity * crossfade_alpha)` during resize crossfades).
+    pub opacity_override: Option<f32>,
+    /// Sampling and pixel-format conversion flags.
+    pub flags: SceneQuadFlags,
+}
+
+impl SceneQuad {
+    /// Creates a [`SceneQuad`] covering the full texture (`uv_rect = [0, 0, 1, 1]`) with sharp
+    /// corners and default premultiplied sampling flags.
+    #[must_use]
+    pub const fn new(pose: WindowPose) -> Self {
+        Self {
+            pose,
+            corner_radius_px: 0.0,
+            uv_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            opacity_override: None,
+            flags: SceneQuadFlags {
+                force_opaque: false,
+                swap_rb: false,
+                straight_alpha: false,
+            },
+        }
+    }
+
+    /// Returns the effective quad opacity clamped to `[0.0, 1.0]`.
+    #[must_use]
+    pub fn effective_opacity(&self) -> f32 {
+        let raw = self.opacity_override.unwrap_or(self.pose.opacity);
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Texture lookup key identifying the backing GPU texture for a [`SceneItem::TexturedQuad`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SceneTextureKey {
+    /// Zero-copy imported client DMA-BUF in [`DmabufImportCache`].
+    ClientBuffer(ClientBufferId),
+    /// Uploaded `wl_shm` client buffer in [`ShmTextureCache`].
+    ShmBuffer(ClientBufferId),
+    /// Cached 1×1 single-pixel texture in [`SinglePixelTextureCache`]
+    /// (`wp_single_pixel_buffer_v1`).
+    SinglePixel([u8; 4]),
+    /// Out-of-process Rune shell panel texture in [`MemfdPanelHost`].
+    ShellPanel(PanelId),
+    /// Caller-supplied external `wgpu::TextureView` registered in
+    /// [`SceneResources::external_views`].
+    ExternalView(u64),
+}
+
+/// In-compositor Server-Side Decoration (SSD) draw request backed by CPU-compiled Rune instances.
+#[derive(Clone, Copy)]
+pub struct SsdDrawItem<'a> {
+    /// Owning managed window identifier (used to pool and dirty-cache per-window SSD textures).
+    pub window_id: WindowId,
+    /// Full 2D visual pose (`rect`, `scale`, `anchor`, `rotation`, `opacity`) applied when
+    /// compositing the SSD chrome onto the output target.
+    pub pose: WindowPose,
+    /// Compiled 128-byte Rune draw instances in window-local coordinates (e.g. from `kylver-ssd`).
+    pub instances: &'a [Instance],
+}
+
+impl fmt::Debug for SsdDrawItem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsdDrawItem")
+            .field("window_id", &self.window_id)
+            .field("pose", &self.pose)
+            .field("instance_count", &self.instances.len())
+            .finish()
+    }
+}
+
+/// A single back-to-front ordered draw item inside a [`SceneFrame`].
+#[derive(Debug, Clone, Copy)]
+pub enum SceneItem<'a> {
+    /// Solid-color rounded rectangle (backdrop scrims, grow-pad strips, fallback placeholders).
+    ///
+    /// `color` is straight RGBA `[r, g, b, a]` in `[0.0, 1.0]` and is premultiplied in the shader
+    /// before blending with `pose.opacity` and SDF corner coverage.
+    SolidRect {
+        /// Full 2D visual pose (`rect`, `scale`, `anchor`, `rotation`, `opacity`).
+        pose: WindowPose,
+        /// Corner radius in window-local pixels (`0.0` = sharp corners).
+        corner_radius_px: f32,
+        /// Straight RGBA fill color `[r, g, b, a]` in `[0.0, 1.0]`.
+        color: [f32; 4],
+    },
+    /// Textured quad (client windows, resize crossfades, popups, panels, software cursor).
+    TexturedQuad {
+        /// Backing GPU texture lookup key.
+        texture: SceneTextureKey,
+        /// Quad pose, SDF corner radius, UV crop, opacity, and pixel-format flags.
+        quad: SceneQuad,
+    },
+    /// In-compositor Rune SSD chrome rendered into a pooled per-window offscreen texture and
+    /// composited with full [`WindowPose`] transforms in the same `CommandEncoder`.
+    SsdOverlay(SsdDrawItem<'a>),
+}
+
+/// Complete back-to-front scene description for one compositor render pass.
+#[derive(Debug, Clone, Copy)]
+pub struct SceneFrame<'a> {
+    /// Output render target width in pixels.
+    pub output_width: u32,
+    /// Output render target height in pixels.
+    pub output_height: u32,
+    /// Output clear color in straight RGBA `[r, g, b, a]` (used when opening the render pass with
+    /// [`SceneLoadOp::Clear`]).
+    pub clear_color: [f32; 4],
+    /// Back-to-front ordered scene items to composite.
+    pub items: &'a [SceneItem<'a>],
+}
+
+/// Load operation for a [`SceneCompositor::encode_pass`] render pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneLoadOp {
+    /// Clear the target view to `frame.clear_color` before drawing `frame.items`.
+    Clear,
+    /// Preserve existing target contents (e.g. when compositing translucent shell panels on top of
+    /// a `WP-B6` backdrop-blurred base pass inside the same `CommandEncoder`).
+    Load,
+}
+
+/// Borrowed external `wgpu::TextureView` plus a monotonic allocation generation used to key
+/// [`SceneCompositor`]'s bind-group cache for [`SceneTextureKey::ExternalView`].
+#[derive(Clone, Copy)]
+pub struct ExternalTextureRef<'a> {
+    /// Borrowed texture view (`wgpu::TextureUsages::TEXTURE_BINDING` required).
+    pub view: &'a wgpu::TextureView,
+    /// Monotonic generation number; advance whenever `view` references a newly allocated texture.
+    pub generation: u64,
+}
+
+impl fmt::Debug for ExternalTextureRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalTextureRef")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Borrowed GPU texture caches, panel host, external views, and optional SSD glyph atlas consumed
+/// by [`SceneCompositor::encode_scene_pass`].
+#[derive(Default)]
+pub struct SceneResources<'a> {
+    /// Imported client DMA-BUF texture cache.
+    pub dmabufs: Option<&'a DmabufImportCache>,
+    /// Uploaded `wl_shm` client texture cache.
+    pub shm: Option<&'a ShmTextureCache>,
+    /// Cached 1×1 single-pixel texture cache.
+    pub single_pixel: Option<&'a SinglePixelTextureCache>,
+    /// Out-of-process Rune panel host (for [`SceneTextureKey::ShellPanel`]).
+    pub panels: Option<&'a MemfdPanelHost>,
+    /// Optional caller-provided external views keyed by [`SceneTextureKey::ExternalView`].
+    pub external_views: &'a [(u64, ExternalTextureRef<'a>)],
+    /// Shared CPU-rasterized `R8` Rune glyph/icon atlas for [`SceneItem::SsdOverlay`] items.
+    pub ssd_atlas: Option<&'a mut Atlas>,
+}
+
+impl fmt::Debug for SceneResources<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SceneResources")
+            .field("has_dmabufs", &self.dmabufs.is_some())
+            .field("has_shm", &self.shm.is_some())
+            .field("has_single_pixel", &self.single_pixel.is_some())
+            .field("has_panels", &self.panels.is_some())
+            .field("external_view_count", &self.external_views.len())
+            .field("has_ssd_atlas", &self.ssd_atlas.is_some())
+            .finish()
+    }
+}
+
+/// Per-frame and cache diagnostics for [`SceneCompositor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SceneCompositorStats {
+    /// Number of quads drawn in the current/last frame.
+    pub draws_last_frame: usize,
+    /// Number of new texture `wgpu::BindGroup`s allocated in the current/last frame (`0` in steady
+    /// state).
+    pub bind_groups_created_last_frame: usize,
+    /// Number of uniform slab buffer reallocations in the current/last frame (`0` in steady state).
+    pub uniform_slab_grows_last_frame: usize,
+    /// Number of Rune SSD offscreen passes rasterized in the current/last frame (`0` when SSD
+    /// instances and sizes are unchanged).
+    pub ssd_renders_last_frame: usize,
+    /// Total number of cached texture bind groups currently resident.
+    pub cached_bind_groups: usize,
+    /// Current dynamic uniform slab capacity in draw slots.
+    pub uniform_slab_capacity: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BindGroupKey {
+    SceneTexture(SceneTextureKey),
+    SsdSurface(WindowId),
+}
+
+struct CachedBindGroup {
+    generation: u64,
+    bind_group: wgpu::BindGroup,
+    last_used_frame: u64,
+}
+
+struct SsdSurfaceTarget {
+    // Field order is load-bearing: `view` MUST drop before `_texture`.
+    view: wgpu::TextureView,
+    _texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+    generation: u64,
+    last_instances_bytes: Vec<u8>,
+    needs_render: bool,
+}
+
+impl SsdSurfaceTarget {
+    fn new(device: &wgpu::Device, width: u32, height: u32, generation: u64) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-ssd-surface-tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            view,
+            _texture: texture,
+            width,
+            height,
+            generation,
+            last_instances_bytes: Vec::new(),
+            needs_render: true,
+        }
+    }
+}
+
+/// Integrated Rune renderer and pooled per-window offscreen textures for [`SceneItem::SsdOverlay`].
+struct SsdGpuHost {
+    renderer: Option<Renderer>,
+    surfaces: HashMap<WindowId, SsdSurfaceTarget>,
+    next_generation: u64,
+    last_atlas_resets: Option<u64>,
+}
+
+impl SsdGpuHost {
+    fn new() -> Self {
+        Self {
+            renderer: None,
+            surfaces: HashMap::new(),
+            next_generation: 1,
+            last_atlas_resets: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.renderer = None;
+        self.surfaces.clear();
+        self.last_atlas_resets = None;
+    }
+
+    fn evict(&mut self, window_id: WindowId) -> bool {
+        self.surfaces.remove(&window_id).is_some()
+    }
+
+    fn retain<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(WindowId) -> bool,
+    {
+        self.surfaces.retain(|&id, _| predicate(id));
+    }
+
+    /// Ensures the offscreen SSD texture for `item` is up to date, encoding a Rune render pass
+    /// into `encoder` only when the window's dimensions, instance stream, or glyph atlas reset
+    /// state changed. Returns `(generation, did_render)`.
+    fn prepare_and_encode(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        item: &SsdDrawItem<'_>,
+        atlas: &mut Atlas,
+    ) -> Result<(u64, bool), GpuError> {
+        let width = sanitize_surface_dim(item.pose.rect.width, ctx.device());
+        let height = sanitize_surface_dim(item.pose.rect.height, ctx.device());
+
+        let current_resets = atlas.resets();
+        if self.last_atlas_resets != Some(current_resets) {
+            self.last_atlas_resets = Some(current_resets);
+            for slot in self.surfaces.values_mut() {
+                slot.needs_render = true;
+            }
+        }
+
+        let slot = match self.surfaces.entry(item.window_id) {
+            Entry::Occupied(mut occupied) => {
+                let existing = occupied.get();
+                if existing.width != width || existing.height != height {
+                    let generation = self.next_generation;
+                    self.next_generation = self.next_generation.wrapping_add(1).max(1);
+                    occupied.insert(SsdSurfaceTarget::new(
+                        ctx.device(),
+                        width,
+                        height,
+                        generation,
+                    ));
+                }
+                occupied.into_mut()
+            }
+            Entry::Vacant(vacant) => {
+                let generation = self.next_generation;
+                self.next_generation = self.next_generation.wrapping_add(1).max(1);
+                vacant.insert(SsdSurfaceTarget::new(
+                    ctx.device(),
+                    width,
+                    height,
+                    generation,
+                ))
+            }
+        };
+
+        let raw_bytes: &[u8] = bytemuck::cast_slice(item.instances);
+        let instances_changed = slot.last_instances_bytes.as_slice() != raw_bytes;
+        if !slot.needs_render && !instances_changed {
+            return Ok((slot.generation, false));
+        }
+
+        let renderer = match &mut self.renderer {
+            Some(r) => r,
+            None => {
+                let created = Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT)
+                    .map_err(GpuError::RendererInit)?;
+                self.renderer.insert(created)
+            }
+        };
+
+        let _ranges = renderer.prepare_lists(
+            ctx.device(),
+            ctx.queue(),
+            atlas,
+            &[item.instances],
+            (width, height),
+        );
+        renderer.draw(encoder, &slot.view, [0.0, 0.0, 0.0, 0.0]);
+
+        slot.last_instances_bytes.clear();
+        slot.last_instances_bytes.extend_from_slice(raw_bytes);
+        slot.needs_render = false;
+        Ok((slot.generation, true))
+    }
+
+    fn view(&self, window_id: WindowId) -> Option<(&wgpu::TextureView, u64)> {
+        self.surfaces
+            .get(&window_id)
+            .map(|slot| (&slot.view, slot.generation))
+    }
+}
+
+/// Resolved per-draw command queued for emission inside the single render pass.
+struct PreparedDraw {
+    slot_index: usize,
+    bind_key: Option<BindGroupKey>,
+}
+
+/// Owned GPU state rebuilt cleanly on initialization and `GPU_LOST` recovery.
+struct GpuState {
+    // Field order keeps views/bind groups/pipelines dropped ahead of underlying textures/buffers.
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pipeline_layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    uniform_bind_layout: wgpu::BindGroupLayout,
+    texture_bind_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
+    uniform_stride: u64,
+    uniform_capacity: usize,
+    solid_bind_group: wgpu::BindGroup,
+    _dummy_view: wgpu::TextureView,
+    _dummy_texture: wgpu::Texture,
+    cached_bind_groups: HashMap<BindGroupKey, CachedBindGroup>,
+}
+
+impl GpuState {
+    fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let device = ctx.device();
+        let queue = ctx.queue();
+
+        let min_align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(1));
+        let uniform_stride = align_up(size_of::<QuadUniforms>() as u64, min_align);
+        let uniform_capacity = INITIAL_UNIFORM_SLAB_CAPACITY;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kylver-scene-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SCENE_WGSL.into()),
+        });
+
+        let uniform_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kylver-scene-uniform-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(size_of::<QuadUniforms>() as u64),
+                    },
+                    count: None,
+                }],
+            });
+
+        let texture_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kylver-scene-texture-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kylver-scene-pipeline-layout"),
+            bind_group_layouts: &[Some(&uniform_bind_layout), Some(&texture_bind_layout)],
+            immediate_size: 0,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kylver-scene-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let (uniform_buffer, uniform_bind_group) = create_uniform_slab(
+            device,
+            &uniform_bind_layout,
+            uniform_stride,
+            uniform_capacity,
+        );
+
+        // 1x1 opaque white dummy texture bound for `SceneItem::SolidRect` draws so solid and
+        // textured items share one pipeline & bind-group layout.
+        let dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-scene-dummy-1x1-white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dummy_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255_u8, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let solid_bind_group =
+            create_texture_bind_group(device, &texture_bind_layout, &dummy_view, &sampler);
+
+        Ok(Self {
+            pipelines: HashMap::new(),
+            pipeline_layout,
+            shader,
+            uniform_bind_layout,
+            texture_bind_layout,
+            sampler,
+            uniform_bind_group,
+            uniform_buffer,
+            uniform_stride,
+            uniform_capacity,
+            solid_bind_group,
+            _dummy_view: dummy_view,
+            _dummy_texture: dummy_texture,
+            cached_bind_groups: HashMap::new(),
+        })
+    }
+
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.pipelines.contains_key(&format) {
+            return;
+        }
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kylver-scene-compositor-pipeline"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.insert(format, pipeline);
+    }
+
+    /// Ensures the uniform slab holds at least `required_slots`. Returns `true` if the slab buffer
+    /// was reallocated (grown).
+    fn ensure_uniform_capacity(&mut self, device: &wgpu::Device, required_slots: usize) -> bool {
+        if required_slots <= self.uniform_capacity {
+            return false;
+        }
+        let next_cap = required_slots
+            .next_power_of_two()
+            .max(INITIAL_UNIFORM_SLAB_CAPACITY);
+        let (buffer, bind_group) = create_uniform_slab(
+            device,
+            &self.uniform_bind_layout,
+            self.uniform_stride,
+            next_cap,
+        );
+        self.uniform_buffer = buffer;
+        self.uniform_bind_group = bind_group;
+        self.uniform_capacity = next_cap;
+        true
+    }
+
+    /// Ensures a cached `wgpu::BindGroup` exists for `(key, generation)`, returning `true` if a
+    /// new bind group had to be created.
+    fn ensure_texture_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        key: BindGroupKey,
+        generation: u64,
+        view: &wgpu::TextureView,
+        frame_index: u64,
+    ) -> bool {
+        match self.cached_bind_groups.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                let entry = occupied.get_mut();
+                if entry.generation == generation {
+                    entry.last_used_frame = frame_index;
+                    return false;
+                }
+                let bind_group = create_texture_bind_group(
+                    device,
+                    &self.texture_bind_layout,
+                    view,
+                    &self.sampler,
+                );
+                entry.generation = generation;
+                entry.bind_group = bind_group;
+                entry.last_used_frame = frame_index;
+                true
+            }
+            Entry::Vacant(vacant) => {
+                let bind_group = create_texture_bind_group(
+                    device,
+                    &self.texture_bind_layout,
+                    view,
+                    &self.sampler,
+                );
+                vacant.insert(CachedBindGroup {
+                    generation,
+                    bind_group,
+                    last_used_frame: frame_index,
+                });
+                true
+            }
+        }
+    }
+}
+
+/// Single-pass `wgpu` scene compositor with pre-allocated dynamic uniform slab, cached texture
+/// bind groups, lazy per-format pipeline cache, and integrated Rune SSD rendering.
+pub struct SceneCompositor {
+    gpu: GpuState,
+    ssd: SsdGpuHost,
+    uniform_staging: Vec<u8>,
+    prepared_draws: Vec<PreparedDraw>,
+    slot_cursor: usize,
+    frame_index: u64,
+    stats: SceneCompositorStats,
+}
+
+impl fmt::Debug for SceneCompositor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SceneCompositor")
+            .field("pipelines", &self.gpu.pipelines.len())
+            .field("uniform_capacity", &self.gpu.uniform_capacity)
+            .field("cached_bind_groups", &self.gpu.cached_bind_groups.len())
+            .field("ssd_surfaces", &self.ssd.surfaces.len())
+            .field("frame_index", &self.frame_index)
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl SceneCompositor {
+    /// Creates a new [`SceneCompositor`] on the shared [`VulkanHostContext`] device, pre-allocating
+    /// its dynamic uniform slab, shader module, bind-group layouts, sampler, and 1×1 solid-fill
+    /// dummy texture.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
+    pub fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
+        let gpu = GpuState::new(ctx)?;
+        let initial_cap = gpu.uniform_capacity;
+        let initial_stride = gpu.uniform_stride as usize;
+        Ok(Self {
+            gpu,
+            ssd: SsdGpuHost::new(),
+            uniform_staging: Vec::with_capacity(initial_cap * initial_stride),
+            prepared_draws: Vec::with_capacity(initial_cap),
+            slot_cursor: 0,
+            frame_index: 0,
+            stats: SceneCompositorStats {
+                uniform_slab_capacity: initial_cap,
+                ..SceneCompositorStats::default()
+            },
+        })
+    }
+
+    /// Returns per-frame and cache diagnostics from the most recent frame.
+    #[must_use]
+    pub const fn stats(&self) -> SceneCompositorStats {
+        self.stats
+    }
+
+    /// Resets per-frame uniform slab cursor and frame counters before recording one or more
+    /// [`Self::encode_pass`] calls into a single `wgpu::CommandEncoder`.
+    ///
+    /// Calling [`Self::encode_scene_pass`] calls `begin_frame()` automatically; multi-pass
+    /// callers (e.g. base scene → `WP-B6` backdrop blur → overlay scene) should call
+    /// `begin_frame()` once at the start of the frame and then call [`Self::encode_pass`] for each
+    /// pass so later passes advance the uniform slab offset without clobbering earlier passes in
+    /// the same `CommandEncoder`.
+    pub fn begin_frame(&mut self) {
+        self.frame_index = self.frame_index.wrapping_add(1);
+        self.slot_cursor = 0;
+        self.stats = SceneCompositorStats {
+            cached_bind_groups: self.gpu.cached_bind_groups.len(),
+            uniform_slab_capacity: self.gpu.uniform_capacity,
+            ..SceneCompositorStats::default()
+        };
+    }
+
+    /// Encodes a complete single-pass scene (including any dirty [`SceneItem::SsdOverlay`] Rune
+    /// passes) into `encoder`, clearing `target_view` to `frame.clear_color`.
+    ///
+    /// Does **not** submit `encoder` to the GPU queue so callers can combine dirty
+    /// [`MemfdPanelHost`] updates, capture copies, and explicit-sync barriers into **one**
+    /// `wgpu::Queue::submit`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()`, [`GpuError::InvalidDimensions`] if
+    /// `frame.output_width == 0 || frame.output_height == 0`, or [`GpuError::RendererInit`] if
+    /// lazily initializing the Rune SSD renderer fails.
+    pub fn encode_scene_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        frame: &SceneFrame<'_>,
+        resources: &mut SceneResources<'_>,
+    ) -> Result<(), GpuError> {
+        self.begin_frame();
+        self.encode_pass(
+            ctx,
+            encoder,
+            target_view,
+            target_format,
+            frame,
+            resources,
+            SceneLoadOp::Clear,
+        )
+    }
+
+    /// Encodes a scene pass into `encoder` using the requested [`SceneLoadOp`], appending uniforms
+    /// starting at the current frame's dynamic-offset cursor so multiple passes in one
+    /// `CommandEncoder` (e.g. before and after `WP-B6` backdrop blur) never overwrite each other's
+    /// uniforms.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()`, [`GpuError::InvalidDimensions`] if
+    /// `frame.output_width == 0 || frame.output_height == 0`, or [`GpuError::RendererInit`] if
+    /// lazily initializing the Rune SSD renderer fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "encode_pass explicitly takes the host context, shared encoder, target view/format, scene frame, resources, and load op without hidden state"
+    )]
+    pub fn encode_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        frame: &SceneFrame<'_>,
+        resources: &mut SceneResources<'_>,
+        load_op: SceneLoadOp,
+    ) -> Result<(), GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        if frame.output_width == 0 || frame.output_height == 0 {
+            return Err(GpuError::InvalidDimensions {
+                width: frame.output_width,
+                height: frame.output_height,
+            });
+        }
+
+        let device = ctx.device();
+        let queue = ctx.queue();
+        let output_size = [frame.output_width as f32, frame.output_height as f32];
+
+        self.gpu.ensure_pipeline(device, target_format);
+
+        // Phase 1: Rasterize any dirty in-compositor Rune SSD overlays BEFORE opening the main
+        // scene render pass (sharing the exact same `CommandEncoder`).
+        for item in frame.items {
+            let SceneItem::SsdOverlay(ssd_item) = item else {
+                continue;
+            };
+            if ssd_item.instances.is_empty() || !pose_is_drawable(&ssd_item.pose, None) {
+                continue;
+            }
+            if let Some(atlas) = resources.ssd_atlas.as_deref_mut() {
+                let (_gen, rendered) =
+                    self.ssd.prepare_and_encode(ctx, encoder, ssd_item, atlas)?;
+                if rendered {
+                    self.stats.ssd_renders_last_frame += 1;
+                }
+            } else {
+                trace!(
+                    window = ?ssd_item.window_id,
+                    "skipping SsdOverlay item: no ssd_atlas provided in SceneResources"
+                );
+            }
+        }
+
+        // Phase 2: Build uniform records & ensure cached texture bind groups (0 per-frame
+        // allocations in steady state).
+        let stride = self.gpu.uniform_stride as usize;
+        self.uniform_staging.clear();
+        self.prepared_draws.clear();
+
+        for item in frame.items {
+            match *item {
+                SceneItem::SolidRect {
+                    pose,
+                    corner_radius_px,
+                    color,
+                } => {
+                    if !pose_is_drawable(&pose, None) {
+                        continue;
+                    }
+                    let uniforms = QuadUniforms {
+                        output_size,
+                        rect_origin: [pose.rect.x, pose.rect.y],
+                        rect_size: [pose.rect.width, pose.rect.height],
+                        anchor_px: [
+                            pose.rect.width * pose.anchor.x,
+                            pose.rect.height * pose.anchor.y,
+                        ],
+                        scale: pose.scale,
+                        rotation: pose.rotation,
+                        corner_radius_px: sanitize_radius(corner_radius_px),
+                        opacity: clamp_opacity(pose.opacity),
+                        uv_origin: [0.0, 0.0],
+                        uv_size: [1.0, 1.0],
+                        solid_color: color,
+                        flags: FLAG_SOLID_COLOR,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    };
+                    let slot_index = self.prepared_draws.len();
+                    push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
+                    self.prepared_draws.push(PreparedDraw {
+                        slot_index,
+                        bind_key: None,
+                    });
+                }
+                SceneItem::TexturedQuad { texture, quad } => {
+                    if !pose_is_drawable(&quad.pose, quad.opacity_override) {
+                        continue;
+                    }
+                    let Some((view, generation, fmt_flags)) =
+                        resolve_scene_texture(texture, resources)
+                    else {
+                        trace!(
+                            ?texture,
+                            "skipping TexturedQuad: texture not found in caches"
+                        );
+                        continue;
+                    };
+
+                    let key = BindGroupKey::SceneTexture(texture);
+                    if self.gpu.ensure_texture_bind_group(
+                        device,
+                        key,
+                        generation,
+                        view,
+                        self.frame_index,
+                    ) {
+                        self.stats.bind_groups_created_last_frame += 1;
+                    }
+
+                    let combined_flags = quad.flags.to_bitmask() | fmt_flags.to_bitmask();
+                    let uniforms = QuadUniforms {
+                        output_size,
+                        rect_origin: [quad.pose.rect.x, quad.pose.rect.y],
+                        rect_size: [quad.pose.rect.width, quad.pose.rect.height],
+                        anchor_px: [
+                            quad.pose.rect.width * quad.pose.anchor.x,
+                            quad.pose.rect.height * quad.pose.anchor.y,
+                        ],
+                        scale: quad.pose.scale,
+                        rotation: quad.pose.rotation,
+                        corner_radius_px: sanitize_radius(quad.corner_radius_px),
+                        opacity: quad.effective_opacity(),
+                        uv_origin: [quad.uv_rect.x, quad.uv_rect.y],
+                        uv_size: [quad.uv_rect.width, quad.uv_rect.height],
+                        solid_color: [0.0; 4],
+                        flags: combined_flags,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    };
+                    let slot_index = self.prepared_draws.len();
+                    push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
+                    self.prepared_draws.push(PreparedDraw {
+                        slot_index,
+                        bind_key: Some(key),
+                    });
+                }
+                SceneItem::SsdOverlay(ssd_item) => {
+                    if ssd_item.instances.is_empty() || !pose_is_drawable(&ssd_item.pose, None) {
+                        continue;
+                    }
+                    let Some((view, generation)) = self.ssd.view(ssd_item.window_id) else {
+                        continue;
+                    };
+                    let key = BindGroupKey::SsdSurface(ssd_item.window_id);
+                    if self.gpu.ensure_texture_bind_group(
+                        device,
+                        key,
+                        generation,
+                        view,
+                        self.frame_index,
+                    ) {
+                        self.stats.bind_groups_created_last_frame += 1;
+                    }
+                    let uniforms = QuadUniforms {
+                        output_size,
+                        rect_origin: [ssd_item.pose.rect.x, ssd_item.pose.rect.y],
+                        rect_size: [ssd_item.pose.rect.width, ssd_item.pose.rect.height],
+                        anchor_px: [
+                            ssd_item.pose.rect.width * ssd_item.pose.anchor.x,
+                            ssd_item.pose.rect.height * ssd_item.pose.anchor.y,
+                        ],
+                        scale: ssd_item.pose.scale,
+                        rotation: ssd_item.pose.rotation,
+                        corner_radius_px: 0.0,
+                        opacity: clamp_opacity(ssd_item.pose.opacity),
+                        uv_origin: [0.0, 0.0],
+                        uv_size: [1.0, 1.0],
+                        solid_color: [0.0; 4],
+                        flags: 0,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    };
+                    let slot_index = self.prepared_draws.len();
+                    push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
+                    self.prepared_draws.push(PreparedDraw {
+                        slot_index,
+                        bind_key: Some(key),
+                    });
+                }
+            }
+        }
+
+        let draw_count = self.prepared_draws.len();
+        let mut base_slot = self.slot_cursor;
+        if draw_count > 0 {
+            let needed = base_slot.saturating_add(draw_count);
+            if self.gpu.ensure_uniform_capacity(device, needed) {
+                // Reallocating the uniform buffer gives a brand-new `wgpu::Buffer`; earlier passes
+                // already bound the previous buffer in the encoder, so start writing at offset 0.
+                base_slot = 0;
+                self.stats.uniform_slab_grows_last_frame += 1;
+            }
+            let byte_offset = (base_slot as u64).saturating_mul(self.gpu.uniform_stride);
+            queue.write_buffer(&self.gpu.uniform_buffer, byte_offset, &self.uniform_staging);
+            self.slot_cursor = base_slot.saturating_add(draw_count);
+        }
+
+        // Phase 3: Encode the single render pass into `encoder`.
+        let load = match load_op {
+            SceneLoadOp::Clear => wgpu::LoadOp::Clear(wgpu::Color {
+                r: f64::from(frame.clear_color[0]),
+                g: f64::from(frame.clear_color[1]),
+                b: f64::from(frame.clear_color[2]),
+                a: f64::from(frame.clear_color[3]),
+            }),
+            SceneLoadOp::Load => wgpu::LoadOp::Load,
+        };
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kylver-scene-compositor-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        if let Some(pipeline) = self.gpu.pipelines.get(&target_format)
+            && !self.prepared_draws.is_empty()
+        {
+            pass.set_pipeline(pipeline);
+            for draw in &self.prepared_draws {
+                let slot = base_slot.saturating_add(draw.slot_index);
+                let dynamic_offset = u32::try_from((slot as u64) * self.gpu.uniform_stride)
+                    .map_err(|_| {
+                        GpuError::ShaderCompile(
+                            "dynamic uniform buffer offset overflowed u32".to_owned(),
+                        )
+                    })?;
+                pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[dynamic_offset]);
+                let tex_bg = match draw.bind_key {
+                    Some(key) => self
+                        .gpu
+                        .cached_bind_groups
+                        .get(&key)
+                        .map_or(&self.gpu.solid_bind_group, |entry| &entry.bind_group),
+                    None => &self.gpu.solid_bind_group,
+                };
+                pass.set_bind_group(1, tex_bg, &[]);
+                pass.draw(0..4, 0..1);
+            }
+        }
+        drop(pass);
+
+        self.stats.draws_last_frame = self.stats.draws_last_frame.saturating_add(draw_count);
+        self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
+        self.stats.uniform_slab_capacity = self.gpu.uniform_capacity;
+        Ok(())
+    }
+
+    /// Evicts a cached texture `wgpu::BindGroup` for `key` (for example when a client destroys a
+    /// `wl_buffer` or a panel is unregistered).
+    pub fn evict_texture(&mut self, key: SceneTextureKey) -> bool {
+        let removed = self
+            .gpu
+            .cached_bind_groups
+            .remove(&BindGroupKey::SceneTexture(key))
+            .is_some();
+        self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
+        removed
+    }
+
+    /// Evicts cached SSD offscreen texture and bind group for a closed window `window_id`.
+    pub fn evict_ssd_window(&mut self, window_id: WindowId) -> bool {
+        let tex_removed = self.ssd.evict(window_id);
+        let bg_removed = self
+            .gpu
+            .cached_bind_groups
+            .remove(&BindGroupKey::SsdSurface(window_id))
+            .is_some();
+        self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
+        tex_removed || bg_removed
+    }
+
+    /// Retains only cached SSD surfaces for live windows satisfying `predicate`.
+    pub fn retain_ssd_windows<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(WindowId) -> bool,
+    {
+        self.ssd.retain(&mut predicate);
+        self.gpu.cached_bind_groups.retain(|key, _| match *key {
+            BindGroupKey::SsdSurface(id) => predicate(id),
+            BindGroupKey::SceneTexture(_) => true,
+        });
+        self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
+    }
+
+    /// Drops all cached texture bind groups (for example when external textures are recreated).
+    pub fn invalidate_bind_groups(&mut self) {
+        self.gpu.cached_bind_groups.clear();
+        self.stats.cached_bind_groups = 0;
+    }
+
+    /// Drops cached texture bind groups not referenced within the last `max_age_frames` frames.
+    pub fn prune_stale_bind_groups(&mut self, max_age_frames: u64) -> usize {
+        let before = self.gpu.cached_bind_groups.len();
+        let current = self.frame_index;
+        self.gpu
+            .cached_bind_groups
+            .retain(|_, entry| current.wrapping_sub(entry.last_used_frame) <= max_age_frames);
+        self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
+        before.saturating_sub(self.stats.cached_bind_groups)
+    }
+
+    /// Rebuilds all GPU resources (pipelines, shader module, uniform slab, sampler, dummy texture,
+    /// cached bind groups, and SSD surfaces) against a freshly recreated [`VulkanHostContext`]
+    /// after `GPU_LOST`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
+    pub fn reset_for_gpu_lost(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {
+        let next_gpu = GpuState::new(ctx)?;
+        self.gpu = next_gpu;
+        self.ssd.reset();
+        self.slot_cursor = 0;
+        self.stats = SceneCompositorStats {
+            uniform_slab_capacity: self.gpu.uniform_capacity,
+            ..SceneCompositorStats::default()
+        };
+        Ok(())
+    }
+
+    /// Convenience offscreen helper that renders `frame` into a temporary `Rgba8Unorm` texture in
+    /// **one** `CommandEncoder` / `queue.submit`, reads back tightly packed RGBA8 pixels, and
+    /// returns them (`output_width * output_height * 4` bytes).
+    ///
+    /// Intended for headless `llvmpipe` pixel verification tests and deterministic software
+    /// rendering checks.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`],
+    /// [`GpuError::RendererInit`], or [`GpuError::Poll`].
+    pub fn render_offscreen_rgba(
+        &mut self,
+        ctx: &VulkanHostContext,
+        frame: &SceneFrame<'_>,
+        resources: &mut SceneResources<'_>,
+    ) -> Result<Vec<u8>, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        if frame.output_width == 0 || frame.output_height == 0 {
+            return Err(GpuError::InvalidDimensions {
+                width: frame.output_width,
+                height: frame.output_height,
+            });
+        }
+
+        let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-scene-offscreen-target"),
+            size: wgpu::Extent3d {
+                width: frame.output_width,
+                height: frame.output_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-scene-offscreen-encoder"),
+            });
+        self.encode_scene_pass(
+            ctx,
+            &mut encoder,
+            &view,
+            wgpu::TextureFormat::Rgba8Unorm,
+            frame,
+            resources,
+        )?;
+        let (staging, padded_row) = encode_readback_copy(
+            ctx.device(),
+            &mut encoder,
+            &target,
+            frame.output_width,
+            frame.output_height,
+        );
+        let submission = ctx.queue().submit([encoder.finish()]);
+        drop(view);
+        drop(target);
+
+        finish_readback(
+            ctx,
+            &staging,
+            submission,
+            frame.output_width,
+            frame.output_height,
+            padded_row,
+        )
+    }
+}
+
+/// Reads back an `Rgba8Unorm` / `Bgra8Unorm` (4 bytes/pixel) `wgpu::Texture` created with
+/// `COPY_SRC` into tightly packed bytes (`width * height * 4`).
+///
+/// # Errors
+/// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or [`GpuError::Poll`].
+pub fn readback_texture_rgba(
+    ctx: &VulkanHostContext,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, GpuError> {
+    if ctx.gpu_lost() {
+        return Err(GpuError::DeviceLost);
+    }
+    if width == 0 || height == 0 {
+        return Err(GpuError::InvalidDimensions { width, height });
+    }
+    let mut encoder = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-scene-readback-encoder"),
+        });
+    let (staging, padded_row) =
+        encode_readback_copy(ctx.device(), &mut encoder, texture, width, height);
+    let submission = ctx.queue().submit([encoder.finish()]);
+    finish_readback(ctx, &staging, submission, width, height, padded_row)
+}
+
+fn encode_readback_copy(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> (wgpu::Buffer, u32) {
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let unpadded_row = width.saturating_mul(4);
+    let padded_row = unpadded_row.div_ceil(align).saturating_mul(align);
+    let buffer_size = u64::from(padded_row).saturating_mul(u64::from(height));
+
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kylver-scene-readback-staging"),
+        size: buffer_size.max(4),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    (staging, padded_row)
+}
+
+fn finish_readback(
+    ctx: &VulkanHostContext,
+    staging: &wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    width: u32,
+    height: u32,
+    padded_row: u32,
+) -> Result<Vec<u8>, GpuError> {
+    let slice = staging.slice(..);
+    let (tx, rx) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    ctx.device()
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })
+        .map_err(|err| GpuError::Poll(err.to_string()))?;
+
+    let map_result = rx
+        .recv()
+        .map_err(|err| GpuError::Poll(format!("staging buffer map channel failed: {err}")))?;
+    map_result.map_err(|err| GpuError::Poll(format!("staging buffer map failed: {err}")))?;
+
+    let unpadded_row = (width as usize).saturating_mul(4);
+    let padded_stride = padded_row as usize;
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|err| GpuError::Poll(format!("staging buffer map range failed: {err}")))?;
+    let mut out = Vec::with_capacity(unpadded_row.saturating_mul(height as usize));
+    for row in 0..(height as usize) {
+        let start = row.saturating_mul(padded_stride);
+        out.extend_from_slice(&mapped[start..start + unpadded_row]);
+    }
+    drop(mapped);
+    staging.unmap();
+    Ok(out)
+}
+
+fn resolve_scene_texture<'a>(
+    key: SceneTextureKey,
+    resources: &'a SceneResources<'_>,
+) -> Option<(&'a wgpu::TextureView, u64, SceneQuadFlags)> {
+    match key {
+        SceneTextureKey::ClientBuffer(id) => {
+            let tex: &ImportedClientTexture = resources.dmabufs?.get(id)?;
+            Some((
+                tex.view(),
+                tex.generation(),
+                SceneQuadFlags::from_client_format(tex.format()),
+            ))
+        }
+        SceneTextureKey::ShmBuffer(id) => {
+            let tex: &ImportedClientTexture = resources.shm?.get(id)?;
+            Some((
+                tex.view(),
+                tex.generation(),
+                SceneQuadFlags::from_client_format(tex.format()),
+            ))
+        }
+        SceneTextureKey::SinglePixel(rgba) => {
+            let tex: &ImportedClientTexture = resources.single_pixel?.get(rgba)?;
+            Some((
+                tex.view(),
+                tex.generation(),
+                SceneQuadFlags::from_client_format(tex.format()),
+            ))
+        }
+        SceneTextureKey::ShellPanel(panel_id) => {
+            let panel = resources.panels?.panel(panel_id)?;
+            let view = panel.texture_view()?;
+            Some((view, panel.target_generation(), SceneQuadFlags::default()))
+        }
+        SceneTextureKey::ExternalView(ext_id) => resources
+            .external_views
+            .iter()
+            .find(|(id, _)| *id == ext_id)
+            .map(|(_, ext)| (ext.view, ext.generation, SceneQuadFlags::default())),
+    }
+}
+
+fn create_uniform_slab(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    stride: u64,
+    capacity: usize,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let total_bytes = stride.saturating_mul((capacity as u64).max(1));
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kylver-scene-uniform-slab"),
+        size: total_bytes,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kylver-scene-uniform-bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: NonZeroU64::new(size_of::<QuadUniforms>() as u64),
+            }),
+        }],
+    });
+    (buffer, bind_group)
+}
+
+fn create_texture_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kylver-scene-texture-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+const fn align_up(value: u64, alignment: u64) -> u64 {
+    let rem = value % alignment;
+    if rem == 0 {
+        value
+    } else {
+        value + (alignment - rem)
+    }
+}
+
+fn push_aligned_uniform(dst: &mut Vec<u8>, uniforms: &QuadUniforms, stride: usize) {
+    let start = dst.len();
+    dst.resize(start + stride, 0);
+    let bytes = bytemuck::bytes_of(uniforms);
+    dst[start..start + bytes.len()].copy_from_slice(bytes);
+}
+
+fn clamp_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_radius(radius: f32) -> f32 {
+    if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn pose_is_drawable(pose: &WindowPose, opacity_override: Option<f32>) -> bool {
+    let opacity = opacity_override.unwrap_or(pose.opacity);
+    pose.rect.x.is_finite()
+        && pose.rect.y.is_finite()
+        && pose.rect.width.is_finite()
+        && pose.rect.height.is_finite()
+        && pose.anchor.x.is_finite()
+        && pose.anchor.y.is_finite()
+        && pose.scale.is_finite()
+        && pose.rotation.is_finite()
+        && opacity.is_finite()
+        && pose.rect.width > 0.0
+        && pose.rect.height > 0.0
+        && pose.scale > f32::EPSILON
+        && opacity > 0.0
+}
+
+fn sanitize_surface_dim(dim: f32, device: &wgpu::Device) -> u32 {
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    if !dim.is_finite() || dim <= 1.0 {
+        return 1;
+    }
+    let rounded = dim.ceil();
+    if rounded >= max_dim as f32 {
+        max_dim
+    } else {
+        (rounded as u32).max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
+    use kylver_core::{Anchor, Rect, WindowId, WindowPose};
+    use kylver_protocol::shm_ring::{
+        FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader, ShmRingWriter,
+    };
+    use rune::text::ATLAS_SIZE;
+    use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, el, text};
+
+    use super::{
+        ExternalTextureRef, SceneCompositor, SceneFrame, SceneItem, SceneLoadOp, SceneQuad,
+        SceneResources, SceneTextureKey, SsdDrawItem, readback_texture_rgba,
+    };
+    use crate::client_import::{ClientBufferId, ShmTextureCache};
+    use crate::device::VulkanHostContext;
+    use crate::format_table::ShmPixelFormat;
+    use crate::panel_host::{MemfdPanelHost, PanelId, PanelTargetMode};
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
+
+    fn create_rgba_texture(
+        ctx: &VulkanHostContext,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> (wgpu::TextureView, wgpu::Texture) {
+        let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-rgba-tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (view, texture)
+    }
+
+    #[test]
+    fn rotated_anchored_scaled_textured_quad_matches_window_pose_math() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        let tex_w = 40_u32;
+        let tex_h = 20_u32;
+        let mut tex_pixels = Vec::with_capacity((tex_w * tex_h * 4) as usize);
+        for _ in 0..(tex_w * tex_h) {
+            tex_pixels.extend_from_slice(&[240, 50, 30, 255]);
+        }
+        let (view, _tex) = create_rgba_texture(&ctx, tex_w, tex_h, &tex_pixels);
+
+        // Pose: 40x20 rect at (80, 60), anchor (0.25, 0.5) => anchor_local = (10, 10),
+        // screen anchor origin = (90, 70). Scale = 2.0, rotation = +90 deg clockwise (+Y down):
+        // local (0..40, 0..20) relative to (10, 10) is ([-10..30], [-10..10])
+        // scaled by 2.0 => ([-20..60], [-20..20])
+        // rotated +90 deg CW: x' = -y, y' = +x => x' in [-20..20], y' in [-20..60]
+        // screen rect => x in [70..110], y in [50..130]!
+        let pose = WindowPose {
+            rect: Rect::new(80.0, 60.0, 40.0, 20.0),
+            scale: 2.0,
+            anchor: Anchor { x: 0.25, y: 0.5 },
+            rotation: FRAC_PI_2,
+            z_index: 0,
+            opacity: 1.0,
+            ..WindowPose::default()
+        };
+
+        // Cross-check our analytical screen bounds against WindowPose::hit_test_local!
+        assert!(pose.hit_test_local(90.0, 115.0).is_some());
+        assert!(pose.hit_test_local(105.0, 55.0).is_some());
+        assert!(pose.hit_test_local(65.0, 70.0).is_none());
+        assert!(pose.hit_test_local(115.0, 70.0).is_none());
+        assert!(pose.hit_test_local(90.0, 45.0).is_none());
+        assert!(pose.hit_test_local(90.0, 135.0).is_none());
+
+        let items = [SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ExternalView(1),
+            quad: SceneQuad::new(pose),
+        }];
+        let frame = SceneFrame {
+            output_width: 200,
+            output_height: 200,
+            clear_color: [0.0, 0.0, 0.0, 0.0],
+            items: &items,
+        };
+        let ext = [(
+            1_u64,
+            ExternalTextureRef {
+                view: &view,
+                generation: 1,
+            },
+        )];
+        let mut resources = SceneResources {
+            external_views: &ext,
+            ..SceneResources::default()
+        };
+
+        let rgba = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources)
+            .expect("render rotated quad");
+
+        // Interior points inside [70..110] x [50..130] must be bright red-orange.
+        for &(x, y) in &[(90, 70), (75, 55), (105, 55), (90, 125), (105, 125)] {
+            let p = pixel_at(&rgba, 200, x, y);
+            assert!(
+                p[0] >= 235 && p[1] >= 45 && p[1] <= 55 && p[2] >= 25 && p[2] <= 35 && p[3] == 255,
+                "expected lit rotated pixel at ({x}, {y}), got {p:?}"
+            );
+        }
+
+        // Exterior points outside the rotated/scaled footprint must remain transparent black.
+        for &(x, y) in &[
+            (65, 70),
+            (115, 70),
+            (90, 45),
+            (90, 135),
+            (140, 70),
+            (10, 10),
+        ] {
+            let p = pixel_at(&rgba, 200, x, y);
+            assert_eq!(
+                p,
+                [0, 0, 0, 0],
+                "expected transparent background outside rotated quad at ({x}, {y}), got {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sdf_corner_clipping_sharp_vs_rounded_with_smooth_aa_and_clamping() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        let pose = WindowPose {
+            rect: Rect::new(10.0, 10.0, 100.0, 100.0),
+            ..WindowPose::default()
+        };
+        let mut resources = SceneResources::default();
+
+        // 1. Sharp corners (`corner_radius_px = 0.0`): corner pixel (10, 10) must be fully lit.
+        let sharp_items = [SceneItem::SolidRect {
+            pose,
+            corner_radius_px: 0.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        }];
+        let sharp_frame = SceneFrame {
+            output_width: 120,
+            output_height: 120,
+            clear_color: [0.0, 0.0, 0.0, 0.0],
+            items: &sharp_items,
+        };
+        let sharp_rgba = compositor
+            .render_offscreen_rgba(&ctx, &sharp_frame, &mut resources)
+            .expect("render sharp rect");
+        assert_eq!(pixel_at(&sharp_rgba, 120, 10, 10), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&sharp_rgba, 120, 109, 109), [255, 255, 255, 255]);
+
+        // 2. Rounded corners (`corner_radius_px = 24.0`):
+        //    - Outer corner (10, 10) clipped to background [0, 0, 0, 0]
+        //    - Interior center (60, 60) fully lit [255, 255, 255, 255]
+        //    - Diagonal traversal from (10, 10) toward circle center (34, 34) is monotonically
+        //      non-decreasing and exhibits an anti-aliased transition pixel (0 < alpha < 255).
+        let rounded_items = [SceneItem::SolidRect {
+            pose,
+            corner_radius_px: 24.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        }];
+        let rounded_frame = SceneFrame {
+            output_width: 120,
+            output_height: 120,
+            clear_color: [0.0, 0.0, 0.0, 0.0],
+            items: &rounded_items,
+        };
+        let rounded_rgba = compositor
+            .render_offscreen_rgba(&ctx, &rounded_frame, &mut resources)
+            .expect("render rounded rect");
+
+        assert_eq!(
+            pixel_at(&rounded_rgba, 120, 10, 10),
+            [0, 0, 0, 0],
+            "outer top-left corner must be clipped to transparent"
+        );
+        assert_eq!(
+            pixel_at(&rounded_rgba, 120, 109, 10),
+            [0, 0, 0, 0],
+            "outer top-right corner must be clipped to transparent"
+        );
+        assert_eq!(
+            pixel_at(&rounded_rgba, 120, 60, 60),
+            [255, 255, 255, 255],
+            "interior center must be fully lit"
+        );
+
+        let mut prev_alpha = 0_u8;
+        for step in 0..=24_u32 {
+            let p = pixel_at(&rounded_rgba, 120, 10 + step, 10 + step);
+            assert!(
+                p[3] >= prev_alpha,
+                "SDF AA alpha must increase monotonically along diagonal at step {step}: prev={prev_alpha}, cur={}",
+                p[3]
+            );
+            prev_alpha = p[3];
+        }
+        assert_eq!(prev_alpha, 255, "circle center must reach full opacity");
+
+        // Scan the 24x24 top-left corner quadrant for the 1px analytical AA band along the arc
+        // (along a single 45-degree diagonal, step size sqrt(2) > 1.0 can hop over a 1px band).
+        let mut aa_pixels = 0_usize;
+        for y in 10..34_u32 {
+            let mut row_prev = 0_u8;
+            for x in 10..34_u32 {
+                let alpha = pixel_at(&rounded_rgba, 120, x, y)[3];
+                assert!(
+                    alpha >= row_prev,
+                    "SDF AA alpha must increase monotonically across row y={y} at x={x}: prev={row_prev}, cur={alpha}"
+                );
+                if alpha > 0 && alpha < 255 {
+                    aa_pixels += 1;
+                }
+                row_prev = alpha;
+            }
+        }
+        assert!(
+            aa_pixels >= 10,
+            "expected smooth intermediate AA band pixels along the rounded corner arc, got {aa_pixels}"
+        );
+
+        // 3. Oversized radius (200% roundness, `corner_radius_px = 200.0` > half-size 50.0)
+        //    must clamp cleanly to a 50px circle without inverting the SDF.
+        let pill_items = [SceneItem::SolidRect {
+            pose,
+            corner_radius_px: 200.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        }];
+        let pill_frame = SceneFrame {
+            output_width: 120,
+            output_height: 120,
+            clear_color: [0.0, 0.0, 0.0, 0.0],
+            items: &pill_items,
+        };
+        let pill_rgba = compositor
+            .render_offscreen_rgba(&ctx, &pill_frame, &mut resources)
+            .expect("render clamped pill");
+        assert_eq!(pixel_at(&pill_rgba, 120, 60, 60), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&pill_rgba, 120, 15, 15), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn force_opaque_and_swap_rb_and_uv_crop_and_straight_alpha_flags_work() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        // 1. XBGR8888 texture with alpha = 0 bytes uploaded through ShmTextureCache must render
+        //    fully opaque (alpha = 255) automatically via `ClientFormatInfo::is_opaque`.
+        let mut shm = ShmTextureCache::new();
+        let xbgr_pixels = [200_u8, 100, 50, 0].repeat(16 * 16);
+        let buf_id = ClientBufferId(10);
+        let _ = shm
+            .upload_full(
+                &ctx,
+                buf_id,
+                16,
+                16,
+                16 * 4,
+                ShmPixelFormat::Xbgr8888,
+                &xbgr_pixels,
+            )
+            .expect("upload xbgr8888");
+
+        // 2. Swap RB texture (R=230, G=40, B=20, A=255) with `swap_rb = true` -> (20, 40, 230, 255).
+        let rb_pixels = [230_u8, 40, 20, 255].repeat(16 * 16);
+        let (rb_view, _rb_tex) = create_rgba_texture(&ctx, 16, 16, &rb_pixels);
+
+        // 3. 16x16 quadrant texture (8x8 texels per quadrant) for UV crop verification:
+        //    TL=(255,0,0,255), TR=(0,255,0,255), BL=(0,0,255,255), BR=(255,255,255,255)
+        let mut quad_pixels = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16_u32 {
+            for x in 0..16_u32 {
+                let px: [u8; 4] = match (x >= 8, y >= 8) {
+                    (false, false) => [255, 0, 0, 255],
+                    (true, false) => [0, 255, 0, 255],
+                    (false, true) => [0, 0, 255, 255],
+                    (true, true) => [255, 255, 255, 255],
+                };
+                quad_pixels.extend_from_slice(&px);
+            }
+        }
+        let (crop_view, _crop_tex) = create_rgba_texture(&ctx, 16, 16, &quad_pixels);
+
+        // 4. Straight-alpha texture [200, 100, 0, 128] over opaque black -> premultiplied [~100, ~50, 0, 255]
+        let straight_pixels = [200_u8, 100, 0, 128].repeat(16 * 16);
+        let (straight_view, _straight_tex) = create_rgba_texture(&ctx, 16, 16, &straight_pixels);
+
+        let mut crop_quad = SceneQuad::new(WindowPose {
+            rect: Rect::new(40.0, 0.0, 16.0, 16.0),
+            ..WindowPose::default()
+        });
+        crop_quad.uv_rect = Rect::new(0.5, 0.0, 0.5, 0.5);
+
+        let mut rb_quad = SceneQuad::new(WindowPose {
+            rect: Rect::new(20.0, 0.0, 16.0, 16.0),
+            ..WindowPose::default()
+        });
+        rb_quad.flags.swap_rb = true;
+
+        let mut straight_quad = SceneQuad::new(WindowPose {
+            rect: Rect::new(60.0, 0.0, 16.0, 16.0),
+            ..WindowPose::default()
+        });
+        straight_quad.flags.straight_alpha = true;
+
+        let items = [
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ShmBuffer(buf_id),
+                quad: SceneQuad::new(WindowPose {
+                    rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+                    ..WindowPose::default()
+                }),
+            },
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(1),
+                quad: rb_quad,
+            },
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(2),
+                quad: crop_quad,
+            },
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(3),
+                quad: straight_quad,
+            },
+        ];
+        let frame = SceneFrame {
+            output_width: 80,
+            output_height: 20,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items,
+        };
+        let ext = [
+            (
+                1_u64,
+                ExternalTextureRef {
+                    view: &rb_view,
+                    generation: 1,
+                },
+            ),
+            (
+                2_u64,
+                ExternalTextureRef {
+                    view: &crop_view,
+                    generation: 1,
+                },
+            ),
+            (
+                3_u64,
+                ExternalTextureRef {
+                    view: &straight_view,
+                    generation: 1,
+                },
+            ),
+        ];
+        let mut resources = SceneResources {
+            shm: Some(&shm),
+            external_views: &ext,
+            ..SceneResources::default()
+        };
+
+        let rgba = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources)
+            .expect("render flag tests");
+
+        // XBGR8888 with zero alpha bytes rendered fully opaque
+        assert_eq!(pixel_at(&rgba, 80, 8, 8), [200, 100, 50, 255]);
+
+        // Swap RB
+        assert_eq!(pixel_at(&rgba, 80, 28, 8), [20, 40, 230, 255]);
+
+        // UV crop top-right green quadrant
+        assert_eq!(pixel_at(&rgba, 80, 48, 8), [0, 255, 0, 255]);
+
+        // Straight alpha [200, 100, 0, 128] premultiplied over opaque black
+        let sp = pixel_at(&rgba, 80, 68, 8);
+        assert!(
+            sp[0].abs_diff(100) <= 2 && sp[1].abs_diff(50) <= 2 && sp[2] == 0 && sp[3] == 255,
+            "expected premultiplied straight-alpha pixel (~100, ~50, 0, 255), got {sp:?}"
+        );
+    }
+
+    #[test]
+    fn resize_crossfade_blends_overlapping_quads_with_premultiplied_alpha() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        let new_pixels = [0_u8, 0, 200, 255].repeat(32 * 32);
+        let old_pixels = [200_u8, 0, 0, 255].repeat(32 * 32);
+        let (new_view, _new_tex) = create_rgba_texture(&ctx, 32, 32, &new_pixels);
+        let (old_view, _old_tex) = create_rgba_texture(&ctx, 32, 32, &old_pixels);
+
+        let pose = WindowPose {
+            rect: Rect::new(4.0, 4.0, 32.0, 32.0),
+            ..WindowPose::default()
+        };
+        let mut old_quad = SceneQuad::new(pose);
+        old_quad.opacity_override = Some(0.4);
+
+        let items = [
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(1),
+                quad: SceneQuad::new(pose),
+            },
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(2),
+                quad: old_quad,
+            },
+        ];
+        let frame = SceneFrame {
+            output_width: 40,
+            output_height: 40,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items,
+        };
+        let ext = [
+            (
+                1_u64,
+                ExternalTextureRef {
+                    view: &new_view,
+                    generation: 1,
+                },
+            ),
+            (
+                2_u64,
+                ExternalTextureRef {
+                    view: &old_view,
+                    generation: 1,
+                },
+            ),
+        ];
+        let mut resources = SceneResources {
+            external_views: &ext,
+            ..SceneResources::default()
+        };
+
+        let rgba = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources)
+            .expect("render crossfade");
+
+        // Premultiplied blend: 0.4 * (200, 0, 0, 255) + 0.6 * (0, 0, 200, 255) = (80, 0, 120, 255)
+        let blended = pixel_at(&rgba, 40, 20, 20);
+        assert!(
+            blended[0].abs_diff(80) <= 2
+                && blended[1] == 0
+                && blended[2].abs_diff(120) <= 2
+                && blended[3] == 255,
+            "expected crossfaded pixel (~80, 0, ~120, 255), got {blended:?}"
+        );
+    }
+
+    #[derive(Clone)]
+    struct TestPanelModel {
+        label: &'static str,
+    }
+
+    fn test_panel_view(state: &TestPanelModel, _: &mut Cx<TestPanelModel>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.06,
+                g: 0.08,
+                b: 0.12,
+                a: 1.0,
+            })
+            .child(el().w_full().h(20.0).fill(Color {
+                r: 0.10,
+                g: 0.55,
+                b: 0.95,
+                a: 1.0,
+            }))
+            .child(
+                el().w_full().h(40.0).child(
+                    text(state.label)
+                        .font(TextStyle::new(22.0, 600.0))
+                        .color(Color::WHITE),
+                ),
+            )
+    }
+
+    fn write_panel_to_ring<S: 'static>(
+        rt: &mut Runtime<S>,
+        writer: &ShmRingWriter,
+        slot_idx: usize,
+        frame_seq: u32,
+    ) -> FrameCommitMeta {
+        let instance_bytes: &[u8] = bytemuck::cast_slice(rt.instances.as_slice());
+        let instance_count = writer
+            .write_slot_instances(slot_idx, instance_bytes)
+            .expect("write instances");
+        let atlas_height = u32::try_from(rt.text.atlas.data.len() / (ATLAS_SIZE as usize))
+            .expect("atlas height fits u32");
+        let (dirty_y0, dirty_y1) = if let Some((y0, y1)) = rt.text.atlas.dirty.take() {
+            let y1 = y1.min(atlas_height);
+            if y0 < y1 {
+                let start = (y0 as usize) * (ATLAS_SIZE as usize);
+                let end = (y1 as usize) * (ATLAS_SIZE as usize);
+                writer
+                    .write_slot_atlas_rows(slot_idx, y0, y1, &rt.text.atlas.data[start..end])
+                    .expect("write dirty atlas rows");
+                (y0, y1)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        FrameCommitMeta {
+            slot_idx: u32::try_from(slot_idx).expect("slot fits u32"),
+            frame_seq,
+            instance_count,
+            atlas_dirty_y_start: dirty_y0,
+            atlas_dirty_y_end: dirty_y1,
+            atlas_width: ATLAS_SIZE,
+            atlas_height,
+            glass: PanelGlassSpec::default(),
+            wants_next_frame: false,
+        }
+    }
+
+    #[test]
+    fn internal_texture_panel_host_composites_in_single_encoder_and_reuses_bind_groups() {
+        let panel_w = 240_u32;
+        let panel_h = 64_u32;
+        let out_w = 300_u32;
+        let out_h = 120_u32;
+
+        // CPU-only Rune runtime (`FontSmoothing::Off`, 0 GPU memory).
+        let mut rt = Runtime::new(
+            TestPanelModel {
+                label: "KYLVER STAGE B",
+            },
+            test_panel_view,
+            (panel_w as f32, panel_h as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+
+        let layout = RingLayout::new(4096, ATLAS_SIZE, ATLAS_SIZE).expect("valid ring layout");
+        let writer = ShmRingWriter::create("kylver-internal-tex-e2e", layout).expect("writer");
+        let reader =
+            ShmRingReader::from_fd(writer.try_clone_fd().expect("clone"), writer.byte_size())
+                .expect("reader");
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        assert_eq!(panel_host.target_mode(), PanelTargetMode::InternalTexture);
+
+        let panel_id = PanelId(11);
+        panel_host
+            .register_panel(panel_id, "top-bar", panel_w, panel_h)
+            .expect("register panel");
+        panel_host
+            .attach_ring(panel_id, reader)
+            .expect("attach ring");
+        assert!(
+            panel_host
+                .panel(panel_id)
+                .expect("panel")
+                .is_internal_texture()
+        );
+        assert!(
+            panel_host
+                .panel(panel_id)
+                .expect("panel")
+                .texture_view()
+                .is_some()
+        );
+
+        let mut compositor =
+            SceneCompositor::new(panel_host.context()).expect("init SceneCompositor");
+
+        let target = panel_host
+            .context()
+            .device()
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("kylver-single-encoder-output"),
+                size: wgpu::Extent3d {
+                    width: out_w,
+                    height: out_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // --- Frame 1: dirty panel + scene composite in ONE CommandEncoder / ONE queue.submit ---
+        let commit_1 = write_panel_to_ring(&mut rt, &writer, 0, 1);
+        panel_host
+            .queue_commit(panel_id, commit_1)
+            .expect("queue commit 1");
+
+        let mut encoder =
+            panel_host
+                .context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-single-submit-frame-1"),
+                });
+        let encoded_count = panel_host
+            .encode_dirty_panels(&mut encoder)
+            .expect("encode dirty panels");
+        assert_eq!(encoded_count, 1, "frame 1 must rasterize dirty panel");
+
+        let panel_pose = WindowPose {
+            rect: Rect::new(20.0, 24.0, panel_w as f32, panel_h as f32),
+            ..WindowPose::default()
+        };
+        let items = [SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ShellPanel(panel_id),
+            quad: SceneQuad::new(panel_pose),
+        }];
+        let frame = SceneFrame {
+            output_width: out_w,
+            output_height: out_h,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items,
+        };
+        let mut resources = SceneResources {
+            panels: Some(&panel_host),
+            ..SceneResources::default()
+        };
+        compositor
+            .encode_scene_pass(
+                panel_host.context(),
+                &mut encoder,
+                &target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &frame,
+                &mut resources,
+            )
+            .expect("encode scene pass 1");
+        let _sub = panel_host.context().queue().submit([encoder.finish()]);
+
+        assert_eq!(compositor.stats().draws_last_frame, 1);
+        assert_eq!(compositor.stats().bind_groups_created_last_frame, 1);
+        assert_eq!(compositor.stats().uniform_slab_grows_last_frame, 0);
+        assert_eq!(panel_host.panel(panel_id).expect("panel").render_count(), 1);
+
+        let rgba_1 = readback_texture_rgba(panel_host.context(), &target, out_w, out_h)
+            .expect("readback frame 1");
+
+        // Top blue banner of the panel at screen (30, 30) (panel local (10, 6))
+        let banner_px = pixel_at(&rgba_1, out_w, 30, 30);
+        assert!(
+            banner_px[2] > 180 && banner_px[3] == 255,
+            "expected bright blue panel banner composited at (30, 30), got {banner_px:?}"
+        );
+        // White text glyphs inside panel band y = 44..84 (panel local y = 20..60)
+        let mut bright_glyph_pixels = 0_usize;
+        for y in 44..84 {
+            for x in 20..(20 + panel_w) {
+                let p = pixel_at(&rgba_1, out_w, x, y);
+                if p[0] > 180 && p[1] > 180 && p[2] > 180 && p[3] == 255 {
+                    bright_glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            bright_glyph_pixels > 40,
+            "expected visible white Rune text glyphs composited onto scene, got {bright_glyph_pixels}"
+        );
+        // Outside panel stays opaque black clear color
+        assert_eq!(pixel_at(&rgba_1, out_w, 5, 5), [0, 0, 0, 255]);
+
+        // --- Frame 2: unchanged frame_seq -> 0 panel GPU work AND 0 bind-group allocations ---
+        panel_host
+            .queue_commit(panel_id, commit_1)
+            .expect("queue duplicate commit");
+        let mut encoder_2 =
+            panel_host
+                .context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-single-submit-frame-2"),
+                });
+        let encoded_count_2 = panel_host
+            .encode_dirty_panels(&mut encoder_2)
+            .expect("encode unchanged panel");
+        assert_eq!(
+            encoded_count_2, 0,
+            "unchanged frame_seq must skip all panel GPU work"
+        );
+        assert_eq!(panel_host.panel(panel_id).expect("panel").render_count(), 1);
+
+        let mut resources_2 = SceneResources {
+            panels: Some(&panel_host),
+            ..SceneResources::default()
+        };
+        compositor
+            .encode_scene_pass(
+                panel_host.context(),
+                &mut encoder_2,
+                &target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &frame,
+                &mut resources_2,
+            )
+            .expect("encode scene pass 2");
+        let _sub2 = panel_host.context().queue().submit([encoder_2.finish()]);
+
+        assert_eq!(
+            compositor.stats().bind_groups_created_last_frame,
+            0,
+            "steady-state frame must create zero new bind groups"
+        );
+        assert_eq!(
+            compositor.stats().uniform_slab_grows_last_frame,
+            0,
+            "steady-state frame must not reallocate uniform slab"
+        );
+
+        let rgba_2 = readback_texture_rgba(panel_host.context(), &target, out_w, out_h)
+            .expect("readback frame 2");
+        assert_eq!(
+            rgba_1, rgba_2,
+            "cached panel texture must composite identically on steady-state frame 2"
+        );
+    }
+
+    #[test]
+    fn ssd_overlays_render_multi_window_in_single_encoder_cache_and_recover_gpu_lost() {
+        let mut ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        // Build two distinct CPU-only Rune SSD instance streams sharing one atlas.
+        let mut rt = Runtime::new(
+            TestPanelModel { label: "SSD WIN A" },
+            test_panel_view,
+            (120.0, 48.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+        let instances_a = rt.instances.clone();
+
+        let _ = rt.update_if(|s, tx| {
+            s.label = "SSD WIN B";
+            tx.settle();
+            true
+        });
+        rt.set_viewport((100.0, 48.0), 1.0);
+        let _ = rt.frame(0.016);
+        let instances_b = rt.instances.clone();
+
+        let items = [
+            SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: WindowId(1),
+                pose: WindowPose {
+                    rect: Rect::new(10.0, 10.0, 120.0, 48.0),
+                    ..WindowPose::default()
+                },
+                instances: &instances_a,
+            }),
+            SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: WindowId(2),
+                pose: WindowPose {
+                    rect: Rect::new(150.0, 10.0, 100.0, 48.0),
+                    ..WindowPose::default()
+                },
+                instances: &instances_b,
+            }),
+        ];
+        let frame = SceneFrame {
+            output_width: 260,
+            output_height: 80,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items,
+        };
+
+        // Frame 1: both SSD overlays rasterize in one encoder.
+        let mut resources = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let rgba_1 = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources)
+            .expect("render multi-window SSD frame 1");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 2);
+        assert_eq!(compositor.stats().bind_groups_created_last_frame, 2);
+
+        // Both windows' blue top banners must appear in their respective screen regions.
+        let win_a_px = pixel_at(&rgba_1, 260, 20, 18);
+        let win_b_px = pixel_at(&rgba_1, 260, 160, 18);
+        assert!(win_a_px[2] > 180, "window A SSD missing: {win_a_px:?}");
+        assert!(win_b_px[2] > 180, "window B SSD missing: {win_b_px:?}");
+
+        // Frame 2: unchanged SSD instances -> 0 Rune SSD passes and 0 bind-group allocations.
+        let mut resources_2 = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let rgba_2 = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources_2)
+            .expect("render cached SSD frame 2");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 0);
+        assert_eq!(compositor.stats().bind_groups_created_last_frame, 0);
+        assert_eq!(rgba_1, rgba_2);
+
+        // Simulate GPU_LOST and recover cleanly.
+        ctx.mark_lost();
+        assert!(ctx.gpu_lost());
+        ctx.recreate().expect("recreate VulkanHostContext");
+        compositor
+            .reset_for_gpu_lost(&ctx)
+            .expect("reset SceneCompositor after GPU_LOST");
+
+        // Mark atlas dirty so recreated Rune renderer uploads all glyph rows cleanly.
+        let atlas_rows = u32::try_from(rt.text.atlas.data.len() / (ATLAS_SIZE as usize))
+            .expect("atlas rows fit u32");
+        rt.text.atlas.dirty = Some((0, atlas_rows));
+        let mut resources_3 = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let rgba_3 = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources_3)
+            .expect("render after GPU_LOST recovery");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 2);
+        assert_eq!(rgba_1, rgba_3);
+    }
+
+    #[test]
+    fn multi_pass_single_encoder_preserves_distinct_uniform_slots() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-multipass-target"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let base_items = [SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+        }];
+        let overlay_items = [SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(32.0, 0.0, 32.0, 32.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [0.0, 0.0, 1.0, 1.0],
+        }];
+
+        let base_frame = SceneFrame {
+            output_width: 64,
+            output_height: 32,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &base_items,
+        };
+        let overlay_frame = SceneFrame {
+            output_width: 64,
+            output_height: 32,
+            clear_color: [0.0, 0.0, 0.0, 0.0],
+            items: &overlay_items,
+        };
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-multipass-encoder"),
+            });
+        let mut resources = SceneResources::default();
+        compositor.begin_frame();
+        compositor
+            .encode_pass(
+                &ctx,
+                &mut encoder,
+                &view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &base_frame,
+                &mut resources,
+                SceneLoadOp::Clear,
+            )
+            .expect("base pass");
+        compositor
+            .encode_pass(
+                &ctx,
+                &mut encoder,
+                &view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &overlay_frame,
+                &mut resources,
+                SceneLoadOp::Load,
+            )
+            .expect("overlay pass");
+        let _sub = ctx.queue().submit([encoder.finish()]);
+
+        let rgba = readback_texture_rgba(&ctx, &target, 64, 32).expect("readback multipass");
+        assert_eq!(
+            pixel_at(&rgba, 64, 16, 16),
+            [255, 0, 0, 255],
+            "left half must retain base pass red"
+        );
+        assert_eq!(
+            pixel_at(&rgba, 64, 48, 16),
+            [0, 0, 255, 255],
+            "right half must show overlay pass blue"
+        );
+    }
+
+    #[test]
+    fn uniform_slab_grows_once_and_caches_multiple_target_formats() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        // Create 80 solid rects (> initial 64-slot slab) so the slab grows once, then verify
+        // steady-state frames perform zero grows.
+        let mut items = Vec::with_capacity(80);
+        for i in 0..80_u32 {
+            let x = (i % 10) as f32 * 4.0;
+            let y = (i / 10) as f32 * 4.0;
+            items.push(SceneItem::SolidRect {
+                pose: WindowPose {
+                    rect: Rect::new(x, y, 4.0, 4.0),
+                    ..WindowPose::default()
+                },
+                corner_radius_px: 0.0,
+                color: [0.2, 0.8, 0.4, 1.0],
+            });
+        }
+        let frame = SceneFrame {
+            output_width: 40,
+            output_height: 32,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items,
+        };
+        let mut resources = SceneResources::default();
+        let _ = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources)
+            .expect("render 80 quads frame 1");
+        assert_eq!(compositor.stats().draws_last_frame, 80);
+        assert_eq!(compositor.stats().uniform_slab_grows_last_frame, 1);
+        assert!(compositor.stats().uniform_slab_capacity >= 80);
+
+        // Second 80-quad frame: zero slab reallocations!
+        let _ = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources)
+            .expect("render 80 quads frame 2");
+        assert_eq!(compositor.stats().uniform_slab_grows_last_frame, 0);
+
+        // Verify lazy pipeline creation for Bgra8Unorm, Rgba8UnormSrgb, Bgra8UnormSrgb targets.
+        for format in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("kylver-multiformat-target"),
+                size: wgpu::Extent3d {
+                    width: 16,
+                    height: 16,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder =
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("kylver-multiformat-enc"),
+                    });
+            let single_item = [items[0]];
+            let small_frame = SceneFrame {
+                output_width: 16,
+                output_height: 16,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+                items: &single_item,
+            };
+            compositor
+                .encode_scene_pass(
+                    &ctx,
+                    &mut encoder,
+                    &view,
+                    format,
+                    &small_frame,
+                    &mut resources,
+                )
+                .expect("encode multi-format pass");
+            let _sub = ctx.queue().submit([encoder.finish()]);
+        }
+    }
+
+    #[test]
+    fn scene_quad_flags_from_client_format_matches_table_invariants() {
+        for info in crate::format_table::CLIENT_FORMAT_TABLE {
+            let flags = super::SceneQuadFlags::from_client_format(*info);
+            assert_eq!(flags.force_opaque, info.is_opaque);
+            assert_eq!(flags.swap_rb, info.swaps_red_blue());
+            assert!(!flags.straight_alpha);
+        }
+    }
+
+    #[test]
+    fn internal_texture_ingest_commit_into_encoder_and_gpu_reset_preserve_mode() {
+        let mut rt = Runtime::new(
+            TestPanelModel { label: "DIRECT" },
+            test_panel_view,
+            (120.0, 48.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+
+        let layout = RingLayout::new(2048, ATLAS_SIZE, ATLAS_SIZE).expect("layout");
+        let writer = ShmRingWriter::create("kylver-direct-ingest", layout).expect("writer");
+        let reader =
+            ShmRingReader::from_fd(writer.try_clone_fd().expect("clone"), writer.byte_size())
+                .expect("reader");
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host = MemfdPanelHost::new_internal_texture(ctx);
+        let panel_id = PanelId(77);
+        host.register_panel(panel_id, "direct-panel", 120, 48)
+            .expect("register");
+        host.attach_ring(panel_id, reader).expect("attach");
+        let gen_before = host.panel(panel_id).expect("panel").target_generation();
+
+        let commit = write_panel_to_ring(&mut rt, &writer, 0, 1);
+        let mut enc =
+            host.context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("direct-ingest-enc"),
+                });
+        assert!(
+            host.ingest_commit_into_encoder(panel_id, &commit, &mut enc)
+                .expect("first direct ingest must encode")
+        );
+        assert!(
+            !host
+                .ingest_commit_into_encoder(panel_id, &commit, &mut enc)
+                .expect("duplicate frame_seq must skip")
+        );
+        let _sub = host.context().queue().submit([enc.finish()]);
+
+        // GPU reset must preserve PanelTargetMode::InternalTexture and advance target_generation.
+        host.context().mark_lost();
+        host.handle_gpu_reset().expect("gpu reset");
+        assert_eq!(host.target_mode(), PanelTargetMode::InternalTexture);
+        let panel_after = host.panel(panel_id).expect("panel after reset");
+        assert!(panel_after.is_internal_texture());
+        assert!(panel_after.texture_view().is_some());
+        assert_eq!(panel_after.texture_format(), rune::render::OFFSCREEN_FORMAT);
+        assert!(panel_after.target_generation() > gen_before);
+    }
+}
