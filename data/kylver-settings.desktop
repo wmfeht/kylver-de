@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kylver Settings
+Comment=Configure Kylver appearance, bar, launcher, notifications, keybinds, and extensions
+Exec=kylver-settings
+Icon=preferences-system
+Terminal=false
+Categories=Settings;DesktopSettings;
+StartupWMClass=org.kylver.Settings
+Keywords=settings;preferences;theme;appearance;bar;launcher;notifications;keybinds;extensions;

@@ -1,8 +1,13 @@
 //! Shared Smithay Wayland protocol state wired to [`kylver_core`].
 
 use std::{
-    collections::HashMap, os::unix::io::OwnedFd, path::Path, process::Command, sync::Arc,
-    time::Instant,
+    collections::HashMap,
+    io::{BufRead, BufReader, Write},
+    os::unix::{io::OwnedFd, net::UnixStream},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use kylver_core::{
@@ -12,16 +17,19 @@ use kylver_core::{
 };
 use kylver_gpu::PanelId;
 use kylver_luau::{
-    DecorationPluginRegistry, FocusPolicy, LayoutPluginRegistry, PluginWatcher, WorkflowContext,
-    WorkflowRegistry,
+    DecorationPluginRegistry, FocusPolicy, KeybindOverrides, LayoutPluginRegistry, PluginWatcher,
+    WorkflowContext, WorkflowRegistry,
 };
 use kylver_protocol::{
     ipc::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
         CompositorSnapshot, OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
-    wayland::server::kylver_shell_manager_v1::{
-        KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+    wayland::server::{
+        kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
+        kylver_shell_manager_v1::{
+            KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+        },
     },
 };
 use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine, hit_test_tab_segment, quantize_label_width};
@@ -140,6 +148,7 @@ use crate::{
         logical_output_size, transform_from_quarter_turns,
     },
     perf::PerfMonitor,
+    rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
     shell_protocol::{ShellProtocolState, panel_layer_rank},
     theme_watch::ThemeWatcher,
     xwayland::ManagedWindow,
@@ -147,6 +156,109 @@ use crate::{
 
 /// Minimum number of workspace slots included in [`CompositorSnapshot`] broadcasts.
 const MIN_WORKSPACE_SLOTS: u32 = 5;
+
+/// Canonical Wayland `app_id` for the standalone Kylver Desktop Settings application.
+pub const SETTINGS_APP_ID: &str = "org.kylver.Settings";
+
+/// Canonical executable name for the standalone Kylver Desktop Settings application.
+pub const SETTINGS_BIN_NAME: &str = "kylver-settings";
+
+/// Single-instance Unix socket filename for `kylver-settings`.
+const SETTINGS_SOCKET_NAME: &str = "kylver-settings.sock";
+
+/// Bounded timeout for non-blocking background focus pings to `kylver-settings.sock`.
+const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Outcome of handling a settings launch/focus request in the compositor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsLaunchOutcome {
+    /// Focused an already-open `org.kylver.Settings` window and queued an async focus/navigation
+    /// message over its single-instance Unix socket.
+    Focused {
+        /// Stable compositor window ID that received focus.
+        window_id: WindowId,
+    },
+    /// Spawned a new `kylver-settings` process via [`Action::Spawn`].
+    Spawned {
+        /// Resolved executable path or binary name.
+        program: String,
+        /// Positional CLI arguments forwarded to `kylver-settings`.
+        args: Vec<String>,
+    },
+}
+
+/// Resolves the `kylver-settings` executable using `KYLVER_SETTINGS_BIN`, a sibling binary next to
+/// `std::env::current_exe()`, or falling back to `"kylver-settings"` on `$PATH`.
+#[must_use]
+pub fn resolve_settings_binary() -> String {
+    let env_override = std::env::var("KYLVER_SETTINGS_BIN").ok();
+    let current_exe = std::env::current_exe().ok();
+    resolve_settings_binary_with(env_override.as_deref(), current_exe.as_deref())
+}
+
+/// Deterministic helper backing [`resolve_settings_binary`] for isolated unit tests.
+#[must_use]
+pub fn resolve_settings_binary_with(
+    env_override: Option<&str>,
+    current_exe: Option<&Path>,
+) -> String {
+    if let Some(bin) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return bin.to_owned();
+    }
+    if let Some(sibling) = current_exe
+        .and_then(Path::parent)
+        .map(|dir| dir.join(SETTINGS_BIN_NAME))
+        .filter(|path| path.is_file())
+    {
+        return sibling.to_string_lossy().into_owned();
+    }
+    SETTINGS_BIN_NAME.to_owned()
+}
+
+/// Resolves the single-instance Unix socket path for `kylver-settings`
+/// (`$XDG_RUNTIME_DIR/kylver-settings.sock`, falling back to `/tmp/kylver-settings.sock`).
+#[must_use]
+pub fn settings_socket_path() -> PathBuf {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    settings_socket_path_with(runtime_dir.as_deref())
+}
+
+/// Deterministic helper backing [`settings_socket_path`] for isolated unit tests.
+#[must_use]
+pub fn settings_socket_path_with(xdg_runtime_dir: Option<&Path>) -> PathBuf {
+    match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(SETTINGS_SOCKET_NAME),
+        None => PathBuf::from("/tmp").join(SETTINGS_SOCKET_NAME),
+    }
+}
+
+fn send_settings_focus_async(socket_path: PathBuf, page: Option<String>) {
+    let _ = std::thread::Builder::new()
+        .name("kylver-settings-focus".to_owned())
+        .spawn(move || {
+            let Ok(mut stream) = UnixStream::connect(&socket_path) else {
+                return;
+            };
+            let _ = stream.set_write_timeout(Some(SETTINGS_SOCKET_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(SETTINGS_SOCKET_TIMEOUT));
+            let payload = serde_json::json!({
+                "op": "focus",
+                "page": page,
+            });
+            let Ok(mut encoded) = serde_json::to_vec(&payload) else {
+                return;
+            };
+            encoded.push(b'\n');
+            if stream.write_all(&encoded).is_err() || stream.flush().is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+        });
+}
 
 /// Active client-supplied drag-and-drop preview surface and accumulated hotspot offset.
 #[derive(Debug, Clone)]
@@ -245,12 +357,17 @@ pub struct KylverState {
     tab_badge_refresh_count: usize,
     /// Live `notify` filesystem watcher for `.luau` layout, decoration, and workflow hot-reloads.
     pub plugin_watcher: Option<PluginWatcher>,
+    /// Live `notify` filesystem watcher for `~/.config/kylver/keybinds.toml` hot-reloads.
+    pub keybinds_watcher: Option<ThemeWatcher>,
     /// Live `notify` filesystem watcher for layered `theme.toml` and `themes/*.toml` reloads.
     pub theme_watcher: Option<ThemeWatcher>,
     /// Atomic layered TOML theme store shared with control IPC and `kylver_shell_v1`.
     pub theme_store: ThemeStore,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
+    /// Unprivileged `kylver_rune_surface_v1` protocol server state for standalone GPU-free
+    /// `xdg_toplevel` apps rendering via `memfd` Rune rings.
+    pub rune_surfaces: RuneSurfaceState,
     /// Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` state.
     pub capture: CaptureManager,
     /// Live presented FPS and compositor process CPU% sampler.
@@ -369,6 +486,15 @@ pub struct KylverState {
     /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before
     /// overview mode strips per-column `tab_strip` metadata.
     tab_badge_cache: HashMap<(u32, WindowId), (usize, usize)>,
+    /// Optional override for the `kylver-settings` single-instance Unix socket path (primarily
+    /// for isolated tests; defaults to `$XDG_RUNTIME_DIR/kylver-settings.sock` when `None`).
+    pub(crate) settings_socket_override: Option<PathBuf>,
+    /// Test-only override for the `kylver-settings` binary path.
+    #[cfg(test)]
+    pub(crate) settings_bin_override: Option<String>,
+    /// Test-only log of `(program, args)` dispatched through [`Effect::SpawnProcess`].
+    #[cfg(test)]
+    pub(crate) spawned_commands: Vec<(String, Vec<String>)>,
 }
 
 impl KylverState {
@@ -416,6 +542,41 @@ impl KylverState {
         active_layout: Option<&str>,
         theme_store: ThemeStore,
     ) -> anyhow::Result<Self> {
+        Self::new_with_config_paths(
+            display_handle,
+            socket_name,
+            initial_size,
+            track_renderer_buffers,
+            layouts_dir,
+            workflows_dir,
+            active_layout,
+            theme_store,
+            None,
+            None,
+        )
+    }
+
+    /// Initializes Smithay protocol globals and the pure [`kylver_core`] model with explicit
+    /// theme, `keybinds.toml`, and `kylver-settings` socket paths.
+    ///
+    /// # Errors
+    /// Returns an error if adding the XKB keyboard to the primary seat fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compositor startup wires explicit backend paths and theme store"
+    )]
+    pub fn new_with_config_paths(
+        display_handle: DisplayHandle,
+        socket_name: String,
+        initial_size: Size,
+        track_renderer_buffers: bool,
+        layouts_dir: Option<&Path>,
+        workflows_dir: Option<&Path>,
+        active_layout: Option<&str>,
+        theme_store: ThemeStore,
+        keybinds_path: Option<PathBuf>,
+        settings_socket_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         let initial_theme = theme_store.snapshot();
 
         let mut theme_files = Vec::new();
@@ -443,8 +604,18 @@ impl KylverState {
         let layout_roots = LayoutPluginRegistry::default_roots(layouts_dir);
         let layout_registry = LayoutPluginRegistry::discover(layout_roots, active_layout);
 
+        let keybinds_path = keybinds_path.or_else(KeybindOverrides::default_path);
         let workflow_roots = WorkflowRegistry::default_roots(workflows_dir);
-        let workflow_registry = WorkflowRegistry::discover(workflow_roots);
+        let workflow_registry =
+            WorkflowRegistry::discover_with_keybinds_path(workflow_roots, keybinds_path.clone());
+        let keybinds_watcher =
+            keybinds_path.and_then(|path| match ThemeWatcher::new(vec![path], Vec::new()) {
+                Ok(watcher) => Some(watcher),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize keybinds.toml hot-reload watcher");
+                    None
+                }
+            });
 
         let decoration_roots = DecorationPluginRegistry::default_roots(None);
         let decoration_registry = DecorationPluginRegistry::discover(
@@ -484,10 +655,13 @@ impl KylverState {
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
             display_handle.create_global::<Self, KylverShellManagerV1, ()>(1, ());
+        let _rune_surface_manager_global =
+            display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
             display_handle.create_global::<Self, ZwlrScreencopyManagerV1, ()>(3, ());
         let popups = PopupManager::default();
         let shell = ShellProtocolState::new();
+        let rune_surfaces = RuneSurfaceState::new();
         let capture = CaptureManager::new();
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
@@ -579,9 +753,11 @@ impl KylverState {
             #[cfg(test)]
             tab_badge_refresh_count: 0,
             plugin_watcher,
+            keybinds_watcher,
             theme_watcher,
             theme_store,
             shell,
+            rune_surfaces,
             capture,
             perf: PerfMonitor::new(),
             monitor_store: MonitorConfigStore::load_default(),
@@ -640,6 +816,11 @@ impl KylverState {
             overview_pan_drag: false,
             active_swipe: None,
             tab_badge_cache: HashMap::new(),
+            settings_socket_override: settings_socket_path,
+            #[cfg(test)]
+            settings_bin_override: None,
+            #[cfg(test)]
+            spawned_commands: Vec::new(),
         })
     }
 
@@ -1325,6 +1506,69 @@ impl KylverState {
         true
     }
 
+    /// Finds the first managed window matching `app_id` (checking live Wayland/X11 surface
+    /// metadata first and falling back to [`kylver_core::WindowState::app_id`]).
+    #[must_use]
+    pub fn find_window_by_app_id(&self, app_id: &str) -> Option<WindowId> {
+        let needle = app_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.core.window_order().iter().copied().find(|&id| {
+            if let Some(managed) = self.windows.get(&id) {
+                let (live_app_id, _) = managed_window_metadata(managed);
+                if live_app_id == needle {
+                    return true;
+                }
+            }
+            self.core.window(id).is_some_and(|win| win.app_id == needle)
+        })
+    }
+
+    /// Reloads `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
+    pub fn reload_workflows(&mut self) {
+        self.workflow_registry.rescan_and_reload();
+        if let Some(watcher) = &self.keybinds_watcher {
+            watcher.drain();
+        }
+        info!(
+            workflows = ?self.workflow_registry.loaded_ids(),
+            overrides = self.workflow_registry.overrides().bindings.len(),
+            "reloaded Luau workflows and keybinds.toml overrides"
+        );
+    }
+
+    /// Focuses an already-open `org.kylver.Settings` window (notifying its single-instance socket
+    /// asynchronously so the compositor loop never blocks) or spawns `kylver-settings` via
+    /// [`Action::Spawn`].
+    pub fn open_settings(&mut self, page: Option<String>) -> SettingsLaunchOutcome {
+        let normalized_page = page.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+
+        if let Some(window_id) = self.find_window_by_app_id(SETTINGS_APP_ID) {
+            self.focus_window(window_id);
+            let socket_path = self
+                .settings_socket_override
+                .clone()
+                .unwrap_or_else(settings_socket_path);
+            send_settings_focus_async(socket_path, normalized_page);
+            return SettingsLaunchOutcome::Focused { window_id };
+        }
+
+        #[cfg(test)]
+        let program = self
+            .settings_bin_override
+            .clone()
+            .unwrap_or_else(resolve_settings_binary);
+        #[cfg(not(test))]
+        let program = resolve_settings_binary();
+        let args: Vec<String> = normalized_page.into_iter().collect();
+        self.dispatch(Action::Spawn {
+            program: program.clone(),
+            args: args.clone(),
+        });
+        SettingsLaunchOutcome::Spawned { program, args }
+    }
+
     /// Sends a graceful close request to window `id`. Returns `true` if the window exists.
     pub fn close_window(&mut self, id: WindowId) -> bool {
         let Some(window) = self.windows.get(&id) else {
@@ -1404,14 +1648,24 @@ impl KylverState {
         }
     }
 
-    /// Immediately acknowledges any pending `commit_frame`s with `frame_done` when no GPU
-    /// `MemfdPanelHost` is available (headless or fallback mode).
+    /// Immediately acknowledges any pending `commit_frame`s with `frame_done` for both
+    /// `kylver_shell_panel_v1` and `kylver_rune_surface_v1` when no GPU `MemfdPanelHost` is
+    /// available (headless or fallback mode).
     pub fn ack_headless_shell_frames(&mut self) {
         for panel in self.shell.panels_mut() {
             if let Some(meta) = panel.pending_commit.take() {
                 panel.last_frame_seq = Some(meta.frame_seq);
                 if panel.resource.is_alive() {
                     panel.resource.frame_done(meta.slot_idx, meta.frame_seq);
+                }
+            }
+        }
+        let _ = self.rune_surfaces.prune_dead_surfaces();
+        for record in self.rune_surfaces.surfaces_mut() {
+            if let Some(meta) = record.pending_commit.take() {
+                record.last_frame_seq = Some(meta.frame_seq);
+                if record.resource.is_alive() {
+                    record.resource.frame_done(meta.slot_idx, meta.frame_seq);
                 }
             }
         }
@@ -1632,6 +1886,15 @@ impl KylverState {
                 default_layout,
             });
             self.dispatch(Action::Relayout);
+        }
+
+        let keybinds_changed = self
+            .keybinds_watcher
+            .as_ref()
+            .is_some_and(ThemeWatcher::poll_changed);
+        if keybinds_changed {
+            info!("detected keybinds.toml change; reloading workflows");
+            self.workflow_registry.rescan_and_reload();
         }
 
         let theme_changed = self
@@ -2064,6 +2327,8 @@ impl KylverState {
                 }
             }
             Effect::SpawnProcess { program, args } => {
+                #[cfg(test)]
+                self.spawned_commands.push((program.clone(), args.clone()));
                 info!(
                     cmd = %program,
                     ?args,
@@ -3924,9 +4189,16 @@ impl CompositorHandler for KylverState {
         // Resolve logical committed size honoring `xdg_surface::set_window_geometry` and
         // `wp_viewporter` destination size so Chromium delegated overlays (which may attach a 1x1
         // `wp_single_pixel_buffer_v1` stretched via `wp_viewport` to the root surface) do not
-        // report bogus 1x1 window sizes or trigger spurious resize crossfades.
+        // report bogus 1x1 window sizes or trigger spurious resize crossfades. For bufferless
+        // `kylver_rune_surface_v1` windows, fall back to the logical dimensions from
+        // `commit_frame`.
         let committed_size =
-            resolve_committed_surface_size(surface, self.track_renderer_buffers, fallback_size);
+            resolve_committed_surface_size(surface, self.track_renderer_buffers, fallback_size)
+                .or_else(|| {
+                    self.rune_surfaces
+                        .surface(&surface.id())
+                        .and_then(RuneSurfaceRecord::logical_size)
+                });
         if let Some(size) = committed_size
             && self
                 .core
@@ -3996,6 +4268,9 @@ impl XdgShellHandler for KylverState {
             self.windows.remove(&id);
             info!(?id, "xdg_toplevel destroyed");
             self.dispatch(Action::WindowRemoved { id });
+        }
+        if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
+            self.needs_redraw = true;
         }
     }
 

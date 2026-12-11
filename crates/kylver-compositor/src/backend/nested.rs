@@ -76,7 +76,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
         None => kylver_tokens::ThemeStore::load_default(),
     };
-    let mut state = KylverState::new_with_theme_store(
+    let mut state = KylverState::new_with_config_paths(
         display_handle,
         socket_name.clone(),
         initial_size,
@@ -85,6 +85,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.workflows_dir.as_deref(),
         config.active_layout.as_deref(),
         theme_store,
+        config.keybinds_path.clone(),
+        config.settings_socket_path.clone(),
     )?;
 
     let control_socket_path =
@@ -284,6 +286,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             || panels_updated
             || deco_updated
             || wallpaper_updated
+            || state.shell.has_pending_commits()
+            || state.rune_surfaces.has_pending_commits()
             || scene.has_active_crossfades();
 
         if should_render {
@@ -325,9 +329,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 warn!(error = %err, "winit buffer submit failed");
             }
             state.shell.flush_frame_dones();
+            state.rune_surfaces.flush_frame_dones();
             needs_redraw = false;
         } else {
             state.shell.flush_frame_dones();
+            state.rune_surfaces.flush_frame_dones();
         }
 
         if state.capture.has_work_due() {

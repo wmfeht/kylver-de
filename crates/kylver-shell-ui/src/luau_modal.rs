@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
 use kylver_luau::{ExtensionManager, ModalChrome, ModalCtx, ModalPlacement, ModalSpec};
 use kylver_services::ServiceSlice;
@@ -324,7 +323,7 @@ impl ShellComponent for LuauModalSurface {
             return el().w_full().h_full();
         };
 
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
         let output_size = ctx.output_size();
         let rect = resolve_modal_rect(&modal.spec, output_size);

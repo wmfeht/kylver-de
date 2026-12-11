@@ -201,6 +201,26 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
         });
     }
 
+    // Top-level: Settings
+    tree.insert(MenuItem {
+        id: "settings".to_owned(),
+        parent: "root".to_owned(),
+        kind: MenuKind::Action,
+        icon: "settings".to_owned(),
+        label: "Settings".to_owned(),
+        title: "Settings".to_owned(),
+        description: "Configure appearance, bar, launcher, notifications, keybinds, and extensions"
+            .to_owned(),
+        action_kind: LauncherActionKind::OpenSettings { page: None },
+        aliases: vec![
+            "preferences".to_owned(),
+            "config".to_owned(),
+            "control-center".to_owned(),
+        ],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
     // Top-level: Session / Power
     tree.insert(MenuItem {
         id: "session".to_owned(),
@@ -638,6 +658,14 @@ mod tests {
                 action_kind: LauncherActionKind::PowerAction {
                     action: PowerActionKind::Reboot,
                 },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "settings"),
+            ResolvedRoute::Action {
+                item_id: "settings".to_owned(),
+                parent_path: Vec::new(),
+                action_kind: LauncherActionKind::OpenSettings { page: None },
             }
         );
         assert_eq!(

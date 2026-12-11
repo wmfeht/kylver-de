@@ -4,8 +4,8 @@
 use kylver_kit::icons::{self, AppIconSpec, IconName};
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::{ScrollBarLook, bounded_scroll_with_bar};
-use kylver_services::LauncherLayout;
 use kylver_services::launcher::{AppBadge, DisplayRow, MenuKind, PowerActionKind};
+use kylver_services::{LauncherLayout, PinnedLayout};
 use kylver_shell_core::{ComponentHost, ShellAction, SurfaceContext};
 use rune::{
     Color, Cursor, Cx, El, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col,
@@ -84,16 +84,19 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
         })
         .preserve_focus_on_press(true);
 
+    let backdrop_color = launcher_scrim_color(look, state.config.backdrop_dim);
     let backdrop = el()
         .key("startmenu-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(look.fill.panel_scrim)
+        .fill(backdrop_color)
         .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.dismiss(Some(tx)));
 
+    let top_inset = state.effective_top_inset().max(0.0);
     let stage = col()
         .key("startmenu-stage")
         .w_full()
         .h_full()
+        .pt(top_inset)
         .center()
         .child(backdrop)
         .child(panel);
@@ -170,21 +173,29 @@ pub fn component_view(
         .on_background_press(|_host: &mut ComponentHost| {})
         .preserve_focus_on_press(true);
 
+    let backdrop_color = launcher_scrim_color(look, state.config.backdrop_dim);
     let backdrop = el()
         .key("startmenu-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(look.fill.panel_scrim)
+        .fill(backdrop_color)
         .on_press(|host: &mut ComponentHost| {
             host.dispatch(ShellAction::HideLauncher);
         });
 
+    let top_inset = state.effective_top_inset().max(0.0);
     col()
         .key("startmenu-stage")
         .w_full()
         .h_full()
+        .pt(top_inset)
         .center()
         .child(backdrop)
         .child(panel)
+}
+
+fn launcher_scrim_color(look: &KylverLook, backdrop_dim: u8) -> Color {
+    let alpha = (f32::from(backdrop_dim.min(100)) / 100.0).clamp(0.0, 1.0);
+    look.kit.alpha(look.fill.panel_scrim, alpha)
 }
 
 fn component_header_bar(state: &StartMenuState, look: &KylverLook) -> El {
@@ -1337,6 +1348,42 @@ fn pinned_column(state: &StartMenuState, look: &KylverLook) -> El {
                     .font(kit.ty.small)
                     .color(kit.c.text_weak),
             )
+    } else if state.config.pinned_layout == PinnedLayout::List {
+        let mut list_col = col()
+            .key("startmenu-pinned-list")
+            .w_full()
+            .px(12.0)
+            .pb(8.0)
+            .gap(3.0);
+
+        for (idx, tile) in state.pinned_tiles.iter().enumerate() {
+            let selected = state.home_focus == HomeFocus::Pinned && idx == state.pinned_selected;
+            list_col = list_col.child(pinned_list_row(tile, idx, selected, look));
+        }
+
+        let viewport = col()
+            .key(PINNED_VIEWPORT_KEY)
+            .role("listbox")
+            .label("Pinned applications and shortcuts")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .on_scroll_offset(state.pinned_bar.watch())
+            .preserve_focus_on_press(true)
+            .child(list_col);
+
+        bounded_scroll_with_bar::<StartMenuState>(
+            viewport,
+            &state.pinned_bar,
+            "startmenu-pinned-scrollbar",
+            PINNED_VIEWPORT_KEY,
+            startmenu_bar_look(look),
+        )
+        .grow(1.0)
     } else {
         let mut grid_col = col()
             .key("startmenu-pinned-rows")
@@ -1395,6 +1442,123 @@ fn pinned_column(state: &StartMenuState, look: &KylverLook) -> El {
         .child(col_header)
         .child(body_area)
         .child(pinned_preview_strip(state, look))
+}
+
+fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let is_container = matches!(tile.kind, MenuKind::Menu | MenuKind::Link);
+    let icon_spec = icons::resolve_app_icon(
+        &tile.item_id,
+        &tile.app_id,
+        &tile.label,
+        is_container,
+        tile.badge == AppBadge::Tui,
+        tile.badge == AppBadge::WebApp,
+    );
+
+    let tooltip = match tile.shortcut {
+        Some(key) => format!("{} (Alt+{key})", tile.label),
+        None => tile.label.clone(),
+    };
+
+    let icon_tile = app_icon_tile(look, icon_spec, &tile.label, selected);
+    let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
+        text(tile.label.clone())
+            .font(TextStyle {
+                weight: if selected {
+                    kit.ty.ui_medium.weight
+                } else {
+                    kit.ty.ui.weight
+                },
+                ..kit.ty.ui_compact
+            })
+            .color(if selected {
+                kit.c.text_strong
+            } else {
+                kit.c.text_base
+            })
+            .truncate(),
+    );
+    if !tile.detail.is_empty() {
+        text_col = text_col.child(
+            text(tile.detail.clone())
+                .font(kit.ty.small)
+                .color(kit.c.text_weak)
+                .truncate(),
+        );
+    }
+
+    let mut row_el = row()
+        .key(pinned_tile_key(&tile.item_id))
+        .role("option")
+        .label(tooltip.clone())
+        .help(tooltip)
+        .w_full()
+        .min_h(40.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(10.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .child(icon_tile)
+        .child(text_col);
+
+    if let Some(digit) = tile.shortcut {
+        row_el = row_el.child(
+            row()
+                .px(6.0)
+                .py(2.0)
+                .radius(look.round(4.0))
+                .fill(if selected {
+                    kit.alpha(look.accent, 0.20)
+                } else {
+                    look.fill.muted
+                })
+                .child(
+                    text(format!("Alt+{digit}"))
+                        .font(kit.ty.small)
+                        .color(if selected {
+                            kit.c.text_accent
+                        } else {
+                            kit.c.text_weak
+                        }),
+                ),
+        );
+    }
+
+    row_el = apply_row_selection(row_el, selected, look);
+
+    let ctx_id = tile.item_id.clone();
+    let ctx_label = tile.label.clone();
+
+    row_el
+        .cursor(Cursor::Pointer)
+        .press_fill(kit.c.pressed)
+        .on_pointer_move_local(
+            move |s: &mut StartMenuState, ev: PointerEvent, tx: &mut Tx| {
+                if !s.hover_pinned_tile(idx, ev.window()) {
+                    tx.live_only();
+                }
+            },
+        )
+        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            s.home_focus = HomeFocus::Pinned;
+            s.pinned_selected = idx;
+            s.activate_pinned_tile(idx, Some(tx));
+        })
+        .on_secondary_press(
+            move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
+                s.home_focus = HomeFocus::Pinned;
+                s.pinned_selected = idx;
+                s.open_context_menu(
+                    ctx_id.clone(),
+                    ctx_label.clone(),
+                    is_container,
+                    ContextMenuOrigin::PinnedTile { index: idx },
+                    point,
+                );
+            },
+        )
 }
 
 fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> El {

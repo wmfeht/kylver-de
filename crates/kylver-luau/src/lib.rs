@@ -9,6 +9,7 @@ pub mod ext_manifest;
 pub mod ext_runtime;
 pub mod ext_watcher;
 pub mod host_bridge;
+pub mod keybinds;
 pub mod layout;
 pub mod manifest;
 pub mod sandbox;
@@ -34,6 +35,11 @@ pub use host_bridge::{
     HostBridge, HttpRequest, HttpResponse, MAX_TIMER_MS, MAX_TIMERS_PER_EXT, MIN_AFTER_MS,
     MIN_EVERY_MS, MIN_WALL_CLOCK_MS, NoopHostBridge, OverlayInputMode, ProcessRunOutput,
     ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
+};
+pub use keybinds::{
+    BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, KeybindCategory, KeybindOverrides, KeybindSpec,
+    MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, builtin_keybind_by_id, default_keybinds_path,
+    detect_conflicts, format_key_chord, validate_chord,
 };
 pub use layout::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
@@ -348,6 +354,110 @@ return {
         assert_eq!(
             resize_actions,
             vec![kylver_core::Action::ResizeFocused { dx: 64.0, dy: 0.0 }]
+        );
+
+        let settings_actions = plugin
+            .trigger(&KeyChord::parse("Mod+Comma").expect("parse"), &ctx)
+            .expect("trigger Mod+Comma")
+            .expect("Mod+Comma bound");
+        assert_eq!(
+            settings_actions,
+            vec![kylver_core::Action::Spawn {
+                program: "kylver-settings".to_owned(),
+                args: Vec::new(),
+            }]
+        );
+
+        let prev_ws_actions = plugin
+            .trigger(&KeyChord::parse("Mod+Grave").expect("parse"), &ctx)
+            .expect("trigger Mod+Grave")
+            .expect("Mod+Grave bound");
+        assert_eq!(
+            prev_ws_actions,
+            vec![kylver_core::Action::FocusWorkspacePrevious]
+        );
+    }
+
+    #[test]
+    fn workflow_registry_rebinds_chords_and_resize_step_via_keybind_overrides() {
+        use std::collections::BTreeMap;
+
+        let workflows_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let tmp = TempDir::new().expect("tempdir");
+        let keybinds_path = tmp.path().join("keybinds.toml");
+
+        let overrides = KeybindOverrides {
+            resize_step_px: Some(96),
+            bindings: BTreeMap::from([
+                ("launcher_toggle".to_owned(), "Mod+D".to_owned()),
+                // Invalid chord override is ignored gracefully and keeps default Mod+W.
+                ("window_close".to_owned(), "Mod+".to_owned()),
+            ]),
+        };
+        overrides
+            .save_atomic(&keybinds_path)
+            .expect("save keybinds.toml");
+
+        let mut registry = WorkflowRegistry::discover_with_keybinds_path(
+            vec![workflows_root],
+            Some(keybinds_path.clone()),
+        );
+        let ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 2,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+            overview_active: false,
+        };
+
+        // Mod+D now toggles the launcher while Mod+Space is no longer bound.
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+D").expect("parse Mod+D"), &ctx),
+            Some(vec![kylver_core::Action::ToggleLauncher])
+        );
+        assert_eq!(
+            registry.dispatch_key(
+                &KeyChord::parse("Mod+Space").expect("parse Mod+Space"),
+                &ctx
+            ),
+            None
+        );
+
+        // Invalid override for window_close fell back cleanly to Mod+W.
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+W").expect("parse Mod+W"), &ctx),
+            Some(vec![kylver_core::Action::CloseFocused])
+        );
+
+        // resize_step_px override flows into kylver.defaults.resize_step_px.
+        assert_eq!(
+            registry.dispatch_key(
+                &KeyChord::parse("Mod+Right").expect("parse Mod+Right"),
+                &ctx
+            ),
+            Some(vec![kylver_core::Action::ResizeFocused {
+                dx: 96.0,
+                dy: 0.0,
+            }])
+        );
+
+        // Updating keybinds.toml on disk and calling rescan_and_reload picks up changes live.
+        KeybindOverrides::default()
+            .save_atomic(&keybinds_path)
+            .expect("reset keybinds.toml");
+        registry.rescan_and_reload();
+        assert_eq!(
+            registry.dispatch_key(
+                &KeyChord::parse("Mod+Space").expect("parse Mod+Space"),
+                &ctx
+            ),
+            Some(vec![kylver_core::Action::ToggleLauncher])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+D").expect("parse Mod+D"), &ctx),
+            None
         );
     }
 

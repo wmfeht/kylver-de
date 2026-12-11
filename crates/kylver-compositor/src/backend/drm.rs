@@ -247,7 +247,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
         None => kylver_tokens::ThemeStore::load_default(),
     };
-    let mut state = KylverState::new_with_theme_store(
+    let mut state = KylverState::new_with_config_paths(
         display.handle(),
         socket_name.clone(),
         logical_size,
@@ -256,6 +256,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.workflows_dir.as_deref(),
         config.active_layout.as_deref(),
         theme_store,
+        config.keybinds_path.clone(),
+        config.settings_socket_path.clone(),
     )?;
     let available_mode_summaries: Vec<OutputModeSummary> = selected
         .available_modes
@@ -367,6 +369,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.session_active = false;
                 rt.vblank_pending = false;
                 rt.state.shell.flush_frame_dones();
+                rt.state.rune_surfaces.flush_frame_dones();
             }
             SessionEvent::ActivateSession => {
                 info!("libseat session activated; resuming DRM and libinput");
@@ -396,6 +399,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.state.send_frame_callbacks();
                 rt.last_client_frame_cb = Instant::now();
                 rt.state.shell.flush_frame_dones();
+                rt.state.rune_surfaces.flush_frame_dones();
             }
             DrmEvent::VBlank(_) => {}
             DrmEvent::Error(err) => {
@@ -536,9 +540,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             || animating
             || rt.scene.has_active_crossfades()
             || rt.state.shell.has_pending_commits()
+            || rt.state.rune_surfaces.has_pending_commits()
             || rt.state.capture.has_work_due()
             || rt.first_frame;
         let has_async_wait = rt.state.shell.any_wants_next_frame()
+            || rt.state.rune_surfaces.any_wants_next_frame()
             || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io);
         let base_timeout = if !rt.session_active {
             // While switched to another VT, sleep deeply until libseat activates us again.
@@ -682,6 +688,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             // stall client animations.
             if !rt.vblank_pending {
                 rt.state.shell.flush_frame_dones();
+                rt.state.rune_surfaces.flush_frame_dones();
                 if rt.state.has_pending_frame_callbacks()
                     && rt.last_client_frame_cb.elapsed()
                         >= drm_frame_interval(rt.state.output_info.refresh_mhz)
@@ -695,6 +702,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             // commits or deferred `frame_done` acknowledgements.
             rt.state.ack_headless_shell_frames();
             rt.state.shell.flush_frame_dones();
+            rt.state.rune_surfaces.flush_frame_dones();
         }
 
         display

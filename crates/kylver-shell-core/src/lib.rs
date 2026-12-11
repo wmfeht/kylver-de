@@ -19,7 +19,7 @@ pub use luau_host::{
     discover_bundled_extensions_dir_with, discover_user_extensions_dir,
     discover_user_extensions_dir_with, service_event_topic, slice_to_domain, slices_changed,
     snapshot_domain_to_json, spawn_extension_hot_reload, spawn_extension_hot_reload_with_bridge,
-    wire_service_events_to_extensions,
+    sync_extensions_config, wire_service_events_to_extensions,
 };
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarAnchorRegistry, BarBleedInsets, BarHitTarget,

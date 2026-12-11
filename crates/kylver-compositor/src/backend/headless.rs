@@ -61,6 +61,22 @@ pub struct HeadlessPanelInfo {
     pub last_frame_seq: Option<u32>,
 }
 
+/// Diagnostic snapshot of an attached `kylver_rune_surface_v1` window surface in the headless
+/// compositor (used by integration tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessRuneSurfaceInfo {
+    /// Logical width reported by the latest valid `commit_frame`.
+    pub logical_width: u32,
+    /// Logical height reported by the latest valid `commit_frame`.
+    pub logical_height: u32,
+    /// Whether a validated `memfd` ring is attached to this surface.
+    pub has_ring: bool,
+    /// Sequence number of the most recently acknowledged `commit_frame`, if any.
+    pub last_frame_seq: Option<u32>,
+    /// Whether the surface requested another animation frame on its latest commit.
+    pub wants_next_frame: bool,
+}
+
 /// Diagnostic pose snapshot of a managed window inside the headless compositor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadlessWindowPose {
@@ -97,6 +113,13 @@ enum HeadlessControl {
     },
     QueryShellPanels {
         reply: mpsc::Sender<Vec<HeadlessPanelInfo>>,
+    },
+    QueryRuneSurfaces {
+        reply: mpsc::Sender<Vec<HeadlessRuneSurfaceInfo>>,
+    },
+    QueryWindowCommittedSize {
+        id: WindowId,
+        reply: mpsc::Sender<Option<kylver_core::Size>>,
     },
     Stop,
 }
@@ -194,6 +217,38 @@ impl HeadlessHandle {
         reply_rx
             .recv()
             .context("headless compositor exited before replying with shell panels")
+    }
+
+    /// Queries the current set of attached `kylver_rune_surface_v1` window surfaces, including
+    /// `memfd` ring status, logical size, and acknowledged `frame_seq`.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn rune_surfaces(&self) -> anyhow::Result<Vec<HeadlessRuneSurfaceInfo>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QueryRuneSurfaces { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with rune surfaces")
+    }
+
+    /// Queries the committed logical [`kylver_core::Size`] recorded in `CoreState` for `id`.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn window_committed_size(&self, id: WindowId) -> anyhow::Result<Option<kylver_core::Size>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QueryWindowCommittedSize {
+                id,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with committed size")
     }
 
     /// Injects a [`KeyChord`] into the live headless compositor's Luau workflow keybind dispatcher.
@@ -412,7 +467,7 @@ fn run_loop(
                 Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
                 None => kylver_tokens::ThemeStore::load_default(),
             };
-            let mut state = KylverState::new_with_theme_store(
+            let mut state = KylverState::new_with_config_paths(
                 display_handle,
                 socket_name.clone(),
                 config.initial_size,
@@ -421,6 +476,8 @@ fn run_loop(
                 config.workflows_dir.as_deref(),
                 config.active_layout.as_deref(),
                 theme_store,
+                config.keybinds_path.clone(),
+                config.settings_socket_path.clone(),
             )?;
             state.headless_mode = true;
 
@@ -610,6 +667,28 @@ fn run_loop(
                                 })
                                 .collect();
                             let _ = reply.send(panels);
+                        }
+                        channel::Event::Msg(HeadlessControl::QueryRuneSurfaces { reply }) => {
+                            let surfaces = data
+                                .state
+                                .rune_surfaces
+                                .surfaces()
+                                .map(|record| HeadlessRuneSurfaceInfo {
+                                    logical_width: record.logical_width,
+                                    logical_height: record.logical_height,
+                                    has_ring: record.ring_layout.is_some(),
+                                    last_frame_seq: record.last_frame_seq,
+                                    wants_next_frame: record.wants_next_frame,
+                                })
+                                .collect();
+                            let _ = reply.send(surfaces);
+                        }
+                        channel::Event::Msg(HeadlessControl::QueryWindowCommittedSize {
+                            id,
+                            reply,
+                        }) => {
+                            let size = data.state.core.window(id).map(|w| w.committed_size);
+                            let _ = reply.send(size);
                         }
                         channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
                             data.state.should_quit = true;

@@ -472,4 +472,44 @@ mod tests {
 
         server.join().expect("server thread finished");
     }
+
+    #[test]
+    fn mock_socket_settings_and_workflow_reload_round_trip() {
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Settings { page: None },
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::Settings {
+                    page: Some("notifications".to_owned()),
+                },
+                ControlResponse::ok("Focused Kylver Settings"),
+            ),
+            (
+                ControlRequest::WorkflowReload,
+                ControlResponse::ok("Workflows reloaded"),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["settings"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Opened settings");
+
+        let (code, out, err) = run_cli(&sock_path, &["settings", "notifications"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Focused Kylver Settings");
+
+        let (code, out, err) = run_cli(&sock_path, &["workflow", "reload"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Workflows reloaded");
+
+        server.join().expect("server thread finished");
+    }
 }

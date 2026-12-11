@@ -402,6 +402,7 @@ impl HarnessActionLoop {
             | ShellAction::OpenCaptureOverlay(_)
             | ShellAction::CloseCaptureOverlay
             | ShellAction::CaptureRequest { .. }
+            | ShellAction::OpenSettings(_)
             | ShellAction::RequestRedraw
             | ShellAction::Quit => {}
         }
@@ -478,6 +479,9 @@ fn action_to_json(action: &ShellAction) -> Value {
         ShellAction::CloseCaptureOverlay => json!({ "kind": "CloseCaptureOverlay" }),
         ShellAction::CaptureRequest { action, args_json } => {
             json!({ "kind": "CaptureRequest", "action": action, "args_json": args_json })
+        }
+        ShellAction::OpenSettings(page) => {
+            json!({ "kind": "OpenSettings", "page": page })
         }
         ShellAction::RequestRedraw => json!({ "kind": "RequestRedraw" }),
         ShellAction::Quit => json!({ "kind": "Quit" }),
