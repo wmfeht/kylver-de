@@ -12,6 +12,7 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use kylver_gpu::{DrmFormatModifier, ScanoutFormatModifier};
@@ -29,6 +30,7 @@ use smithay::{
         rustix::{
             event::{PollFd, PollFlags, Timespec, poll as rustix_poll},
             fs::{Mode as FsMode, OFlags, open as rustix_open},
+            io::Errno,
         },
         wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
         wayland_server::protocol::wl_surface::WlSurface,
@@ -286,86 +288,123 @@ impl SurfaceSyncPoints {
     }
 }
 
+type ReleaseSignalFn = Box<dyn FnOnce() -> io::Result<()> + Send + 'static>;
+
 /// Non-blocking watcher that signals a client's [`DrmSyncPoint`] release timeline point as soon as
 /// an in-flight compositor `SYNC_FD` becomes readable (`POLLIN`).
 ///
 /// Implements [`calloop::EventSource`] for zero-latency event-driven signaling, and also exposes
 /// [`Self::poll_and_signal`] for frame-start polling in non-calloop backends.
-#[derive(Debug)]
+///
+/// Dropping a [`PendingReleaseSync`] before its `SYNC_FD` becomes ready automatically invokes the
+/// release signaler as a fail-safe so waiting Wayland clients never deadlock on shutdown, unwind,
+/// or removal from an event loop.
 pub struct PendingReleaseSync {
-    release_point: DrmSyncPoint,
+    on_signal: Option<ReleaseSignalFn>,
     sync_fd: Arc<OwnedFd>,
     source: Generic<Arc<OwnedFd>>,
     signaled: bool,
+}
+
+impl fmt::Debug for PendingReleaseSync {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingReleaseSync")
+            .field("signaled", &self.signaled)
+            .field("has_signaler", &self.on_signal.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PendingReleaseSync {
     /// Creates a new [`PendingReleaseSync`] watching `sync_fd` for `release_point`.
     #[must_use]
     pub fn new(release_point: DrmSyncPoint, sync_fd: OwnedFd) -> Self {
+        Self::with_callback(sync_fd, move || release_point.signal())
+    }
+
+    /// Creates a new [`PendingReleaseSync`] watching `sync_fd` and invoking `on_signal` once when
+    /// the fence becomes ready (or on [`Drop`] / [`Self::signal_now`] as a deadlock fail-safe).
+    #[must_use]
+    pub fn with_callback<F>(sync_fd: OwnedFd, on_signal: F) -> Self
+    where
+        F: FnOnce() -> io::Result<()> + Send + 'static,
+    {
         let sync_fd = Arc::new(sync_fd);
         Self {
-            release_point,
+            on_signal: Some(Box::new(on_signal)),
             source: Generic::new(Arc::clone(&sync_fd), Interest::READ, Mode::Level),
             sync_fd,
             signaled: false,
         }
     }
 
-    /// Returns `true` once `release_point` has been signaled.
+    /// Returns `true` once the release point has been signaled.
     #[must_use]
     pub const fn is_signaled(&self) -> bool {
         self.signaled
     }
 
-    /// Performs a non-blocking poll on the underlying `SYNC_FD`, signaling `release_point` if the
+    /// Performs a non-blocking poll on the underlying `SYNC_FD`, signaling the release point if the
     /// GPU fence has completed.
     ///
-    /// Returns `Ok(true)` if `release_point` is now signaled (either previously or on this call),
+    /// Returns `Ok(true)` if the release point is now signaled (either previously or on this call),
     /// or `Ok(false)` if the fence is still pending.
     ///
     /// # Errors
-    /// Returns an [`io::Error`] if `poll(2)` or `DrmSyncPoint::signal()` fails.
+    /// Returns an [`io::Error`] if `poll(2)` or signaling the release point fails.
     pub fn poll_and_signal(&mut self) -> io::Result<bool> {
         if self.signaled {
             return Ok(true);
         }
         if poll_fd_ready(self.sync_fd.as_fd(), Some(0))? {
-            self.release_point.signal()?;
-            self.signaled = true;
+            self.signal_now()?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// Waits up to `timeout_ms` milliseconds for the `SYNC_FD` to become ready and signals
-    /// `release_point` if it completes within the timeout.
+    /// Waits up to `timeout_ms` milliseconds for the `SYNC_FD` to become ready and signals the
+    /// release point if it completes within the timeout.
     ///
     /// # Errors
-    /// Returns an [`io::Error`] if `poll(2)` or `DrmSyncPoint::signal()` fails.
+    /// Returns an [`io::Error`] if `poll(2)` or signaling the release point fails.
     pub fn wait_and_signal(&mut self, timeout_ms: u32) -> io::Result<bool> {
         if self.signaled {
             return Ok(true);
         }
         if poll_fd_ready(self.sync_fd.as_fd(), Some(timeout_ms))? {
-            self.release_point.signal()?;
-            self.signaled = true;
+            self.signal_now()?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// Immediately signals `release_point` regardless of `SYNC_FD` readiness (for teardown or
+    /// Immediately signals the release point regardless of `SYNC_FD` readiness (for teardown or
     /// `GPU_LOST` recovery so waiting clients never deadlock).
     ///
     /// # Errors
-    /// Returns an [`io::Error`] if `DrmSyncPoint::signal()` fails.
+    /// Returns an [`io::Error`] if signaling the release point fails.
     pub fn signal_now(&mut self) -> io::Result<()> {
         if !self.signaled {
-            self.release_point.signal()?;
             self.signaled = true;
+            if let Some(signaler) = self.on_signal.take() {
+                signaler()?;
+            }
         }
         Ok(())
+    }
+}
+
+impl Drop for PendingReleaseSync {
+    fn drop(&mut self) {
+        if !self.signaled
+            && let Err(err) = self.signal_now()
+        {
+            warn!(
+                error = %err,
+                "failed to signal explicit-sync release point on PendingReleaseSync drop"
+            );
+        }
     }
 }
 
@@ -384,11 +423,21 @@ impl EventSource for PendingReleaseSync {
     where
         C: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
-        self.source
-            .process_events(readiness, token, |_, _| Ok(PostAction::Remove))?;
-        self.signal_now()?;
-        callback((), &mut ())?;
-        Ok(PostAction::Remove)
+        let mut triggered = false;
+        let action = self.source.process_events(readiness, token, |r, _| {
+            if r.readable || r.error {
+                triggered = true;
+                Ok(PostAction::Remove)
+            } else {
+                Ok(PostAction::Continue)
+            }
+        })?;
+        if triggered {
+            self.signal_now()?;
+            callback((), &mut ())?;
+            return Ok(PostAction::Remove);
+        }
+        Ok(action)
     }
 
     fn register(
@@ -524,13 +573,60 @@ pub fn import_sync_file_to_syncobj_timeline(
     transfer_res
 }
 
+/// Per-surface `data_map` entry storing the most recent committed [`SurfaceSyncPoints`] and
+/// tracking whether this slot owns responsibility for signaling `release_point` if overwritten,
+/// cleared, or dropped before a Stage B renderer calls [`take_surface_sync_points`].
+#[derive(Debug, Default)]
+struct StoredSurfaceSyncPoints {
+    points: SurfaceSyncPoints,
+    owns_release: bool,
+}
+
+impl StoredSurfaceSyncPoints {
+    fn signal_owned_release(&mut self) {
+        if self.owns_release {
+            self.owns_release = false;
+            if let Some(release_point) = self.points.release_point.take()
+                && let Err(err) = release_point.signal()
+            {
+                warn!(
+                    error = %err,
+                    "failed to signal superseded/dropped explicit-sync release point"
+                );
+            }
+        }
+    }
+
+    fn replace(&mut self, points: SurfaceSyncPoints, owns_release: bool) {
+        self.signal_owned_release();
+        self.points = points;
+        self.owns_release = owns_release;
+    }
+
+    fn take(&mut self) -> (SurfaceSyncPoints, bool) {
+        let was_owned = self.owns_release;
+        self.owns_release = false;
+        (std::mem::take(&mut self.points), was_owned)
+    }
+}
+
+impl Drop for StoredSurfaceSyncPoints {
+    fn drop(&mut self) {
+        self.signal_owned_release();
+    }
+}
+
 /// Snapshots the committed [`DrmSyncobjCachedState`] of `surface` into per-surface user data so
 /// Stage B renderers can inspect [`SurfaceSyncPoints`] even after Smithay's
 /// `on_commit_buffer_handler` runs.
 ///
 /// When `take_from_cached` is `true` (used when `on_commit_buffer_handler` is disabled), the points
 /// are moved out of the committed [`DrmSyncobjCachedState`] so they never bleed into subsequent
-/// implicit commits.
+/// implicit commits, and ownership of signaling any un-taken `release_point` is tracked so
+/// overwriting, clearing, or dropping the surface never deadlocks the client.
+///
+/// When `take_from_cached` is `false` (Stage A GLES mode where `on_commit_buffer_handler` is
+/// active), Smithay's renderer buffer wrapper remains the sole release signaler.
 pub fn snapshot_surface_sync_points(
     surface: &WlSurface,
     take_from_cached: bool,
@@ -552,34 +648,43 @@ pub fn snapshot_surface_sync_points(
             }
         };
 
+        let owns_release = take_from_cached && points.release_point.is_some();
         states
             .data_map
-            .insert_if_missing_threadsafe(|| Mutex::new(SurfaceSyncPoints::default()));
-        if let Some(slot) = states.data_map.get::<Mutex<SurfaceSyncPoints>>() {
+            .insert_if_missing_threadsafe(|| Mutex::new(StoredSurfaceSyncPoints::default()));
+        if let Some(slot) = states.data_map.get::<Mutex<StoredSurfaceSyncPoints>>() {
             let mut guard = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = points.clone();
+            guard.replace(points.clone(), owns_release);
         }
         points
     })
 }
 
 /// Clears any snapshotted explicit sync points stored on `surface` (for example when a client
-/// attaches a `NULL` buffer).
+/// attaches a `NULL` buffer), signaling any un-taken owned release timeline point so the client
+/// never deadlocks.
 pub fn clear_surface_sync_points(surface: &WlSurface) {
     with_states(surface, |states| {
         {
             let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
             let current = cached.current();
             current.acquire_point = None;
-            current.release_point = None;
+            if let Some(release_point) = current.release_point.take()
+                && let Err(err) = release_point.signal()
+            {
+                warn!(
+                    error = %err,
+                    "failed to signal cached explicit-sync release point on buffer removal"
+                );
+            }
         }
-        if let Some(slot) = states.data_map.get::<Mutex<SurfaceSyncPoints>>() {
+        if let Some(slot) = states.data_map.get::<Mutex<StoredSurfaceSyncPoints>>() {
             let mut guard = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = SurfaceSyncPoints::default();
+            guard.replace(SurfaceSyncPoints::default(), false);
         }
     });
 }
@@ -600,10 +705,11 @@ pub fn surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
                 };
             }
         }
-        if let Some(slot) = states.data_map.get::<Mutex<SurfaceSyncPoints>>() {
+        if let Some(slot) = states.data_map.get::<Mutex<StoredSurfaceSyncPoints>>() {
             return slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .points
                 .clone();
         }
         SurfaceSyncPoints::default()
@@ -612,6 +718,9 @@ pub fn surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
 
 /// Takes and clears the committed [`SurfaceSyncPoints`] from `surface`, transferring ownership of
 /// the acquire and release timeline points to the caller.
+///
+/// If a newer cached point set supersedes an older owned snapshot, the superseded snapshot's
+/// release point is signaled automatically before returning the newer points.
 #[must_use]
 pub fn take_surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
     with_states(surface, |states| {
@@ -623,18 +732,27 @@ pub fn take_surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
                 release_point: current.release_point.take(),
             }
         };
-        let from_snapshot = states
+        let (from_snapshot, snapshot_owned) = states
             .data_map
-            .get::<Mutex<SurfaceSyncPoints>>()
+            .get::<Mutex<StoredSurfaceSyncPoints>>()
             .map(|slot| {
                 let mut guard = slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut *guard)
+                guard.take()
             })
             .unwrap_or_default();
 
         if !from_cached.is_empty() {
+            if snapshot_owned
+                && let Some(superseded) = from_snapshot.release_point
+                && let Err(err) = superseded.signal()
+            {
+                warn!(
+                    error = %err,
+                    "failed to signal superseded snapshot explicit-sync release point"
+                );
+            }
             from_cached
         } else {
             from_snapshot
@@ -744,19 +862,51 @@ pub fn build_vulkan_dmabuf_feedback(
 }
 
 /// Polls a file descriptor for readability (`POLLIN` / error / hangup) with an optional millisecond
-/// timeout (`Some(0)` for non-blocking, `None` for infinite).
+/// timeout (`Some(0)` for non-blocking, `None` for infinite), retrying on `EINTR` with remaining
+/// timeout and returning `EBADF` if `POLLNVAL` is reported.
 fn poll_fd_ready(fd: BorrowedFd<'_>, timeout_ms: Option<u32>) -> io::Result<bool> {
-    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-    let ts = timeout_ms.map(|ms| Timespec {
-        tv_sec: i64::from(ms / 1_000),
-        tv_nsec: i64::from(ms % 1_000) * 1_000_000,
-    });
-    let ready = rustix_poll(&mut fds, ts.as_ref()).map_err(io::Error::from)?;
-    if ready == 0 {
-        return Ok(false);
+    let deadline = timeout_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Instant::now() + Duration::from_millis(u64::from(ms)));
+
+    loop {
+        let remaining_ts = match timeout_ms {
+            None => None,
+            Some(0) => Some(Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+            Some(_) => {
+                let rem = deadline
+                    .map(|end| end.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::ZERO);
+                Some(Timespec {
+                    tv_sec: i64::try_from(rem.as_secs()).unwrap_or(i64::MAX),
+                    tv_nsec: i64::from(rem.subsec_nanos()),
+                })
+            }
+        };
+
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match rustix_poll(&mut fds, remaining_ts.as_ref()) {
+            Ok(0) => return Ok(false),
+            Ok(_) => {
+                let revents = fds[0].revents();
+                if revents.contains(PollFlags::NVAL) {
+                    return Err(io::Error::from(Errno::BADF));
+                }
+                return Ok(revents.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP));
+            }
+            Err(Errno::INTR) => {
+                if let Some(end) = deadline
+                    && Instant::now() >= end
+                {
+                    return Ok(false);
+                }
+            }
+            Err(err) => return Err(io::Error::from(err)),
+        }
     }
-    let revents = fds[0].revents();
-    Ok(revents.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP))
 }
 
 #[cfg(test)]

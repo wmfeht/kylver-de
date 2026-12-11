@@ -10,15 +10,19 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::fd::{AsFd, OwnedFd},
     os::unix::net::UnixStream,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use kylver_compositor::{
     state::{ClientState, KylverState},
     syncobj::{
-        ReleaseSyncOutcome, SyncTimelinePoint, SyncobjCommitError, SyncobjInitStatus,
-        surface_sync_points, validate_syncobj_commit, vulkan_dmabuf_formats,
-        vulkan_scanout_tranche_formats,
+        PendingReleaseSync, PendingReleaseSyncQueue, ReleaseSyncOutcome, SyncTimelinePoint,
+        SyncobjCommitError, SyncobjInitStatus, surface_sync_points, validate_syncobj_commit,
+        vulkan_dmabuf_formats, vulkan_scanout_tranche_formats,
     },
 };
 use kylver_core::Size;
@@ -34,7 +38,11 @@ use smithay::{
         allocator::{Format, Fourcc, Modifier},
         drm::DrmDeviceFd,
     },
-    reexports::wayland_server::Display,
+    reexports::{
+        calloop::{EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
+        rustix::{io::write as rustix_write, pipe::pipe as rustix_pipe},
+        wayland_server::Display,
+    },
     utils::DeviceFd,
     wayland::{
         compositor::{BufferAssignment, SurfaceAttributes, with_states},
@@ -193,6 +201,9 @@ struct ClientData {
     next_sync_id: u32,
     completed_syncs: HashSet<u32>,
     globals: HashMap<String, u32>,
+    dmabuf_global_names: Vec<u32>,
+    dmabuf_global_announcements: usize,
+    removed_globals: Vec<u32>,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -216,61 +227,74 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ClientData {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            state.globals.insert(interface.clone(), version);
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
-                        name,
-                        version.min(6),
-                        qh,
-                        (),
-                    ));
-                }
-                "wl_shm" => {
-                    state.shm =
-                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
-                }
-                "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
-                        name,
-                        version.min(5),
-                        qh,
-                        (),
-                    ));
-                }
-                "zwp_linux_dmabuf_v1" => {
-                    let target_ver = if state.bind_dmabuf_v4 {
-                        version.min(4)
-                    } else {
-                        version.min(3)
-                    };
-                    state.dmabuf = Some(
-                        registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
-                            name,
-                            target_ver,
-                            qh,
-                            (),
-                        ),
-                    );
-                }
-                "wp_linux_drm_syncobj_manager_v1" => {
-                    state.syncobj_manager = Some(
-                        registry.bind::<wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1, _, _>(
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                state.globals.insert(interface.clone(), version);
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                    }
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
                             name,
                             version.min(1),
                             qh,
                             (),
-                        ),
-                    );
+                        ));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                            name,
+                            version.min(5),
+                            qh,
+                            (),
+                        ));
+                    }
+                    "zwp_linux_dmabuf_v1" => {
+                        state.dmabuf_global_announcements += 1;
+                        state.dmabuf_global_names.push(name);
+                        let target_ver = if state.bind_dmabuf_v4 {
+                            version.min(4)
+                        } else {
+                            version.min(3)
+                        };
+                        state.dmabuf = Some(
+                            registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
+                                name,
+                                target_ver,
+                                qh,
+                                (),
+                            ),
+                        );
+                    }
+                    "wp_linux_drm_syncobj_manager_v1" => {
+                        state.syncobj_manager = Some(
+                            registry.bind::<wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ),
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            wl_registry::Event::GlobalRemove { name } => {
+                state.removed_globals.push(name);
+                state.dmabuf_global_names.retain(|&n| n != name);
+            }
+            _ => {}
         }
     }
 }
@@ -1139,21 +1163,6 @@ fn syncobj_commit_validation_and_implicit_surface_helpers_behave_cleanly() {
         Ok(())
     );
 
-    // Implicit SurfaceSyncPoints helper behavior (no acquire/release points attached).
-    let mut server = InProcessServer::new(false);
-    let mut client = server.connect_client(false);
-    let comp = client
-        .data
-        .compositor
-        .as_ref()
-        .expect("wl_compositor bound");
-    let qh = client.queue.handle();
-    let surface = comp.create_surface(&qh, ());
-    let (_pool, buf, _file) = create_shm_buffer(&client);
-    surface.attach(Some(&buf), 0, 0);
-    surface.commit();
-    server.roundtrip(&mut client).expect("commit shm buffer");
-
     // Verify SurfaceSyncPoints default helper API behaves as implicit no-op cleanly.
     let empty = kylver_compositor::syncobj::SurfaceSyncPoints::default();
     assert!(!empty.is_explicit());
@@ -1169,4 +1178,369 @@ fn syncobj_commit_validation_and_implicit_surface_helpers_behave_cleanly() {
         .import_release_sync_file(create_dummy_fd("kylver-implicit-rel"))
         .expect("import release fd on implicit");
     assert!(matches!(outcome, ReleaseSyncOutcome::NoReleasePoint));
+}
+
+#[test]
+fn init_dmabuf_from_vulkan_replaces_and_removes_global_without_duplicates() {
+    let mut server = InProcessServer::new(false);
+
+    let initial_mods = [DrmFormatModifier {
+        fourcc: DRM_FORMAT_ARGB8888,
+        modifier: DRM_FORMAT_MOD_LINEAR,
+        sampleable: true,
+        renderable: true,
+    }];
+    assert!(
+        server
+            .state
+            .init_dmabuf_from_vulkan(&initial_mods, None, None)
+    );
+    assert!(server.state.has_dmabuf());
+
+    let mut observer = server.connect_client(false);
+    assert_eq!(observer.data.dmabuf_global_names.len(), 1);
+    let first_global_name = observer.data.dmabuf_global_names[0];
+
+    // Re-advertise with updated Vulkan formats (e.g. after GPU_LOST device recreation).
+    let tiled_mod = 0x0300_0000_0000_0005_u64;
+    let updated_mods = [
+        DrmFormatModifier {
+            fourcc: DRM_FORMAT_ABGR8888,
+            modifier: tiled_mod,
+            sampleable: true,
+            renderable: true,
+        },
+        DrmFormatModifier {
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            sampleable: true,
+            renderable: true,
+        },
+    ];
+    assert!(
+        server
+            .state
+            .init_dmabuf_from_vulkan(&updated_mods, None, None)
+    );
+    assert!(server.state.has_dmabuf());
+
+    // Existing client receives GlobalRemove for the old global and a fresh Global advertisement
+    // for the replacement, leaving exactly 1 active global (wayland-server may reuse freed slot
+    // numbers).
+    server
+        .roundtrip(&mut observer)
+        .expect("observer receives replacement global events");
+    // Flush observer's bind request for the replacement global before tearing it down below.
+    server
+        .roundtrip(&mut observer)
+        .expect("observer completes bind on replacement global");
+    assert!(observer.data.removed_globals.contains(&first_global_name));
+    assert_eq!(observer.data.dmabuf_global_announcements, 2);
+    assert_eq!(observer.data.dmabuf_global_names.len(), 1);
+    let second_global_name = observer.data.dmabuf_global_names[0];
+
+    // Fresh client sees at most 1 zwp_linux_dmabuf_v1 global carrying ONLY the updated formats.
+    let mut fresh_client = server.connect_client(false);
+    server
+        .roundtrip(&mut fresh_client)
+        .expect("fresh client receives updated v3 modifiers");
+    assert_eq!(fresh_client.data.dmabuf_global_names.len(), 1);
+    let received: HashSet<(u32, u64)> = fresh_client.data.v3_modifiers.iter().copied().collect();
+    let expected: HashSet<(u32, u64)> = [
+        (DRM_FORMAT_ABGR8888, tiled_mod),
+        (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(received, expected);
+
+    // Fallback to empty formats (e.g. llvmpipe after GPU_LOST) destroys the existing global.
+    assert!(!server.state.init_dmabuf_from_vulkan(&[], None, None));
+    assert!(!server.state.has_dmabuf());
+
+    server
+        .roundtrip(&mut observer)
+        .expect("observer receives removal on empty fallback");
+    assert!(observer.data.removed_globals.contains(&second_global_name));
+    assert!(observer.data.dmabuf_global_names.is_empty());
+
+    let post_fallback_client = server.connect_client(true);
+    assert!(post_fallback_client.data.dmabuf_global_names.is_empty());
+    assert!(
+        !post_fallback_client
+            .data
+            .globals
+            .contains_key("zwp_linux_dmabuf_v1")
+    );
+}
+
+#[test]
+fn bufferless_commit_after_destroy_does_not_reinsert_dead_buffer() {
+    let mut server = InProcessServer::new(false);
+    let mut client = server.connect_client(false);
+
+    let compositor = client.data.compositor.clone().expect("wl_compositor bound");
+    let wm_base = client.data.wm_base.clone().expect("xdg_wm_base bound");
+    let qh = client.queue.handle();
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surface, &qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&qh, ());
+    surface.commit();
+    server
+        .roundtrip(&mut client)
+        .expect("initial xdg configure");
+    let serial = client
+        .data
+        .last_configure_serial
+        .expect("xdg_surface configure serial");
+    xdg_surf.ack_configure(serial);
+
+    let (_pool, buf, _file) = create_shm_buffer(&client);
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    server.roundtrip(&mut client).expect("commit shm buffer");
+    assert_eq!(server.state.tracked_client_buffer_count(), 1);
+
+    // Grab the server-side WlBuffer handle before destroying it on the client.
+    let server_surface = server
+        .state
+        .windows
+        .values()
+        .next()
+        .and_then(|w| w.wl_surface())
+        .expect("managed window wl_surface");
+    let server_buffer = with_states(&server_surface, |states| {
+        let mut guard = states.cached_state.get::<SurfaceAttributes>();
+        match guard.current().buffer.as_ref() {
+            Some(BufferAssignment::NewBuffer(b)) => b.clone(),
+            other => panic!("expected committed NewBuffer, got {other:?}"),
+        }
+    });
+
+    // Destroy the buffer -> evicted cleanly, 0 tracked live buffers.
+    buf.destroy();
+    server.roundtrip(&mut client).expect("destroy wl_buffer");
+    assert_eq!(
+        server.state.take_evicted_client_buffers(),
+        vec![ClientBufferId(1)]
+    );
+    assert_eq!(server.state.tracked_client_buffer_count(), 0);
+
+    // Perform a bufferless commit (damage + commit without attach) while track_renderer_buffers ==
+    // false -> must NOT re-insert the dead buffer into buffer_ids.
+    surface.damage_buffer(0, 0, 4, 4);
+    surface.commit();
+    server
+        .roundtrip(&mut client)
+        .expect("bufferless commit after buffer destroy");
+    assert_eq!(server.state.tracked_client_buffer_count(), 0);
+    assert!(server.state.take_evicted_client_buffers().is_empty());
+
+    // Even direct client_buffer_id(&dead_buffer) calls must never insert a dead WlBuffer.
+    let _ = server.state.client_buffer_id(&server_buffer);
+    assert_eq!(server.state.tracked_client_buffer_count(), 0);
+}
+
+#[test]
+fn pending_release_sync_gates_calloop_readiness_polls_drops_safely_and_drains_queue() {
+    // 1. poll_and_signal only signals once the FD becomes readable.
+    {
+        let (read_fd, write_fd) = rustix_pipe().expect("create pipe");
+        let signals = Arc::new(AtomicUsize::new(0));
+        let signals_cb = Arc::clone(&signals);
+        let mut pending = PendingReleaseSync::with_callback(read_fd, move || {
+            signals_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        assert!(!pending.is_signaled());
+        assert!(!pending.poll_and_signal().expect("poll empty pipe"));
+        assert_eq!(signals.load(Ordering::SeqCst), 0);
+
+        let written = rustix_write(&write_fd, &[1_u8]).expect("signal pipe");
+        assert_eq!(written, 1);
+        assert!(pending.poll_and_signal().expect("poll signaled pipe"));
+        assert!(pending.is_signaled());
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+
+        // Subsequent polls and drop are idempotent (never double-signal).
+        assert!(pending.poll_and_signal().expect("re-poll already signaled"));
+        drop(pending);
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. Drop fail-safe signals an un-signaled PendingReleaseSync so clients never deadlock.
+    {
+        let (read_fd, _write_fd) = rustix_pipe().expect("create pipe");
+        let signals = Arc::new(AtomicUsize::new(0));
+        let signals_cb = Arc::clone(&signals);
+        let pending = PendingReleaseSync::with_callback(read_fd, move || {
+            signals_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(signals.load(Ordering::SeqCst), 0);
+        drop(pending);
+        assert_eq!(
+            signals.load(Ordering::SeqCst),
+            1,
+            "dropping an unsignaled PendingReleaseSync must fail-safe signal once"
+        );
+    }
+
+    // 3. calloop EventSource readiness gating: non-readable/non-error readiness does NOT signal
+    //    even with a matching token, while real EventLoop dispatch fires exactly once when the FD
+    //    becomes readable.
+    {
+        struct ProbeWrapper {
+            inner: PendingReleaseSync,
+            non_readable_checked: Arc<AtomicUsize>,
+        }
+
+        impl EventSource for ProbeWrapper {
+            type Event = ();
+            type Metadata = ();
+            type Ret = std::io::Result<()>;
+            type Error = std::io::Error;
+
+            fn process_events<C>(
+                &mut self,
+                readiness: Readiness,
+                token: Token,
+                callback: C,
+            ) -> Result<PostAction, Self::Error>
+            where
+                C: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+            {
+                if self.non_readable_checked.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut hits = 0_usize;
+                    let action = self.inner.process_events(
+                        Readiness {
+                            readable: false,
+                            writable: true,
+                            error: false,
+                        },
+                        token,
+                        |(), &mut ()| {
+                            hits += 1;
+                            Ok(())
+                        },
+                    )?;
+                    assert_eq!(action, PostAction::Continue);
+                    assert_eq!(hits, 0);
+                    assert!(!self.inner.is_signaled());
+                }
+                self.inner.process_events(readiness, token, callback)
+            }
+
+            fn register(
+                &mut self,
+                poll: &mut Poll,
+                token_factory: &mut TokenFactory,
+            ) -> smithay::reexports::calloop::Result<()> {
+                self.inner.register(poll, token_factory)
+            }
+
+            fn reregister(
+                &mut self,
+                poll: &mut Poll,
+                token_factory: &mut TokenFactory,
+            ) -> smithay::reexports::calloop::Result<()> {
+                self.inner.reregister(poll, token_factory)
+            }
+
+            fn unregister(&mut self, poll: &mut Poll) -> smithay::reexports::calloop::Result<()> {
+                self.inner.unregister(poll)
+            }
+        }
+
+        let (read_fd, write_fd) = rustix_pipe().expect("create pipe");
+        let signals = Arc::new(AtomicUsize::new(0));
+        let signals_cb = Arc::clone(&signals);
+        let non_readable_checked = Arc::new(AtomicUsize::new(0));
+        let pending = PendingReleaseSync::with_callback(read_fd, move || {
+            signals_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let mut event_loop: EventLoop<'static, usize> =
+            EventLoop::try_new().expect("create calloop EventLoop");
+        let token = event_loop
+            .handle()
+            .insert_source(
+                ProbeWrapper {
+                    inner: pending,
+                    non_readable_checked: Arc::clone(&non_readable_checked),
+                },
+                |(), &mut (), fired: &mut usize| {
+                    *fired += 1;
+                    Ok(())
+                },
+            )
+            .expect("insert ProbeWrapper into calloop");
+
+        let mut fired_count = 0_usize;
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut fired_count)
+            .expect("dispatch with empty pipe");
+        assert_eq!(fired_count, 0);
+        assert_eq!(signals.load(Ordering::SeqCst), 0);
+
+        // Write 1 byte: ProbeWrapper first feeds a matching-token non-readable/non-error Readiness
+        // (must return Continue with 0 signals), then forwards the real readable Readiness (must
+        // signal once and remove itself).
+        let written = rustix_write(&write_fd, &[1_u8]).expect("write readiness byte");
+        assert_eq!(written, 1);
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut fired_count)
+            .expect("dispatch with readable pipe");
+        assert_eq!(non_readable_checked.load(Ordering::SeqCst), 1);
+        assert_eq!(fired_count, 1);
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+
+        // Confirm the source was removed (removing an already-removed token is a clean no-op) and a
+        // subsequent dispatch does not re-fire.
+        event_loop.handle().remove(token);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut fired_count)
+            .expect("second dispatch after removal");
+        assert_eq!(fired_count, 1);
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+    }
+
+    // 4. PendingReleaseSyncQueue retires ready fences and force-signals remaining on clear.
+    {
+        let (read_a, write_a) = rustix_pipe().expect("pipe A");
+        let (read_b, _write_b) = rustix_pipe().expect("pipe B");
+        let sig_a = Arc::new(AtomicUsize::new(0));
+        let sig_b = Arc::new(AtomicUsize::new(0));
+        let sig_a_cb = Arc::clone(&sig_a);
+        let sig_b_cb = Arc::clone(&sig_b);
+
+        let mut queue = PendingReleaseSyncQueue::new();
+        assert!(queue.is_empty());
+        queue.push(PendingReleaseSync::with_callback(read_a, move || {
+            sig_a_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        queue.push(PendingReleaseSync::with_callback(read_b, move || {
+            sig_b_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.poll_completed(), 0);
+        assert_eq!(sig_a.load(Ordering::SeqCst), 0);
+        assert_eq!(sig_b.load(Ordering::SeqCst), 0);
+
+        let _ = rustix_write(&write_a, &[1_u8]).expect("signal pipe A");
+        assert_eq!(queue.poll_completed(), 1);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(sig_a.load(Ordering::SeqCst), 1);
+        assert_eq!(sig_b.load(Ordering::SeqCst), 0);
+
+        queue.signal_all_and_clear();
+        assert!(queue.is_empty());
+        assert_eq!(sig_a.load(Ordering::SeqCst), 1);
+        assert_eq!(sig_b.load(Ordering::SeqCst), 1);
+    }
 }
