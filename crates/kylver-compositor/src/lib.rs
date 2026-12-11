@@ -86,6 +86,13 @@ pub struct CompositorConfig {
     /// Optional explicit per-user `theme.toml` override path (primarily for isolated tests; when
     /// `None`, loads from `/usr/share/kylver/theme.toml` and `~/.config/kylver/theme.toml`).
     pub user_theme_path: Option<PathBuf>,
+    /// Optional explicit per-user `keybinds.toml` override path (primarily for isolated tests;
+    /// when `None`, loads from `$XDG_CONFIG_HOME/kylver/keybinds.toml` /
+    /// `~/.config/kylver/keybinds.toml`).
+    pub keybinds_path: Option<PathBuf>,
+    /// Optional explicit path for `kylver-settings`'s single-instance Unix socket (primarily for
+    /// isolated tests; when `None`, uses `$XDG_RUNTIME_DIR/kylver-settings.sock`).
+    pub settings_socket_path: Option<PathBuf>,
     /// Whether to automatically spawn the trusted out-of-process `kylver-shell` daemon on startup.
     pub spawn_shell: bool,
 }
@@ -103,6 +110,8 @@ impl Default for CompositorConfig {
             active_layout: None,
             control_socket: None,
             user_theme_path: None,
+            keybinds_path: None,
+            settings_socket_path: None,
             spawn_shell: false,
         }
     }

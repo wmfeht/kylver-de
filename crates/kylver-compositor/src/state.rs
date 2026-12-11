@@ -486,8 +486,8 @@ pub struct KylverState {
     /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before
     /// overview mode strips per-column `tab_strip` metadata.
     tab_badge_cache: HashMap<(u32, WindowId), (usize, usize)>,
-    /// Test-only override for the `kylver-settings` single-instance Unix socket path.
-    #[cfg(test)]
+    /// Optional override for the `kylver-settings` single-instance Unix socket path (primarily
+    /// for isolated tests; defaults to `$XDG_RUNTIME_DIR/kylver-settings.sock` when `None`).
     pub(crate) settings_socket_override: Option<PathBuf>,
     /// Test-only override for the `kylver-settings` binary path.
     #[cfg(test)]
@@ -542,6 +542,41 @@ impl KylverState {
         active_layout: Option<&str>,
         theme_store: ThemeStore,
     ) -> anyhow::Result<Self> {
+        Self::new_with_config_paths(
+            display_handle,
+            socket_name,
+            initial_size,
+            track_renderer_buffers,
+            layouts_dir,
+            workflows_dir,
+            active_layout,
+            theme_store,
+            None,
+            None,
+        )
+    }
+
+    /// Initializes Smithay protocol globals and the pure [`kylver_core`] model with explicit
+    /// theme, `keybinds.toml`, and `kylver-settings` socket paths.
+    ///
+    /// # Errors
+    /// Returns an error if adding the XKB keyboard to the primary seat fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compositor startup wires explicit backend paths and theme store"
+    )]
+    pub fn new_with_config_paths(
+        display_handle: DisplayHandle,
+        socket_name: String,
+        initial_size: Size,
+        track_renderer_buffers: bool,
+        layouts_dir: Option<&Path>,
+        workflows_dir: Option<&Path>,
+        active_layout: Option<&str>,
+        theme_store: ThemeStore,
+        keybinds_path: Option<PathBuf>,
+        settings_socket_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         let initial_theme = theme_store.snapshot();
 
         let mut theme_files = Vec::new();
@@ -569,7 +604,7 @@ impl KylverState {
         let layout_roots = LayoutPluginRegistry::default_roots(layouts_dir);
         let layout_registry = LayoutPluginRegistry::discover(layout_roots, active_layout);
 
-        let keybinds_path = KeybindOverrides::default_path();
+        let keybinds_path = keybinds_path.or_else(KeybindOverrides::default_path);
         let workflow_roots = WorkflowRegistry::default_roots(workflows_dir);
         let workflow_registry =
             WorkflowRegistry::discover_with_keybinds_path(workflow_roots, keybinds_path.clone());
@@ -781,8 +816,7 @@ impl KylverState {
             overview_pan_drag: false,
             active_swipe: None,
             tab_badge_cache: HashMap::new(),
-            #[cfg(test)]
-            settings_socket_override: None,
+            settings_socket_override: settings_socket_path,
             #[cfg(test)]
             settings_bin_override: None,
             #[cfg(test)]
@@ -1512,13 +1546,10 @@ impl KylverState {
 
         if let Some(window_id) = self.find_window_by_app_id(SETTINGS_APP_ID) {
             self.focus_window(window_id);
-            #[cfg(test)]
             let socket_path = self
                 .settings_socket_override
                 .clone()
                 .unwrap_or_else(settings_socket_path);
-            #[cfg(not(test))]
-            let socket_path = settings_socket_path();
             send_settings_focus_async(socket_path, normalized_page);
             return SettingsLaunchOutcome::Focused { window_id };
         }

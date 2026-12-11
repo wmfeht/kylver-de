@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kylver_kit::ShellFonts;
 use kylver_luau::{
-    BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, KeybindCategory, KeybindOverrides,
-    SettingFieldSchema, default_keybinds_path, detect_conflicts, format_key_chord, validate_chord,
+    BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, EnumOption, KeybindCategory, KeybindOverrides,
+    SettingFieldKind, SettingFieldSchema, default_keybinds_path, detect_conflicts,
+    format_key_chord, validate_chord,
 };
 use kylver_protocol::ipc::{
     BarAction, CompositorSnapshot, ControlRequest, ControlResponse, DecorationCommand,
@@ -1008,16 +1009,18 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn set_bar_visible(&self, visible: bool) -> Result<(), String> {
-        if let Ok(mut guard) = self.cached_bar_hidden.lock() {
-            *guard = !visible;
-        }
         let action = if visible {
             BarAction::Show
         } else {
             BarAction::Hide
         };
         match self.send_ipc(&ControlRequest::Bar { action })? {
-            ControlResponse::Ok { .. } => Ok(()),
+            ControlResponse::Ok { .. } => {
+                if let Ok(mut guard) = self.cached_bar_hidden.lock() {
+                    *guard = !visible;
+                }
+                Ok(())
+            }
             ControlResponse::Err { message } => Err(message),
         }
     }
@@ -1159,20 +1162,17 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn reload_workflows(&self) -> Result<(), String> {
-        // NOTE: `ControlRequest::WorkflowReload` lands in Wave 2/3 alongside T4.
-        // `keybinds.toml` is file-watched live by `kylver-compositor`, so saves trigger an
-        // automatic `WorkflowEngine` reload even without an explicit IPC verb.
-        Ok(())
+        match self.send_ipc(&ControlRequest::WorkflowReload)? {
+            ControlResponse::Ok { .. } => Ok(()),
+            ControlResponse::Err { message } => Err(message),
+        }
     }
 
     fn list_extensions(&self) -> Vec<ExtensionSettingsDescriptor> {
-        if let Ok(Some(data)) = self.dispatch_shell_settings("list-extensions", Vec::new()) {
-            let candidate = data.get("extensions").cloned().unwrap_or(data);
-            if let Ok(parsed) =
-                serde_json::from_value::<Vec<ExtensionSettingsDescriptor>>(candidate)
-            {
-                return parsed;
-            }
+        if let Ok(Some(data)) = self.dispatch_shell_settings("list-extensions", Vec::new())
+            && let Some(parsed) = parse_shell_extensions_payload(&data, &self.config_root())
+        {
+            return parsed;
         }
         // Fallback: synthesize lightweight descriptors from shell.toml so the Bar zone builder
         // stays useful even if `kylver-shell` IPC is offline.
@@ -1260,10 +1260,10 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn set_stay_awake(&self, enabled: bool) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("set-stay-awake", vec![enabled.to_string()])?;
         if let Ok(mut guard) = self.cached_stay_awake.lock() {
             *guard = enabled;
         }
-        let _ = self.dispatch_shell_settings("set-stay-awake", vec![enabled.to_string()])?;
         Ok(())
     }
 
@@ -1444,6 +1444,7 @@ impl KylverSettingsHost for LiveSettingsHost {
         let _ = self.send_ipc(&ControlRequest::Decoration {
             command: DecorationCommand::Reload,
         });
+        let _ = self.send_ipc(&ControlRequest::WorkflowReload);
         let _ = self.send_ipc(&ControlRequest::ShellReload);
         Ok(())
     }
@@ -1505,6 +1506,120 @@ fn format_pin_label(id: &str) -> String {
     format_theme_display_name(tail)
 }
 
+/// Wire payload emitted by `kylver-shell-core`'s `"settings"` `"list-extensions"` command.
+#[derive(Debug, Deserialize)]
+struct ShellExtensionWire {
+    id: String,
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    is_bar_widget: bool,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    error_message: Option<String>,
+    #[serde(default)]
+    error_traceback: Option<String>,
+    #[serde(default)]
+    health: Option<ExtensionHealth>,
+    #[serde(default, alias = "settings_schema")]
+    schema: Vec<SettingFieldSchema>,
+    #[serde(default)]
+    values: Value,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    dir_path: Option<PathBuf>,
+    #[serde(default)]
+    bundled_dir: Option<PathBuf>,
+    #[serde(default)]
+    user_dir: Option<PathBuf>,
+    #[serde(default = "default_ext_entry")]
+    entry_file: String,
+}
+
+/// Parses the JSON payload returned by `kylver-shell-core`'s `"settings"` `"list-extensions"`
+/// command into typed [`ExtensionSettingsDescriptor`] entries.
+#[must_use]
+pub fn parse_shell_extensions_payload(
+    data: &Value,
+    config_root: &Path,
+) -> Option<Vec<ExtensionSettingsDescriptor>> {
+    let array = data
+        .as_array()
+        .or_else(|| data.get("extensions").and_then(Value::as_array))?;
+    let mut out = Vec::with_capacity(array.len());
+    for item in array {
+        let wire: ShellExtensionWire = serde_json::from_value(item.clone()).ok()?;
+        let health = if let Some(explicit) = wire.health {
+            explicit
+        } else {
+            match wire.status.as_deref() {
+                Some("error") => {
+                    let msg = match (wire.error_message, wire.error_traceback) {
+                        (Some(m), Some(tb)) if !tb.trim().is_empty() => format!("{m}\n\n{tb}"),
+                        (Some(m), _) => m,
+                        (None, Some(tb)) if !tb.trim().is_empty() => tb,
+                        _ => "Extension failed to load".to_owned(),
+                    };
+                    ExtensionHealth::Error(msg)
+                }
+                Some("disabled") => ExtensionHealth::Disabled,
+                Some("active") => ExtensionHealth::Active,
+                _ if !wire.enabled => ExtensionHealth::Disabled,
+                _ => ExtensionHealth::Active,
+            }
+        };
+
+        let (bundled_dir, user_dir) = match wire.source.as_deref() {
+            Some("user") => (
+                wire.bundled_dir,
+                wire.user_dir
+                    .or(wire.dir_path)
+                    .or_else(|| Some(config_root.join("extensions").join(&wire.id))),
+            ),
+            Some("bundled") => (
+                wire.bundled_dir.or(wire.dir_path),
+                wire.user_dir
+                    .or_else(|| Some(config_root.join("extensions").join(&wire.id))),
+            ),
+            _ => (
+                wire.bundled_dir,
+                wire.user_dir
+                    .or(wire.dir_path)
+                    .or_else(|| Some(config_root.join("extensions").join(&wire.id))),
+            ),
+        };
+
+        let values = if wire.values.is_object() {
+            wire.values
+        } else {
+            Value::Object(serde_json::Map::new())
+        };
+
+        out.push(ExtensionSettingsDescriptor {
+            id: wire.id,
+            name: wire.name,
+            version: wire.version,
+            description: wire.description,
+            enabled: wire.enabled,
+            is_bar_widget: wire.is_bar_widget,
+            health,
+            settings_schema: wire.schema,
+            values,
+            bundled_dir,
+            user_dir,
+            entry_file: wire.entry_file,
+        });
+    }
+    Some(out)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // InMemorySettingsHost (Deterministic Headless Test Host)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1525,6 +1640,11 @@ struct InMemoryInner {
     test_notifications_sent: u32,
     wallpaper_picker_opened: u32,
     launcher_reloads: u32,
+    workflow_reloads: u32,
+    decoration_reloads: u32,
+    reload_all_calls: u32,
+    extension_reloads: Vec<String>,
+    reset_defaults_calls: Vec<Option<String>>,
     editor_opens: Vec<EditorTarget>,
 }
 
@@ -1582,9 +1702,144 @@ impl InMemorySettingsHost {
         shell_config.bar.layout = Some(default_bar_layout());
         shell_config.notifications.muted_apps = vec!["Discord".to_owned(), "Slack".to_owned()];
 
+        let mut clock_ext = make_fixture_ext("kylver.clock", "Clock", true, true);
+        clock_ext.settings_schema = vec![
+            SettingFieldSchema {
+                key: "show_seconds".to_owned(),
+                label: "Show seconds".to_owned(),
+                description: Some("Display seconds in the bar clock.".to_owned()),
+                section: None,
+                kind: SettingFieldKind::Bool,
+            },
+            SettingFieldSchema {
+                key: "refresh_interval".to_owned(),
+                label: "Refresh interval".to_owned(),
+                description: Some("Polling interval in seconds.".to_owned()),
+                section: None,
+                kind: SettingFieldKind::Int {
+                    min: Some(1),
+                    max: Some(60),
+                    step: Some(1),
+                    unit: Some("s".to_owned()),
+                },
+            },
+            SettingFieldSchema {
+                key: "scale".to_owned(),
+                label: "Clock scale".to_owned(),
+                description: Some("Relative text scale multiplier.".to_owned()),
+                section: None,
+                kind: SettingFieldKind::Float {
+                    min: Some(0.5),
+                    max: Some(2.0),
+                    step: Some(0.1),
+                    unit: Some("x".to_owned()),
+                },
+            },
+            SettingFieldSchema {
+                key: "format".to_owned(),
+                label: "Time format".to_owned(),
+                description: Some("Choose 12-hour or 24-hour clock format.".to_owned()),
+                section: None,
+                kind: SettingFieldKind::Enum {
+                    options: vec![
+                        EnumOption {
+                            value: "24h".to_owned(),
+                            label: "24-hour".to_owned(),
+                            description: None,
+                        },
+                        EnumOption {
+                            value: "12h".to_owned(),
+                            label: "12-hour".to_owned(),
+                            description: None,
+                        },
+                    ],
+                },
+            },
+            SettingFieldSchema {
+                key: "timezone".to_owned(),
+                label: "Timezone".to_owned(),
+                description: Some("Select primary display timezone.".to_owned()),
+                section: None,
+                kind: SettingFieldKind::Enum {
+                    options: vec![
+                        EnumOption {
+                            value: "local".to_owned(),
+                            label: "System Local".to_owned(),
+                            description: None,
+                        },
+                        EnumOption {
+                            value: "UTC".to_owned(),
+                            label: "UTC".to_owned(),
+                            description: None,
+                        },
+                        EnumOption {
+                            value: "America/New_York".to_owned(),
+                            label: "New York".to_owned(),
+                            description: None,
+                        },
+                        EnumOption {
+                            value: "Asia/Tokyo".to_owned(),
+                            label: "Tokyo".to_owned(),
+                            description: None,
+                        },
+                    ],
+                },
+            },
+            SettingFieldSchema {
+                key: "custom_prefix".to_owned(),
+                label: "Custom prefix".to_owned(),
+                description: Some("Optional prefix rendered before the clock.".to_owned()),
+                section: None,
+                kind: SettingFieldKind::String {
+                    placeholder: Some("e.g. UTC".to_owned()),
+                    secret: false,
+                },
+            },
+            SettingFieldSchema {
+                key: "world_clocks".to_owned(),
+                label: "World clocks".to_owned(),
+                description: Some("Additional timezones shown in the calendar popup.".to_owned()),
+                section: None,
+                kind: SettingFieldKind::StringList,
+            },
+            SettingFieldSchema {
+                key: "custom_rules".to_owned(),
+                label: "Custom formatting rules".to_owned(),
+                description: Some("Structured formatting rules edited in Luau.".to_owned()),
+                section: None,
+                kind: SettingFieldKind::ObjectList {
+                    item_fields: vec![SettingFieldSchema {
+                        key: "pattern".to_owned(),
+                        label: "Pattern".to_owned(),
+                        description: None,
+                        section: None,
+                        kind: SettingFieldKind::String {
+                            placeholder: None,
+                            secret: false,
+                        },
+                    }],
+                },
+            },
+        ];
+        clock_ext.values = serde_json::json!({
+            "show_seconds": false,
+            "refresh_interval": 1,
+            "scale": 1.0,
+            "format": "24h",
+            "timezone": "local",
+            "custom_prefix": "",
+            "world_clocks": ["UTC", "Tokyo"],
+            "custom_rules": [{ "pattern": "%H:%M" }],
+        });
+
+        let mut broken_ext = make_fixture_ext("kylver.broken", "Broken Script", true, false);
+        broken_ext.health = ExtensionHealth::Error(
+            "runtime error: attempt to index nil with 'render'\nstack traceback:\n  init.luau:42: in function 'render'".to_owned(),
+        );
+
         let extensions = vec![
             make_fixture_ext("kylver.workspaces", "Workspaces", true, true),
-            make_fixture_ext("kylver.clock", "Clock", true, true),
+            clock_ext,
             make_fixture_ext("kylver.tray", "System Tray", true, true),
             make_fixture_ext("kylver.audio", "Audio", true, true),
             make_fixture_ext("kylver.network", "Network", true, true),
@@ -1592,6 +1847,7 @@ impl InMemorySettingsHost {
             make_fixture_ext("kylver.power", "Power", true, true),
             make_fixture_ext("kylver.perf", "Performance", true, true),
             make_fixture_ext("kylver.osd", "On-Screen Display", true, false),
+            broken_ext,
         ];
 
         let pinned_items = vec![
@@ -1659,6 +1915,11 @@ impl InMemorySettingsHost {
                 test_notifications_sent: 0,
                 wallpaper_picker_opened: 0,
                 launcher_reloads: 0,
+                workflow_reloads: 0,
+                decoration_reloads: 0,
+                reload_all_calls: 0,
+                extension_reloads: Vec::new(),
+                reset_defaults_calls: Vec::new(),
                 editor_opens: Vec::new(),
             }),
         }
@@ -1689,6 +1950,53 @@ impl InMemorySettingsHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .launcher_reloads
+    }
+
+    /// Returns how many times `reload_workflows` was called in tests.
+    #[must_use]
+    pub fn workflow_reloads(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .workflow_reloads
+    }
+
+    /// Returns how many times `reload_decorations` was called in tests.
+    #[must_use]
+    pub fn decoration_reloads(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .decoration_reloads
+    }
+
+    /// Returns how many times `reload_all` was called in tests.
+    #[must_use]
+    pub fn reload_all_calls(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reload_all_calls
+    }
+
+    /// Returns extension IDs passed to `reload_extension` in tests.
+    #[must_use]
+    pub fn reloaded_extensions(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extension_reloads
+            .clone()
+    }
+
+    /// Returns reset scopes passed to `reset_defaults` in tests.
+    #[must_use]
+    pub fn reset_defaults_calls(&self) -> Vec<Option<String>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset_defaults_calls
+            .clone()
     }
 
     /// Returns recorded [`EditorTarget`]s opened via `open_in_editor`.
@@ -1890,6 +2198,11 @@ impl KylverSettingsHost for InMemorySettingsHost {
     }
 
     fn reload_decorations(&self) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.decoration_reloads = g.decoration_reloads.saturating_add(1);
         Ok(())
     }
 
@@ -1960,6 +2273,11 @@ impl KylverSettingsHost for InMemorySettingsHost {
     }
 
     fn reload_workflows(&self) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.workflow_reloads = g.workflow_reloads.saturating_add(1);
         Ok(())
     }
 
@@ -1988,7 +2306,12 @@ impl KylverSettingsHost for InMemorySettingsHost {
         Ok(())
     }
 
-    fn reload_extension(&self, _id: &str) -> Result<(), String> {
+    fn reload_extension(&self, id: &str) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.extension_reloads.push(id.to_owned());
         Ok(())
     }
 
@@ -2054,18 +2377,55 @@ impl KylverSettingsHost for InMemorySettingsHost {
                 name: "Keybinds Workflow".to_owned(),
                 kind: "workflow".to_owned(),
                 is_user_override: false,
-                target: EditorTarget::File(PathBuf::from(
-                    "/virtual/config/kylver/workflows/keybinds/keybinds.luau",
-                )),
+                target: EditorTarget::BundledPlugin {
+                    bundled_dir: PathBuf::from("/usr/share/kylver/workflows/keybinds"),
+                    user_dir: PathBuf::from("/virtual/config/kylver/workflows/keybinds"),
+                    entry_file: "keybinds.luau".to_owned(),
+                },
             },
             LuauConfigEntry {
                 id: "kylver.master".to_owned(),
                 name: "Master".to_owned(),
                 kind: "layout".to_owned(),
                 is_user_override: false,
-                target: EditorTarget::File(PathBuf::from(
-                    "/virtual/config/kylver/layouts/master/layout.luau",
-                )),
+                target: EditorTarget::BundledPlugin {
+                    bundled_dir: PathBuf::from("/usr/share/kylver/layouts/master"),
+                    user_dir: PathBuf::from("/virtual/config/kylver/layouts/master"),
+                    entry_file: "layout.luau".to_owned(),
+                },
+            },
+            LuauConfigEntry {
+                id: "kylver.dwindle".to_owned(),
+                name: "Dwindle".to_owned(),
+                kind: "layout".to_owned(),
+                is_user_override: false,
+                target: EditorTarget::BundledPlugin {
+                    bundled_dir: PathBuf::from("/usr/share/kylver/layouts/dwindle"),
+                    user_dir: PathBuf::from("/virtual/config/kylver/layouts/dwindle"),
+                    entry_file: "layout.luau".to_owned(),
+                },
+            },
+            LuauConfigEntry {
+                id: "kylver.scroll".to_owned(),
+                name: "Scroll".to_owned(),
+                kind: "layout".to_owned(),
+                is_user_override: false,
+                target: EditorTarget::BundledPlugin {
+                    bundled_dir: PathBuf::from("/usr/share/kylver/layouts/scroll"),
+                    user_dir: PathBuf::from("/virtual/config/kylver/layouts/scroll"),
+                    entry_file: "layout.luau".to_owned(),
+                },
+            },
+            LuauConfigEntry {
+                id: "kylver.floating".to_owned(),
+                name: "Floating".to_owned(),
+                kind: "layout".to_owned(),
+                is_user_override: false,
+                target: EditorTarget::BundledPlugin {
+                    bundled_dir: PathBuf::from("/usr/share/kylver/layouts/floating"),
+                    user_dir: PathBuf::from("/virtual/config/kylver/layouts/floating"),
+                    entry_file: "layout.luau".to_owned(),
+                },
             },
         ]
     }
@@ -2151,10 +2511,22 @@ impl KylverSettingsHost for InMemorySettingsHost {
     }
 
     fn reload_all(&self) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.reload_all_calls = g.reload_all_calls.saturating_add(1);
         Ok(())
     }
 
     fn reset_defaults(&self, scope: Option<&str>) -> Result<(), String> {
+        {
+            let mut g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.reset_defaults_calls.push(scope.map(str::to_owned));
+        }
         match scope {
             Some("appearance") => self.reset_theme_overrides(),
             Some("bar") => {
@@ -2284,5 +2656,106 @@ mod tests {
         let err = copy_theme_file_on_edit(&bad_file, &user_themes)
             .expect_err("non-.toml paths must be rejected");
         assert!(err.contains(".toml"));
+    }
+
+    #[test]
+    fn parse_shell_extensions_payload_matches_shell_core_wire_contract() {
+        let wire = serde_json::json!([
+            {
+                "id": "kylver.clock",
+                "name": "Clock",
+                "version": "1.2.0",
+                "description": "Bar clock widget",
+                "is_bar_widget": true,
+                "source": "bundled",
+                "dir_path": "/usr/share/kylver/extensions/kylver.clock",
+                "entry_file": "init.luau",
+                "enabled": true,
+                "status": "active",
+                "error_message": null,
+                "error_traceback": null,
+                "schema": [
+                    {
+                        "key": "format",
+                        "label": "Format",
+                        "type": "string",
+                        "placeholder": "%H:%M"
+                    }
+                ],
+                "values": {
+                    "format": "%H:%M"
+                }
+            },
+            {
+                "id": "user.broken",
+                "name": "Broken",
+                "version": "0.1.0",
+                "description": "Fails on load",
+                "is_bar_widget": false,
+                "source": "user",
+                "dir_path": "/home/test/.config/kylver/extensions/user.broken",
+                "entry_file": "main.luau",
+                "enabled": true,
+                "status": "error",
+                "error_message": "syntax error",
+                "error_traceback": "main.luau:3: expected '='",
+                "schema": [],
+                "values": {}
+            },
+            {
+                "id": "kylver.perf",
+                "name": "Perf",
+                "version": "0.1.0",
+                "description": "Performance overlay",
+                "is_bar_widget": true,
+                "source": "bundled",
+                "dir_path": "/usr/share/kylver/extensions/kylver.perf",
+                "entry_file": "init.luau",
+                "enabled": false,
+                "status": "disabled",
+                "error_message": null,
+                "error_traceback": null,
+                "schema": [],
+                "values": {}
+            }
+        ]);
+
+        let parsed = parse_shell_extensions_payload(&wire, Path::new("/home/test/.config/kylver"))
+            .expect("must parse shell-core list-extensions payload");
+        assert_eq!(parsed.len(), 3);
+
+        assert_eq!(parsed[0].id, "kylver.clock");
+        assert_eq!(parsed[0].health, ExtensionHealth::Active);
+        assert_eq!(parsed[0].settings_schema.len(), 1);
+        assert_eq!(parsed[0].settings_schema[0].key, "format");
+        assert_eq!(parsed[0].values["format"], "%H:%M");
+        assert_eq!(
+            parsed[0].bundled_dir.as_deref(),
+            Some(Path::new("/usr/share/kylver/extensions/kylver.clock"))
+        );
+        assert_eq!(
+            parsed[0].user_dir.as_deref(),
+            Some(Path::new(
+                "/home/test/.config/kylver/extensions/kylver.clock"
+            ))
+        );
+
+        assert_eq!(parsed[1].id, "user.broken");
+        assert_eq!(
+            parsed[1].health,
+            ExtensionHealth::Error("syntax error\n\nmain.luau:3: expected '='".to_owned())
+        );
+        assert!(parsed[1].bundled_dir.is_none());
+        assert_eq!(
+            parsed[1].user_dir.as_deref(),
+            Some(Path::new(
+                "/home/test/.config/kylver/extensions/user.broken"
+            ))
+        );
+        assert_eq!(parsed[1].entry_file, "main.luau");
+
+        assert_eq!(parsed[2].id, "kylver.perf");
+        assert!(!parsed[2].enabled);
+        assert_eq!(parsed[2].health, ExtensionHealth::Disabled);
     }
 }

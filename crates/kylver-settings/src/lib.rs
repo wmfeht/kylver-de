@@ -30,16 +30,21 @@ pub use host::{
     InMemorySettingsHost, KeybindEntry, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry,
     NotificationsRuntimeStatus, PinnedItemSummary, SettingsDiagnostics, ThemeCatalogEntry,
     copy_theme_file_on_edit, default_bar_layout, format_theme_display_name,
-    resolve_keybind_entries,
+    parse_shell_extensions_payload, resolve_keybind_entries,
 };
 pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
     try_focus_existing_at,
 };
-pub use state::{NAV_ENTRIES, NavEntry, SettingsPage, SettingsState, ThemeFilter};
+pub use state::{
+    NAV_ENTRIES, NavEntry, SettingsPage, SettingsState, ThemeFilter, key_event_to_chord,
+};
 pub use view::view;
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};
-pub use wayland_app::{MISSING_COMPOSITOR_ERROR, run_wayland_settings};
+pub use wayland_app::{
+    MISSING_COMPOSITOR_ERROR, dispatch_pointer_button, reconcile_post_frame_recording,
+    run_wayland_settings,
+};
 
 /// Launches the standalone GPU-free Kylver Settings window, optionally targeting `initial_page`.
 ///

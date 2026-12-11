@@ -247,7 +247,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
         None => kylver_tokens::ThemeStore::load_default(),
     };
-    let mut state = KylverState::new_with_theme_store(
+    let mut state = KylverState::new_with_config_paths(
         display.handle(),
         socket_name.clone(),
         logical_size,
@@ -256,6 +256,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.workflows_dir.as_deref(),
         config.active_layout.as_deref(),
         theme_store,
+        config.keybinds_path.clone(),
+        config.settings_socket_path.clone(),
     )?;
     let available_mode_summaries: Vec<OutputModeSummary> = selected
         .available_modes

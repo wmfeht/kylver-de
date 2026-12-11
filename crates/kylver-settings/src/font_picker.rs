@@ -144,6 +144,12 @@ impl FontPickerState {
         self.open
     }
 
+    /// Returns `true` when the font picker's inline search input holds keyboard focus.
+    #[must_use]
+    pub const fn query_focused(&self) -> bool {
+        self.query.focused
+    }
+
     /// Closes the popover without returning keyboard focus.
     pub fn close(&mut self) {
         self.open = false;

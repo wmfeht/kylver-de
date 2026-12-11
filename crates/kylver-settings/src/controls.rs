@@ -51,13 +51,29 @@ pub struct Range {
 
 impl Range {
     /// Creates a new bounded numeric range `[min, max]` with increment `step`.
+    ///
+    /// Defensively sanitizes non-finite bounds, enforces `min <= max`, and ensures `step` is a
+    /// positive finite increment so downstream clamping can never panic.
     #[must_use]
     pub fn new(min: f64, max: f64, step: f64) -> Self {
+        let lo = if min.is_finite() { min } else { 0.0 };
+        let hi = if max.is_finite() { max } else { lo };
+        let (min, max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let step = if step.is_finite() && step > 0.0 {
+            step
+        } else {
+            1.0
+        };
+        let page = if (step * 10.0).is_finite() {
+            step * 10.0
+        } else {
+            step
+        };
         Self {
             min,
             max,
             step,
-            page: step * 10.0,
+            page,
             decimals: decimals_of(step),
         }
     }
@@ -65,7 +81,9 @@ impl Range {
     /// Configures the PageUp / PageDown step size.
     #[must_use]
     pub fn page(mut self, page: f64) -> Self {
-        self.page = page.max(self.step);
+        if page.is_finite() && page > 0.0 {
+            self.page = page.max(self.step);
+        }
         self
     }
 
@@ -1982,12 +2000,15 @@ pub fn keybind_capture_button(
             c.hover
         })
         .press(c.pressed)
-        .press_on_return()
         .on_press_tx(on_press)
         .child(text(display).font(mono_font(look)).color(ink).a11y_hidden());
 
     if recording {
-        keycap = keycap.outline(2.0, -2.0, look.border_accent);
+        keycap = keycap
+            .outline(2.0, -2.0, look.border_accent)
+            .on_key(|s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx));
+    } else {
+        keycap = keycap.press_on_return();
     }
 
     if let Some(conflict) = conflict_label {
@@ -1999,6 +2020,192 @@ pub fn keybind_capture_button(
     } else {
         keycap
     }
+}
+
+/// Compact Strata danger-toned action button (used for destructive confirmation actions such as
+/// `"Confirm Reset"`).
+#[must_use]
+pub fn danger_action_button(
+    look: &KylverLook,
+    key: String,
+    label: impl Into<String>,
+    icon: Option<IconName>,
+    disabled: bool,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let label_str = label.into();
+    let (fill, border, ink, hover) = if disabled {
+        (
+            c.surface_disabled,
+            c.border_disabled,
+            c.text_muted,
+            c.surface_disabled,
+        )
+    } else {
+        (
+            c.danger.bg,
+            c.danger.border,
+            c.danger.fg,
+            kit.alpha(c.danger.border, 0.35),
+        )
+    };
+
+    let mut btn = row()
+        .key(key)
+        .role("button")
+        .label(label_str.clone())
+        .min_h(30.0)
+        .px(11.0)
+        .py(5.0)
+        .gap(6.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(fill)
+        .border(1.0, border)
+        .focusable(!disabled)
+        .disabled(disabled)
+        .focus_ring(2.0, -2.0, c.border_focus);
+
+    if let Some(icon_name) = icon {
+        btn = btn.child(look.icon_el(icon_name, 14.0, ink));
+    }
+    btn = btn.child(
+        text(label_str)
+            .font(small_medium_font(look))
+            .color(ink)
+            .a11y_hidden(),
+    );
+
+    if disabled {
+        btn.layer_opacity(DISABLED_OPACITY)
+    } else {
+        btn.cursor(Cursor::Pointer)
+            .hover(hover)
+            .press(c.pressed)
+            .press_on_return()
+            .on_press_tx(on_press)
+    }
+}
+
+/// Middle-truncates a long path or string to at most `max_chars` characters using an ellipsis.
+#[must_use]
+pub fn middle_truncate(raw: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return raw.to_owned();
+    }
+    let keep = max_chars - 1;
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out = String::with_capacity(raw.len());
+    for &ch in &chars[..head] {
+        out.push(ch);
+    }
+    out.push('\u{2026}');
+    for &ch in &chars[chars.len() - tail..] {
+        out.push(ch);
+    }
+    out
+}
+
+/// Dynamic single-line text input backed by `SettingsState::text_edits` that commits only on
+/// `Enter` or when the companion `"Apply"` button is pressed (avoiding per-keystroke disk/IPC
+/// writes).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stateless text input builder mirrors keyed_text_field"
+)]
+pub fn keyed_apply_text_field(
+    state: &SettingsState,
+    look: &KylverLook,
+    field_key: String,
+    label: String,
+    placeholder: String,
+    current_value: &str,
+    width: f32,
+    on_commit: impl Fn(&mut SettingsState, String, &mut Tx) + 'static,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let fallback = TextEdit::new(current_value);
+    let edit = state.text_edits.get(&field_key).unwrap_or(&fallback);
+    let focused = edit.focused;
+
+    let key_edit = field_key.clone();
+    let key_submit = field_key.clone();
+    let key_apply = field_key.clone();
+    let initial_for_edit = current_value.to_owned();
+    let initial_for_apply = current_value.to_owned();
+    let on_commit = Rc::new(on_commit);
+    let on_commit_enter = Rc::clone(&on_commit);
+    let on_commit_apply = Rc::clone(&on_commit);
+
+    let input = text_input(edit, compact_font(look))
+        .single_line()
+        .key(format!("settings-text-{field_key}"))
+        .label(label)
+        .placeholder(placeholder, c.text_weak)
+        .color(c.text_base)
+        .caret(c.text_accent, kit.selection())
+        .spellcheck(false)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .on_edit(move |s: &mut SettingsState| {
+            s.text_edits
+                .entry(key_edit.clone())
+                .or_insert_with(|| TextEdit::new(&initial_for_edit))
+        })
+        .on_input_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Enter {
+                let val = s
+                    .text_edits
+                    .get(&key_submit)
+                    .map(|ed| ed.text.clone())
+                    .unwrap_or_default();
+                on_commit_enter(s, val, tx);
+                return true;
+            }
+            false
+        });
+
+    let box_el = row()
+        .w(width)
+        .h(32.0)
+        .px(10.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(look.fill.muted)
+        .border(
+            1.0,
+            if focused {
+                c.border_focus
+            } else {
+                control_border(look)
+            },
+        )
+        .child(input);
+
+    let apply_btn = action_button(
+        look,
+        format!("settings-text-{field_key}-apply"),
+        "Apply",
+        None,
+        false,
+        false,
+        move |s, tx| {
+            let val = s
+                .text_edits
+                .get(&key_apply)
+                .map_or_else(|| initial_for_apply.clone(), |ed| ed.text.clone());
+            on_commit_apply(s, val, tx);
+        },
+    );
+
+    row().gap(8.0).items_center().child(box_el).child(apply_btn)
 }
 
 /// Dynamic single-line text input backed by `SettingsState::text_edits` for schema-driven string
@@ -2071,6 +2278,73 @@ pub fn keyed_text_field(
                     let val = ed.text.clone();
                     on_commit_enter(s, val, tx);
                 }
+                return true;
+            }
+            false
+        });
+
+    row()
+        .w(width)
+        .h(32.0)
+        .px(10.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(look.fill.muted)
+        .border(
+            1.0,
+            if focused {
+                c.border_focus
+            } else {
+                control_border(look)
+            },
+        )
+        .child(input)
+}
+
+/// Transient draft text input backed by `SettingsState::draft_edits` that also invokes
+/// `on_submit` when the user presses `Enter`.
+#[must_use]
+pub fn keyed_draft_text_field_submit(
+    state: &SettingsState,
+    look: &KylverLook,
+    draft_key: String,
+    label: String,
+    placeholder: String,
+    width: f32,
+    on_submit: impl Fn(&mut SettingsState, String, &mut Tx) + 'static,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let fallback = TextEdit::new("");
+    let edit = state.draft_edits.get(&draft_key).unwrap_or(&fallback);
+    let focused = edit.focused;
+
+    let key_edit = draft_key.clone();
+    let key_submit = draft_key.clone();
+    let input = text_input(edit, compact_font(look))
+        .single_line()
+        .key(format!("settings-text-{draft_key}"))
+        .label(label)
+        .placeholder(placeholder, c.text_weak)
+        .color(c.text_base)
+        .caret(c.text_accent, kit.selection())
+        .spellcheck(false)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .on_edit(move |s: &mut SettingsState| {
+            s.draft_edits
+                .entry(key_edit.clone())
+                .or_insert_with(|| TextEdit::new(""))
+        })
+        .on_input_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Enter {
+                let text_val = s
+                    .draft_edits
+                    .get(&key_submit)
+                    .map(|ed| ed.text.clone())
+                    .unwrap_or_default();
+                on_submit(s, text_val, tx);
                 return true;
             }
             false
@@ -2412,5 +2686,24 @@ mod tests {
         assert_eq!(field.commit_text(), None);
         assert!(!field.invalid);
         assert_eq!(field.value(), 0.0);
+    }
+
+    #[test]
+    fn range_sanitizes_pathological_bounds_without_panicking() {
+        let inverted = Range::new(100.0, 10.0, 0.0);
+        assert_eq!(inverted.min(), 10.0);
+        assert_eq!(inverted.max(), 100.0);
+        assert_eq!(inverted.step(), 1.0);
+        assert_eq!(inverted.clamp(50.0), 50.0);
+        assert_eq!(inverted.clamp(0.0), 10.0);
+
+        let non_finite = Range::new(f64::NAN, f64::INFINITY, -5.0).page(f64::NAN);
+        assert!(non_finite.min().is_finite());
+        assert!(non_finite.max().is_finite());
+        assert!(non_finite.min() <= non_finite.max());
+        assert!(non_finite.step() > 0.0);
+        assert_eq!(non_finite.clamp(f64::NAN), non_finite.min());
+        assert_eq!(non_finite.snap_to_grid(f64::NEG_INFINITY), non_finite.min());
+        assert_eq!(non_finite.stepped(0.0, 1), non_finite.min());
     }
 }
