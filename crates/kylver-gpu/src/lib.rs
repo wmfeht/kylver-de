@@ -64,7 +64,10 @@ pub use format_table::{
     vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
 pub use gradient_ring::GradientRingDraw;
-pub use panel_host::{MemfdPanelHost, MemfdPanelSurface, PanelId, PanelTargetMode};
+pub use panel_host::{
+    DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, MemfdPanelSurface, PanelHostMemoryStats, PanelId,
+    PanelTargetMode,
+};
 pub use scanout_target::{
     ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot, ScanoutSwapchain,
     copy_packed_pixels_to_strided, encode_scanout_acquire, encode_scanout_release,
