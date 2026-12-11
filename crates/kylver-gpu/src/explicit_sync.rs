@@ -93,6 +93,30 @@ pub struct SyncPoolStats {
     pub max_pool_size: usize,
 }
 
+/// Classification of the raw file descriptor returned by `vkGetSemaphoreFdKHR` or
+/// `vkGetFenceFdKHR` with `VK_EXTERNAL_*_HANDLE_TYPE_SYNC_FD_BIT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportedSyncFd {
+    /// Vulkan returned `VK_SUCCESS` with `raw_fd == -1`, meaning the payload is already signaled
+    /// and no wait FD is required.
+    AlreadySignaled,
+    /// Valid non-negative `sync_file` descriptor to wrap in [`OwnedFd`].
+    Fd(i32),
+}
+
+/// Validates and classifies a raw FD returned by a Vulkan `SYNC_FD` export call.
+fn classify_exported_sync_fd(raw_fd: i32, op_name: &str) -> Result<ExportedSyncFd, GpuError> {
+    if raw_fd == -1 {
+        Ok(ExportedSyncFd::AlreadySignaled)
+    } else if raw_fd < -1 {
+        Err(GpuError::SyncObj(format!(
+            "{op_name} returned invalid fd {raw_fd}"
+        )))
+    } else {
+        Ok(ExportedSyncFd::Fd(raw_fd))
+    }
+}
+
 /// Generational slot token identifying a semaphore slot inside a specific [`SemaphorePoolTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SlotToken {
@@ -109,10 +133,12 @@ enum SlotState {
     /// Checked out via [`AcquireSyncHandle`] or [`ReleaseSyncHandle`], awaiting submission or
     /// cancellation.
     Acquired,
-    /// Submitted to the GPU and awaiting completion before returning to [`Self::Idle`].
+    /// Submitted to the GPU and awaiting completion before returning to [`Self::Idle`] (or
+    /// [`Self::Vacant`] if flagged for destruction on reclaim).
     InFlight,
     /// Destroyed/vacated slot whose `VkSemaphore` was discarded (for example after cancelling an
-    /// unwaited imported `SYNC_FD` semaphore) and may be recreated on future acquisition.
+    /// unwaited imported `SYNC_FD` semaphore or after a failed `vkGetSemaphoreFdKHR`) and may be
+    /// recreated on future acquisition.
     Vacant,
 }
 
@@ -136,16 +162,38 @@ enum AcquireOutcome {
     },
 }
 
+/// Entry tracked inside an [`InFlightBatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InFlightSlot {
+    token: SlotToken,
+    /// When `true`, the semaphore cannot be returned to `idle` upon completion (for example
+    /// because `vkGetSemaphoreFdKHR` failed after signaling it) and must be destroyed and vacated
+    /// once its GPU submission finishes.
+    destroy_on_reclaim: bool,
+}
+
 /// In-flight submission batch associating zero or more semaphore slots with a completion marker.
 #[derive(Debug)]
 struct InFlightBatch<C> {
-    slots: Vec<SlotToken>,
+    slots: Vec<InFlightSlot>,
     completion: C,
+}
+
+/// Result returned by [`SemaphorePoolTracker::reclaim_where`].
+#[derive(Debug)]
+struct ReclaimOutcome<C> {
+    /// Number of healthy semaphores returned to the `idle` ring.
+    reclaimed_to_idle: usize,
+    /// Slot indices whose semaphores were flagged `destroy_on_reclaim` and transitioned to
+    /// `Vacant`; caller must call `vkDestroySemaphore` for each index.
+    vacated_slot_indices: Vec<usize>,
+    /// Completion markers belonging to the finished batches.
+    completions: Vec<C>,
 }
 
 /// Pure, zero-`unsafe` bounded ring and state-machine tracker for pooled semaphore slots.
 ///
-/// Enforces strict state transitions (`Idle` → `Acquired` → `InFlight` → `Idle`, plus
+/// Enforces strict state transitions (`Idle` → `Acquired` → `InFlight` → `Idle` / `Vacant`, plus
 /// `Acquired` → `Idle` / `Vacant` on cancellation), cross-pool handle isolation via `pool_id`,
 /// and a hard `max_pool_size` allocation cap.
 #[derive(Debug)]
@@ -318,7 +366,10 @@ impl<C> SemaphorePoolTracker<C> {
             };
             if meta.generation == token.generation && meta.state == SlotState::Acquired {
                 meta.state = SlotState::InFlight;
-                accepted.push(token);
+                accepted.push(InFlightSlot {
+                    token,
+                    destroy_on_reclaim: false,
+                });
             }
         }
         let count = accepted.len();
@@ -333,6 +384,26 @@ impl<C> SemaphorePoolTracker<C> {
         count
     }
 
+    /// Flags an already in-flight semaphore slot to be destroyed and vacated (rather than
+    /// returned to `idle`) once its submission finishes.
+    ///
+    /// Used when `vkGetSemaphoreFdKHR` fails after `vkQueueSubmit` already signaled the semaphore,
+    /// preventing a permanently signaled binary semaphore from poisoning the idle pool.
+    fn mark_in_flight_slot_for_destruction(&mut self, target: SlotToken) -> bool {
+        if target.pool_id != self.pool_id {
+            return false;
+        }
+        for batch in self.in_flight_batches.iter_mut().rev() {
+            for slot in &mut batch.slots {
+                if slot.token == target {
+                    slot.destroy_on_reclaim = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Tracks an auxiliary completion item (such as an exported fence pair) with zero associated
     /// semaphores.
     fn push_auxiliary_batch(&mut self, completion: C) {
@@ -342,11 +413,12 @@ impl<C> SemaphorePoolTracker<C> {
         });
     }
 
-    /// Reclaims every in-flight batch for which `is_complete` returns `true`, moving its
-    /// semaphores back to [`SlotState::Idle`] and returning `(reclaimed_semaphores, completions)`.
-    fn reclaim_where(&mut self, mut is_complete: impl FnMut(&mut C) -> bool) -> (usize, Vec<C>) {
-        let mut reclaimed_semaphores = 0;
-        let mut completed = Vec::new();
+    /// Reclaims every in-flight batch for which `is_complete` returns `true`, moving healthy
+    /// semaphores back to [`SlotState::Idle`] and vacating any slots flagged `destroy_on_reclaim`.
+    fn reclaim_where(&mut self, mut is_complete: impl FnMut(&mut C) -> bool) -> ReclaimOutcome<C> {
+        let mut reclaimed_to_idle = 0;
+        let mut vacated_slot_indices = Vec::new();
+        let mut completions = Vec::new();
         let batch_count = self.in_flight_batches.len();
 
         for _ in 0..batch_count {
@@ -354,33 +426,54 @@ impl<C> SemaphorePoolTracker<C> {
                 break;
             };
             if is_complete(&mut batch.completion) {
-                for token in batch.slots {
+                for entry in batch.slots {
+                    let token = entry.token;
                     if token.pool_id == self.pool_id
                         && let Some(meta) = self.slots.get_mut(token.index)
                         && meta.generation == token.generation
                         && meta.state == SlotState::InFlight
                     {
                         meta.generation = meta.generation.wrapping_add(1).max(1);
-                        meta.state = SlotState::Idle;
-                        self.idle.push_back(token.index);
                         self.in_flight_semaphores = self.in_flight_semaphores.saturating_sub(1);
-                        reclaimed_semaphores += 1;
+                        if entry.destroy_on_reclaim {
+                            meta.state = SlotState::Vacant;
+                            self.total_allocated = self.total_allocated.saturating_sub(1);
+                            self.vacant.push_back(token.index);
+                            vacated_slot_indices.push(token.index);
+                        } else {
+                            meta.state = SlotState::Idle;
+                            self.idle.push_back(token.index);
+                            reclaimed_to_idle += 1;
+                        }
                     }
                 }
-                completed.push(batch.completion);
+                completions.push(batch.completion);
             } else {
                 self.in_flight_batches.push_back(batch);
             }
         }
 
-        (reclaimed_semaphores, completed)
+        ReclaimOutcome {
+            reclaimed_to_idle,
+            vacated_slot_indices,
+            completions,
+        }
     }
 
-    fn drain_completions(&mut self) -> Vec<C> {
-        self.in_flight_batches
-            .drain(..)
-            .map(|batch| batch.completion)
-            .collect()
+    /// Extracts all non-in-flight (`Idle` / `Acquired`) slot indices and all in-flight batches
+    /// for teardown, then clears the tracker.
+    fn drain_for_teardown(&mut self) -> (Vec<usize>, Vec<InFlightBatch<C>>) {
+        let non_in_flight_slots: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, meta)| {
+                matches!(meta.state, SlotState::Idle | SlotState::Acquired).then_some(idx)
+            })
+            .collect();
+        let batches: Vec<InFlightBatch<C>> = self.in_flight_batches.drain(..).collect();
+        self.clear();
+        (non_in_flight_slots, batches)
     }
 
     fn clear(&mut self) {
@@ -458,7 +551,8 @@ impl ReleaseSyncHandle {
 
 /// Completion tracking mechanism for an in-flight synchronization batch.
 enum BatchCompletion {
-    /// Immediately reclaimable on the next [`ExplicitSyncPool::reclaim_completed`] call.
+    /// Immediately reclaimable on the next [`ExplicitSyncPool::reclaim_completed`] call (never
+    /// submitted to a raw Vulkan queue by this pool).
     Immediate,
     /// Tracked by a non-exported pooled `VkFence` polled non-blockingly via `vkGetFenceStatus`.
     VulkanFence(vk::Fence),
@@ -470,9 +564,22 @@ enum BatchCompletion {
         exported: vk::Fence,
         completion: vk::Fence,
     },
-    /// An exported `VkFence` whose companion fence submission failed; retired once `wgpu` reports
-    /// `PollStatus::QueueEmpty`.
-    ExportedFenceQueueEmpty(vk::Fence),
+    /// An exported `VkFence` whose companion completion fence submission failed. Never reclaimed
+    /// via `wgpu::PollStatus::QueueEmpty` (which does not track raw `ash` submits); instead
+    /// retried during [`ExplicitSyncPool::reclaim_completed`] or drained via `vkDeviceWaitIdle` on
+    /// teardown.
+    ExportedFenceUnfenced(vk::Fence),
+}
+
+/// Teardown policy for [`VulkanSyncBackend::destroy_all`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownMode {
+    /// Normal `destroy()` / `Drop`: wait for in-flight fences (or `vkDeviceWaitIdle` if un-fenced
+    /// batches exist) and destroy only handles confirmed idle or `ERROR_DEVICE_LOST`.
+    DrainAndDestroy,
+    /// `GPU_LOST` non-blocking teardown: poll fence statuses without blocking and destroy only
+    /// idle handles plus in-flight batches confirmed signaled or `ERROR_DEVICE_LOST`.
+    GpuLostNonBlocking,
 }
 
 /// Raw Vulkan (`ash`) handles and allocated synchronization objects owned by [`ExplicitSyncPool`].
@@ -515,8 +622,9 @@ impl VulkanSyncBackend {
         reason = "destroying a VkSemaphore requires unsafe ash::Device::destroy_semaphore"
     )]
     fn destroy_semaphore(&self, semaphore: vk::Semaphore) {
-        // SAFETY: `semaphore` was created on `self.device` and is no longer referenced by any
-        // pending GPU submission.
+        // SAFETY: `semaphore` was created on `self.device` and is guaranteed not to be referenced
+        // by any pending GPU submission (either idle/acquired, drained via fence/device wait, or
+        // the device reported `VK_ERROR_DEVICE_LOST`).
         unsafe { self.device.destroy_semaphore(semaphore, None) };
     }
 
@@ -605,8 +713,8 @@ impl VulkanSyncBackend {
         reason = "destroying a VkFence requires unsafe ash::Device::destroy_fence"
     )]
     fn destroy_fence(&self, fence: vk::Fence) {
-        // SAFETY: `fence` was created on `self.device` and is no longer referenced by any pending
-        // queue submission.
+        // SAFETY: `fence` was created on `self.device` and is guaranteed not to be referenced by
+        // any pending GPU submission (either idle, signaled/drained, or `VK_ERROR_DEVICE_LOST`).
         unsafe { self.device.destroy_fence(fence, None) };
     }
 
@@ -614,21 +722,25 @@ impl VulkanSyncBackend {
         unsafe_code,
         reason = "waiting on in-flight fences during pool teardown requires unsafe ash::Device::wait_for_fences"
     )]
-    fn wait_fences_for_teardown(&self, fences: &[vk::Fence]) {
+    fn wait_fences_for_teardown(&self, fences: &[vk::Fence]) -> Result<(), vk::Result> {
         if fences.is_empty() {
-            return;
+            return Ok(());
         }
         // SAFETY: Every fence in `fences` is a valid `VkFence` created on `self.device`.
-        if let Err(err) = unsafe {
+        unsafe {
             self.device
                 .wait_for_fences(fences, true, TEARDOWN_FENCE_WAIT_TIMEOUT_NS)
-        } {
-            warn!(
-                error = %err,
-                fence_count = fences.len(),
-                "timed out or failed waiting for in-flight explicit sync fences during teardown"
-            );
         }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "draining un-fenced in-flight batches during pool teardown requires unsafe ash::Device::device_wait_idle"
+    )]
+    fn device_wait_idle_for_teardown(&self) -> Result<(), vk::Result> {
+        // SAFETY: `self.device` is a live `VkDevice` handle owned by `VulkanHostContext` (which
+        // outlives `ExplicitSyncPool` per the drop-order invariant).
+        unsafe { self.device.device_wait_idle() }
     }
 
     #[expect(
@@ -665,7 +777,10 @@ impl VulkanSyncBackend {
         unsafe_code,
         reason = "exporting a SYNC_FD from a signaled VkSemaphore requires unsafe vkGetSemaphoreFdKHR and OwnedFd::from_raw_fd"
     )]
-    fn export_semaphore_sync_fd(&self, semaphore: vk::Semaphore) -> Result<OwnedFd, GpuError> {
+    fn export_semaphore_sync_fd(
+        &self,
+        semaphore: vk::Semaphore,
+    ) -> Result<Option<OwnedFd>, GpuError> {
         let get_info = vk::SemaphoreGetFdInfoKHR::default()
             .semaphore(semaphore)
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
@@ -681,22 +796,21 @@ impl VulkanSyncBackend {
             }
         })?;
 
-        if raw_fd < 0 {
-            return Err(GpuError::SyncObj(format!(
-                "vkGetSemaphoreFdKHR returned invalid fd {raw_fd}"
-            )));
+        match classify_exported_sync_fd(raw_fd, "vkGetSemaphoreFdKHR")? {
+            ExportedSyncFd::AlreadySignaled => Ok(None),
+            ExportedSyncFd::Fd(valid_fd) => {
+                // SAFETY: `valid_fd` is a freshly exported, non-negative, caller-owned Linux
+                // `sync_file` descriptor returned by `vkGetSemaphoreFdKHR`.
+                Ok(Some(unsafe { OwnedFd::from_raw_fd(valid_fd) }))
+            }
         }
-
-        // SAFETY: `raw_fd` is a freshly exported, non-negative, caller-owned Linux `sync_file`
-        // descriptor returned by `vkGetSemaphoreFdKHR`.
-        Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
     }
 
     #[expect(
         unsafe_code,
         reason = "exporting a SYNC_FD from a submitted VkFence requires unsafe vkGetFenceFdKHR and OwnedFd::from_raw_fd"
     )]
-    fn export_fence_sync_fd(&self, fence: vk::Fence) -> Result<OwnedFd, GpuError> {
+    fn export_fence_sync_fd(&self, fence: vk::Fence) -> Result<Option<OwnedFd>, GpuError> {
         let get_info = vk::FenceGetFdInfoKHR::default()
             .fence(fence)
             .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
@@ -712,15 +826,14 @@ impl VulkanSyncBackend {
             }
         })?;
 
-        if raw_fd < 0 {
-            return Err(GpuError::SyncObj(format!(
-                "vkGetFenceFdKHR returned invalid fd {raw_fd}"
-            )));
+        match classify_exported_sync_fd(raw_fd, "vkGetFenceFdKHR")? {
+            ExportedSyncFd::AlreadySignaled => Ok(None),
+            ExportedSyncFd::Fd(valid_fd) => {
+                // SAFETY: `valid_fd` is a freshly exported, non-negative, caller-owned Linux
+                // `sync_file` descriptor returned by `vkGetFenceFdKHR`.
+                Ok(Some(unsafe { OwnedFd::from_raw_fd(valid_fd) }))
+            }
         }
-
-        // SAFETY: `raw_fd` is a freshly exported, non-negative, caller-owned Linux `sync_file`
-        // descriptor returned by `vkGetFenceFdKHR`.
-        Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
     }
 
     #[expect(
@@ -745,47 +858,169 @@ impl VulkanSyncBackend {
         })
     }
 
-    fn destroy_all(&mut self, completions: Vec<BatchCompletion>, wait_for_in_flight: bool) {
-        let mut wait_fences = Vec::new();
-        let mut all_in_flight_fences = Vec::new();
-
-        for completion in completions {
-            match completion {
-                BatchCompletion::Immediate | BatchCompletion::WgpuSubmission(_) => {}
-                BatchCompletion::VulkanFence(fence) => {
-                    wait_fences.push(fence);
-                    all_in_flight_fences.push(fence);
-                }
-                BatchCompletion::ExportedFencePair {
-                    exported,
-                    completion,
-                } => {
-                    wait_fences.push(completion);
-                    all_in_flight_fences.push(exported);
-                    all_in_flight_fences.push(completion);
-                }
-                BatchCompletion::ExportedFenceQueueEmpty(exported) => {
-                    all_in_flight_fences.push(exported);
-                }
+    fn destroy_batch_handles(&mut self, batch: &InFlightBatch<BatchCompletion>) {
+        match batch.completion {
+            BatchCompletion::Immediate | BatchCompletion::WgpuSubmission(_) => {}
+            BatchCompletion::VulkanFence(fence) => {
+                self.destroy_fence(fence);
+            }
+            BatchCompletion::ExportedFencePair {
+                exported,
+                completion,
+            } => {
+                self.destroy_fence(exported);
+                self.destroy_fence(completion);
+            }
+            BatchCompletion::ExportedFenceUnfenced(exported) => {
+                self.destroy_fence(exported);
             }
         }
-
-        if wait_for_in_flight {
-            self.wait_fences_for_teardown(&wait_fences);
+        for entry in &batch.slots {
+            if let Some(slot) = self.semaphores.get_mut(entry.token.index)
+                && let Some(sem) = slot.take()
+            {
+                self.destroy_semaphore(sem);
+            }
         }
+    }
 
-        for fence in all_in_flight_fences {
-            self.destroy_fence(fence);
-        }
+    fn fence_safe_to_destroy_nonblocking(&self, fence: vk::Fence) -> bool {
+        matches!(
+            self.is_fence_signaled(fence),
+            Ok(true) | Err(vk::Result::ERROR_DEVICE_LOST)
+        )
+    }
+
+    fn destroy_all(
+        &mut self,
+        non_in_flight_slots: Vec<usize>,
+        in_flight_batches: Vec<InFlightBatch<BatchCompletion>>,
+        mode: TeardownMode,
+    ) {
+        // Step 1: Always destroy idle fences and non-in-flight (`Idle` / `Acquired`) semaphores;
+        // none of these are referenced by any pending GPU submission.
         for fence in std::mem::take(&mut self.idle_fences) {
             self.destroy_fence(fence);
         }
         for fence in std::mem::take(&mut self.idle_exportable_fences) {
             self.destroy_fence(fence);
         }
-        for sem in std::mem::take(&mut self.semaphores).into_iter().flatten() {
-            self.destroy_semaphore(sem);
+        for idx in non_in_flight_slots {
+            if let Some(slot) = self.semaphores.get_mut(idx)
+                && let Some(sem) = slot.take()
+            {
+                self.destroy_semaphore(sem);
+            }
         }
+
+        if in_flight_batches.is_empty() {
+            self.semaphores.clear();
+            return;
+        }
+
+        // Step 2: Drain / check in-flight batches and only destroy handles confirmed finished or
+        // belonging to a truly lost device (`VK_ERROR_DEVICE_LOST`).
+        match mode {
+            TeardownMode::DrainAndDestroy => {
+                let has_unfenced = in_flight_batches.iter().any(|batch| {
+                    matches!(
+                        batch.completion,
+                        BatchCompletion::WgpuSubmission(_)
+                            | BatchCompletion::ExportedFenceUnfenced(_)
+                    )
+                });
+
+                if has_unfenced {
+                    match self.device_wait_idle_for_teardown() {
+                        Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {
+                            for batch in &in_flight_batches {
+                                self.destroy_batch_handles(batch);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                batch_count = in_flight_batches.len(),
+                                "vkDeviceWaitIdle failed during ExplicitSyncPool teardown; skipping destruction of still-in-flight handles"
+                            );
+                        }
+                    }
+                } else {
+                    let wait_fences: Vec<vk::Fence> = in_flight_batches
+                        .iter()
+                        .filter_map(|batch| match batch.completion {
+                            BatchCompletion::VulkanFence(fence) => Some(fence),
+                            BatchCompletion::ExportedFencePair { completion, .. } => {
+                                Some(completion)
+                            }
+                            BatchCompletion::Immediate
+                            | BatchCompletion::WgpuSubmission(_)
+                            | BatchCompletion::ExportedFenceUnfenced(_) => None,
+                        })
+                        .collect();
+
+                    match self.wait_fences_for_teardown(&wait_fences) {
+                        Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {
+                            for batch in &in_flight_batches {
+                                self.destroy_batch_handles(batch);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                fence_count = wait_fences.len(),
+                                "vkWaitForFences did not complete during ExplicitSyncPool teardown; destroying only finished batches"
+                            );
+                            for batch in &in_flight_batches {
+                                let safe = match batch.completion {
+                                    BatchCompletion::Immediate => true,
+                                    BatchCompletion::VulkanFence(fence) => {
+                                        self.fence_safe_to_destroy_nonblocking(fence)
+                                    }
+                                    BatchCompletion::ExportedFencePair { completion, .. } => {
+                                        self.fence_safe_to_destroy_nonblocking(completion)
+                                    }
+                                    BatchCompletion::WgpuSubmission(_)
+                                    | BatchCompletion::ExportedFenceUnfenced(_) => false,
+                                };
+                                if safe {
+                                    self.destroy_batch_handles(batch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TeardownMode::GpuLostNonBlocking => {
+                let mut skipped_batches = 0_usize;
+                for batch in &in_flight_batches {
+                    let safe = match batch.completion {
+                        BatchCompletion::Immediate => true,
+                        BatchCompletion::VulkanFence(fence) => {
+                            self.fence_safe_to_destroy_nonblocking(fence)
+                        }
+                        BatchCompletion::ExportedFencePair { completion, .. } => {
+                            self.fence_safe_to_destroy_nonblocking(completion)
+                        }
+                        BatchCompletion::WgpuSubmission(_)
+                        | BatchCompletion::ExportedFenceUnfenced(_) => false,
+                    };
+                    if safe {
+                        self.destroy_batch_handles(batch);
+                    } else {
+                        skipped_batches += 1;
+                    }
+                }
+                if skipped_batches > 0 {
+                    warn!(
+                        skipped_batches,
+                        "skipped destroying still-in-flight Vulkan sync handles during non-blocking reset_for_gpu_lost"
+                    );
+                }
+            }
+        }
+
+        self.semaphores.clear();
     }
 }
 
@@ -945,24 +1180,29 @@ impl ExplicitSyncPool {
     /// Callers must not invoke this concurrently with `wgpu::Queue::submit` from another thread
     /// (Vulkan external queue synchronization rule).
     ///
-    /// - In [`SyncMode::ImplicitFallback`] mode, returns `Ok(None)` immediately.
-    /// - If both `waits` is empty and `signal` is `None`, returns `Ok(None)` without submitting.
+    /// Returns `Ok(None)` when:
+    /// - operating in [`SyncMode::ImplicitFallback`] mode,
+    /// - `signal` is `None` (or both `waits` is empty and `signal` is `None`), or
+    /// - `vkGetSemaphoreFdKHR` returns `VK_SUCCESS` with sentinel `fd == -1`, indicating the
+    ///   signaled payload has already completed and requires no wait FD.
     ///
     /// # Errors
     /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true` or Vulkan reports
-    /// `VK_ERROR_DEVICE_LOST`, or [`GpuError::SyncObj`] if any handle is stale/duplicated, queue
-    /// submission fails, or `vkGetSemaphoreFdKHR` fails.
+    /// `VK_ERROR_DEVICE_LOST`, or [`GpuError::SyncObj`] if any handle is stale/duplicated/from a
+    /// different pool, queue submission fails, or `vkGetSemaphoreFdKHR` fails (in which case the
+    /// signaled semaphore is marked for destruction on completion rather than returning to the
+    /// idle pool).
     pub fn submit_wait_and_signal_batch(
         &mut self,
         ctx: &VulkanHostContext,
         waits: &[AcquireSyncHandle],
         signal: Option<&ReleaseSyncHandle>,
     ) -> Result<Option<OwnedFd>, GpuError> {
-        if self.mode != SyncMode::ExplicitSync {
-            return Ok(None);
-        }
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
+        }
+        if self.mode != SyncMode::ExplicitSync {
+            return Ok(None);
         }
 
         let interop = ctx.interop().ok_or_else(|| {
@@ -976,7 +1216,7 @@ impl ExplicitSyncPool {
             if let (Some(token), Some(sem)) = (handle.token, handle.semaphore) {
                 if !self.tracker.is_acquired(token) {
                     return Err(GpuError::SyncObj(
-                        "acquire sync handle is stale or already submitted".to_owned(),
+                        "acquire sync handle is stale, cross-pool, or already submitted".to_owned(),
                     ));
                 }
                 if tokens.contains(&token) {
@@ -989,12 +1229,13 @@ impl ExplicitSyncPool {
             }
         }
 
-        let signal_sem = if let Some(handle) = signal {
+        let signal_entry = if let Some(handle) = signal {
             match (handle.token, handle.semaphore) {
                 (Some(token), Some(sem)) => {
                     if !self.tracker.is_acquired(token) {
                         return Err(GpuError::SyncObj(
-                            "release sync handle is stale or already submitted".to_owned(),
+                            "release sync handle is stale, cross-pool, or already submitted"
+                                .to_owned(),
                         ));
                     }
                     if tokens.contains(&token) {
@@ -1003,7 +1244,7 @@ impl ExplicitSyncPool {
                         ));
                     }
                     tokens.push(token);
-                    Some(sem)
+                    Some((token, sem))
                 }
                 _ => None,
             }
@@ -1011,11 +1252,12 @@ impl ExplicitSyncPool {
             None
         };
 
-        if wait_sems.is_empty() && signal_sem.is_none() {
+        if wait_sems.is_empty() && signal_entry.is_none() {
             return Ok(None);
         }
 
         let wait_stages = vec![ACQUIRE_WAIT_STAGE_MASK; wait_sems.len()];
+        let signal_sem = signal_entry.map(|(_, sem)| sem);
         let signal_slice = signal_sem.as_slice();
 
         let Some(backend) = self.backend.as_mut() else {
@@ -1040,9 +1282,17 @@ impl ExplicitSyncPool {
             .tracker
             .mark_in_flight(&tokens, BatchCompletion::VulkanFence(fence));
 
-        if let Some(sem) = signal_sem {
-            let exported_fd = backend.export_semaphore_sync_fd(sem)?;
-            Ok(Some(exported_fd))
+        if let Some((sig_token, sem)) = signal_entry {
+            match backend.export_semaphore_sync_fd(sem) {
+                Ok(exported_fd) => Ok(exported_fd),
+                Err(err) => {
+                    // Export failed after `vkQueueSubmit` already signaled `sem`; transference did
+                    // not reset it back to unsignaled, so mark it for destruction upon fence
+                    // completion instead of returning it to `idle`.
+                    let _ = self.tracker.mark_in_flight_slot_for_destruction(sig_token);
+                    Err(err)
+                }
+            }
         } else {
             Ok(None)
         }
@@ -1055,7 +1305,8 @@ impl ExplicitSyncPool {
     /// Completion of the submitted fence is tracked non-blockingly via a companion completion
     /// fence so the exported fence is recycled safely on [`Self::reclaim_completed`].
     ///
-    /// Returns `Ok(None)` in [`SyncMode::ImplicitFallback`] mode.
+    /// Returns `Ok(None)` in [`SyncMode::ImplicitFallback`] mode or when `vkGetFenceFdKHR`
+    /// returns `VK_SUCCESS` with sentinel `fd == -1` (already signaled).
     ///
     /// # Errors
     /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true` or Vulkan reports
@@ -1065,11 +1316,11 @@ impl ExplicitSyncPool {
         &mut self,
         ctx: &VulkanHostContext,
     ) -> Result<Option<OwnedFd>, GpuError> {
-        if self.mode != SyncMode::ExplicitSync {
-            return Ok(None);
-        }
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
+        }
+        if self.mode != SyncMode::ExplicitSync {
+            return Ok(None);
         }
 
         let interop = ctx.interop().ok_or_else(|| {
@@ -1104,15 +1355,17 @@ impl ExplicitSyncPool {
         let exported_res = backend.export_fence_sync_fd(export_fence);
 
         // Submit companion completion fence on the same FIFO queue so we know when `export_fence`
-        // is safe to reuse or destroy.
+        // is safe to reuse or destroy. If this fails, hold `export_fence` as unfenced (never
+        // relying on `wgpu::PollStatus::QueueEmpty`) and retry on `reclaim_completed` or drain on
+        // teardown.
         if let Err(err) = backend.queue_submit(interop.raw_queue(), &[], completion_fence) {
             warn!(
                 error = %err,
-                "companion completion fence submit failed; tracking exported fence until queue idle"
+                "companion completion fence submit failed; deferring exported fence reclamation"
             );
             backend.idle_fences.push(completion_fence);
             self.tracker
-                .push_auxiliary_batch(BatchCompletion::ExportedFenceQueueEmpty(export_fence));
+                .push_auxiliary_batch(BatchCompletion::ExportedFenceUnfenced(export_fence));
         } else {
             self.tracker
                 .push_auxiliary_batch(BatchCompletion::ExportedFencePair {
@@ -1121,7 +1374,7 @@ impl ExplicitSyncPool {
                 });
         }
 
-        exported_res.map(Some)
+        exported_res
     }
 
     /// Marks `waits` and optional `signal` as in-flight, tagged with an optional
@@ -1199,19 +1452,59 @@ impl ExplicitSyncPool {
     /// Non-blockingly polls GPU completion and moves completed in-flight semaphores (and fences)
     /// back into the idle pool.
     ///
+    /// Semaphores that could not be reset after signaling (for example after a failed
+    /// `vkGetSemaphoreFdKHR`) are destroyed and vacated on completion rather than returned to the
+    /// idle pool.
+    ///
     /// Never calls `vkQueueWaitIdle` or blocks waiting for GPU work. Returns the number of
-    /// semaphores reclaimed into the idle pool.
+    /// healthy semaphores reclaimed into the idle pool.
     pub fn reclaim_completed(&mut self, ctx: &VulkanHostContext) -> usize {
         if self.tracker.in_flight_batches.is_empty() {
             return 0;
         }
 
-        let needs_wgpu_poll = self.tracker.in_flight_batches.iter().any(|batch| {
-            matches!(
-                batch.completion,
-                BatchCompletion::WgpuSubmission(_) | BatchCompletion::ExportedFenceQueueEmpty(_)
-            )
-        });
+        // Retry attaching a companion completion fence to any unfenced exported fence so it can
+        // complete non-blockingly without relying on `wgpu::PollStatus::QueueEmpty`.
+        if !ctx.gpu_lost()
+            && let Some(interop) = ctx.interop()
+            && let Some(backend) = self.backend.as_mut()
+        {
+            for batch in &mut self.tracker.in_flight_batches {
+                if let BatchCompletion::ExportedFenceUnfenced(exported) = batch.completion {
+                    match backend.acquire_completion_fence() {
+                        Ok(completion) => {
+                            if let Err(err) =
+                                backend.queue_submit(interop.raw_queue(), &[], completion)
+                            {
+                                backend.idle_fences.push(completion);
+                                warn!(
+                                    error = %err,
+                                    "retry of companion completion fence submit failed; keeping exported fence deferred"
+                                );
+                            } else {
+                                batch.completion = BatchCompletion::ExportedFencePair {
+                                    exported,
+                                    completion,
+                                };
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "failed to allocate companion completion fence during reclaim retry"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let needs_wgpu_poll = self
+            .tracker
+            .in_flight_batches
+            .iter()
+            .any(|batch| matches!(batch.completion, BatchCompletion::WgpuSubmission(_)));
 
         let queue_empty = if needs_wgpu_poll {
             match ctx.device().poll(wgpu::PollType::Poll) {
@@ -1227,7 +1520,7 @@ impl ExplicitSyncPool {
         };
 
         let backend_ref = self.backend.as_ref();
-        let (reclaimed, completed) = self.tracker.reclaim_where(|completion| match completion {
+        let outcome = self.tracker.reclaim_where(|completion| match completion {
             BatchCompletion::Immediate => true,
             BatchCompletion::VulkanFence(fence) => backend_ref
                 .map(|backend| poll_fence_nonblocking(backend, *fence))
@@ -1235,7 +1528,7 @@ impl ExplicitSyncPool {
             BatchCompletion::ExportedFencePair { completion, .. } => backend_ref
                 .map(|backend| poll_fence_nonblocking(backend, *completion))
                 .unwrap_or(true),
-            BatchCompletion::ExportedFenceQueueEmpty(_) => queue_empty,
+            BatchCompletion::ExportedFenceUnfenced(_) => false,
             BatchCompletion::WgpuSubmission(submission_idx) => {
                 if queue_empty {
                     true
@@ -1246,9 +1539,19 @@ impl ExplicitSyncPool {
         });
 
         if let Some(backend) = self.backend.as_mut() {
-            for completion in completed {
+            for slot_idx in outcome.vacated_slot_indices {
+                if let Some(slot) = backend.semaphores.get_mut(slot_idx)
+                    && let Some(sem) = slot.take()
+                {
+                    backend.destroy_semaphore(sem);
+                }
+            }
+
+            for completion in outcome.completions {
                 match completion {
-                    BatchCompletion::Immediate | BatchCompletion::WgpuSubmission(_) => {}
+                    BatchCompletion::Immediate
+                    | BatchCompletion::WgpuSubmission(_)
+                    | BatchCompletion::ExportedFenceUnfenced(_) => {}
                     BatchCompletion::VulkanFence(fence) => {
                         backend.recycle_completion_fence(fence);
                     }
@@ -1259,43 +1562,51 @@ impl ExplicitSyncPool {
                         backend.recycle_exportable_fence(exported);
                         backend.recycle_completion_fence(completion);
                     }
-                    BatchCompletion::ExportedFenceQueueEmpty(exported) => {
-                        backend.recycle_exportable_fence(exported);
-                    }
                 }
             }
         }
 
-        reclaimed
+        outcome.reclaimed_to_idle
     }
 
-    /// Tears down all stale Vulkan semaphores and fences without blocking on in-flight GPU work
-    /// in response to a `GPU_LOST` event, switching this pool to [`SyncMode::ImplicitFallback`]
+    /// Tears down stale Vulkan semaphores and fences without blocking on in-flight GPU work in
+    /// response to a `GPU_LOST` event, switching this pool to [`SyncMode::ImplicitFallback`]
     /// until recreated via [`Self::new`] / [`Self::with_max_pool_size`].
+    ///
+    /// Non-blockingly polls in-flight fence statuses so handles that are idle, signaled, or
+    /// confirmed `VK_ERROR_DEVICE_LOST` are destroyed immediately, while any handle still
+    /// executing on a live device (such as after a synthetic [`VulkanHostContext::mark_lost`]) is
+    /// skipped rather than destroyed while in-use.
     ///
     /// Call this **before** calling [`VulkanHostContext::recreate`] so handles are destroyed
     /// while the lost `VkDevice` handle is still valid. Calling [`Self::reset_for_gpu_lost`]
     /// multiple times is safe and idempotent.
     pub fn reset_for_gpu_lost(&mut self) {
-        let completions = self.tracker.drain_completions();
+        let (non_in_flight_slots, in_flight_batches) = self.tracker.drain_for_teardown();
         if let Some(mut backend) = self.backend.take() {
-            backend.destroy_all(completions, false);
+            backend.destroy_all(
+                non_in_flight_slots,
+                in_flight_batches,
+                TeardownMode::GpuLostNonBlocking,
+            );
         }
-        self.tracker.clear();
         self.mode = SyncMode::ImplicitFallback;
     }
 
-    /// Explicitly drains any in-flight fences and destroys all Vulkan semaphores and fences owned
-    /// by this pool.
+    /// Explicitly drains any in-flight work (waiting on fences, or `vkDeviceWaitIdle` if un-fenced
+    /// batches exist) and destroys all Vulkan semaphores and fences confirmed safe to destroy.
     ///
     /// Safe and idempotent to call before dropping [`VulkanHostContext`]; [`Drop`] also invokes
     /// this automatically if not already called.
     pub fn destroy(&mut self) {
-        let completions = self.tracker.drain_completions();
+        let (non_in_flight_slots, in_flight_batches) = self.tracker.drain_for_teardown();
         if let Some(mut backend) = self.backend.take() {
-            backend.destroy_all(completions, true);
+            backend.destroy_all(
+                non_in_flight_slots,
+                in_flight_batches,
+                TeardownMode::DrainAndDestroy,
+            );
         }
-        self.tracker.clear();
         self.mode = SyncMode::ImplicitFallback;
     }
 
@@ -1502,8 +1813,9 @@ mod tests {
     use rustix::fs::MemfdFlags;
 
     use super::{
-        AcquireOutcome, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, SemaphorePoolTracker,
-        SyncMode, SyncPoolStats, poll_wgpu_submission_nonblocking,
+        AcquireOutcome, AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool,
+        ExportedSyncFd, SemaphorePoolTracker, SyncMode, SyncPoolStats, classify_exported_sync_fd,
+        poll_wgpu_submission_nonblocking,
     };
     use crate::device::VulkanHostContext;
     use crate::error::GpuError;
@@ -1511,6 +1823,31 @@ mod tests {
     fn dummy_fd(label: &str) -> OwnedFd {
         rustix::fs::memfd_create(label, MemfdFlags::CLOEXEC)
             .expect("create temporary memfd for explicit sync test")
+    }
+
+    #[test]
+    fn classify_exported_sync_fd_handles_already_signaled_sentinel_and_errors() {
+        assert_eq!(
+            classify_exported_sync_fd(-1, "vkGetSemaphoreFdKHR")
+                .expect("-1 must map to AlreadySignaled"),
+            ExportedSyncFd::AlreadySignaled
+        );
+        assert_eq!(
+            classify_exported_sync_fd(0, "vkGetSemaphoreFdKHR").expect("0 is valid fd"),
+            ExportedSyncFd::Fd(0)
+        );
+        assert_eq!(
+            classify_exported_sync_fd(42, "vkGetFenceFdKHR").expect("42 is valid fd"),
+            ExportedSyncFd::Fd(42)
+        );
+        assert!(matches!(
+            classify_exported_sync_fd(-2, "vkGetSemaphoreFdKHR"),
+            Err(GpuError::SyncObj(_))
+        ));
+        assert!(matches!(
+            classify_exported_sync_fd(i32::MIN, "vkGetFenceFdKHR"),
+            Err(GpuError::SyncObj(_))
+        ));
     }
 
     #[test]
@@ -1568,15 +1905,17 @@ mod tests {
         assert!(!tracker.is_acquired(t0));
 
         // Non-blocking reclaim where nothing is complete yet reclaims 0.
-        let (reclaimed, done) = tracker.reclaim_where(|id| *id < 10);
-        assert_eq!(reclaimed, 0);
-        assert!(done.is_empty());
+        let outcome = tracker.reclaim_where(|id| *id < 10);
+        assert_eq!(outcome.reclaimed_to_idle, 0);
+        assert!(outcome.vacated_slot_indices.is_empty());
+        assert!(outcome.completions.is_empty());
         assert_eq!(tracker.in_flight_count(), 3);
 
         // Reclaim batch 10.
-        let (reclaimed, done) = tracker.reclaim_where(|id| *id == 10);
-        assert_eq!(reclaimed, 2);
-        assert_eq!(done, vec![10]);
+        let outcome = tracker.reclaim_where(|id| *id == 10);
+        assert_eq!(outcome.reclaimed_to_idle, 2);
+        assert!(outcome.vacated_slot_indices.is_empty());
+        assert_eq!(outcome.completions, vec![10]);
         assert_eq!(tracker.idle_count(), 2);
         assert_eq!(tracker.in_flight_count(), 1);
         assert_eq!(tracker.total_allocated(), 3);
@@ -1598,12 +1937,54 @@ mod tests {
         assert_eq!(tracker.idle_count(), 2);
 
         // Reclaim remaining batch (only batch 20 should remain).
-        let (reclaimed, done) = tracker.reclaim_where(|_| true);
-        assert_eq!(reclaimed, 1);
-        assert_eq!(done, vec![20]);
+        let outcome = tracker.reclaim_where(|_| true);
+        assert_eq!(outcome.reclaimed_to_idle, 1);
+        assert_eq!(outcome.completions, vec![20]);
         assert_eq!(tracker.idle_count(), 3);
         assert_eq!(tracker.in_flight_count(), 0);
         assert_eq!(tracker.total_allocated(), 3);
+    }
+
+    #[test]
+    fn tracker_destroys_poisoned_in_flight_slot_on_reclaim_instead_of_returning_to_idle() {
+        let mut tracker = SemaphorePoolTracker::<u64>::new(5, 2);
+        let wait_tok = match tracker.acquire().expect("acquire wait") {
+            AcquireOutcome::AllocateNew { token, .. } => token,
+            AcquireOutcome::Reused(_) => panic!("expected fresh slot"),
+        };
+        let sig_tok = match tracker.acquire().expect("acquire signal") {
+            AcquireOutcome::AllocateNew { token, .. } => token,
+            AcquireOutcome::Reused(_) => panic!("expected fresh slot"),
+        };
+
+        assert_eq!(tracker.mark_in_flight(&[wait_tok, sig_tok], 77), 2);
+        assert!(tracker.mark_in_flight_slot_for_destruction(sig_tok));
+        assert_eq!(tracker.total_allocated(), 2);
+        assert_eq!(tracker.in_flight_count(), 2);
+
+        // Once the batch completes, wait_tok returns to idle while sig_tok is vacated for
+        // destruction so it cannot poison the idle pool.
+        let outcome = tracker.reclaim_where(|id| *id == 77);
+        assert_eq!(outcome.reclaimed_to_idle, 1);
+        assert_eq!(outcome.vacated_slot_indices, vec![sig_tok.index]);
+        assert_eq!(outcome.completions, vec![77]);
+        assert_eq!(tracker.idle_count(), 1);
+        assert_eq!(tracker.in_flight_count(), 0);
+        assert_eq!(tracker.total_allocated(), 1);
+
+        // Next acquisition reuses idle slot 0; the one after allocates fresh into vacant slot 1.
+        assert!(matches!(
+            tracker.acquire().expect("reuse idle slot 0"),
+            AcquireOutcome::Reused(tok) if tok.index == wait_tok.index
+        ));
+        assert!(matches!(
+            tracker.acquire().expect("reallocate vacant slot 1"),
+            AcquireOutcome::AllocateNew {
+                token,
+                reused_vacant_index: true,
+            } if token.index == sig_tok.index
+        ));
+        assert_eq!(tracker.total_allocated(), 2);
     }
 
     #[test]
@@ -1660,10 +2041,16 @@ mod tests {
             AcquireOutcome::Reused(_) => panic!("vacant slot must request fresh allocation"),
         }
         assert_eq!(tracker_a.total_allocated(), 2);
+
+        // Drain for teardown separates non-in-flight slots from in-flight batches and clears state.
+        let (non_in_flight, batches) = tracker_a.drain_for_teardown();
+        assert_eq!(non_in_flight, vec![0, 1]);
+        assert!(batches.is_empty());
+        assert_eq!(tracker_a.total_allocated(), 0);
     }
 
     #[test]
-    fn headless_fallback_pool_operates_cleanly_in_implicit_fallback_mode() {
+    fn headless_fallback_pool_handles_edge_cases_cancel_and_gpu_lost() {
         let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
         assert!(!ctx.supports_explicit_sync());
 
@@ -1681,6 +2068,26 @@ mod tests {
                 max_pool_size: DEFAULT_MAX_SYNC_POOL_SIZE,
             }
         );
+
+        // Empty waits + None signal returns Ok(None) cleanly.
+        assert!(
+            pool.submit_wait_and_signal_batch(&ctx, &[], None)
+                .expect("empty batch in ImplicitFallback")
+                .is_none()
+        );
+
+        // cancel_acquire and cancel_release in ImplicitFallback are clean no-ops.
+        let cancel_acq = pool
+            .import_acquire_sync_fd(dummy_fd("kylver-sync-fallback-cancel-acq"))
+            .expect("import for cancel_acquire");
+        assert!(cancel_acq.is_noop());
+        pool.cancel_acquire(cancel_acq);
+        let cancel_rel = pool
+            .prepare_release_sync()
+            .expect("prepare for cancel_release");
+        assert!(cancel_rel.is_noop());
+        pool.cancel_release(cancel_rel);
+        assert_eq!(pool.stats().total_allocated, 0);
 
         let acquire = pool
             .import_acquire_sync_fd(dummy_fd("kylver-sync-fallback-test"))
@@ -1713,7 +2120,6 @@ mod tests {
         pool.retire_in_flight(vec![acquire_2], Some(release_2), Some(submission.clone()));
         assert_eq!(pool.reclaim_completed(&ctx), 0);
 
-        // Verify non-blocking poll helper resolves an empty wgpu submission cleanly.
         let mut completed = false;
         for _ in 0..100 {
             if poll_wgpu_submission_nonblocking(ctx.device(), &submission) {
@@ -1727,6 +2133,17 @@ mod tests {
             "empty wgpu submission should complete under non-blocking polling"
         );
 
+        // GPU_LOST must be surfaced as Err(GpuError::DeviceLost) on submission/export APIs.
+        ctx.mark_lost();
+        assert!(matches!(
+            pool.submit_wait_and_signal_batch(&ctx, &[], None),
+            Err(GpuError::DeviceLost)
+        ));
+        assert!(matches!(
+            pool.export_fence_sync_fd(&ctx),
+            Err(GpuError::DeviceLost)
+        ));
+
         pool.reset_for_gpu_lost();
         assert_eq!(pool.mode(), SyncMode::ImplicitFallback);
         assert_eq!(pool.stats().total_allocated, 0);
@@ -1739,6 +2156,11 @@ mod tests {
 
         if !ctx.supports_explicit_sync() || pool.mode() == SyncMode::ImplicitFallback {
             assert_eq!(pool.mode(), SyncMode::ImplicitFallback);
+            assert!(
+                pool.submit_wait_and_signal_batch(&ctx, &[], None)
+                    .expect("empty batch")
+                    .is_none()
+            );
             let acq = pool
                 .import_acquire_sync_fd(dummy_fd("kylver-llvmpipe-fallback"))
                 .expect("fallback import");
@@ -1756,23 +2178,52 @@ mod tests {
         }
 
         // Hardware / SYNC_FD-capable Vulkan driver path: exercise real VkSemaphore allocation,
-        // release SYNC_FD export, import round-trip, pool capping, wgpu submission retirement,
-        // non-blocking reclaim, optional fence SYNC_FD export, and clean teardown before `ctx`
+        // edge cases, release SYNC_FD export (including -1 sentinel compatibility), import error
+        // recovery, cancel_acquire/cancel_release, pool capping, wgpu submission retirement,
+        // non-blocking reclaim, optional fence SYNC_FD export, and in-flight teardown before `ctx`
         // drops.
         assert_eq!(pool.mode(), SyncMode::ExplicitSync);
         assert!(pool.is_explicit());
 
+        // 1. Empty waits + None signal returns Ok(None) without allocating or submitting.
+        assert!(
+            pool.submit_wait_and_signal_batch(&ctx, &[], None)
+                .expect("empty batch must succeed without submitting")
+                .is_none()
+        );
+        assert_eq!(pool.stats().total_allocated, 0);
+
+        // 2. import_acquire_sync_fd error path: passing a non-sync_file memfd must fail with
+        //    SyncObj, close the FD cleanly, and keep the semaphore reusable in idle.
+        let invalid_fd_err = pool.import_acquire_sync_fd(dummy_fd("kylver-invalid-sync-fd"));
+        assert!(matches!(invalid_fd_err, Err(GpuError::SyncObj(_))));
+        assert_eq!(pool.stats().total_allocated, 1);
+        assert_eq!(pool.stats().idle_semaphores, 1);
+
+        // 3. Cross-pool handle rejection: a handle from `other_pool` must be rejected by `pool`.
+        {
+            let mut other_pool = ExplicitSyncPool::with_max_pool_size(&ctx, 1);
+            let foreign_rel = other_pool
+                .prepare_release_sync()
+                .expect("prepare foreign release");
+            assert!(matches!(
+                pool.submit_wait_and_signal_batch(&ctx, &[], Some(&foreign_rel)),
+                Err(GpuError::SyncObj(_))
+            ));
+            other_pool.cancel_release(foreign_rel);
+        }
+
+        // 4. Signal batch (reusing the idle slot 0 from step 2) + already-submitted rejection.
         let release = pool
             .prepare_release_sync()
-            .expect("allocate real exportable VkSemaphore");
+            .expect("reuse idle exportable VkSemaphore");
         assert!(!release.is_noop());
         assert!(release.raw_semaphore().is_some());
         assert_eq!(pool.stats().total_allocated, 1);
 
         let sync_fd = pool
             .submit_wait_and_signal_batch(&ctx, &[], Some(&release))
-            .expect("submit signal batch")
-            .expect("signal batch must export SYNC_FD");
+            .expect("submit signal batch");
         assert_eq!(pool.stats().in_flight_semaphores, 1);
 
         // Re-submitting an already-submitted handle must fail cleanly with SyncObj error.
@@ -1781,40 +2232,83 @@ mod tests {
             Err(GpuError::SyncObj(_))
         ));
 
-        // Round-trip: import the exported SYNC_FD as an acquire semaphore (slot 2 of 2).
-        let acquire = pool
-            .import_acquire_sync_fd(sync_fd)
-            .expect("import exported SYNC_FD into pooled VkSemaphore");
-        assert!(!acquire.is_noop());
-        assert!(acquire.raw_semaphore().is_some());
-        assert_eq!(pool.stats().total_allocated, 2);
+        // 5. If Vulkan exported a real SYNC_FD (rather than -1 already-signaled sentinel),
+        //    exercise duplicate wait rejection, cancel_acquire vacation, pool cap, and round-trip.
+        let mut expected_reclaims = 1_usize;
+        if let Some(fd) = sync_fd {
+            // Test cancel_acquire: import, verify total_allocated == 2, cancel_acquire, verify
+            // total_allocated drops back to 1 (slot vacated rather than returned to idle).
+            let dup_fd = rustix::io::fcntl_dupfd_cloexec(&fd, 0).expect("dup exported sync_fd");
+            let cancelled_acq = pool
+                .import_acquire_sync_fd(dup_fd)
+                .expect("import dup sync_fd for cancel_acquire");
+            assert_eq!(pool.stats().total_allocated, 2);
+            pool.cancel_acquire(cancelled_acq);
+            assert_eq!(pool.stats().total_allocated, 1);
 
-        // Pool capacity cap (2) must reject a 3rd simultaneous semaphore.
-        assert!(matches!(
-            pool.prepare_release_sync(),
-            Err(GpuError::SyncObj(_))
-        ));
+            // Re-import original SYNC_FD into vacated slot 1.
+            let acquire = pool
+                .import_acquire_sync_fd(fd)
+                .expect("import exported SYNC_FD into pooled VkSemaphore");
+            assert!(!acquire.is_noop());
+            assert!(acquire.raw_semaphore().is_some());
+            assert_eq!(pool.stats().total_allocated, 2);
 
-        assert!(
-            pool.submit_wait_and_signal_batch(&ctx, &[acquire], None)
-                .expect("submit wait batch")
-                .is_none()
-        );
+            // Pool capacity cap (2) must reject a 3rd simultaneous semaphore.
+            assert!(matches!(
+                pool.prepare_release_sync(),
+                Err(GpuError::SyncObj(_))
+            ));
 
-        // Poll non-blockingly until GPU finishes our empty submissions (bounded spin).
-        let mut total_reclaimed = 0;
+            // Duplicate wait handle in the same batch must be rejected before vkQueueSubmit.
+            let dup_pair = [
+                AcquireSyncHandle {
+                    token: acquire.token,
+                    semaphore: acquire.semaphore,
+                },
+                AcquireSyncHandle {
+                    token: acquire.token,
+                    semaphore: acquire.semaphore,
+                },
+            ];
+            assert!(matches!(
+                pool.submit_wait_and_signal_batch(&ctx, &dup_pair, None),
+                Err(GpuError::SyncObj(_))
+            ));
+
+            // Submit the valid acquire wait batch and expect both semaphores to reclaim.
+            assert!(
+                pool.submit_wait_and_signal_batch(&ctx, &[acquire], None)
+                    .expect("submit wait batch")
+                    .is_none()
+            );
+            expected_reclaims = 2;
+        } else {
+            // Even when Mesa returns `-1` (already signaled), verify pool capacity cap (2).
+            let second_rel = pool
+                .prepare_release_sync()
+                .expect("allocate 2nd semaphore up to cap");
+            assert_eq!(pool.stats().total_allocated, 2);
+            assert!(matches!(
+                pool.prepare_release_sync(),
+                Err(GpuError::SyncObj(_))
+            ));
+            pool.cancel_release(second_rel);
+        }
+
+        // Wait non-blockingly for the submitted batch(es) to complete.
+        let mut reclaimed = 0;
         for _ in 0..200 {
-            total_reclaimed += pool.reclaim_completed(&ctx);
-            if total_reclaimed >= 2 {
+            reclaimed += pool.reclaim_completed(&ctx);
+            if reclaimed >= expected_reclaims {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert_eq!(total_reclaimed, 2);
+        assert_eq!(reclaimed, expected_reclaims);
         assert_eq!(pool.stats().in_flight_semaphores, 0);
-        assert_eq!(pool.stats().idle_semaphores, 2);
 
-        // Exercise wgpu::SubmissionIndex-based retirement on a real semaphore handle.
+        // 6. Exercise wgpu::SubmissionIndex-based retirement on a real semaphore handle.
         let wgpu_rel = pool
             .prepare_release_sync()
             .expect("reuse idle semaphore for wgpu retirement");
@@ -1831,14 +2325,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(reclaimed_wgpu, 1);
-        assert_eq!(pool.stats().idle_semaphores, 2);
 
-        // Exercise optional fence SYNC_FD export if supported by this physical device.
+        // 7. Exercise optional fence SYNC_FD export (accepting both Some(fd) and None for -1).
         if pool.supports_fence_sync_fd_export() {
             let fence_fd = pool
                 .export_fence_sync_fd(&ctx)
-                .expect("export_fence_sync_fd")
-                .expect("must return OwnedFd in ExplicitSync mode");
+                .expect("export_fence_sync_fd must succeed");
             drop(fence_fd);
             for _ in 0..200 {
                 let _ = pool.reclaim_completed(&ctx);
@@ -1850,15 +2342,44 @@ mod tests {
             assert!(pool.tracker.in_flight_batches.is_empty());
         }
 
-        // Verify cancel_release returns immediately to idle.
-        let cancelled_rel = pool.prepare_release_sync().expect("prepare cancel release");
-        pool.cancel_release(cancelled_rel);
-        assert_eq!(pool.stats().idle_semaphores, 2);
-
-        // Verify explicit destroy before `ctx` drops is clean and idempotent.
+        // 8. Exercise teardown with in-flight VulkanFence and WgpuSubmission batches.
+        let inflight_rel = pool
+            .prepare_release_sync()
+            .expect("prepare in-flight teardown release");
+        let _ = pool
+            .submit_wait_and_signal_batch(&ctx, &[], Some(&inflight_rel))
+            .expect("submit in-flight teardown batch");
         pool.destroy();
         pool.destroy();
         assert_eq!(pool.stats().total_allocated, 0);
         assert_eq!(pool.mode(), SyncMode::ImplicitFallback);
+
+        // 9. Exercise Drop with an in-flight WgpuSubmission batch (drains via device_wait_idle).
+        {
+            let mut drop_pool = ExplicitSyncPool::with_max_pool_size(&ctx, 2);
+            let rel = drop_pool
+                .prepare_release_sync()
+                .expect("prepare drop_pool release");
+            let sub = ctx.queue().submit(std::iter::empty());
+            drop_pool.retire_in_flight(Vec::new(), Some(rel), Some(sub));
+            assert_eq!(drop_pool.stats().in_flight_semaphores, 1);
+        }
+
+        // 10. Exercise reset_for_gpu_lost with an in-flight batch + ctx.gpu_lost() error check.
+        let mut lost_pool = ExplicitSyncPool::with_max_pool_size(&ctx, 2);
+        let lost_rel = lost_pool
+            .prepare_release_sync()
+            .expect("prepare lost_pool release");
+        let _ = lost_pool
+            .submit_wait_and_signal_batch(&ctx, &[], Some(&lost_rel))
+            .expect("submit lost_pool batch");
+        ctx.mark_lost();
+        assert!(matches!(
+            lost_pool.submit_wait_and_signal_batch(&ctx, &[], None),
+            Err(GpuError::DeviceLost)
+        ));
+        lost_pool.reset_for_gpu_lost();
+        assert_eq!(lost_pool.stats().total_allocated, 0);
+        assert_eq!(lost_pool.mode(), SyncMode::ImplicitFallback);
     }
 }
