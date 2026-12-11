@@ -2,8 +2,8 @@
 //!
 //! Supports both stateless `compute(ctx)` plugins and stateful per-workspace plugins exporting
 //! optional `init_workspace(ctx)`, `migrate_workspace(saved, ctx)`, `on_event(state, event, ctx)`,
-//! `on_command(state, command, args, ctx)`, and `overview_order(state, ctx)` hooks with live
-//! hot-reload state preservation.
+//! `on_command(state, command, args, ctx)`, `overview_order(state, ctx)`, and
+//! `compute_overview(state, overview_ctx)` hooks with live hot-reload state preservation.
 
 use std::{
     collections::BTreeMap,
@@ -13,8 +13,9 @@ use std::{
 
 use kylver_core::{
     Anchor, DecorationStyle, Direction, DragKind, GesturePhase, LayoutEffects, LayoutEngine,
-    LayoutEvent, LayoutInput, LayoutOutput, LayoutValue, MasterFallbackLayout, Rect, TabEntrySpec,
-    TabPosition, TabStripSpec, WindowId, WindowPose, WorkspaceTarget,
+    LayoutEvent, LayoutInput, LayoutOutput, LayoutValue, MasterFallbackLayout, OverviewLayout,
+    OverviewLayoutInput, Rect, TabEntrySpec, TabPosition, TabStripSpec, WindowId, WindowPose,
+    WorkspaceTarget,
 };
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, RegistryKey, Table, Value};
 use tracing::{info, warn};
@@ -53,6 +54,7 @@ struct LayoutHooks {
     on_event: Option<RegistryKey>,
     on_command: Option<RegistryKey>,
     overview_order: Option<RegistryKey>,
+    compute_overview: Option<RegistryKey>,
     init_workspace: Option<RegistryKey>,
     migrate_workspace: Option<RegistryKey>,
 }
@@ -132,6 +134,12 @@ impl LuauLayoutPlugin {
             on_event: resolve_optional_hook(&lua, &module, &manifest.id, "on_event")?,
             on_command: resolve_optional_hook(&lua, &module, &manifest.id, "on_command")?,
             overview_order: resolve_optional_hook(&lua, &module, &manifest.id, "overview_order")?,
+            compute_overview: resolve_optional_hook(
+                &lua,
+                &module,
+                &manifest.id,
+                "compute_overview",
+            )?,
             init_workspace: resolve_optional_hook(&lua, &module, &manifest.id, "init_workspace")?,
             migrate_workspace: resolve_optional_hook(
                 &lua,
@@ -427,6 +435,58 @@ impl LuauLayoutPlugin {
         })
     }
 
+    /// Evaluates optional `module.compute_overview(state, overview_ctx)` inside the sandbox budget
+    /// and parses the returned `{ poses = { [id] = WindowPose }, camera_x = number? }` table or
+    /// `nil`.
+    ///
+    /// # Errors
+    /// Returns [`LuauError`] if execution fails, times out, or returns malformed overview poses.
+    pub fn compute_overview_layout(
+        &mut self,
+        workspace: u32,
+        input: &OverviewLayoutInput,
+    ) -> Result<Option<OverviewLayout>, LuauError> {
+        let Some(compute_overview_key) = self.hooks.compute_overview.as_ref() else {
+            return Ok(None);
+        };
+
+        let plugin_id = self.manifest.id.as_str();
+        let workspace = workspace.max(1);
+        let budget = self.budget;
+
+        let lua = &self.lua;
+        let hooks = &self.hooks;
+        let defaults_key = &self.defaults_key;
+        let workspace_states = &mut self.workspace_states;
+        let pending_snapshots = &mut self.pending_snapshots;
+
+        run_with_budget(lua, plugin_id, budget, || {
+            let hook: Function = lua.registry_value(compute_overview_key)?;
+            let defaults_tbl: Table = lua.registry_value(defaults_key)?;
+            let ctx = build_overview_ctx(lua, input, defaults_tbl)?;
+            let state_val = if let Some(reg_key) = workspace_states.get(&workspace) {
+                lua.registry_value::<Value>(reg_key)?
+            } else if hooks.migrate_workspace.is_none()
+                && let Some(saved_json) = pending_snapshots.remove(&workspace)
+            {
+                let saved_val = lua.to_value(&saved_json)?;
+                store_workspace_state(lua, workspace, saved_val.clone(), workspace_states)?;
+                saved_val
+            } else {
+                Value::Nil
+            };
+            let ret: Value = hook.call((state_val, ctx))?;
+            match ret {
+                Value::Nil => Ok(None),
+                Value::Table(tbl) => parse_overview_result(plugin_id, &tbl, input).map(Some),
+                other => Err(mlua::Error::RuntimeError(format!(
+                    "plugin `{plugin_id}` compute_overview must return nil or overview result table, got {}",
+                    other.type_name()
+                ))),
+            }
+        })
+    }
+
     /// Drops any live or pending state associated with `workspace`.
     pub fn drop_workspace(&mut self, workspace: u32) {
         let normalized = workspace.max(1);
@@ -487,6 +547,15 @@ impl LayoutEngine for LuauLayoutPlugin {
                 None
             }
         }
+    }
+
+    fn compute_overview(
+        &mut self,
+        workspace: u32,
+        input: &OverviewLayoutInput,
+    ) -> Result<Option<OverviewLayout>, String> {
+        self.compute_overview_layout(workspace, input)
+            .map_err(|err| err.to_string())
     }
 
     fn drop_workspace_state(&mut self, workspace: u32) {
@@ -806,6 +875,30 @@ impl LayoutEngine for LayoutPluginRegistry {
         self.loaded
             .get_mut(&self.active_id)
             .and_then(|plugin| plugin.overview_order(workspace, input))
+    }
+
+    fn compute_overview(
+        &mut self,
+        workspace: u32,
+        input: &OverviewLayoutInput,
+    ) -> Result<Option<OverviewLayout>, String> {
+        if !input.layout_id.is_empty() && input.layout_id != self.active_id {
+            self.active_id.clone_from(&input.layout_id);
+        }
+        if let Some(plugin) = self.loaded.get_mut(&self.active_id) {
+            match plugin.compute_overview_layout(workspace, input) {
+                Ok(ov) => return Ok(ov),
+                Err(err) => {
+                    warn!(
+                        plugin_id = %self.active_id,
+                        workspace,
+                        error = %err,
+                        "Luau layout plugin compute_overview runtime error; falling back to built-in overview strip"
+                    );
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn drop_workspace_state(&mut self, workspace: u32) {
@@ -1140,6 +1233,52 @@ fn build_layout_ctx(lua: &Lua, input: &LayoutInput, defaults_tbl: Table) -> mlua
     Ok(ctx)
 }
 
+fn build_overview_ctx(
+    lua: &Lua,
+    input: &OverviewLayoutInput,
+    defaults_tbl: Table,
+) -> mlua::Result<Table> {
+    let ctx = lua.create_table_with_capacity(0, 12)?;
+    ctx.set("workspace", input.workspace.max(1))?;
+
+    let output = lua.create_table_with_capacity(0, 2)?;
+    output.set("width", input.output_size.width)?;
+    output.set("height", input.output_size.height)?;
+    output.set_readonly(true);
+    ctx.set("output", output)?;
+
+    ctx.set("top_inset", input.top_inset)?;
+    ctx.set("top_hud_inset", f64::from(input.top_hud_inset))?;
+    ctx.set("camera_x", f64::from(input.camera_x))?;
+    ctx.set("manual_pan", input.manual_pan)?;
+    ctx.set("zoom", f64::from(input.zoom))?;
+    ctx.set("card_gap", f64::from(input.card_gap))?;
+    ctx.set("label_height", f64::from(input.label_height))?;
+    ctx.set("label_gap", f64::from(input.label_gap))?;
+
+    let items = lua.create_table_with_capacity(input.items.len(), 0)?;
+    for (idx, win) in input.items.iter().enumerate() {
+        let entry = lua.create_table_with_capacity(0, 8)?;
+        entry.set("id", win.id.0)?;
+        entry.set("width", f64::from(win.width))?;
+        entry.set("height", f64::from(win.height))?;
+        entry.set("selected", win.selected)?;
+        entry.set("hovered", win.hovered)?;
+        entry.set("floating", win.floating)?;
+        entry.set("app_id", win.app_id.as_str())?;
+        entry.set("title", win.title.as_str())?;
+        entry.set_readonly(true);
+        items.set(idx + 1, entry)?;
+    }
+    items.set_readonly(true);
+    ctx.set("items", items)?;
+
+    ctx.set("defaults", defaults_tbl)?;
+    ctx.set_readonly(true);
+
+    Ok(ctx)
+}
+
 fn build_layout_event(lua: &Lua, event: &LayoutEvent) -> mlua::Result<Table> {
     let tbl = lua.create_table()?;
     match event {
@@ -1385,64 +1524,112 @@ fn parse_layout_output(
                 win.id.0
             )));
         };
+        out.insert(win.id, parse_window_pose(plugin_id, &pose_tbl)?);
+    }
+    Ok(out)
+}
 
-        let rect_tbl: Table = pose_tbl.get("rect")?;
-        let x = read_finite_f32(&rect_tbl, "x", 0.0)?;
-        let y = read_finite_f32(&rect_tbl, "y", 0.0)?;
-        let width = read_finite_f32(&rect_tbl, "width", 1.0)?.max(1.0);
-        let height = read_finite_f32(&rect_tbl, "height", 1.0)?.max(1.0);
+fn parse_overview_result(
+    plugin_id: &str,
+    table: &Table,
+    input: &OverviewLayoutInput,
+) -> mlua::Result<OverviewLayout> {
+    let poses_tbl: Table = table.get("poses")?;
+    let camera_x = read_opt_f32(table, "camera_x", input.camera_x)?;
+    let mut poses = BTreeMap::new();
 
-        let scale = read_opt_f32(&pose_tbl, "scale", 1.0)?.clamp(0.05, 4.0);
-        let rotation = read_opt_f32(&pose_tbl, "rotation", 0.0)?;
-        let z_index: i32 = pose_tbl.get::<Option<i32>>("z_index")?.unwrap_or(0);
-        let opacity = read_opt_f32(&pose_tbl, "opacity", 1.0)?.clamp(0.0, 1.0);
-        let hidden = pose_tbl.get::<Option<bool>>("hidden")?.unwrap_or(false);
-        let hover_focusable = pose_tbl
-            .get::<Option<bool>>("hover_focusable")?
-            .unwrap_or(true);
-
-        let anchor = match pose_tbl.get::<Option<Table>>("anchor")? {
-            Some(anchor_tbl) => Anchor {
-                x: read_opt_f32(&anchor_tbl, "x", 0.5)?.clamp(0.0, 1.0),
-                y: read_opt_f32(&anchor_tbl, "y", 0.5)?.clamp(0.0, 1.0),
-            },
-            None => Anchor::default(),
-        };
-
-        let decorations = match pose_tbl.get::<Option<String>>("decorations")?.as_deref() {
-            Some("none") => DecorationStyle::None,
-            Some("tab_strip") => DecorationStyle::TabStrip,
-            Some("floating_titlebar") => DecorationStyle::FloatingTitlebar,
-            Some("tiling_border") | None => DecorationStyle::TilingBorder,
-            Some(other) => {
+    for pair in poses_tbl.pairs::<Value, Value>() {
+        let (key, val) = pair?;
+        let id = match key {
+            Value::Integer(n) if n > 0 => WindowId(n as u64),
+            Value::Number(n) if n.is_finite() && n >= 1.0 && n.fract() == 0.0 => WindowId(n as u64),
+            other => {
                 return Err(mlua::Error::RuntimeError(format!(
-                    "plugin `{plugin_id}` returned unknown decoration style `{other}`"
+                    "plugin `{plugin_id}` compute_overview returned invalid window ID key `{}`",
+                    other.type_name()
                 )));
             }
         };
-
-        let tab_strip = match pose_tbl.get::<Option<Table>>("tab_strip")? {
-            Some(strip_tbl) => Some(parse_tab_strip(plugin_id, &strip_tbl)?),
-            None => None,
+        let Value::Table(pose_tbl) = val else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "plugin `{plugin_id}` compute_overview pose for window {} must be a table",
+                id.0
+            )));
         };
-
-        out.insert(
-            win.id,
-            WindowPose {
-                rect: Rect::new(x, y, width, height),
-                scale,
-                anchor,
-                rotation,
-                z_index,
-                opacity,
-                decorations,
-                hidden,
-                hover_focusable,
-                tab_strip,
-            },
-        );
+        let rect_tbl: Table = pose_tbl.get("rect")?;
+        let _ = read_strict_finite_f32(plugin_id, &rect_tbl, "x")?;
+        let _ = read_strict_finite_f32(plugin_id, &rect_tbl, "y")?;
+        if let Some(raw_scale) = pose_tbl.get::<Option<f64>>("scale")?
+            && !(raw_scale as f32).is_finite()
+        {
+            return Err(mlua::Error::RuntimeError(format!(
+                "plugin `{plugin_id}` compute_overview returned non-finite `scale` for window {}",
+                id.0
+            )));
+        }
+        poses.insert(id, parse_window_pose(plugin_id, &pose_tbl)?);
     }
-    Ok(out)
+
+    Ok(OverviewLayout {
+        poses,
+        cards: Vec::new(),
+        camera_x,
+    })
+}
+
+fn parse_window_pose(plugin_id: &str, pose_tbl: &Table) -> mlua::Result<WindowPose> {
+    let rect_tbl: Table = pose_tbl.get("rect")?;
+    let x = read_finite_f32(&rect_tbl, "x", 0.0)?;
+    let y = read_finite_f32(&rect_tbl, "y", 0.0)?;
+    let width = read_finite_f32(&rect_tbl, "width", 1.0)?.max(1.0);
+    let height = read_finite_f32(&rect_tbl, "height", 1.0)?.max(1.0);
+
+    let scale = read_opt_f32(pose_tbl, "scale", 1.0)?.clamp(0.05, 4.0);
+    let rotation = read_opt_f32(pose_tbl, "rotation", 0.0)?;
+    let z_index: i32 = pose_tbl.get::<Option<i32>>("z_index")?.unwrap_or(0);
+    let opacity = read_opt_f32(pose_tbl, "opacity", 1.0)?.clamp(0.0, 1.0);
+    let hidden = pose_tbl.get::<Option<bool>>("hidden")?.unwrap_or(false);
+    let hover_focusable = pose_tbl
+        .get::<Option<bool>>("hover_focusable")?
+        .unwrap_or(true);
+
+    let anchor = match pose_tbl.get::<Option<Table>>("anchor")? {
+        Some(anchor_tbl) => Anchor {
+            x: read_opt_f32(&anchor_tbl, "x", 0.5)?.clamp(0.0, 1.0),
+            y: read_opt_f32(&anchor_tbl, "y", 0.5)?.clamp(0.0, 1.0),
+        },
+        None => Anchor::default(),
+    };
+
+    let decorations = match pose_tbl.get::<Option<String>>("decorations")?.as_deref() {
+        Some("none") => DecorationStyle::None,
+        Some("tab_strip") => DecorationStyle::TabStrip,
+        Some("floating_titlebar") => DecorationStyle::FloatingTitlebar,
+        Some("tiling_border") | None => DecorationStyle::TilingBorder,
+        Some(other) => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "plugin `{plugin_id}` returned unknown decoration style `{other}`"
+            )));
+        }
+    };
+
+    let tab_strip = match pose_tbl.get::<Option<Table>>("tab_strip")? {
+        Some(strip_tbl) => Some(parse_tab_strip(plugin_id, &strip_tbl)?),
+        None => None,
+    };
+
+    Ok(WindowPose {
+        rect: Rect::new(x, y, width, height),
+        scale,
+        anchor,
+        rotation,
+        z_index,
+        opacity,
+        decorations,
+        hidden,
+        hover_focusable,
+        tab_strip,
+    })
 }
 
 fn parse_tab_strip(plugin_id: &str, tbl: &Table) -> mlua::Result<TabStripSpec> {
@@ -1481,22 +1668,35 @@ fn parse_tab_strip(plugin_id: &str, tbl: &Table) -> mlua::Result<TabStripSpec> {
     })
 }
 
+fn read_strict_finite_f32(plugin_id: &str, table: &Table, key: &str) -> mlua::Result<f32> {
+    let val: f64 = table.get(key)?;
+    let cast = val as f32;
+    if !cast.is_finite() {
+        return Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}` compute_overview returned non-finite `{key}`"
+        )));
+    }
+    Ok(cast)
+}
+
 fn read_finite_f32(table: &Table, key: &str, fallback: f32) -> mlua::Result<f32> {
     let val: f64 = table.get(key)?;
-    if !val.is_finite() {
+    let cast = val as f32;
+    if !cast.is_finite() {
         return Ok(fallback);
     }
-    Ok(val as f32)
+    Ok(cast)
 }
 
 fn read_opt_f32(table: &Table, key: &str, default: f32) -> mlua::Result<f32> {
     let Some(val) = table.get::<Option<f64>>(key)? else {
         return Ok(default);
     };
-    if !val.is_finite() {
+    let cast = val as f32;
+    if !cast.is_finite() {
         return Ok(default);
     }
-    Ok(val as f32)
+    Ok(cast)
 }
 
 #[cfg(test)]
@@ -2130,5 +2330,297 @@ return M
         assert!(reg_snaps.contains_key(&2));
         let reset_poses = reg.compute(&input_ws1).expect("reg compute after drop(0)");
         assert_eq!(reset_poses[&WindowId(1)].rect.x, 0.0);
+    }
+
+    #[test]
+    fn compute_overview_hook_runs_in_sandbox_and_registry_falls_back_on_error() {
+        use kylver_core::{OverviewLayoutInput, OverviewWindow};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+
+        let grid_script = r#"
+local M = {}
+
+function M.init_workspace(_ctx)
+    return { tag = 42 }
+end
+
+function M.compute(ctx, _state)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = { rect = { x = 0, y = 0, width = 800, height = 600 } }
+    end
+    return out
+end
+
+function M.compute_overview(state, ctx)
+    if #ctx.items == 0 then
+        return nil
+    end
+    assert(ctx.workspace == 1, "expected workspace 1")
+    assert(ctx.output.width == 1600 and ctx.output.height == 900, "output size mismatch")
+    assert(ctx.top_inset == 32, "top_inset mismatch")
+    assert(ctx.top_hud_inset == 56, "top_hud_inset mismatch")
+    assert(ctx.defaults.cols == 2, "defaults mismatch")
+    assert(state ~= nil and state.tag == 42, "workspace state missing")
+
+    local poses = {}
+    for idx, item in ipairs(ctx.items) do
+        poses[item.id] = {
+            rect = {
+                x = (idx - 1) * 500 + 40,
+                y = ctx.top_inset + ctx.top_hud_inset + 20,
+                width = item.width,
+                height = item.height,
+            },
+            scale = if item.selected then 0.55 else 0.45,
+            opacity = if item.selected then 1.0 else 0.85,
+            z_index = if item.selected then 50 else 10 + idx,
+        }
+    end
+    return {
+        poses = poses,
+        camera_x = 12.5,
+    }
+end
+
+return M
+"#;
+        let _grid = write_inline_plugin(
+            &root.join("grid"),
+            "test.grid",
+            "[defaults]\ncols = 2\n",
+            grid_script,
+        );
+
+        let broken_script = r#"
+local M = {}
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = { rect = { x = 0, y = 0, width = 800, height = 600 } }
+    end
+    return out
+end
+function M.compute_overview(_state, _ctx)
+    error("boom in compute_overview")
+end
+return M
+"#;
+        let _broken = write_inline_plugin(&root.join("broken"), "test.broken", "", broken_script);
+
+        let mut reg = LayoutPluginRegistry::discover(vec![root], Some("test.grid"));
+
+        // Hydrate workspace 1 state first via compute.
+        let mut layout_in = base_input();
+        layout_in.layout_id = "test.grid".to_owned();
+        let _ = reg.compute(&layout_in).expect("compute");
+
+        let ov_input = OverviewLayoutInput {
+            workspace: 1,
+            layout_id: "test.grid".to_owned(),
+            output_size: Size::new(1600, 900),
+            top_inset: 32,
+            top_hud_inset: 56.0,
+            items: vec![
+                OverviewWindow {
+                    id: WindowId(1),
+                    width: 800.0,
+                    height: 600.0,
+                    selected: true,
+                    hovered: false,
+                    floating: false,
+                    app_id: "foot".to_owned(),
+                    title: "terminal".to_owned(),
+                },
+                OverviewWindow {
+                    id: WindowId(2),
+                    width: 900.0,
+                    height: 700.0,
+                    selected: false,
+                    hovered: true,
+                    floating: false,
+                    app_id: "firefox".to_owned(),
+                    title: "browser".to_owned(),
+                },
+            ],
+            camera_x: 0.0,
+            manual_pan: false,
+            zoom: 0.52,
+            card_gap: 28.0,
+            label_height: 56.0,
+            label_gap: 12.0,
+        };
+
+        let ov = reg
+            .compute_overview(1, &ov_input)
+            .expect("compute_overview ok")
+            .expect("custom overview layout");
+        assert_eq!(ov.camera_x, 12.5);
+        assert_eq!(ov.poses.len(), 2);
+        assert_eq!(ov.poses[&WindowId(1)].rect.x, 40.0);
+        assert_eq!(ov.poses[&WindowId(1)].rect.y, 108.0);
+        assert_eq!(ov.poses[&WindowId(1)].scale, 0.55);
+        assert_eq!(ov.poses[&WindowId(2)].rect.x, 540.0);
+        assert_eq!(ov.poses[&WindowId(2)].scale, 0.45);
+
+        // Returning `nil` from Luau yields `Ok(None)`.
+        let mut empty_ov = ov_input.clone();
+        empty_ov.items.clear();
+        assert!(
+            reg.compute_overview(1, &empty_ov)
+                .expect("nil compute_overview")
+                .is_none()
+        );
+
+        // Runtime error in `compute_overview` logs warning and falls back to `Ok(None)` in registry.
+        let mut broken_ov = ov_input.clone();
+        broken_ov.layout_id = "test.broken".to_owned();
+        assert!(
+            reg.compute_overview(1, &broken_ov)
+                .expect("registry fallback on compute_overview error")
+                .is_none()
+        );
+
+        // Hot-reload while in overview hydrates pending workspace snapshots directly when
+        // `migrate_workspace` is absent so preserved state reaches `compute_overview`.
+        reg.rescan_and_reload();
+        let ov_after_reload = reg
+            .compute_overview(1, &ov_input)
+            .expect("compute_overview after hot-reload")
+            .expect("hydrated custom overview after hot-reload");
+        assert_eq!(ov_after_reload.camera_x, 12.5);
+        assert_eq!(ov_after_reload.poses[&WindowId(1)].rect.x, 40.0);
+    }
+
+    #[test]
+    fn compute_overview_rejects_nan_inf_and_f32_overflow_coordinates() {
+        use kylver_core::{OverviewLayoutInput, OverviewWindow};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+
+        let nan_script = r#"
+local M = {}
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = { rect = { x = 0, y = 0, width = 800, height = 600 } }
+    end
+    return out
+end
+function M.compute_overview(_state, ctx)
+    local poses = {}
+    for _, item in ipairs(ctx.items) do
+        poses[item.id] = {
+            rect = { x = 0 / 0, y = 100, width = item.width, height = item.height },
+            scale = 0.5,
+        }
+    end
+    return { poses = poses }
+end
+return M
+"#;
+        let overflow_script = r#"
+local M = {}
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = { rect = { x = 0, y = 0, width = 800, height = 600 } }
+    end
+    return out
+end
+function M.compute_overview(_state, ctx)
+    local poses = {}
+    for _, item in ipairs(ctx.items) do
+        poses[item.id] = {
+            rect = { x = 1e300, y = 100, width = item.width, height = item.height },
+            scale = 0.5,
+        }
+    end
+    return { poses = poses }
+end
+return M
+"#;
+        let inf_scale_script = r#"
+local M = {}
+function M.compute(ctx)
+    local out = {}
+    for _, w in ipairs(ctx.windows) do
+        out[w.id] = { rect = { x = 0, y = 0, width = 800, height = 600 } }
+    end
+    return out
+end
+function M.compute_overview(_state, ctx)
+    local poses = {}
+    for _, item in ipairs(ctx.items) do
+        poses[item.id] = {
+            rect = { x = 100, y = 100, width = item.width, height = item.height },
+            scale = 1e300,
+        }
+    end
+    return { poses = poses }
+end
+return M
+"#;
+        let mut nan_plugin = write_inline_plugin(&root.join("nan"), "test.nan", "", nan_script);
+        let mut overflow_plugin =
+            write_inline_plugin(&root.join("overflow"), "test.overflow", "", overflow_script);
+        let mut inf_scale_plugin = write_inline_plugin(
+            &root.join("infscale"),
+            "test.infscale",
+            "",
+            inf_scale_script,
+        );
+
+        let base_ov = OverviewLayoutInput {
+            workspace: 1,
+            layout_id: "test.nan".to_owned(),
+            output_size: Size::new(1600, 900),
+            top_inset: 0,
+            top_hud_inset: 0.0,
+            items: vec![OverviewWindow {
+                id: WindowId(1),
+                width: 800.0,
+                height: 600.0,
+                selected: true,
+                hovered: false,
+                floating: false,
+                app_id: "foot".to_owned(),
+                title: "term".to_owned(),
+            }],
+            camera_x: 0.0,
+            manual_pan: false,
+            zoom: 0.52,
+            card_gap: 28.0,
+            label_height: 56.0,
+            label_gap: 12.0,
+        };
+
+        assert!(nan_plugin.compute_overview_layout(1, &base_ov).is_err());
+        assert!(
+            overflow_plugin
+                .compute_overview_layout(1, &base_ov)
+                .is_err()
+        );
+        assert!(
+            inf_scale_plugin
+                .compute_overview_layout(1, &base_ov)
+                .is_err()
+        );
+
+        // Registry catches errors and falls back cleanly to Ok(None).
+        let mut reg = LayoutPluginRegistry::discover(vec![root], Some("test.nan"));
+        for id in ["test.nan", "test.overflow", "test.infscale"] {
+            let mut ov = base_ov.clone();
+            ov.layout_id = id.to_owned();
+            assert!(
+                reg.compute_overview(1, &ov)
+                    .expect("registry fallback")
+                    .is_none(),
+                "plugin `{id}` should fall back to Ok(None)"
+            );
+        }
     }
 }

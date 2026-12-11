@@ -13,6 +13,12 @@ pub const MIN_ROUNDNESS: f32 = 0.0;
 pub const MAX_ROUNDNESS: f32 = 2.0;
 /// Default bundled window decoration pack identifier.
 pub const DEFAULT_DECORATION_ID: &str = "kylver.default";
+/// Default vertical gap in logical pixels between adjacent workspaces during vertical slide
+/// transitions.
+pub const DEFAULT_WORKSPACE_SLIDE_GAP: f32 = 24.0;
+/// Maximum allowed vertical gap in logical pixels between adjacent workspaces during vertical
+/// slide transitions.
+pub const MAX_WORKSPACE_SLIDE_GAP: f32 = 256.0;
 
 /// Surface background tokens (`surface.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -239,6 +245,9 @@ pub struct MotionTokens {
     pub spring_damping: f32,
     /// Master switch enabling or disabling UI animations.
     pub animations_enabled: bool,
+    /// Vertical gap in logical pixels between adjacent workspaces during vertical slide
+    /// transitions.
+    pub workspace_slide_gap: f32,
 }
 
 impl Default for MotionTokens {
@@ -255,10 +264,11 @@ impl MotionTokens {
             spring_stiffness: 420.0,
             spring_damping: 34.0,
             animations_enabled: true,
+            workspace_slide_gap: DEFAULT_WORKSPACE_SLIDE_GAP,
         }
     }
 
-    /// Clamps spring constants into stable positive ranges.
+    /// Clamps spring constants and workspace slide gap into stable bounds.
     #[must_use]
     pub fn normalized(self) -> Self {
         let defaults = Self::dark_default();
@@ -271,6 +281,12 @@ impl MotionTokens {
             ),
             spring_damping: clamp_finite(self.spring_damping, 1.0, 500.0, defaults.spring_damping),
             animations_enabled: self.animations_enabled,
+            workspace_slide_gap: clamp_finite(
+                self.workspace_slide_gap,
+                0.0,
+                MAX_WORKSPACE_SLIDE_GAP,
+                defaults.workspace_slide_gap,
+            ),
         }
     }
 }

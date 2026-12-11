@@ -393,6 +393,28 @@ mod tests {
             ),
             (
                 ControlRequest::Overview {
+                    action: OverviewAction::SetFilter {
+                        query: "firefox".to_owned(),
+                    },
+                },
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::Overview {
+                    action: OverviewAction::SetFilter {
+                        query: String::new(),
+                    },
+                },
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::Overview {
                     action: OverviewAction::Close { confirm: false },
                 },
                 ControlResponse::ok_data(
@@ -424,6 +446,16 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(err.is_empty());
         assert_eq!(out.trim(), "Overview opened");
+
+        let (code, out, err) = run_cli(&sock_path, &["overview", "filter", "firefox"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Overview filter set to \"firefox\"");
+
+        let (code, out, err) = run_cli(&sock_path, &["overview", "filter", ""]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Cleared overview filter");
 
         let (code, out, err) = run_cli(&sock_path, &["overview", "close", "--cancel"]);
         assert_eq!(code, ExitCode::SUCCESS);

@@ -146,6 +146,40 @@ export type LayoutEffects = {
 	drop_preview: Rect?,
 }
 
+export type OverviewWindow = {
+	id: number,
+	width: number,
+	height: number,
+	selected: boolean,
+	hovered: boolean,
+	floating: boolean,
+	app_id: string,
+	title: string,
+}
+
+export type OverviewContext = {
+	workspace: number,
+	output: {
+		width: number,
+		height: number,
+	},
+	top_inset: number,
+	top_hud_inset: number,
+	items: { OverviewWindow },
+	camera_x: number,
+	manual_pan: boolean,
+	zoom: number,
+	card_gap: number,
+	label_height: number,
+	label_gap: number,
+	defaults: { [string]: LayoutValue },
+}
+
+export type OverviewResult = {
+	poses: { [number]: WindowPose },
+	camera_x: number?,
+}
+
 export type LayoutPlugin<S = any> = {
 	init_workspace: ((ctx: LayoutContext) -> S)?,
 	migrate_workspace: ((saved: any, ctx: LayoutContext) -> S)?,
@@ -158,5 +192,6 @@ export type LayoutPlugin<S = any> = {
 	) -> (S, LayoutEffects?))?,
 	commands: { [string]: { description: string } }?,
 	overview_order: ((state: S, ctx: LayoutContext) -> { number })?,
+	compute_overview: ((state: S?, ctx: OverviewContext) -> OverviewResult?)?,
 	compute: (ctx: LayoutContext, state: S?) -> { [number]: WindowPose },
 }

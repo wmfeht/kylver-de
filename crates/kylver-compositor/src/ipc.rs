@@ -537,15 +537,30 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                         "Overview cancelled"
                     }
                 }
+                OverviewAction::SetFilter { query } => {
+                    if !state.core.is_overview_active() {
+                        return DispatchOutcome::Immediate(ControlResponse::err(
+                            "Overview is not active",
+                        ));
+                    }
+                    state.dispatch(Action::OverviewSetFilter(query));
+                    if state.core.overview().filter_query.is_empty() {
+                        "Cleared overview filter"
+                    } else {
+                        "Overview filter updated"
+                    }
+                }
             };
             let ov = state.core.overview();
-            let (selected_window_id, window_ids) = if ov.active {
+            let (selected_window_id, window_ids, filter_query, total_window_count) = if ov.active {
                 (
                     ov.selected.map(|id| id.0),
                     ov.items.iter().map(|id| id.0).collect::<Vec<u64>>(),
+                    ov.filter_query.clone(),
+                    ov.all_items.len(),
                 )
             } else {
-                (None, Vec::new())
+                (None, Vec::new(), String::new(), 0)
             };
             DispatchOutcome::Immediate(ControlResponse::ok_data(
                 msg,
@@ -554,6 +569,8 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                     "workspace": ov.workspace,
                     "selected_window_id": selected_window_id,
                     "window_ids": window_ids,
+                    "filter_query": filter_query,
+                    "total_window_count": total_window_count,
                 }),
             ))
         }
@@ -1386,10 +1403,31 @@ mod tests {
         let w1 = state.core.allocate_window_id();
         let w2 = state.core.allocate_window_id();
         state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "org.mozilla.firefox".to_owned(),
+            title: "Firefox Browser".to_owned(),
+        });
         state.dispatch(Action::WindowAdded { id: w2 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w2,
+            app_id: "code-oss".to_owned(),
+            title: "kylver-de — Code".to_owned(),
+        });
 
-        // Initially inactive: snapshot.overview is None.
+        // Initially inactive: snapshot.overview is None and SetFilter returns an error.
         assert_eq!(state.compositor_snapshot().overview, None);
+        let DispatchOutcome::Immediate(inactive_err) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "fire".to_owned(),
+                },
+            },
+        ) else {
+            panic!("expected immediate Err response for SetFilter while overview is inactive");
+        };
+        assert!(matches!(inactive_err, ControlResponse::Err { .. }));
 
         // Open overview via IPC and verify both IPC payload and compositor_snapshot().overview.
         let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
@@ -1406,6 +1444,8 @@ mod tests {
         assert_eq!(open_data["workspace"], json!(1));
         assert_eq!(open_data["selected_window_id"], json!(w2.0));
         assert_eq!(open_data["window_ids"], json!([w1.0, w2.0]));
+        assert_eq!(open_data["filter_query"], json!(""));
+        assert_eq!(open_data["total_window_count"], json!(2));
         assert_eq!(
             state.compositor_snapshot().overview,
             Some(OverviewSnapshot {
@@ -1413,10 +1453,59 @@ mod tests {
                 workspace: 1,
                 selected_window_id: Some(w2.0),
                 window_ids: vec![w1.0, w2.0],
+                filter_query: String::new(),
+                total_window_count: 2,
             })
         );
 
-        // Toggle closes overview and must clear selected_window_id / window_ids (no stale data).
+        // SetFilter narrows visible window_ids while preserving total_window_count.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::SetFilter");
+        };
+        assert_eq!(message.as_deref(), Some("Overview filter updated"));
+        let filtered_data = data.expect("overview filtered data");
+        assert_eq!(filtered_data["active"], json!(true));
+        assert_eq!(filtered_data["selected_window_id"], json!(w1.0));
+        assert_eq!(filtered_data["window_ids"], json!([w1.0]));
+        assert_eq!(filtered_data["filter_query"], json!("firefox"));
+        assert_eq!(filtered_data["total_window_count"], json!(2));
+        assert_eq!(
+            state.compositor_snapshot().overview,
+            Some(OverviewSnapshot {
+                active: true,
+                workspace: 1,
+                selected_window_id: Some(w1.0),
+                window_ids: vec![w1.0],
+                filter_query: "firefox".to_owned(),
+                total_window_count: 2,
+            })
+        );
+
+        // Clearing filter via empty/whitespace SetFilter restores all windows.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "   ".to_owned(),
+                },
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::SetFilter clear");
+        };
+        assert_eq!(message.as_deref(), Some("Cleared overview filter"));
+        let cleared_data = data.expect("overview cleared data");
+        assert_eq!(cleared_data["window_ids"], json!([w1.0, w2.0]));
+        assert_eq!(cleared_data["filter_query"], json!(""));
+        assert_eq!(cleared_data["total_window_count"], json!(2));
+
+        // Toggle closes overview and must clear selected_window_id / window_ids / filter fields.
         let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
             &mut state,
             ControlRequest::Overview {
@@ -1430,6 +1519,8 @@ mod tests {
         assert_eq!(closed_data["active"], json!(false));
         assert_eq!(closed_data["selected_window_id"], json!(null));
         assert_eq!(closed_data["window_ids"], json!([]));
+        assert_eq!(closed_data["filter_query"], json!(""));
+        assert_eq!(closed_data["total_window_count"], json!(0));
         assert_eq!(state.compositor_snapshot().overview, None);
 
         // Open then explicitly close with confirm = false (cancel).

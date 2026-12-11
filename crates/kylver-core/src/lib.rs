@@ -26,10 +26,12 @@ pub use layout_contract::{
 };
 pub use overview::{
     DEFAULT_OVERVIEW_CARD_GAP, DEFAULT_OVERVIEW_LABEL_GAP, DEFAULT_OVERVIEW_LABEL_HEIGHT,
-    DEFAULT_OVERVIEW_ZOOM, OverviewCardGeometry, OverviewLayout, OverviewState,
-    compute_overview_poses, hit_test_card_or_label,
+    DEFAULT_OVERVIEW_ZOOM, MAX_OVERVIEW_FILTER_CHARS, OVERVIEW_FILTER_HUD_INSET,
+    OverviewCardGeometry, OverviewFilterResult, OverviewLayout, OverviewLayoutInput, OverviewState,
+    OverviewWindow, compute_overview_poses, derive_overview_cards, filter_overview_items,
+    hit_test_card_or_label, match_overview_window,
 };
-pub use spring::{SpringConfig, SpringReconciler, SpringScalar};
+pub use spring::{ReconciledWindow, SpringConfig, SpringReconciler, SpringScalar};
 
 /// Unique compositor-assigned identifier for a managed toplevel window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -295,6 +297,20 @@ pub trait LayoutEngine {
     /// tabs) for `Mod+O` overview mode on `workspace`, or `None` to fall back to compositor order.
     fn overview_order(&mut self, _workspace: u32, _input: &LayoutInput) -> Option<Vec<WindowId>> {
         None
+    }
+
+    /// Optionally computes custom zero-reflow overview poses for the already-filtered
+    /// `input.items`. Returning `Ok(None)` uses the built-in horizontal strip
+    /// ([`compute_overview_poses`]).
+    ///
+    /// # Errors
+    /// Returns a human-readable error description if custom overview layout evaluation fails.
+    fn compute_overview(
+        &mut self,
+        _workspace: u32,
+        _input: &OverviewLayoutInput,
+    ) -> Result<Option<OverviewLayout>, String> {
+        Ok(None)
     }
 
     /// Releases any plugin-owned state associated with `workspace`.
@@ -1244,6 +1260,16 @@ pub enum Action {
     OverviewPanCamera(f32),
     /// Preview an adjacent workspace inside overview mode by `delta` (clamped to `>= 1`).
     OverviewSwitchWorkspaceDelta(i32),
+    /// Append UTF-8 text snippet to the active overview filter query.
+    OverviewFilterAppend(String),
+    /// Remove the last Unicode scalar value from the active overview filter query.
+    OverviewFilterPop,
+    /// Remove the trailing word (and adjacent whitespace) from the active overview filter query.
+    OverviewFilterPopWord,
+    /// Clear the active overview filter query while remaining in overview mode.
+    OverviewFilterClear,
+    /// Replace the active overview filter query directly (used by IPC / `kylverctl`).
+    OverviewSetFilter(String),
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -1411,9 +1437,29 @@ pub fn reduce_with_layout(
             }
         }
         Action::WindowMetadataChanged { id, app_id, title } => {
-            if let Some(win) = state.windows.get_mut(&id) {
+            let mut changed_ws = None;
+            if let Some(win) = state.windows.get_mut(&id)
+                && (win.app_id != app_id || win.title != title)
+            {
                 win.app_id = app_id;
                 win.title = title;
+                changed_ws = Some(win.workspace);
+            }
+            if let Some(ws) = changed_ws
+                && state.overview.active
+                && state.overview.workspace == ws
+                && !state.overview.filter_query.is_empty()
+            {
+                let prev_items = state.overview.items.clone();
+                let prev_selected = state.overview.selected;
+                let prev_hovered = state.overview.hovered;
+                apply_overview_filter(state);
+                if state.overview.items != prev_items
+                    || state.overview.selected != prev_selected
+                    || state.overview.hovered != prev_hovered
+                {
+                    layout_dirty = true;
+                }
             }
         }
         Action::MoveFocusedToWorkspace(ws) => {
@@ -1477,9 +1523,6 @@ pub fn reduce_with_layout(
                 );
                 if state.overview.active && state.overview.workspace == ws {
                     refresh_overview_items(state, &mut layout);
-                    if state.overview.selected.is_none() {
-                        state.overview.selected = Some(id);
-                    }
                 }
                 layout_dirty = true;
             }
@@ -1511,7 +1554,8 @@ pub fn reduce_with_layout(
                 if was_focused && state.focused.is_none() {
                     state.focused = state.active_workspace_window_order().last().copied();
                 }
-                if state.overview.active {
+                if state.overview.active && removed_ws == state.overview.workspace {
+                    state.overview.all_items.retain(|w| *w != id);
                     if let Some(pos) = state.overview.items.iter().position(|w| *w == id) {
                         state.overview.items.remove(pos);
                         if state.overview.selected == Some(id) {
@@ -1526,8 +1570,12 @@ pub fn reduce_with_layout(
                     if state.overview.hovered == Some(id) {
                         state.overview.hovered = None;
                     }
-                    if state.overview.items.is_empty() {
+                    if state.overview.all_items.is_empty() {
                         state.overview.active = false;
+                        state.overview.selected = None;
+                        state.overview.hovered = None;
+                        state.overview.filter_query.clear();
+                        state.overview.items.clear();
                         state.overview.cards.clear();
                         state.overview.manual_pan = false;
                     }
@@ -2277,6 +2325,87 @@ pub fn reduce_with_layout(
                 );
             }
         }
+        Action::OverviewFilterAppend(text) => {
+            if state.overview.active {
+                let mut count = state.overview.filter_query.chars().count();
+                let mut appended = false;
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    if state.overview.filter_query.is_empty() && ch.is_whitespace() {
+                        continue;
+                    }
+                    if count >= MAX_OVERVIEW_FILTER_CHARS {
+                        break;
+                    }
+                    state.overview.filter_query.push(ch);
+                    count += 1;
+                    appended = true;
+                }
+                if appended {
+                    state.overview.manual_pan = false;
+                    apply_overview_filter(state);
+                    layout_dirty = true;
+                }
+            }
+        }
+        Action::OverviewFilterPop => {
+            if state.overview.active && state.overview.filter_query.pop().is_some() {
+                state.overview.manual_pan = false;
+                apply_overview_filter(state);
+                layout_dirty = true;
+            }
+        }
+        Action::OverviewFilterPopWord => {
+            if state.overview.active && !state.overview.filter_query.is_empty() {
+                let prev_len = state.overview.filter_query.len();
+                while state
+                    .overview
+                    .filter_query
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace)
+                {
+                    state.overview.filter_query.pop();
+                }
+                while state
+                    .overview
+                    .filter_query
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace())
+                {
+                    state.overview.filter_query.pop();
+                }
+                if state.overview.filter_query.len() != prev_len {
+                    state.overview.manual_pan = false;
+                    apply_overview_filter(state);
+                    layout_dirty = true;
+                }
+            }
+        }
+        Action::OverviewFilterClear => {
+            if state.overview.active && !state.overview.filter_query.is_empty() {
+                state.overview.filter_query.clear();
+                state.overview.manual_pan = false;
+                apply_overview_filter(state);
+                layout_dirty = true;
+            }
+        }
+        Action::OverviewSetFilter(query) => {
+            if state.overview.active {
+                let sanitized: String = query
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .skip_while(|c| c.is_whitespace())
+                    .take(MAX_OVERVIEW_FILTER_CHARS)
+                    .collect();
+                if state.overview.filter_query != sanitized {
+                    state.overview.filter_query = sanitized;
+                    state.overview.manual_pan = false;
+                    apply_overview_filter(state);
+                    layout_dirty = true;
+                }
+            }
+        }
     }
 
     if (state.focused != prev_focus || force_focus_event) && !state.overview.active {
@@ -2533,6 +2662,7 @@ fn switch_workspace_internal(
         }
         if state.overview.active {
             state.overview.workspace = target_ws;
+            state.overview.filter_query.clear();
             refresh_overview_items(state, layout);
             state.overview.selected = state
                 .focused
@@ -2629,6 +2759,9 @@ fn move_windows_to_workspace_internal(
                     .or_else(|| state.active_workspace_window_order().last().copied());
             }
         }
+        if state.overview.active {
+            refresh_overview_items(state, layout);
+        }
         *layout_dirty = true;
     }
 }
@@ -2650,6 +2783,7 @@ fn open_overview_internal(
     state.overview.hovered = None;
     state.overview.manual_pan = false;
     state.overview.camera_x = 0.0;
+    state.overview.filter_query.clear();
     refresh_overview_items(state, layout);
     state.overview.selected = state
         .focused
@@ -2680,6 +2814,7 @@ fn close_overview_internal(
     state.overview.active = false;
     state.overview.hovered = None;
     state.overview.manual_pan = false;
+    state.overview.filter_query.clear();
     state.overview.cards.clear();
 
     if state.active_workspace != target_ws {
@@ -2704,27 +2839,47 @@ fn close_overview_internal(
 fn refresh_overview_items(state: &mut CompositorState, layout: &mut Option<&mut dyn LayoutEngine>) {
     let ws = state.overview.workspace;
     let fallback = state.workspace_window_order(ws);
-    let mut items = Vec::with_capacity(fallback.len());
+    let mut all_items = Vec::with_capacity(fallback.len());
 
     if let Some(engine) = layout.as_deref_mut() {
         let input = state.layout_input_for_workspace(ws);
         if let Some(plugin_order) = engine.overview_order(ws, &input) {
             for id in plugin_order {
-                if state.windows.get(&id).is_some_and(|w| w.workspace == ws) && !items.contains(&id)
+                if state.windows.get(&id).is_some_and(|w| w.workspace == ws)
+                    && !all_items.contains(&id)
                 {
-                    items.push(id);
+                    all_items.push(id);
                 }
             }
         }
     }
 
     for id in fallback {
-        if !items.contains(&id) {
-            items.push(id);
+        if !all_items.contains(&id) {
+            all_items.push(id);
         }
     }
 
-    state.overview.items = items;
+    state.overview.all_items = all_items;
+    apply_overview_filter(state);
+}
+
+fn apply_overview_filter(state: &mut CompositorState) {
+    let res = filter_overview_items(
+        &state.overview.all_items,
+        &state.overview.filter_query,
+        state.overview.selected,
+        state.overview.hovered,
+        |id| {
+            state
+                .windows
+                .get(&id)
+                .map(|w| (w.title.as_str(), w.app_id.as_str()))
+        },
+    );
+    state.overview.items = res.items;
+    state.overview.selected = res.selected;
+    state.overview.hovered = res.hovered;
 }
 
 fn cycle_active_workspace_layout(state: &mut CompositorState) {
@@ -2743,12 +2898,66 @@ fn cycle_active_workspace_layout(state: &mut CompositorState) {
         .insert(state.active_workspace, next_id);
 }
 
+fn sanitize_plugin_overview(
+    overview: &OverviewState,
+    sizes: &BTreeMap<WindowId, (f32, f32)>,
+    raw: OverviewLayout,
+) -> Option<OverviewLayout> {
+    let mut poses = BTreeMap::new();
+    for &id in &overview.items {
+        let mut pose = raw.poses.get(&id)?.clone();
+        let (orig_w, orig_h) = sizes.get(&id).copied()?;
+        if !pose.rect.x.is_finite() || !pose.rect.y.is_finite() || !pose.scale.is_finite() {
+            return None;
+        }
+        pose.rect.width = orig_w.max(1.0);
+        pose.rect.height = orig_h.max(1.0);
+        pose.scale = pose.scale.clamp(0.15, 1.0);
+        pose.opacity = if pose.opacity.is_finite() {
+            pose.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        pose.anchor.x = if pose.anchor.x.is_finite() {
+            pose.anchor.x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        pose.anchor.y = if pose.anchor.y.is_finite() {
+            pose.anchor.y.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        pose.rotation = if pose.rotation.is_finite() {
+            pose.rotation
+        } else {
+            0.0
+        };
+        pose.hover_focusable = false;
+        pose.tab_strip = None;
+        pose.hidden = false;
+        poses.insert(id, pose);
+    }
+
+    let cards = derive_overview_cards(overview, &poses);
+    let camera_x = if raw.camera_x.is_finite() {
+        raw.camera_x
+    } else {
+        overview.camera_x
+    };
+    Some(OverviewLayout {
+        poses,
+        cards,
+        camera_x,
+    })
+}
+
 fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn LayoutEngine>) {
     if state.overview.active {
         let mut sizes = BTreeMap::new();
         let fallback_w = (state.output_size.width.max(1) as f32 * 0.5).max(1.0);
         let fallback_h = (state.output_size.height - state.top_inset.max(0)).max(1) as f32;
-        for &id in &state.overview.items {
+        for &id in &state.overview.all_items {
             if let Some(win) = state.windows.get(&id) {
                 let w = if win.desired_pose.rect.width >= 1.0 {
                     win.desired_pose.rect.width
@@ -2768,13 +2977,91 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             }
         }
 
-        let ov =
-            compute_overview_poses(&state.overview, &sizes, state.output_size, state.top_inset);
+        let top_hud_inset = if state.overview.filter_query.is_empty() {
+            0.0
+        } else {
+            OVERVIEW_FILTER_HUD_INSET
+        };
+        let ws = state.overview.workspace;
+        let plugin_ov = if let Some(engine) = layout.as_deref_mut() {
+            let ov_items: Vec<OverviewWindow> = state
+                .overview
+                .items
+                .iter()
+                .filter_map(|&id| {
+                    let win = state.windows.get(&id)?;
+                    let &(width, height) = sizes.get(&id)?;
+                    Some(OverviewWindow {
+                        id,
+                        width,
+                        height,
+                        selected: state.overview.selected == Some(id),
+                        hovered: state.overview.hovered == Some(id),
+                        floating: win.floating,
+                        app_id: win.app_id.clone(),
+                        title: win.title.clone(),
+                    })
+                })
+                .collect();
+            let ov_input = OverviewLayoutInput {
+                workspace: ws,
+                layout_id: state.workspace_layout_id(ws).to_owned(),
+                output_size: state.output_size,
+                top_inset: state.top_inset,
+                top_hud_inset,
+                items: ov_items,
+                camera_x: state.overview.camera_x,
+                manual_pan: state.overview.manual_pan,
+                zoom: state.overview.zoom,
+                card_gap: state.overview.card_gap,
+                label_height: state.overview.label_height,
+                label_gap: state.overview.label_gap,
+            };
+            match engine.compute_overview(ws, &ov_input) {
+                Ok(Some(raw)) => sanitize_plugin_overview(&state.overview, &sizes, raw),
+                Ok(None) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let ov = plugin_ov.unwrap_or_else(|| {
+            compute_overview_poses(&state.overview, &sizes, state.output_size, state.top_inset)
+        });
         state.overview.camera_x = ov.camera_x;
         state.overview.cards = ov.cards;
         for (id, pose) in ov.poses {
             if let Some(win) = state.windows.get_mut(&id) {
                 win.desired_pose = pose;
+            }
+        }
+
+        // Apply dismissed fade-out poses for filtered-out windows (`all_items \ items`),
+        // preserving exact `(x, y, width, height)` so zero client reflow ever occurs.
+        for &id in &state.overview.all_items {
+            if state.overview.items.contains(&id) {
+                continue;
+            }
+            if let Some(win) = state.windows.get_mut(&id) {
+                let (orig_w, orig_h) = sizes.get(&id).copied().unwrap_or((
+                    win.desired_pose.rect.width.max(1.0),
+                    win.desired_pose.rect.height.max(1.0),
+                ));
+                let already_dismissed =
+                    win.desired_pose.opacity == 0.0 && win.desired_pose.z_index == -10;
+                let dismissed_scale = if already_dismissed {
+                    win.desired_pose.scale.clamp(0.20, 1.0)
+                } else {
+                    (win.desired_pose.scale * 0.88).max(0.20)
+                };
+                win.desired_pose.rect.width = orig_w.max(1.0);
+                win.desired_pose.rect.height = orig_h.max(1.0);
+                win.desired_pose.opacity = 0.0;
+                win.desired_pose.scale = dismissed_scale;
+                win.desired_pose.z_index = -10;
+                win.desired_pose.hidden = false;
+                win.desired_pose.hover_focusable = false;
+                win.desired_pose.tab_strip = None;
             }
         }
         return;
@@ -4225,5 +4512,454 @@ mod tests {
 
         let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
         assert_eq!(state.active_layout_id(), "kylver.dwindle");
+    }
+
+    #[test]
+    fn overview_filter_actions_sanitize_edit_and_never_emit_configure_window() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "foot".to_owned(),
+                title: "Terminal".to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w2,
+                app_id: "org.mozilla.firefox".to_owned(),
+                title: "GitHub PRs".to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w3,
+                app_id: "code-oss".to_owned(),
+                title: "overview.rs".to_owned(),
+            },
+        );
+
+        let orig_sizes: BTreeMap<WindowId, (f32, f32)> = [w1, w2, w3]
+            .into_iter()
+            .map(|id| {
+                let r = state.window(id).expect("win").desired_pose.rect;
+                (id, (r.width, r.height))
+            })
+            .collect();
+
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert_eq!(state.overview().all_items, vec![w1, w2, w3]);
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+        assert!(state.overview().filter_query.is_empty());
+
+        // Pan manually first so we can verify filter mutations reset `manual_pan`.
+        let _ = reduce(&mut state, Action::OverviewPanCamera(120.0));
+        assert!(state.overview().manual_pan);
+
+        // Leading whitespace when empty is ignored.
+        let fx = reduce(&mut state, Action::OverviewFilterAppend("   ".to_owned()));
+        assert!(fx.is_empty());
+        assert!(state.overview().filter_query.is_empty());
+
+        let prev_w1_scale = state.window(w1).expect("w1").desired_pose.scale;
+        // Leading whitespace + control chars stripped; filters down to code-oss only.
+        let fx = reduce(
+            &mut state,
+            Action::OverviewFilterAppend("  \x07code\n".to_owned()),
+        );
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "overview filtering must never emit ConfigureWindow"
+        );
+        assert_eq!(state.overview().filter_query, "code");
+        assert!(!state.overview().manual_pan);
+        assert_eq!(state.overview().all_items, vec![w1, w2, w3]);
+        assert_eq!(state.overview().items, vec![w3]);
+        assert_eq!(state.overview().selected, Some(w3));
+
+        // Filtered-out windows get dismissed fade pose preserving exact (w, h).
+        let w1_pose = &state.window(w1).expect("w1").desired_pose;
+        assert_eq!(w1_pose.opacity, 0.0);
+        assert_eq!(w1_pose.z_index, -10);
+        assert!(!w1_pose.hidden);
+        assert!(!w1_pose.hover_focusable);
+        assert!(w1_pose.tab_strip.is_none());
+        assert!(
+            (w1_pose.scale - (prev_w1_scale * 0.88).max(0.20)).abs() < 1e-4,
+            "dismissed scale {} should match (prev * 0.88).max(0.20)",
+            w1_pose.scale
+        );
+        for (&id, &(ow, oh)) in &orig_sizes {
+            let r = state.window(id).expect("win").desired_pose.rect;
+            assert_eq!((r.width, r.height), (ow, oh));
+        }
+
+        // Appending second token matches delimiter-normalized app_id "code-oss".
+        let fx = reduce(&mut state, Action::OverviewFilterAppend(" oss".to_owned()));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(state.overview().filter_query, "code oss");
+        assert_eq!(state.overview().items, vec![w3]);
+
+        // Pop single char, then pop word twice back to empty.
+        let _ = reduce(&mut state, Action::OverviewFilterPop);
+        assert_eq!(state.overview().filter_query, "code os");
+        let _ = reduce(&mut state, Action::OverviewFilterPopWord);
+        assert_eq!(state.overview().filter_query, "code ");
+        let _ = reduce(&mut state, Action::OverviewFilterPopWord);
+        assert_eq!(state.overview().filter_query, "");
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+
+        // OverviewSetFilter strips leading whitespace & control chars, so whitespace-only IPC
+        // queries normalize to "" without activating the filter HUD.
+        let _ = reduce(&mut state, Action::OverviewSetFilter("   \t ".to_owned()));
+        assert_eq!(state.overview().filter_query, "");
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+
+        let _ = reduce(&mut state, Action::OverviewSetFilter("   code".to_owned()));
+        assert_eq!(state.overview().filter_query, "code");
+        assert_eq!(state.overview().items, vec![w3]);
+
+        // OverviewSetFilter strips control chars and caps Unicode scalar count at MAX_OVERVIEW_FILTER_CHARS.
+        let long_unicode = format!("\t{}\n", "é".repeat(MAX_OVERVIEW_FILTER_CHARS + 20));
+        let fx = reduce(&mut state, Action::OverviewSetFilter(long_unicode));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(
+            state.overview().filter_query.chars().count(),
+            MAX_OVERVIEW_FILTER_CHARS
+        );
+        assert!(state.overview().items.is_empty());
+        assert_eq!(state.overview().selected, None);
+        assert_eq!(state.overview().hovered, None);
+
+        // Clear restores all items.
+        let _ = reduce(&mut state, Action::OverviewFilterClear);
+        assert!(state.overview().filter_query.is_empty());
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+
+        // Workspace switch in overview clears filter_query (locked decision #1).
+        let _ = reduce(&mut state, Action::OverviewSetFilter("code".to_owned()));
+        assert_eq!(state.overview().filter_query, "code");
+        let fx = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert!(state.is_overview_active());
+        assert_eq!(state.overview().workspace, 2);
+        assert!(state.overview().filter_query.is_empty());
+
+        // Close clears filter_query as well.
+        let _ = reduce(&mut state, Action::OverviewSetFilter("abc".to_owned()));
+        let _ = reduce(&mut state, Action::CloseOverview { confirm: false });
+        assert!(!state.is_overview_active());
+        assert!(state.overview().filter_query.is_empty());
+    }
+
+    #[test]
+    fn overview_window_removed_auto_closes_only_when_all_items_empty_and_metadata_refilters() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "foot".to_owned(),
+                title: "Terminal".to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w2,
+                app_id: "org.mozilla.firefox".to_owned(),
+                title: "Firefox".to_owned(),
+            },
+        );
+
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let _ = reduce(&mut state, Action::OverviewSetFilter("fire".to_owned()));
+        assert_eq!(state.overview().all_items, vec![w1, w2]);
+        assert_eq!(state.overview().items, vec![w2]);
+        assert_eq!(state.overview().selected, Some(w2));
+
+        // Removing the ONLY matching window while `all_items` still has `w1` keeps overview open!
+        let fx = reduce(&mut state, Action::WindowRemoved { id: w2 });
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert!(state.is_overview_active());
+        assert_eq!(state.overview().all_items, vec![w1]);
+        assert!(state.overview().items.is_empty());
+        assert_eq!(state.overview().selected, None);
+
+        // Updating `w1`'s metadata while overview is filtered re-runs filtering automatically.
+        let fx = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "firefox".to_owned(),
+                title: "Firefox Dev".to_owned(),
+            },
+        );
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(state.overview().items, vec![w1]);
+        assert_eq!(state.overview().selected, Some(w1));
+
+        // Adding a non-matching window updates `all_items` without breaking filtered `items`.
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        assert_eq!(state.overview().all_items, vec![w1, w3]);
+        assert_eq!(state.overview().items, vec![w1]);
+        assert_eq!(state.overview().selected, Some(w1));
+
+        // Removing all remaining windows empties `all_items` and auto-closes overview cleanly.
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        assert!(state.is_overview_active());
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w3 });
+        assert!(!state.is_overview_active());
+        assert!(state.overview().all_items.is_empty());
+        assert!(state.overview().filter_query.is_empty());
+    }
+
+    #[test]
+    fn overview_compute_overview_contract_sanitizes_and_falls_back_cleanly() {
+        enum Mode {
+            MaliciousCustom,
+            NonFiniteCoords,
+            NonFiniteScale,
+            OmitMatched,
+            RuntimeError,
+        }
+
+        struct CustomOverviewLayout {
+            mode: Mode,
+            seen_item_ids: Vec<WindowId>,
+            seen_top_hud_inset: f32,
+            rogue_id: WindowId,
+        }
+
+        impl LayoutEngine for CustomOverviewLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn compute_overview(
+                &mut self,
+                _workspace: u32,
+                input: &OverviewLayoutInput,
+            ) -> Result<Option<OverviewLayout>, String> {
+                self.seen_item_ids = input.items.iter().map(|w| w.id).collect();
+                self.seen_top_hud_inset = input.top_hud_inset;
+                match self.mode {
+                    Mode::MaliciousCustom => {
+                        let mut poses = BTreeMap::new();
+                        for (idx, w) in input.items.iter().enumerate() {
+                            poses.insert(
+                                w.id,
+                                WindowPose {
+                                    // Maliciously tries to alter width/height, over-scale, hide,
+                                    // set hover_focusable=true, and attach a tab_strip!
+                                    rect: Rect::new(100.0 + idx as f32 * 400.0, 200.0, 42.0, 42.0),
+                                    scale: 3.5,
+                                    anchor: Anchor { x: 0.5, y: 0.5 },
+                                    rotation: 0.0,
+                                    z_index: 20,
+                                    opacity: 2.5,
+                                    decorations: DecorationStyle::TilingBorder,
+                                    hidden: true,
+                                    hover_focusable: true,
+                                    tab_strip: Some(TabStripSpec {
+                                        position: TabPosition::Top,
+                                        place_within_column: false,
+                                        tabs: vec![TabEntrySpec {
+                                            id: w.id,
+                                            active: true,
+                                            urgent: false,
+                                        }],
+                                    }),
+                                },
+                            );
+                        }
+                        // Also sneaks in a filtered-out window ID!
+                        poses.insert(
+                            self.rogue_id,
+                            WindowPose {
+                                rect: Rect::new(0.0, 0.0, 300.0, 300.0),
+                                scale: 0.5,
+                                opacity: 1.0,
+                                ..WindowPose::default()
+                            },
+                        );
+                        Ok(Some(OverviewLayout {
+                            poses,
+                            cards: Vec::new(),
+                            camera_x: 77.0,
+                        }))
+                    }
+                    Mode::NonFiniteCoords => {
+                        let mut poses = BTreeMap::new();
+                        for w in &input.items {
+                            poses.insert(
+                                w.id,
+                                WindowPose {
+                                    rect: Rect::new(f32::NAN, f32::INFINITY, w.width, w.height),
+                                    scale: 0.5,
+                                    ..WindowPose::default()
+                                },
+                            );
+                        }
+                        Ok(Some(OverviewLayout {
+                            poses,
+                            cards: Vec::new(),
+                            camera_x: 888.0,
+                        }))
+                    }
+                    Mode::NonFiniteScale => {
+                        let mut poses = BTreeMap::new();
+                        for w in &input.items {
+                            poses.insert(
+                                w.id,
+                                WindowPose {
+                                    rect: Rect::new(100.0, 100.0, w.width, w.height),
+                                    scale: f32::INFINITY,
+                                    ..WindowPose::default()
+                                },
+                            );
+                        }
+                        Ok(Some(OverviewLayout {
+                            poses,
+                            cards: Vec::new(),
+                            camera_x: 889.0,
+                        }))
+                    }
+                    Mode::OmitMatched => Ok(Some(OverviewLayout {
+                        poses: BTreeMap::new(),
+                        cards: Vec::new(),
+                        camera_x: 999.0,
+                    })),
+                    Mode::RuntimeError => Err("simulated plugin boom".to_owned()),
+                }
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "foot".to_owned(),
+                title: "Terminal".to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w2,
+                app_id: "firefox".to_owned(),
+                title: "Browser".to_owned(),
+            },
+        );
+        let w1_orig = state.window(w1).expect("w1").desired_pose.rect;
+        let w2_orig = state.window(w2).expect("w2").desired_pose.rect;
+
+        let mut engine = CustomOverviewLayout {
+            mode: Mode::MaliciousCustom,
+            seen_item_ids: Vec::new(),
+            seen_top_hud_inset: -1.0,
+            rogue_id: w1,
+        };
+
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        assert_eq!(engine.seen_top_hud_inset, 0.0);
+        assert_eq!(engine.seen_item_ids, vec![w1, w2]);
+
+        // Filter to `w2`: plugin must ONLY see `[w2]` and `top_hud_inset == OVERVIEW_FILTER_HUD_INSET`.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OverviewSetFilter("firefox".to_owned()),
+            Some(&mut engine),
+        );
+        assert_eq!(engine.seen_item_ids, vec![w2]);
+        assert_eq!(engine.seen_top_hud_inset, OVERVIEW_FILTER_HUD_INSET);
+        assert_eq!(state.overview().camera_x, 77.0);
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_eq!(state.overview().cards[0].id, w2);
+
+        // Zero-reflow and sanitization invariants enforced on `w2`.
+        let p2 = &state.window(w2).expect("w2").desired_pose;
+        assert_eq!(p2.rect.width, w2_orig.width);
+        assert_eq!(p2.rect.height, w2_orig.height);
+        assert_eq!(p2.scale, 1.0);
+        assert_eq!(p2.opacity, 1.0);
+        assert!(!p2.hidden);
+        assert!(!p2.hover_focusable);
+        assert!(p2.tab_strip.is_none());
+
+        // Rogue `w1` was discarded from custom layout and dismissed instead!
+        let p1 = &state.window(w1).expect("w1").desired_pose;
+        assert_eq!(p1.rect.width, w1_orig.width);
+        assert_eq!(p1.rect.height, w1_orig.height);
+        assert_eq!(p1.opacity, 0.0);
+        assert_eq!(p1.z_index, -10);
+
+        // Non-finite x/y or scale must be rejected and fall back cleanly to built-in strip.
+        engine.mode = Mode::NonFiniteCoords;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_ne!(state.overview().camera_x, 888.0);
+        assert!(
+            state
+                .window(w2)
+                .expect("w2")
+                .desired_pose
+                .rect
+                .x
+                .is_finite()
+        );
+
+        engine.mode = Mode::NonFiniteScale;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_ne!(state.overview().camera_x, 889.0);
+        assert!(state.window(w2).expect("w2").desired_pose.scale < 0.7);
+
+        // Missing matched ID falls back cleanly to built-in `compute_overview_poses`.
+        engine.mode = Mode::OmitMatched;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_ne!(state.overview().camera_x, 999.0);
+        assert!(state.window(w2).expect("w2").desired_pose.scale < 0.7);
+
+        // Error falls back cleanly to built-in `compute_overview_poses`.
+        engine.mode = Mode::RuntimeError;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
     }
 }

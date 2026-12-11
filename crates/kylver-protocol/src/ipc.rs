@@ -193,7 +193,7 @@ const fn default_true() -> bool {
 }
 
 /// Global horizontal window overview control actions dispatched via IPC.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum OverviewAction {
     /// Toggle overview mode (confirms if active, opens if inactive).
@@ -206,6 +206,12 @@ pub enum OverviewAction {
         /// Whether to focus the selected window (`true`) or restore origin (`false`).
         #[serde(default = "default_true")]
         confirm: bool,
+    },
+    /// Replace the active overview snippet filter query (empty string clears the filter).
+    SetFilter {
+        /// New filter query string.
+        #[serde(default)]
+        query: String,
     },
 }
 
@@ -224,6 +230,12 @@ pub struct OverviewSnapshot {
     /// Ordered list of window IDs presented horizontally in overview.
     #[serde(default)]
     pub window_ids: Vec<u64>,
+    /// Active snippet filter query in overview mode (empty when unfiltered).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filter_query: String,
+    /// Total number of windows on the previewed workspace before filtering.
+    #[serde(default)]
+    pub total_window_count: usize,
 }
 
 /// Screen and video capture control actions dispatched via IPC or `kylver_shell_v1`.
@@ -1114,6 +1126,16 @@ mod tests {
             ControlRequest::Overview {
                 action: OverviewAction::Close { confirm: false },
             },
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: String::new(),
+                },
+            },
             ControlRequest::WindowList,
             ControlRequest::WindowFocus { id: 42 },
             ControlRequest::WindowClose { id: None },
@@ -1266,6 +1288,8 @@ mod tests {
                 workspace: 2,
                 selected_window_id: Some(1001),
                 window_ids: vec![1001, 1002],
+                filter_query: "term".to_owned(),
+                total_window_count: 5,
             }),
             compositor_fps: 144,
             compositor_cpu_tenths: 34,
@@ -1319,6 +1343,53 @@ mod tests {
             ControlRequest::Overview {
                 action: OverviewAction::Toggle,
             }
+        );
+
+        let set_filter_default: OverviewAction =
+            serde_json::from_str(r#"{"op":"set-filter"}"#).expect("set-filter defaults query");
+        assert_eq!(
+            set_filter_default,
+            OverviewAction::SetFilter {
+                query: String::new(),
+            }
+        );
+
+        let set_filter_req: ControlRequest = serde_json::from_str(
+            r#"{"cmd":"overview","action":{"op":"set-filter","query":"firefox"}}"#,
+        )
+        .expect("overview set-filter request");
+        assert_eq!(
+            set_filter_req,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            }
+        );
+
+        // Legacy OverviewSnapshot JSON without filter_query or total_window_count must deserialize cleanly.
+        let legacy_overview: OverviewSnapshot = serde_json::from_str(
+            r#"{"active":true,"workspace":2,"selected_window_id":1001,"window_ids":[1001,1002]}"#,
+        )
+        .expect("legacy overview snapshot");
+        assert_eq!(
+            legacy_overview,
+            OverviewSnapshot {
+                active: true,
+                workspace: 2,
+                selected_window_id: Some(1001),
+                window_ids: vec![1001, 1002],
+                filter_query: String::new(),
+                total_window_count: 0,
+            }
+        );
+
+        // Empty filter_query must be omitted when serializing OverviewSnapshot.
+        let unfiltered_json =
+            serde_json::to_string(&legacy_overview).expect("serialize unfiltered overview");
+        assert!(
+            !unfiltered_json.contains("\"filter_query\""),
+            "empty filter_query must be omitted from JSON"
         );
     }
 
