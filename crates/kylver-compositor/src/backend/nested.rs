@@ -1714,6 +1714,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         } else {
                             window.pre_present_notify();
                             panel_host.context().queue().present(frame);
+                            panel_host.advance_frame();
+                            let _ = panel_host.reclaim_idle_renderers(120);
                             state.record_presented_frame();
                             state.send_frame_callbacks();
                             state.shell.flush_frame_dones();

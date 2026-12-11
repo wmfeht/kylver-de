@@ -104,6 +104,7 @@ use crate::{
         CURSOR_HEIGHT, CURSOR_WIDTH, StageBRenderOptions, StageBSceneHost, default_cursor_rgba,
     },
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
+    ctm::DrmCtmController,
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
     monitors::{
@@ -126,6 +127,9 @@ const MAX_CLIENT_FB_CACHE_ENTRIES: usize = 32;
 
 /// Number of KMS dumb buffers allocated for the software-Vulkan CPU fallback ring.
 const CPU_DUMB_SLOT_COUNT: usize = 3;
+
+/// Number of rendered frames before an idle panel's Rune `Renderer` is returned to the shared pool.
+const PANEL_RENDERER_IDLE_RECLAIM_FRAMES: u64 = 120;
 
 /// Preferred scanout FourCCs in priority order for GBM swapchain allocation.
 const PREFERRED_SCANOUT_FOURCCS: [Fourcc; 4] = [
@@ -843,6 +847,7 @@ struct DrmRuntime {
     overlay_plane_caps: Vec<OverlayPlaneCaps>,
     active_overlay_planes: Vec<plane::Handle>,
     hw_cursor: DrmHardwareCursor,
+    ctm: DrmCtmController,
     supports_in_fence: bool,
     scanout_config: ScanoutFormatSelection,
     gbm_swapchain: Swapchain<GbmAllocator<DrmDeviceFd>>,
@@ -1151,6 +1156,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             SessionEvent::PauseSession => {
                 info!("libseat session paused; suspending libinput and DRM");
                 rt.hw_cursor.release();
+                rt.ctm.reset(&rt.drm, rt.crtc);
                 rt.libinput_context.suspend();
                 rt.drm.pause();
                 rt.session_active = false;
@@ -1297,6 +1303,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
     }
 
+    let ctm = DrmCtmController::probe(&drm, selected.crtc);
+
     info!(
         wayland_display = %socket_name,
         control_socket = ?ipc_server.as_ref().map(IpcServer::socket_path),
@@ -1304,6 +1312,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         width = output_size.width,
         height = output_size.height,
         dmabuf_advertised,
+        hw_ctm = ctm.supported(),
         ?syncobj_status,
         active_layout = %state.layout_registry.active_id(),
         luau_layout_loaded = state.layout_registry.is_plugin_loaded(),
@@ -1334,6 +1343,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         overlay_plane_caps,
         active_overlay_planes: Vec::new(),
         hw_cursor,
+        ctm,
         supports_in_fence,
         scanout_config,
         gbm_swapchain,
@@ -1478,6 +1488,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             if should_render {
                 render_drm_frame(&mut rt);
+                rt.panel_host.advance_frame();
+                let _ = rt
+                    .panel_host
+                    .reclaim_idle_renderers(PANEL_RENDERER_IDLE_RECLAIM_FRAMES);
             } else if rt.state.capture.has_work_due()
                 || rt.scene.capture_readback.in_flight_count() > 0
             {
@@ -1517,6 +1531,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .context("Wayland client flush failed")?;
     }
 
+    rt.ctm.reset(&rt.drm, rt.crtc);
     rt.pending_release_syncs.signal_all_and_clear();
     info!(wayland_display = %socket_name, "kylver Stage B DRM compositor exited");
     Ok(())
