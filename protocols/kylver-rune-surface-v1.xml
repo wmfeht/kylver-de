@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="kylver_rune_surface_v1">
+  <copyright>
+    Copyright (c) 2026 kylver-de contributors.
+    Licensed under the MIT License.
+  </copyright>
+
+  <description summary="unprivileged Wayland protocol for GPU-free memfd Rune window surfaces">
+    This protocol lets regular unprivileged Wayland `xdg_toplevel` applications
+    (such as `kylver-settings`) render CPU-side Rune instance lists and
+    incremental R8 glyph atlas rows over double-buffered Linux `memfd` rings
+    directly through the Kylver compositor's `MemfdPanelHost` pipeline.
+
+    Unlike `kylver_shell_v1`, this protocol exposes zero compositor control
+    verbs and is advertised to all Wayland clients. Attached surfaces remain
+    standard compositor-managed windows participating in layouts, `WindowPose`
+    animations, SDF corner clipping, Rune SSD, overview, and input focus.
+  </description>
+
+  <interface name="kylver_rune_surface_manager_v1" version="1">
+    <description summary="unprivileged manager global for memfd Rune window surfaces">
+      Bound by any Wayland client to attach a double-buffered `memfd` Rune ring
+      directly to an existing `wl_surface` (typically backed by an
+      `xdg_toplevel`).
+    </description>
+
+    <request name="attach_surface">
+      <description summary="attach a memfd Rune rendering surface to a wl_surface">
+        Associates a `wl_surface` with a `kylver_rune_surface_v1` object so the
+        compositor renders frames committed through its `memfd` ring inside the
+        surface's managed window geometry.
+      </description>
+      <arg name="id" type="new_id" interface="kylver_rune_surface_v1" summary="new Rune surface object"/>
+      <arg name="surface" type="object" interface="wl_surface" summary="target Wayland surface"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the Rune surface manager binding">
+        Releases the client's binding to `kylver_rune_surface_manager_v1`.
+        Existing `kylver_rune_surface_v1` objects remain valid until destroyed
+        individually.
+      </description>
+    </request>
+
+    <event name="gpu_reset">
+      <description summary="notify the client that compositor GPU resources were reset">
+        Instructs the client to invalidate cached glyph atlas state and upload
+        full R8 glyph atlas rows on the next committed frame for every attached
+        Rune surface.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="kylver_rune_surface_v1" version="1">
+    <description summary="memfd-backed Rune rendering attachment for a wl_surface">
+      Represents a double-buffered `memfd` ring carrying 128-byte Rune draw
+      instances and incremental R8 glyph atlas rows for a single `wl_surface`.
+    </description>
+
+    <request name="attach_ring">
+      <description summary="attach or replace the double-buffered memfd ring for this surface">
+        Registers a Linux `memfd` backing store containing the ring header and
+        per-slot instance and R8 glyph atlas buffers.
+      </description>
+      <arg name="memfd" type="fd" summary="memfd file descriptor passed over SCM_RIGHTS"/>
+      <arg name="byte_size" type="uint" summary="total byte length of the ring backing store"/>
+    </request>
+
+    <request name="commit_frame">
+      <description summary="commit a rendered Rune frame from the attached memfd ring">
+        Publishes a populated ring slot containing `instance_count` 128-byte
+        Rune instances and optional dirty R8 glyph atlas rows, along with the
+        logical surface dimensions, frosted-glass metadata, and animation
+        pacing hint.
+      </description>
+      <arg name="slot_idx" type="uint" summary="ring slot index populated for this frame"/>
+      <arg name="frame_seq" type="uint" summary="monotonic frame sequence number"/>
+      <arg name="instance_count" type="uint" summary="number of 128-byte Rune instances in the slot"/>
+      <arg name="atlas_dirty_y_start" type="uint" summary="first dirty R8 glyph atlas row (inclusive)"/>
+      <arg name="atlas_dirty_y_end" type="uint" summary="last dirty R8 glyph atlas row (exclusive)"/>
+      <arg name="atlas_width" type="uint" summary="glyph atlas width in texels"/>
+      <arg name="atlas_height" type="uint" summary="glyph atlas height in texels"/>
+      <arg name="logical_width" type="uint" summary="logical surface width in pixels"/>
+      <arg name="logical_height" type="uint" summary="logical surface height in pixels"/>
+      <arg name="glass_blur_px" type="uint" summary="frosted-glass blur radius in logical pixels"/>
+      <arg name="glass_opacity_u8" type="uint" summary="surface opacity in 0..=255"/>
+      <arg name="wants_next_frame" type="uint" summary="non-zero if another animation frame is requested"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this Rune surface attachment">
+        Detaches the `memfd` ring from the `wl_surface` and releases its GPU
+        backing in the compositor.
+      </description>
+    </request>
+
+    <event name="frame_done">
+      <description summary="acknowledge completion of a committed Rune surface frame">
+        Signals that the compositor has consumed `slot_idx` for `frame_seq` and
+        the client may reuse the slot and pace its next animation frame.
+      </description>
+      <arg name="slot_idx" type="uint" summary="ring slot index that was consumed"/>
+      <arg name="frame_seq" type="uint" summary="frame sequence number that was consumed"/>
+    </event>
+  </interface>
+</protocol>

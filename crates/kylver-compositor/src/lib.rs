@@ -9,6 +9,7 @@ pub mod focus;
 pub mod ipc;
 pub mod monitors;
 pub mod perf;
+pub mod rune_surface;
 pub mod shell_protocol;
 pub mod state;
 pub mod theme_watch;
@@ -25,7 +26,7 @@ use kylver_core::Size;
 use tracing::{info, warn};
 
 pub use backend::headless::{
-    HeadlessHandle, HeadlessPanelInfo, HeadlessWindowPose, spawn_headless,
+    HeadlessHandle, HeadlessPanelInfo, HeadlessRuneSurfaceInfo, HeadlessWindowPose, spawn_headless,
 };
 
 /// Compositor execution backend.

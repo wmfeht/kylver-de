@@ -284,6 +284,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             || panels_updated
             || deco_updated
             || wallpaper_updated
+            || state.shell.has_pending_commits()
+            || state.rune_surfaces.has_pending_commits()
             || scene.has_active_crossfades();
 
         if should_render {
@@ -325,9 +327,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 warn!(error = %err, "winit buffer submit failed");
             }
             state.shell.flush_frame_dones();
+            state.rune_surfaces.flush_frame_dones();
             needs_redraw = false;
         } else {
             state.shell.flush_frame_dones();
+            state.rune_surfaces.flush_frame_dones();
         }
 
         if state.capture.has_work_due() {

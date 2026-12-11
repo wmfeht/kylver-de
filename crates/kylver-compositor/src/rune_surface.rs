@@ -1,0 +1,509 @@
+//! Server-side `kylver_rune_surface_v1` Wayland protocol implementation for unprivileged
+//! GPU-free standalone Wayland `xdg_toplevel` applications rendering via double-buffered
+//! `memfd` Rune rings.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    os::fd::OwnedFd,
+};
+
+use kylver_core::Size;
+use kylver_gpu::PanelId;
+use kylver_protocol::{
+    shm_ring::{FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader},
+    wayland::server::{
+        kylver_rune_surface_manager_v1::{self, KylverRuneSurfaceManagerV1},
+        kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
+    },
+};
+use smithay::reexports::wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    backend::{ClientId, ObjectId},
+    protocol::wl_surface::WlSurface,
+};
+use tracing::{debug, warn};
+
+use crate::state::KylverState;
+
+/// High-bit tag applied to [`PanelId`]s allocated for `kylver_rune_surface_v1` attachments so
+/// they live in a disjoint namespace from `kylver_shell_panel_v1` [`PanelId`]s inside
+/// `MemfdPanelHost` and `SceneRenderState`.
+pub const RUNE_SURFACE_PANEL_ID_BIT: u64 = 1_u64 << 63;
+
+/// Server-side state tracked for a single `kylver_rune_surface_v1` attachment bound to a
+/// `wl_surface`.
+pub struct RuneSurfaceRecord {
+    /// Disjoint compositor-assigned numeric identifier (used as `MemfdPanelHost` key).
+    pub id: PanelId,
+    /// Stable unique host key passed to `MemfdPanelHost::register_panel`.
+    pub panel_key: String,
+    /// Target Wayland `wl_surface` (typically owned by an `xdg_toplevel` window).
+    pub surface: WlSurface,
+    /// Object ID of [`Self::surface`].
+    pub surface_id: ObjectId,
+    /// Protocol resource handle for emitting `frame_done`.
+    pub resource: KylverRuneSurfaceV1,
+    /// Owning Wayland client ID.
+    pub client_id: ClientId,
+    /// Latest logical width in pixels reported via `commit_frame`.
+    pub logical_width: u32,
+    /// Latest logical height in pixels reported via `commit_frame`.
+    pub logical_height: u32,
+    /// Validated ring layout of the currently attached `memfd` ring, if any.
+    pub ring_layout: Option<RingLayout>,
+    /// Duplicated `memfd` handle + byte length retained so `MemfdPanelHost` can cleanly fall back
+    /// from DMA-BUF to `Offscreen` pixel rendering and re-attach rings at runtime.
+    pub ring_fd: Option<(OwnedFd, usize)>,
+    /// Newly attached `ShmRingReader` awaiting handoff to `MemfdPanelHost`.
+    pub pending_ring: Option<ShmRingReader>,
+    /// Latest `commit_frame` awaiting consumption by `MemfdPanelHost` in GPU-backed backends.
+    pub pending_commit: Option<FrameCommitMeta>,
+    /// Frosted-glass backdrop blur and opacity metadata from the latest commit.
+    pub last_glass: PanelGlassSpec,
+    /// Whether the surface requested another animation frame on its latest commit.
+    pub wants_next_frame: bool,
+    /// Sequence number of the last acknowledged frame.
+    pub last_frame_seq: Option<u32>,
+}
+
+impl RuneSurfaceRecord {
+    /// Returns the logical surface size reported by the latest valid `commit_frame`, if both
+    /// dimensions are positive and fit within `i32`.
+    #[must_use]
+    pub fn logical_size(&self) -> Option<Size> {
+        if self.logical_width == 0 || self.logical_height == 0 {
+            return None;
+        }
+        let width = i32::try_from(self.logical_width).ok()?;
+        let height = i32::try_from(self.logical_height).ok()?;
+        Some(Size::new(width, height))
+    }
+
+    /// Re-opens a fresh [`ShmRingReader`] from the retained `memfd` descriptor (used when
+    /// `MemfdPanelHost` switches to `Offscreen` RGBA8 fallback after a runtime DMA-BUF import
+    /// failure).
+    #[must_use]
+    pub fn reopen_ring_reader(&self) -> Option<ShmRingReader> {
+        let (fd, byte_size) = self.ring_fd.as_ref()?;
+        let cloned = fd.try_clone().ok()?;
+        ShmRingReader::from_fd(cloned, *byte_size).ok()
+    }
+}
+
+/// Compositor-side state for the unprivileged `kylver_rune_surface_v1` protocol.
+pub struct RuneSurfaceState {
+    next_seq: u64,
+    managers: Vec<(ClientId, KylverRuneSurfaceManagerV1)>,
+    surfaces: HashMap<ObjectId, RuneSurfaceRecord>,
+    panel_to_surface: BTreeMap<PanelId, ObjectId>,
+    removed_panel_ids: Vec<PanelId>,
+    pending_frame_dones: Vec<(PanelId, u32, u32)>,
+}
+
+impl Default for RuneSurfaceState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuneSurfaceState {
+    /// Creates an empty `kylver_rune_surface_v1` state tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_seq: 1,
+            managers: Vec::new(),
+            surfaces: HashMap::new(),
+            panel_to_surface: BTreeMap::new(),
+            removed_panel_ids: Vec::new(),
+            pending_frame_dones: Vec::new(),
+        }
+    }
+
+    /// Allocates the next monotonic [`PanelId`] in the disjoint `kylver_rune_surface_v1` space
+    /// (with [`RUNE_SURFACE_PANEL_ID_BIT`] set).
+    pub fn allocate_panel_id(&mut self) -> PanelId {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        PanelId(RUNE_SURFACE_PANEL_ID_BIT | seq)
+    }
+
+    /// Returns the number of currently attached `kylver_rune_surface_v1` surfaces.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.surfaces.len()
+    }
+
+    /// Returns `true` when no `kylver_rune_surface_v1` surfaces are currently attached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.surfaces.is_empty()
+    }
+
+    /// Returns `true` if any attached Rune surface requested another animation frame on its latest
+    /// commit.
+    #[must_use]
+    pub fn any_wants_next_frame(&self) -> bool {
+        self.surfaces.values().any(|record| record.wants_next_frame)
+    }
+
+    /// Returns `true` if any attached Rune surface has an unconsumed `commit_frame` waiting for
+    /// GPU synchronization.
+    #[must_use]
+    pub fn has_pending_commits(&self) -> bool {
+        self.surfaces
+            .values()
+            .any(|record| record.pending_commit.is_some())
+    }
+
+    /// Returns `true` if any deferred `frame_done` acknowledgements are awaiting emission.
+    #[must_use]
+    pub fn has_pending_frame_dones(&self) -> bool {
+        !self.pending_frame_dones.is_empty()
+    }
+
+    /// Queues a `kylver_rune_surface_v1.frame_done(slot_idx, frame_seq)` acknowledgement to be
+    /// emitted once the compositor presents the current frame (VBlank on DRM / submit on nested).
+    pub fn queue_frame_done(&mut self, panel_id: PanelId, slot_idx: u32, frame_seq: u32) {
+        self.pending_frame_dones
+            .push((panel_id, slot_idx, frame_seq));
+    }
+
+    /// Emits all deferred `kylver_rune_surface_v1.frame_done` acknowledgements for still-alive
+    /// surfaces and clears the queue.
+    pub fn flush_frame_dones(&mut self) {
+        for (panel_id, slot_idx, frame_seq) in std::mem::take(&mut self.pending_frame_dones) {
+            if let Some(record) = self.by_panel_id(panel_id)
+                && record.resource.is_alive()
+            {
+                record.resource.frame_done(slot_idx, frame_seq);
+            }
+        }
+    }
+
+    /// Drains [`PanelId`]s of surfaces that were destroyed or replaced since the previous GPU host
+    /// sync.
+    pub fn take_removed_panel_ids(&mut self) -> Vec<PanelId> {
+        std::mem::take(&mut self.removed_panel_ids)
+    }
+
+    /// Broadcasts `gpu_reset()` to all live `kylver_rune_surface_manager_v1` globals after host
+    /// GPU recovery.
+    pub fn send_gpu_reset(&mut self) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            manager.gpu_reset();
+        }
+    }
+
+    /// Looks up a Rune surface attachment by its target `wl_surface`'s [`ObjectId`].
+    #[must_use]
+    pub fn surface(&self, surface_id: &ObjectId) -> Option<&RuneSurfaceRecord> {
+        self.surfaces.get(surface_id)
+    }
+
+    /// Looks up a mutable Rune surface attachment by its target `wl_surface`'s [`ObjectId`].
+    #[must_use]
+    pub fn surface_mut(&mut self, surface_id: &ObjectId) -> Option<&mut RuneSurfaceRecord> {
+        self.surfaces.get_mut(surface_id)
+    }
+
+    /// Looks up a Rune surface attachment by its internal [`PanelId`].
+    #[must_use]
+    pub fn by_panel_id(&self, panel_id: PanelId) -> Option<&RuneSurfaceRecord> {
+        let surface_id = self.panel_to_surface.get(&panel_id)?;
+        self.surfaces.get(surface_id)
+    }
+
+    /// Looks up a mutable Rune surface attachment by its internal [`PanelId`].
+    #[must_use]
+    pub fn by_panel_id_mut(&mut self, panel_id: PanelId) -> Option<&mut RuneSurfaceRecord> {
+        let surface_id = self.panel_to_surface.get(&panel_id)?.clone();
+        self.surfaces.get_mut(&surface_id)
+    }
+
+    /// Returns an iterator over all attached Rune surfaces.
+    pub fn surfaces(&self) -> impl Iterator<Item = &RuneSurfaceRecord> {
+        self.surfaces.values()
+    }
+
+    /// Returns a mutable iterator over all attached Rune surfaces.
+    pub fn surfaces_mut(&mut self) -> impl Iterator<Item = &mut RuneSurfaceRecord> {
+        self.surfaces.values_mut()
+    }
+
+    fn register_manager(&mut self, client_id: ClientId, manager: KylverRuneSurfaceManagerV1) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        self.managers.push((client_id, manager));
+    }
+
+    fn remove_manager(&mut self, manager: &KylverRuneSurfaceManagerV1) {
+        self.managers
+            .retain(|(_, existing)| existing != manager && existing.is_alive());
+    }
+
+    fn insert_surface(&mut self, record: RuneSurfaceRecord) {
+        let surface_id = record.surface_id.clone();
+        let panel_id = record.id;
+        if let Some(previous) = self.surfaces.insert(surface_id.clone(), record) {
+            self.panel_to_surface.remove(&previous.id);
+            self.removed_panel_ids.push(previous.id);
+        }
+        self.panel_to_surface.insert(panel_id, surface_id);
+    }
+
+    fn remove_surface(
+        &mut self,
+        surface_id: &ObjectId,
+        panel_id: PanelId,
+    ) -> Option<RuneSurfaceRecord> {
+        let matches = self
+            .surfaces
+            .get(surface_id)
+            .is_some_and(|record| record.id == panel_id);
+        if !matches {
+            return None;
+        }
+        let removed = self.surfaces.remove(surface_id)?;
+        self.panel_to_surface.remove(&panel_id);
+        self.removed_panel_ids.push(panel_id);
+        Some(removed)
+    }
+}
+
+/// Per-resource user data attached to each `kylver_rune_surface_v1` protocol object.
+#[derive(Debug, Clone)]
+pub struct RuneSurfaceResourceData {
+    surface_id: ObjectId,
+    panel_id: PanelId,
+}
+
+impl GlobalDispatch<KylverRuneSurfaceManagerV1, ()> for KylverState {
+    fn bind(
+        state: &mut Self,
+        _handle: &DisplayHandle,
+        client: &Client,
+        resource: New<KylverRuneSurfaceManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let manager = data_init.init(resource, ());
+        let client_id = client.id();
+        debug!(?client_id, "client bound kylver_rune_surface_manager_v1");
+        state.rune_surfaces.register_manager(client_id, manager);
+    }
+
+    fn can_view(_client: Client, _global_data: &()) -> bool {
+        // Strictly unprivileged protocol with zero compositor control verbs; visible to all
+        // Wayland clients.
+        true
+    }
+}
+
+impl Dispatch<KylverRuneSurfaceManagerV1, ()> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &KylverRuneSurfaceManagerV1,
+        request: kylver_rune_surface_manager_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            kylver_rune_surface_manager_v1::Request::AttachSurface { id, surface } => {
+                let surface_id = surface.id();
+                let panel_id = state.rune_surfaces.allocate_panel_id();
+                let surface_resource = data_init.init(
+                    id,
+                    RuneSurfaceResourceData {
+                        surface_id: surface_id.clone(),
+                        panel_id,
+                    },
+                );
+                let panel_key = format!("rune-surface:{:#x}", panel_id.0);
+                let record = RuneSurfaceRecord {
+                    id: panel_id,
+                    panel_key,
+                    surface,
+                    surface_id,
+                    resource: surface_resource,
+                    client_id: client.id(),
+                    logical_width: 0,
+                    logical_height: 0,
+                    ring_layout: None,
+                    ring_fd: None,
+                    pending_ring: None,
+                    pending_commit: None,
+                    last_glass: PanelGlassSpec::default(),
+                    wants_next_frame: false,
+                    last_frame_seq: None,
+                };
+                state.rune_surfaces.insert_surface(record);
+                state.needs_redraw = true;
+                debug!(
+                    panel = %panel_id,
+                    client_id = ?client.id(),
+                    "attached kylver_rune_surface_v1 to wl_surface"
+                );
+            }
+            kylver_rune_surface_manager_v1::Request::Destroy => {
+                state.rune_surfaces.remove_manager(resource);
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client_id: ClientId,
+        resource: &KylverRuneSurfaceManagerV1,
+        _data: &(),
+    ) {
+        state.rune_surfaces.remove_manager(resource);
+    }
+}
+
+impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &KylverRuneSurfaceV1,
+        request: kylver_rune_surface_v1::Request,
+        data: &RuneSurfaceResourceData,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            kylver_rune_surface_v1::Request::AttachRing { memfd, byte_size } => {
+                let byte_size_usize = usize::try_from(byte_size).unwrap_or(usize::MAX);
+                let retained_fd = memfd.try_clone().ok();
+                match ShmRingReader::from_fd(memfd, byte_size_usize) {
+                    Ok(reader) => {
+                        let layout = *reader.layout();
+                        if let Some(record) = state.rune_surfaces.by_panel_id_mut(data.panel_id) {
+                            record.ring_layout = Some(layout);
+                            record.ring_fd = retained_fd.map(|fd| (fd, byte_size_usize));
+                            record.pending_ring = Some(reader);
+                            state.needs_redraw = true;
+                            debug!(
+                                panel = %data.panel_id,
+                                byte_size,
+                                max_instances = layout.max_instances(),
+                                atlas_width = layout.atlas_width(),
+                                atlas_max_height = layout.atlas_max_height(),
+                                "attached validated memfd ring to kylver_rune_surface_v1"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            panel = %data.panel_id,
+                            byte_size,
+                            error = %err,
+                            "rejected invalid memfd ring on kylver_rune_surface_v1.attach_ring"
+                        );
+                    }
+                }
+            }
+            kylver_rune_surface_v1::Request::CommitFrame {
+                slot_idx,
+                frame_seq,
+                instance_count,
+                atlas_dirty_y_start,
+                atlas_dirty_y_end,
+                atlas_width,
+                atlas_height,
+                logical_width,
+                logical_height,
+                glass_blur_px,
+                glass_opacity_u8,
+                wants_next_frame,
+            } => {
+                let meta = FrameCommitMeta {
+                    slot_idx,
+                    frame_seq,
+                    instance_count,
+                    atlas_dirty_y_start,
+                    atlas_dirty_y_end,
+                    atlas_width,
+                    atlas_height,
+                    glass: PanelGlassSpec {
+                        blur_px: glass_blur_px,
+                        opacity_u8: u8::try_from(glass_opacity_u8).unwrap_or(u8::MAX),
+                    },
+                    wants_next_frame: wants_next_frame != 0,
+                };
+
+                let headless_ack = !state.track_renderer_buffers;
+                if let Some(record) = state.rune_surfaces.by_panel_id_mut(data.panel_id) {
+                    let Some(ref layout) = record.ring_layout else {
+                        warn!(
+                            panel = %data.panel_id,
+                            frame_seq,
+                            "rejected kylver_rune_surface_v1.commit_frame without an attached memfd ring"
+                        );
+                        return;
+                    };
+                    if let Err(err) = layout.validate_commit(&meta) {
+                        warn!(
+                            panel = %data.panel_id,
+                            frame_seq,
+                            error = %err,
+                            "rejected out-of-bounds kylver_rune_surface_v1.commit_frame metadata"
+                        );
+                        return;
+                    }
+
+                    record.logical_width = logical_width;
+                    record.logical_height = logical_height;
+                    record.last_glass = meta.glass;
+                    record.wants_next_frame = meta.wants_next_frame;
+
+                    if headless_ack {
+                        if let Some(prev) = record.pending_commit.take()
+                            && resource.is_alive()
+                        {
+                            resource.frame_done(prev.slot_idx, prev.frame_seq);
+                        }
+                        record.last_frame_seq = Some(frame_seq);
+                        if resource.is_alive() {
+                            resource.frame_done(slot_idx, frame_seq);
+                        }
+                    } else {
+                        if let Some(prev) = record.pending_commit.replace(meta)
+                            && resource.is_alive()
+                        {
+                            resource.frame_done(prev.slot_idx, prev.frame_seq);
+                        }
+                        state.needs_redraw = true;
+                    }
+                }
+            }
+            kylver_rune_surface_v1::Request::Destroy
+                if state
+                    .rune_surfaces
+                    .remove_surface(&data.surface_id, data.panel_id)
+                    .is_some() =>
+            {
+                state.needs_redraw = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client_id: ClientId,
+        _resource: &KylverRuneSurfaceV1,
+        data: &RuneSurfaceResourceData,
+    ) {
+        if state
+            .rune_surfaces
+            .remove_surface(&data.surface_id, data.panel_id)
+            .is_some()
+        {
+            state.needs_redraw = true;
+        }
+    }
+}
