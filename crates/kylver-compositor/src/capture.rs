@@ -784,6 +784,7 @@ impl CaptureManager {
                 include_cursor: req.include_cursor,
                 exclude_capture_ui: true,
                 only_window: req.only_window,
+                target_source_key: None,
             };
             match scene.capture_region_sync_for_state(
                 state,
@@ -834,6 +835,7 @@ impl CaptureManager {
                 include_cursor: spec.overlay_cursor,
                 exclude_capture_ui: true,
                 only_window: None,
+                target_source_key: None,
             };
             match scene.capture_region_sync_for_state(
                 state,
@@ -901,6 +903,7 @@ impl CaptureManager {
                 include_cursor,
                 exclude_capture_ui: true,
                 only_window,
+                target_source_key: None,
             };
             match scene.start_capture_region_async_for_state(
                 state,

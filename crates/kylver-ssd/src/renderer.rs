@@ -114,6 +114,7 @@ impl SsdCacheKey {
 struct CachedWindowSsd {
     key: SsdCacheKey,
     instances: Vec<Instance>,
+    revision: u64,
 }
 
 /// Internal Rune view model updated on cache misses only.
@@ -165,6 +166,7 @@ pub struct SsdSceneBuilder {
     last_atlas_resets: u64,
     cache_hits: u64,
     cache_misses: u64,
+    next_revision: u64,
 }
 
 impl fmt::Debug for SsdSceneBuilder {
@@ -219,6 +221,7 @@ impl SsdSceneBuilder {
             last_atlas_resets,
             cache_hits: 0,
             cache_misses: 0,
+            next_revision: 1,
         }
     }
 
@@ -269,6 +272,16 @@ impl SsdSceneBuilder {
         self.cache.get(&id).map(|entry| entry.instances.as_slice())
     }
 
+    /// Returns the monotonic content revision for a synchronized window `window_id`, if cached.
+    ///
+    /// The revision starts at `1` on first build and advances only when the window's compiled
+    /// [`Instance`] slice is rebuilt on a cache miss, enabling downstream GPU hosts to skip
+    /// per-frame `memcmp` instance comparisons in `O(1)`.
+    #[must_use]
+    pub fn window_revision(&self, window_id: WindowId) -> Option<u64> {
+        self.cache.get(&window_id).map(|entry| entry.revision)
+    }
+
     /// Returns a borrowed [`SsdFrameOutput`] for a previously synchronized window `id`.
     #[must_use]
     pub fn frame_output(&self, id: WindowId) -> Option<SsdFrameOutput<'_>> {
@@ -315,6 +328,22 @@ impl SsdSceneBuilder {
         tokens: &SemanticTokens,
         theme_revision: u64,
     ) -> &[Instance] {
+        self.sync_window_with_revision(spec, tokens, theme_revision)
+            .0
+    }
+
+    /// Synchronizes `spec` into the per-window SSD instance cache and returns both its compiled
+    /// [`Instance`] slice and its monotonic per-window content revision (`>= 1`).
+    ///
+    /// The returned revision stays identical across steady-state cache hits and advances whenever
+    /// the window's compiled instances are rebuilt (dirty signature change, scale change, or atlas
+    /// reset).
+    pub fn sync_window_with_revision(
+        &mut self,
+        spec: &SsdWindowSpec,
+        tokens: &SemanticTokens,
+        theme_revision: u64,
+    ) -> (&[Instance], u64) {
         // Evict all cached windows immediately if the shared atlas reset since the last sync so
         // no window can ever serve stale glyph UVs pointing into a wiped atlas.
         let current_resets = self.runtime.text.atlas.resets();
@@ -344,13 +373,23 @@ impl SsdSceneBuilder {
                     self.render_window_instances(spec, tokens, width_px as f32, height_px as f32)
                 };
             let key = SsdCacheKey::from_spec(spec, width_px, height_px, theme_revision, self.scale);
-            self.cache
-                .insert(spec.window_id, CachedWindowSsd { key, instances });
+            let revision = self.next_revision;
+            self.next_revision = self.next_revision.wrapping_add(1).max(1);
+            self.cache.insert(
+                spec.window_id,
+                CachedWindowSsd {
+                    key,
+                    instances,
+                    revision,
+                },
+            );
         }
 
         self.cache
             .get(&spec.window_id)
-            .map_or(&[][..], |entry| entry.instances.as_slice())
+            .map_or((&[][..], 0), |entry| {
+                (entry.instances.as_slice(), entry.revision)
+            })
     }
 
     /// Removes cached SSD instances for a closed/unmapped window.
@@ -1419,5 +1458,50 @@ mod tests {
         builder.last_atlas_resets = builder.atlas().resets().wrapping_add(1);
         builder.sync_atlas_dirty_bounds();
         assert_eq!(builder.cached_window_count(), 0);
+    }
+
+    #[test]
+    fn sync_window_with_revision_is_monotonic_on_rebuild_and_stable_on_cache_hit() {
+        let tokens = SemanticTokens::dark_default();
+        let mut builder = SsdSceneBuilder::new();
+        let mut spec = floating_spec(400, "Initial");
+        assert_eq!(builder.window_revision(WindowId(400)), None);
+
+        let (inst1, rev1) = builder.sync_window_with_revision(&spec, &tokens, 1);
+        assert!(!inst1.is_empty());
+        assert_eq!(rev1, 1);
+        assert_eq!(builder.window_revision(WindowId(400)), Some(1));
+
+        // Steady-state cache hit preserves revision.
+        let (_, rev2) = builder.sync_window_with_revision(&spec, &tokens, 1);
+        assert_eq!(rev2, rev1);
+        assert_eq!(builder.cache_hits(), 1);
+
+        // Title change triggers rebuild and advances revision.
+        spec.title = "Updated".to_owned();
+        let (_, rev3) = builder.sync_window_with_revision(&spec, &tokens, 1);
+        assert!(rev3 > rev1);
+        assert_eq!(builder.window_revision(WindowId(400)), Some(rev3));
+
+        // Scale change clears cache and rebuilds with a strictly higher revision.
+        builder.set_scale(2.0);
+        assert_eq!(builder.window_revision(WindowId(400)), None);
+        let (_, rev4) = builder.sync_window_with_revision(&spec, &tokens, 1);
+        assert!(rev4 > rev3);
+        assert_eq!(builder.window_revision(WindowId(400)), Some(rev4));
+
+        // Removing and re-inserting the same WindowId advances revision monotonically.
+        builder.remove_window(WindowId(400));
+        assert_eq!(builder.window_revision(WindowId(400)), None);
+        let (_, rev5) = builder.sync_window_with_revision(&spec, &tokens, 1);
+        assert!(rev5 > rev4);
+        assert_eq!(builder.window_revision(WindowId(400)), Some(rev5));
+
+        // Invalidating all cached windows and rebuilding advances revision monotonically.
+        builder.invalidate_all();
+        assert_eq!(builder.window_revision(WindowId(400)), None);
+        let (_, rev6) = builder.sync_window_with_revision(&spec, &tokens, 1);
+        assert!(rev6 > rev5);
+        assert_eq!(builder.window_revision(WindowId(400)), Some(rev6));
     }
 }

@@ -192,6 +192,11 @@ pub struct SsdDrawItem<'a> {
     pub pose: WindowPose,
     /// Compiled 128-byte Rune draw instances in window-local coordinates (e.g. from `kylver-ssd`).
     pub instances: &'a [Instance],
+    /// Optional monotonic content revision (e.g. from `SsdSceneBuilder::sync_window_with_revision`).
+    ///
+    /// When `Some(rev)`, skips per-frame `bytemuck::cast_slice` / `memcmp` instance comparisons in
+    /// `O(1)` whenever `rev` matches the surface's last rendered revision.
+    pub content_revision: Option<u64>,
 }
 
 impl fmt::Debug for SsdDrawItem<'_> {
@@ -200,6 +205,7 @@ impl fmt::Debug for SsdDrawItem<'_> {
             .field("window_id", &self.window_id)
             .field("pose", &self.pose)
             .field("instance_count", &self.instances.len())
+            .field("content_revision", &self.content_revision)
             .finish()
     }
 }
@@ -329,10 +335,69 @@ enum BindGroupKey {
     SsdSurface(WindowId),
 }
 
-struct CachedBindGroup {
+struct CachedBindGroupEntry {
+    key: BindGroupKey,
     generation: u64,
     bind_group: wgpu::BindGroup,
     last_used_frame: u64,
+}
+
+/// Indexed texture bind-group cache enabling O(1) slice indexing during Phase 3 draw encoding
+/// with zero `HashMap` lookups inside the render-pass loop.
+struct BindGroupCache {
+    entries: Vec<CachedBindGroupEntry>,
+    index_by_key: HashMap<BindGroupKey, usize>,
+}
+
+impl BindGroupCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index_by_key: HashMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_by_index(&self, idx: usize) -> Option<&wgpu::BindGroup> {
+        self.entries.get(idx).map(|entry| &entry.bind_group)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index_by_key.clear();
+    }
+
+    fn remove(&mut self, key: &BindGroupKey) -> bool {
+        let Some(idx) = self.index_by_key.remove(key) else {
+            return false;
+        };
+        let _removed = self.entries.swap_remove(idx);
+        if let Some(moved) = self.entries.get(idx) {
+            self.index_by_key.insert(moved.key, idx);
+        }
+        true
+    }
+
+    fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&BindGroupKey, &CachedBindGroupEntry) -> bool,
+    {
+        let mut idx = 0_usize;
+        while idx < self.entries.len() {
+            if keep(&self.entries[idx].key, &self.entries[idx]) {
+                idx += 1;
+            } else {
+                let removed = self.entries.swap_remove(idx);
+                self.index_by_key.remove(&removed.key);
+                if let Some(moved) = self.entries.get(idx) {
+                    self.index_by_key.insert(moved.key, idx);
+                }
+            }
+        }
+    }
 }
 
 struct SsdSurfaceTarget {
@@ -343,6 +408,7 @@ struct SsdSurfaceTarget {
     width: u32,
     height: u32,
     generation: u64,
+    last_content_revision: Option<u64>,
     last_instances_bytes: Vec<u8>,
     needs_render: bool,
     // Per-surface pending dirty row bands per glyph atlas page (`0` = primary page, `1..` = overflow).
@@ -394,6 +460,7 @@ impl SsdSurfaceTarget {
             width,
             height,
             generation,
+            last_content_revision: None,
             last_instances_bytes: Vec::new(),
             needs_render: true,
             pending_atlas_dirty: Vec::new(),
@@ -408,6 +475,7 @@ impl SsdSurfaceTarget {
         self.width = width;
         self.height = height;
         self.generation = generation;
+        self.last_content_revision = None;
         self.needs_render = true;
     }
 
@@ -424,6 +492,7 @@ impl SsdSurfaceTarget {
     fn mark_full_atlas_upload(&mut self) {
         self.needs_full_atlas_upload = true;
         self.pending_atlas_dirty.clear();
+        self.last_content_revision = None;
         self.needs_render = true;
     }
 }
@@ -503,6 +572,10 @@ impl SsdGpuHost {
             }
         }
 
+        if atlas.dirty.is_none() && atlas.pages.iter().all(|page| page.dirty.is_none()) {
+            return;
+        }
+
         let page_count = atlas.page_count();
         for page in 0..page_count {
             if let Some((_x0, y0, _x1, y1)) = atlas.take_dirty_rect(page)
@@ -555,11 +628,24 @@ impl SsdGpuHost {
             }
         };
 
-        let raw_bytes: &[u8] = bytemuck::cast_slice(item.instances);
-        let instances_changed = slot.last_instances_bytes.as_slice() != raw_bytes;
-        if !slot.needs_render && !instances_changed {
+        // O(1) revision fast path: skip `bytemuck::cast_slice` + `memcmp` when caller provides a
+        // monotonic content revision matching the last rendered revision.
+        if !slot.needs_render
+            && item.content_revision.is_some()
+            && slot.last_content_revision == item.content_revision
+        {
             return Ok((slot.generation, false));
         }
+
+        let fallback_raw_bytes: Option<&[u8]> = if item.content_revision.is_none() {
+            let raw_bytes: &[u8] = bytemuck::cast_slice(item.instances);
+            if !slot.needs_render && slot.last_instances_bytes.as_slice() == raw_bytes {
+                return Ok((slot.generation, false));
+            }
+            Some(raw_bytes)
+        } else {
+            None
+        };
 
         // Stage ONLY this surface's required glyph atlas uploads onto `atlas` right before
         // `slot.renderer.prepare_lists` consumes them.
@@ -603,8 +689,17 @@ impl SsdGpuHost {
         slot.renderer
             .draw(encoder, &slot.view, [0.0, 0.0, 0.0, 0.0]);
 
-        slot.last_instances_bytes.clear();
-        slot.last_instances_bytes.extend_from_slice(raw_bytes);
+        if let Some(rev) = item.content_revision {
+            slot.last_content_revision = Some(rev);
+            if !slot.last_instances_bytes.is_empty() {
+                slot.last_instances_bytes.clear();
+                slot.last_instances_bytes.shrink_to_fit();
+            }
+        } else if let Some(raw_bytes) = fallback_raw_bytes {
+            slot.last_content_revision = None;
+            slot.last_instances_bytes.clear();
+            slot.last_instances_bytes.extend_from_slice(raw_bytes);
+        }
         slot.needs_render = false;
         self.rendered_this_frame.insert(item.window_id);
         Ok((slot.generation, true))
@@ -620,7 +715,7 @@ impl SsdGpuHost {
 /// Resolved per-draw command queued for emission inside the single render pass.
 struct PreparedDraw {
     slot_index: usize,
-    bind_key: Option<BindGroupKey>,
+    bind_group_index: Option<usize>,
 }
 
 /// Owned GPU state rebuilt cleanly on initialization and `GPU_LOST` recovery.
@@ -639,7 +734,7 @@ struct GpuState {
     solid_bind_group: wgpu::BindGroup,
     _dummy_view: wgpu::TextureView,
     _dummy_texture: wgpu::Texture,
-    cached_bind_groups: HashMap<BindGroupKey, CachedBindGroup>,
+    cached_bind_groups: BindGroupCache,
 }
 
 impl GpuState {
@@ -774,7 +869,7 @@ impl GpuState {
             solid_bind_group,
             _dummy_view: dummy_view,
             _dummy_texture: dummy_texture,
-            cached_bind_groups: HashMap::new(),
+            cached_bind_groups: BindGroupCache::new(),
         })
     }
 
@@ -839,8 +934,8 @@ impl GpuState {
         true
     }
 
-    /// Ensures a cached `wgpu::BindGroup` exists for `(key, generation)`, returning `true` if a
-    /// new bind group had to be created.
+    /// Ensures a cached `wgpu::BindGroup` exists for `(key, generation)`, returning
+    /// `(slot_index, created)` so Phase 3 can index directly into `entries` with zero hashing.
     fn ensure_texture_bind_group(
         &mut self,
         device: &wgpu::Device,
@@ -848,40 +943,32 @@ impl GpuState {
         generation: u64,
         view: &wgpu::TextureView,
         frame_index: u64,
-    ) -> bool {
-        match self.cached_bind_groups.entry(key) {
-            Entry::Occupied(mut occupied) => {
-                let entry = occupied.get_mut();
-                if entry.generation == generation {
-                    entry.last_used_frame = frame_index;
-                    return false;
-                }
-                let bind_group = create_texture_bind_group(
-                    device,
-                    &self.texture_bind_layout,
-                    view,
-                    &self.sampler,
-                );
-                entry.generation = generation;
-                entry.bind_group = bind_group;
+    ) -> (usize, bool) {
+        if let Some(&idx) = self.cached_bind_groups.index_by_key.get(&key) {
+            let entry = &mut self.cached_bind_groups.entries[idx];
+            if entry.generation == generation {
                 entry.last_used_frame = frame_index;
-                true
+                return (idx, false);
             }
-            Entry::Vacant(vacant) => {
-                let bind_group = create_texture_bind_group(
-                    device,
-                    &self.texture_bind_layout,
-                    view,
-                    &self.sampler,
-                );
-                vacant.insert(CachedBindGroup {
-                    generation,
-                    bind_group,
-                    last_used_frame: frame_index,
-                });
-                true
-            }
+            let bind_group =
+                create_texture_bind_group(device, &self.texture_bind_layout, view, &self.sampler);
+            entry.generation = generation;
+            entry.bind_group = bind_group;
+            entry.last_used_frame = frame_index;
+            return (idx, true);
         }
+
+        let bind_group =
+            create_texture_bind_group(device, &self.texture_bind_layout, view, &self.sampler);
+        let idx = self.cached_bind_groups.entries.len();
+        self.cached_bind_groups.entries.push(CachedBindGroupEntry {
+            key,
+            generation,
+            bind_group,
+            last_used_frame: frame_index,
+        });
+        self.cached_bind_groups.index_by_key.insert(key, idx);
+        (idx, true)
     }
 }
 
@@ -1098,7 +1185,7 @@ impl SceneCompositor {
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
                     self.prepared_draws.push(PreparedDraw {
                         slot_index,
-                        bind_key: None,
+                        bind_group_index: None,
                     });
                 }
                 SceneItem::TexturedQuad { texture, quad } => {
@@ -1116,13 +1203,14 @@ impl SceneCompositor {
                     };
 
                     let key = BindGroupKey::SceneTexture(*texture);
-                    if self.gpu.ensure_texture_bind_group(
+                    let (bg_idx, created) = self.gpu.ensure_texture_bind_group(
                         device,
                         key,
                         generation,
                         view,
                         self.frame_index,
-                    ) {
+                    );
+                    if created {
                         self.stats.bind_groups_created_last_frame += 1;
                     }
 
@@ -1151,7 +1239,7 @@ impl SceneCompositor {
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
                     self.prepared_draws.push(PreparedDraw {
                         slot_index,
-                        bind_key: Some(key),
+                        bind_group_index: Some(bg_idx),
                     });
                 }
                 SceneItem::SsdOverlay(ssd_item) => {
@@ -1162,13 +1250,14 @@ impl SceneCompositor {
                         continue;
                     };
                     let key = BindGroupKey::SsdSurface(ssd_item.window_id);
-                    if self.gpu.ensure_texture_bind_group(
+                    let (bg_idx, created) = self.gpu.ensure_texture_bind_group(
                         device,
                         key,
                         generation,
                         view,
                         self.frame_index,
-                    ) {
+                    );
+                    if created {
                         self.stats.bind_groups_created_last_frame += 1;
                     }
                     let uniforms = QuadUniforms {
@@ -1195,7 +1284,7 @@ impl SceneCompositor {
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
                     self.prepared_draws.push(PreparedDraw {
                         slot_index,
-                        bind_key: Some(key),
+                        bind_group_index: Some(bg_idx),
                     });
                 }
             }
@@ -1253,6 +1342,7 @@ impl SceneCompositor {
             && !self.prepared_draws.is_empty()
         {
             pass.set_pipeline(pipeline);
+            let mut last_bound_tex: Option<Option<usize>> = None;
             for draw in &self.prepared_draws {
                 let slot = base_slot.saturating_add(draw.slot_index);
                 let dynamic_offset = u32::try_from((slot as u64) * self.gpu.uniform_stride)
@@ -1262,15 +1352,18 @@ impl SceneCompositor {
                         )
                     })?;
                 pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[dynamic_offset]);
-                let tex_bg = match draw.bind_key {
-                    Some(key) => self
-                        .gpu
-                        .cached_bind_groups
-                        .get(&key)
-                        .map_or(&self.gpu.solid_bind_group, |entry| &entry.bind_group),
-                    None => &self.gpu.solid_bind_group,
-                };
-                pass.set_bind_group(1, tex_bg, &[]);
+                if last_bound_tex != Some(draw.bind_group_index) {
+                    let tex_bg = match draw.bind_group_index {
+                        Some(idx) => self
+                            .gpu
+                            .cached_bind_groups
+                            .get_by_index(idx)
+                            .unwrap_or(&self.gpu.solid_bind_group),
+                        None => &self.gpu.solid_bind_group,
+                    };
+                    pass.set_bind_group(1, tex_bg, &[]);
+                    last_bound_tex = Some(draw.bind_group_index);
+                }
                 pass.draw(0..4, 0..1);
             }
         }
@@ -1288,8 +1381,7 @@ impl SceneCompositor {
         let removed = self
             .gpu
             .cached_bind_groups
-            .remove(&BindGroupKey::SceneTexture(key))
-            .is_some();
+            .remove(&BindGroupKey::SceneTexture(key));
         self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
         removed
     }
@@ -1300,8 +1392,7 @@ impl SceneCompositor {
         let bg_removed = self
             .gpu
             .cached_bind_groups
-            .remove(&BindGroupKey::SsdSurface(window_id))
-            .is_some();
+            .remove(&BindGroupKey::SsdSurface(window_id));
         self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
         tex_removed || bg_removed
     }
@@ -2556,6 +2647,7 @@ mod tests {
                     ..WindowPose::default()
                 },
                 instances: &instances_a,
+                content_revision: None,
             }),
             SceneItem::SsdOverlay(SsdDrawItem {
                 window_id: WindowId(2),
@@ -2564,6 +2656,7 @@ mod tests {
                     ..WindowPose::default()
                 },
                 instances: &instances_b,
+                content_revision: None,
             }),
         ];
         let frame = SceneFrame {
@@ -2646,6 +2739,7 @@ mod tests {
                     ..WindowPose::default()
                 },
                 instances: &instances_a_quartz,
+                content_revision: None,
             }),
             SceneItem::SsdOverlay(SsdDrawItem {
                 window_id: WindowId(2),
@@ -2654,6 +2748,7 @@ mod tests {
                     ..WindowPose::default()
                 },
                 instances: &instances_b,
+                content_revision: None,
             }),
         ];
         let frame_3 = SceneFrame {
@@ -2692,6 +2787,7 @@ mod tests {
                     ..WindowPose::default()
                 },
                 instances: &instances_a_quartz,
+                content_revision: None,
             }),
             SceneItem::SsdOverlay(SsdDrawItem {
                 window_id: WindowId(2),
@@ -2700,6 +2796,7 @@ mod tests {
                     ..WindowPose::default()
                 },
                 instances: &instances_b_quartz,
+                content_revision: None,
             }),
         ];
         let frame_4 = SceneFrame {
@@ -2754,6 +2851,7 @@ mod tests {
                     ..WindowPose::default()
                 },
                 instances: &instances_a,
+                content_revision: None,
             }),
             SceneItem::SsdOverlay(SsdDrawItem {
                 window_id: WindowId(9),
@@ -2762,6 +2860,7 @@ mod tests {
                     ..WindowPose::default()
                 },
                 instances: &instances_a_quartz,
+                content_revision: None,
             }),
         ];
         let dup_frame = SceneFrame {
@@ -3294,5 +3393,219 @@ mod tests {
                 "pass 2 blue quad at ({x}, {y}) must render cleanly after mid-frame slab growth"
             );
         }
+    }
+
+    #[test]
+    fn ssd_content_revision_skips_rerender_and_rebuilds_on_bump_or_resize() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        #[derive(Clone)]
+        struct RevSsd {
+            color: rune::Color,
+        }
+        fn rev_ssd_view(state: &RevSsd, _: &mut rune::Cx<RevSsd>) -> rune::El {
+            rune::el().w_full().h_full().fill(state.color)
+        }
+
+        let red = rune::Color {
+            r: 0.92,
+            g: 0.02,
+            b: 0.02,
+            a: 1.0,
+        };
+        let blue = rune::Color {
+            r: 0.02,
+            g: 0.02,
+            b: 0.94,
+            a: 1.0,
+        };
+        let mut rt = rune::Runtime::new(
+            RevSsd { color: red },
+            rev_ssd_view,
+            (80.0, 40.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(rune::FontSmoothing::Off);
+        rt.set_transparent(true);
+        let _ = rt.frame(0.0);
+        let inst_red = rt.instances.clone();
+
+        let _ = rt.update_if(|s, tx| {
+            s.color = blue;
+            tx.settle();
+            true
+        });
+        let _ = rt.frame(0.016);
+        let inst_blue = rt.instances.clone();
+
+        // Frame 1: initial render at revision 1 -> renders red.
+        let items_1 = [SceneItem::SsdOverlay(SsdDrawItem {
+            window_id: WindowId(77),
+            pose: WindowPose {
+                rect: Rect::new(4.0, 4.0, 80.0, 40.0),
+                ..WindowPose::default()
+            },
+            instances: &inst_red,
+            content_revision: Some(1),
+        })];
+        let frame_1 = SceneFrame {
+            output_width: 96,
+            output_height: 64,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items_1,
+        };
+        let mut res = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let rgba_1 = compositor
+            .render_offscreen_rgba(&ctx, &frame_1, &mut res)
+            .expect("frame 1");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 1);
+        let px_1 = pixel_at(&rgba_1, 96, 20, 20);
+        assert!(px_1[0] > 200 && px_1[2] < 60, "expected red, got {px_1:?}");
+
+        // Frame 2: same revision 1 -> skips SSD re-render even without memcmp.
+        let mut res_2 = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let _ = compositor
+            .render_offscreen_rgba(&ctx, &frame_1, &mut res_2)
+            .expect("frame 2");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 0);
+
+        // Frame 3: bump revision to 2 with blue instances -> re-renders blue.
+        let items_3 = [SceneItem::SsdOverlay(SsdDrawItem {
+            window_id: WindowId(77),
+            pose: WindowPose {
+                rect: Rect::new(4.0, 4.0, 80.0, 40.0),
+                ..WindowPose::default()
+            },
+            instances: &inst_blue,
+            content_revision: Some(2),
+        })];
+        let frame_3 = SceneFrame {
+            items: &items_3,
+            ..frame_1
+        };
+        let mut res_3 = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let rgba_3 = compositor
+            .render_offscreen_rgba(&ctx, &frame_3, &mut res_3)
+            .expect("frame 3");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 1);
+        let px_3 = pixel_at(&rgba_3, 96, 20, 20);
+        assert!(px_3[2] > 200 && px_3[0] < 60, "expected blue, got {px_3:?}");
+
+        // Frame 4: resize at same revision 2 -> forces rebuild cleanly.
+        let items_4 = [SceneItem::SsdOverlay(SsdDrawItem {
+            window_id: WindowId(77),
+            pose: WindowPose {
+                rect: Rect::new(4.0, 4.0, 88.0, 48.0),
+                ..WindowPose::default()
+            },
+            instances: &inst_blue,
+            content_revision: Some(2),
+        })];
+        let frame_4 = SceneFrame {
+            items: &items_4,
+            ..frame_1
+        };
+        let mut res_4 = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let _ = compositor
+            .render_offscreen_rgba(&ctx, &frame_4, &mut res_4)
+            .expect("frame 4 resize");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 1);
+    }
+
+    #[test]
+    fn indexed_bind_group_cache_eviction_and_retention_stay_consistent() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+        let mut single_pixel = crate::SinglePixelTextureCache::new();
+
+        let c1 = [240_u8, 40, 40, 255];
+        let c2 = [40_u8, 240, 40, 255];
+        let c3 = [40_u8, 40, 240, 255];
+        let _ = single_pixel.get_or_create(&ctx, c1).expect("sp c1");
+        let _ = single_pixel.get_or_create(&ctx, c2).expect("sp c2");
+        let _ = single_pixel.get_or_create(&ctx, c3).expect("sp c3");
+
+        let make_quad = |c: [u8; 4], x: f32| SceneItem::TexturedQuad {
+            texture: SceneTextureKey::SinglePixel(c),
+            quad: SceneQuad::new(WindowPose {
+                rect: Rect::new(x, 0.0, 16.0, 16.0),
+                ..WindowPose::default()
+            }),
+        };
+
+        let items_all = [
+            make_quad(c1, 0.0),
+            make_quad(c2, 16.0),
+            make_quad(c3, 32.0),
+            // Consecutive same-texture draw exercises bind-group deduplication in Phase 3.
+            make_quad(c3, 48.0),
+        ];
+        let frame_all = SceneFrame {
+            output_width: 64,
+            output_height: 16,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items_all,
+        };
+        let mut res = SceneResources {
+            single_pixel: Some(&single_pixel),
+            ..SceneResources::default()
+        };
+        let rgba_1 = compositor
+            .render_offscreen_rgba(&ctx, &frame_all, &mut res)
+            .expect("render 3 textures");
+        assert_eq!(compositor.stats().cached_bind_groups, 3);
+        assert_eq!(pixel_at(&rgba_1, 64, 4, 8), c1);
+        assert_eq!(pixel_at(&rgba_1, 64, 20, 8), c2);
+        assert_eq!(pixel_at(&rgba_1, 64, 36, 8), c3);
+        assert_eq!(pixel_at(&rgba_1, 64, 52, 8), c3);
+
+        // Evict middle entry (swap-remove moves c3 into index 0/1) and verify remaining entries
+        // still map to the exact right textures without corruption.
+        assert!(compositor.evict_texture(SceneTextureKey::SinglePixel(c1)));
+        assert_eq!(compositor.stats().cached_bind_groups, 2);
+
+        let items_rem = [make_quad(c2, 16.0), make_quad(c3, 32.0)];
+        let frame_rem = SceneFrame {
+            items: &items_rem,
+            ..frame_all
+        };
+        let rgba_2 = compositor
+            .render_offscreen_rgba(&ctx, &frame_rem, &mut res)
+            .expect("render after swap-remove");
+        assert_eq!(compositor.stats().bind_groups_created_last_frame, 0);
+        assert_eq!(pixel_at(&rgba_2, 64, 20, 8), c2);
+        assert_eq!(pixel_at(&rgba_2, 64, 36, 8), c3);
+
+        // Advance one frame using only c3, then prune entries older than 0 frames (removes c2).
+        let items_c3 = [make_quad(c3, 32.0)];
+        let frame_c3 = SceneFrame {
+            items: &items_c3,
+            ..frame_all
+        };
+        let _ = compositor
+            .render_offscreen_rgba(&ctx, &frame_c3, &mut res)
+            .expect("render c3 only");
+        let pruned = compositor.prune_stale_bind_groups(0);
+        assert_eq!(pruned, 1);
+        assert_eq!(compositor.stats().cached_bind_groups, 1);
+
+        let rgba_3 = compositor
+            .render_offscreen_rgba(&ctx, &frame_c3, &mut res)
+            .expect("render c3 after prune");
+        assert_eq!(compositor.stats().bind_groups_created_last_frame, 0);
+        assert_eq!(pixel_at(&rgba_3, 64, 36, 8), c3);
     }
 }

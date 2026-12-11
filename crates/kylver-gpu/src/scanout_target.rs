@@ -70,12 +70,14 @@ pub struct ScanoutSlot {
     raw_image: vk::Image,
     supports_sampling: bool,
     supports_copy_src: bool,
+    generation: u64,
 }
 
 impl fmt::Debug for ScanoutSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScanoutSlot")
             .field("slot_key", &self.slot_key)
+            .field("generation", &self.generation)
             .field("width", &self.width)
             .field("height", &self.height)
             .field("format_info", &self.format_info)
@@ -92,6 +94,14 @@ impl ScanoutSlot {
     #[must_use]
     pub const fn slot_key(&self) -> u64 {
         self.slot_key
+    }
+
+    /// Returns a monotonic allocation generation that advances whenever this slot's backing
+    /// texture is imported or recreated, enabling cached [`crate::BackdropBlurPipeline`] source
+    /// bind groups.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Returns the underlying renderable `wgpu::Texture`.
@@ -171,16 +181,26 @@ impl ScanoutSlot {
 /// Per-output cache of pre-allocated GBM scanout DMA-BUF slots imported once as renderable
 /// `wgpu::Texture`s (typically triple-buffered, 3–4 slots) with zero per-frame imports or
 /// allocations in steady state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ScanoutSwapchain {
     slots: Vec<ScanoutSlot>,
+    next_generation: u64,
+}
+
+impl Default for ScanoutSwapchain {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScanoutSwapchain {
     /// Creates an empty [`ScanoutSwapchain`].
     #[must_use]
     pub const fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            next_generation: 1,
+        }
     }
 
     /// Imports `desc` as a renderable [`ScanoutSlot`] keyed by `slot_key` if not already cached
@@ -209,14 +229,18 @@ impl ScanoutSwapchain {
             }
             let max_dim = ctx.device().limits().max_texture_dimension_2d;
             let format_info = validate_scanout_desc(desc, max_dim)?;
-            let replacement = import_scanout_slot(ctx, slot_key, desc, format_info)?;
+            let mut replacement = import_scanout_slot(ctx, slot_key, desc, format_info)?;
+            replacement.generation = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1).max(1);
             self.slots[existing_idx] = replacement;
             return Ok(&self.slots[existing_idx]);
         }
 
         let max_dim = ctx.device().limits().max_texture_dimension_2d;
         let format_info = validate_scanout_desc(desc, max_dim)?;
-        let imported = import_scanout_slot(ctx, slot_key, desc, format_info)?;
+        let mut imported = import_scanout_slot(ctx, slot_key, desc, format_info)?;
+        imported.generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.slots.push(imported);
         let idx = self.slots.len() - 1;
         Ok(&self.slots[idx])
@@ -1288,6 +1312,7 @@ fn import_scanout_slot(
         raw_image: owned_image,
         supports_sampling,
         supports_copy_src,
+        generation: 0,
     })
 }
 

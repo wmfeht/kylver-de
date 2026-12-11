@@ -2101,15 +2101,24 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
         );
     }
 
-    // Transition scanout image from foreign/KMS ownership to COLOR_ATTACHMENT_OPTIMAL before
-    // rendering.
-    if let Some(acquire_cmd) = encode_scanout_acquire(rt.panel_host.context(), scanout_slot) {
-        let _ = rt.panel_host.context().queue().submit([acquire_cmd]);
-    }
+    // Check capture work before encoding so steady-state composited frames (the 99.9% case)
+    // batch scanout acquire + Stage B scene/blur + scanout release into ONE `queue.submit` call!
+    let had_capture_work =
+        rt.state.capture.has_work_due() || rt.scene.capture_readback.in_flight_count() > 0;
+    let acquire_cmd = encode_scanout_acquire(rt.panel_host.context(), scanout_slot);
+    let release_cmd = if !had_capture_work {
+        encode_scanout_release(rt.panel_host.context(), scanout_slot)
+    } else {
+        None
+    };
+
+    // `slot_key` is a widened `u32` DRM framebuffer handle (`<= u32::MAX < u64::MAX`), so it
+    // never collides with `StageBSceneHost`'s reserved `u64::MAX` intermediate blur source ID.
+    let scanout_source_key = Some((slot_key, scanout_slot.generation()));
 
     // Single-pass Stage B scene composite (dirty Rune panels + Rune SSD + client surfaces +
     // scissor-clipped frosted-glass blur + optional software cursor when HW cursor is inactive).
-    let render_res = rt.scene.render_frame_into_view(
+    let render_res = rt.scene.render_frame_into_view_with_cmds(
         &mut rt.state,
         &mut rt.panel_host,
         scanout_slot.view(),
@@ -2120,7 +2129,10 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
             include_cursor: !rt.hw_cursor.is_active(),
             exclude_capture_ui: false,
             only_window: None,
+            target_source_key: scanout_source_key,
         },
+        acquire_cmd,
+        release_cmd,
     );
     if let Err(err) = render_res {
         signal_all_client_releases(&client_syncs);
@@ -2133,9 +2145,7 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
     }
 
     // Run due screenshots / screencopy / async recordings while the rendered scanout texture is
-    // still owned by our Vulkan queue so zero-re-render reuse works cleanly.
-    let had_capture_work =
-        rt.state.capture.has_work_due() || rt.scene.capture_readback.in_flight_count() > 0;
+    // still owned by our Vulkan queue so zero-re-render reuse works cleanly, then release for KMS.
     if had_capture_work {
         let rendered_target = scanout_slot
             .supports_copy_src()
@@ -2151,12 +2161,15 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
             // COPY_SRC capture readback transitioned it to TRANSFER_SRC_OPTIMAL.
             restore_color_attachment_layout(rt.panel_host.context(), scanout_slot.view());
         }
-    }
-
-    // Release scanout image from COLOR_ATTACHMENT_OPTIMAL -> GENERAL / VK_QUEUE_FAMILY_FOREIGN_EXT
-    // for DRM/KMS scanout.
-    if let Some(release_cmd) = encode_scanout_release(rt.panel_host.context(), scanout_slot) {
-        let _ = rt.panel_host.context().queue().submit([release_cmd]);
+        if let Some(post_capture_release) =
+            encode_scanout_release(rt.panel_host.context(), scanout_slot)
+        {
+            let _ = rt
+                .panel_host
+                .context()
+                .queue()
+                .submit([post_capture_release]);
+        }
     }
 
     // Bridge compositor release `SYNC_FD` back into each composited client's explicit release
@@ -2289,6 +2302,7 @@ fn render_composited_cpu_fallback_frame(rt: &mut DrmRuntime) -> Result<(), GpuEr
             include_cursor: !rt.hw_cursor.is_active(),
             exclude_capture_ui: false,
             only_window: None,
+            target_source_key: None,
         },
     );
     if let Err(err) = render_res {

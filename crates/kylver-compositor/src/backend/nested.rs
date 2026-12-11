@@ -1692,6 +1692,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         include_cursor: false,
                         exclude_capture_ui: false,
                         only_window: None,
+                        target_source_key: None,
                     },
                 );
                 drop(frame_view);
