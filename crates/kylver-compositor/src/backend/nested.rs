@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::Size;
+use kylver_core::{Action, Size};
 use kylver_gpu::{GpuError, MemfdPanelHost, VulkanHostContext};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::SsdNegotiationPolicy;
@@ -326,6 +326,59 @@ pub struct NestedEventOutcome {
     pub resized: Option<(u32, u32)>,
     /// Updated SSD cursor icon when pointer hover transitioned over window chrome.
     pub ssd_cursor_icon: Option<SsdCursorIcon>,
+    /// `true` when the event (press or matching release) was consumed by in-compositor SSD chrome
+    /// rather than forwarded to a Wayland/X11 client surface.
+    pub ssd_consumed: bool,
+}
+
+/// Tracks pointer button codes consumed on press by in-compositor SSD chrome so their matching
+/// releases are also consumed (ending any active SSD grab and refreshing hover) instead of leaking
+/// unmatched `wl_pointer::button(Released)` events to Wayland clients.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsdButtonTracker {
+    consumed_buttons: Vec<u32>,
+}
+
+impl SsdButtonTracker {
+    /// Creates an empty [`SsdButtonTracker`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            consumed_buttons: Vec::new(),
+        }
+    }
+
+    /// Records `button_code` as consumed by SSD chrome on press.
+    pub fn record_consumed(&mut self, button_code: u32) {
+        if !self.consumed_buttons.contains(&button_code) {
+            self.consumed_buttons.push(button_code);
+        }
+    }
+
+    /// Removes and returns `true` if `button_code` was previously consumed on press by SSD chrome.
+    pub fn take_consumed(&mut self, button_code: u32) -> bool {
+        if let Some(pos) = self
+            .consumed_buttons
+            .iter()
+            .position(|&code| code == button_code)
+        {
+            let _ = self.consumed_buttons.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears all tracked SSD-consumed button codes (e.g. when the host window loses focus).
+    pub fn clear(&mut self) {
+        self.consumed_buttons.clear();
+    }
+
+    /// Returns `true` when no SSD-consumed buttons are currently held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.consumed_buttons.is_empty()
+    }
 }
 
 /// Non-optimal surface acquisition outcomes returned by `wgpu::Surface::get_current_texture()`
@@ -742,8 +795,12 @@ impl NestedInputAdapter {
         NestedEvent::Resized { width, height }
     }
 
-    /// Translates a keyboard key press/release into [`NestedEvent::Input`], ignoring synthetic
-    /// events, key repeats, and unmapped physical keys.
+    /// Translates a keyboard key press/release into [`NestedEvent::Input`], ignoring key repeats,
+    /// synthetic presses, and unmapped physical keys.
+    ///
+    /// Synthetic [`ElementState::Released`] events (emitted by `winit` when the host window loses
+    /// focus, e.g. on host `Alt+Tab`) are forwarded so held modifiers (`Alt`/`Super`) release
+    /// cleanly and [`Self::pressed_key_count`] decrements accurately.
     pub fn translate_keyboard_input(
         &mut self,
         physical_key: PhysicalKey,
@@ -752,7 +809,7 @@ impl NestedInputAdapter {
         is_synthetic: bool,
         time_us: u64,
     ) -> Option<NestedEvent> {
-        if is_synthetic || repeat {
+        if (is_synthetic && state == ElementState::Pressed) || repeat {
             return None;
         }
         let scancode = map_physical_key_scancode(physical_key)?;
@@ -832,13 +889,33 @@ impl NestedInputAdapter {
     }
 }
 
-/// Applies a translated [`NestedEvent`] to [`KylverState`] and [`SsdHoverState`], routing SSD
-/// hover updates and left-button chrome actions while respecting active grabs, `Mod+Drag`, popups,
-/// and obstructing shell panels.
+/// Updates `ssd_hover` against `state`'s current logical pointer coordinates and returns the new
+/// [`SsdCursorIcon`] if the hovered SSD chrome zone changed.
+fn refresh_ssd_hover(
+    state: &KylverState,
+    ssd_hover: &mut SsdHoverState,
+    ssd_policy: SsdNegotiationPolicy,
+) -> Option<SsdCursorIcon> {
+    let hover_changed = if is_ssd_pointer_obstructed(state) {
+        ssd_hover.clear()
+    } else {
+        let px = state.pointer_location.x as f32;
+        let py = state.pointer_location.y as f32;
+        let hit = hit_test_windows_ssd_with_policy(state, px, py, ssd_policy);
+        ssd_hover.update(hit)
+    };
+    hover_changed.then(|| ssd_hover.cursor_icon())
+}
+
+/// Applies a translated [`NestedEvent`] to [`KylverState`], [`SsdHoverState`], and
+/// [`SsdButtonTracker`], routing SSD hover updates and pointer chrome actions while keeping
+/// press/release pairs symmetric and respecting active grabs, `Mod+Drag`, popups, and obstructing
+/// shell panels.
 pub fn apply_nested_event(
     event: NestedEvent,
     state: &mut KylverState,
     ssd_hover: &mut SsdHoverState,
+    ssd_buttons: &mut SsdButtonTracker,
     ssd_policy: SsdNegotiationPolicy,
 ) -> NestedEventOutcome {
     let mut outcome = NestedEventOutcome::default();
@@ -860,9 +937,12 @@ pub fn apply_nested_event(
             outcome.needs_redraw = true;
         }
         NestedEvent::FocusChanged(focused) => {
-            if !focused && ssd_hover.clear() {
-                outcome.needs_redraw = true;
-                outcome.ssd_cursor_icon = Some(SsdCursorIcon::Default);
+            if !focused {
+                ssd_buttons.clear();
+                if ssd_hover.clear() {
+                    outcome.needs_redraw = true;
+                    outcome.ssd_cursor_icon = Some(SsdCursorIcon::Default);
+                }
             }
         }
         NestedEvent::Input(input) => {
@@ -870,43 +950,49 @@ pub fn apply_nested_event(
             match input {
                 InputEvent::PointerMotionAbsolute { .. } => {
                     state.handle_input_event::<NestedInputBackend>(input);
-                    let hover_changed = if is_ssd_pointer_obstructed(state) {
-                        ssd_hover.clear()
-                    } else {
-                        let px = state.pointer_location.x as f32;
-                        let py = state.pointer_location.y as f32;
-                        let hit = hit_test_windows_ssd_with_policy(state, px, py, ssd_policy);
-                        ssd_hover.update(hit)
-                    };
-                    if hover_changed {
-                        outcome.ssd_cursor_icon = Some(ssd_hover.cursor_icon());
-                    }
+                    outcome.ssd_cursor_icon = refresh_ssd_hover(state, ssd_hover, ssd_policy);
                 }
                 InputEvent::PointerButton { event } => {
-                    let mod_held = state.modifiers.alt || state.modifiers.logo;
-                    if event.state() == ButtonState::Pressed
-                        && event.button_code() == BTN_LEFT
-                        && !mod_held
-                        && !is_ssd_pointer_obstructed(state)
-                    {
-                        let px = state.pointer_location.x as f32;
-                        let py = state.pointer_location.y as f32;
-                        if let SsdPointerOutcome::HandledAction {
-                            window_id,
-                            action,
-                            close_window,
-                            ..
-                        } = route_ssd_button_press_with_policy(state, px, py, true, ssd_policy)
-                        {
-                            if close_window {
-                                let _ = state.close_window(window_id);
-                            } else if let Some(act) = action {
-                                state.dispatch(act);
+                    let button_code = event.button_code();
+                    match event.state() {
+                        ButtonState::Pressed => {
+                            let mod_held = state.modifiers.alt || state.modifiers.logo;
+                            if !mod_held && !is_ssd_pointer_obstructed(state) {
+                                let px = state.pointer_location.x as f32;
+                                let py = state.pointer_location.y as f32;
+                                let is_left = button_code == BTN_LEFT;
+                                if let SsdPointerOutcome::HandledAction {
+                                    window_id,
+                                    action,
+                                    close_window,
+                                    ..
+                                } = route_ssd_button_press_with_policy(
+                                    state, px, py, is_left, ssd_policy,
+                                ) {
+                                    ssd_buttons.record_consumed(button_code);
+                                    outcome.ssd_consumed = true;
+                                    if close_window {
+                                        let _ = state.close_window(window_id);
+                                    } else if let Some(act) = action {
+                                        state.dispatch(act);
+                                    }
+                                    if state.core.active_grab().is_some() && ssd_hover.clear() {
+                                        outcome.ssd_cursor_icon = Some(SsdCursorIcon::Default);
+                                    }
+                                    return outcome;
+                                }
                             }
-                            if state.core.active_grab().is_some() && ssd_hover.clear() {
-                                outcome.ssd_cursor_icon = Some(SsdCursorIcon::Default);
+                        }
+                        ButtonState::Released => {
+                            if ssd_buttons.take_consumed(button_code) {
+                                outcome.ssd_consumed = true;
+                                if state.core.active_grab().is_some() {
+                                    state.dispatch(Action::EndGrab);
+                                }
+                                outcome.ssd_cursor_icon =
+                                    refresh_ssd_hover(state, ssd_hover, ssd_policy);
+                                return outcome;
                             }
-                            return outcome;
                         }
                     }
                     state.handle_input_event::<NestedInputBackend>(InputEvent::PointerButton {
@@ -1131,12 +1217,14 @@ impl NestedSurfaceHost {
         }
     }
 
-    fn reconfigure(&mut self, ctx: &VulkanHostContext) {
+    fn reconfigure_with_size(&mut self, ctx: &VulkanHostContext, width: u32, height: u32) {
+        let clamped_w = width.max(1);
+        let clamped_h = height.max(1);
+        self.config.width = clamped_w;
+        self.config.height = clamped_h;
         if let Some(ref surface) = self.surface {
             let caps = surface.get_capabilities(ctx.adapter());
-            if let Ok(updated) =
-                build_nested_surface_config(&caps, self.config.width, self.config.height)
-            {
+            if let Ok(updated) = build_nested_surface_config(&caps, clamped_w, clamped_h) {
                 self.config = updated;
             }
             surface.configure(ctx.device(), &self.config);
@@ -1222,15 +1310,38 @@ impl ApplicationHandler for FrameEventCollector<'_> {
     }
 }
 
+/// Synchronizes [`KylverState`] output geometry and [`NestedInputAdapter`] physical window
+/// dimensions against `window.inner_size()`, returning clamped `(width, height)` suitable for
+/// `wgpu::Surface` configuration or recreation.
+fn sync_nested_window_dimensions(
+    window: &Window,
+    state: &mut KylverState,
+    input_adapter: &mut NestedInputAdapter,
+) -> (u32, u32) {
+    let phys = window.inner_size();
+    let width = phys.width.max(1);
+    let height = phys.height.max(1);
+    input_adapter.set_window_size(width, height);
+    let logical_size = Size::new(
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::try_from(height).unwrap_or(i32::MAX),
+    );
+    if state.core.output_size() != logical_size {
+        state.resize_output(logical_size);
+    }
+    (width, height)
+}
+
 /// Recovers the nested Stage B GPU stack after `GPU_LOST`: drops the old `wgpu::Surface`, resets
 /// `StageBSceneHost` + `MemfdPanelHost`, recreates and reconfigures `wgpu::Surface`, re-syncs
-/// Vulkan `zwp_linux_dmabuf_v1` / `linux-drm-syncobj-v1`, and broadcasts `gpu_reset` to
-/// `kylver-shell`.
+/// Vulkan `zwp_linux_dmabuf_v1` / `linux-drm-syncobj-v1`, flushes deferred shell `frame_done`s,
+/// and broadcasts `gpu_reset` to `kylver-shell`.
 fn recover_nested_gpu(
     state: &mut KylverState,
     panel_host: &mut MemfdPanelHost,
     scene: &mut StageBSceneHost,
     surface_host: &mut NestedSurfaceHost,
+    input_adapter: &mut NestedInputAdapter,
     window: &Arc<Window>,
     recovery: &mut SurfaceRecoveryState,
 ) -> anyhow::Result<()> {
@@ -1242,12 +1353,13 @@ fn recover_nested_gpu(
         .reset_for_gpu_lost(panel_host)
         .context("failed to reset StageBSceneHost and VulkanHostContext after GPU_LOST")?;
 
-    let phys = window.inner_size();
+    let (width, height) = sync_nested_window_dimensions(window, state, input_adapter);
     surface_host
-        .recreate(panel_host.context(), window, phys.width, phys.height)
+        .recreate(panel_host.context(), window, width, height)
         .context("failed to recreate nested wgpu::Surface after GPU_LOST")?;
 
     let (dmabuf_advertised, syncobj_status) = sync_vulkan_protocols(state, panel_host.context());
+    state.shell.flush_frame_dones();
     state.shell.send_gpu_reset();
     recovery.record_gpu_reset();
 
@@ -1403,6 +1515,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut clients = Vec::new();
     let mut input_adapter = NestedInputAdapter::new(initial_w, initial_h, is_x11);
+    let mut ssd_buttons = SsdButtonTracker::new();
     let mut pending_events = Vec::with_capacity(32);
     let mut surface_recovery = SurfaceRecoveryState::new();
     let mut needs_redraw = true;
@@ -1422,7 +1535,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         let ssd_policy = scene.ssd_negotiation();
         for event in pending_events.drain(..) {
-            let outcome = apply_nested_event(event, &mut state, &mut scene.ssd_hover, ssd_policy);
+            let outcome = apply_nested_event(
+                event,
+                &mut state,
+                &mut scene.ssd_hover,
+                &mut ssd_buttons,
+                ssd_policy,
+            );
             if outcome.needs_redraw {
                 needs_redraw = true;
             }
@@ -1490,6 +1609,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             || scene.has_active_crossfades();
 
         let mut trigger_gpu_lost = panel_host.gpu_lost();
+        let mut ran_captures = false;
 
         if !trigger_gpu_lost && should_render {
             let acquired = match surface_host.acquire_current_texture() {
@@ -1517,23 +1637,25 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     match surface_recovery.record_acquire_issue(issue, panel_host.gpu_lost()) {
                         SurfaceAcquireAction::Reconfigure => {
                             debug!(?issue, "nested wgpu::Surface outdated; reconfiguring");
-                            let phys = window.inner_size();
-                            if phys.width > 0 && phys.height > 0 {
-                                surface_host.resize(panel_host.context(), phys.width, phys.height);
-                            }
-                            surface_host.reconfigure(panel_host.context());
+                            let (w, h) = sync_nested_window_dimensions(
+                                &window,
+                                &mut state,
+                                &mut input_adapter,
+                            );
+                            surface_host.reconfigure_with_size(panel_host.context(), w, h);
                             surface_recovery.record_reconfigured();
                             needs_redraw = true;
                         }
                         SurfaceAcquireAction::RecreateSurface => {
                             warn!(?issue, "nested wgpu::Surface lost; recreating surface");
-                            let phys = window.inner_size();
-                            if let Err(err) = surface_host.recreate(
-                                panel_host.context(),
+                            let (w, h) = sync_nested_window_dimensions(
                                 &window,
-                                phys.width,
-                                phys.height,
-                            ) {
+                                &mut state,
+                                &mut input_adapter,
+                            );
+                            if let Err(err) =
+                                surface_host.recreate(panel_host.context(), &window, w, h)
+                            {
                                 warn!(
                                     error = %err,
                                     "recreating nested wgpu::Surface failed; escalating to GPU_LOST recovery"
@@ -1556,7 +1678,6 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             trigger_gpu_lost = true;
                         }
                     }
-                    state.shell.flush_frame_dones();
                     None
                 }
             };
@@ -1582,16 +1703,36 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
                 match render_res {
                     Ok(_report) => {
-                        window.pre_present_notify();
-                        panel_host.context().queue().present(frame);
-                        state.send_frame_callbacks();
-                        state.shell.flush_frame_dones();
-                        if suboptimal {
-                            surface_host.reconfigure(panel_host.context());
-                            surface_recovery.record_reconfigured();
-                            needs_redraw = true;
+                        // Reuse the rendered swapchain texture directly when `COPY_SRC` is
+                        // supported (before `present()` consumes `frame`).
+                        state.process_wgpu_captures(
+                            &mut scene,
+                            &mut panel_host,
+                            Some((&frame.texture, surface_host.format(), surface_host.size())),
+                            false,
+                        );
+                        ran_captures = true;
+
+                        if panel_host.gpu_lost() {
+                            drop(frame);
+                            trigger_gpu_lost = true;
                         } else {
-                            needs_redraw = false;
+                            window.pre_present_notify();
+                            panel_host.context().queue().present(frame);
+                            state.send_frame_callbacks();
+                            state.shell.flush_frame_dones();
+                            if suboptimal {
+                                let (w, h) = sync_nested_window_dimensions(
+                                    &window,
+                                    &mut state,
+                                    &mut input_adapter,
+                                );
+                                surface_host.reconfigure_with_size(panel_host.context(), w, h);
+                                surface_recovery.record_reconfigured();
+                                needs_redraw = true;
+                            } else {
+                                needs_redraw = false;
+                            }
                         }
                     }
                     Err(GpuError::DeviceLost) => {
@@ -1602,15 +1743,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     Err(err) => {
                         drop(frame);
                         warn!(error = %err, "Stage B nested frame render failed");
-                        state.shell.flush_frame_dones();
                         if panel_host.gpu_lost() {
                             trigger_gpu_lost = true;
                         }
                     }
                 }
             }
-        } else if !trigger_gpu_lost {
-            state.shell.flush_frame_dones();
         }
 
         if trigger_gpu_lost || panel_host.gpu_lost() {
@@ -1619,11 +1757,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 &mut panel_host,
                 &mut scene,
                 &mut surface_host,
+                &mut input_adapter,
                 &window,
                 &mut surface_recovery,
             )?;
             needs_redraw = true;
-        } else {
+        } else if !ran_captures {
             state.process_wgpu_captures(&mut scene, &mut panel_host, None, false);
             if panel_host.gpu_lost() {
                 recover_nested_gpu(
@@ -1631,12 +1770,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     &mut panel_host,
                     &mut scene,
                     &mut surface_host,
+                    &mut input_adapter,
                     &window,
                     &mut surface_recovery,
                 )?;
                 needs_redraw = true;
             }
         }
+
+        // Unconditionally flush any deferred shell `frame_done` acknowledgements (including from
+        // offscreen capture passes, skipped frames, or `GPU_LOST` recovery) before flushing the
+        // Wayland socket so `kylver-shell` never stalls.
+        state.shell.flush_frame_dones();
 
         display
             .flush_clients()
@@ -1945,12 +2090,14 @@ mod tests {
     fn nested_events_drive_resize_close_requested_and_mod_tab_in_kylver_state() {
         let (_display, mut state) = create_test_state(Size::new(1280, 720));
         let mut hover = SsdHoverState::new();
+        let mut ssd_buttons = SsdButtonTracker::new();
         let policy = SsdNegotiationPolicy::default();
         let mut adapter = NestedInputAdapter::new(1280, 720, false);
 
         // 1. Resize updates KylverState output size and reports new dimensions for wgpu::Surface.
         let resize_ev = adapter.translate_resize(1600, 900);
-        let resize_out = apply_nested_event(resize_ev, &mut state, &mut hover, policy);
+        let resize_out =
+            apply_nested_event(resize_ev, &mut state, &mut hover, &mut ssd_buttons, policy);
         assert_eq!(resize_out.resized, Some((1600, 900)));
         assert!(resize_out.needs_redraw);
         assert_eq!(state.core.output_size(), Size::new(1600, 900));
@@ -1960,6 +2107,7 @@ mod tests {
             adapter.translate_resize(0, 0),
             &mut state,
             &mut hover,
+            &mut ssd_buttons,
             policy,
         );
         assert_eq!(zero_out.resized, Some((1, 1)));
@@ -1968,6 +2116,7 @@ mod tests {
             adapter.translate_resize(1280, 720),
             &mut state,
             &mut hover,
+            &mut ssd_buttons,
             policy,
         );
 
@@ -1988,7 +2137,7 @@ mod tests {
             let ev = adapter
                 .translate_keyboard_input(key, elem_state, false, false, (idx as u64 + 1) * 10_000)
                 .expect("shortcut key must translate");
-            let out = apply_nested_event(ev, &mut state, &mut hover, policy);
+            let out = apply_nested_event(ev, &mut state, &mut hover, &mut ssd_buttons, policy);
             assert!(out.needs_redraw);
         }
         let next_focus = state.core.focused_window().expect("focused window");
@@ -1999,7 +2148,13 @@ mod tests {
 
         // 3. CloseRequested sets `state.should_quit = true`.
         assert!(!state.should_quit);
-        let _ = apply_nested_event(NestedEvent::CloseRequested, &mut state, &mut hover, policy);
+        let _ = apply_nested_event(
+            NestedEvent::CloseRequested,
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
         assert!(state.should_quit);
     }
 
@@ -2016,13 +2171,15 @@ mod tests {
         let drag_y = f64::from(rect.y + layout.bar_rect.y + layout.bar_rect.height * 0.5);
 
         let mut hover = SsdHoverState::new();
+        let mut ssd_buttons = SsdButtonTracker::new();
         let policy = SsdNegotiationPolicy::default();
         let adapter = NestedInputAdapter::new(1280, 720, false);
 
         // Moving pointer over titlebar updates `ssd_hover` and returns Grab cursor icon.
         let move_ev =
             adapter.translate_cursor_moved(PhysicalPosition::new(drag_x, drag_y), 100_000);
-        let move_out = apply_nested_event(move_ev, &mut state, &mut hover, policy);
+        let move_out =
+            apply_nested_event(move_ev, &mut state, &mut hover, &mut ssd_buttons, policy);
         assert_eq!(
             hover.hovered(),
             (Some(win_id), Some(SsdHitZone::TitlebarDrag))
@@ -2033,18 +2190,29 @@ mod tests {
         // Left-clicking the titlebar starts an interactive move grab without requiring Mod.
         let press_ev =
             adapter.translate_mouse_button(MouseButton::Left, ElementState::Pressed, 110_000);
-        let _ = apply_nested_event(press_ev, &mut state, &mut hover, policy);
+        let press_out =
+            apply_nested_event(press_ev, &mut state, &mut hover, &mut ssd_buttons, policy);
+        assert!(press_out.ssd_consumed);
         assert!(
             state.core.active_grab().is_some(),
             "titlebar left click must start an interactive move grab"
         );
         assert_eq!(hover.hovered(), (None, None));
 
-        // Releasing left mouse button ends the grab cleanly via `KylverState::handle_input_event`.
+        // Releasing left mouse button consumes the matching SSD release, ends the grab, and
+        // refreshes SSD hover/cursor back to Grab.
         let release_ev =
             adapter.translate_mouse_button(MouseButton::Left, ElementState::Released, 120_000);
-        let _ = apply_nested_event(release_ev, &mut state, &mut hover, policy);
+        let release_out =
+            apply_nested_event(release_ev, &mut state, &mut hover, &mut ssd_buttons, policy);
+        assert!(release_out.ssd_consumed);
+        assert!(ssd_buttons.is_empty());
         assert!(state.core.active_grab().is_none());
+        assert_eq!(
+            hover.hovered(),
+            (Some(win_id), Some(SsdHitZone::TitlebarDrag))
+        );
+        assert_eq!(release_out.ssd_cursor_icon, Some(SsdCursorIcon::Grab));
 
         // Holding Mod (`Alt`) while left-clicking the SSD float button must bypass SSD action
         // routing so `Mod+LeftDrag` starts a window move grab instead of toggling floating state.
@@ -2055,6 +2223,7 @@ mod tests {
             adapter.translate_cursor_moved(PhysicalPosition::new(float_x, float_y), 130_000),
             &mut state,
             &mut hover,
+            &mut ssd_buttons,
             policy,
         );
         assert_eq!(
@@ -2062,12 +2231,14 @@ mod tests {
             (Some(win_id), Some(SsdHitZone::ButtonFloat))
         );
         state.modifiers.alt = true;
-        let _ = apply_nested_event(
+        let mod_press = apply_nested_event(
             adapter.translate_mouse_button(MouseButton::Left, ElementState::Pressed, 140_000),
             &mut state,
             &mut hover,
+            &mut ssd_buttons,
             policy,
         );
+        assert!(!mod_press.ssd_consumed);
         assert!(
             state.core.active_grab().is_some(),
             "Mod+LeftClick over an SSD button must start a compositor move grab"
@@ -2076,10 +2247,44 @@ mod tests {
             state.core.window(win_id).expect("window").floating,
             "Mod+LeftClick over float button must not toggle floating state via SSD"
         );
-        let _ = apply_nested_event(
+        let mod_release = apply_nested_event(
             adapter.translate_mouse_button(MouseButton::Left, ElementState::Released, 150_000),
             &mut state,
             &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!(!mod_release.ssd_consumed);
+        state.modifiers.alt = false;
+        assert!(state.core.active_grab().is_none());
+
+        // Holding Mod while right-clicking the titlebar must still bypass SSD so `Mod+RightDrag`
+        // starts a compositor resize grab.
+        state.modifiers.alt = true;
+        let _ = apply_nested_event(
+            adapter.translate_cursor_moved(PhysicalPosition::new(drag_x, drag_y), 160_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        let mod_right_press = apply_nested_event(
+            adapter.translate_mouse_button(MouseButton::Right, ElementState::Pressed, 170_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!(!mod_right_press.ssd_consumed);
+        assert!(
+            state.core.active_grab().is_some(),
+            "Mod+RightClick over titlebar must start a compositor resize grab"
+        );
+        let _ = apply_nested_event(
+            adapter.translate_mouse_button(MouseButton::Right, ElementState::Released, 180_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
             policy,
         );
         state.modifiers.alt = false;
@@ -2147,5 +2352,546 @@ mod tests {
         assert!(recovery.pending_gpu_lost());
         recovery.record_gpu_reset();
         assert_eq!(recovery.gpu_reset_count(), 2);
+    }
+
+    #[derive(Default)]
+    struct MockShellAndPointerClient {
+        compositor: Option<wayland_client::protocol::wl_compositor::WlCompositor>,
+        seat: Option<wayland_client::protocol::wl_seat::WlSeat>,
+        pointer: Option<wayland_client::protocol::wl_pointer::WlPointer>,
+        manager:
+            Option<kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1>,
+        pointer_buttons: Vec<(u32, u32)>,
+    }
+
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()>
+        for MockShellAndPointerClient
+    {
+        fn event(
+            state: &mut Self,
+            registry: &wayland_client::protocol::wl_registry::WlRegistry,
+            event: wayland_client::protocol::wl_registry::Event,
+            _: &(),
+            _: &wayland_client::Connection,
+            qh: &wayland_client::QueueHandle<Self>,
+        ) {
+            use wayland_client::protocol::{
+                wl_compositor::WlCompositor, wl_registry, wl_seat::WlSeat,
+            };
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                    }
+                    "wl_seat" => {
+                        state.seat =
+                            Some(registry.bind::<WlSeat, _, _>(name, version.min(8), qh, ()));
+                    }
+                    "kylver_shell_manager_v1" => {
+                        use kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1;
+                        state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_compositor::WlCompositor, ()>
+        for MockShellAndPointerClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_compositor::WlCompositor,
+            _: wayland_client::protocol::wl_compositor::Event,
+            _: &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_surface::WlSurface, ()>
+        for MockShellAndPointerClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_surface::WlSurface,
+            _: wayland_client::protocol::wl_surface::Event,
+            _: &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_seat::WlSeat, ()>
+        for MockShellAndPointerClient
+    {
+        fn event(
+            state: &mut Self,
+            seat: &wayland_client::protocol::wl_seat::WlSeat,
+            event: wayland_client::protocol::wl_seat::Event,
+            _: &(),
+            _: &wayland_client::Connection,
+            qh: &wayland_client::QueueHandle<Self>,
+        ) {
+            if let wayland_client::protocol::wl_seat::Event::Capabilities { .. } = event
+                && state.pointer.is_none()
+            {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()>
+        for MockShellAndPointerClient
+    {
+        fn event(
+            state: &mut Self,
+            _: &wayland_client::protocol::wl_pointer::WlPointer,
+            event: wayland_client::protocol::wl_pointer::Event,
+            _: &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+            if let wayland_client::protocol::wl_pointer::Event::Button {
+                button,
+                state: btn_state,
+                ..
+            } = event
+            {
+                state.pointer_buttons.push((button, btn_state.into()));
+            }
+        }
+    }
+
+    impl
+        wayland_client::Dispatch<
+            kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,
+            (),
+        > for MockShellAndPointerClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,
+            _: kylver_protocol::wayland::client::kylver_shell_manager_v1::Event,
+            _: &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl
+        wayland_client::Dispatch<
+            kylver_protocol::wayland::client::kylver_shell_panel_v1::KylverShellPanelV1,
+            (),
+        > for MockShellAndPointerClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &kylver_protocol::wayland::client::kylver_shell_panel_v1::KylverShellPanelV1,
+            _: kylver_protocol::wayland::client::kylver_shell_panel_v1::Event,
+            _: &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    fn pump_mock_client(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        conn: &wayland_client::Connection,
+        queue: &mut wayland_client::EventQueue<MockShellAndPointerClient>,
+        client: &mut MockShellAndPointerClient,
+    ) {
+        for _ in 0..4 {
+            conn.flush().expect("client flush");
+            display.dispatch_clients(state).expect("server dispatch");
+            display.flush_clients().expect("server flush");
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(client).expect("client dispatch");
+        }
+    }
+
+    fn connect_mock_shell_and_pointer(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+    ) -> (
+        wayland_client::Connection,
+        wayland_client::EventQueue<MockShellAndPointerClient>,
+        MockShellAndPointerClient,
+    ) {
+        let (server_sock, client_sock) =
+            std::os::unix::net::UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell client");
+
+        let conn = wayland_client::Connection::from_socket(client_sock).expect("client conn");
+        let mut queue = conn.new_event_queue::<MockShellAndPointerClient>();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut client = MockShellAndPointerClient::default();
+
+        for _ in 0..8 {
+            pump_mock_client(display, state, &conn, &mut queue, &mut client);
+            if client.compositor.is_some() && client.manager.is_some() && client.pointer.is_some() {
+                break;
+            }
+        }
+        assert!(client.compositor.is_some(), "wl_compositor must bind");
+        assert!(
+            client.manager.is_some(),
+            "kylver_shell_manager_v1 must bind"
+        );
+        assert!(client.pointer.is_some(), "wl_pointer must bind");
+        (conn, queue, client)
+    }
+
+    #[test]
+    fn ssd_non_grabbing_press_release_and_non_left_click_never_leak_to_clients() {
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+            PanelLayer as ClientLayer, PanelRole as ClientRole,
+        };
+
+        let (mut display, mut state) = create_test_state(Size::new(1280, 720));
+        let (conn, mut queue, mut client) =
+            connect_mock_shell_and_pointer(&mut display, &mut state);
+        let qh = queue.handle();
+
+        // Mount a Background shell panel covering the entire output so the mock Wayland client's
+        // `wl_pointer` has live pointer focus beneath the floating windows.
+        let bg_surface = client
+            .compositor
+            .as_ref()
+            .expect("compositor")
+            .create_surface(&qh, ());
+        let bg_panel = client.manager.as_ref().expect("manager").create_panel(
+            &bg_surface,
+            None,
+            ClientRole::Panel,
+            ClientLayer::Background,
+            "wallpaper".to_owned(),
+            &qh,
+            (),
+        );
+        bg_panel.set_geometry(0, 0, 1280, 720);
+        bg_panel.set_visible(1);
+        pump_mock_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Two non-overlapping floating windows: w1 (unfocused) and w2 (focused).
+        let rect1 = Rect::new(80.0, 80.0, 420.0, 280.0);
+        let w1 = add_floating_window(&mut state, rect1);
+        let rect2 = Rect::new(560.0, 80.0, 420.0, 280.0);
+        let w2 = add_floating_window(&mut state, rect2);
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let layout1 = compute_titlebar_layout(rect1.width, SsdWindowState::Normal, &metrics);
+        let layout2 = compute_titlebar_layout(rect2.width, SsdWindowState::Focused, &metrics);
+
+        let mut hover = SsdHoverState::new();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let policy = SsdNegotiationPolicy::default();
+        let adapter = NestedInputAdapter::new(1280, 720, false);
+
+        // 1. Non-left (right) click on unfocused window w1's titlebar focuses w1 and consumes both
+        //    press and release without leaking any `wl_pointer::button` event to the client.
+        let w1_title_x = f64::from(rect1.x + layout1.title_rect.x + 12.0);
+        let w1_title_y = f64::from(rect1.y + layout1.bar_rect.y + layout1.bar_rect.height * 0.5);
+        let _ = apply_nested_event(
+            adapter.translate_cursor_moved(PhysicalPosition::new(w1_title_x, w1_title_y), 10_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        let right_press = apply_nested_event(
+            adapter.translate_mouse_button(MouseButton::Right, ElementState::Pressed, 20_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!(right_press.ssd_consumed);
+        assert_eq!(state.core.focused_window(), Some(w1));
+        assert!(state.core.active_grab().is_none());
+
+        let right_release = apply_nested_event(
+            adapter.translate_mouse_button(MouseButton::Right, ElementState::Released, 30_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!(right_release.ssd_consumed);
+        assert!(ssd_buttons.is_empty());
+
+        pump_mock_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.pointer_buttons.is_empty(),
+            "non-left SSD press/release must not leak wl_pointer::button events to clients: {:?}",
+            client.pointer_buttons
+        );
+
+        // 2. Non-grabbing left click on w2's SSD float toggle button toggles floating state on
+        //    press and consumes its matching release so zero stray `Released` events leak.
+        let float_btn = layout2.float_button.expect("float button must fit");
+        let float_x = f64::from(rect2.x + float_btn.x + float_btn.width * 0.5);
+        let float_y = f64::from(rect2.y + float_btn.y + float_btn.height * 0.5);
+        let _ = apply_nested_event(
+            adapter.translate_cursor_moved(PhysicalPosition::new(float_x, float_y), 40_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        let float_press = apply_nested_event(
+            adapter.translate_mouse_button(MouseButton::Left, ElementState::Pressed, 50_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!(float_press.ssd_consumed);
+        assert!(!state.core.window(w2).expect("w2").floating);
+
+        let float_release = apply_nested_event(
+            adapter.translate_mouse_button(MouseButton::Left, ElementState::Released, 60_000),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!(float_release.ssd_consumed);
+        assert!(ssd_buttons.is_empty());
+
+        pump_mock_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.pointer_buttons.is_empty(),
+            "SSD float button press/release must not leak stray wl_pointer::button events: {:?}",
+            client.pointer_buttons
+        );
+
+        // 3. FocusChanged(false) clears any tracked SSD buttons cleanly.
+        ssd_buttons.record_consumed(BTN_LEFT);
+        assert!(!ssd_buttons.is_empty());
+        let _ = apply_nested_event(
+            NestedEvent::FocusChanged(false),
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!(ssd_buttons.is_empty());
+    }
+
+    #[test]
+    fn ssd_pointer_obstruction_distinguishes_above_and_below_window_shell_layers() {
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+            PanelLayer as ClientLayer, PanelRole as ClientRole,
+        };
+
+        let (mut display, mut state) = create_test_state(Size::new(1280, 720));
+        let (conn, mut queue, mut client) =
+            connect_mock_shell_and_pointer(&mut display, &mut state);
+        let qh = queue.handle();
+        let compositor = client.compositor.as_ref().expect("compositor").clone();
+        let manager = client.manager.as_ref().expect("manager").clone();
+
+        let mut mounted = Vec::new();
+        let specs = [
+            (
+                "bg",
+                ClientLayer::Background,
+                ClientRole::Panel,
+                (0, 0, 1280, 720),
+            ),
+            (
+                "bottom",
+                ClientLayer::Bottom,
+                ClientRole::Panel,
+                (0, 0, 400, 400),
+            ),
+            ("bar", ClientLayer::Bar, ClientRole::Panel, (0, 0, 1280, 36)),
+            (
+                "top",
+                ClientLayer::Top,
+                ClientRole::Panel,
+                (100, 100, 200, 200),
+            ),
+            (
+                "overlay",
+                ClientLayer::Overlay,
+                ClientRole::Panel,
+                (500, 100, 200, 200),
+            ),
+            (
+                "hud",
+                ClientLayer::Overlay,
+                ClientRole::Hud,
+                (800, 100, 200, 200),
+            ),
+        ];
+        for (key, layer, role, (x, y, w, h)) in specs {
+            let surf = compositor.create_surface(&qh, ());
+            let panel = manager.create_panel(&surf, None, role, layer, key.to_owned(), &qh, ());
+            panel.set_geometry(x, y, w, h);
+            panel.set_visible(1);
+            mounted.push((surf, panel));
+        }
+        pump_mock_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Background-only area does NOT obstruct SSD chrome.
+        state.pointer_location = (450.0, 500.0).into();
+        assert!(!is_ssd_pointer_obstructed(&state));
+
+        // Bottom + Background area does NOT obstruct SSD chrome.
+        state.pointer_location = (50.0, 200.0).into();
+        assert!(!is_ssd_pointer_obstructed(&state));
+
+        // Bar, Top, and Overlay panels DO obstruct SSD chrome.
+        state.pointer_location = (200.0, 16.0).into();
+        assert!(is_ssd_pointer_obstructed(&state));
+
+        state.pointer_location = (150.0, 150.0).into();
+        assert!(is_ssd_pointer_obstructed(&state));
+
+        state.pointer_location = (550.0, 150.0).into();
+        assert!(is_ssd_pointer_obstructed(&state));
+
+        // Click-through HUD overlay does NOT obstruct SSD chrome.
+        state.pointer_location = (850.0, 150.0).into();
+        assert!(!is_ssd_pointer_obstructed(&state));
+
+        // While a fullscreen window is active, Bar/Top are hidden and do not obstruct, whereas
+        // Overlay panels still obstruct.
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::SetFullscreen {
+            id: win_id,
+            fullscreen: true,
+        });
+        state.pointer_location = (200.0, 16.0).into();
+        assert!(!is_ssd_pointer_obstructed(&state));
+        state.pointer_location = (150.0, 150.0).into();
+        assert!(!is_ssd_pointer_obstructed(&state));
+        state.pointer_location = (550.0, 150.0).into();
+        assert!(is_ssd_pointer_obstructed(&state));
+
+        drop(mounted);
+    }
+
+    #[test]
+    fn synthetic_key_release_clears_held_alt_while_synthetic_press_is_ignored() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let mut hover = SsdHoverState::new();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let policy = SsdNegotiationPolicy::default();
+        let mut adapter = NestedInputAdapter::new(1280, 720, false);
+
+        // Press AltLeft normally.
+        let alt_press = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::AltLeft),
+                ElementState::Pressed,
+                false,
+                false,
+                10_000,
+            )
+            .expect("AltLeft press must translate");
+        let _ = apply_nested_event(alt_press, &mut state, &mut hover, &mut ssd_buttons, policy);
+        assert!(state.modifiers.alt);
+        assert_eq!(adapter.pressed_key_count(), 1);
+
+        // Synthetic key press must be ignored.
+        assert!(
+            adapter
+                .translate_keyboard_input(
+                    PhysicalKey::Code(KeyCode::KeyA),
+                    ElementState::Pressed,
+                    false,
+                    true,
+                    15_000,
+                )
+                .is_none()
+        );
+        assert_eq!(adapter.pressed_key_count(), 1);
+
+        // Synthetic key release (e.g. host Alt+Tab focus loss) must be forwarded so Alt releases
+        // cleanly and `pressed_key_count` returns to 0.
+        let alt_synth_release = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::AltLeft),
+                ElementState::Released,
+                false,
+                true,
+                20_000,
+            )
+            .expect("synthetic AltLeft release must translate");
+        let _ = apply_nested_event(
+            alt_synth_release,
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!(!state.modifiers.alt);
+        assert_eq!(adapter.pressed_key_count(), 0);
+    }
+
+    #[test]
+    fn hidpi_pointer_normalization_and_resize_then_move_ordering() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let mut hover = SsdHoverState::new();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let policy = SsdNegotiationPolicy::default();
+
+        // 1. HiDPI physical window (2560x1440) mapped onto 1280x720 logical output: physical
+        //    center (1280, 720) normalizes to (0.5, 0.5) -> logical (640, 360).
+        let mut adapter = NestedInputAdapter::new(2560, 1440, false);
+        let hidpi_move =
+            adapter.translate_cursor_moved(PhysicalPosition::new(1280.0, 720.0), 10_000);
+        let _ = apply_nested_event(hidpi_move, &mut state, &mut hover, &mut ssd_buttons, policy);
+        assert!((state.pointer_location.x - 640.0).abs() < 0.01);
+        assert!((state.pointer_location.y - 360.0).abs() < 0.01);
+
+        // 2. Resize-then-move ordering: `translate_resize(1920, 1080)` updates adapter bounds
+        //    immediately before subsequent `translate_cursor_moved`, so physical (960, 540)
+        //    normalizes to (0.5, 0.5) and maps to (960, 540) after `apply_nested_event(resize)`.
+        let resize_ev = adapter.translate_resize(1920, 1080);
+        let move_after_resize =
+            adapter.translate_cursor_moved(PhysicalPosition::new(960.0, 540.0), 20_000);
+
+        let _ = apply_nested_event(resize_ev, &mut state, &mut hover, &mut ssd_buttons, policy);
+        assert_eq!(state.core.output_size(), Size::new(1920, 1080));
+
+        let _ = apply_nested_event(
+            move_after_resize,
+            &mut state,
+            &mut hover,
+            &mut ssd_buttons,
+            policy,
+        );
+        assert!((state.pointer_location.x - 960.0).abs() < 0.01);
+        assert!((state.pointer_location.y - 540.0).abs() < 0.01);
     }
 }
