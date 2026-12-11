@@ -1832,6 +1832,7 @@ dependencies = [
  "kylver-gpu",
  "kylver-luau",
  "kylver-protocol",
+ "kylver-ssd",
  "kylver-tokens",
  "rustix 1.1.6",
  "serde_json",
@@ -1990,6 +1991,12 @@ dependencies = [
 [[package]]
 name = "kylver-ssd"
 version = "0.1.0"
+dependencies = [
+ "kylver-core",
+ "kylver-kit",
+ "kylver-tokens",
+ "rune",
+]
 
 [[package]]
 name = "kylver-tokens"

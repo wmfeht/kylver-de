@@ -8,7 +8,9 @@ pub mod error;
 pub mod panel_host;
 
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
-pub use device::{VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles};
+pub use device::{
+    DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
+};
 pub use dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
     DmabufPanelTarget, ExportedDmabuf, PanelRenderOutput, PanelRenderTarget,
@@ -736,5 +738,35 @@ mod tests {
             rgba_2.iter().all(|&b| b == 0),
             "zero-instance commit must clear all pixels to transparent black"
         );
+    }
+
+    #[test]
+    fn stage_b_gpu_error_variants_format_cleanly() {
+        let cases = [
+            (
+                GpuError::DmabufImport("bad modifier".to_owned()),
+                "DMA-BUF import failed: bad modifier",
+            ),
+            (
+                GpuError::SyncObj("invalid timeline point".to_owned()),
+                "explicit sync error: invalid timeline point",
+            ),
+            (
+                GpuError::ShaderCompile("wgsl parse error".to_owned()),
+                "shader compilation failed: wgsl parse error",
+            ),
+            (
+                GpuError::SurfacePresent("surface outdated".to_owned()),
+                "surface presentation failed: surface outdated",
+            ),
+            (
+                GpuError::ScanoutTarget("unsupported modifier".to_owned()),
+                "DRM scanout target error: unsupported modifier",
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
     }
 }

@@ -64,6 +64,26 @@ pub enum GpuError {
     #[error("DMA-BUF export failed: {0}")]
     DmabufExport(String),
 
+    /// Failed to import a client DMA-BUF or wrap it as a `wgpu::Texture`.
+    #[error("DMA-BUF import failed: {0}")]
+    DmabufImport(String),
+
+    /// An error occurred while importing, exporting, or signaling an explicit-sync primitive.
+    #[error("explicit sync error: {0}")]
+    SyncObj(String),
+
+    /// Failed to compile or validate a WGSL shader or GPU render pipeline.
+    #[error("shader compilation failed: {0}")]
+    ShaderCompile(String),
+
+    /// Failed to configure, acquire, or present a `wgpu::Surface` frame.
+    #[error("surface presentation failed: {0}")]
+    SurfacePresent(String),
+
+    /// Failed to import, prepare, or synchronize a DRM/GBM scanout target.
+    #[error("DRM scanout target error: {0}")]
+    ScanoutTarget(String),
+
     /// Waiting for GPU submission completion failed.
     #[error("GPU poll failed: {0}")]
     Poll(String),
