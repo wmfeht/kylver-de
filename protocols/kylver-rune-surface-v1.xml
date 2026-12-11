@@ -24,6 +24,14 @@
       `xdg_toplevel`).
     </description>
 
+    <enum name="error">
+      <description summary="fatal protocol errors for kylver_rune_surface_manager_v1">
+        Protocol errors raised when a client violates `kylver_rune_surface_manager_v1`
+        invariants.
+      </description>
+      <entry name="already_attached" value="0" summary="surface already has a kylver_rune_surface_v1 attached"/>
+    </enum>
+
     <request name="attach_surface">
       <description summary="attach a memfd Rune rendering surface to a wl_surface">
         Associates a `wl_surface` with a `kylver_rune_surface_v1` object so the

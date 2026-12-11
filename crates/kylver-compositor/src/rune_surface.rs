@@ -7,7 +7,7 @@ use std::{
     os::fd::OwnedFd,
 };
 
-use kylver_core::Size;
+use kylver_core::{Action, Size};
 use kylver_gpu::PanelId;
 use kylver_protocol::{
     shm_ring::{FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader},
@@ -23,12 +23,32 @@ use smithay::reexports::wayland_server::{
 };
 use tracing::{debug, warn};
 
-use crate::state::KylverState;
+use crate::state::{KylverState, resolve_committed_surface_size};
 
 /// High-bit tag applied to [`PanelId`]s allocated for `kylver_rune_surface_v1` attachments so
 /// they live in a disjoint namespace from `kylver_shell_panel_v1` [`PanelId`]s inside
 /// `MemfdPanelHost` and `SceneRenderState`.
 pub const RUNE_SURFACE_PANEL_ID_BIT: u64 = 1_u64 << 63;
+
+/// Maximum logical width or height (in pixels) accepted by `kylver_rune_surface_v1.commit_frame`
+/// (within GPU texture limits and `i32::MAX`).
+pub const MAX_RUNE_SURFACE_DIMENSION: u32 = 8192;
+
+/// Maximum `memfd` ring backing store size (64 MiB) accepted from unprivileged
+/// `kylver_rune_surface_v1` clients.
+pub const MAX_RUNE_RING_BYTE_SIZE: usize = 64 * 1024 * 1024;
+
+/// Maximum Rune instance slots per ring buffer accepted from unprivileged
+/// `kylver_rune_surface_v1` clients.
+pub const MAX_RUNE_RING_INSTANCES: u32 = 65_536;
+
+/// Maximum R8 glyph atlas width (in texels) accepted from unprivileged
+/// `kylver_rune_surface_v1` clients.
+pub const MAX_RUNE_ATLAS_WIDTH: u32 = 4096;
+
+/// Maximum R8 glyph atlas height (in texels) accepted from unprivileged
+/// `kylver_rune_surface_v1` clients.
+pub const MAX_RUNE_ATLAS_HEIGHT: u32 = 4096;
 
 /// Server-side state tracked for a single `kylver_rune_surface_v1` attachment bound to a
 /// `wl_surface`.
@@ -140,20 +160,42 @@ impl RuneSurfaceState {
         self.surfaces.is_empty()
     }
 
-    /// Returns `true` if any attached Rune surface requested another animation frame on its latest
-    /// commit.
+    /// Returns `true` if any live attached Rune surface requested another animation frame on its
+    /// latest commit.
     #[must_use]
     pub fn any_wants_next_frame(&self) -> bool {
-        self.surfaces.values().any(|record| record.wants_next_frame)
+        self.surfaces
+            .values()
+            .any(|record| record.wants_next_frame && record.surface.is_alive())
     }
 
-    /// Returns `true` if any attached Rune surface has an unconsumed `commit_frame` waiting for
-    /// GPU synchronization.
+    /// Returns `true` if any live attached Rune surface has an unconsumed `commit_frame` waiting
+    /// for GPU synchronization.
     #[must_use]
     pub fn has_pending_commits(&self) -> bool {
         self.surfaces
             .values()
-            .any(|record| record.pending_commit.is_some())
+            .any(|record| record.pending_commit.is_some() && record.surface.is_alive())
+    }
+
+    /// Removes any attached `kylver_rune_surface_v1` records whose target `wl_surface` is no
+    /// longer alive and queues their [`PanelId`]s for GPU cleanup.
+    pub fn prune_dead_surfaces(&mut self) -> Vec<PanelId> {
+        let dead: Vec<(ObjectId, PanelId)> = self
+            .surfaces
+            .iter()
+            .filter(|(_, record)| !record.surface.is_alive())
+            .map(|(surface_id, record)| (surface_id.clone(), record.id))
+            .collect();
+        let mut pruned = Vec::with_capacity(dead.len());
+        for (surface_id, panel_id) in dead {
+            if self.surfaces.remove(&surface_id).is_some() {
+                self.panel_to_surface.remove(&panel_id);
+                self.removed_panel_ids.push(panel_id);
+                pruned.push(panel_id);
+            }
+        }
+        pruned
     }
 
     /// Returns `true` if any deferred `frame_done` acknowledgements are awaiting emission.
@@ -312,7 +354,23 @@ impl Dispatch<KylverRuneSurfaceManagerV1, ()> for KylverState {
     ) {
         match request {
             kylver_rune_surface_manager_v1::Request::AttachSurface { id, surface } => {
+                let _ = state.rune_surfaces.prune_dead_surfaces();
                 let surface_id = surface.id();
+                if state.rune_surfaces.surface(&surface_id).is_some() {
+                    let _ = data_init.init(
+                        id,
+                        RuneSurfaceResourceData {
+                            surface_id,
+                            panel_id: PanelId(0),
+                        },
+                    );
+                    resource.post_error(
+                        kylver_rune_surface_manager_v1::Error::AlreadyAttached,
+                        "wl_surface already has a kylver_rune_surface_v1 attached",
+                    );
+                    return;
+                }
+
                 let panel_id = state.rune_surfaces.allocate_panel_id();
                 let surface_resource = data_init.init(
                     id,
@@ -377,10 +435,33 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
         match request {
             kylver_rune_surface_v1::Request::AttachRing { memfd, byte_size } => {
                 let byte_size_usize = usize::try_from(byte_size).unwrap_or(usize::MAX);
+                if byte_size_usize > MAX_RUNE_RING_BYTE_SIZE {
+                    warn!(
+                        panel = %data.panel_id,
+                        byte_size,
+                        max_byte_size = MAX_RUNE_RING_BYTE_SIZE,
+                        "rejected oversized memfd ring on kylver_rune_surface_v1.attach_ring"
+                    );
+                    return;
+                }
                 let retained_fd = memfd.try_clone().ok();
                 match ShmRingReader::from_fd(memfd, byte_size_usize) {
                     Ok(reader) => {
                         let layout = *reader.layout();
+                        if layout.max_instances() > MAX_RUNE_RING_INSTANCES
+                            || layout.atlas_width() > MAX_RUNE_ATLAS_WIDTH
+                            || layout.atlas_max_height() > MAX_RUNE_ATLAS_HEIGHT
+                        {
+                            warn!(
+                                panel = %data.panel_id,
+                                byte_size,
+                                max_instances = layout.max_instances(),
+                                atlas_width = layout.atlas_width(),
+                                atlas_max_height = layout.atlas_max_height(),
+                                "rejected memfd ring exceeding unprivileged layout caps on kylver_rune_surface_v1.attach_ring"
+                            );
+                            return;
+                        }
                         if let Some(record) = state.rune_surfaces.by_panel_id_mut(data.panel_id) {
                             record.ring_layout = Some(layout);
                             record.ring_fd = retained_fd.map(|fd| (fd, byte_size_usize));
@@ -420,6 +501,22 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                 glass_opacity_u8,
                 wants_next_frame,
             } => {
+                if logical_width == 0
+                    || logical_height == 0
+                    || logical_width > MAX_RUNE_SURFACE_DIMENSION
+                    || logical_height > MAX_RUNE_SURFACE_DIMENSION
+                {
+                    warn!(
+                        panel = %data.panel_id,
+                        frame_seq,
+                        logical_width,
+                        logical_height,
+                        max_dimension = MAX_RUNE_SURFACE_DIMENSION,
+                        "rejected kylver_rune_surface_v1.commit_frame with invalid logical dimensions"
+                    );
+                    return;
+                }
+
                 let meta = FrameCommitMeta {
                     slot_idx,
                     frame_seq,
@@ -436,7 +533,16 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                 };
 
                 let headless_ack = !state.track_renderer_buffers;
+                let mut committed_sync: Option<(WlSurface, Option<Size>)> = None;
                 if let Some(record) = state.rune_surfaces.by_panel_id_mut(data.panel_id) {
+                    if !record.surface.is_alive() {
+                        debug!(
+                            panel = %data.panel_id,
+                            frame_seq,
+                            "ignored kylver_rune_surface_v1.commit_frame for dead wl_surface"
+                        );
+                        return;
+                    }
                     let Some(ref layout) = record.ring_layout else {
                         warn!(
                             panel = %data.panel_id,
@@ -459,6 +565,7 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                     record.logical_height = logical_height;
                     record.last_glass = meta.glass;
                     record.wants_next_frame = meta.wants_next_frame;
+                    committed_sync = Some((record.surface.clone(), record.logical_size()));
 
                     if headless_ack {
                         if let Some(prev) = record.pending_commit.take()
@@ -477,6 +584,25 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                             resource.frame_done(prev.slot_idx, prev.frame_seq);
                         }
                         state.needs_redraw = true;
+                    }
+                }
+
+                if let Some((surface, logical_size)) = committed_sync
+                    && let Some(&win_id) = state.surface_to_window.get(&data.surface_id)
+                {
+                    let committed_size = resolve_committed_surface_size(
+                        &surface,
+                        state.track_renderer_buffers,
+                        None,
+                    )
+                    .or(logical_size);
+                    if let Some(size) = committed_size
+                        && state
+                            .core
+                            .window(win_id)
+                            .is_none_or(|w| w.committed_size != size)
+                    {
+                        state.dispatch(Action::WindowCommittedSize { id: win_id, size });
                     }
                 }
             }

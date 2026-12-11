@@ -1427,6 +1427,7 @@ impl KylverState {
                 }
             }
         }
+        let _ = self.rune_surfaces.prune_dead_surfaces();
         for record in self.rune_surfaces.surfaces_mut() {
             if let Some(meta) = record.pending_commit.take() {
                 record.last_frame_seq = Some(meta.frame_seq);
@@ -4023,6 +4024,9 @@ impl XdgShellHandler for KylverState {
             self.windows.remove(&id);
             info!(?id, "xdg_toplevel destroyed");
             self.dispatch(Action::WindowRemoved { id });
+        }
+        if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
+            self.needs_redraw = true;
         }
     }
 

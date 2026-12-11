@@ -199,8 +199,12 @@ mod tests {
     #[cfg(feature = "client")]
     #[test]
     fn client_rune_surface_bindings_expose_expected_events() {
-        use super::client::kylver_rune_surface_manager_v1::Event as ManagerEvent;
+        use super::client::kylver_rune_surface_manager_v1::{
+            Error as ManagerError, Event as ManagerEvent,
+        };
         use super::client::kylver_rune_surface_v1::Event as SurfaceEvent;
+
+        assert_eq!(ManagerError::AlreadyAttached as u32, 0);
 
         let _assert_manager_events = |ev: ManagerEvent| match ev {
             ManagerEvent::GpuReset => {}
@@ -330,8 +334,12 @@ mod tests {
     #[cfg(feature = "server")]
     #[test]
     fn server_rune_surface_bindings_expose_expected_requests() {
-        use super::server::kylver_rune_surface_manager_v1::Request as ManagerRequest;
+        use super::server::kylver_rune_surface_manager_v1::{
+            Error as ManagerError, Request as ManagerRequest,
+        };
         use super::server::kylver_rune_surface_v1::Request as SurfaceRequest;
+
+        assert_eq!(ManagerError::AlreadyAttached as u32, 0);
 
         let _assert_manager_requests = |req: ManagerRequest| match req {
             ManagerRequest::AttachSurface { id, surface } => {

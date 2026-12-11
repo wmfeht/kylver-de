@@ -53,7 +53,7 @@ use crate::{
         RoundedTextureElement, build_rounded_surface_tree, compile_rounded_corner_shader,
     },
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
-    rune_surface::RUNE_SURFACE_PANEL_ID_BIT,
+    rune_surface::{MAX_RUNE_SURFACE_DIMENSION, RUNE_SURFACE_PANEL_ID_BIT},
     state::{KylverState, managed_window_metadata, window_geometry_offset},
     wallpaper::WallpaperRenderer,
     xwayland::ManagedWindow,
@@ -731,6 +731,8 @@ fn sync_memfd_panels_with_renderer(
 ) -> bool {
     let mut updated = false;
 
+    let _ = state.rune_surfaces.prune_dead_surfaces();
+
     for removed_id in state
         .shell
         .take_removed_panel_ids()
@@ -909,8 +911,8 @@ fn sync_memfd_panels_with_renderer(
                 continue;
             }
 
-            let width = record.logical_width.max(1);
-            let height = record.logical_height.max(1);
+            let width = record.logical_width.clamp(1, MAX_RUNE_SURFACE_DIMENSION);
+            let height = record.logical_height.clamp(1, MAX_RUNE_SURFACE_DIMENSION);
 
             if panel_host.panel(record.id).is_none() {
                 if let Err(err) =
@@ -4119,19 +4121,28 @@ mod tests {
         assert_eq!(client.frame_dones, vec![(0, 1)]);
         assert_eq!(client.gpu_resets, 1);
 
-        // Destroying rune_surface cleans up both MemfdPanelHost and SceneRenderState backings.
-        rune_surface.destroy();
+        // Destroying wl_surface BEFORE kylver_rune_surface_v1 immediately clears
+        // `any_wants_next_frame()` and prunes both MemfdPanelHost and SceneRenderState backings.
         toplevel.destroy();
         xdg_surface.destroy();
         surface.destroy();
         pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            !state.rune_surfaces.any_wants_next_frame(),
+            "dead wl_surface must not keep any_wants_next_frame active"
+        );
 
         let pruned = sync_memfd_panels_with_renderer(&mut state, &mut panel_host, &mut scene, None);
         assert!(
             pruned,
-            "sync_memfd_panels must prune destroyed rune surface"
+            "sync_memfd_panels must prune rune surface whose wl_surface died"
         );
         assert!(panel_host.panel(panel_id).is_none());
         assert!(!scene.has_shell_panel_backing(panel_id));
+
+        // Destroying the orphaned kylver_rune_surface_v1 afterwards is a clean no-op.
+        rune_surface.destroy();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.rune_surfaces.is_empty());
     }
 }
