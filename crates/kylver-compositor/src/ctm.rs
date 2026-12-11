@@ -129,13 +129,18 @@ impl ColorTransformMatrix {
     /// `DRM_IOCTL_MODE_CREATEPROPBLOB` (`struct drm_color_ctm { __u64 matrix[9]; }`).
     #[must_use]
     pub fn to_drm_ctm_blob(&self) -> [u8; DRM_CTM_BLOB_BYTE_LEN] {
-        let mut blob = [0_u8; DRM_CTM_BLOB_BYTE_LEN];
-        for (idx, word) in self.to_drm_ctm_words().into_iter().enumerate() {
-            let offset = idx * 8;
-            blob[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
-        }
-        blob
+        drm_ctm_words_to_blob(self.to_drm_ctm_words())
     }
+}
+
+/// Serializes 9 encoded Linux DRM S31.32 words into the 72-byte little-endian kernel blob payload.
+fn drm_ctm_words_to_blob(words: [u64; 9]) -> [u8; DRM_CTM_BLOB_BYTE_LEN] {
+    let mut blob = [0_u8; DRM_CTM_BLOB_BYTE_LEN];
+    for (idx, word) in words.into_iter().enumerate() {
+        let offset = idx * 8;
+        blob[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    blob
 }
 
 /// Tanner Helland's empirical blackbody RGB approximation returning unnormalized `[0.0, 255.0]`
@@ -240,8 +245,9 @@ pub fn decode_drm_s31_32(raw: u64) -> f64 {
 ///
 /// Deduplicates unchanged matrices (issuing zero ioctls on steady frames), cleans up newly created
 /// blobs on `set_property` errors so kernel blobs never leak, and releases superseded blobs only
-/// after the replacement commit succeeds.
-#[derive(Debug, Clone)]
+/// after the replacement commit succeeds. Intentionally does not implement `Clone` so ownership of
+/// the active kernel property blob ID (`active_blob`) remains unique.
+#[derive(Debug)]
 pub struct DrmCtmController {
     ctm_property: Option<property::Handle>,
     active_blob: Option<u64>,
@@ -385,11 +391,13 @@ impl DrmCtmController {
             return Ok(false);
         };
 
-        let is_identity = ctm.is_identity();
+        let identity_words = ColorTransformMatrix::IDENTITY.to_drm_ctm_words();
+        let encoded_words = ctm.to_drm_ctm_words();
+        let is_identity = ctm.is_identity() || encoded_words == identity_words;
         let target_words = if is_identity {
-            ColorTransformMatrix::IDENTITY.to_drm_ctm_words()
+            identity_words
         } else {
-            ctm.to_drm_ctm_words()
+            encoded_words
         };
 
         if self.applied_words == Some(target_words) {
@@ -397,9 +405,14 @@ impl DrmCtmController {
         }
 
         if is_identity {
-            drm.set_property(crtc, prop, 0).with_context(|| {
-                format!("failed to clear DRM CRTC CTM property on {crtc:?} to bypass identity")
-            })?;
+            if let Err(err) = drm.set_property(crtc, prop, 0) {
+                // Kernel CRTC state is now uncertain; invalidate dedup cache while keeping
+                // `active_blob` intact so the owned blob is destroyed on the next commit/reset.
+                self.applied_words = None;
+                return Err(err).with_context(|| {
+                    format!("failed to clear DRM CRTC CTM property on {crtc:?} to bypass identity")
+                });
+            }
             if let Some(old_blob) = self.active_blob.take()
                 && let Err(err) = drm.destroy_property_blob(old_blob)
             {
@@ -415,7 +428,7 @@ impl DrmCtmController {
             return Ok(true);
         }
 
-        let blob_bytes = ctm.to_drm_ctm_blob();
+        let blob_bytes = drm_ctm_words_to_blob(target_words);
         let blob_value = drm
             .create_property_blob(&blob_bytes)
             .with_context(|| format!("failed to create DRM CTM property blob for {crtc:?}"))?;
@@ -424,6 +437,9 @@ impl DrmCtmController {
         };
 
         if let Err(err) = drm.set_property(crtc, prop, new_blob_id) {
+            // Invalidate cached dedup state while keeping `active_blob` intact so the previous
+            // owned blob will still be destroyed on the next successful commit or `reset()`.
+            self.applied_words = None;
             if let Err(cleanup_err) = drm.destroy_property_blob(new_blob_id) {
                 warn!(
                     ?crtc,
@@ -641,6 +657,35 @@ mod tests {
             DRM_S31_32_SIGN_BIT | DRM_S31_32_MAX_MAGNITUDE
         );
 
+        // Exact S31.32 boundary assertions:
+        // - 2^31 * 2^32 = 2^63, which exceeds max magnitude (2^63 - 1) and must clamp cleanly.
+        let two_pow_31 = f64::from(1_u32 << 31);
+        assert_eq!(encode_drm_s31_32(two_pow_31), DRM_S31_32_MAX_MAGNITUDE);
+        assert_eq!(
+            encode_drm_s31_32(-two_pow_31),
+            DRM_S31_32_SIGN_BIT | DRM_S31_32_MAX_MAGNITUDE
+        );
+
+        // - The largest IEEE 754 f64 strictly below 2^31 is `2^31 - 2^-22`, whose scaled integer
+        //   is exact `(2^63 - 2^10) = (1 << 63) - 1024` and must NOT clamp.
+        let largest_below_two_pow_31 = two_pow_31 - 2.0_f64.powi(-22);
+        let expected_largest_unclamped = (1_u64 << 63) - 1024;
+        assert_eq!(
+            encode_drm_s31_32(largest_below_two_pow_31),
+            expected_largest_unclamped
+        );
+        assert_eq!(
+            encode_drm_s31_32(-largest_below_two_pow_31),
+            DRM_S31_32_SIGN_BIT | expected_largest_unclamped
+        );
+
+        // - Extreme finite bounds (`f64::MAX` / `f64::MIN`) clamp cleanly without overflow.
+        assert_eq!(encode_drm_s31_32(f64::MAX), DRM_S31_32_MAX_MAGNITUDE);
+        assert_eq!(
+            encode_drm_s31_32(f64::MIN),
+            DRM_S31_32_SIGN_BIT | DRM_S31_32_MAX_MAGNITUDE
+        );
+
         assert_eq!(encode_drm_s31_32(1e15), DRM_S31_32_MAX_MAGNITUDE);
         assert_eq!(
             encode_drm_s31_32(-1e15),
@@ -799,7 +844,8 @@ mod tests {
         }
 
         // Simulated set_property failure while switching to 4500K must destroy newly created blob
-        // 102 and preserve active blob 101 intact (no blob leak!).
+        // 102, preserve active blob 101 intact (no blob leak!), and invalidate dedup state so
+        // re-applying the previously active temperature (2700K) re-issues set_property.
         drm.state.borrow_mut().fail_set_property = true;
         let err = ctrl.apply_kelvin(&drm, crtc, 4500);
         assert!(err.is_err(), "expected set_property failure to propagate");
@@ -812,7 +858,24 @@ mod tests {
         }
         drm.state.borrow_mut().fail_set_property = false;
 
-        // Returning to neutral 6500K sets CTM property to 0 (null blob) and destroys blob 101.
+        // Re-applying 2700K after the set_property error MUST NOT falsely deduplicate; it creates
+        // blob 103, re-issues set_property, and destroys superseded blob 101.
+        let sets_before_reapply = drm.state.borrow().set_calls.len();
+        assert!(
+            ctrl.apply_kelvin(&drm, crtc, 2700)
+                .expect("reapply 2700K after error")
+        );
+        assert_eq!(drm.state.borrow().set_calls.len(), sets_before_reapply + 1);
+        assert_eq!(ctrl.active_blob_id(), Some(103));
+        {
+            let st = drm.state.borrow();
+            assert_eq!(st.set_calls.last(), Some(&(42, 77, 103)));
+            assert_eq!(st.destroyed_blobs, vec![100, 102, 101]);
+            assert_eq!(st.live_blobs.len(), 1);
+            assert!(st.live_blobs.contains(&103));
+        }
+
+        // Returning to neutral 6500K sets CTM property to 0 (null blob) and destroys blob 103.
         assert!(ctrl.apply_kelvin(&drm, crtc, 6500).expect("clear to 6500K"));
         assert!(!ctrl.is_active());
         assert_eq!(ctrl.active_blob_id(), None);
@@ -820,7 +883,7 @@ mod tests {
             let st = drm.state.borrow();
             assert_eq!(st.set_calls.last(), Some(&(42, 77, 0)));
             assert!(st.live_blobs.is_empty());
-            assert_eq!(st.destroyed_blobs, vec![100, 102, 101]);
+            assert_eq!(st.destroyed_blobs, vec![100, 102, 101, 103]);
         }
 
         // Repeating neutral 6500K deduplicates with 0 ioctls.
@@ -829,9 +892,9 @@ mod tests {
         assert_eq!(drm.state.borrow().set_calls.len(), prev_sets);
 
         // Apply 3400K again, then reset (e.g. VT pause): clears CRTC to 0, destroys blob, and
-        // invalidates dedup cache so VT resume re-applies 3400K cleanly.
+        // invalidates dedup cache so VT resume re-applies cleanly.
         assert!(ctrl.apply_kelvin(&drm, crtc, 3400).expect("apply 3400K"));
-        assert_eq!(ctrl.active_blob_id(), Some(103));
+        assert_eq!(ctrl.active_blob_id(), Some(104));
         ctrl.reset(&drm, crtc);
         assert!(!ctrl.is_active());
         assert_eq!(ctrl.active_blob_id(), None);
@@ -842,5 +905,78 @@ mod tests {
         let sets_before_resume = drm.state.borrow().set_calls.len();
         assert!(ctrl.apply_kelvin(&drm, crtc, 6500).expect("resume neutral"));
         assert_eq!(drm.state.borrow().set_calls.len(), sets_before_resume + 1);
+    }
+
+    #[test]
+    fn off_diagonal_nan_matrix_encoding_to_identity_uses_bypass_and_drops_blob() {
+        let drm = FakeDrmDevice::new();
+        let crtc = test_crtc();
+        let prop = test_prop();
+        let mut ctrl = DrmCtmController::from_probed_property_for_test(prop, true);
+
+        // Establish an active non-identity blob first.
+        assert!(ctrl.apply_kelvin(&drm, crtc, 3400).expect("apply warm"));
+        assert_eq!(ctrl.active_blob_id(), Some(100));
+
+        // An off-diagonal NaN encodes to 0 in S31.32, yielding exact identity words even though
+        // `ctm.is_identity()` is false. `apply_matrix` must still take the identity bypass path so
+        // `active_blob` is cleared and destroyed rather than allocating an identity blob.
+        let nan_identity = ColorTransformMatrix {
+            matrix: [1.0, f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        };
+        assert!(!nan_identity.is_identity());
+        assert!(
+            ctrl.apply_matrix(&drm, crtc, nan_identity)
+                .expect("apply off-diagonal NaN matrix")
+        );
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.active_blob_id(), None);
+        {
+            let st = drm.state.borrow();
+            assert_eq!(st.created_blobs.len(), 1);
+            assert_eq!(st.set_calls.last(), Some(&(42, 77, 0)));
+            assert!(st.live_blobs.is_empty());
+            assert_eq!(st.destroyed_blobs, vec![100]);
+        }
+
+        // Subsequent exact identity call deduplicates with 0 ioctls.
+        let sets_after_nan = drm.state.borrow().set_calls.len();
+        assert!(ctrl.apply_kelvin(&drm, crtc, 6500).expect("dedup identity"));
+        assert_eq!(drm.state.borrow().set_calls.len(), sets_after_nan);
+    }
+
+    #[test]
+    fn reset_destroys_active_blob_and_clears_dedup_state_even_when_set_property_fails() {
+        let drm = FakeDrmDevice::new();
+        let crtc = test_crtc();
+        let prop = test_prop();
+        let mut ctrl = DrmCtmController::from_probed_property_for_test(prop, true);
+
+        assert!(ctrl.apply_kelvin(&drm, crtc, 3400).expect("apply 3400K"));
+        assert_eq!(ctrl.active_blob_id(), Some(100));
+        assert!(drm.state.borrow().live_blobs.contains(&100));
+
+        // Fail `set_property` during `reset()` (e.g. DRM master already dropped on VT switch):
+        // owned blob 100 must still be destroyed and `applied_words` must still be cleared!
+        drm.state.borrow_mut().fail_set_property = true;
+        ctrl.reset(&drm, crtc);
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.active_blob_id(), None);
+        {
+            let st = drm.state.borrow();
+            assert!(st.live_blobs.is_empty());
+            assert_eq!(st.destroyed_blobs, vec![100]);
+        }
+
+        // Once DRM master returns, re-applying 3400K must re-create a blob and re-issue
+        // `set_property` because `applied_words` was cleared.
+        drm.state.borrow_mut().fail_set_property = false;
+        let sets_before = drm.state.borrow().set_calls.len();
+        assert!(
+            ctrl.apply_kelvin(&drm, crtc, 3400)
+                .expect("re-apply 3400K after failed reset")
+        );
+        assert_eq!(drm.state.borrow().set_calls.len(), sets_before + 1);
+        assert_eq!(ctrl.active_blob_id(), Some(101));
     }
 }

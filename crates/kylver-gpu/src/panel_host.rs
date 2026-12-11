@@ -533,6 +533,14 @@ impl MemfdPanelHost {
     /// [`MirrorAtlas`] intact so the panel keeps compositing cleanly at zero GPU cost and can
     /// seamlessly check out a warm [`Renderer`] again on its next commit.
     ///
+    /// # Post-Submit Contract
+    /// Callers MUST invoke this method only **after** submitting any `wgpu::CommandEncoder` that
+    /// recorded draws via [`Self::encode_dirty_panels`] or [`Self::ingest_commit_into_encoder`].
+    /// Never release a [`Renderer`] mid-encoder before `wgpu::Queue::submit`, because
+    /// `Renderer::prepare_lists` writes shared uniform/instance buffers via `queue.write_buffer`
+    /// and a recycled [`Renderer`] must never be checked out by another panel inside the same
+    /// unsubmitted `CommandEncoder`.
+    ///
     /// Returns `true` if panel `id` existed and held a [`Renderer`] that was released.
     pub fn release_panel_renderer(&mut self, id: PanelId) -> bool {
         let Some(panel) = self.panels.get_mut(&id) else {
@@ -546,25 +554,37 @@ impl MemfdPanelHost {
     }
 
     /// Reclaims checked-out Rune [`Renderer`]s from panels that have been idle for at least
-    /// `idle_frames_threshold` frames (`frame_counter - last_active_frame >=
-    /// idle_frames_threshold`).
+    /// `idle_frames_threshold.max(1)` frames (`frame_counter - last_active_frame >=
+    /// idle_frames_threshold.max(1)`).
     ///
+    /// Panels that rendered or queued a commit on the current frame (`last_active_frame ==
+    /// frame_counter`) or currently hold an un-encoded `pending_commit` are **never** reclaimed.
     /// Reclaimed renderers are moved into the shared idle pool up to [`Self::max_idle_renderers`]
     /// and excess renderers are dropped immediately to cap host VRAM. Each panel's rendered target
     /// texture and CPU [`MirrorAtlas`] remain intact.
     ///
+    /// # Post-Submit Contract
+    /// Callers MUST invoke this method only **after** submitting the current frame's
+    /// `wgpu::CommandEncoder` (and typically after [`Self::advance_frame`]). Never reclaim
+    /// renderers mid-encoder before `wgpu::Queue::submit`, so no two panels encoded into the same
+    /// `CommandEncoder` can ever share the same [`Renderer`].
+    ///
     /// Returns the number of panels whose [`Renderer`] was reclaimed.
     pub fn reclaim_idle_renderers(&mut self, idle_frames_threshold: u64) -> usize {
         let now = self.frame_counter;
+        let min_idle = idle_frames_threshold.max(1);
         let max_idle = self.max_idle_renderers;
         let idle_renderers = &mut self.idle_renderers;
         let mut reclaimed = 0_usize;
 
         for panel in self.panels.values_mut() {
-            if panel.renderer.is_none() {
+            if panel.renderer.is_none()
+                || panel.pending_commit.is_some()
+                || panel.last_active_frame == now
+            {
                 continue;
             }
-            if now.saturating_sub(panel.last_active_frame) >= idle_frames_threshold
+            if now.saturating_sub(panel.last_active_frame) >= min_idle
                 && let Some(renderer) = panel.renderer.take()
             {
                 recycle_renderer(idle_renderers, max_idle, renderer);
@@ -1151,6 +1171,7 @@ mod tests {
     use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, el, text};
 
     use super::{DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, PanelId};
+    use crate::atlas_mirror::ATLAS_START_ROWS;
     use crate::device::VulkanHostContext;
     use crate::dmabuf_bridge::PanelRenderOutput;
 
@@ -1181,7 +1202,7 @@ mod tests {
     }
 
     fn make_ring_pair(name: &str) -> (ShmRingWriter, ShmRingReader) {
-        let layout = RingLayout::new(1024, ATLAS_SIZE, ATLAS_SIZE).expect("valid ring layout");
+        let layout = RingLayout::new(8192, ATLAS_SIZE, ATLAS_SIZE).expect("valid ring layout");
         let writer = ShmRingWriter::create(name, layout).expect("create memfd ring");
         let reader = ShmRingReader::from_fd(
             writer.try_clone_fd().expect("clone memfd"),
@@ -1363,17 +1384,62 @@ mod tests {
         assert_eq!(host.memory_stats().attached_renderers, 0);
         assert_eq!(host.memory_stats().idle_pooled_renderers, 2);
 
-        // Render 6 panels concurrently, then reclaim all 6: pool must strictly cap at
-        // `max_idle_renderers` (4), dropping the 2 excess renderers.
+        // Render 6 panels concurrently on the current frame.
+        let mut last_commit_1 = None;
         for (id, writer) in writers.iter().take(6) {
             rt.text.atlas.dirty = Some((0, atlas_rows));
             let commit = write_runtime_commit(&mut rt, writer, 1, 10);
             assert!(host.ingest_commit(*id, &commit).expect("render batch"));
+            if *id == PanelId(1) {
+                last_commit_1 = Some(commit);
+            }
         }
         assert_eq!(host.memory_stats().attached_renderers, 6);
         assert_eq!(host.memory_stats().idle_pooled_renderers, 0);
 
-        assert_eq!(host.reclaim_idle_renderers(0), 6);
+        // Panels active on the current frame MUST NEVER be reclaimed even when threshold == 0.
+        assert_eq!(host.reclaim_idle_renderers(0), 0);
+        assert_eq!(host.memory_stats().attached_renderers, 6);
+        assert_eq!(host.memory_stats().idle_pooled_renderers, 0);
+
+        // Queue a pending commit on panel #1, then advance a frame: panel #1 has a pending commit
+        // and must NOT be reclaimed, while the other 5 idle panels reclaim cleanly (capped at 4).
+        let pending_1 = FrameCommitMeta {
+            frame_seq: 11,
+            atlas_dirty_y_start: 0,
+            atlas_dirty_y_end: 0,
+            ..last_commit_1.expect("panel #1 commit recorded")
+        };
+        host.queue_commit(PanelId(1), pending_1)
+            .expect("queue pending commit on #1");
+        host.advance_frame();
+        assert_eq!(host.reclaim_idle_renderers(1), 5);
+        assert!(
+            host.panel(PanelId(1)).expect("p1").has_renderer(),
+            "panel with pending_commit must not be reclaimed"
+        );
+        assert_eq!(host.memory_stats().attached_renderers, 1);
+        assert_eq!(host.memory_stats().idle_pooled_renderers, 4);
+
+        // After encoding panel #1's pending commit and advancing another frame, panel #1 reclaims
+        // too while idle_pooled_renderers stays strictly capped at max_idle_renderers (4).
+        let mut enc =
+            host.context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-test-pending-drain"),
+                });
+        assert_eq!(
+            host.encode_dirty_panels(&mut enc)
+                .expect("encode pending #1"),
+            1
+        );
+        host.context().queue().submit(Some(enc.finish()));
+        // Still on the current frame -> must not reclaim yet.
+        assert_eq!(host.reclaim_idle_renderers(1), 0);
+        host.advance_frame();
+        assert_eq!(host.reclaim_idle_renderers(1), 1);
+
         let stats_capped = host.memory_stats();
         assert_eq!(stats_capped.attached_renderers, 0);
         assert_eq!(stats_capped.idle_pooled_renderers, 4);
@@ -1615,5 +1681,207 @@ mod tests {
         assert_eq!(after_rgba, before_rgba.as_slice());
         assert_eq!(host.memory_stats().attached_renderers, 1);
         assert_eq!(host.memory_stats().idle_pooled_renderers, 0);
+    }
+
+    #[derive(Clone)]
+    struct GrownAtlasScene {
+        phase: u8,
+    }
+
+    fn grown_atlas_scene_view(state: &GrownAtlasScene, _: &mut Cx<GrownAtlasScene>) -> El {
+        let mut root = col()
+            .w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.06,
+                g: 0.08,
+                b: 0.12,
+                a: 1.0,
+            })
+            .child(
+                // Upper band glyphs placed in rows < 256 of the R8 glyph atlas.
+                el().w_full().h(40.0).child(
+                    text("TOP BAND 0123")
+                        .font(TextStyle::new(22.0, 600.0))
+                        .color(Color::WHITE),
+                ),
+            );
+
+        let sample =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+-=[]{}";
+        if state.phase >= 1 {
+            // Rasterize large glyph sets so the shelf allocator grows past ATLAS_START_ROWS (256)
+            // into rows 256..512+.
+            for &sz in &[
+                18.0_f32, 24.0, 28.0, 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0,
+            ] {
+                root = root.child(
+                    el().w_full().h(10.0).child(
+                        text(sample)
+                            .font(TextStyle::new(sz, 400.0))
+                            .color(Color::WHITE),
+                    ),
+                );
+            }
+            // Lower visible marker rendered from glyphs allocated above row 256.
+            root = root.child(
+                el().w_full().h(48.0).child(
+                    text("OMEGA-512")
+                        .font(TextStyle::new(38.0, 600.0))
+                        .color(Color {
+                            r: 1.0,
+                            g: 0.85,
+                            b: 0.20,
+                            a: 1.0,
+                        }),
+                ),
+            );
+        }
+
+        root
+    }
+
+    #[test]
+    fn recycled_renderer_preserves_grown_atlas_past_256_rows_on_zero_dirty_commit() {
+        let width = 380_u32;
+        let height = 240_u32;
+
+        // Panel B starts with rows < 256, then grows its glyph atlas past ATLAS_START_ROWS (256).
+        let mut rt_grown = Runtime::new(
+            GrownAtlasScene { phase: 0 },
+            grown_atlas_scene_view,
+            (width as f32, height as f32),
+            Env::new(true, 1.0),
+        );
+        rt_grown.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt_grown.frame(0.0);
+
+        let mut rt_alpha = Runtime::new(
+            LabelScene {
+                label: "ALPHA",
+                accent: Color {
+                    r: 0.10,
+                    g: 0.45,
+                    b: 0.95,
+                    a: 1.0,
+                },
+            },
+            label_scene_view,
+            (width as f32, height as f32),
+            Env::new(true, 1.0),
+        );
+        rt_alpha.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt_alpha.frame(0.0);
+
+        let (writer_a, reader_a) = make_ring_pair("kylver-grown-alpha");
+        let (writer_b, reader_b) = make_ring_pair("kylver-grown-omega");
+
+        let ctx = VulkanHostContext::new_headless_fallback().expect("init fallback Vulkan ctx");
+        let mut host = MemfdPanelHost::new_offscreen(ctx);
+        host.set_max_idle_renderers(1);
+
+        let panel_a = PanelId(100);
+        let panel_b = PanelId(200);
+        host.register_panel(panel_a, "alpha-small", width, height)
+            .expect("register A");
+        host.register_panel(panel_b, "omega-grown", width, height)
+            .expect("register B");
+        host.attach_ring(panel_a, reader_a).expect("attach A");
+        host.attach_ring(panel_b, reader_b).expect("attach B");
+
+        // 1. Panel B initial frame (< 256 rows), then phase 1 growing past 256 rows.
+        let commit_b1 = write_runtime_commit(&mut rt_grown, &writer_b, 0, 1);
+        assert!(commit_b1.atlas_dirty_y_end <= ATLAS_START_ROWS);
+        assert!(host.ingest_commit(panel_b, &commit_b1).expect("render B1"));
+
+        let _ = rt_grown.update_if(|s, tx| {
+            s.phase = 1;
+            tx.settle();
+            true
+        });
+        let _ = rt_grown.frame(0.016);
+        let commit_b2 = write_runtime_commit(&mut rt_grown, &writer_b, 1, 2);
+        assert!(
+            commit_b2.atlas_height > ATLAS_START_ROWS
+                && commit_b2.atlas_dirty_y_end > ATLAS_START_ROWS,
+            "Panel B must grow glyph atlas past 256 rows, got height={} dirty={}..{}",
+            commit_b2.atlas_height,
+            commit_b2.atlas_dirty_y_start,
+            commit_b2.atlas_dirty_y_end,
+        );
+        assert!(host.ingest_commit(panel_b, &commit_b2).expect("render B2"));
+
+        let expected_grown_rgba = {
+            let panel = host.panel(panel_b).expect("panel B");
+            assert!(panel.atlas().gpu_atlas_height() >= 512);
+            assert!(panel.atlas().max_seen_row() > ATLAS_START_ROWS);
+            let rgba = panel
+                .output()
+                .and_then(PanelRenderOutput::as_pixels)
+                .expect("B2 pixels")
+                .to_vec();
+            assert!(
+                count_bright_pixels(&rgba, width, 0, 40, 180) > 30,
+                "expected bright glyphs in upper band (< 256 atlas rows)"
+            );
+            assert!(
+                count_bright_pixels(&rgba, width, 140, height, 180) > 40,
+                "expected bright glyphs in lower band (> 256 atlas rows)"
+            );
+            rgba
+        };
+
+        // 2. Release Panel B's grown Renderer to the 1-slot idle pool, let Panel A render with
+        //    that recycled Renderer (overwriting top GPU atlas rows with ALPHA), then release A.
+        assert!(host.release_panel_renderer(panel_b));
+        let commit_a1 = write_runtime_commit(&mut rt_alpha, &writer_a, 0, 1);
+        assert!(host.ingest_commit(panel_a, &commit_a1).expect("render A1"));
+        assert_eq!(host.memory_stats().idle_pooled_renderers, 0);
+        assert!(host.release_panel_renderer(panel_a));
+        assert_eq!(host.memory_stats().idle_pooled_renderers, 1);
+
+        // 3. Panel B renders a `0..0` dirty-row commit on that recycled Renderer: both upper
+        //    (< 256) and lower (> 256) glyphs must match byte-for-byte with zero ALPHA bleed!
+        let commit_b3 = FrameCommitMeta {
+            frame_seq: 3,
+            atlas_dirty_y_start: 0,
+            atlas_dirty_y_end: 0,
+            ..commit_b2
+        };
+        assert!(host.ingest_commit(panel_b, &commit_b3).expect("render B3"));
+        let actual_b3_rgba = host
+            .panel(panel_b)
+            .and_then(|p| p.output())
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("B3 pixels");
+        assert_eq!(
+            actual_b3_rgba,
+            expected_grown_rgba.as_slice(),
+            "recycled Renderer must re-upload both <256 and >256 atlas rows cleanly on 0..0 dirty commit"
+        );
+
+        // 4. Also verify checking out a brand-new 256-row Renderer (empty idle pool) onto grown
+        //    Panel B with `0..0` dirty rows grows the fresh Renderer's GPU atlas to >= 512 and
+        //    reproduces every pixel byte-for-byte!
+        host.set_max_idle_renderers(0);
+        assert!(host.release_panel_renderer(panel_b));
+        assert_eq!(host.memory_stats().idle_pooled_renderers, 0);
+        let commit_b4 = FrameCommitMeta {
+            frame_seq: 4,
+            atlas_dirty_y_start: 0,
+            atlas_dirty_y_end: 0,
+            ..commit_b2
+        };
+        assert!(host.ingest_commit(panel_b, &commit_b4).expect("render B4"));
+        let actual_b4_rgba = host
+            .panel(panel_b)
+            .and_then(|p| p.output())
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("B4 pixels");
+        assert_eq!(
+            actual_b4_rgba,
+            expected_grown_rgba.as_slice(),
+            "fresh 256-row Renderer checked out onto >256-row panel must grow and upload all rows cleanly on 0..0 dirty commit"
+        );
     }
 }
