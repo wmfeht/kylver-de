@@ -3,9 +3,10 @@
 
 use std::{
     collections::BTreeMap,
+    fs::File,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::{fs::FileExt, net::UnixStream},
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -41,6 +42,25 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::state::{ClientState, KylverState};
+
+/// Maximum byte length accepted for a `kylver_shell_manager_v1.shell_reply_fd` payload (4 MiB).
+const MAX_SHELL_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_shell_reply_memfd(memfd: OwnedFd, byte_size: u32) -> anyhow::Result<String> {
+    let size = usize::try_from(byte_size).context("shell_reply_fd byte_size overflows usize")?;
+    if size > MAX_SHELL_REPLY_BYTES {
+        anyhow::bail!(
+            "shell_reply_fd payload size {size} exceeds cap {MAX_SHELL_REPLY_BYTES} bytes"
+        );
+    }
+    let file = File::from(memfd);
+    let mut buf = vec![0_u8; size];
+    if size > 0 {
+        file.read_exact_at(&mut buf, 0)
+            .context("failed to read shell_reply_fd memfd bytes")?;
+    }
+    String::from_utf8(buf).context("shell_reply_fd payload is not valid UTF-8")
+}
 
 /// Logical output-local bounding rectangle of an out-of-process `kylver-shell` panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -786,6 +806,29 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
             } => {
                 state.shell.record_shell_reply(seq, ok != 0, json_payload);
             }
+            kylver_shell_manager_v1::Request::ShellReplyFd {
+                seq,
+                ok,
+                memfd,
+                byte_size,
+            } => match read_shell_reply_memfd(memfd, byte_size) {
+                Ok(json_payload) => {
+                    state.shell.record_shell_reply(seq, ok != 0, json_payload);
+                }
+                Err(err) => {
+                    warn!(
+                        seq,
+                        byte_size,
+                        error = %err,
+                        "failed to read kylver_shell_manager_v1.shell_reply_fd payload"
+                    );
+                    state.shell.record_shell_reply(
+                        seq,
+                        false,
+                        format!("invalid shell_reply_fd payload: {err}"),
+                    );
+                }
+            },
             kylver_shell_manager_v1::Request::CaptureRequest { action, args_json } => {
                 state.execute_capture_wire_request(&action, &args_json);
             }

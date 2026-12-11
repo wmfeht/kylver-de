@@ -138,6 +138,18 @@
       <arg name="json_payload" type="string" summary="JSON-encoded response payload or error message"/>
     </request>
 
+    <request name="shell_reply_fd">
+      <description summary="reply to a relayed shell_command event via memfd">
+        Completes an in-flight `shell_command` identified by `seq` using a Linux
+        `memfd` backing store when the UTF-8 JSON payload exceeds Wayland's 4096-byte
+        inline wire message buffer limit (for example `list-extensions`).
+      </description>
+      <arg name="seq" type="uint" summary="sequence number from the originating shell_command"/>
+      <arg name="ok" type="uint" summary="non-zero on success, zero on error"/>
+      <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON reply bytes starting at offset 0"/>
+      <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
+    </request>
+
     <request name="capture_request">
       <description summary="invoke a native compositor screen or video capture action">
         Requests the compositor to execute a screenshot, recording start/stop/toggle,

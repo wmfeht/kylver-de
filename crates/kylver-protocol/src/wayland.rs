@@ -1,6 +1,10 @@
 //! `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings (`client` and `server`
 //! features) and 64-bit ID packing helpers for Wayland's 32-bit `uint` wire arguments.
 
+// Track protocol XML files so Cargo automatically regenerates `wayland-scanner` bindings on edits.
+const _: &[u8] = include_bytes!("../../../protocols/kylver-shell-v1.xml");
+const _: &[u8] = include_bytes!("../../../protocols/kylver-rune-surface-v1.xml");
+
 /// Splits a 64-bit identifier into `(low, high)` 32-bit unsigned halves for Wayland wire requests.
 #[must_use]
 pub const fn pack_u64(value: u64) -> (u32, u32) {
@@ -274,6 +278,14 @@ mod tests {
                 json_payload,
             } => {
                 let _ = (seq, ok, json_payload);
+            }
+            ManagerRequest::ShellReplyFd {
+                seq,
+                ok,
+                memfd,
+                byte_size,
+            } => {
+                let _ = (seq, ok, memfd, byte_size);
             }
             ManagerRequest::CaptureRequest { action, args_json } => {
                 let _ = (action, args_json);

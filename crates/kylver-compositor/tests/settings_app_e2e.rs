@@ -23,6 +23,42 @@ const POLL_STEP: Duration = Duration::from_millis(25);
 const SETTINGS_APP_ID: &str = "org.kylver.Settings";
 
 static SETTINGS_BIN_PATH: OnceLock<PathBuf> = OnceLock::new();
+static SHELL_BIN_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn resolve_or_build_shell_binary() -> PathBuf {
+    SHELL_BIN_PATH
+        .get_or_init(|| {
+            let candidate = kylver_compositor::shell_protocol::resolve_shell_binary(None);
+            if candidate.is_file() {
+                return candidate;
+            }
+            let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let mut cmd = Command::new(cargo);
+            cmd.arg("build")
+                .arg("--manifest-path")
+                .arg(&manifest_path)
+                .args(["-p", "kylver-shell"]);
+            if !cfg!(debug_assertions) {
+                cmd.arg("--release");
+            }
+            let status = cmd
+                .status()
+                .expect("failed to invoke cargo build -p kylver-shell");
+            assert!(
+                status.success(),
+                "cargo build -p kylver-shell exited with {status}"
+            );
+            let built = kylver_compositor::shell_protocol::resolve_shell_binary(None);
+            assert!(
+                built.is_file(),
+                "expected built kylver-shell binary at {}",
+                built.display()
+            );
+            built
+        })
+        .clone()
+}
 
 fn find_settings_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -352,5 +388,157 @@ fn kylver_settings_e2e_memfd_render_single_instance_workflow_reload_and_clean_cl
         },
     );
 
+    handle.stop().expect("stop headless compositor cleanly");
+}
+
+#[test]
+fn kylver_shell_bar_survives_when_settings_runs_on_memfd_bridge() {
+    let settings_bin = resolve_or_build_settings_binary();
+    let shell_bin = resolve_or_build_shell_binary();
+
+    let tmp = TempDir::new().expect("create isolated TempDir");
+    let runtime_dir = tmp.path().join("runtime");
+    let config_dir = tmp.path().join("config");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    fs::create_dir_all(&config_dir).expect("create config dir");
+    fs::create_dir_all(&home_dir).expect("create home dir");
+
+    let wayland_sock = runtime_dir.join("kylver-3proc-wayland.sock");
+    let control_sock = runtime_dir.join("kylver-3proc-control.sock");
+    let settings_sock = runtime_dir.join("kylver-settings.sock");
+    let keybinds_path = config_dir.join("kylver/keybinds.toml");
+    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+    let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+
+    let config = CompositorConfig {
+        backend: BackendKind::Headless,
+        socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
+        initial_size: Size::new(1280, 800),
+        layouts_dir: Some(layouts_dir),
+        workflows_dir: Some(workflows_dir),
+        control_socket: Some(control_sock.clone()),
+        user_theme_path: Some(config_dir.join("kylver/theme.toml")),
+        keybinds_path: Some(keybinds_path),
+        settings_socket_path: Some(settings_sock),
+        spawn_shell: false,
+        ..CompositorConfig::default()
+    };
+    let handle = spawn_headless(config).expect("spawn headless compositor");
+
+    let shell_child = handle
+        .spawn_trusted_shell(Some(shell_bin), vec!["--no-watchers".to_owned()])
+        .expect("spawn trusted kylver-shell");
+    let mut shell_guard = ChildGuard::new(shell_child);
+
+    // 1. Wait for bar panel to mount and commit a frame.
+    let bar_before = poll_until("kylver-shell bar mounts and commits frame", || {
+        assert!(
+            shell_guard.try_wait_exit().is_none(),
+            "kylver-shell exited prematurely"
+        );
+        let panels = handle.shell_panels().ok()?;
+        panels
+            .into_iter()
+            .find(|p| p.panel_id.starts_with("bar:") && p.visible && p.last_frame_seq.is_some())
+    });
+
+    // 2. Open Start Menu, then launch kylver-settings (mirroring Start Menu launch).
+    let _ = ipc_ok(
+        &control_sock,
+        &ControlRequest::Launcher {
+            action: kylver_protocol::ipc::LauncherAction::Show,
+            route: None,
+            item_id: None,
+        },
+    );
+    let _ = poll_until("launcher opens", || {
+        let panels = handle.shell_panels().ok()?;
+        panels
+            .into_iter()
+            .find(|p| p.panel_id == "launcher" && p.visible)
+    });
+
+    let settings_child = configure_isolated_settings_cmd(
+        &settings_bin,
+        handle.socket_path(),
+        &control_sock,
+        &runtime_dir,
+        &config_dir,
+        &home_dir,
+        None,
+    )
+    .spawn()
+    .expect("spawn kylver-settings");
+    let mut settings_guard = ChildGuard::new(settings_child);
+
+    let _ = ipc_ok(
+        &control_sock,
+        &ControlRequest::Launcher {
+            action: kylver_protocol::ipc::LauncherAction::Close,
+            route: None,
+            item_id: None,
+        },
+    );
+
+    let _settings_win = poll_until("kylver-settings window maps", || {
+        assert!(
+            settings_guard.try_wait_exit().is_none(),
+            "kylver-settings exited prematurely"
+        );
+        window_list(&control_sock)
+            .into_iter()
+            .find(|w| w.app_id == SETTINGS_APP_ID)
+    });
+    let _settings_seq = poll_until("kylver-settings commits memfd frame", || {
+        let surfaces = handle.rune_surfaces().ok()?;
+        surfaces
+            .into_iter()
+            .find(|s| s.has_ring && s.logical_width > 0 && s.logical_height > 0)
+            .and_then(|s| s.last_frame_seq)
+            .filter(|&seq| seq >= 1)
+    });
+
+    thread::sleep(Duration::from_millis(200));
+
+    assert!(
+        shell_guard.try_wait_exit().is_none(),
+        "kylver-shell must still be alive after kylver-settings starts"
+    );
+    let panels_after = handle.shell_panels().expect("shell_panels");
+    let bar_after = panels_after
+        .iter()
+        .find(|p| p.panel_id == bar_before.panel_id)
+        .expect("bar must still be mounted after kylver-settings starts");
+    assert!(bar_after.visible, "bar must remain visible");
+    assert!(bar_after.width > 0 && bar_after.height > 0);
+
+    // Also explicitly verify large `list-extensions` (>4 KiB) streams cleanly over `shell_reply_fd`
+    // without disconnecting `kylver-shell`.
+    let (_, ext_data) = ipc_ok(
+        &control_sock,
+        &ControlRequest::ShellDispatch {
+            target: "settings".to_owned(),
+            action: "list-extensions".to_owned(),
+            args: Vec::new(),
+        },
+    );
+    let ext_arr = ext_data
+        .expect("list-extensions data")
+        .as_array()
+        .expect("list-extensions array")
+        .clone();
+    assert!(
+        ext_arr.len() >= 10,
+        "expected full bundled extension catalog via shell_reply_fd, got {}",
+        ext_arr.len()
+    );
+    assert!(
+        shell_guard.try_wait_exit().is_none(),
+        "kylver-shell must remain alive after large list-extensions reply"
+    );
+
+    settings_guard.kill_and_wait();
+    shell_guard.kill_and_wait();
     handle.stop().expect("stop headless compositor cleanly");
 }
