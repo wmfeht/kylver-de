@@ -23,8 +23,8 @@ use kylver_shell_core::{
 };
 use kylver_shell_ui::{
     CaptureHudSurface, CaptureOverlay, LuauBarExtensions, LuauHudSurface, LuauModalSurface,
-    LuauPanelSurface, NotificationToastSurface, RightIndicatorsHook, StartMenu,
-    status_bar_factory_with_indicators,
+    LuauPanelSurface, NotificationToastSurface, StartMenu, ZoneIndicatorsHook,
+    status_bar_factory_with_zone_indicators,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -223,7 +223,7 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         &dispatcher,
     )?;
 
-    let mut right_indicators: Option<RightIndicatorsHook> = None;
+    let mut zone_indicators: Option<ZoneIndicatorsHook> = None;
     let mut ext_event_guard = None;
     let mut ext_hot_reload_guard = None;
     let mut loaded_extension_count = 0usize;
@@ -325,7 +325,7 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 Arc::clone(&bar_anchors),
                 dispatcher.clone(),
             );
-            right_indicators = Some(bar_exts.right_indicators_hook());
+            zone_indicators = Some(bar_exts.zone_indicators_hook());
 
             mount_component(
                 &mut host,
@@ -363,10 +363,10 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         }
     }
 
-    let host = host.with_bar_factory(status_bar_factory_with_indicators(
+    let host = host.with_bar_factory(status_bar_factory_with_zone_indicators(
         hub,
         cutouts,
-        right_indicators,
+        zone_indicators,
     ));
 
     Ok(ShellRuntimeBundle {

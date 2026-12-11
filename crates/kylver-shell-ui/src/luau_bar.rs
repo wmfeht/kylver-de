@@ -24,7 +24,7 @@ use rune::{Cx, El, el};
 
 use crate::bar::chrome::{BarMetrics, FiveZoneBarOptions, FiveZoneSlots, compose_five_zone_bar};
 use crate::bar::status_bar::{
-    BAR_HEIGHT, RightIndicatorsHook, StatusBar, StatusBarState, bar_panel_id,
+    BAR_HEIGHT, RightIndicatorsHook, StatusBar, StatusBarState, ZoneIndicatorsHook, bar_panel_id,
 };
 use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, LuauHostTarget, RenderViewCtx, ScaledImagePool,
@@ -212,6 +212,30 @@ impl LuauBarExtensions {
                     edge,
                     metrics,
                     Some(BarSection::Right),
+                )
+            },
+        )
+    }
+
+    /// Builds a [`ZoneIndicatorsHook`] that renders active Luau bar extensions across all 5 zones
+    /// (`Left`, `CenterBegin`, `Center`, `CenterEnd`, `Right`) inside [`crate::bar::StatusBar`],
+    /// honoring `ShellConfig.bar.layout` when present and falling back to manifest `section` +
+    /// `priority` when `bar.layout` is `None`.
+    #[must_use]
+    pub fn zone_indicators_hook(&self) -> ZoneIndicatorsHook {
+        let composer = self.clone();
+        Arc::new(
+            move |ctx: &SurfaceContext,
+                  look: &KylverLook,
+                  edge: BarEdge,
+                  metrics: BarMetrics,
+                  section: BarSection| {
+                composer.render_section_for::<StatusBarState>(
+                    ctx,
+                    look,
+                    edge,
+                    metrics,
+                    Some(section),
                 )
             },
         )
@@ -713,6 +737,121 @@ return ext
             composer
                 .extension_ids_for_section_with_layout(BarSection::CenterEnd, Some(&layout))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn status_bar_renders_luau_widgets_across_all_five_zones_via_bar_layout() {
+        use kylver_shell_core::OutputInfo;
+
+        use crate::bar::status_bar::{StatusBar, bar_panel_id, embedded_shell_fonts};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let widgets = [
+            ("test.w_left", "L", BarSection::Left),
+            ("test.w_cbegin", "CB", BarSection::CenterBegin),
+            ("test.w_center", "C", BarSection::Center),
+            ("test.w_cend", "CE", BarSection::CenterEnd),
+            ("test.w_right", "R", BarSection::Right),
+        ];
+
+        // Deliberately declare manifest `section = "right"` for all 5 widgets so placing 4 of
+        // them in non-right zones via `bar.layout` verifies they still render in live `StatusBar`.
+        for (id, label, _) in widgets {
+            let ext_dir = tmp.path().join(id);
+            std::fs::create_dir_all(&ext_dir).expect("mkdir");
+            std::fs::write(
+                ext_dir.join("manifest.toml"),
+                format!(
+                    r#"
+id = "{id}"
+name = "{id}"
+version = "0.1.0"
+kinds = ["bar"]
+[defaults]
+section = "right"
+"#
+                ),
+            )
+            .expect("write manifest");
+            std::fs::write(
+                ext_dir.join("init.luau"),
+                format!(
+                    r#"
+local ext = {{}}
+function ext.render_bar(_state, _ctx)
+    return ui.text("{label}")
+end
+return ext
+"#
+                ),
+            )
+            .expect("write script");
+        }
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        let errs = mgr.discover_and_load();
+        assert!(errs.is_empty(), "unexpected load errors: {errs:?}");
+
+        let mgr = Arc::new(Mutex::new(mgr));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let composer = LuauBarExtensions::new(mgr, Arc::clone(&anchors), ShellDispatcher::noop());
+
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.config.bar.layout = Some(BarLayoutConfig {
+            left: vec!["test.w_left".to_owned()],
+            center_begin: vec!["test.w_cbegin".to_owned()],
+            center: vec!["test.w_center".to_owned()],
+            center_end: vec!["test.w_cend".to_owned()],
+            right: vec!["test.w_right".to_owned()],
+        });
+
+        let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+        let ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap),
+            Some(output.clone()),
+            (1440.0, 30.0),
+            1.0,
+            true,
+        );
+
+        let mut driver = StatusBar::for_output(&output)
+            .with_zone_indicators(composer.zone_indicators_hook())
+            .with_shell_fonts(embedded_shell_fonts())
+            .into_driver(ctx)
+            .expect("create status bar driver with 5-zone indicators");
+
+        let _ = driver
+            .step_frame(0.0, &ShellDispatcher::noop())
+            .expect("initial status bar frame");
+        let _ = driver
+            .step_frame(1.0 / 60.0, &ShellDispatcher::noop())
+            .expect("second frame delivers on_layout");
+
+        let mut xs = Vec::new();
+        for (id, _, expected_section) in widgets {
+            let anchor = anchors
+                .any_for_owner(id)
+                .unwrap_or_else(|| panic!("expected rendered anchor for widget `{id}`"));
+            assert_eq!(
+                anchor.section, expected_section,
+                "widget `{id}` must record configured section"
+            );
+            assert!(
+                anchor.rect.width > 0.0,
+                "widget `{id}` must have non-zero rendered width"
+            );
+            xs.push(anchor.rect.x);
+        }
+        assert!(
+            xs.windows(2).all(|w| w[0] < w[1]),
+            "5-zone widgets must lay out left-to-right across zones: {xs:?}"
         );
     }
 }

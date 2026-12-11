@@ -1276,4 +1276,86 @@ mod tests {
         assert!((state.effective_top_inset() - 72.0).abs() < 0.01);
         assert_eq!(state.look.scrollbar_hover_width, None);
     }
+
+    #[test]
+    fn scrollbars_only_config_change_marks_dirty_and_switch_theme_preserves_hover_width() {
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.launcher = fixture_launcher();
+        snap.config.scrollbars.expand_on_hover = true;
+        snap.config.scrollbars.hover_width = 12;
+
+        let mut state = StartMenuState::from_snapshot(&snap);
+        assert_eq!(state.look.scrollbar_hover_width, Some(12.0));
+
+        // 1. Changing ONLY `config.scrollbars.hover_width` (with theme, launcher, bar unchanged)
+        //    must still return `true` from `apply_context` and refresh `look.scrollbar_hover_width`.
+        snap.config.scrollbars.hover_width = 18;
+        snap.slices.bump(ServiceSlice::Config);
+        let ctx_widen = SurfaceContext::new(
+            START_MENU_ID,
+            Arc::new(snap.clone()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        assert!(
+            state.apply_context(&ctx_widen),
+            "changing only config.scrollbars.hover_width must mark StartMenuState dirty"
+        );
+        assert_eq!(state.look.scrollbar_hover_width, Some(18.0));
+
+        // 2. Disabling ONLY `config.scrollbars.expand_on_hover` must also mark dirty.
+        snap.config.scrollbars.expand_on_hover = false;
+        snap.slices.bump(ServiceSlice::Config);
+        let ctx_disable = SurfaceContext::new(
+            START_MENU_ID,
+            Arc::new(snap.clone()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        assert!(
+            state.apply_context(&ctx_disable),
+            "disabling only config.scrollbars.expand_on_hover must mark StartMenuState dirty"
+        );
+        assert_eq!(state.look.scrollbar_hover_width, None);
+
+        // 3. Re-enabling scrollbar hover expansion and switching theme inline must preserve
+        //    `scrollbar_hover_width`.
+        snap.config.scrollbars.expand_on_hover = true;
+        snap.config.scrollbars.hover_width = 15;
+        snap.slices.bump(ServiceSlice::Config);
+        let ctx_enable = SurfaceContext::new(
+            START_MENU_ID,
+            Arc::new(snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        assert!(state.apply_context(&ctx_enable));
+        assert_eq!(state.look.scrollbar_hover_width, Some(15.0));
+
+        state.open_route("themes", None);
+        assert!(
+            !state.browse_rows.is_empty(),
+            "built-in themes route contains theme presets"
+        );
+        state.activate_browse_index(0, None);
+        assert!(
+            matches!(
+                state.take_actions().as_slice(),
+                [ShellAction::ApplyThemePreset(_)]
+            ),
+            "activating first row in themes route must execute SwitchTheme"
+        );
+        assert_eq!(
+            state.look.scrollbar_hover_width,
+            Some(15.0),
+            "SwitchTheme must preserve configured scrollbar_hover_width"
+        );
+    }
 }

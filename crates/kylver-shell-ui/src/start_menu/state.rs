@@ -440,7 +440,11 @@ impl StartMenuState {
         self.last_slices = Some(snap.slices);
 
         if theme_changed || config_changed {
-            self.look = crate::look_from_snapshot(snap);
+            let next_look = crate::look_from_snapshot(snap);
+            if next_look.scrollbar_hover_width != self.look.scrollbar_hover_width {
+                changed = true;
+            }
+            self.look = next_look;
             self.active_theme_name = snap.theme.tokens.name.clone();
             let next_top_inset = compute_bar_top_inset(snap);
             if (self.bar_top_inset - next_top_inset).abs() > f32::EPSILON {
@@ -1822,7 +1826,9 @@ impl StartMenuState {
             LauncherActionKind::SwitchTheme { preset } => {
                 self.active_theme_name = preset.clone();
                 if let Some((_, tokens)) = kylver_services::resolve_theme_default(preset) {
-                    self.look = KylverLook::from_tokens(&tokens);
+                    let prev_hover_width = self.look.scrollbar_hover_width;
+                    self.look = KylverLook::from_tokens(&tokens)
+                        .with_scrollbar_hover_width(prev_hover_width);
                 }
                 self.status_hint = Some(format!("Applied theme {preset}"));
                 self.rebuild_tree_rows();

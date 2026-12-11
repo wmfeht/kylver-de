@@ -25,10 +25,11 @@ use kylver_services::{
     KylverCompositorSnapshot, ScrollbarsConfig, ServiceHub, ServiceSlice, ShellSnapshot,
 };
 use kylver_shell_core::{
-    BarEdge, ComponentHost, DEFAULT_LAUNCHER_PANEL_ID, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
-    DisplayCutouts, KeyboardMode, LogicalRect, NotchSpec, OutputInfo, PanelDriver, PanelRole,
-    PanelRuntimeError, RunePanelComponent, ShellAction, ShellComponent, ShellDispatcher,
-    SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, compute_bar_bleed_insets,
+    BarEdge, BarSection, ComponentHost, DEFAULT_LAUNCHER_PANEL_ID, DEFAULT_OUTPUT_HEIGHT,
+    DEFAULT_OUTPUT_WIDTH, DisplayCutouts, KeyboardMode, LogicalRect, NotchSpec, OutputInfo,
+    PanelDriver, PanelRole, PanelRuntimeError, RunePanelComponent, ShellAction, ShellComponent,
+    ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    compute_bar_bleed_insets,
 };
 use rune::{Cursor, Cx, El, Family, TextStyle, col, el, row, text};
 use serde_json::json;
@@ -61,6 +62,12 @@ pub const STATUS_BAR_SLICES: [ServiceSlice; 5] = [
 /// network, battery, DND, or system tray widgets).
 pub type RightIndicatorsHook =
     Arc<dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics) -> Vec<El> + Send + Sync>;
+
+/// Extension hook producing zone-scoped bar widget elements for any of the 5 bar zones
+/// (`Left`, `CenterBegin`, `Center`, `CenterEnd`, `Right`).
+pub type ZoneIndicatorsHook = Arc<
+    dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics, BarSection) -> Vec<El> + Send + Sync,
+>;
 
 /// Returns the canonical per-output status bar panel identifier (`format!("bar:{connector}")`),
 /// falling back to [`STATUS_BAR_ID`] when `connector_name` is empty.
@@ -288,6 +295,7 @@ pub struct StatusBarState {
     /// Pending [`ShellAction`]s queued by Rune button handlers and drained into [`ShellDispatcher`].
     pub queued_actions: Vec<ShellAction>,
     right_indicators: Option<RightIndicatorsHook>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
     layout_rects: HashMap<String, LogicalRect>,
 }
 
@@ -329,6 +337,7 @@ impl StatusBarState {
             visible,
             queued_actions: Vec::new(),
             right_indicators: None,
+            zone_indicators: None,
             layout_rects: HashMap::new(),
         }
     }
@@ -377,6 +386,14 @@ impl StatusBarState {
     #[must_use]
     pub fn with_right_indicators(mut self, hook: Option<RightIndicatorsHook>) -> Self {
         self.right_indicators = hook;
+        self
+    }
+
+    /// Attaches a 5-zone bar widget hook rendering extensions across `Left`, `CenterBegin`,
+    /// `Center`, `CenterEnd`, and `Right`.
+    #[must_use]
+    pub fn with_zone_indicators(mut self, hook: Option<ZoneIndicatorsHook>) -> Self {
+        self.zone_indicators = hook;
         self
     }
 
@@ -558,6 +575,7 @@ pub fn status_bar_view(state: &StatusBarState, _cx: &mut Cx<StatusBarState>) -> 
         notch: state.notch.as_ref(),
         min_workspaces: state.min_workspaces,
         right_indicators: state.right_indicators.as_ref(),
+        zone_indicators: state.zone_indicators.as_ref(),
     };
     render_status_bar::<StatusBarState>(&state.ctx, &state.look, &params)
 }
@@ -579,6 +597,7 @@ pub struct StatusBar {
     min_workspaces: u32,
     visible: bool,
     right_indicators: Option<RightIndicatorsHook>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
     explicit_fonts: Option<ShellFonts>,
 }
 
@@ -619,6 +638,7 @@ impl StatusBar {
             min_workspaces: DEFAULT_MIN_WORKSPACES,
             visible: true,
             right_indicators: None,
+            zone_indicators: None,
             explicit_fonts: None,
         }
     }
@@ -682,6 +702,13 @@ impl StatusBar {
     #[must_use]
     pub fn with_right_indicators(mut self, hook: RightIndicatorsHook) -> Self {
         self.right_indicators = Some(hook);
+        self
+    }
+
+    /// Attaches a 5-zone bar widget hook rendering Luau extensions across all 5 bar zones.
+    #[must_use]
+    pub fn with_zone_indicators(mut self, hook: ZoneIndicatorsHook) -> Self {
+        self.zone_indicators = Some(hook);
         self
     }
 
@@ -784,7 +811,8 @@ impl StatusBar {
             .with_metrics_override(self.metrics_overridden.then_some(self.metrics))
             .with_notch(self.notch)
             .with_min_workspaces(self.min_workspaces)
-            .with_right_indicators(self.right_indicators);
+            .with_right_indicators(self.right_indicators)
+            .with_zone_indicators(self.zone_indicators);
 
         let mut component = RunePanelComponent::new(spec, state, status_bar_view)?
             .with_interested_slices(&STATUS_BAR_SLICES)
@@ -876,6 +904,7 @@ impl ShellComponent for StatusBar {
             notch: self.notch.as_ref(),
             min_workspaces: self.min_workspaces,
             right_indicators: self.right_indicators.as_ref(),
+            zone_indicators: self.zone_indicators.as_ref(),
         };
         render_status_bar::<ComponentHost>(ctx, &look, &params)
     }
@@ -953,10 +982,50 @@ pub fn status_bar_driver(
 /// Returns [`PanelRuntimeError`] if creating the panel's `memfd` ring fails.
 pub fn status_bar_driver_with_indicators(
     output: &OutputInfo,
+    dispatcher: ShellDispatcher,
+    initial_snapshot: Option<Arc<ShellSnapshot>>,
+    cutouts: Option<&DisplayCutouts>,
+    right_indicators: Option<RightIndicatorsHook>,
+) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
+    status_bar_driver_inner(
+        output,
+        dispatcher,
+        initial_snapshot,
+        cutouts,
+        right_indicators,
+        None,
+    )
+}
+
+/// Builds a [`PanelDriver`] for a per-output status bar with an optional 5-zone indicators hook
+/// (e.g. [`crate::LuauBarExtensions::zone_indicators_hook`]).
+///
+/// # Errors
+/// Returns [`PanelRuntimeError`] if creating the panel's `memfd` ring fails.
+pub fn status_bar_driver_with_zone_indicators(
+    output: &OutputInfo,
+    dispatcher: ShellDispatcher,
+    initial_snapshot: Option<Arc<ShellSnapshot>>,
+    cutouts: Option<&DisplayCutouts>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
+) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
+    status_bar_driver_inner(
+        output,
+        dispatcher,
+        initial_snapshot,
+        cutouts,
+        None,
+        zone_indicators,
+    )
+}
+
+fn status_bar_driver_inner(
+    output: &OutputInfo,
     _dispatcher: ShellDispatcher,
     initial_snapshot: Option<Arc<ShellSnapshot>>,
     cutouts: Option<&DisplayCutouts>,
     right_indicators: Option<RightIndicatorsHook>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
 ) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
     let snapshot = initial_snapshot.unwrap_or_else(|| Arc::new(ServiceHub::offline().snapshot()));
     let notch = cutouts.and_then(|c| c.get(&output.connector_name)).cloned();
@@ -964,10 +1033,14 @@ pub fn status_bar_driver_with_indicators(
     let edge = snapshot.config.bar.position;
     let metrics =
         BarMetrics::from_look(&look).with_height_scale(snapshot.config.bar.bar_height_scale);
-    let thickness = notch.as_ref().map_or_else(
-        || metrics.bar_thickness(edge),
-        |n| n.effective_bar_size(edge, metrics.bar_thickness(edge)),
-    );
+    let thickness = if snapshot.config.bar.display_cutouts_enabled {
+        notch.as_ref().map_or_else(
+            || metrics.bar_thickness(edge),
+            |n| n.effective_bar_size(edge, metrics.bar_thickness(edge)),
+        )
+    } else {
+        metrics.bar_thickness(edge)
+    };
     let logical_size = if edge.is_horizontal() {
         (output.logical_width.max(1.0), thickness.max(1.0))
     } else {
@@ -987,6 +1060,9 @@ pub fn status_bar_driver_with_indicators(
     let mut bar = StatusBar::for_output(output).with_notch(notch);
     if let Some(hook) = right_indicators {
         bar = bar.with_right_indicators(hook);
+    }
+    if let Some(hook) = zone_indicators {
+        bar = bar.with_zone_indicators(hook);
     }
     bar.into_driver(ctx)
 }
@@ -1021,6 +1097,27 @@ pub fn status_bar_factory_with_indicators(
     }
 }
 
+/// Builds a [`kylver_shell_core::BarDriverFactory`]-compatible closure wired to `hub`, `cutouts`,
+/// and an optional 5-zone [`ZoneIndicatorsHook`] (such as
+/// [`crate::LuauBarExtensions::zone_indicators_hook`]).
+pub fn status_bar_factory_with_zone_indicators(
+    hub: ServiceHub,
+    cutouts: DisplayCutouts,
+    zone_indicators: Option<ZoneIndicatorsHook>,
+) -> impl Fn(&OutputInfo, ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> + 'static
+{
+    move |output, dispatcher| {
+        let snapshot = Arc::new(hub.snapshot());
+        status_bar_driver_with_zone_indicators(
+            output,
+            dispatcher,
+            Some(snapshot),
+            Some(&cutouts),
+            zone_indicators.clone(),
+        )
+    }
+}
+
 // ============================================================================
 // Shared Generic 5-Zone Status Bar Renderer
 // ============================================================================
@@ -1032,6 +1129,7 @@ struct RenderBarParams<'a> {
     notch: Option<&'a NotchSpec>,
     min_workspaces: u32,
     right_indicators: Option<&'a RightIndicatorsHook>,
+    zone_indicators: Option<&'a ZoneIndicatorsHook>,
 }
 
 fn render_status_bar<S: StatusBarActionSink>(
@@ -1042,6 +1140,63 @@ fn render_status_bar<S: StatusBarActionSink>(
     let floating = ctx.snapshot.config.bar.floating;
     let bar_cfg = &ctx.snapshot.config.bar;
 
+    let (left_ext, center_begin_ext, center_ext, center_end_ext, right_ext) =
+        if let Some(zone_hook) = params.zone_indicators {
+            (
+                zone_hook(ctx, look, params.edge, params.metrics, BarSection::Left),
+                zone_hook(
+                    ctx,
+                    look,
+                    params.edge,
+                    params.metrics,
+                    BarSection::CenterBegin,
+                ),
+                zone_hook(ctx, look, params.edge, params.metrics, BarSection::Center),
+                zone_hook(
+                    ctx,
+                    look,
+                    params.edge,
+                    params.metrics,
+                    BarSection::CenterEnd,
+                ),
+                Some(zone_hook(
+                    ctx,
+                    look,
+                    params.edge,
+                    params.metrics,
+                    BarSection::Right,
+                )),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
+        };
+
+    let luau_provides_workspaces = match bar_cfg.layout.as_ref() {
+        Some(layout) => layout.contains("kylver.workspaces").is_some(),
+        None => !left_ext.is_empty(),
+    };
+    let luau_provides_clock = match bar_cfg.layout.as_ref() {
+        Some(layout) => layout.contains("kylver.clock").is_some(),
+        None => !center_ext.is_empty(),
+    };
+
+    let mut left = vec![brand_launcher_button::<S>(
+        ctx,
+        look,
+        params.edge,
+        params.metrics,
+    )];
+    if !luau_provides_workspaces {
+        left.push(workspace_strip::<S>(
+            ctx,
+            look,
+            params.edge,
+            params.min_workspaces,
+            params.metrics,
+        ));
+    }
+    left.extend(left_ext);
+
     let mut center_begin = Vec::new();
     if params.edge.is_horizontal()
         && bar_cfg.show_window_title
@@ -1049,11 +1204,15 @@ fn render_status_bar<S: StatusBarActionSink>(
     {
         center_begin.push(chip);
     }
+    center_begin.extend(center_begin_ext);
 
     let mut center = Vec::new();
-    if bar_cfg.show_clock {
+    if bar_cfg.show_clock && !luau_provides_clock {
         center.push(clock_chip::<S>(ctx, look, params.edge, params.metrics));
     }
+    center.extend(center_ext);
+
+    let center_end = center_end_ext;
 
     let mut right = vec![
         layout_chip::<S>(ctx, look, params.edge, params.metrics),
@@ -1063,7 +1222,9 @@ fn render_status_bar<S: StatusBarActionSink>(
     {
         right.insert(1, float_badge);
     }
-    if let Some(hook) = params.right_indicators {
+    if let Some(zone_right) = right_ext {
+        right.extend(zone_right);
+    } else if let Some(hook) = params.right_indicators {
         right.extend(hook(ctx, look, params.edge, params.metrics));
     } else {
         right.push(fallback_capture_controls::<S>(
@@ -1075,19 +1236,10 @@ fn render_status_bar<S: StatusBarActionSink>(
     }
 
     let zones = FiveZoneSlots {
-        left: vec![
-            brand_launcher_button::<S>(ctx, look, params.edge, params.metrics),
-            workspace_strip::<S>(
-                ctx,
-                look,
-                params.edge,
-                params.min_workspaces,
-                params.metrics,
-            ),
-        ],
+        left,
         center_begin,
         center,
-        center_end: Vec::new(),
+        center_end,
         right,
     };
 
