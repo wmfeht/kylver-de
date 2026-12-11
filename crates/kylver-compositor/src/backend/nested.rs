@@ -26,24 +26,22 @@ use smithay::{
         PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent, UnusedEvent,
     },
     desktop::PopupManager,
-    reexports::{
-        wayland_server::Display,
-        winit::{
-            application::ApplicationHandler,
-            dpi::{LogicalSize, PhysicalPosition},
-            event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-            event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-            keyboard::{NativeKeyCode, PhysicalKey},
-            platform::{
-                pump_events::{EventLoopExtPumpEvents, PumpStatus},
-                scancode::PhysicalKeyExtScancode,
-            },
-            raw_window_handle::{HasWindowHandle, RawWindowHandle},
-            window::{CursorIcon, Window, WindowAttributes, WindowId as WinitWindowId},
-        },
-    },
+    reexports::wayland_server::Display,
 };
 use tracing::{debug, info, warn};
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalSize, PhysicalPosition},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{NativeKeyCode, PhysicalKey},
+    platform::{
+        pump_events::{EventLoopExtPumpEvents, PumpStatus},
+        scancode::PhysicalKeyExtScancode,
+    },
+    raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    window::{CursorIcon, Window, WindowAttributes, WindowId as WinitWindowId},
+};
 
 use crate::{
     CompositorConfig, SdNotifyGuard,
@@ -1811,14 +1809,12 @@ mod tests {
     use kylver_ssd::{SsdHitZone, SsdMetrics, SsdWindowState, compute_titlebar_layout};
     use smithay::{
         backend::input::{Axis, AxisSource, ButtonState, KeyState, KeyboardKeyEvent},
-        reexports::{
-            wayland_server::Display,
-            winit::{
-                dpi::PhysicalPosition,
-                event::{ElementState, MouseButton, MouseScrollDelta},
-                keyboard::{KeyCode, NativeKeyCode, PhysicalKey},
-            },
-        },
+        reexports::wayland_server::Display,
+    };
+    use winit::{
+        dpi::PhysicalPosition,
+        event::{ElementState, MouseButton, MouseScrollDelta},
+        keyboard::{KeyCode, NativeKeyCode, PhysicalKey},
     };
 
     use super::*;

@@ -69,13 +69,11 @@ serde_json = "1.0"
 smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
     "desktop",
-    "backend_winit",
     "backend_drm",
     "backend_gbm",
     "backend_libinput",
     "backend_session_libseat",
     "backend_udev",
-    "renderer_gl",
     "xwayland",
 ] }
 tempfile = "3"
@@ -92,6 +90,7 @@ wayland-scanner = "0.31"
 wayland-server = "0.31"
 wgpu = { version = "30.0", default-features = false }
 wgpu-hal = { version = "30.0", default-features = false }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 xkbcommon = "0.8"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 

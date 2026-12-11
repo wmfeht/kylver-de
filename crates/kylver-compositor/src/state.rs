@@ -107,7 +107,7 @@ use smithay::{
             decoration::{XdgDecorationHandler, XdgDecorationState},
         },
         shm::{ShmHandler, ShmState},
-        single_pixel_buffer::SinglePixelBufferState,
+        single_pixel_buffer::{SinglePixelBufferState, get_single_pixel_buffer},
         tablet_manager::TabletSeatHandler,
         viewporter::ViewporterState,
         xdg_activation::{
@@ -121,7 +121,6 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::render::SceneRenderState,
     capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
     shell_protocol::{ShellProtocolState, panel_layer_rank},
@@ -611,6 +610,10 @@ impl KylverState {
         }
         let assigned = ClientBufferId(self.next_client_buffer_id);
         self.next_client_buffer_id = self.next_client_buffer_id.wrapping_add(1).max(1);
+        // Never collide with `StageBSceneHost`'s reserved software cursor sentinel (`u64::MAX`).
+        if self.next_client_buffer_id == u64::MAX {
+            self.next_client_buffer_id = 1;
+        }
         if buffer.is_alive() {
             self.buffer_ids.insert(object_id, assigned);
         }
@@ -1314,22 +1317,6 @@ impl KylverState {
         }
         self.push_shell_state_snapshot();
         true
-    }
-
-    /// Runs any pending GPU captures (screenshots, `zwlr_screencopy`, or due recording frames)
-    /// without borrow conflicts against `KylverState`.
-    pub fn process_gpu_captures(
-        &mut self,
-        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
-        scene: &mut SceneRenderState,
-        cursor_buffer: Option<&smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
-    ) {
-        if !self.capture.has_work_due() {
-            return;
-        }
-        let mut capture = std::mem::take(&mut self.capture);
-        capture.process_gpu_captures(renderer, self, scene, cursor_buffer);
-        self.capture = capture;
     }
 
     /// Updates output geometry and runs [`Action::OutputResized`].
@@ -2274,7 +2261,9 @@ impl CompositorHandler for KylverState {
 
         match commit_buffer_kind {
             PendingBufferCommitKind::NewBuffer => {
-                if let Some(ref buf) = committed_buffer {
+                if let Some(ref buf) = committed_buffer
+                    && get_single_pixel_buffer(buf).is_err()
+                {
                     let _ = self.client_buffer_id(buf);
                 }
                 let _ = snapshot_surface_sync_points(surface, !self.track_renderer_buffers);

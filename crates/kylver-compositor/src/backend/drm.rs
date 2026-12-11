@@ -25,10 +25,10 @@ use kylver_core::{Action, Size, WindowId, WindowPose};
 use kylver_gpu::{
     AcquireSyncHandle, ClientBufferId, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,
     DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
-    DirectScanoutDecision, DmabufPlaneDesc, DrmFormatModifier, DrmNodeId, ExplicitSyncPool,
-    GpuError, MAX_DMABUF_PLANES, MemfdPanelHost, OutputScanoutCaps, OutputTransform,
-    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier, ScanoutSwapchain,
-    VulkanHostContext, copy_packed_pixels_to_strided, encode_scanout_acquire,
+    DirectScanoutDecision, DirectScanoutFallbackReason, DmabufPlaneDesc, DrmFormatModifier,
+    DrmNodeId, ExplicitSyncPool, GpuError, MAX_DMABUF_PLANES, MemfdPanelHost, OutputScanoutCaps,
+    OutputTransform, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier,
+    ScanoutSwapchain, VulkanHostContext, copy_packed_pixels_to_strided, encode_scanout_acquire,
     encode_scanout_release,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
@@ -132,8 +132,7 @@ struct ScanoutFormatSelection {
 
 /// Cached client framebuffer entry for zero-copy Direct Scanout.
 struct ClientFbEntry<T> {
-    scene_buffer_id: ClientBufferId,
-    state_buffer_id: Option<ClientBufferId>,
+    buffer_id: ClientBufferId,
     wl_buffer: Option<WlBuffer>,
     framebuffer: T,
     last_used_seq: u64,
@@ -141,9 +140,10 @@ struct ClientFbEntry<T> {
 
 /// Bounded cache of DRM framebuffers exported from fullscreen client DMA-BUFs for Direct Scanout.
 ///
-/// Entries are evicted immediately when `KylverState::take_evicted_client_buffers()` reports a
-/// destroyed `wl_buffer`, pruned whenever `!wl_buffer.is_alive()`, and capped at
-/// [`MAX_CLIENT_FB_CACHE_ENTRIES`] with LRU replacement.
+/// Entries are keyed by the unified [`ClientBufferId`] owned by [`KylverState`], evicted
+/// immediately when [`KylverState::take_evicted_client_buffers`] reports a destroyed `wl_buffer`,
+/// pruned whenever `!wl_buffer.is_alive()`, and capped at [`MAX_CLIENT_FB_CACHE_ENTRIES`] with LRU
+/// replacement.
 struct ClientFramebufferCache<T = Arc<GbmFramebuffer>> {
     entries: Vec<ClientFbEntry<T>>,
     max_entries: usize,
@@ -164,30 +164,23 @@ impl<T> ClientFramebufferCache<T> {
         self.access_seq
     }
 
-    fn get(&mut self, scene_buffer_id: ClientBufferId) -> Option<&T> {
+    fn get(&mut self, buffer_id: ClientBufferId) -> Option<&T> {
         let seq = self.next_seq();
         let idx = self
             .entries
             .iter()
-            .position(|entry| entry.scene_buffer_id == scene_buffer_id)?;
+            .position(|entry| entry.buffer_id == buffer_id)?;
         self.entries[idx].last_used_seq = seq;
         Some(&self.entries[idx].framebuffer)
     }
 
-    fn insert(
-        &mut self,
-        scene_buffer_id: ClientBufferId,
-        state_buffer_id: Option<ClientBufferId>,
-        wl_buffer: Option<WlBuffer>,
-        framebuffer: T,
-    ) {
+    fn insert(&mut self, buffer_id: ClientBufferId, wl_buffer: Option<WlBuffer>, framebuffer: T) {
         let seq = self.next_seq();
         if let Some(existing) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.scene_buffer_id == scene_buffer_id)
+            .find(|entry| entry.buffer_id == buffer_id)
         {
-            existing.state_buffer_id = state_buffer_id;
             existing.wl_buffer = wl_buffer;
             existing.framebuffer = framebuffer;
             existing.last_used_seq = seq;
@@ -208,53 +201,37 @@ impl<T> ClientFramebufferCache<T> {
         }
 
         self.entries.push(ClientFbEntry {
-            scene_buffer_id,
-            state_buffer_id,
+            buffer_id,
             wl_buffer,
             framebuffer,
             last_used_seq: seq,
         });
     }
 
-    /// Evicts entries whose `KylverState`-namespace `state_buffer_id` appears in `state_ids`,
-    /// returning the `ObjectId`s of any tracked `wl_buffer`s removed so the caller can evict them
-    /// from `StageBSceneHost` without mixing `KylverState` and `StageBSceneHost` ID namespaces.
-    fn evict(&mut self, state_ids: &[ClientBufferId]) -> Vec<ObjectId> {
-        if state_ids.is_empty() || self.entries.is_empty() {
-            return Vec::new();
+    /// Evicts entries matching any destroyed [`ClientBufferId`] in `ids`.
+    fn evict(&mut self, ids: &[ClientBufferId]) {
+        if ids.is_empty() || self.entries.is_empty() {
+            return;
         }
-        let id_set: HashSet<ClientBufferId> = state_ids.iter().copied().collect();
-        let mut evicted_objects = Vec::new();
-        self.entries.retain(|entry| {
-            let should_evict = entry
-                .state_buffer_id
-                .is_some_and(|state_id| id_set.contains(&state_id));
-            if should_evict {
-                if let Some(ref buf) = entry.wl_buffer {
-                    evicted_objects.push(buf.id());
-                }
-                false
-            } else {
-                true
-            }
-        });
-        evicted_objects
+        let id_set: HashSet<ClientBufferId> = ids.iter().copied().collect();
+        self.entries
+            .retain(|entry| !id_set.contains(&entry.buffer_id));
     }
 
-    /// Prunes entries whose tracked `wl_buffer` is no longer alive, returning their `ObjectId`s so
-    /// `StageBSceneHost` can also evict them cleanly.
-    fn prune_dead(&mut self) -> Vec<ObjectId> {
-        let mut dead_objects = Vec::new();
+    /// Prunes entries whose tracked `wl_buffer` is no longer alive, returning their
+    /// [`ClientBufferId`]s so [`StageBSceneHost`] can also evict them immediately.
+    fn prune_dead(&mut self) -> Vec<ClientBufferId> {
+        let mut dead_ids = Vec::new();
         self.entries.retain(|entry| {
             if let Some(ref buf) = entry.wl_buffer
                 && !buf.is_alive()
             {
-                dead_objects.push(buf.id());
+                dead_ids.push(entry.buffer_id);
                 return false;
             }
             true
         });
-        dead_objects
+        dead_ids
     }
 
     fn clear(&mut self) {
@@ -991,22 +968,16 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
     }
 
     // 1. Reclaim completed explicit sync handles, poll pending release sync watchers, and drain
-    //    evicted client buffer IDs before planning the frame.
-    //
-    //    Note: `KylverState` and `StageBSceneHost` currently maintain separate `ClientBufferId`
-    //    namespaces (to be unified in Wave B5 `WP-B11`). Never pass `KylverState`-namespace
-    //    `evicted` IDs directly to `rt.scene.evict_client_buffers`; instead match `state_buffer_id`
-    //    in `client_fb_cache`, prune dead `WlBuffer`s, and forward their Wayland `ObjectId`s to
-    //    `rt.scene.evict_wayland_buffer`.
+    //    evicted client buffer IDs before planning the frame. `KylverState`, `StageBSceneHost`,
+    //    and `ClientFramebufferCache` all share one unified `ClientBufferId` namespace.
     let _ = rt.explicit_sync.reclaim_completed(rt.panel_host.context());
     let _ = rt.pending_release_syncs.poll_completed();
 
     let evicted = rt.state.take_evicted_client_buffers();
-    let mut evicted_wl_objects = rt.client_fb_cache.evict(&evicted);
-    evicted_wl_objects.extend(rt.client_fb_cache.prune_dead());
-    for object_id in evicted_wl_objects {
-        let _ = rt.scene.evict_wayland_buffer(&object_id);
-    }
+    rt.scene.evict_client_buffers(&evicted);
+    rt.client_fb_cache.evict(&evicted);
+    let dead_ids = rt.client_fb_cache.prune_dead();
+    rt.scene.evict_client_buffers(&dead_ids);
 
     // 2. Evaluate zero-copy Direct Scanout eligibility.
     let caps = OutputScanoutCaps {
@@ -1026,10 +997,16 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
         buffer_id,
         format,
     } = decision
-        && try_direct_scanout_frame(rt, window_id, ClientBufferId(buffer_id), format)
     {
-        rt.last_frame_direct_scanout = true;
-        return;
+        match try_direct_scanout_frame(rt, window_id, ClientBufferId(buffer_id), format) {
+            Ok(()) => {
+                rt.last_frame_direct_scanout = true;
+                return;
+            }
+            Err(fallback_reason) => {
+                rt.scene.record_direct_scanout_fallback(fallback_reason);
+            }
+        }
     }
 
     // Either Direct Scanout was not eligible or the fast path fell back at runtime; ensure shell
@@ -1078,26 +1055,26 @@ enum CompositedFrameError {
 fn try_direct_scanout_frame(
     rt: &mut DrmRuntime,
     window_id: WindowId,
-    scene_buffer_id: ClientBufferId,
+    buffer_id: ClientBufferId,
     format: ScanoutFormatModifier,
-) -> bool {
+) -> Result<(), DirectScanoutFallbackReason> {
     let Some(wl_surface) = rt
         .state
         .windows
         .get(&window_id)
         .and_then(|w| w.wl_surface())
     else {
-        return false;
+        return Err(DirectScanoutFallbackReason::NoCandidate);
     };
     let Some((wl_buffer, held_buffer)) = extract_committed_wayland_buffer(&wl_surface) else {
-        return false;
+        return Err(DirectScanoutFallbackReason::NoCandidate);
     };
     if get_dmabuf(&wl_buffer).is_err() {
-        return false;
+        return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
     }
 
     // Export or reuse the DRM framebuffer handle for this client DMA-BUF.
-    let fb = if let Some(cached) = rt.client_fb_cache.get(scene_buffer_id) {
+    let fb = if let Some(cached) = rt.client_fb_cache.get(buffer_id) {
         Arc::clone(cached)
     } else {
         let export_buf = ExportBuffer::Wayland(&wl_buffer);
@@ -1115,21 +1092,16 @@ fn try_direct_scanout_frame(
         let Some(gbm_fb) = exported else {
             debug!(
                 ?window_id,
-                ?scene_buffer_id,
+                ?buffer_id,
                 fourcc = format_args!("{:#010x}", format.fourcc),
                 modifier = format_args!("{:#x}", format.modifier),
                 "Direct Scanout client framebuffer export failed; falling back to compositing"
             );
-            return false;
+            return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
         };
         let fb_arc = Arc::new(gbm_fb);
-        let state_buffer_id = rt.state.lookup_client_buffer_id(&wl_buffer);
-        rt.client_fb_cache.insert(
-            scene_buffer_id,
-            state_buffer_id,
-            Some(wl_buffer),
-            Arc::clone(&fb_arc),
-        );
+        rt.client_fb_cache
+            .insert(buffer_id, Some(wl_buffer), Arc::clone(&fb_arc));
         fb_arc
     };
 
@@ -1141,7 +1113,7 @@ fn try_direct_scanout_frame(
                 ?window_id,
                 "Direct Scanout client attached acquire sync point without atomic IN_FENCE_FD; falling back to compositing"
             );
-            return false;
+            return Err(DirectScanoutFallbackReason::ExplicitSyncUnavailable);
         }
         match sync_points.export_acquire_sync_file() {
             Ok(fd) => fd,
@@ -1151,7 +1123,7 @@ fn try_direct_scanout_frame(
                     error = %err,
                     "Direct Scanout acquire sync_file export failed; falling back to compositing"
                 );
-                return false;
+                return Err(DirectScanoutFallbackReason::ExplicitSyncUnavailable);
             }
         }
     } else {
@@ -1172,7 +1144,7 @@ fn try_direct_scanout_frame(
             error = %err,
             "Direct Scanout DRM queue failed; falling back to compositing on same frame"
         );
-        return false;
+        return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
     }
 
     // Consume the snapshotted sync points now that Direct Scanout succeeded so they are never
@@ -1186,7 +1158,7 @@ fn try_direct_scanout_frame(
     rt.vblank_pending = true;
     rt.first_frame = false;
     rt.needs_redraw = false;
-    true
+    Ok(())
 }
 
 fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedFrameError> {
@@ -2381,37 +2353,34 @@ mod tests {
     }
 
     #[test]
-    fn client_framebuffer_cache_evicts_only_by_state_id_and_enforces_lru_cap() {
+    fn client_framebuffer_cache_evicts_by_unified_buffer_id_and_enforces_lru_cap() {
         let mut cache: ClientFramebufferCache<u32> = ClientFramebufferCache::new(3);
         assert!(cache.is_empty());
 
-        cache.insert(ClientBufferId(10), Some(ClientBufferId(100)), None, 1001);
-        cache.insert(ClientBufferId(20), Some(ClientBufferId(200)), None, 1002);
-        cache.insert(ClientBufferId(30), Some(ClientBufferId(300)), None, 1003);
+        cache.insert(ClientBufferId(10), None, 1001);
+        cache.insert(ClientBufferId(20), None, 1002);
+        cache.insert(ClientBufferId(30), None, 1003);
         assert_eq!(cache.len(), 3);
 
         // Touch entry 10 so entry 20 becomes LRU.
         assert_eq!(cache.get(ClientBufferId(10)), Some(&1001));
 
         // Inserting a 4th entry must evict LRU entry 20.
-        cache.insert(ClientBufferId(40), Some(ClientBufferId(400)), None, 1004);
+        cache.insert(ClientBufferId(40), None, 1004);
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.get(ClientBufferId(20)), None);
         assert_eq!(cache.get(ClientBufferId(10)), Some(&1001));
         assert_eq!(cache.get(ClientBufferId(30)), Some(&1003));
         assert_eq!(cache.get(ClientBufferId(40)), Some(&1004));
 
-        // Evicting a destroyed KylverState ID (`10`) that happens to numerically collide with a
-        // live entry's `scene_buffer_id` (`10`, whose `state_buffer_id` is `100`) MUST NOT evict
-        // that live entry; only matching `state_buffer_id` (`300`) is evicted.
-        let _ = cache.evict(&[ClientBufferId(10), ClientBufferId(300)]);
+        // Evicting by unified ClientBufferId removes matching entries cleanly.
+        cache.evict(&[ClientBufferId(30), ClientBufferId(999)]);
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.get(ClientBufferId(10)), Some(&1001));
         assert_eq!(cache.get(ClientBufferId(30)), None);
         assert_eq!(cache.get(ClientBufferId(40)), Some(&1004));
 
-        // Evicting by matching `state_buffer_id` (`100`) removes entry 10 cleanly.
-        let _ = cache.evict(&[ClientBufferId(100)]);
+        cache.evict(&[ClientBufferId(10)]);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.get(ClientBufferId(10)), None);
         assert_eq!(cache.get(ClientBufferId(40)), Some(&1004));
