@@ -517,7 +517,7 @@ impl MemfdPanelHost {
             panels = self.panels.len(),
             "recreating VulkanHostContext and panel renderers after GPU_LOST"
         );
-        let next_ctx = VulkanHostContext::new()?;
+        let next_ctx = VulkanHostContext::new_for_drm_node(self.ctx.preferred_drm_node())?;
         let mut replacements = Vec::with_capacity(self.panels.len());
         for (&id, panel) in &self.panels {
             let renderer = Renderer::try_new(next_ctx.device(), OFFSCREEN_FORMAT)

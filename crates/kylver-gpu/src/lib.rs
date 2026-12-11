@@ -769,4 +769,28 @@ mod tests {
             assert_eq!(err.to_string(), expected);
         }
     }
+
+    #[test]
+    fn memfd_panel_host_handle_gpu_reset_preserves_preferred_drm_node() {
+        let target_node = super::DrmNodeId::new(226, 0);
+        let ctx = VulkanHostContext::new_for_drm_node(Some(target_node))
+            .expect("init VulkanHostContext for DRM node");
+        assert_eq!(ctx.preferred_drm_node(), Some(target_node));
+
+        let mut host = MemfdPanelHost::new_offscreen(ctx);
+        host.register_panel(PanelId(55), "drm-node-reset-panel", 64, 64)
+            .expect("register panel");
+
+        host.context().mark_lost();
+        assert!(host.gpu_lost());
+
+        host.handle_gpu_reset()
+            .expect("handle_gpu_reset must succeed");
+        assert!(!host.gpu_lost());
+        assert_eq!(
+            host.context().preferred_drm_node(),
+            Some(target_node),
+            "handle_gpu_reset must preserve preferred_drm_node on the recreated context"
+        );
+    }
 }

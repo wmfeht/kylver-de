@@ -887,7 +887,7 @@ fn query_drm_format_modifiers(
     has_dmabuf_exts: bool,
     is_software_rasterizer: bool,
 ) -> Vec<DrmFormatModifier> {
-    if is_software_rasterizer {
+    if is_software_rasterizer || !has_dmabuf_exts {
         return Vec::new();
     }
 
@@ -919,8 +919,10 @@ fn query_drm_format_modifiers(
                 let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default()
                     .drm_format_modifier_properties(&mut raw_props);
                 let mut format_props = vk::FormatProperties2::default().push_next(&mut mod_list);
-                // SAFETY: `raw_props` has capacity `count`, stays pinned on the stack across the
-                // call, and `mod_list` outlives `format_props`.
+                // SAFETY: `raw_props` is a `Vec` with initialized length `count` whose heap
+                // backing buffer remains live and unmoved while mutably borrowed by `mod_list`
+                // across the `vkGetPhysicalDeviceFormatProperties2` call, and `mod_list` outlives
+                // `format_props`.
                 unsafe {
                     ash_instance.get_physical_device_format_properties2(
                         physical_device,
@@ -938,7 +940,7 @@ fn query_drm_format_modifiers(
                 &raw_props[..actual_count],
             ));
         }
-    } else if has_dmabuf_exts {
+    } else {
         for &(vk_format, fourccs) in PROBED_DRM_FORMATS {
             // SAFETY: `ash_instance` and `physical_device` are valid Vulkan handles.
             let props = unsafe {
@@ -1224,5 +1226,26 @@ mod tests {
         assert!(headless.drm_format_modifiers().is_empty());
         assert!(!headless.supports_drm_node_match());
         assert_eq!(headless.raw_queue(), None);
+    }
+
+    #[test]
+    fn mark_lost_and_recreate_preserves_preferred_drm_node() {
+        let target_node = DrmNodeId::new(226, 0);
+        let mut ctx = VulkanHostContext::new_for_drm_node(Some(target_node))
+            .expect("new_for_drm_node(Some((226, 0))) must succeed");
+        assert_eq!(ctx.preferred_drm_node(), Some(target_node));
+        assert!(!ctx.gpu_lost());
+
+        ctx.mark_lost();
+        assert!(ctx.gpu_lost());
+
+        ctx.recreate()
+            .expect("recreate after mark_lost must succeed");
+        assert!(!ctx.gpu_lost());
+        assert_eq!(
+            ctx.preferred_drm_node(),
+            Some(target_node),
+            "recreate must preserve preferred_drm_node across GPU_LOST recovery"
+        );
     }
 }
