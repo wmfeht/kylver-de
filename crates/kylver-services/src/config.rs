@@ -1234,4 +1234,52 @@ lock_secs = 999999
         assert!(ext.extension_settings("kylver.audio").is_none());
         assert!(ext.settings.is_empty());
     }
+
+    #[test]
+    fn non_finite_floats_reset_to_safe_defaults_and_nested_table_before_scalar_round_trips() {
+        let non_finite = ShellConfig::from_toml_str(
+            r#"
+[bar]
+bar_height_scale = nan
+floating_margin_x = inf
+floating_margin_y = -inf
+
+[launcher]
+top_inset_px = nan
+"#,
+        )
+        .expect("non-finite TOML floats parse and normalize");
+        assert_eq!(non_finite.bar.bar_height_scale, 1.0);
+        assert_eq!(non_finite.bar.floating_margin_x, DEFAULT_FLOATING_MARGIN_X);
+        assert_eq!(non_finite.bar.floating_margin_y, DEFAULT_FLOATING_MARGIN_Y);
+        assert_eq!(
+            non_finite.launcher.top_inset_px,
+            DEFAULT_LAUNCHER_TOP_INSET_PX
+        );
+
+        // Nested table key ("alpha") sorting lexicographically before a scalar key ("zebra")
+        // must serialize to valid TOML and round-trip identically.
+        let mut cfg = ShellConfig::default();
+        assert!(cfg.extensions.set_extension_setting(
+            "kylver.demo",
+            "alpha",
+            serde_json::json!({ "keep": 1 }),
+        ));
+        assert!(cfg.extensions.set_extension_setting(
+            "kylver.demo",
+            "zebra",
+            serde_json::json!("value"),
+        ));
+
+        let serialized = cfg
+            .to_toml_string_pretty()
+            .expect("serialize nested table + trailing scalar");
+        let reparsed =
+            ShellConfig::from_toml_str(&serialized).expect("reparse nested table + scalar");
+        assert_eq!(reparsed, cfg);
+        assert_eq!(
+            reparsed.extensions.extension_settings_json("kylver.demo"),
+            serde_json::json!({ "alpha": { "keep": 1 }, "zebra": "value" })
+        );
+    }
 }

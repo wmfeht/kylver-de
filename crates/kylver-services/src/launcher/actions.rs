@@ -133,26 +133,44 @@ pub fn parse_exec_argv(exec: &str) -> Vec<String> {
     argv
 }
 
-/// Detects the user's preferred terminal emulator (`$TERMINAL` or first available terminal in
-/// `$PATH`).
-#[must_use]
-pub fn detect_terminal_command() -> Option<(String, Vec<String>)> {
-    if let Ok(env_term) = std::env::var("TERMINAL") {
-        let parts = parse_exec_argv(&env_term);
+fn default_terminal_exec_flags(program: &str) -> &'static [&'static str] {
+    let basename = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    for &(bin, flags) in FALLBACK_TERMINALS {
+        if basename.eq_ignore_ascii_case(bin) {
+            return flags;
+        }
+    }
+    &["-e"]
+}
+
+fn resolve_terminal_command_with_env(
+    terminal_env: Option<&str>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<(String, Vec<String>)> {
+    if let Some(env_term) = terminal_env {
+        let parts = parse_exec_argv(env_term);
         if let Some((program, rest)) = parts.split_first()
-            && !program.is_empty()
+            && !program.trim().is_empty()
         {
             let mut args = rest.to_vec();
-            if !args.iter().any(|a| a == "-e" || a == "--") && program != "foot" {
-                args.push("-e".to_owned());
+            if !args.iter().any(|a| a == "-e" || a == "--") {
+                let default_flags = default_terminal_exec_flags(program);
+                if default_flags == ["start", "--"] && args.iter().any(|a| a == "start") {
+                    args.push("--".to_owned());
+                } else {
+                    args.extend(default_flags.iter().map(|flag| (*flag).to_owned()));
+                }
             }
             return Some((program.clone(), args));
         }
     }
 
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = path_var?;
     for &(bin, flags) in FALLBACK_TERMINALS {
-        if std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file()) {
+        if std::env::split_paths(path_var).any(|dir| dir.join(bin).is_file()) {
             return Some((
                 bin.to_owned(),
                 flags.iter().map(|s| (*s).to_owned()).collect(),
@@ -160,6 +178,15 @@ pub fn detect_terminal_command() -> Option<(String, Vec<String>)> {
         }
     }
     None
+}
+
+/// Detects the user's preferred terminal emulator (`$TERMINAL` or first available terminal in
+/// `$PATH`).
+#[must_use]
+pub fn detect_terminal_command() -> Option<(String, Vec<String>)> {
+    let terminal_env = std::env::var("TERMINAL").ok();
+    let path_var = std::env::var_os("PATH");
+    resolve_terminal_command_with_env(terminal_env.as_deref(), path_var.as_deref())
 }
 
 /// Builds a detached [`Command`] for launching a desktop `exec` string, inheriting
@@ -399,6 +426,51 @@ mod tests {
         assert!(build_exec_command("   ", false, None, None).is_err());
         assert!(build_exec_command(r#""""#, false, None, None).is_err());
         assert!(build_exec_command(r#"'' --flag"#, false, None, None).is_err());
+    }
+
+    #[test]
+    fn resolves_terminal_env_wrapper_flags_by_basename() {
+        assert_eq!(
+            resolve_terminal_command_with_env(Some("/usr/bin/foot"), None),
+            Some(("/usr/bin/foot".to_owned(), Vec::new()))
+        );
+        assert_eq!(
+            resolve_terminal_command_with_env(Some("ghostty"), None),
+            Some(("ghostty".to_owned(), vec!["-e".to_owned()]))
+        );
+        assert_eq!(
+            resolve_terminal_command_with_env(Some("/usr/bin/kitty"), None),
+            Some(("/usr/bin/kitty".to_owned(), vec!["--".to_owned()]))
+        );
+        assert_eq!(
+            resolve_terminal_command_with_env(Some("wezterm"), None),
+            Some((
+                "wezterm".to_owned(),
+                vec!["start".to_owned(), "--".to_owned()]
+            ))
+        );
+        assert_eq!(
+            resolve_terminal_command_with_env(Some("wezterm start"), None),
+            Some((
+                "wezterm".to_owned(),
+                vec!["start".to_owned(), "--".to_owned()]
+            ))
+        );
+        assert_eq!(
+            resolve_terminal_command_with_env(Some("xdg-terminal-exec"), None),
+            Some(("xdg-terminal-exec".to_owned(), Vec::new()))
+        );
+        assert_eq!(
+            resolve_terminal_command_with_env(Some("/opt/my-term --title x"), None),
+            Some((
+                "/opt/my-term".to_owned(),
+                vec!["--title".to_owned(), "x".to_owned(), "-e".to_owned()]
+            ))
+        );
+        assert_eq!(
+            resolve_terminal_command_with_env(Some("/opt/my-term --"), None),
+            Some(("/opt/my-term".to_owned(), vec!["--".to_owned()]))
+        );
     }
 
     #[test]

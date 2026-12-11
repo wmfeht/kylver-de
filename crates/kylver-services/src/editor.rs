@@ -251,14 +251,22 @@ pub fn prepare_editor_target(target: &EditorTarget) -> Result<(PathBuf, bool), S
             user_dir,
             entry_file,
         } => {
-            validate_relative_entry_file(entry_file)?;
+            let rel_entry = validate_relative_entry_file(entry_file)?;
             if user_dir.as_os_str().is_empty() {
                 return Err(ServiceError::InvalidArgs(
                     "bundled plugin user_dir must not be empty".to_owned(),
                 ));
             }
-            let user_entry = user_dir.join(entry_file);
-            if user_entry.is_file() {
+            ensure_not_symlink_dir(user_dir)?;
+            if bundled_dir.is_dir() {
+                ensure_user_dir_outside_bundled(bundled_dir, user_dir)?;
+            }
+
+            let user_entry = user_dir.join(&rel_entry);
+            if user_entry
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_file())
+            {
                 return Ok((user_entry, false));
             }
             if !bundled_dir.is_dir() {
@@ -268,9 +276,13 @@ pub fn prepare_editor_target(target: &EditorTarget) -> Result<(PathBuf, bool), S
                 )));
             }
             copy_dir_non_destructive(bundled_dir, user_dir)?;
-            if !user_entry.is_file() {
+            if !user_entry
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_file())
+            {
                 return Err(ServiceError::Config(format!(
-                    "bundled plugin entry `{entry_file}` was not found under {}",
+                    "bundled plugin entry `{}` was not found under {}",
+                    rel_entry.display(),
                     bundled_dir.display()
                 )));
             }
@@ -345,7 +357,7 @@ fn is_tui_editor(program: &str, rest: &[String]) -> bool {
     false
 }
 
-fn validate_relative_entry_file(entry_file: &str) -> Result<(), ServiceError> {
+fn validate_relative_entry_file(entry_file: &str) -> Result<PathBuf, ServiceError> {
     let trimmed = entry_file.trim();
     if trimmed.is_empty() {
         return Err(ServiceError::InvalidArgs(
@@ -358,21 +370,116 @@ fn validate_relative_entry_file(entry_file: &str) -> Result<(), ServiceError> {
             "bundled plugin entry_file must be relative: {entry_file}"
         )));
     }
+    let mut normalized = PathBuf::new();
+    let mut has_normal = false;
     for component in path.components() {
-        if matches!(
-            component,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(ServiceError::InvalidArgs(format!(
-                "bundled plugin entry_file contains unsafe path component: {entry_file}"
-            )));
+        match component {
+            Component::Normal(segment) => {
+                normalized.push(segment);
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "bundled plugin entry_file contains unsafe path component: {entry_file}"
+                )));
+            }
         }
+    }
+    if !has_normal {
+        return Err(ServiceError::InvalidArgs(format!(
+            "bundled plugin entry_file must name a file: {entry_file}"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn ensure_not_symlink_dir(dir: &Path) -> Result<(), ServiceError> {
+    match dir.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ServiceError::InvalidArgs(format!(
+            "bundled plugin user_dir must not be a symlink: {}",
+            dir.display()
+        ))),
+        Ok(meta) if !meta.file_type().is_dir() => Err(ServiceError::InvalidArgs(format!(
+            "bundled plugin user_dir is not a directory: {}",
+            dir.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ServiceError::Io(err)),
+    }
+}
+
+fn resolve_canonical_with_tail(path: &Path) -> Result<PathBuf, ServiceError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    let canonical_base = loop {
+        match fs::canonicalize(existing) {
+            Ok(base) => break base,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(file_name) = existing.file_name() else {
+                    return Err(ServiceError::Io(err));
+                };
+                tail.push(file_name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    return Err(ServiceError::Io(err));
+                };
+                existing = parent;
+            }
+            Err(err) => return Err(ServiceError::Io(err)),
+        }
+    };
+
+    let mut resolved = canonical_base;
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Ok(resolved)
+}
+
+fn ensure_user_dir_outside_bundled(
+    bundled_dir: &Path,
+    user_dir: &Path,
+) -> Result<(), ServiceError> {
+    let canonical_bundled = fs::canonicalize(bundled_dir)?;
+    let canonical_user = resolve_canonical_with_tail(user_dir)?;
+    if canonical_user == canonical_bundled || canonical_user.starts_with(&canonical_bundled) {
+        return Err(ServiceError::InvalidArgs(format!(
+            "bundled plugin user_dir ({}) must not equal or lie inside bundled_dir ({})",
+            user_dir.display(),
+            bundled_dir.display()
+        )));
     }
     Ok(())
 }
 
 fn copy_dir_non_destructive(src: &Path, dst: &Path) -> Result<(), ServiceError> {
-    fs::create_dir_all(dst)?;
+    match dst.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ServiceError::InvalidArgs(format!(
+                "refusing to copy into symlinked directory: {}",
+                dst.display()
+            )));
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(ServiceError::InvalidArgs(format!(
+                "refusing to copy into non-directory path: {}",
+                dst.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dst)?;
+        }
+        Err(err) => return Err(ServiceError::Io(err)),
+    }
+
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -382,8 +489,17 @@ fn copy_dir_non_destructive(src: &Path, dst: &Path) -> Result<(), ServiceError> 
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         if file_type.is_dir() {
-            copy_dir_non_destructive(&src_path, &dst_path)?;
-        } else if file_type.is_file() && !dst_path.exists() {
+            match dst_path.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                    continue;
+                }
+                Ok(_) => copy_dir_non_destructive(&src_path, &dst_path)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    copy_dir_non_destructive(&src_path, &dst_path)?;
+                }
+                Err(err) => return Err(ServiceError::Io(err)),
+            }
+        } else if file_type.is_file() && dst_path.symlink_metadata().is_err() {
             let bytes = fs::read(&src_path)?;
             write_file_atomic(&dst_path, &bytes)?;
         }
@@ -603,5 +719,128 @@ mod tests {
         assert_eq!(outcome.path, file_path);
         assert_eq!(outcome.editor.program, "true");
         assert!(!outcome.created_user_copy);
+    }
+
+    #[test]
+    fn bundled_plugin_validates_entry_file_and_rejects_overlapping_user_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundled = tmp.path().join("bundled/keybinds");
+        let user = tmp.path().join("user/keybinds");
+        fs::create_dir_all(&bundled).expect("mkdir bundled");
+        fs::write(bundled.join("keybinds.luau"), "-- bundled\n").expect("write bundled");
+
+        for invalid in [
+            "",
+            "   ",
+            ".",
+            "./",
+            "./.",
+            "/abs/path.luau",
+            "../escape.luau",
+        ] {
+            let target = EditorTarget::BundledPlugin {
+                bundled_dir: bundled.clone(),
+                user_dir: user.clone(),
+                entry_file: invalid.to_owned(),
+            };
+            assert!(
+                prepare_editor_target(&target).is_err(),
+                "entry_file `{invalid}` must be rejected"
+            );
+        }
+
+        // user_dir equal to bundled_dir must be rejected.
+        let same_dir = EditorTarget::BundledPlugin {
+            bundled_dir: bundled.clone(),
+            user_dir: bundled.clone(),
+            entry_file: "keybinds.luau".to_owned(),
+        };
+        assert!(prepare_editor_target(&same_dir).is_err());
+
+        // user_dir nested inside bundled_dir must be rejected.
+        let nested_dir = EditorTarget::BundledPlugin {
+            bundled_dir: bundled.clone(),
+            user_dir: bundled.join("nested/override"),
+            entry_file: "keybinds.luau".to_owned(),
+        };
+        assert!(prepare_editor_target(&nested_dir).is_err());
+
+        // Surrounding whitespace in entry_file is trimmed cleanly before joining.
+        let padded = EditorTarget::BundledPlugin {
+            bundled_dir: bundled,
+            user_dir: user.clone(),
+            entry_file: "  ./keybinds.luau  ".to_owned(),
+        };
+        let (resolved, created) = prepare_editor_target(&padded).expect("trimmed entry succeeds");
+        assert!(created);
+        assert_eq!(resolved, user.join("keybinds.luau"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_on_edit_skips_symlinks_and_preserves_broken_symlinks_and_existing_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside");
+        let bundled = tmp.path().join("bundled/plugin");
+        let user = tmp.path().join("user/plugin");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::create_dir_all(bundled.join("sub")).expect("mkdir bundled sub");
+        fs::create_dir_all(&user).expect("mkdir user");
+
+        fs::write(outside.join("secret.txt"), "do-not-touch").expect("write outside");
+        fs::write(bundled.join("init.luau"), "-- bundled init\n").expect("write init");
+        fs::write(bundled.join("keep.luau"), "-- bundled keep\n").expect("write keep");
+        fs::write(bundled.join("broken.luau"), "-- bundled broken\n").expect("write broken");
+        fs::write(bundled.join("sub/helper.luau"), "-- bundled helper\n").expect("write helper");
+
+        // Symlink inside bundled_dir must be skipped (never copied).
+        symlink(outside.join("secret.txt"), bundled.join("linked.txt")).expect("symlink in src");
+
+        // Existing user file and broken symlink in user_dir must be preserved untouched.
+        fs::write(user.join("keep.luau"), "-- user custom keep\n").expect("write user keep");
+        symlink(tmp.path().join("does-not-exist"), user.join("broken.luau"))
+            .expect("broken symlink in user_dir");
+
+        // Symlinked destination subdirectory pointing outside user_dir must NOT be written into.
+        symlink(&outside, user.join("sub")).expect("symlinked dst subdir");
+
+        let target = EditorTarget::BundledPlugin {
+            bundled_dir: bundled.clone(),
+            user_dir: user.clone(),
+            entry_file: "init.luau".to_owned(),
+        };
+        let (path, created) = prepare_editor_target(&target).expect("copy-on-edit");
+        assert!(created);
+        assert_eq!(path, user.join("init.luau"));
+
+        // Source symlink was skipped.
+        assert!(user.join("linked.txt").symlink_metadata().is_err());
+        // Existing user file was preserved.
+        assert_eq!(
+            fs::read_to_string(user.join("keep.luau")).expect("read keep"),
+            "-- user custom keep\n"
+        );
+        // Broken symlink in user_dir was NOT overwritten.
+        assert!(
+            user.join("broken.luau")
+                .symlink_metadata()
+                .expect("broken symlink still present")
+                .file_type()
+                .is_symlink()
+        );
+        // Symlinked destination subdir was NOT written through into `outside`.
+        assert!(!outside.join("helper.luau").exists());
+
+        // Symlinked root user_dir itself must be rejected.
+        let symlink_root = tmp.path().join("user_link");
+        symlink(&outside, &symlink_root).expect("symlink root user_dir");
+        let bad_root = EditorTarget::BundledPlugin {
+            bundled_dir: bundled,
+            user_dir: symlink_root,
+            entry_file: "init.luau".to_owned(),
+        };
+        assert!(prepare_editor_target(&bad_root).is_err());
     }
 }
