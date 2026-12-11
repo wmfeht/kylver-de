@@ -20,8 +20,11 @@ use kylver_protocol::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
         CompositorSnapshot, OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
-    wayland::server::kylver_shell_manager_v1::{
-        KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+    wayland::server::{
+        kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
+        kylver_shell_manager_v1::{
+            KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+        },
     },
 };
 use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine, hit_test_tab_segment, quantize_label_width};
@@ -140,6 +143,7 @@ use crate::{
         logical_output_size, transform_from_quarter_turns,
     },
     perf::PerfMonitor,
+    rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
     shell_protocol::{ShellProtocolState, panel_layer_rank},
     theme_watch::ThemeWatcher,
     xwayland::ManagedWindow,
@@ -251,6 +255,9 @@ pub struct KylverState {
     pub theme_store: ThemeStore,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
+    /// Unprivileged `kylver_rune_surface_v1` protocol server state for standalone GPU-free
+    /// `xdg_toplevel` apps rendering via `memfd` Rune rings.
+    pub rune_surfaces: RuneSurfaceState,
     /// Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` state.
     pub capture: CaptureManager,
     /// Live presented FPS and compositor process CPU% sampler.
@@ -484,10 +491,13 @@ impl KylverState {
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
             display_handle.create_global::<Self, KylverShellManagerV1, ()>(1, ());
+        let _rune_surface_manager_global =
+            display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
             display_handle.create_global::<Self, ZwlrScreencopyManagerV1, ()>(3, ());
         let popups = PopupManager::default();
         let shell = ShellProtocolState::new();
+        let rune_surfaces = RuneSurfaceState::new();
         let capture = CaptureManager::new();
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
@@ -582,6 +592,7 @@ impl KylverState {
             theme_watcher,
             theme_store,
             shell,
+            rune_surfaces,
             capture,
             perf: PerfMonitor::new(),
             monitor_store: MonitorConfigStore::load_default(),
@@ -1404,14 +1415,24 @@ impl KylverState {
         }
     }
 
-    /// Immediately acknowledges any pending `commit_frame`s with `frame_done` when no GPU
-    /// `MemfdPanelHost` is available (headless or fallback mode).
+    /// Immediately acknowledges any pending `commit_frame`s with `frame_done` for both
+    /// `kylver_shell_panel_v1` and `kylver_rune_surface_v1` when no GPU `MemfdPanelHost` is
+    /// available (headless or fallback mode).
     pub fn ack_headless_shell_frames(&mut self) {
         for panel in self.shell.panels_mut() {
             if let Some(meta) = panel.pending_commit.take() {
                 panel.last_frame_seq = Some(meta.frame_seq);
                 if panel.resource.is_alive() {
                     panel.resource.frame_done(meta.slot_idx, meta.frame_seq);
+                }
+            }
+        }
+        let _ = self.rune_surfaces.prune_dead_surfaces();
+        for record in self.rune_surfaces.surfaces_mut() {
+            if let Some(meta) = record.pending_commit.take() {
+                record.last_frame_seq = Some(meta.frame_seq);
+                if record.resource.is_alive() {
+                    record.resource.frame_done(meta.slot_idx, meta.frame_seq);
                 }
             }
         }
@@ -3924,9 +3945,16 @@ impl CompositorHandler for KylverState {
         // Resolve logical committed size honoring `xdg_surface::set_window_geometry` and
         // `wp_viewporter` destination size so Chromium delegated overlays (which may attach a 1x1
         // `wp_single_pixel_buffer_v1` stretched via `wp_viewport` to the root surface) do not
-        // report bogus 1x1 window sizes or trigger spurious resize crossfades.
+        // report bogus 1x1 window sizes or trigger spurious resize crossfades. For bufferless
+        // `kylver_rune_surface_v1` windows, fall back to the logical dimensions from
+        // `commit_frame`.
         let committed_size =
-            resolve_committed_surface_size(surface, self.track_renderer_buffers, fallback_size);
+            resolve_committed_surface_size(surface, self.track_renderer_buffers, fallback_size)
+                .or_else(|| {
+                    self.rune_surfaces
+                        .surface(&surface.id())
+                        .and_then(RuneSurfaceRecord::logical_size)
+                });
         if let Some(size) = committed_size
             && self
                 .core
@@ -3996,6 +4024,9 @@ impl XdgShellHandler for KylverState {
             self.windows.remove(&id);
             info!(?id, "xdg_toplevel destroyed");
             self.dispatch(Action::WindowRemoved { id });
+        }
+        if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
+            self.needs_redraw = true;
         }
     }
 

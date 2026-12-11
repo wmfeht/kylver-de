@@ -53,6 +53,7 @@ use crate::{
         RoundedTextureElement, build_rounded_surface_tree, compile_rounded_corner_shader,
     },
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
+    rune_surface::{MAX_RUNE_SURFACE_DIMENSION, RUNE_SURFACE_PANEL_ID_BIT},
     state::{KylverState, managed_window_metadata, window_geometry_offset},
     wallpaper::WallpaperRenderer,
     xwayland::ManagedWindow,
@@ -98,11 +99,15 @@ render_elements! {
     Solid = SolidColorRenderElement,
     /// Unclipped Wayland popups, X11 override-redirect menus/tooltips, and client cursors.
     Popup = WaylandSurfaceRenderElement<GlesRenderer>,
-    /// Fading previous 1:1 client texture shown briefly across resize reflow transitions.
+    /// Fading previous 1:1 client texture shown briefly across resize reflow transitions, or
+    /// non-rounded DMA-BUF `kylver_rune_surface_v1` window textures.
     Crossfade = CropRenderElement<RescaleRenderElement<TextureRenderElement<GlesTexture>>>,
+    /// Non-rounded `Offscreen` RGBA8 fallback `kylver_rune_surface_v1` window textures.
+    RuneMemory = CropRenderElement<RescaleRenderElement<MemoryRenderBufferRenderElement<GlesRenderer>>>,
     /// Live 1:1 Wayland client surface clipped cleanly to the animated window rect.
     Surface = CropRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
-    /// Live 1:1 Wayland client surface clipped with anti-aliased rounded corners via GLES2 shader.
+    /// Live 1:1 Wayland client surface (or `kylver_rune_surface_v1` texture) clipped with
+    /// anti-aliased rounded corners via GLES2 shader.
     Rounded = RoundedTextureElement,
 }
 
@@ -115,7 +120,7 @@ impl KylverRenderElement {
     /// still reading client DMA-BUFs.
     pub fn client_buffer(&self, renderer: &mut GlesRenderer) -> Option<SmithayBuffer> {
         match self {
-            Self::Rounded(elem) => Some(elem.wayland_buffer().clone()),
+            Self::Rounded(elem) => elem.wayland_buffer().cloned(),
             other => match other.underlying_storage(renderer) {
                 Some(UnderlyingStorage::Wayland(buf)) => Some(buf.clone()),
                 _ => None,
@@ -160,12 +165,16 @@ fn surface_has_subsurfaces(surface: &WlSurface) -> bool {
 enum ShellPanelBacking {
     Dmabuf {
         buffer: TextureRenderBuffer<GlesTexture>,
+        texture: GlesTexture,
         target_generation: u64,
+        commit: CommitCounter,
     },
     Memory {
         buffer: MemoryRenderBuffer,
+        texture: Option<GlesTexture>,
         width: u32,
         height: u32,
+        commit: CommitCounter,
     },
 }
 
@@ -378,7 +387,10 @@ impl SceneRenderState {
     }
 
     fn mark_shell_panel_dmabuf_damaged(&mut self, id: PanelId) -> bool {
-        if let Some(ShellPanelBacking::Dmabuf { buffer, .. }) = self.shell_panels.get_mut(&id) {
+        if let Some(ShellPanelBacking::Dmabuf { buffer, commit, .. }) =
+            self.shell_panels.get_mut(&id)
+        {
+            commit.increment();
             let mut ctx = buffer.render();
             let _ = ctx.draw(
                 |tex| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
@@ -400,11 +412,15 @@ impl SceneRenderState {
     ) {
         if let Some(ShellPanelBacking::Dmabuf {
             buffer,
+            texture: stored_tex,
             target_generation: cur_gen,
+            commit,
         }) = self.shell_panels.get_mut(&id)
         {
+            *stored_tex = texture.clone();
             buffer.update_from_texture(renderer, texture, 1, Transform::Normal, None);
             *cur_gen = target_generation;
+            commit.increment();
             let mut ctx = buffer.render();
             let _ = ctx.draw(
                 |tex| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
@@ -412,6 +428,7 @@ impl SceneRenderState {
                 },
             );
         } else {
+            let stored_tex = texture.clone();
             let mut buffer =
                 TextureRenderBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
             {
@@ -422,19 +439,32 @@ impl SceneRenderState {
                     },
                 );
             }
+            let mut commit = CommitCounter::default();
+            commit.increment();
             self.shell_panels.insert(
                 id,
                 ShellPanelBacking::Dmabuf {
                     buffer,
+                    texture: stored_tex,
                     target_generation,
+                    commit,
                 },
             );
         }
     }
 
-    fn set_shell_panel_pixels(&mut self, id: PanelId, width: u32, height: u32, rgba: &[u8]) {
-        let w = i32::try_from(width.max(1)).unwrap_or(1);
-        let h = i32::try_from(height.max(1)).unwrap_or(1);
+    fn set_shell_panel_pixels(
+        &mut self,
+        id: PanelId,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        renderer: Option<&mut GlesRenderer>,
+    ) {
+        let clamped_w = width.max(1);
+        let clamped_h = height.max(1);
+        let w = i32::try_from(clamped_w).unwrap_or(1);
+        let h = i32::try_from(clamped_h).unwrap_or(1);
         let needs_new = !matches!(
             self.shell_panels.get(&id),
             Some(ShellPanelBacking::Memory { .. })
@@ -446,22 +476,46 @@ impl SceneRenderState {
                 id,
                 ShellPanelBacking::Memory {
                     buffer,
-                    width: width.max(1),
-                    height: height.max(1),
+                    texture: None,
+                    width: clamped_w,
+                    height: clamped_h,
+                    commit: CommitCounter::default(),
                 },
             );
         }
+        let uploaded_tex = if (id.0 & RUNE_SURFACE_PANEL_ID_BIT) != 0
+            && let Some(renderer) = renderer
+            && let Some(expected_len) = (clamped_w as usize)
+                .checked_mul(clamped_h as usize)
+                .and_then(|px| px.checked_mul(4))
+            && rgba.len() >= expected_len
+        {
+            renderer
+                .import_memory(
+                    &rgba[..expected_len],
+                    Fourcc::Abgr8888,
+                    (w, h).into(),
+                    false,
+                )
+                .ok()
+        } else {
+            None
+        };
         if let Some(ShellPanelBacking::Memory {
             buffer,
+            texture,
             width: cur_w,
             height: cur_h,
+            commit,
         }) = self.shell_panels.get_mut(&id)
         {
+            *texture = uploaded_tex;
+            commit.increment();
             let mut ctx = buffer.render();
-            if *cur_w != width.max(1) || *cur_h != height.max(1) {
+            if *cur_w != clamped_w || *cur_h != clamped_h {
                 ctx.resize((w, h));
-                *cur_w = width.max(1);
-                *cur_h = height.max(1);
+                *cur_w = clamped_w;
+                *cur_h = clamped_h;
             }
             let _ = ctx.draw(
                 |dst| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
@@ -649,25 +703,42 @@ fn pad_canvas_color() -> Color32F {
     Color32F::new(c.r, c.g, c.b, c.a)
 }
 
-/// Synchronizes pending out-of-process `kylver-shell` panel registrations, ring attachments,
-/// resizes, and `commit_frame`s into [`MemfdPanelHost`], caches imported DMA-BUF textures in
-/// `GlesRenderer` across frames (re-importing only when `target_generation` changes on allocation,
-/// resize, or GPU reset), and queues `kylver_shell_panel_v1.frame_done` acknowledgements for the
-/// backend to flush at frame presentation (VBlank on DRM / submit on nested).
+/// Synchronizes pending out-of-process `kylver-shell` panel and `kylver_rune_surface_v1`
+/// registrations, ring attachments, resizes, and `commit_frame`s into [`MemfdPanelHost`], caches
+/// imported DMA-BUF textures in `GlesRenderer` across frames (re-importing only when
+/// `target_generation` changes on allocation, resize, or GPU reset), and queues `frame_done`
+/// acknowledgements for the backend to flush at frame presentation (VBlank on DRM / submit on
+/// nested).
 ///
-/// Hidden panels with no pending commit are deferred lazily so unused full-screen overlays do not
-/// allocate Vulkan render targets or Rune renderers until first shown.
+/// Hidden shell panels (and un-sized Rune surfaces) with no pending commit are deferred lazily so
+/// unused surfaces do not allocate Vulkan render targets or Rune renderers until needed.
 ///
-/// Returns `true` if any panel texture was updated or removed.
+/// Returns `true` if any panel or Rune surface texture was updated or removed.
 pub fn sync_memfd_panels(
     state: &mut KylverState,
     panel_host: &mut MemfdPanelHost,
     scene: &mut SceneRenderState,
     renderer: &mut GlesRenderer,
 ) -> bool {
+    sync_memfd_panels_with_renderer(state, panel_host, scene, Some(renderer))
+}
+
+fn sync_memfd_panels_with_renderer(
+    state: &mut KylverState,
+    panel_host: &mut MemfdPanelHost,
+    scene: &mut SceneRenderState,
+    mut renderer: Option<&mut GlesRenderer>,
+) -> bool {
     let mut updated = false;
 
-    for removed_id in state.shell.take_removed_panel_ids() {
+    let _ = state.rune_surfaces.prune_dead_surfaces();
+
+    for removed_id in state
+        .shell
+        .take_removed_panel_ids()
+        .into_iter()
+        .chain(state.rune_surfaces.take_removed_panel_ids())
+    {
         let _ = panel_host.unregister_panel(removed_id);
         scene.remove_shell_panel(removed_id);
         updated = true;
@@ -678,6 +749,7 @@ pub fn sync_memfd_panels(
             Ok(()) => {
                 scene.clear_shell_panels();
                 state.shell.send_gpu_reset();
+                state.rune_surfaces.send_gpu_reset();
                 updated = true;
             }
             Err(err) => {
@@ -691,7 +763,9 @@ pub fn sync_memfd_panels(
     let mut trigger_gpu_reset = false;
     let mut dmabuf_fallback_retry: Option<(PanelId, kylver_protocol::shm_ring::FrameCommitMeta)> =
         None;
-    let mut deferred_frame_dones: Vec<(PanelId, u32, u32)> = Vec::new();
+    let mut deferred_shell_frame_dones: Vec<(PanelId, u32, u32)> = Vec::new();
+    let mut deferred_rune_frame_dones: Vec<(PanelId, u32, u32)> = Vec::new();
+
     for panel in state.shell.panels_mut() {
         // Defer GPU allocation and resize churn for hidden panels until they become visible or
         // actually submit a frame.
@@ -756,7 +830,7 @@ pub fn sync_memfd_panels(
                                         if scene.mark_shell_panel_dmabuf_damaged(panel.id) {
                                             updated = true;
                                         }
-                                    } else {
+                                    } else if let Some(renderer) = renderer.as_deref_mut() {
                                         match import_exported_dmabuf_texture(renderer, exported) {
                                             Ok(tex) => {
                                                 scene.update_shell_panel_dmabuf(
@@ -780,7 +854,13 @@ pub fn sync_memfd_panels(
                                     height: ph,
                                     rgba,
                                 } => {
-                                    scene.set_shell_panel_pixels(panel.id, *pw, *ph, rgba);
+                                    scene.set_shell_panel_pixels(
+                                        panel.id,
+                                        *pw,
+                                        *ph,
+                                        rgba,
+                                        renderer.as_deref_mut(),
+                                    );
                                     updated = true;
                                 }
                             }
@@ -792,7 +872,11 @@ pub fn sync_memfd_panels(
                     }
                     panel.last_frame_seq = Some(commit.frame_seq);
                     if panel.visible {
-                        deferred_frame_dones.push((panel.id, commit.slot_idx, commit.frame_seq));
+                        deferred_shell_frame_dones.push((
+                            panel.id,
+                            commit.slot_idx,
+                            commit.frame_seq,
+                        ));
                     } else if panel.resource.is_alive() {
                         panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                     }
@@ -818,8 +902,165 @@ pub fn sync_memfd_panels(
         }
     }
 
-    for (panel_id, slot_idx, frame_seq) in deferred_frame_dones {
+    if dmabuf_fallback_retry.is_none() {
+        for record in state.rune_surfaces.surfaces_mut() {
+            if record.pending_commit.is_none()
+                && (record.logical_width == 0 || record.logical_height == 0)
+                && panel_host.panel(record.id).is_none()
+            {
+                continue;
+            }
+
+            let width = record.logical_width.clamp(1, MAX_RUNE_SURFACE_DIMENSION);
+            let height = record.logical_height.clamp(1, MAX_RUNE_SURFACE_DIMENSION);
+
+            if panel_host.panel(record.id).is_none() {
+                if let Err(err) =
+                    panel_host.register_panel(record.id, &record.panel_key, width, height)
+                {
+                    if matches!(err, GpuError::DeviceLost) {
+                        trigger_gpu_reset = true;
+                    }
+                    warn!(
+                        panel = %record.id,
+                        key = %record.panel_key,
+                        error = %err,
+                        "failed to register kylver_rune_surface_v1 on MemfdPanelHost"
+                    );
+                    if let Some(commit) = record.pending_commit.take()
+                        && record.resource.is_alive()
+                    {
+                        record
+                            .resource
+                            .frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                    continue;
+                }
+            } else if panel_host
+                .panel(record.id)
+                .is_some_and(|existing| existing.width() != width || existing.height() != height)
+                && let Err(err) = panel_host.resize(record.id, width, height)
+            {
+                if matches!(err, GpuError::DeviceLost) {
+                    trigger_gpu_reset = true;
+                }
+                warn!(
+                    panel = %record.id,
+                    width,
+                    height,
+                    error = %err,
+                    "failed to resize kylver_rune_surface_v1"
+                );
+            }
+
+            if let Some(ring) = record.pending_ring.take()
+                && let Err(err) = panel_host.attach_ring(record.id, ring)
+            {
+                warn!(
+                    panel = %record.id,
+                    error = %err,
+                    "failed to attach memfd ring for kylver_rune_surface_v1 on MemfdPanelHost"
+                );
+            }
+
+            if let Some(commit) = record.pending_commit.take() {
+                match panel_host.ingest_commit(record.id, &commit) {
+                    Ok(rendered) => {
+                        let mut dmabuf_import_failed = false;
+                        if let Some(surface) = panel_host.panel(record.id) {
+                            let target_gen = surface.target_generation();
+                            if (rendered || !scene.has_shell_panel_backing(record.id))
+                                && let Some(output) = surface.output()
+                            {
+                                match output {
+                                    PanelRenderOutput::Dmabuf(exported) => {
+                                        if scene.has_shell_panel_dmabuf_generation(
+                                            record.id, target_gen,
+                                        ) {
+                                            if scene.mark_shell_panel_dmabuf_damaged(record.id) {
+                                                updated = true;
+                                            }
+                                        } else if let Some(renderer) = renderer.as_deref_mut() {
+                                            match import_exported_dmabuf_texture(renderer, exported)
+                                            {
+                                                Ok(tex) => {
+                                                    scene.update_shell_panel_dmabuf(
+                                                        record.id, target_gen, renderer, tex,
+                                                    );
+                                                    updated = true;
+                                                }
+                                                Err(err) => {
+                                                    warn!(
+                                                        panel = %record.id,
+                                                        error = %err,
+                                                        "failed to import kylver_rune_surface_v1 DMA-BUF into GlesRenderer; falling back to Offscreen RGBA8"
+                                                    );
+                                                    dmabuf_import_failed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    PanelRenderOutput::Pixels {
+                                        width: pw,
+                                        height: ph,
+                                        rgba,
+                                    } => {
+                                        scene.set_shell_panel_pixels(
+                                            record.id,
+                                            *pw,
+                                            *ph,
+                                            rgba,
+                                            renderer.as_deref_mut(),
+                                        );
+                                        updated = true;
+                                    }
+                                }
+                            }
+                        }
+                        if dmabuf_import_failed && panel_host.prefers_dmabuf() {
+                            dmabuf_fallback_retry = Some((record.id, commit));
+                            break;
+                        }
+                        record.last_frame_seq = Some(commit.frame_seq);
+                        deferred_rune_frame_dones.push((
+                            record.id,
+                            commit.slot_idx,
+                            commit.frame_seq,
+                        ));
+                    }
+                    Err(GpuError::DeviceLost) => {
+                        trigger_gpu_reset = true;
+                        if record.resource.is_alive() {
+                            record
+                                .resource
+                                .frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            panel = %record.id,
+                            frame_seq = commit.frame_seq,
+                            error = %err,
+                            "failed to ingest kylver_rune_surface_v1 commit"
+                        );
+                        if record.resource.is_alive() {
+                            record
+                                .resource
+                                .frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (panel_id, slot_idx, frame_seq) in deferred_shell_frame_dones {
         state.shell.queue_frame_done(panel_id, slot_idx, frame_seq);
+    }
+    for (panel_id, slot_idx, frame_seq) in deferred_rune_frame_dones {
+        state
+            .rune_surfaces
+            .queue_frame_done(panel_id, slot_idx, frame_seq);
     }
 
     if let Some((retry_id, retry_commit)) = dmabuf_fallback_retry {
@@ -831,10 +1072,11 @@ pub fn sync_memfd_panels(
                     rgba,
                 }) = panel_host.panel(retry_id).and_then(|p| p.output())
             {
-                scene.set_shell_panel_pixels(retry_id, *pw, *ph, rgba);
+                scene.set_shell_panel_pixels(retry_id, *pw, *ph, rgba, renderer);
                 updated = true;
             }
             state.shell.send_gpu_reset();
+            state.rune_surfaces.send_gpu_reset();
         }
         if let Some(panel) = state.shell.panel_mut(retry_id) {
             panel.last_frame_seq = Some(retry_commit.frame_seq);
@@ -843,14 +1085,22 @@ pub fn sync_memfd_panels(
                     .resource
                     .frame_done(retry_commit.slot_idx, retry_commit.frame_seq);
             }
+        } else if let Some(record) = state.rune_surfaces.by_panel_id_mut(retry_id) {
+            record.last_frame_seq = Some(retry_commit.frame_seq);
+            if record.resource.is_alive() {
+                record
+                    .resource
+                    .frame_done(retry_commit.slot_idx, retry_commit.frame_seq);
+            }
         }
-        // Acknowledge any remaining queued commits on other panels after switching hosts.
+        // Acknowledge any remaining queued commits on other panels/surfaces after switching hosts.
         state.ack_headless_shell_frames();
     } else if trigger_gpu_reset {
         match panel_host.handle_gpu_reset() {
             Ok(()) => {
                 scene.clear_shell_panels();
                 state.shell.send_gpu_reset();
+                state.rune_surfaces.send_gpu_reset();
                 updated = true;
             }
             Err(err) => {
@@ -907,6 +1157,39 @@ fn switch_panel_host_to_offscreen(
                 panel = %panel.id,
                 error = %err,
                 "failed to re-attach memfd ring on Offscreen MemfdPanelHost"
+            );
+        }
+    }
+
+    for record in state.rune_surfaces.surfaces_mut() {
+        if record.pending_commit.is_none()
+            && (record.logical_width == 0 || record.logical_height == 0)
+            && panel_host.panel(record.id).is_none()
+        {
+            continue;
+        }
+        let width = record.logical_width.max(1);
+        let height = record.logical_height.max(1);
+        if let Err(err) = offscreen_host.register_panel(record.id, &record.panel_key, width, height)
+        {
+            warn!(
+                panel = %record.id,
+                error = %err,
+                "failed to re-register kylver_rune_surface_v1 on Offscreen MemfdPanelHost"
+            );
+            continue;
+        }
+        let ring = record
+            .pending_ring
+            .take()
+            .or_else(|| record.reopen_ring_reader());
+        if let Some(ring) = ring
+            && let Err(err) = offscreen_host.attach_ring(record.id, ring)
+        {
+            warn!(
+                panel = %record.id,
+                error = %err,
+                "failed to re-attach memfd ring for kylver_rune_surface_v1 on Offscreen MemfdPanelHost"
             );
         }
     }
@@ -1724,11 +2007,15 @@ fn update_backing_dmabuf<K: Eq + std::hash::Hash>(
 ) {
     if let Some(ShellPanelBacking::Dmabuf {
         buffer,
+        texture: stored_tex,
         target_generation: cur_gen,
+        commit,
     }) = map.get_mut(&key)
     {
+        *stored_tex = texture.clone();
         buffer.update_from_texture(renderer, texture, 1, Transform::Normal, None);
         *cur_gen = target_generation;
+        commit.increment();
         let mut ctx = buffer.render();
         let _ = ctx.draw(
             |tex| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
@@ -1736,6 +2023,7 @@ fn update_backing_dmabuf<K: Eq + std::hash::Hash>(
             },
         );
     } else {
+        let stored_tex = texture.clone();
         let mut buffer =
             TextureRenderBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
         {
@@ -1746,11 +2034,15 @@ fn update_backing_dmabuf<K: Eq + std::hash::Hash>(
                 },
             );
         }
+        let mut commit = CommitCounter::default();
+        commit.increment();
         map.insert(
             key,
             ShellPanelBacking::Dmabuf {
                 buffer,
+                texture: stored_tex,
                 target_generation,
+                commit,
             },
         );
     }
@@ -1772,8 +2064,10 @@ fn update_backing_pixels<K: Copy + Eq + std::hash::Hash>(
             key,
             ShellPanelBacking::Memory {
                 buffer,
+                texture: None,
                 width: width.max(1),
                 height: height.max(1),
+                commit: CommitCounter::default(),
             },
         );
     }
@@ -1781,8 +2075,11 @@ fn update_backing_pixels<K: Copy + Eq + std::hash::Hash>(
         buffer,
         width: cur_w,
         height: cur_h,
+        commit,
+        ..
     }) = map.get_mut(&key)
     {
+        commit.increment();
         let mut ctx = buffer.render();
         if *cur_w != width.max(1) || *cur_h != height.max(1) {
             ctx.resize((w, h));
@@ -2132,6 +2429,123 @@ fn push_shell_panel_elements_for_layer(
                     anyhow::anyhow!("failed to prepare shell panel render element: {err}")
                 })?;
                 elements.push(KylverRenderElement::Memory(elem));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors rounded and cropped surface submission parameters in step 5b"
+)]
+fn push_rune_surface_elements(
+    elements: &mut Vec<KylverRenderElement>,
+    renderer: &mut GlesRenderer,
+    wl_surface: &WlSurface,
+    backing: &ShellPanelBacking,
+    origin: (i32, i32),
+    pose_scale: f64,
+    surface_scale: Scale<f64>,
+    alpha: f32,
+    clip_rect: Rectangle<i32, Physical>,
+    client_radii: [f32; 4],
+    continuous_corners: bool,
+    rounded_prog: Option<&GlesTexProgram>,
+) -> anyhow::Result<()> {
+    let rounded_source = match backing {
+        ShellPanelBacking::Dmabuf {
+            texture, commit, ..
+        } => Some((texture, *commit)),
+        ShellPanelBacking::Memory {
+            texture: Some(texture),
+            commit,
+            ..
+        } => Some((texture, *commit)),
+        ShellPanelBacking::Memory { texture: None, .. } => None,
+    };
+
+    if let (Some(prog), Some((texture, commit))) = (rounded_prog, rounded_source) {
+        let tex_size = texture.size();
+        let dst_w = (f64::from(tex_size.w) * pose_scale).round() as i32;
+        let dst_h = (f64::from(tex_size.h) * pose_scale).round() as i32;
+        if dst_w <= 0 || dst_h <= 0 {
+            return Ok(());
+        }
+        let full_dst = Rectangle::<i32, Physical>::new(origin.into(), (dst_w, dst_h).into());
+        let Some(cropped_dst) = full_dst.intersection(clip_rect) else {
+            return Ok(());
+        };
+        if cropped_dst.size.w <= 0 || cropped_dst.size.h <= 0 {
+            return Ok(());
+        }
+        let frac_x = f64::from(cropped_dst.loc.x - full_dst.loc.x) / f64::from(full_dst.size.w);
+        let frac_y = f64::from(cropped_dst.loc.y - full_dst.loc.y) / f64::from(full_dst.size.h);
+        let frac_w = f64::from(cropped_dst.size.w) / f64::from(full_dst.size.w);
+        let frac_h = f64::from(cropped_dst.size.h) / f64::from(full_dst.size.h);
+        let buf_src = Rectangle::<f64, BufferCoord>::new(
+            (
+                f64::from(tex_size.w) * frac_x,
+                f64::from(tex_size.h) * frac_y,
+            )
+                .into(),
+            (
+                f64::from(tex_size.w) * frac_w,
+                f64::from(tex_size.h) * frac_h,
+            )
+                .into(),
+        );
+        elements.push(KylverRenderElement::Rounded(RoundedTextureElement::new(
+            Id::from_wayland_resource(wl_surface),
+            commit,
+            None,
+            texture.clone(),
+            [1.0, 1.0, 1.0, 1.0],
+            buf_src,
+            cropped_dst,
+            Transform::Normal,
+            alpha,
+            Kind::Unspecified,
+            clip_rect,
+            client_radii,
+            continuous_corners,
+            prog.clone(),
+        )));
+        return Ok(());
+    }
+
+    let pos = (f64::from(origin.0), f64::from(origin.1));
+    match backing {
+        ShellPanelBacking::Dmabuf { buffer, .. } => {
+            let elem = TextureRenderElement::from_texture_render_buffer(
+                pos,
+                buffer,
+                Some(alpha),
+                None,
+                None,
+                Kind::Unspecified,
+            );
+            let scaled = RescaleRenderElement::from_element(elem, origin.into(), surface_scale);
+            if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
+                elements.push(KylverRenderElement::Crossfade(cropped));
+            }
+        }
+        ShellPanelBacking::Memory { buffer, .. } => {
+            let elem = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                pos,
+                buffer,
+                Some(alpha),
+                None,
+                None,
+                Kind::Unspecified,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!("failed to prepare kylver_rune_surface_v1 render element: {err}")
+            })?;
+            let scaled = RescaleRenderElement::from_element(elem, origin.into(), surface_scale);
+            if let Some(cropped) = CropRenderElement::from_element(scaled, 1.0, clip_rect) {
+                elements.push(KylverRenderElement::RuneMemory(cropped));
             }
         }
     }
@@ -2694,88 +3108,112 @@ pub fn build_scene_elements_with_options(
                 surf_x = x - (f64::from(geo_offset.x) * pose_scale).round() as i32;
                 surf_y = y - (f64::from(geo_offset.y) * pose_scale).round() as i32;
 
-                let rounded_elems = rounded_prog.as_ref().and_then(|prog| {
-                    build_rounded_surface_tree(
-                        renderer,
-                        &wl_surface,
-                        (surf_x, surf_y).into(),
-                        pose_scale,
-                        pose.opacity,
-                        clip_rect,
-                        client_radii,
-                        continuous_corners,
-                        solid_white_tex.as_ref(),
-                        prog,
-                    )
-                });
-
-                if let Some(rounded) = rounded_elems {
-                    for elem in rounded {
-                        live_surfaces.push(KylverRenderElement::Rounded(elem));
+                if let ManagedWindow::Wayland(_) = window
+                    && let Some(rune_surf) = state.rune_surfaces.surface(&wl_surface.id())
+                {
+                    let surf_alpha = (pose.opacity
+                        * (f32::from(rune_surf.last_glass.opacity_u8) / 255.0))
+                        .clamp(0.0, 1.0);
+                    if let Some(backing) = scene.shell_panels.get(&rune_surf.id) {
+                        push_rune_surface_elements(
+                            &mut live_surfaces,
+                            renderer,
+                            &wl_surface,
+                            backing,
+                            (surf_x, surf_y),
+                            pose_scale,
+                            surface_scale,
+                            surf_alpha,
+                            clip_rect,
+                            client_radii,
+                            continuous_corners,
+                            rounded_prog.as_ref(),
+                        )?;
                     }
                 } else {
-                    let raw_surfaces = render_elements_from_surface_tree::<
-                        _,
-                        WaylandSurfaceRenderElement<GlesRenderer>,
-                    >(
-                        renderer,
-                        &wl_surface,
-                        (surf_x, surf_y),
-                        1.0,
-                        pose.opacity,
-                        Kind::Unspecified,
-                    );
-                    for elem in raw_surfaces {
-                        let scaled = RescaleRenderElement::from_element(
-                            elem,
+                    let rounded_elems = rounded_prog.as_ref().and_then(|prog| {
+                        build_rounded_surface_tree(
+                            renderer,
+                            &wl_surface,
                             (surf_x, surf_y).into(),
-                            surface_scale,
+                            pose_scale,
+                            pose.opacity,
+                            clip_rect,
+                            client_radii,
+                            continuous_corners,
+                            solid_white_tex.as_ref(),
+                            prog,
+                        )
+                    });
+
+                    if let Some(rounded) = rounded_elems {
+                        for elem in rounded {
+                            live_surfaces.push(KylverRenderElement::Rounded(elem));
+                        }
+                    } else {
+                        let raw_surfaces = render_elements_from_surface_tree::<
+                            _,
+                            WaylandSurfaceRenderElement<GlesRenderer>,
+                        >(
+                            renderer,
+                            &wl_surface,
+                            (surf_x, surf_y),
+                            1.0,
+                            pose.opacity,
+                            Kind::Unspecified,
                         );
-                        if let Some(cropped) =
-                            CropRenderElement::from_element(scaled, 1.0, clip_rect)
-                        {
-                            live_surfaces.push(KylverRenderElement::Surface(cropped));
+                        for elem in raw_surfaces {
+                            let scaled = RescaleRenderElement::from_element(
+                                elem,
+                                (surf_x, surf_y).into(),
+                                surface_scale,
+                            );
+                            if let Some(cropped) =
+                                CropRenderElement::from_element(scaled, 1.0, clip_rect)
+                            {
+                                live_surfaces.push(KylverRenderElement::Surface(cropped));
+                            }
                         }
                     }
-                }
 
-                // Capture zero-copy Arc<GlesTexture> + Wayland `Buffer` snapshot only for single-surface
-                // windows when the client committed a new buffer or size. Multi-subsurface trees (such
-                // as Chromium with delegated overlays) cannot be represented by the root texture alone,
-                // and retaining the `Buffer` guarantees resize crossfades never sample a released DMA-BUF.
-                if surface_has_subsurfaces(&wl_surface) {
-                    scene.clear_snapshot(win_id);
-                } else {
-                    let ctx_id = renderer.context_id();
-                    let current_commit =
-                        with_renderer_surface_state(&wl_surface, |rs| rs.current_commit());
-                    if let Some(commit) = current_commit
-                        && !scene.snapshot_matches_commit(win_id, commit, committed_size)
-                    {
-                        let current_tex = with_renderer_surface_state(&wl_surface, |rs| {
-                            let tex = rs.texture::<GlesTexture>(ctx_id)?.clone();
-                            let wl_buf = rs.buffer()?.clone();
-                            Some((tex, wl_buf, rs.buffer_scale().max(1), rs.buffer_transform()))
-                        })
-                        .flatten();
-                        if let Some((tex, wl_buf, buf_scale, buf_transform)) = current_tex {
-                            let tex_buf = TextureBuffer::from_texture(
-                                renderer,
-                                tex,
-                                buf_scale,
-                                buf_transform,
-                                None,
-                            );
-                            scene.update_snapshot(
-                                win_id,
-                                commit,
-                                committed_size,
-                                tex_buf,
-                                wl_buf,
-                                now,
-                            );
-                        } else {
-                            scene.clear_snapshot(win_id);
+                    // Capture zero-copy Arc<GlesTexture> + Wayland `Buffer` snapshot only for single-surface
+                    // windows when the client committed a new buffer or size. Multi-subsurface trees (such
+                    // as Chromium with delegated overlays) cannot be represented by the root texture alone,
+                    // and retaining the `Buffer` guarantees resize crossfades never sample a released DMA-BUF.
+                    if surface_has_subsurfaces(&wl_surface) {
+                        scene.clear_snapshot(win_id);
+                    } else {
+                        let ctx_id = renderer.context_id();
+                        let current_commit =
+                            with_renderer_surface_state(&wl_surface, |rs| rs.current_commit());
+                        if let Some(commit) = current_commit
+                            && !scene.snapshot_matches_commit(win_id, commit, committed_size)
+                        {
+                            let current_tex = with_renderer_surface_state(&wl_surface, |rs| {
+                                let tex = rs.texture::<GlesTexture>(ctx_id)?.clone();
+                                let wl_buf = rs.buffer()?.clone();
+                                Some((tex, wl_buf, rs.buffer_scale().max(1), rs.buffer_transform()))
+                            })
+                            .flatten();
+                            if let Some((tex, wl_buf, buf_scale, buf_transform)) = current_tex {
+                                let tex_buf = TextureBuffer::from_texture(
+                                    renderer,
+                                    tex,
+                                    buf_scale,
+                                    buf_transform,
+                                    None,
+                                );
+                                scene.update_snapshot(
+                                    win_id,
+                                    commit,
+                                    committed_size,
+                                    tex_buf,
+                                    wl_buf,
+                                    now,
+                                );
+                            } else {
+                                scene.clear_snapshot(win_id);
+                            }
                         }
                     }
                 }
@@ -3025,6 +3463,13 @@ mod tests {
     use kylver_gpu::{
         DecorationRenderHost, DecorationSurfaceId, MemfdPanelHost, VulkanHostContext,
     };
+    use kylver_protocol::{
+        shm_ring::{INSTANCE_BYTE_SIZE, RingLayout, ShmRingWriter},
+        wayland::client::{
+            kylver_rune_surface_manager_v1::{self, KylverRuneSurfaceManagerV1},
+            kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
+        },
+    };
     use kylver_tokens::ThemeStore;
     use smithay::reexports::wayland_server::Display;
     use wayland_client::{
@@ -3033,13 +3478,18 @@ mod tests {
     };
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-    use super::{SceneRenderState, sync_window_decorations_with_renderer};
+    use super::{
+        SceneRenderState, sync_memfd_panels_with_renderer, sync_window_decorations_with_renderer,
+    };
     use crate::state::{ClientState, KylverState};
 
     #[derive(Default)]
     struct TestWaylandClient {
         compositor: Option<wl_compositor::WlCompositor>,
         wm_base: Option<xdg_wm_base::XdgWmBase>,
+        rune_manager: Option<KylverRuneSurfaceManagerV1>,
+        frame_dones: Vec<(u32, u32)>,
+        gpu_resets: usize,
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for TestWaylandClient {
@@ -3063,6 +3513,9 @@ mod tests {
                     }
                     "xdg_wm_base" => {
                         state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "kylver_rune_surface_manager_v1" => {
+                        state.rune_manager = Some(registry.bind(name, 1, qh, ()));
                     }
                     _ => {}
                 }
@@ -3128,6 +3581,38 @@ mod tests {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
+        }
+    }
+    impl Dispatch<KylverRuneSurfaceManagerV1, ()> for TestWaylandClient {
+        fn event(
+            state: &mut Self,
+            _: &KylverRuneSurfaceManagerV1,
+            event: kylver_rune_surface_manager_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let kylver_rune_surface_manager_v1::Event::GpuReset = event {
+                state.gpu_resets += 1;
+            }
+        }
+    }
+    impl Dispatch<KylverRuneSurfaceV1, ()> for TestWaylandClient {
+        fn event(
+            state: &mut Self,
+            _: &KylverRuneSurfaceV1,
+            event: kylver_rune_surface_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let kylver_rune_surface_v1::Event::FrameDone {
+                slot_idx,
+                frame_seq,
+            } = event
+            {
+                state.frame_dones.push((slot_idx, frame_seq));
+            }
         }
     }
 
@@ -3534,5 +4019,130 @@ mod tests {
         s1.destroy();
         pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert!(!state.windows.contains_key(&w1));
+    }
+
+    #[test]
+    fn sync_memfd_panels_renders_rune_surface_backing_and_cleans_up() {
+        let ctx = VulkanHostContext::new()
+            .or_else(|_| VulkanHostContext::new_headless_fallback())
+            .expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_offscreen(ctx);
+        let mut scene = SceneRenderState::new();
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-rune-surface-sync-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<TestWaylandClient>();
+        let qh = queue.handle();
+        let mut client = TestWaylandClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let rune_mgr = client
+            .rune_manager
+            .clone()
+            .expect("kylver_rune_surface_manager_v1");
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
+        surface.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let layout = RingLayout::new(16, 64, 32).expect("valid layout");
+        let writer = ShmRingWriter::create("sync-test-ring", layout).expect("create ring");
+        rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
+
+        let instances = vec![0_u8; INSTANCE_BYTE_SIZE];
+        let count = writer
+            .write_slot_instances(0, &instances)
+            .expect("write slot 0");
+        assert_eq!(count, 1);
+        rune_surface.commit_frame(0, 1, 1, 0, 0, 64, 32, 320, 200, 0, 255, 1);
+        surface.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(state.rune_surfaces.has_pending_commits());
+        assert!(state.rune_surfaces.any_wants_next_frame());
+        assert!(
+            client.frame_dones.is_empty(),
+            "GPU-backed mode must defer frame_done until sync + flush"
+        );
+
+        let panel_id = state
+            .rune_surfaces
+            .surfaces()
+            .next()
+            .expect("rune surface record")
+            .id;
+
+        let updated =
+            sync_memfd_panels_with_renderer(&mut state, &mut panel_host, &mut scene, None);
+        assert!(updated, "sync_memfd_panels must ingest rune surface commit");
+        assert!(
+            !state.rune_surfaces.has_pending_commits(),
+            "pending commit must be consumed"
+        );
+        assert!(
+            scene.has_shell_panel_backing(panel_id),
+            "scene must hold rendered backing for rune surface"
+        );
+        let host_surf = panel_host
+            .panel(panel_id)
+            .expect("registered on MemfdPanelHost");
+        assert_eq!(host_surf.width(), 320);
+        assert_eq!(host_surf.height(), 200);
+        assert!(state.rune_surfaces.has_pending_frame_dones());
+
+        state.rune_surfaces.flush_frame_dones();
+        state.rune_surfaces.send_gpu_reset();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.frame_dones, vec![(0, 1)]);
+        assert_eq!(client.gpu_resets, 1);
+
+        // Destroying wl_surface BEFORE kylver_rune_surface_v1 immediately clears
+        // `any_wants_next_frame()` and prunes both MemfdPanelHost and SceneRenderState backings.
+        toplevel.destroy();
+        xdg_surface.destroy();
+        surface.destroy();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            !state.rune_surfaces.any_wants_next_frame(),
+            "dead wl_surface must not keep any_wants_next_frame active"
+        );
+
+        let pruned = sync_memfd_panels_with_renderer(&mut state, &mut panel_host, &mut scene, None);
+        assert!(
+            pruned,
+            "sync_memfd_panels must prune rune surface whose wl_surface died"
+        );
+        assert!(panel_host.panel(panel_id).is_none());
+        assert!(!scene.has_shell_panel_backing(panel_id));
+
+        // Destroying the orphaned kylver_rune_surface_v1 afterwards is a clean no-op.
+        rune_surface.destroy();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.rune_surfaces.is_empty());
     }
 }

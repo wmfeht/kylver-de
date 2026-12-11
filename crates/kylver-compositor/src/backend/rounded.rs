@@ -144,7 +144,7 @@ pub fn compile_rounded_corner_shader(
 pub struct RoundedTextureElement {
     id: Id,
     commit: CommitCounter,
-    buffer: SmithayBuffer,
+    buffer: Option<SmithayBuffer>,
     texture: GlesTexture,
     tint: [f32; 4],
     src: Rectangle<f64, BufferCoord>,
@@ -168,7 +168,7 @@ impl RoundedTextureElement {
     pub fn new(
         id: Id,
         commit: CommitCounter,
-        buffer: SmithayBuffer,
+        buffer: Option<SmithayBuffer>,
         texture: GlesTexture,
         tint: [f32; 4],
         src: Rectangle<f64, BufferCoord>,
@@ -203,11 +203,12 @@ impl RoundedTextureElement {
         }
     }
 
-    /// Returns the retained Wayland [`SmithayBuffer`] backing this rounded surface element so the
-    /// compositor can hold it alive until the GPU composite pass completes.
+    /// Returns the retained Wayland [`SmithayBuffer`] backing this rounded surface element, if it
+    /// originated from a client `wl_buffer`, so the compositor can hold it alive until the GPU
+    /// composite pass completes.
     #[must_use]
-    pub const fn wayland_buffer(&self) -> &SmithayBuffer {
-        &self.buffer
+    pub const fn wayland_buffer(&self) -> Option<&SmithayBuffer> {
+        self.buffer.as_ref()
     }
 }
 
@@ -453,7 +454,7 @@ pub fn build_rounded_surface_tree(
             elements.push(RoundedTextureElement::new(
                 Id::from_wayland_resource(surf),
                 commit,
-                buffer,
+                Some(buffer),
                 texture,
                 tint,
                 buf_src,
