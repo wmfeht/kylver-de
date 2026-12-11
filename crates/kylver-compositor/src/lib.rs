@@ -27,9 +27,10 @@ pub use backend::headless::{HeadlessHandle, HeadlessPanelInfo, spawn_headless};
 /// Compositor execution backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
-    /// Bare-metal Linux TTY backend (DRM/KMS + GBM + EGL/GLES + `libseat` + `libinput`).
+    /// Bare-metal Linux TTY backend (DRM/KMS + GBM + Vulkan/`wgpu` + Direct Scanout + `libseat`
+    /// + `libinput`).
     Drm,
-    /// Windowed nested dev backend (`winit` + `GlesRenderer`).
+    /// Windowed nested dev backend (`winit` + `wgpu::Surface` Stage B Vulkan pipeline).
     Nested,
     /// Headless Wayland server backend (`calloop`, no GPU/display required).
     Headless,
@@ -186,10 +187,11 @@ mod tests {
 
     #[test]
     fn software_cursor_sprite_has_opaque_outline_and_white_fill() {
-        use crate::backend::render::{CURSOR_HEIGHT, CURSOR_WIDTH, create_cursor_buffer};
-        let buf = create_cursor_buffer();
-        let _ = buf;
-        let rgba = crate::backend::render::rasterize_cursor_rgba(&[
+        use crate::backend::scene::{
+            CURSOR_HEIGHT, CURSOR_WIDTH, default_cursor_rgba, rasterize_cursor_rgba,
+        };
+        let default_rgba = default_cursor_rgba();
+        let rgba = rasterize_cursor_rgba(&[
             "X...............",
             "XX..............",
             "X.X.............",
@@ -213,6 +215,7 @@ mod tests {
             "........XX......",
             "................",
         ]);
+        assert_eq!(default_rgba, rgba);
         assert_eq!(rgba.len(), (CURSOR_WIDTH * CURSOR_HEIGHT * 4) as usize);
         // Hotspot (0, 0) is dark opaque outline.
         assert_eq!(&rgba[0..4], &[11, 14, 20, 255]);
@@ -225,7 +228,7 @@ mod tests {
     fn pad_strips_cover_only_exposed_growing_edges_and_skip_shrinking() {
         use smithay::utils::{Physical, Rectangle};
 
-        use crate::backend::render::compute_pad_strips;
+        use crate::backend::scene::compute_pad_strips;
 
         let clip = Rectangle::<i32, Physical>::new((100, 40).into(), (600, 400).into());
 
@@ -263,7 +266,7 @@ mod tests {
     fn resize_crossfade_eases_out_monotonically_to_zero() {
         use std::time::Duration;
 
-        use crate::backend::render::crossfade_old_alpha;
+        use crate::backend::scene::crossfade_old_alpha;
 
         let dur = Duration::from_millis(120);
         assert!((crossfade_old_alpha(Duration::ZERO, dur) - 1.0).abs() < 1e-6);

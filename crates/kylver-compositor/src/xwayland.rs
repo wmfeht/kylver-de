@@ -40,7 +40,7 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::render::{CURSOR_HEIGHT, CURSOR_WIDTH, default_cursor_rgba},
+    backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, default_cursor_rgba},
     focus::FocusTarget,
     state::KylverState,
 };

@@ -19,10 +19,10 @@ use kylver_core::{Anchor, DecorationStyle, Rect, Size, WindowId, WindowPose};
 use kylver_gpu::{
     AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, CaptureCropRect,
     CapturePixelFormat, CaptureReadbackResult, CaptureSlotTicket, ClientBufferId, ClientDmabufDesc,
-    DirectScanoutDecision, DirectScanoutStats, DmabufImportCache, DmabufPlaneDesc,
-    ExternalTextureRef, GpuError, ImportedClientTexture, MAX_DMABUF_PLANES, MemfdPanelHost,
-    OutputScanoutCaps, OutputTransform, OverlayBlocker, OverlayBlockerKind, PanelId,
-    ScanoutCandidateSurface, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
+    DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats, DmabufImportCache,
+    DmabufPlaneDesc, ExternalTextureRef, GpuError, ImportedClientTexture, MAX_DMABUF_PLANES,
+    MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker, OverlayBlockerKind,
+    PanelId, ScanoutCandidateSurface, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
     SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat,
     ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
     encode_foreign_queue_acquire, encode_foreign_queue_release, evaluate_direct_scanout,
@@ -46,7 +46,7 @@ use smithay::{
         backend::ObjectId,
         protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface},
     },
-    utils::{IsAlive, Logical, Point, Transform},
+    utils::{IsAlive, Logical, Physical, Point, Rectangle, Transform},
     wayland::{
         compositor::{
             BufferAssignment, SubsurfaceCachedState, SurfaceAttributes, TraversalAction,
@@ -60,7 +60,6 @@ use smithay::{
 use tracing::{debug, trace, warn};
 
 use crate::{
-    backend::render::{CURSOR_HEIGHT, CURSOR_WIDTH, crossfade_old_alpha, default_cursor_rgba},
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     shell_protocol::ShellPanelRecord,
     ssd_input::{SsdHoverState, build_ssd_window_spec_with_policy},
@@ -70,6 +69,11 @@ use crate::{
 
 /// Duration of the Niri-style ease-out crossfade when a client commits a newly resized frame.
 pub const RESIZE_CROSSFADE_DURATION: Duration = Duration::from_millis(120);
+
+/// Software pointer cursor sprite width in pixels.
+pub const CURSOR_WIDTH: i32 = 16;
+/// Software pointer cursor sprite height in pixels.
+pub const CURSOR_HEIGHT: i32 = 22;
 
 /// Reserved [`ClientBufferId`] for the software pointer arrow uploaded once into
 /// [`ShmTextureCache`]. Client buffer IDs start at `1` so this sentinel never collides.
@@ -293,8 +297,7 @@ pub struct StageBSceneHost {
     pub scanout_stats: DirectScanoutStats,
 
     ssd_negotiation: SsdNegotiationPolicy,
-    buffer_ids: HashMap<ObjectId, ClientBufferId>,
-    next_buffer_id: u64,
+    retired_surface_buffers: HashMap<ObjectId, (ObjectId, ClientBufferId)>,
     shm_commits: HashMap<(ObjectId, ClientBufferId), CommitCounter>,
     fallback_surfaces: HashMap<ObjectId, ResolvedSurfaceBuffer>,
     window_snapshots: HashMap<WindowId, StageBWindowSnapshot>,
@@ -324,8 +327,7 @@ impl StageBSceneHost {
             ssd_hover: SsdHoverState::new(),
             scanout_stats: DirectScanoutStats::new(),
             ssd_negotiation: SsdNegotiationPolicy::default(),
-            buffer_ids: HashMap::new(),
-            next_buffer_id: 1,
+            retired_surface_buffers: HashMap::new(),
             shm_commits: HashMap::new(),
             fallback_surfaces: HashMap::new(),
             window_snapshots: HashMap::new(),
@@ -355,18 +357,23 @@ impl StageBSceneHost {
         !self.crossfades.is_empty()
     }
 
-    /// Looks up the compositor-assigned [`ClientBufferId`] for a Wayland `wl_buffer` [`ObjectId`].
-    #[must_use]
-    pub fn lookup_client_buffer_id(&self, buffer_object_id: &ObjectId) -> Option<ClientBufferId> {
-        self.buffer_ids.get(buffer_object_id).copied()
-    }
-
-    /// Evicts a destroyed Wayland `wl_buffer` by its [`ObjectId`], reclaiming its GPU texture and
-    /// compositor bind group immediately. Returns the evicted [`ClientBufferId`], if tracked.
-    pub fn evict_wayland_buffer(&mut self, buffer_object_id: &ObjectId) -> Option<ClientBufferId> {
-        let id = self.buffer_ids.remove(buffer_object_id)?;
-        self.evict_client_buffers(&[id]);
-        Some(id)
+    /// Records a runtime Direct Scanout fallback (e.g. KMS framebuffer export failure, atomic
+    /// `IN_FENCE_FD` export failure, or DRM pageflip rejection) so [`Self::scanout_stats`]
+    /// accurately reflects that the current frame fell back to GPU compositing.
+    ///
+    /// If the most recently recorded decision from [`Self::evaluate_output_scanout`] was
+    /// [`DirectScanoutDecision::DirectScanout`], this reclassifies that frame in-place without
+    /// double-counting `total_frames`; otherwise it appends a new `Composite { reason }` entry.
+    pub fn record_direct_scanout_fallback(&mut self, reason: DirectScanoutFallbackReason) {
+        if self.scanout_stats.is_currently_scanning_out() {
+            self.scanout_stats.scanout_frames = self.scanout_stats.scanout_frames.saturating_sub(1);
+            self.scanout_stats.composite_frames =
+                self.scanout_stats.composite_frames.saturating_add(1);
+            self.scanout_stats.last_decision = Some(DirectScanoutDecision::Composite { reason });
+        } else {
+            self.scanout_stats
+                .record(DirectScanoutDecision::Composite { reason });
+        }
     }
 
     /// Evicts the specified [`ClientBufferId`]s from [`DmabufImportCache`], [`ShmTextureCache`],
@@ -386,7 +393,8 @@ impl StageBSceneHost {
                 .compositor
                 .evict_texture(SceneTextureKey::ShmBuffer(id));
         }
-        self.buffer_ids.retain(|_, cid| !id_set.contains(cid));
+        self.retired_surface_buffers
+            .retain(|_, (_, cid)| !id_set.contains(cid));
         self.shm_commits.retain(|(_, cid), _| !id_set.contains(cid));
         self.fallback_surfaces
             .retain(|_, res| res.buffer_id.is_none_or(|cid| !id_set.contains(&cid)));
@@ -410,13 +418,17 @@ impl StageBSceneHost {
     /// `wp_single_pixel_buffer_v1`) across all live managed windows, subsurfaces, `xdg_popup`s,
     /// XWayland override-redirect windows, drag-and-drop icons, and client cursor surfaces.
     ///
+    /// Uses [`KylverState`]'s unified [`ClientBufferId`] namespace so destroyed `wl_buffer` IDs
+    /// drained from [`KylverState::take_evicted_client_buffers`] can be passed directly into
+    /// [`Self::evict_client_buffers`].
+    ///
     /// Returns a [`SyncedSurfaceBuffers`] map of resolved [`SceneTextureKey`]s plus the
     /// deduplicated list of active DMA-BUF [`ClientBufferId`]s requiring Vulkan foreign-queue
     /// acquire/release barriers around the scene pass.
     pub fn sync_surface_buffers(
         &mut self,
         ctx: &VulkanHostContext,
-        state: &KylverState,
+        state: &mut KylverState,
     ) -> SyncedSurfaceBuffers {
         let mut synced = SyncedSurfaceBuffers::default();
         let mut active_dmabuf_set: HashSet<ClientBufferId> = HashSet::new();
@@ -474,7 +486,7 @@ impl StageBSceneHost {
         }
 
         for surface in &all_surfaces {
-            if let Some(resolved) = self.sync_single_surface(ctx, surface) {
+            if let Some(resolved) = self.sync_single_surface(ctx, state, surface) {
                 if resolved.is_dmabuf
                     && let Some(buf_id) = resolved.buffer_id
                     && active_dmabuf_set.insert(buf_id)
@@ -485,7 +497,18 @@ impl StageBSceneHost {
             }
         }
 
-        // Prune SHM commit and fallback tracking for dead surfaces.
+        // Prune retired commit-then-destroy buffers, SHM commits, and fallback tracking for
+        // surfaces that are no longer live, evicting their GPU textures cleanly.
+        let mut pruned_retired_ids: Vec<ClientBufferId> = Vec::new();
+        self.retired_surface_buffers.retain(|surf_id, (_, cid)| {
+            if visited_surfaces.contains(surf_id) {
+                true
+            } else {
+                pruned_retired_ids.push(*cid);
+                false
+            }
+        });
+        self.evict_client_buffers(&pruned_retired_ids);
         self.shm_commits
             .retain(|(surf_id, _), _| visited_surfaces.contains(surf_id));
         self.fallback_surfaces
@@ -629,7 +652,13 @@ impl StageBSceneHost {
                 continue;
             };
 
-            let buffer_id = self.get_or_assign_buffer_id(&info.buffer_object_id).0;
+            let Some(buffer_id) = state.lookup_client_buffer_id(&info.wl_buffer).or_else(|| {
+                self.retired_surface_buffers
+                    .get(&wl_surface.id())
+                    .and_then(|(buf_obj, cid)| (*buf_obj == info.wl_buffer.id()).then_some(*cid))
+            }) else {
+                continue;
+            };
             let ssd_spec =
                 build_ssd_window_spec_with_policy(state, win_id, None, self.ssd_negotiation);
             let has_ssd = ssd_spec.is_some_and(|spec| spec.style != DecorationStyle::None);
@@ -655,10 +684,13 @@ impl StageBSceneHost {
                 });
 
             let phys_rect = scale_rect(pose.rect, phys_scale);
+            let requires_explicit_sync = crate::syncobj::surface_sync_points(&wl_surface)
+                .acquire_point
+                .is_some();
 
             candidates.push(ScanoutCandidateSurface {
                 window_id: win_id,
-                buffer_id,
+                buffer_id: buffer_id.0,
                 rect: phys_rect,
                 scale: pose.scale,
                 rotation: pose.rotation,
@@ -670,7 +702,7 @@ impl StageBSceneHost {
                 has_ssd,
                 has_subsurfaces_or_popups: has_popups || has_subsurfaces,
                 has_active_animation_or_crossfade: has_animation,
-                requires_explicit_sync: false,
+                requires_explicit_sync,
             });
         }
 
@@ -1288,7 +1320,7 @@ impl StageBSceneHost {
         self.capture_readback.reset_for_gpu_lost();
         self.ssd_builder.invalidate_all();
         self.scanout_stats.reset();
-        self.buffer_ids.clear();
+        self.retired_surface_buffers.clear();
         self.shm_commits.clear();
         self.fallback_surfaces.clear();
         self.window_snapshots.clear();
@@ -1510,20 +1542,6 @@ impl StageBSceneHost {
         generation
     }
 
-    fn get_or_assign_buffer_id(&mut self, object_id: &ObjectId) -> ClientBufferId {
-        if let Some(&id) = self.buffer_ids.get(object_id) {
-            return id;
-        }
-        let id = ClientBufferId(self.next_buffer_id);
-        self.next_buffer_id = self.next_buffer_id.wrapping_add(1).max(1);
-        // Never collide with the reserved software cursor sentinel.
-        if self.next_buffer_id == SOFTWARE_CURSOR_BUFFER_ID.0 {
-            self.next_buffer_id = 1;
-        }
-        self.buffer_ids.insert(object_id.clone(), id);
-        id
-    }
-
     fn ensure_software_cursor_uploaded(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {
         if self.cursor_uploaded && self.shm_cache.contains(SOFTWARE_CURSOR_BUFFER_ID) {
             return Ok(());
@@ -1689,6 +1707,7 @@ impl StageBSceneHost {
     fn sync_single_surface(
         &mut self,
         ctx: &VulkanHostContext,
+        state: &mut KylverState,
         surface: &WlSurface,
     ) -> Option<ResolvedSurfaceBuffer> {
         let surface_id = surface.id();
@@ -1701,19 +1720,30 @@ impl StageBSceneHost {
             SurfaceBufferExtract::FallbackNew(buf) => buf,
             SurfaceBufferExtract::FallbackRemoved => {
                 self.fallback_surfaces.remove(&surface_id);
+                if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
                 return None;
             }
             SurfaceBufferExtract::FallbackUnchanged => {
                 return self.fallback_surfaces.get(&surface_id).cloned();
             }
-            SurfaceBufferExtract::None => return None,
+            SurfaceBufferExtract::None => {
+                if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
+                return None;
+            }
         };
 
         let is_fallback = extracted.commit.is_none();
 
         // 1. Check `wp_single_pixel_buffer_v1` BEFORE assigning a `ClientBufferId` so transient
-        //    single-pixel buffers never allocate or retain entries in `self.buffer_ids`.
+        //    single-pixel buffers never allocate or retain entries in `state.buffer_ids`.
         if let Ok(spb) = get_single_pixel_buffer(&extracted.wl_buffer) {
+            if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                self.evict_client_buffers(&[prev_retired]);
+            }
             let rgba = SinglePixelTextureCache::rgba8_from_wp_u32(spb.r, spb.g, spb.b, spb.a);
             if is_fallback {
                 extracted.wl_buffer.release();
@@ -1741,7 +1771,37 @@ impl StageBSceneHost {
             return Some(resolved);
         }
 
-        let buffer_id = self.get_or_assign_buffer_id(&extracted.wl_buffer.id());
+        // Resolve the unified `ClientBufferId`. When a client legally commits a `wl_buffer` and
+        // immediately destroys it while keeping the surface mapped (`!wl_buffer.is_alive()`),
+        // cache its retired ID per surface so subsequent frames reuse the existing GPU texture
+        // instead of allocating a fresh `ClientBufferId` every frame, and evict it once replaced
+        // or when the surface unmaps.
+        let buffer_id = if extracted.wl_buffer.is_alive() {
+            let live_id = state.client_buffer_id(&extracted.wl_buffer);
+            if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id)
+                && prev_retired != live_id
+            {
+                self.evict_client_buffers(&[prev_retired]);
+            }
+            live_id
+        } else {
+            let wl_buf_obj = extracted.wl_buffer.id();
+            if let Some((cached_obj, cached_id)) = self.retired_surface_buffers.get(&surface_id)
+                && *cached_obj == wl_buf_obj
+            {
+                *cached_id
+            } else {
+                let retired_id = state.client_buffer_id(&extracted.wl_buffer);
+                if let Some((_, prev_retired)) = self
+                    .retired_surface_buffers
+                    .insert(surface_id.clone(), (wl_buf_obj, retired_id))
+                    && prev_retired != retired_id
+                {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
+                retired_id
+            }
+        };
 
         // 2. DMA-BUF fast path (zero-copy external memory import).
         if let Ok(dmabuf) = get_dmabuf(&extracted.wl_buffer) {
@@ -2552,7 +2612,7 @@ fn collect_surface_damage_since(
 }
 
 struct SurfaceScanoutInfo {
-    buffer_object_id: ObjectId,
+    wl_buffer: WlBuffer,
     fourcc: u32,
     modifier: u64,
     buffer_transform: OutputTransform,
@@ -2599,12 +2659,139 @@ fn inspect_surface_scanout_info(surface: &WlSurface) -> Option<SurfaceScanoutInf
     let modifier = u64::from(fmt.modifier);
     let format_opaque = kylver_gpu::fourcc_to_client_format(fourcc).is_some_and(|f| f.is_opaque);
     Some(SurfaceScanoutInfo {
-        buffer_object_id: wl_buffer.id(),
+        wl_buffer,
         fourcc,
         modifier,
         buffer_transform,
         is_opaque: is_opaque || format_opaque,
     })
+}
+
+/// Computes the ease-out opacity (`1.0 -> 0.0`) of the previous 1:1 texture during a resize
+/// crossfade transition.
+#[must_use]
+pub fn crossfade_old_alpha(elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() || elapsed >= duration {
+        return 0.0;
+    }
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+    let remaining = 1.0 - t;
+    remaining * remaining
+}
+
+/// Computes up to two non-overlapping exposed backdrop pad rectangles (`[right_strip, bottom_strip]`)
+/// between the 1:1 committed client buffer size and the animated window clip rect.
+///
+/// Shrinking yields `[None, None]` (cropped cleanly with zero pad). Growing yields only the
+/// exposed strip(s) outside the committed client pixels, preserving translucent terminal alpha
+/// over the already-painted region while seamlessly filling growing edges with `surface.canvas`.
+#[must_use]
+pub fn compute_pad_strips(
+    clip: Rectangle<i32, Physical>,
+    committed: Size,
+    pose_scale: f32,
+) -> [Option<Rectangle<i32, Physical>>; 2] {
+    let vis_w = clip.size.w.max(0);
+    let vis_h = clip.size.h.max(0);
+    if vis_w == 0 || vis_h == 0 {
+        return [None, None];
+    }
+
+    if committed.width <= 0 || committed.height <= 0 {
+        return [Some(clip), None];
+    }
+
+    let scale = f64::from(pose_scale.max(0.05));
+    let cw = (f64::from(committed.width) * scale).round() as i32;
+    let ch = (f64::from(committed.height) * scale).round() as i32;
+    let covered_w = cw.clamp(0, vis_w);
+    let covered_h = ch.clamp(0, vis_h);
+
+    let right_strip = if vis_w > covered_w {
+        Some(Rectangle::<i32, Physical>::new(
+            (clip.loc.x + covered_w, clip.loc.y).into(),
+            (vis_w - covered_w, vis_h).into(),
+        ))
+    } else {
+        None
+    };
+
+    let bottom_strip = if vis_h > covered_h && covered_w > 0 {
+        Some(Rectangle::<i32, Physical>::new(
+            (clip.loc.x, clip.loc.y + covered_h).into(),
+            (covered_w, vis_h - covered_h).into(),
+        ))
+    } else {
+        None
+    };
+
+    [right_strip, bottom_strip]
+}
+
+/// Returns the default 16×22 RGBA8 pointer arrow pixels (`hotspot = (0, 0)`), shared between the
+/// bare-metal DRM software cursor and XWayland's default root cursor.
+#[must_use]
+pub fn default_cursor_rgba() -> Vec<u8> {
+    const PATTERN: [&str; CURSOR_HEIGHT as usize] = [
+        "X...............",
+        "XX..............",
+        "X.X.............",
+        "X..X............",
+        "X...X...........",
+        "X....X..........",
+        "X.....X.........",
+        "X......X........",
+        "X.......X.......",
+        "X........X......",
+        "X.........X.....",
+        "X..........X....",
+        "X......XXXXX....",
+        "X...X..X........",
+        "X..X.X..X.......",
+        "X.X..X..X.......",
+        "XX....X..X......",
+        "X.....X..X......",
+        ".......X..X.....",
+        ".......X..X.....",
+        "........XX......",
+        "................",
+    ];
+    rasterize_cursor_rgba(&PATTERN)
+}
+
+/// Converts the ASCII outline pattern into RGBA8 bytes with dark outline and bright white interior.
+#[must_use]
+pub fn rasterize_cursor_rgba(pattern: &[&str]) -> Vec<u8> {
+    let mut out = vec![0u8; (CURSOR_WIDTH * CURSOR_HEIGHT * 4) as usize];
+    for (y, row) in pattern.iter().enumerate() {
+        let bytes = row.as_bytes();
+        let first_x = bytes.iter().position(|&b| b == b'X');
+        let last_x = bytes.iter().rposition(|&b| b == b'X');
+        for (x, &ch) in bytes.iter().enumerate() {
+            let idx = (y * (CURSOR_WIDTH as usize) + x) * 4;
+            if ch == b'X' {
+                out[idx] = 11;
+                out[idx + 1] = 14;
+                out[idx + 2] = 20;
+                out[idx + 3] = 255;
+            } else if let (Some(lo), Some(hi)) = (first_x, last_x)
+                && x > lo
+                && x < hi
+                && y < 20
+            {
+                let left_walls = bytes[..x].iter().filter(|&&b| b == b'X').count();
+                let is_gap = (13..=17).contains(&y) && left_walls == 2;
+                let is_single_stem_row = y == 17 && left_walls == 1;
+                if !is_gap && !is_single_stem_row {
+                    out[idx] = 244;
+                    out[idx + 1] = 247;
+                    out[idx + 2] = 252;
+                    out[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    out
 }
 
 const fn map_smithay_transform(transform: Transform) -> OutputTransform {
@@ -3781,11 +3968,12 @@ mod tests {
         surf.attach(Some(&spb_buf), 0, 0);
         surf.commit();
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
-        let synced_spb = scene_host.sync_surface_buffers(panel_host.context(), &state);
+        let synced_spb = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
         assert_eq!(synced_spb.surfaces.len(), 1);
-        assert!(
-            scene_host.buffer_ids.is_empty(),
-            "single-pixel buffers must never allocate entries in buffer_ids"
+        assert_eq!(
+            state.tracked_client_buffer_count(),
+            0,
+            "single-pixel buffers must never allocate entries in KylverState buffer_ids"
         );
 
         // 2. Create a double-buffered wl_shm pool (offset 32, padded stride 24 for 4x4 ARGB8888).
@@ -3841,7 +4029,7 @@ mod tests {
         surf.damage_buffer(0, 0, w, h);
         surf.commit();
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
-        let synced1 = scene_host.sync_surface_buffers(panel_host.context(), &state);
+        let synced1 = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
         let b1_id = synced1
             .surfaces
             .values()
@@ -3871,7 +4059,7 @@ mod tests {
         surf.damage_buffer(0, 0, 2, 2);
         surf.commit();
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
-        let synced2 = scene_host.sync_surface_buffers(panel_host.context(), &state);
+        let synced2 = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
         let b2_id = synced2
             .surfaces
             .values()
@@ -3909,7 +4097,7 @@ mod tests {
         surf.damage_buffer(3, 3, 1, 1);
         surf.commit();
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
-        let _synced3 = scene_host.sync_surface_buffers(panel_host.context(), &state);
+        let _synced3 = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
 
         // Read back B1's uploaded GPU texture (Bgra8Unorm) and verify BOTH (0,0) and (3,3) are red!
         let b1_tex = scene_host.shm_cache.get(b1_id).expect("B1 in shm_cache");

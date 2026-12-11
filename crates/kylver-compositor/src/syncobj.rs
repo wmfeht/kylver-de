@@ -625,8 +625,9 @@ impl Drop for StoredSurfaceSyncPoints {
 /// implicit commits, and ownership of signaling any un-taken `release_point` is tracked so
 /// overwriting, clearing, or dropping the surface never deadlocks the client.
 ///
-/// When `take_from_cached` is `false` (Stage A GLES mode where `on_commit_buffer_handler` is
-/// active), Smithay's renderer buffer wrapper remains the sole release signaler.
+/// When `take_from_cached` is `false` (Stage B DRM/nested backends with
+/// `track_renderer_buffers == true`, where Smithay's `on_commit_buffer_handler` is active),
+/// Smithay's renderer buffer wrapper remains the sole release signaler unless explicitly taken.
 pub fn snapshot_surface_sync_points(
     surface: &WlSurface,
     take_from_cached: bool,

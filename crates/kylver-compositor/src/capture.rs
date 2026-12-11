@@ -1,7 +1,8 @@
 //! Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` protocol server.
 //!
-//! Provides two complementary capture paths sharing a single offscreen `GlesRenderer` readback
-//! pipeline (plus a deterministic headless fallback for integration tests):
+//! Provides two complementary capture paths sharing a single Stage B `wgpu` readback pipeline
+//! ([`kylver_gpu::AsyncCaptureReadback`], plus a deterministic headless fallback for integration
+//! tests):
 //! - **Native Kylver capture:** PNG screenshots (encoded on a worker thread with optional Wayland
 //!   clipboard copy via `wl-copy`) and hardware-accelerated H.264 MP4 recordings (`ffmpeg` with
 //!   `h264_nvenc` → `h264_vaapi` → `libx264` auto-detection and optional PipeWire/PulseAudio
@@ -33,15 +34,6 @@ use kylver_protocol::ipc::{
     CaptureStatusSnapshot, CaptureTarget, WindowSummary,
 };
 use smithay::{
-    backend::{
-        allocator::Fourcc,
-        renderer::{
-            Bind, ExportMem, Frame, Offscreen, Renderer, TextureMapping,
-            element::memory::MemoryRenderBuffer,
-            gles::{GlesRenderer, GlesTexture},
-            utils::draw_render_elements,
-        },
-    },
     reexports::{
         wayland_protocols_wlr::screencopy::v1::server::{
             zwlr_screencopy_frame_v1::{self, Flags as ScreencopyFlags, ZwlrScreencopyFrameV1},
@@ -52,18 +44,12 @@ use smithay::{
             protocol::{wl_buffer::WlBuffer, wl_shm},
         },
     },
-    utils::{Buffer as BufferCoord, Physical, Rectangle, Size as SmithaySize, Transform},
     wayland::shm::with_buffer_contents_mut,
 };
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::{
-        render::{
-            BG_COLOR, SceneCaptureOptions, SceneRenderState, build_scene_elements_with_options,
-        },
-        scene::{StageBRenderOptions, StageBSceneHost},
-    },
+    backend::scene::{StageBRenderOptions, StageBSceneHost},
     state::KylverState,
 };
 
@@ -166,7 +152,6 @@ pub struct CaptureManager {
     detected_encoder: Option<String>,
     last_screenshot_path: Option<String>,
     last_recording_path: Option<String>,
-    offscreen_tex: Option<(GlesTexture, SmithaySize<i32, BufferCoord>)>,
 }
 
 impl Default for CaptureManager {
@@ -192,7 +177,6 @@ impl CaptureManager {
             detected_encoder: None,
             last_screenshot_path: None,
             last_recording_path: None,
-            offscreen_tex: None,
         }
     }
 
@@ -646,164 +630,8 @@ impl CaptureManager {
         events
     }
 
-    /// Executes any due GPU captures (screenshots, `zwlr_screencopy` frames, and active recording
-    /// frames) using an offscreen `GlesTexture` + `ExportMem` readback.
-    ///
-    /// Does **zero** GPU work when no capture is pending or due.
-    pub fn process_gpu_captures(
-        &mut self,
-        renderer: &mut GlesRenderer,
-        state: &KylverState,
-        scene: &mut SceneRenderState,
-        cursor_buffer: Option<&MemoryRenderBuffer>,
-    ) {
-        if !self.has_work_due() {
-            return;
-        }
-
-        let out_size = state.core.output_size();
-        let out_w = out_size.width.max(1);
-        let out_h = out_size.height.max(1);
-
-        // 1. Drain pending screenshots.
-        let screenshots = std::mem::take(&mut self.pending_screenshots);
-        for req in screenshots {
-            let opts = SceneCaptureOptions {
-                include_cursor: req.include_cursor,
-                exclude_capture_ui: true,
-                only_window: req.only_window,
-            };
-            match self.capture_region_gles(
-                renderer,
-                state,
-                scene,
-                cursor_buffer,
-                (out_w, out_h),
-                req.region,
-                opts,
-            ) {
-                Ok((rgba, w, h)) => {
-                    spawn_png_encoder_worker(
-                        rgba,
-                        w,
-                        h,
-                        req.save_path,
-                        req.copy_to_clipboard,
-                        req.wayland_display,
-                        self.async_tx.clone(),
-                    );
-                }
-                Err(err) => {
-                    let _ = self.async_tx.send(AsyncCaptureCompletion::Error {
-                        message: format!("screenshot capture failed: {err}"),
-                    });
-                }
-            }
-        }
-
-        // 2. Fulfill pending `zwlr_screencopy_frame_v1` requests.
-        let ready_ids: Vec<ScreencopyFrameId> = self
-            .screencopy_frames
-            .iter()
-            .filter_map(|(&id, spec)| spec.pending_buffer.is_some().then_some(id))
-            .collect();
-        for id in ready_ids {
-            let Some(mut spec) = self.screencopy_frames.remove(&id) else {
-                continue;
-            };
-            let Some(buffer) = spec.pending_buffer.take() else {
-                continue;
-            };
-            if !spec.resource.is_alive() {
-                continue;
-            }
-            let opts = SceneCaptureOptions {
-                include_cursor: spec.overlay_cursor,
-                exclude_capture_ui: true,
-                only_window: None,
-            };
-            match self.capture_region_gles(
-                renderer,
-                state,
-                scene,
-                cursor_buffer,
-                (out_w, out_h),
-                spec.region,
-                opts,
-            ) {
-                Ok((rgba, w, h)) => {
-                    fulfill_screencopy_frame(
-                        &spec.resource,
-                        &buffer,
-                        &rgba,
-                        w,
-                        h,
-                        spec.with_damage,
-                    );
-                }
-                Err(err) => {
-                    warn!(error = %err, "zwlr_screencopy GPU capture failed");
-                    spec.resource.failed();
-                }
-            }
-        }
-
-        // 3. Capture a recording frame if due.
-        let rec_params = self.active_recording.as_ref().and_then(|rec| {
-            let now = Instant::now();
-            if now >= rec.next_frame_at {
-                Some((
-                    rec.region,
-                    rec.include_cursor,
-                    rec.only_window,
-                    rec.frame_interval,
-                ))
-            } else {
-                None
-            }
-        });
-
-        if let Some((region, include_cursor, only_window, interval)) = rec_params {
-            let opts = SceneCaptureOptions {
-                include_cursor,
-                exclude_capture_ui: true,
-                only_window,
-            };
-            match self.capture_region_gles(
-                renderer,
-                state,
-                scene,
-                cursor_buffer,
-                (out_w, out_h),
-                region,
-                opts,
-            ) {
-                Ok((rgba, _w, _h)) => {
-                    if let Some(rec) = self.active_recording.as_mut() {
-                        let now = Instant::now();
-                        rec.next_frame_at = (rec.next_frame_at + interval).max(now);
-                        if let Some(tx) = &rec.frame_tx {
-                            match tx.try_send(rgba) {
-                                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                                Err(mpsc::TrySendError::Disconnected(_)) => {
-                                    rec.alive.store(false, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!(error = %err, "video recording GPU capture frame failed");
-                    if let Some(rec) = self.active_recording.as_mut() {
-                        rec.next_frame_at = Instant::now() + interval;
-                    }
-                }
-            }
-        }
-    }
-
     /// Executes pending screenshots, `zwlr_screencopy` frames, and recording ticks deterministically
-    /// in `--backend headless` (without a GLES context).
+    /// in `--backend headless` (without a Vulkan/GPU context).
     pub fn process_headless_captures(&mut self) {
         if !self.has_work_due() {
             return;
@@ -857,107 +685,6 @@ impl CaptureManager {
                 let _ = tx.try_send(synthetic_rgba_frame(w, h));
             }
         }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "offscreen GLES capture threads renderer, state, scene, cursor, bounds, and filter"
-    )]
-    fn capture_region_gles(
-        &mut self,
-        renderer: &mut GlesRenderer,
-        state: &KylverState,
-        scene: &mut SceneRenderState,
-        cursor_buffer: Option<&MemoryRenderBuffer>,
-        output_dims: (i32, i32),
-        region: [i32; 4],
-        options: SceneCaptureOptions,
-    ) -> anyhow::Result<(Vec<u8>, u32, u32)> {
-        let out_size_buf: SmithaySize<i32, BufferCoord> = (output_dims.0, output_dims.1).into();
-        let out_size_phys: SmithaySize<i32, Physical> = (output_dims.0, output_dims.1).into();
-
-        // Reuse a single offscreen GLES RGBA8 texture across capture frames when output size matches.
-        let need_alloc = self
-            .offscreen_tex
-            .as_ref()
-            .is_none_or(|(_, sz)| *sz != out_size_buf);
-        if need_alloc {
-            let tex: GlesTexture = renderer
-                .create_buffer(Fourcc::Abgr8888, out_size_buf)
-                .map_err(|err| anyhow::anyhow!("failed to allocate capture GlesTexture: {err}"))?;
-            self.offscreen_tex = Some((tex, out_size_buf));
-        }
-
-        let (tex, _) = self
-            .offscreen_tex
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("capture offscreen texture missing"))?;
-
-        // Build scene elements before binding the offscreen FBO (surface imports may switch GL state).
-        let mut elements = build_scene_elements_with_options(
-            renderer,
-            state,
-            scene,
-            if options.include_cursor {
-                cursor_buffer
-            } else {
-                None
-            },
-            options,
-        )?;
-        elements.reverse();
-
-        let full_damage = Rectangle::from_size(out_size_phys);
-        let mut fb = renderer
-            .bind(tex)
-            .map_err(|err| anyhow::anyhow!("failed to bind offscreen capture texture: {err}"))?;
-        {
-            // `Transform::Normal` matches DRM/GBM FBO orientation: screen `(0, 0)` lands at
-            // texture row `0`, so `glReadPixels(rx, ry, rw, rh)` reads upright top-down RGBA
-            // pixels directly for both full-screen and cropped region/window captures.
-            let mut frame = renderer
-                .render(&mut fb, out_size_phys, Transform::Normal)
-                .map_err(|err| anyhow::anyhow!("failed to begin offscreen capture frame: {err}"))?;
-            frame
-                .clear(BG_COLOR, &[full_damage])
-                .map_err(|err| anyhow::anyhow!("failed to clear offscreen capture frame: {err}"))?;
-            draw_render_elements::<GlesRenderer, _, _>(&mut frame, 1.0, &elements, &[full_damage])
-                .map_err(|err| {
-                    anyhow::anyhow!("failed to draw offscreen capture elements: {err}")
-                })?;
-            let _ = frame.finish().map_err(|err| {
-                anyhow::anyhow!("failed to finish offscreen capture frame: {err}")
-            })?;
-        }
-
-        let rx = region[0].clamp(0, output_dims.0.saturating_sub(1));
-        let ry = region[1].clamp(0, output_dims.1.saturating_sub(1));
-        let rw = region[2].clamp(1, output_dims.0 - rx);
-        let rh = region[3].clamp(1, output_dims.1 - ry);
-        let read_rect = Rectangle::<i32, BufferCoord>::new((rx, ry).into(), (rw, rh).into());
-
-        let mapping = renderer
-            .copy_framebuffer(&fb, read_rect, Fourcc::Abgr8888)
-            .map_err(|err| {
-                anyhow::anyhow!("failed to copy offscreen capture framebuffer: {err}")
-            })?;
-        drop(fb);
-        let pixels = renderer
-            .map_texture(&mapping)
-            .map_err(|err| anyhow::anyhow!("failed to map offscreen capture pixels: {err}"))?;
-
-        let w = u32::try_from(rw).unwrap_or(1);
-        let h = u32::try_from(rh).unwrap_or(1);
-        let expected_len = (w as usize) * (h as usize) * 4;
-        let mut rgba = vec![0_u8; expected_len];
-        let copy_len = expected_len.min(pixels.len());
-        rgba[..copy_len].copy_from_slice(&pixels[..copy_len]);
-        // Ensure captured pixels are opaque alpha so PNG/video never looks transparent over dark apps.
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
-        let _ = mapping.flipped();
-        Ok((rgba, w, h))
     }
 
     fn detect_encoder(&mut self) -> String {
@@ -1382,14 +1109,13 @@ fn now_unix_ms() -> u64 {
 }
 
 fn synthetic_rgba_frame(width: u32, height: u32) -> Vec<u8> {
+    // Dark slate background matching `kylver-tokens` `surface.base` defaults.
+    const HEADLESS_BG_RGB: [u8; 3] = [15, 18, 26];
     let mut rgba = vec![0_u8; (width as usize) * (height as usize) * 4];
-    let r = (BG_COLOR.r() * 255.0).round() as u8;
-    let g = (BG_COLOR.g() * 255.0).round() as u8;
-    let b = (BG_COLOR.b() * 255.0).round() as u8;
     for px in rgba.as_chunks_mut::<4>().0 {
-        px[0] = r;
-        px[1] = g;
-        px[2] = b;
+        px[0] = HEADLESS_BG_RGB[0];
+        px[1] = HEADLESS_BG_RGB[1];
+        px[2] = HEADLESS_BG_RGB[2];
         px[3] = 255;
     }
     rgba
