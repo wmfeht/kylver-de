@@ -1876,3 +1876,215 @@ fn stage_b_wgpu_capture_excludes_capture_overlay_and_hud_preserving_scene_and_ss
         "SSD titlebar chrome must be captured intact in PNG, got {ssd_bright} bright pixels"
     );
 }
+
+#[test]
+fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
+    let out_w = 160_u32;
+    let out_h = 120_u32;
+
+    let mut display: Display<KylverState> = Display::new().expect("Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-stage-b-commit-destroy-e2e".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (wl_conn, mut wl_queue, mut wl_client, _wl_sc) =
+        connect_wayland_client(&mut display, &mut state);
+    let shm = wl_client.shm.as_ref().expect("wl_shm").clone();
+    let wl_qh = wl_queue.handle();
+
+    let win = spawn_toplevel_window(
+        &mut display,
+        &mut state,
+        &wl_conn,
+        &mut wl_queue,
+        &mut wl_client,
+        "Commit Then Destroy",
+    );
+    let buf1 = create_solid_shm_buffer(&shm, &wl_qh, 140, 100, [240, 30, 30, 255]);
+    let buf2 = create_solid_shm_buffer(&shm, &wl_qh, 140, 100, [30, 235, 65, 255]);
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let (out_tex, out_view) = create_offscreen_target(panel_host.context(), out_w, out_h);
+
+    let no_cursor_opts = StageBRenderOptions {
+        include_cursor: false,
+        exclude_capture_ui: false,
+        only_window: None,
+    };
+
+    // 1. Legal Wayland sequence: `attach(buf1) -> commit() -> buf1.destroy()` while keeping the
+    //    surface mapped.
+    win.surface.attach(Some(&buf1.buffer), 0, 0);
+    win.surface.damage_buffer(0, 0, 140, 100);
+    win.surface.commit();
+    buf1.buffer.destroy();
+    pump(
+        &mut display,
+        &mut state,
+        &wl_conn,
+        &mut wl_queue,
+        &mut wl_client,
+    );
+    settle_springs(&mut state);
+
+    let evicted_before_render = state.take_evicted_client_buffers();
+    scene_host.evict_client_buffers(&evicted_before_render);
+
+    // 2. Render Frame 1 and Frame 2 with the destroyed-but-mapped buffer: `shm_cache` MUST stay
+    //    bounded at exactly 1 entry (zero per-frame texture leak!).
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            no_cursor_opts,
+        )
+        .expect("render frame 1 with retired buf1");
+    assert_eq!(
+        scene_host.shm_cache.len(),
+        1,
+        "retired buf1 must occupy exactly 1 ShmTextureCache entry on frame 1"
+    );
+
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            no_cursor_opts,
+        )
+        .expect("render frame 2 with retired buf1");
+    assert_eq!(
+        scene_host.shm_cache.len(),
+        1,
+        "subsequent frames with the same retired buf1 must reuse its ID with zero leak"
+    );
+
+    let rgba_f2 = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
+        .expect("readback frame 2");
+    let f2_px = pixel_at(&rgba_f2, out_w, 80, 60);
+    assert!(
+        f2_px[0] > 200 && f2_px[1] < 60,
+        "retired buf1 must still render bright red pixels on frame 2, got {f2_px:?}"
+    );
+
+    // 3. Replace with live `buf2` (`attach(buf2) -> commit()`) and render Frame 3: the retired
+    //    `buf1` GPU texture MUST be evicted immediately, keeping `shm_cache.len() == 1`!
+    win.surface.attach(Some(&buf2.buffer), 0, 0);
+    win.surface.damage_buffer(0, 0, 140, 100);
+    win.surface.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &wl_conn,
+        &mut wl_queue,
+        &mut wl_client,
+    );
+
+    let win_id = state.core.window_order()[0];
+    let server_surf = state
+        .windows
+        .get(&win_id)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("server wl_surface");
+    let id2 = with_renderer_surface_state(&server_surf, |rs| {
+        let b = rs.buffer().expect("attached buf2");
+        state
+            .lookup_client_buffer_id(b)
+            .expect("live buf2 ClientBufferId")
+    })
+    .expect("renderer surface state");
+
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            no_cursor_opts,
+        )
+        .expect("render frame 3 with live buf2");
+    assert_eq!(
+        scene_host.shm_cache.len(),
+        1,
+        "replacing retired buf1 with live buf2 must evict retired buf1 immediately"
+    );
+    assert!(scene_host.shm_cache.contains(id2));
+
+    let rgba_f3 = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
+        .expect("readback frame 3");
+    let f3_px = pixel_at(&rgba_f3, out_w, 80, 60);
+    assert!(
+        f3_px[1] > 190 && f3_px[0] < 60,
+        "live buf2 must render bright green pixels on frame 3, got {f3_px:?}"
+    );
+
+    // 4. Destroy `buf2` while mapped, render Frame 4 (caches retired `buf2`), then unmap the
+    //    surface (`attach(None) -> commit()`) and render Frame 5 -> `shm_cache` drains to 0!
+    buf2.buffer.destroy();
+    pump(
+        &mut display,
+        &mut state,
+        &wl_conn,
+        &mut wl_queue,
+        &mut wl_client,
+    );
+    let evicted2 = state.take_evicted_client_buffers();
+    scene_host.evict_client_buffers(&evicted2);
+
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            no_cursor_opts,
+        )
+        .expect("render frame 4 with retired buf2");
+    assert_eq!(scene_host.shm_cache.len(), 1);
+
+    win.surface.attach(None, 0, 0);
+    win.surface.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &wl_conn,
+        &mut wl_queue,
+        &mut wl_client,
+    );
+
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            no_cursor_opts,
+        )
+        .expect("render frame 5 after unmap");
+    assert!(
+        scene_host.shm_cache.is_empty(),
+        "unmapping a surface holding a retired buffer must evict its GPU texture cleanly"
+    );
+}

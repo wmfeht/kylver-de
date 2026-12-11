@@ -213,7 +213,7 @@ pub struct KylverState {
     pub shell: ShellProtocolState,
     /// Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` state.
     pub capture: CaptureManager,
-    /// Whether this compositor instance is running in `--backend headless` (no GLES context).
+    /// Whether this compositor instance is running in `--backend headless` (no Vulkan/GPU context).
     pub headless_mode: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
     pub state_revision: u64,

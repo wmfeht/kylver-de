@@ -297,6 +297,7 @@ pub struct StageBSceneHost {
     pub scanout_stats: DirectScanoutStats,
 
     ssd_negotiation: SsdNegotiationPolicy,
+    retired_surface_buffers: HashMap<ObjectId, (ObjectId, ClientBufferId)>,
     shm_commits: HashMap<(ObjectId, ClientBufferId), CommitCounter>,
     fallback_surfaces: HashMap<ObjectId, ResolvedSurfaceBuffer>,
     window_snapshots: HashMap<WindowId, StageBWindowSnapshot>,
@@ -326,6 +327,7 @@ impl StageBSceneHost {
             ssd_hover: SsdHoverState::new(),
             scanout_stats: DirectScanoutStats::new(),
             ssd_negotiation: SsdNegotiationPolicy::default(),
+            retired_surface_buffers: HashMap::new(),
             shm_commits: HashMap::new(),
             fallback_surfaces: HashMap::new(),
             window_snapshots: HashMap::new(),
@@ -391,6 +393,8 @@ impl StageBSceneHost {
                 .compositor
                 .evict_texture(SceneTextureKey::ShmBuffer(id));
         }
+        self.retired_surface_buffers
+            .retain(|_, (_, cid)| !id_set.contains(cid));
         self.shm_commits.retain(|(_, cid), _| !id_set.contains(cid));
         self.fallback_surfaces
             .retain(|_, res| res.buffer_id.is_none_or(|cid| !id_set.contains(&cid)));
@@ -493,7 +497,18 @@ impl StageBSceneHost {
             }
         }
 
-        // Prune SHM commit and fallback tracking for dead surfaces.
+        // Prune retired commit-then-destroy buffers, SHM commits, and fallback tracking for
+        // surfaces that are no longer live, evicting their GPU textures cleanly.
+        let mut pruned_retired_ids: Vec<ClientBufferId> = Vec::new();
+        self.retired_surface_buffers.retain(|surf_id, (_, cid)| {
+            if visited_surfaces.contains(surf_id) {
+                true
+            } else {
+                pruned_retired_ids.push(*cid);
+                false
+            }
+        });
+        self.evict_client_buffers(&pruned_retired_ids);
         self.shm_commits
             .retain(|(surf_id, _), _| visited_surfaces.contains(surf_id));
         self.fallback_surfaces
@@ -637,7 +652,11 @@ impl StageBSceneHost {
                 continue;
             };
 
-            let Some(buffer_id) = state.lookup_client_buffer_id(&info.wl_buffer) else {
+            let Some(buffer_id) = state.lookup_client_buffer_id(&info.wl_buffer).or_else(|| {
+                self.retired_surface_buffers
+                    .get(&wl_surface.id())
+                    .and_then(|(buf_obj, cid)| (*buf_obj == info.wl_buffer.id()).then_some(*cid))
+            }) else {
                 continue;
             };
             let ssd_spec =
@@ -1301,6 +1320,7 @@ impl StageBSceneHost {
         self.capture_readback.reset_for_gpu_lost();
         self.ssd_builder.invalidate_all();
         self.scanout_stats.reset();
+        self.retired_surface_buffers.clear();
         self.shm_commits.clear();
         self.fallback_surfaces.clear();
         self.window_snapshots.clear();
@@ -1700,12 +1720,20 @@ impl StageBSceneHost {
             SurfaceBufferExtract::FallbackNew(buf) => buf,
             SurfaceBufferExtract::FallbackRemoved => {
                 self.fallback_surfaces.remove(&surface_id);
+                if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
                 return None;
             }
             SurfaceBufferExtract::FallbackUnchanged => {
                 return self.fallback_surfaces.get(&surface_id).cloned();
             }
-            SurfaceBufferExtract::None => return None,
+            SurfaceBufferExtract::None => {
+                if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
+                return None;
+            }
         };
 
         let is_fallback = extracted.commit.is_none();
@@ -1713,6 +1741,9 @@ impl StageBSceneHost {
         // 1. Check `wp_single_pixel_buffer_v1` BEFORE assigning a `ClientBufferId` so transient
         //    single-pixel buffers never allocate or retain entries in `state.buffer_ids`.
         if let Ok(spb) = get_single_pixel_buffer(&extracted.wl_buffer) {
+            if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                self.evict_client_buffers(&[prev_retired]);
+            }
             let rgba = SinglePixelTextureCache::rgba8_from_wp_u32(spb.r, spb.g, spb.b, spb.a);
             if is_fallback {
                 extracted.wl_buffer.release();
@@ -1740,7 +1771,37 @@ impl StageBSceneHost {
             return Some(resolved);
         }
 
-        let buffer_id = state.client_buffer_id(&extracted.wl_buffer);
+        // Resolve the unified `ClientBufferId`. When a client legally commits a `wl_buffer` and
+        // immediately destroys it while keeping the surface mapped (`!wl_buffer.is_alive()`),
+        // cache its retired ID per surface so subsequent frames reuse the existing GPU texture
+        // instead of allocating a fresh `ClientBufferId` every frame, and evict it once replaced
+        // or when the surface unmaps.
+        let buffer_id = if extracted.wl_buffer.is_alive() {
+            let live_id = state.client_buffer_id(&extracted.wl_buffer);
+            if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id)
+                && prev_retired != live_id
+            {
+                self.evict_client_buffers(&[prev_retired]);
+            }
+            live_id
+        } else {
+            let wl_buf_obj = extracted.wl_buffer.id();
+            if let Some((cached_obj, cached_id)) = self.retired_surface_buffers.get(&surface_id)
+                && *cached_obj == wl_buf_obj
+            {
+                *cached_id
+            } else {
+                let retired_id = state.client_buffer_id(&extracted.wl_buffer);
+                if let Some((_, prev_retired)) = self
+                    .retired_surface_buffers
+                    .insert(surface_id.clone(), (wl_buf_obj, retired_id))
+                    && prev_retired != retired_id
+                {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
+                retired_id
+            }
+        };
 
         // 2. DMA-BUF fast path (zero-copy external memory import).
         if let Ok(dmabuf) = get_dmabuf(&extracted.wl_buffer) {
