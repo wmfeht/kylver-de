@@ -2,14 +2,23 @@
 //! zero-copy DMA-BUF export bridge, and out-of-process Rune panel renderer host.
 
 pub mod atlas_mirror;
+pub mod client_import;
 pub mod device;
 pub mod direct_scanout;
 pub mod dmabuf_bridge;
 pub mod error;
 pub mod explicit_sync;
+pub mod format_table;
 pub mod panel_host;
 
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
+pub use client_import::{
+    ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
+    DmabufPlaneDesc, ImportedClientTexture, MAX_DMABUF_PLANES, ShmTextureCache,
+    SinglePixelTextureCache, encode_foreign_queue_acquire, encode_foreign_queue_release,
+    foreign_queue_acquire_barrier, foreign_queue_release_barrier, record_foreign_queue_acquire,
+    record_foreign_queue_release,
+};
 pub use device::{
     DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
 };
@@ -27,6 +36,12 @@ pub use error::GpuError;
 pub use explicit_sync::{
     AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, ReleaseSyncHandle, SyncMode,
     SyncPoolStats,
+};
+pub use format_table::{
+    CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB2101010,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
+    ShmPixelFormat, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888, fourcc_to_client_format,
+    vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
 pub use panel_host::{MemfdPanelHost, MemfdPanelSurface, PanelId};
 
