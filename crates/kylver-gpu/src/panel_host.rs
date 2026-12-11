@@ -21,7 +21,7 @@ use tracing::{debug, info};
 
 use crate::atlas_mirror::MirrorAtlas;
 use crate::device::VulkanHostContext;
-use crate::dmabuf_bridge::{PanelRenderOutput, PanelRenderTarget};
+use crate::dmabuf_bridge::{ExportedDmabuf, PanelRenderOutput, PanelRenderTarget};
 use crate::error::GpuError;
 
 // Compile-time ABI guard: the `memfd` ring wire format packs 128-byte `rune::render::Instance`
@@ -196,6 +196,13 @@ impl PanelBackingTarget {
         }
     }
 
+    const fn exported_dmabuf(&self) -> Option<&ExportedDmabuf> {
+        match self {
+            Self::Legacy(PanelRenderTarget::Dmabuf(target)) => Some(target.dmabuf()),
+            Self::Legacy(PanelRenderTarget::Offscreen(_)) | Self::InternalTexture(_) => None,
+        }
+    }
+
     const fn is_internal_texture(&self) -> bool {
         matches!(self, Self::InternalTexture(_))
     }
@@ -296,6 +303,18 @@ impl MemfdPanelSurface {
     #[must_use]
     pub const fn is_dmabuf(&self) -> bool {
         self.target.is_dmabuf()
+    }
+
+    /// Returns the live [`ExportedDmabuf`] backing this panel when allocated as a zero-copy Vulkan
+    /// DMA-BUF target (`PanelTargetMode::DmabufOrPixels` on DMA-BUF-capable drivers), independent
+    /// of [`Self::output`].
+    ///
+    /// Allows bare-metal DRM backends to export the panel's scanout framebuffer for KMS hardware
+    /// overlay promotion while still sampling [`Self::texture_view`] inside single-pass
+    /// compositing.
+    #[must_use]
+    pub const fn exported_dmabuf(&self) -> Option<&ExportedDmabuf> {
+        self.target.exported_dmabuf()
     }
 
     /// Returns `true` if this panel renders directly into an internal `wgpu::Texture`
