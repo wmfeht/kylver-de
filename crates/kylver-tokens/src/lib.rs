@@ -14,12 +14,12 @@ pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
 pub use error::TokenError;
 pub use loader::{
     BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, SpaceOverride,
-    SurfaceEffectsOverride, SurfaceOverride, TextOverride, ThemeOverride, ThemeSnapshot,
-    ThemeStore, TransparencyOverride, TypeOverride, available_theme_names_in_dirs,
-    default_themes_dirs, discover_themes_in_dirs, load_merged_from_paths,
-    load_merged_from_paths_with_dirs, load_merged_from_paths_with_state, normalize_theme_slug,
-    resolve_theme_default, resolve_theme_in_dirs, themes_dirs_for_paths, user_theme_path,
-    user_themes_dir,
+    SurfaceEffectsOverride, SurfaceOverride, TextOverride, ThemeCatalogInfo, ThemeOverride,
+    ThemeSnapshot, ThemeStore, TransparencyOverride, TypeOverride, available_theme_catalog_in_dirs,
+    available_theme_names_in_dirs, default_themes_dirs, discover_themes_in_dirs,
+    load_merged_from_paths, load_merged_from_paths_with_dirs, load_merged_from_paths_with_state,
+    normalize_theme_slug, resolve_theme_default, resolve_theme_in_dirs, themes_dirs_for_paths,
+    user_theme_path, user_themes_dir,
 };
 pub use presets::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, bundled_preset_names, bundled_presets,
@@ -608,5 +608,354 @@ glow_blur = 0.0
             back_snap.tokens.wallpaper.as_deref(),
             Some(ef_img.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn surface_effects_tokens_backwards_compat_and_explicit_toggles() {
+        // Legacy [effects] table without explicit toggle/border flags deserializes cleanly.
+        let legacy: SurfaceEffectsTokens = toml::from_str(
+            r#"
+shadow_blur = 16.0
+shadow_spread = -1.0
+shadow_offset_y = 5.0
+glow_blur = 14.0
+glow_spread = 2.0
+"#,
+        )
+        .expect("legacy SurfaceEffectsTokens must parse");
+        assert_eq!(legacy.shadow_blur, 16.0);
+        assert_eq!(legacy.glow_blur, 14.0);
+        assert_eq!(legacy.glow_enabled, None);
+        assert!(!legacy.bar_glow);
+        assert_eq!(legacy.shadow_enabled, None);
+        assert!(!legacy.bar_shadow);
+        assert!(legacy.panel_border);
+        assert!(legacy.bar_border);
+
+        // Explicit flags deserialize and round-trip cleanly.
+        let explicit: SurfaceEffectsTokens = toml::from_str(
+            r#"
+shadow_blur = 20.0
+shadow_spread = 0.0
+shadow_offset_y = 6.0
+glow_blur = 18.0
+glow_spread = 0.0
+glow_enabled = false
+bar_glow = true
+shadow_enabled = true
+bar_shadow = true
+panel_border = false
+bar_border = false
+"#,
+        )
+        .expect("explicit SurfaceEffectsTokens must parse");
+        assert_eq!(explicit.glow_enabled, Some(false));
+        assert!(explicit.bar_glow);
+        assert_eq!(explicit.shadow_enabled, Some(true));
+        assert!(explicit.bar_shadow);
+        assert!(!explicit.panel_border);
+        assert!(!explicit.bar_border);
+
+        let serialized = toml::to_string_pretty(&explicit).expect("serialize explicit effects");
+        let reparsed: SurfaceEffectsTokens =
+            toml::from_str(&serialized).expect("reparse explicit effects");
+        assert_eq!(reparsed, explicit);
+
+        // Sparse ThemeOverride applies explicit toggles without erasing blur values.
+        let ov = ThemeOverride::from_toml_str(
+            r#"
+[effects]
+glow_enabled = false
+bar_glow = true
+shadow_enabled = false
+bar_shadow = true
+panel_border = false
+bar_border = false
+"#,
+        )
+        .expect("sparse effects override must parse");
+        let mut tokens = SemanticTokens::dark_default();
+        ov.apply_to(&mut tokens);
+        assert_eq!(tokens.effects.glow_enabled, Some(false));
+        assert_eq!(tokens.effects.glow_blur, 18.0);
+        assert!(tokens.effects.bar_glow);
+        assert_eq!(tokens.effects.shadow_enabled, Some(false));
+        assert_eq!(tokens.effects.shadow_blur, 20.0);
+        assert!(tokens.effects.bar_shadow);
+        assert!(!tokens.effects.panel_border);
+        assert!(!tokens.effects.bar_border);
+    }
+
+    #[test]
+    fn theme_store_persist_user_override_merges_atomically_and_preserves_unrelated_keys() {
+        let dir = TempDir::new().expect("tempdir");
+        let user_path = dir.path().join("theme.toml");
+
+        fs::write(
+            &user_path,
+            r#"
+preset = "tokyo-night"
+custom_user_note = "keep-me"
+
+[typography]
+extra_key = 42
+
+[custom_section]
+foo = "bar"
+"#,
+        )
+        .expect("write seed theme.toml");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        store
+            .persist_user_override(&ThemeOverride {
+                roundness: Some(3.5),
+                base_radius: Some(6.0),
+                wallpaper: Some("/tmp/kylver-test-wp.png".to_owned()),
+                wallpaper_fit: Some(WallpaperFit::Contain),
+                typography: Some(TypeOverride {
+                    sans: Some("IBM Plex Sans".to_owned()),
+                    mono: Some("JetBrainsMono Nerd Font".to_owned()),
+                    base_size: Some(14.0),
+                }),
+                transparency: Some(TransparencyOverride {
+                    surface_opacity: Some(0.85),
+                    raised_opacity: Some(0.90),
+                    frosted_glass: Some(false),
+                    backdrop_blur: Some(12.0),
+                    unfocused_multiplier: Some(1.25),
+                }),
+                effects: Some(SurfaceEffectsOverride {
+                    glow_blur: Some(28.0),
+                    glow_enabled: Some(false),
+                    bar_glow: Some(true),
+                    shadow_enabled: Some(true),
+                    bar_shadow: Some(true),
+                    panel_border: Some(false),
+                    bar_border: Some(false),
+                    ..SurfaceEffectsOverride::default()
+                }),
+                motion: Some(MotionOverride {
+                    animations_enabled: Some(false),
+                    workspace_slide_gap: Some(48.0),
+                    ..MotionOverride::default()
+                }),
+                ..ThemeOverride::default()
+            })
+            .expect("persist_user_override must succeed");
+
+        // Unrelated user keys and sections must survive intact.
+        let raw = fs::read_to_string(&user_path).expect("read updated theme.toml");
+        let table: toml::Table = toml::from_str(&raw).expect("parse updated theme.toml");
+        assert_eq!(
+            table.get("custom_user_note").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            table
+                .get("custom_section")
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("foo"))
+                .and_then(toml::Value::as_str),
+            Some("bar")
+        );
+        assert_eq!(
+            table
+                .get("typography")
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("extra_key"))
+                .and_then(toml::Value::as_integer),
+            Some(42)
+        );
+
+        let snap = store.reload();
+        assert_eq!(snap.active_preset, "tokyo-night");
+        assert!((snap.tokens.roundness - MAX_ROUNDNESS).abs() < 1e-6);
+        assert_eq!(snap.tokens.base_radius, 6.0);
+        assert_eq!(
+            snap.tokens.wallpaper.as_deref(),
+            Some("/tmp/kylver-test-wp.png")
+        );
+        assert_eq!(snap.tokens.wallpaper_fit, WallpaperFit::Contain);
+        assert_eq!(snap.tokens.typography.sans, "IBM Plex Sans");
+        assert_eq!(snap.tokens.typography.base_size, 14.0);
+        assert!((snap.tokens.transparency.surface_opacity - 0.85).abs() < 1e-6);
+        assert!((snap.tokens.transparency.raised_opacity - 0.90).abs() < 1e-6);
+        assert!(!snap.tokens.transparency.frosted_glass);
+        assert_eq!(snap.tokens.transparency.backdrop_blur, 12.0);
+        assert!((snap.tokens.transparency.unfocused_multiplier - 1.25).abs() < 1e-6);
+        assert_eq!(snap.tokens.effects.glow_blur, 28.0);
+        assert_eq!(snap.tokens.effects.glow_enabled, Some(false));
+        assert!(snap.tokens.effects.bar_glow);
+        assert_eq!(snap.tokens.effects.shadow_enabled, Some(true));
+        assert!(snap.tokens.effects.bar_shadow);
+        assert!(!snap.tokens.effects.panel_border);
+        assert!(!snap.tokens.effects.bar_border);
+        assert!(!snap.tokens.motion.animations_enabled);
+        assert_eq!(snap.tokens.motion.workspace_slide_gap, 48.0);
+
+        // Clearing wallpaper via Some("") removes the key cleanly.
+        store
+            .persist_user_override(&ThemeOverride {
+                wallpaper: Some(String::new()),
+                ..ThemeOverride::default()
+            })
+            .expect("clear wallpaper");
+        let raw_after_clear = fs::read_to_string(&user_path).expect("read cleared theme.toml");
+        let table_after_clear: toml::Table =
+            toml::from_str(&raw_after_clear).expect("parse cleared theme.toml");
+        assert!(!table_after_clear.contains_key("wallpaper"));
+        let reloaded_clear = store.reload();
+        assert_eq!(reloaded_clear.tokens.wallpaper, None);
+
+        // Store with user_path = None is a clean no-op.
+        let headless = ThemeStore::load_from_paths(None, None);
+        headless
+            .persist_user_override(&ThemeOverride {
+                roundness: Some(0.5),
+                ..ThemeOverride::default()
+            })
+            .expect("no-op when user_path is None");
+    }
+
+    #[test]
+    fn theme_store_reset_user_overrides_preserves_preset_and_strips_overrides() {
+        let dir = TempDir::new().expect("tempdir");
+        let user_path = dir.path().join("theme.toml");
+
+        fs::write(
+            &user_path,
+            r##"
+preset = "nord"
+roundness = 160
+
+[surface]
+accent = "#ff55aa"
+
+[effects]
+glow_enabled = false
+panel_border = false
+"##,
+        )
+        .expect("write overridden theme.toml");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        let before = store.snapshot();
+        assert_eq!(before.active_preset, "nord");
+        assert!((before.tokens.roundness - 1.6).abs() < 1e-6);
+        assert_eq!(before.tokens.effects.glow_enabled, Some(false));
+
+        store
+            .reset_user_overrides()
+            .expect("reset_user_overrides must succeed");
+
+        let raw = fs::read_to_string(&user_path).expect("read reset theme.toml");
+        let table: toml::Table = toml::from_str(&raw).expect("parse reset theme.toml");
+        assert_eq!(table.len(), 1);
+        assert_eq!(
+            table.get("preset").and_then(toml::Value::as_str),
+            Some("nord")
+        );
+
+        let after = store.reload();
+        assert_eq!(after.active_preset, "nord");
+        assert_eq!(after.tokens, nord());
+
+        // When no preset key exists in theme.toml, falls back to active_preset from snapshot.
+        fs::write(&user_path, "roundness = 50\n").expect("write preset-less overrides");
+        let fallback_store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        fallback_store
+            .reset_user_overrides()
+            .expect("reset without preset key");
+        let raw_default = fs::read_to_string(&user_path).expect("read default reset");
+        let table_default: toml::Table = toml::from_str(&raw_default).expect("parse default reset");
+        assert_eq!(
+            table_default.get("preset").and_then(toml::Value::as_str),
+            Some(DEFAULT_PRESET_NAME)
+        );
+
+        // No-op when user_path is None.
+        let headless = ThemeStore::load_from_paths(None, None);
+        headless
+            .reset_user_overrides()
+            .expect("no-op when user_path is None");
+    }
+
+    #[test]
+    fn theme_store_available_theme_catalog_lists_builtins_and_custom_themes() {
+        let dir = TempDir::new().expect("tempdir");
+        let themes_dir = dir.path().join("themes");
+        fs::create_dir_all(&themes_dir).expect("mkdir themes");
+        let user_path = dir.path().join("theme.toml");
+
+        let everforest_path = themes_dir.join("everforest.toml");
+        fs::write(
+            &everforest_path,
+            r##"
+name = "everforest"
+[surface]
+base = "#2d353b"
+accent = "#7fbbb3"
+"##,
+        )
+        .expect("write everforest.toml");
+
+        let custom_nord_path = themes_dir.join("nord.toml");
+        fs::write(
+            &custom_nord_path,
+            r##"
+preset = "nord"
+[surface]
+accent = "#bf616a"
+"##,
+        )
+        .expect("write custom nord.toml");
+
+        // Malformed custom file should be skipped gracefully.
+        fs::write(themes_dir.join("broken.toml"), "[[[invalid toml")
+            .expect("write malformed theme");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path));
+        let catalog = store.available_theme_catalog();
+
+        // 6 bundled presets + 1 valid custom theme (`everforest`).
+        assert_eq!(catalog.len(), BUNDLED_PRESET_NAMES.len() + 1);
+        assert!(!catalog.iter().any(|entry| entry.slug == "broken"));
+
+        let dark = catalog
+            .iter()
+            .find(|entry| entry.slug == "kylver-dark")
+            .expect("kylver-dark must be present");
+        assert!(!dark.is_custom);
+        assert_eq!(dark.path, None);
+        assert!(!dark.tokens.is_light);
+
+        let light = catalog
+            .iter()
+            .find(|entry| entry.slug == "kylver-light")
+            .expect("kylver-light must be present");
+        assert!(!light.is_custom);
+        assert_eq!(light.path, None);
+        assert!(light.tokens.is_light);
+
+        let ef = catalog
+            .iter()
+            .find(|entry| entry.slug == "everforest")
+            .expect("everforest must be present");
+        assert!(ef.is_custom);
+        assert_eq!(ef.path.as_deref(), Some(everforest_path.as_path()));
+        assert_eq!(ef.tokens.surface.base.to_hex_rgb(), "#2d353b");
+        assert_eq!(ef.tokens.surface.accent.to_hex_rgb(), "#7fbbb3");
+
+        let custom_nord = catalog
+            .iter()
+            .find(|entry| entry.slug == "nord")
+            .expect("custom nord must be present");
+        assert!(custom_nord.is_custom);
+        assert_eq!(
+            custom_nord.path.as_deref(),
+            Some(custom_nord_path.as_path())
+        );
+        assert_eq!(custom_nord.tokens.surface.accent.to_hex_rgb(), "#bf616a");
     }
 }
