@@ -347,6 +347,7 @@ impl AsyncCaptureReadback {
             slot.state = SlotState::Idle;
         }
         self.next_slot_cursor = 0;
+        self.buffer_allocation_count = 0;
     }
 
     /// Encodes a cropped `copy_texture_to_buffer` command into the caller's `encoder` targeting an
@@ -358,8 +359,11 @@ impl AsyncCaptureReadback {
     ///
     /// # Errors
     /// - Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
-    /// - Returns [`GpuError::InvalidDimensions`] if `src_size` or `crop` is empty or out of bounds.
-    /// - Returns [`GpuError::SurfacePresent`] if `src_format` is not an 8-bit RGBA/BGRA format.
+    /// - Returns [`GpuError::InvalidDimensions`] if `src_size` does not match `src_texture`'s
+    ///   dimensions, or if `src_size` or `crop` is empty or out of bounds.
+    /// - Returns [`GpuError::SurfacePresent`] if `src_format` does not match `src_texture`'s
+    ///   format, if `src_format` is not an 8-bit RGBA/BGRA format, or if `src_texture` lacks
+    ///   [`wgpu::TextureUsages::COPY_SRC`].
     /// - Returns [`GpuError::Poll`] if all staging slots are currently busy.
     pub fn encode_copy(
         &mut self,
@@ -374,6 +378,7 @@ impl AsyncCaptureReadback {
             return Err(GpuError::DeviceLost);
         }
         crop.validate(src_size)?;
+        validate_source_texture(src_texture, src_format, src_size)?;
         let pixel_format = CapturePixelFormat::from_wgpu_format(src_format)?;
         let (padded_bytes_per_row, required_bytes) =
             required_staging_layout(crop.width, crop.height)?;
@@ -495,9 +500,13 @@ impl AsyncCaptureReadback {
             return Ok(None);
         };
 
-        ctx.device()
-            .poll(wgpu::PollType::Poll)
-            .map_err(|err| GpuError::Poll(format!("non-blocking capture poll failed: {err}")))?;
+        if let Err(err) = ctx.device().poll(wgpu::PollType::Poll) {
+            let _ = self.mapping_order.pop_front();
+            self.evict_slot(slot_index);
+            return Err(GpuError::Poll(format!(
+                "non-blocking capture poll failed: {err}"
+            )));
+        }
 
         let is_ready = match &self.slots[slot_index].state {
             SlotState::Mapping { ready, .. } => ready.load(Ordering::Acquire),
@@ -526,26 +535,42 @@ impl AsyncCaptureReadback {
         match map_result {
             Some(Ok(())) => {}
             Some(Err(err)) => {
+                self.evict_slot(slot_index);
                 return Err(GpuError::Poll(format!(
                     "async capture staging buffer map failed: {err}"
                 )));
             }
             None => {
+                self.evict_slot(slot_index);
                 return Err(GpuError::Poll(
                     "async capture staging buffer signaled ready without outcome".to_owned(),
                 ));
             }
         }
 
-        let Some(buffer) = self.slots[slot_index].buffer.as_ref() else {
-            return Err(GpuError::Poll(
-                "capture staging buffer missing during unpack".to_owned(),
-            ));
+        let read_result = {
+            let Some(buffer) = self.slots[slot_index].buffer.as_ref() else {
+                self.evict_slot(slot_index);
+                return Err(GpuError::Poll(
+                    "capture staging buffer missing during unpack".to_owned(),
+                ));
+            };
+            match read_mapped_buffer(buffer, meta) {
+                Ok(res) => {
+                    buffer.unmap();
+                    Ok(res)
+                }
+                Err(err) => Err(err),
+            }
         };
 
-        let result = read_mapped_buffer(buffer, meta);
-        buffer.unmap();
-        result.map(Some)
+        match read_result {
+            Ok(res) => Ok(Some(res)),
+            Err(err) => {
+                self.evict_slot(slot_index);
+                Err(err)
+            }
+        }
     }
 
     /// Synchronous one-shot region readback for instant screenshots and `zwlr_screencopy_v1`.
@@ -556,8 +581,11 @@ impl AsyncCaptureReadback {
     ///
     /// # Errors
     /// - Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
-    /// - Returns [`GpuError::InvalidDimensions`] if `src_size` or `crop` is empty or out of bounds.
-    /// - Returns [`GpuError::SurfacePresent`] if `src_format` is not an 8-bit RGBA/BGRA format.
+    /// - Returns [`GpuError::InvalidDimensions`] if `src_size` does not match `src_texture`'s
+    ///   dimensions, or if `src_size` or `crop` is empty or out of bounds.
+    /// - Returns [`GpuError::SurfacePresent`] if `src_format` does not match `src_texture`'s
+    ///   format, if `src_format` is not an 8-bit RGBA/BGRA format, or if `src_texture` lacks
+    ///   [`wgpu::TextureUsages::COPY_SRC`].
     /// - Returns [`GpuError::Poll`] if waiting for GPU completion or mapping the staging buffer
     ///   fails.
     pub fn read_region_sync(
@@ -572,6 +600,7 @@ impl AsyncCaptureReadback {
             return Err(GpuError::DeviceLost);
         }
         crop.validate(src_size)?;
+        validate_source_texture(src_texture, src_format, src_size)?;
         let pixel_format = CapturePixelFormat::from_wgpu_format(src_format)?;
         let (padded_bytes_per_row, required_bytes) =
             required_staging_layout(crop.width, crop.height)?;
@@ -590,15 +619,30 @@ impl AsyncCaptureReadback {
         let pooled_slot = self.find_idle_slot();
         if let Some(slot_index) = pooled_slot {
             self.ensure_slot_capacity(ctx, slot_index, required_bytes);
-            let Some(buffer) = self.slots[slot_index].buffer.as_ref() else {
-                return Err(GpuError::Poll(
-                    "capture readback staging buffer missing after allocation".to_owned(),
-                ));
+            let result = {
+                let Some(buffer) = self.slots[slot_index].buffer.as_ref() else {
+                    self.evict_slot(slot_index);
+                    return Err(GpuError::Poll(
+                        "capture readback staging buffer missing after allocation".to_owned(),
+                    ));
+                };
+                read_region_sync_with_buffer(ctx, src_texture, buffer, crop, meta)
             };
-            read_region_sync_with_buffer(ctx, src_texture, buffer, crop, meta)
+            if result.is_err() {
+                self.evict_slot(slot_index);
+            }
+            result
         } else {
             let temp_buffer = create_staging_buffer(ctx, required_bytes, "kylver-capture-sync-tmp");
             read_region_sync_with_buffer(ctx, src_texture, &temp_buffer, crop, meta)
+        }
+    }
+
+    fn evict_slot(&mut self, slot_index: usize) {
+        if let Some(slot) = self.slots.get_mut(slot_index) {
+            slot.buffer = None;
+            slot.capacity_bytes = 0;
+            slot.state = SlotState::Idle;
         }
     }
 
@@ -745,9 +789,34 @@ fn read_region_sync_with_buffer(
         }
     }
 
-    let result = read_mapped_buffer(buffer, meta);
+    let result = read_mapped_buffer(buffer, meta)?;
     buffer.unmap();
-    result
+    Ok(result)
+}
+
+fn validate_source_texture(
+    src_texture: &wgpu::Texture,
+    src_format: wgpu::TextureFormat,
+    src_size: (u32, u32),
+) -> Result<(), GpuError> {
+    if (src_texture.width(), src_texture.height()) != src_size {
+        return Err(GpuError::InvalidDimensions {
+            width: src_size.0,
+            height: src_size.1,
+        });
+    }
+    if src_texture.format() != src_format {
+        return Err(GpuError::SurfacePresent(format!(
+            "capture source texture format mismatch: declared {src_format:?}, actual {:?}",
+            src_texture.format()
+        )));
+    }
+    if !src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        return Err(GpuError::SurfacePresent(
+            "capture source texture is missing COPY_SRC usage".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn read_mapped_buffer(
@@ -1310,6 +1379,7 @@ mod tests {
         readback.reset_for_gpu_lost();
         assert_eq!(readback.idle_slot_count(), 2);
         assert_eq!(readback.in_flight_count(), 0);
+        assert_eq!(readback.buffer_allocation_count(), 0);
     }
 
     #[test]
@@ -1396,5 +1466,308 @@ mod tests {
             2,
             "shrinking crop must reuse existing larger staging buffer without reallocating"
         );
+    }
+
+    #[test]
+    fn validates_source_texture_size_format_and_copy_src_usage() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut readback = AsyncCaptureReadback::new();
+
+        let src_size = (64_u32, 48_u32);
+        let crop = CaptureCropRect::new(4, 4, 16, 16);
+        let valid_tex = upload_pattern_texture(
+            &ctx,
+            src_size.0,
+            src_size.1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            3,
+        );
+        let no_copy_src_tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-no-copy-src"),
+            size: wgpu::Extent3d {
+                width: src_size.0,
+                height: src_size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-validate-src"),
+            });
+
+        // 1. Mismatched declared src_size vs actual texture dimensions
+        assert!(matches!(
+            readback.encode_copy(
+                &ctx,
+                &mut enc,
+                &valid_tex,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (32, 32),
+                crop,
+            ),
+            Err(GpuError::InvalidDimensions {
+                width: 32,
+                height: 32
+            })
+        ));
+        assert!(matches!(
+            readback.read_region_sync(
+                &ctx,
+                &valid_tex,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (32, 32),
+                crop,
+            ),
+            Err(GpuError::InvalidDimensions {
+                width: 32,
+                height: 32
+            })
+        ));
+
+        // 2. Mismatched declared src_format vs actual texture format
+        assert!(matches!(
+            readback.encode_copy(
+                &ctx,
+                &mut enc,
+                &valid_tex,
+                wgpu::TextureFormat::Bgra8Unorm,
+                src_size,
+                crop,
+            ),
+            Err(GpuError::SurfacePresent(_))
+        ));
+        assert!(matches!(
+            readback.read_region_sync(
+                &ctx,
+                &valid_tex,
+                wgpu::TextureFormat::Bgra8Unorm,
+                src_size,
+                crop,
+            ),
+            Err(GpuError::SurfacePresent(_))
+        ));
+
+        // 3. Missing TextureUsages::COPY_SRC
+        assert!(matches!(
+            readback.encode_copy(
+                &ctx,
+                &mut enc,
+                &no_copy_src_tex,
+                wgpu::TextureFormat::Rgba8Unorm,
+                src_size,
+                crop,
+            ),
+            Err(GpuError::SurfacePresent(_))
+        ));
+        assert!(matches!(
+            readback.read_region_sync(
+                &ctx,
+                &no_copy_src_tex,
+                wgpu::TextureFormat::Rgba8Unorm,
+                src_size,
+                crop,
+            ),
+            Err(GpuError::SurfacePresent(_))
+        ));
+        assert_eq!(
+            readback.buffer_allocation_count(),
+            0,
+            "rejected textures must not allocate any staging buffers"
+        );
+    }
+
+    #[test]
+    fn stale_duplicate_out_of_range_tickets_and_mid_flight_gpu_lost_reset_are_safe() {
+        let mut ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut readback = AsyncCaptureReadback::with_slot_count(2);
+
+        let src_size = (64_u32, 48_u32);
+        let crop = CaptureCropRect::new(2, 2, 20, 14);
+        let tex_1 = upload_pattern_texture(
+            &ctx,
+            src_size.0,
+            src_size.1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            11,
+        );
+
+        // Out-of-range ticket must be ignored safely.
+        readback.begin_map(super::CaptureSlotTicket {
+            slot_index: 99,
+            generation: 1,
+        });
+        assert_eq!(readback.idle_slot_count(), 2);
+
+        // Encode slot 0 -> Mapping, encode slot 1 -> leave in Encoded (mid-flight mix!).
+        let mut enc_0 = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-midflight-0"),
+            });
+        let ticket_0_pre_reset = readback
+            .encode_copy(
+                &ctx,
+                &mut enc_0,
+                &tex_1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                src_size,
+                crop,
+            )
+            .expect("encode slot 0");
+        ctx.queue().submit(Some(enc_0.finish()));
+        readback.begin_map(ticket_0_pre_reset);
+
+        // Duplicate begin_map on an already-Mapping slot must be a no-op (no duplicate queue entry).
+        readback.begin_map(ticket_0_pre_reset);
+        assert_eq!(readback.mapping_order.len(), 1);
+
+        let mut enc_1 = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-midflight-1"),
+            });
+        let ticket_1_pre_reset = readback
+            .encode_copy(
+                &ctx,
+                &mut enc_1,
+                &tex_1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                src_size,
+                crop,
+            )
+            .expect("encode slot 1");
+        drop(enc_1); // intentionally unsubmitted Encoded slot when GPU_LOST hits
+
+        assert_eq!(readback.idle_slot_count(), 0);
+        assert_eq!(readback.in_flight_count(), 2);
+        assert_eq!(readback.buffer_allocation_count(), 2);
+
+        // Trigger GPU_LOST + reset while slot 0 is Mapping and slot 1 is Encoded.
+        ctx.mark_lost();
+        readback.reset_for_gpu_lost();
+        assert_eq!(readback.idle_slot_count(), 2);
+        assert_eq!(readback.in_flight_count(), 0);
+        assert_eq!(readback.buffer_allocation_count(), 0);
+        assert!(readback.mapping_order.is_empty());
+
+        // Recreate GPU context cleanly.
+        ctx.recreate().expect("recreate VulkanHostContext");
+        assert!(
+            readback
+                .try_poll_ready(&ctx)
+                .expect("poll after reset")
+                .is_none()
+        );
+
+        // Re-encode slot 0 on the recreated context; passing pre-reset ticket_0 (same slot_index 0,
+        // older generation) or ticket_1 must NOT map or disturb the newly encoded slot 0!
+        let tex_2 = upload_pattern_texture(
+            &ctx,
+            src_size.0,
+            src_size.1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            77,
+        );
+        let mut enc_post = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-post-reset"),
+            });
+        let ticket_post = readback
+            .encode_copy(
+                &ctx,
+                &mut enc_post,
+                &tex_2,
+                wgpu::TextureFormat::Rgba8Unorm,
+                src_size,
+                crop,
+            )
+            .expect("encode post-reset slot 0");
+        assert_eq!(ticket_post.slot_index(), ticket_0_pre_reset.slot_index());
+        assert_ne!(ticket_post.generation(), ticket_0_pre_reset.generation());
+
+        // Stale tickets ignored before submitting & mapping the real post-reset ticket.
+        readback.begin_map(ticket_0_pre_reset);
+        readback.begin_map(ticket_1_pre_reset);
+        assert!(
+            readback.mapping_order.is_empty(),
+            "stale pre-reset tickets must be rejected even after same-slot re-encoding"
+        );
+
+        ctx.queue().submit(Some(enc_post.finish()));
+        readback.begin_map(ticket_post);
+        let res = poll_until_ready(&mut readback, &ctx);
+        assert_matches_pattern(&res, crop, 77);
+        assert_eq!(readback.buffer_allocation_count(), 1);
+    }
+
+    #[test]
+    fn poisoned_pooled_slot_buffer_is_evicted_on_map_failure() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut readback = AsyncCaptureReadback::with_slot_count(1);
+
+        let src_size = (64_u32, 48_u32);
+        let crop = CaptureCropRect::new(0, 0, 16, 16);
+        let tex = upload_pattern_texture(
+            &ctx,
+            src_size.0,
+            src_size.1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            9,
+        );
+
+        // Prime slot 0 so it holds a real pooled staging buffer.
+        let initial = readback
+            .read_region_sync(&ctx, &tex, wgpu::TextureFormat::Rgba8Unorm, src_size, crop)
+            .expect("initial sync capture");
+        assert_matches_pattern(&initial, crop, 9);
+        assert_eq!(readback.buffer_allocation_count(), 1);
+        assert!(readback.slots[0].buffer.is_some());
+
+        // Inject a signaled-ready Mapping state whose outcome is `None` (map error path):
+        // try_poll_ready must return Err(GpuError::Poll) AND evict slot 0's staging buffer so
+        // no potentially poisoned/mapped buffer can ever be reused.
+        readback.slots[0].state = super::SlotState::Mapping {
+            meta: super::CopyMetadata {
+                generation: 999,
+                width: crop.width,
+                height: crop.height,
+                padded_bytes_per_row: 256,
+                required_bytes: 256 * u64::from(crop.height),
+                pixel_format: CapturePixelFormat::Rgba8Opaque,
+            },
+            ready: Arc::new(AtomicBool::new(true)),
+            outcome: Arc::new(Mutex::new(None)),
+        };
+        readback.mapping_order.push_back(0);
+
+        assert!(matches!(
+            readback.try_poll_ready(&ctx),
+            Err(GpuError::Poll(_))
+        ));
+        assert!(
+            readback.slots[0].buffer.is_none(),
+            "failed map/read must evict the pooled staging buffer"
+        );
+        assert_eq!(readback.slots[0].capacity_bytes, 0);
+        assert_eq!(readback.idle_slot_count(), 1);
+
+        // Next capture allocates a fresh buffer cleanly and succeeds.
+        let recovered = readback
+            .read_region_sync(&ctx, &tex, wgpu::TextureFormat::Rgba8Unorm, src_size, crop)
+            .expect("capture after slot eviction must allocate fresh buffer and succeed");
+        assert_matches_pattern(&recovered, crop, 9);
+        assert_eq!(readback.buffer_allocation_count(), 2);
     }
 }

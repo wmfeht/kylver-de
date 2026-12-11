@@ -10,11 +10,11 @@ struct BlurUniforms {
     blur_params: vec4<f32>,
     // `[uv_min_x, uv_min_y, uv_max_x, uv_max_y]` clamped texture sampling bounds.
     uv_bounds: vec4<f32>,
-    // Straight RGBA frosted-glass tint `[r, g, b, a]`.
+    // Straight RGBA frosted-glass tint `[r, g, b, a]` (linearized on sRGB targets).
     tint_rgba: vec4<f32>,
-    // `[shadow_offset_x, shadow_offset_y, shadow_radius_px, _pad]`.
+    // `[shadow_offset_x, shadow_offset_y, shadow_radius_px, shadow_opacity]`.
     shadow_params: vec4<f32>,
-    // Straight RGBA drop-shadow color `[r, g, b, a]`.
+    // Straight RGBA drop-shadow color `[r, g, b, a]` (linearized on sRGB targets).
     shadow_color: vec4<f32>,
 };
 
@@ -109,17 +109,17 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let center = rect_origin + half_size;
     let dist = rounded_rect_sdf(pos.xy - center, half_size, u.output_and_style.z);
     let coverage = 1.0 - smoothstep(-0.5, 0.5, dist);
-    let final_alpha = coverage * clamp(u.output_and_style.w, 0.0, 1.0);
-    if (final_alpha <= 0.0) {
+    if (coverage <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
     let inv_size = vec2<f32>(1.0, 1.0) / max(u.output_and_style.xy, vec2<f32>(1.0, 1.0));
     let uv = clamp(pos.xy * inv_size, u.uv_bounds.xy, u.uv_bounds.zw);
     let blurred = textureSampleLevel(src_tex, src_sampler, uv, 0.0);
-    let tint_a = clamp(u.tint_rgba.a, 0.0, 1.0);
+    let opacity = clamp(u.output_and_style.w, 0.0, 1.0);
+    let tint_a = clamp(u.tint_rgba.a, 0.0, 1.0) * opacity;
     let rgb = mix(blurred.rgb, u.tint_rgba.rgb, tint_a);
-    return vec4<f32>(rgb * final_alpha, final_alpha);
+    return vec4<f32>(rgb * coverage, coverage);
 }
 
 // Analytical rounded-rect soft drop shadow masked cleanly outside the panel's rounded rect
@@ -146,7 +146,7 @@ fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let alpha = clamp(u.shadow_color.a, 0.0, 1.0)
         * falloff
         * outside_panel
-        * clamp(u.output_and_style.w, 0.0, 1.0);
+        * clamp(u.shadow_params.w, 0.0, 1.0);
     if (alpha <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
