@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kylver_kit::{IconName, KylverLook, ScrollBar};
+use kylver_luau::{MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, format_key_chord, validate_chord};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
     BarBackgroundMode, BarLayoutConfig, BarPosition, BarZone, EditorTarget, LauncherLayout,
@@ -741,13 +742,26 @@ impl SettingsState {
         changed
     }
 
-    /// Window-level fallback keyboard handler (`Esc` cancels recording, dismisses popovers, or
-    /// closes the Settings window).
+    /// Window-level fallback keyboard handler (`Esc` cancels recording, dismisses popovers, disarms
+    /// reset confirmation, or closes the Settings window; when keybind recording is active, captures
+    /// the next non-modifier key chord cleanly).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if ev.key == Key::Escape && !tx.key_repeat() {
-            if self.recording_keybind.take().is_some() {
+        if let Some(active_id) = self.recording_keybind.clone() {
+            if tx.key_repeat() {
                 return true;
             }
+            if ev.key == Key::Escape {
+                self.recording_keybind = None;
+                return true;
+            }
+            if let Some(chord) = key_event_to_chord(ev) {
+                self.set_keybind(&active_id, &chord);
+            }
+            // Modifier-only / lock keys wait without finishing recording.
+            return true;
+        }
+
+        if ev.key == Key::Escape && !tx.key_repeat() {
             if self.font_picker_sans.close_open_popover(true, tx) {
                 return true;
             }
@@ -756,6 +770,10 @@ impl SettingsState {
             }
             if self.open_choice.is_some() {
                 self.open_choice = None;
+                return true;
+            }
+            if self.confirm_reset_all {
+                self.confirm_reset_all = false;
                 return true;
             }
             self.close(tx);
@@ -1068,6 +1086,252 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
+    // ── Page 5: Keybinds ──────────────────────────────────────────────────────
+
+    /// Begins or toggles interactive key chord capture for action `id`.
+    pub fn start_recording_keybind(&mut self, id: &str) {
+        self.open_choice = None;
+        self.close_font_pickers();
+        self.save_error = None;
+        if self.recording_keybind.as_deref() == Some(id) {
+            self.recording_keybind = None;
+        } else {
+            self.recording_keybind = Some(id.to_owned());
+        }
+    }
+
+    /// Cancels any active keybind chord capture without mutating `keybinds.toml`.
+    pub fn cancel_recording_keybind(&mut self) {
+        self.recording_keybind = None;
+    }
+
+    /// Validates and persists a chord override for action `id`, refreshing conflicts immediately.
+    pub fn set_keybind(&mut self, id: &str, chord: &str) {
+        self.recording_keybind = None;
+        let parsed = match validate_chord(chord) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.save_error = Some(err.to_string());
+                self.status_banner = None;
+                return;
+            }
+        };
+        let canonical = format_key_chord(&parsed);
+        self.record_host_result(self.host.set_keybind(id, &canonical), None);
+        self.refresh_from_host();
+
+        if self.save_error.is_none()
+            && let Some(entry) = self.keybinds.iter().find(|kb| kb.id == id)
+            && !entry.conflict_with.is_empty()
+        {
+            let others: Vec<String> = entry
+                .conflict_with
+                .iter()
+                .map(|other_id| {
+                    self.keybinds
+                        .iter()
+                        .find(|kb| kb.id == *other_id)
+                        .map_or_else(|| other_id.clone(), |kb| kb.label.clone())
+                })
+                .collect();
+            self.status_banner = Some(format!(
+                "Chord {} for {} conflicts with: {}",
+                entry.current_chord,
+                entry.label,
+                others.join(", ")
+            ));
+        }
+    }
+
+    /// Restores keybind `id` back to its built-in default chord.
+    pub fn reset_keybind(&mut self, id: &str) {
+        if self.recording_keybind.as_deref() == Some(id) {
+            self.recording_keybind = None;
+        }
+        self.record_host_result(self.host.reset_keybind(id), None);
+        self.refresh_from_host();
+    }
+
+    /// Updates window resize step (`16..=160 px`) in `keybinds.toml`.
+    pub fn set_resize_step_px(&mut self, px: i32) {
+        let clamped = px.clamp(MIN_RESIZE_STEP_PX, MAX_RESIZE_STEP_PX);
+        self.record_host_result(self.host.set_resize_step_px(clamped), None);
+        self.refresh_from_host();
+    }
+
+    /// Resets all keybinds and resize step back to built-in defaults.
+    pub fn reset_all_keybinds(&mut self) {
+        self.recording_keybind = None;
+        self.record_host_result(
+            self.host.reset_all_keybinds(),
+            Some("Reset all keybinds to defaults".to_owned()),
+        );
+        self.refresh_from_host();
+    }
+
+    /// Triggers compositor workflow reload for `keybinds.luau` and `keybinds.toml`.
+    pub fn reload_workflows(&mut self) {
+        self.record_host_result(
+            self.host.reload_workflows(),
+            Some("Reloaded Luau workflows and keybinds".to_owned()),
+        );
+        self.refresh_from_host();
+    }
+
+    // ── Page 6: Extensions & Scripts ──────────────────────────────────────────
+
+    /// Activates workspace layout plugin `id` on the compositor.
+    pub fn set_layout(&mut self, id: &str) {
+        self.record_host_result(self.host.set_layout(id), None);
+        self.refresh_from_host();
+    }
+
+    /// Reloads `.luau` window decoration packs on the compositor.
+    pub fn reload_decorations(&mut self) {
+        self.record_host_result(
+            self.host.reload_decorations(),
+            Some("Reloaded window decoration packs".to_owned()),
+        );
+        self.refresh_from_host();
+    }
+
+    /// Selects extension `id` to show its declarative settings schema panel.
+    pub fn select_extension(&mut self, id: &str) {
+        self.selected_extension_id = Some(id.to_owned());
+    }
+
+    /// Toggles visibility of the Luau error traceback box for extension `id`.
+    pub fn toggle_extension_traceback(&mut self, id: &str) {
+        if !self.expanded_tracebacks.remove(id) {
+            self.expanded_tracebacks.insert(id.to_owned());
+        }
+    }
+
+    /// Enables or disables shell extension `id`.
+    pub fn set_extension_enabled(&mut self, id: &str, enabled: bool) {
+        self.record_host_result(self.host.set_extension_enabled(id, enabled), None);
+        self.refresh_from_host();
+    }
+
+    /// Hot-reloads shell extension `id`.
+    pub fn reload_extension(&mut self, id: &str) {
+        self.record_host_result(
+            self.host.reload_extension(id),
+            Some(format!("Reloaded extension `{id}`")),
+        );
+        self.refresh_from_host();
+    }
+
+    /// Appends a non-empty string item to a `StringList` extension setting.
+    pub fn add_extension_string_list_item(&mut self, ext_id: &str, key: &str, raw_item: &str) {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            return;
+        }
+        let mut list = self
+            .extensions
+            .iter()
+            .find(|e| e.id == ext_id)
+            .and_then(|e| e.values.get(key))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        list.push(item.to_owned());
+        let json_list = Value::Array(list.into_iter().map(Value::String).collect());
+        self.update_extension_setting(ext_id, key, json_list);
+    }
+
+    /// Removes the element at `index` from a `StringList` extension setting.
+    pub fn remove_extension_string_list_item(&mut self, ext_id: &str, key: &str, index: usize) {
+        let mut list = self
+            .extensions
+            .iter()
+            .find(|e| e.id == ext_id)
+            .and_then(|e| e.values.get(key))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if index < list.len() {
+            list.remove(index);
+            let json_list = Value::Array(list.into_iter().map(Value::String).collect());
+            self.update_extension_setting(ext_id, key, json_list);
+        }
+    }
+
+    // ── Page 7: System & Integrations ─────────────────────────────────────────
+
+    /// Toggles stay-awake idle inhibition.
+    pub fn set_stay_awake(&mut self, enabled: bool) {
+        self.record_host_result(self.host.set_stay_awake(enabled), None);
+        self.refresh_from_host();
+    }
+
+    /// Updates `[idle] screensaver_secs` (`0..=3600`, `0` disables).
+    pub fn set_screensaver_timeout_secs(&mut self, secs: u64) {
+        let clamped = secs.min(3600);
+        self.update_shell_config(|cfg| cfg.idle.screensaver_secs = clamped);
+    }
+
+    /// Updates `[idle] lock_secs` (`0..=7200`, `0` disables).
+    pub fn set_lock_timeout_secs(&mut self, secs: u64) {
+        let clamped = secs.min(7200);
+        self.update_shell_config(|cfg| cfg.idle.lock_secs = clamped);
+    }
+
+    /// Updates `[general] editor` (blank collapses to `None` for automatic detection).
+    pub fn set_preferred_editor(&mut self, editor: Option<String>) {
+        let cleaned = editor
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let edit_text = cleaned.clone().unwrap_or_default();
+        self.update_shell_config(|cfg| cfg.general.editor = cleaned);
+        self.text_edits.insert(
+            "system-preferred-editor".to_owned(),
+            TextEdit::new(edit_text),
+        );
+    }
+
+    // ── Page 8: About & Diagnostics ───────────────────────────────────────────
+
+    /// Reloads theme, shell config, extensions, decorations, and workflows across the desktop.
+    pub fn reload_all(&mut self) {
+        self.record_host_result(
+            self.host.reload_all(),
+            Some("Reloaded theme, shell config, extensions, decorations, and workflows".to_owned()),
+        );
+        self.clear_cached_editors();
+        self.refresh_from_host();
+    }
+
+    /// Arms the two-step `"Reset Defaults"` confirmation on the About page.
+    pub fn arm_reset_all(&mut self) {
+        self.confirm_reset_all = true;
+    }
+
+    /// Cancels the two-step `"Reset Defaults"` confirmation without resetting anything.
+    pub fn cancel_reset_all(&mut self) {
+        self.confirm_reset_all = false;
+    }
+
+    /// Executes the full reset only when [`Self::confirm_reset_all`] is armed.
+    pub fn confirm_reset_all_defaults(&mut self) {
+        if !self.confirm_reset_all {
+            return;
+        }
+        self.confirm_reset_all = false;
+        self.reset_defaults(None);
+    }
+
     /// Opens `target` in the resolved text editor and displays a status banner on success.
     pub fn open_in_editor(&mut self, target: &EditorTarget) {
         match self.host.open_in_editor(target) {
@@ -1118,4 +1382,97 @@ fn build_look(snapshot: &ThemeSnapshot, shell: &ShellConfig, window_active: bool
         .then_some(shell.scrollbars.hover_width as f32);
     KylverLook::from_tokens_with_focus(&snapshot.tokens, window_active)
         .with_scrollbar_hover_width(hover_width)
+}
+
+/// Converts a Rune [`KeyEvent`] into a canonical keybind chord string (e.g. `"Mod+Shift+D"`),
+/// returning `None` for modifier-only / lock keys that should wait during capture.
+#[must_use]
+pub fn key_event_to_chord(ev: &KeyEvent) -> Option<String> {
+    let key_name: String = match &ev.key {
+        Key::Enter => "Return".to_owned(),
+        Key::Tab => "Tab".to_owned(),
+        Key::Backspace => "BackSpace".to_owned(),
+        Key::Delete => "Delete".to_owned(),
+        Key::Insert => "Insert".to_owned(),
+        Key::Left => "Left".to_owned(),
+        Key::Right => "Right".to_owned(),
+        Key::Up => "Up".to_owned(),
+        Key::Down => "Down".to_owned(),
+        Key::Home => "Home".to_owned(),
+        Key::End => "End".to_owned(),
+        Key::PageUp => "Prior".to_owned(),
+        Key::PageDown => "Next".to_owned(),
+        Key::PrintScreen => "Print".to_owned(),
+        Key::Pause => "Pause".to_owned(),
+        Key::ContextMenu => "Menu".to_owned(),
+        Key::BrowserBack => "XF86Back".to_owned(),
+        Key::BrowserForward => "XF86Forward".to_owned(),
+        Key::Function(n) => format!("F{n}"),
+        Key::Command(ch) => char_to_chord_key(*ch, ev.mods.shift)?,
+        Key::Text(txt) => {
+            let mut chars = txt.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            char_to_chord_key(ch, ev.mods.shift)?
+        }
+        Key::Escape | Key::CapsLock | Key::NumLock | Key::ScrollLock => return None,
+        _ => return None,
+    };
+
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if ev.mods.logo || ev.mods.alt || ev.mods.cmd {
+        parts.push("Mod");
+    }
+    if ev.mods.ctrl {
+        parts.push("Ctrl");
+    }
+    if ev.mods.shift {
+        parts.push("Shift");
+    }
+    parts.push(&key_name);
+    let raw = parts.join("+");
+    let parsed = validate_chord(&raw).ok()?;
+    Some(format_key_chord(&parsed))
+}
+
+fn char_to_chord_key(ch: char, shift: bool) -> Option<String> {
+    if ch.is_control() {
+        return None;
+    }
+    if shift {
+        let unshifted = match ch {
+            '!' => Some("1"),
+            '@' => Some("2"),
+            '#' => Some("3"),
+            '$' => Some("4"),
+            '%' => Some("5"),
+            '^' => Some("6"),
+            '&' => Some("7"),
+            '*' => Some("8"),
+            '(' => Some("9"),
+            ')' => Some("0"),
+            _ => None,
+        };
+        if let Some(digit) = unshifted {
+            return Some(digit.to_owned());
+        }
+    }
+    match ch {
+        ' ' => Some("Space".to_owned()),
+        ',' | '<' => Some("Comma".to_owned()),
+        '.' | '>' => Some("Period".to_owned()),
+        '-' | '_' => Some("Minus".to_owned()),
+        '=' | '+' => Some("Equal".to_owned()),
+        '`' | '~' => Some("Grave".to_owned()),
+        '[' | '{' => Some("BracketLeft".to_owned()),
+        ']' | '}' => Some("BracketRight".to_owned()),
+        ';' | ':' => Some("Semicolon".to_owned()),
+        '\'' | '"' => Some("Apostrophe".to_owned()),
+        '/' | '?' => Some("Slash".to_owned()),
+        '\\' | '|' => Some("Backslash".to_owned()),
+        c if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase().to_string()),
+        _ => None,
+    }
 }

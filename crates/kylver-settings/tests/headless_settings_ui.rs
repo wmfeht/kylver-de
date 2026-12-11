@@ -3,18 +3,23 @@
 
 use std::sync::Arc;
 
+use kylver_luau::{
+    DEFAULT_RESIZE_STEP_PX, KeybindCategory, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX,
+};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
-    BarBackgroundMode, BarPosition, BarZone, LauncherLayout, NotificationAnchor,
+    BarBackgroundMode, BarPosition, BarZone, EditorTarget, LauncherLayout, NotificationAnchor,
     NotificationsConfig, PinnedLayout,
 };
 use kylver_settings::{
-    InMemorySettingsHost, KylverSettingsHost, SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsPage,
-    SettingsState, SingleInstanceServer, try_focus_existing_at, view,
+    ExtensionHealth, InMemorySettingsHost, KylverSettingsHost, SETTINGS_HEIGHT, SETTINGS_WIDTH,
+    SettingsPage, SettingsState, SingleInstanceServer, key_event_to_chord, pages,
+    try_focus_existing_at, view,
 };
 use kylver_shell_core::CpuPanelRuntime;
 use kylver_tokens::{ThemeOverride, TypeOverride, WallpaperFit};
-use rune::FontSmoothing;
+use rune::{FontSmoothing, Key, KeyEvent, Mods};
+use serde_json::json;
 
 fn make_runtime(
     host: Arc<InMemorySettingsHost>,
@@ -38,12 +43,7 @@ fn renders_pages_one_through_four_cpu_only_with_instances_and_r8_atlas() {
     let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Appearance);
     assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
 
-    for page in [
-        SettingsPage::Appearance,
-        SettingsPage::Bar,
-        SettingsPage::Launcher,
-        SettingsPage::Notifications,
-    ] {
+    for page in SettingsPage::ALL {
         let _ = rt.update_state(|state, _| {
             state.navigate_to(page);
             true
@@ -134,6 +134,31 @@ fn cross_page_search_filtering_and_match_detection() {
     });
     assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Bar)));
     assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Extensions)));
+
+    // Pages 5-8 cross-page search coverage.
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("keybinds.luau");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Keybinds)));
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("world clocks");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Extensions)));
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("screensaver");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::System)));
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("smithay");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::About)));
 }
 
 #[test]
@@ -425,4 +450,449 @@ fn system_theme_edit_copies_into_user_themes_dir_without_overwriting() {
             .expect("read preserved override")
             .contains("#88c0d0")
     );
+}
+
+#[test]
+fn keybinds_page_recording_conflicts_resize_step_reset_and_luau_handoff() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Keybinds);
+
+    // All 3 keybind categories are populated.
+    let categories_present = rt.inspect_state(|s| {
+        KeybindCategory::ALL
+            .iter()
+            .all(|cat| s.keybinds.iter().any(|kb| kb.category == *cat))
+    });
+    assert!(
+        categories_present,
+        "all 3 keybind categories must be present"
+    );
+
+    // Helper chord conversion sanity checks.
+    let mod_d = KeyEvent {
+        key: Key::Text("d".to_owned()),
+        mods: Mods {
+            logo: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(key_event_to_chord(&mod_d).as_deref(), Some("Mod+D"));
+    let lock_only = KeyEvent {
+        key: Key::CapsLock,
+        mods: Mods::default(),
+    };
+    assert_eq!(key_event_to_chord(&lock_only), None);
+
+    // 1. Start recording on `launcher_toggle`, then press Escape -> cancels without closing!
+    let _ = rt.update_state(|state, tx| {
+        state.start_recording_keybind("launcher_toggle");
+        assert_eq!(state.recording_keybind.as_deref(), Some("launcher_toggle"));
+        let consumed = state.handle_key(&KeyEvent::from(Key::Escape), tx);
+        assert!(consumed);
+        true
+    });
+    assert!(rt.inspect_state(|s| s.recording_keybind.is_none()));
+    assert!(
+        !rt.inspect_state(|s| s.should_close),
+        "Escape during keybind recording must NOT close the Settings window"
+    );
+
+    // 2. Start recording again: lock/modifier-only key waits without finishing recording.
+    let _ = rt.update_state(|state, tx| {
+        state.start_recording_keybind("launcher_toggle");
+        let consumed = state.handle_key(&lock_only, tx);
+        assert!(consumed);
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.recording_keybind.clone()),
+        Some("launcher_toggle".to_owned())
+    );
+
+    // Render while recording to ensure "Press keys..." state renders cleanly.
+    let commit = rt
+        .step_frame(0.016, PanelGlassSpec::default())
+        .expect("step_frame while recording")
+        .expect("recording frame commit");
+    assert!(commit.instance_count > 10);
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+
+    // 3. Pressing Mod+D commits the new chord and clears recording.
+    let _ = rt.update_state(|state, tx| {
+        assert!(state.handle_key(&mod_d, tx));
+        true
+    });
+    assert!(rt.inspect_state(|s| s.recording_keybind.is_none()));
+    let launcher_kb = rt
+        .inspect_state(|s| {
+            s.keybinds
+                .iter()
+                .find(|kb| kb.id == "launcher_toggle")
+                .cloned()
+        })
+        .expect("launcher_toggle keybind");
+    assert_eq!(launcher_kb.current_chord, "Mod+D");
+    assert!(launcher_kb.overridden);
+    assert!(launcher_kb.conflict_with.is_empty());
+
+    // 4. Binding a duplicate chord (`Mod+Return`, used by `terminal_open`) surfaces conflicts.
+    let mod_enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            logo: true,
+            ..Mods::default()
+        },
+    };
+    let _ = rt.update_state(|state, tx| {
+        state.start_recording_keybind("launcher_toggle");
+        assert!(state.handle_key(&mod_enter, tx));
+        true
+    });
+    let (launcher_conflicts, terminal_conflicts, banner) = rt.inspect_state(|s| {
+        let l = s
+            .keybinds
+            .iter()
+            .find(|kb| kb.id == "launcher_toggle")
+            .expect("launcher")
+            .conflict_with
+            .clone();
+        let t = s
+            .keybinds
+            .iter()
+            .find(|kb| kb.id == "terminal_open")
+            .expect("terminal")
+            .conflict_with
+            .clone();
+        (l, t, s.status_banner.clone())
+    });
+    assert_eq!(launcher_conflicts, vec!["terminal_open"]);
+    assert_eq!(terminal_conflicts, vec!["launcher_toggle"]);
+    assert!(
+        banner
+            .as_deref()
+            .is_some_and(|b| b.contains("conflicts with")),
+        "conflict banner must explain colliding action, got {banner:?}"
+    );
+
+    // Render with conflict badges active.
+    let commit = rt
+        .step_frame(0.016, PanelGlassSpec::default())
+        .expect("step_frame with conflicts")
+        .expect("conflict frame commit");
+    assert!(commit.instance_count > 10);
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+
+    // 5. Per-row reset restores default chord and clears conflicts.
+    let _ = rt.update_state(|state, _| {
+        state.reset_keybind("launcher_toggle");
+        true
+    });
+    let reset_kb = rt
+        .inspect_state(|s| {
+            s.keybinds
+                .iter()
+                .find(|kb| kb.id == "launcher_toggle")
+                .cloned()
+        })
+        .expect("launcher_toggle");
+    assert_eq!(reset_kb.current_chord, "Mod+Space");
+    assert!(!reset_kb.overridden);
+    assert!(reset_kb.conflict_with.is_empty());
+
+    // 6. Resize step clamping & reset-all keybinds.
+    let _ = rt.update_state(|state, _| {
+        state.set_keybind("window_close", "Mod+Q");
+        state.set_resize_step_px(500);
+        assert_eq!(state.resize_step_px, MAX_RESIZE_STEP_PX);
+        state.set_resize_step_px(4);
+        assert_eq!(state.resize_step_px, MIN_RESIZE_STEP_PX);
+        state.set_resize_step_px(96);
+        assert_eq!(state.resize_step_px, 96);
+        state.reset_all_keybinds();
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.resize_step_px),
+        DEFAULT_RESIZE_STEP_PX
+    );
+    assert!(rt.inspect_state(|s| s.keybinds.iter().all(|kb| !kb.overridden)));
+
+    // 7. Opening keybinds.luau and reloading workflows.
+    let _ = rt.update_state(|state, _| {
+        let wf = state
+            .luau_configs
+            .iter()
+            .find(|c| c.id == "kylver.keybinds")
+            .expect("kylver.keybinds luau config")
+            .target
+            .clone();
+        state.open_in_editor(&wf);
+        state.reload_workflows();
+        true
+    });
+    assert_eq!(host.workflow_reloads(), 1);
+    assert!(matches!(
+        host.recorded_editor_opens().last(),
+        Some(EditorTarget::BundledPlugin { entry_file, .. }) if entry_file == "keybinds.luau"
+    ));
+}
+
+#[test]
+fn extensions_page_scripts_toggles_traceback_schema_mutations_and_editor_handoff() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Extensions);
+
+    // 1. Layout & decoration switching, reload, and editor handoff.
+    let _ = rt.update_state(|state, _| {
+        state.set_layout("kylver.dwindle");
+        state.set_decoration("kylver.minimal");
+        state.reload_decorations();
+        let layout_target = state
+            .luau_configs
+            .iter()
+            .find(|c| c.id == "kylver.dwindle")
+            .expect("dwindle layout config")
+            .target
+            .clone();
+        state.open_in_editor(&layout_target);
+        let deco_target = state
+            .decorations
+            .iter()
+            .find(|d| d.id == "kylver.minimal")
+            .expect("minimal decoration")
+            .editor_target
+            .clone();
+        state.open_in_editor(&deco_target);
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.diagnostics.active_layout.clone()),
+        "kylver.dwindle"
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.diagnostics.active_decoration.clone()),
+        "kylver.minimal"
+    );
+    assert_eq!(host.decoration_reloads(), 1);
+    assert_eq!(host.recorded_editor_opens().len(), 2);
+
+    // 2. Enable/disable toggle, reload extension, and Luau error traceback toggle.
+    let _ = rt.update_state(|state, _| {
+        state.set_extension_enabled("kylver.perf", false);
+        state.reload_extension("kylver.clock");
+        state.toggle_extension_traceback("kylver.broken");
+        state.select_extension("kylver.clock");
+        true
+    });
+    let perf = rt
+        .inspect_state(|s| s.extensions.iter().find(|e| e.id == "kylver.perf").cloned())
+        .expect("kylver.perf");
+    assert!(!perf.enabled);
+    assert_eq!(perf.health, ExtensionHealth::Disabled);
+    assert_eq!(host.reloaded_extensions(), vec!["kylver.clock"]);
+    assert!(rt.inspect_state(|s| s.expanded_tracebacks.contains("kylver.broken")));
+
+    // 3. Mutate all declarative schema types on `kylver.clock`: Bool, Int, Float, Enum, String, StringList.
+    let _ = rt.update_state(|state, _| {
+        state.update_extension_setting("kylver.clock", "show_seconds", json!(true));
+        state.update_extension_setting("kylver.clock", "refresh_interval", json!(15));
+        state.update_extension_setting("kylver.clock", "scale", json!(1.5));
+        state.update_extension_setting("kylver.clock", "format", json!("12h"));
+        state.update_extension_setting("kylver.clock", "timezone", json!("Asia/Tokyo"));
+        state.update_extension_setting("kylver.clock", "custom_prefix", json!("LOC "));
+        state.add_extension_string_list_item("kylver.clock", "world_clocks", "Berlin");
+        state.remove_extension_string_list_item("kylver.clock", "world_clocks", 1);
+        let clock = state
+            .extensions
+            .iter()
+            .find(|e| e.id == "kylver.clock")
+            .expect("kylver.clock")
+            .clone();
+        let target = pages::extensions::extension_editor_target(state, &clock);
+        state.open_in_editor(&target);
+        true
+    });
+
+    let clock = rt
+        .inspect_state(|s| {
+            s.extensions
+                .iter()
+                .find(|e| e.id == "kylver.clock")
+                .cloned()
+        })
+        .expect("kylver.clock");
+    assert_eq!(clock.values["show_seconds"], json!(true));
+    assert_eq!(clock.values["refresh_interval"], json!(15));
+    assert_eq!(clock.values["scale"], json!(1.5));
+    assert_eq!(clock.values["format"], json!("12h"));
+    assert_eq!(clock.values["timezone"], json!("Asia/Tokyo"));
+    assert_eq!(clock.values["custom_prefix"], json!("LOC "));
+    assert_eq!(clock.values["world_clocks"], json!(["UTC", "Berlin"]));
+    assert!(matches!(
+        host.recorded_editor_opens().last(),
+        Some(EditorTarget::BundledPlugin { entry_file, .. }) if entry_file == "init.luau"
+    ));
+
+    // Render Extensions page with expanded traceback + rich schema controls cleanly.
+    let commit = rt
+        .step_frame(0.016, PanelGlassSpec::default())
+        .expect("step_frame on Extensions")
+        .expect("Extensions frame commit");
+    assert!(commit.instance_count > 20);
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+}
+
+#[test]
+fn system_page_idle_editor_ipc_portal_and_no_display_monitor_controls() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::System);
+
+    // Explicitly verify NO display/monitor configuration exists on the System page.
+    for forbidden in [
+        "monitor",
+        "display",
+        "resolution",
+        "refresh rate",
+        "rotation",
+    ] {
+        assert!(
+            !pages::system::SEARCH_KEYWORDS.contains(forbidden),
+            "System page must not expose display/monitor keyword `{forbidden}`"
+        );
+        let _ = rt.update_state(|state, _| {
+            state.search_query.replace_text(forbidden);
+            true
+        });
+        assert!(
+            !rt.inspect_state(|s| s.page_matches_search(SettingsPage::System)),
+            "System page must not match display/monitor query `{forbidden}`"
+        );
+    }
+    let _ = rt.update_state(|state, _| {
+        state.search_query.clear();
+        true
+    });
+
+    // Stay awake, screensaver & lock timeouts, preferred editor, IPC & portal sync.
+    let _ = rt.update_state(|state, tx| {
+        assert!(!state.diagnostics.stay_awake);
+        state.set_stay_awake(true);
+        assert!(state.diagnostics.stay_awake);
+        state.set_stay_awake(false);
+        assert!(!state.diagnostics.stay_awake);
+
+        state.set_screensaver_timeout_secs(120);
+        assert_eq!(state.shell_config.idle.screensaver_secs, 120);
+        state.set_screensaver_timeout_secs(9_999);
+        assert_eq!(state.shell_config.idle.screensaver_secs, 3600);
+        state.set_screensaver_timeout_secs(0);
+        assert_eq!(state.shell_config.idle.screensaver_secs, 0);
+
+        state.set_lock_timeout_secs(600);
+        assert_eq!(state.shell_config.idle.lock_secs, 600);
+        state.set_lock_timeout_secs(99_999);
+        assert_eq!(state.shell_config.idle.lock_secs, 7200);
+
+        state.set_preferred_editor(Some("  zed --wait  ".to_owned()));
+        assert_eq!(
+            state.shell_config.general.editor.as_deref(),
+            Some("zed --wait")
+        );
+        assert_eq!(state.diagnostics.detected_editor, "zed --wait");
+
+        state.set_preferred_editor(Some("   ".to_owned()));
+        assert_eq!(state.shell_config.general.editor, None);
+        assert_eq!(state.diagnostics.detected_editor, "nvim (foot)");
+
+        assert!(state.diagnostics.compositor_connected);
+        assert!(!state.diagnostics.portal_is_light);
+        state.set_theme_preset("kylver-light", tx);
+        assert!(state.diagnostics.portal_is_light);
+        true
+    });
+
+    let commit = rt
+        .step_frame(0.016, PanelGlassSpec::default())
+        .expect("step_frame on System")
+        .expect("System frame commit");
+    assert!(commit.instance_count > 10);
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+}
+
+#[test]
+fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::About);
+
+    // 1. Extension health counts & path editor handoff.
+    let (active, disabled, errors) = rt.inspect_state(|s| {
+        let mut a = 0usize;
+        let mut d = 0usize;
+        let mut e = 0usize;
+        for ext in &s.extensions {
+            match &ext.health {
+                ExtensionHealth::Active => a += 1,
+                ExtensionHealth::Disabled => d += 1,
+                ExtensionHealth::Error(_) => e += 1,
+            }
+        }
+        (a, d, e)
+    });
+    assert!(active >= 8);
+    assert_eq!(disabled, 0);
+    assert_eq!(errors, 1);
+
+    let _ = rt.update_state(|state, _| {
+        let theme_path = state.diagnostics.theme_path.clone();
+        let ext_dir = state.diagnostics.extensions_dir.clone();
+        state.open_in_editor(&EditorTarget::File(theme_path));
+        state.open_in_editor(&EditorTarget::Directory(ext_dir));
+        state.reload_all();
+        true
+    });
+    assert_eq!(host.reload_all_calls(), 1);
+    assert_eq!(host.recorded_editor_opens().len(), 2);
+
+    // 2. Two-step Reset Defaults confirmation:
+    //    - Confirming while disarmed is a no-op.
+    //    - Arming sets confirm_reset_all without resetting yet.
+    //    - Cancel disarms without resetting.
+    //    - Arm + Confirm resets all defaults and disarms.
+    let _ = rt.update_state(|state, _| {
+        state.set_keybind("window_close", "Mod+Q");
+        state.confirm_reset_all_defaults();
+        true
+    });
+    assert!(host.reset_defaults_calls().is_empty());
+
+    let _ = rt.update_state(|state, _| {
+        state.arm_reset_all();
+        true
+    });
+    assert!(rt.inspect_state(|s| s.confirm_reset_all));
+    assert!(host.reset_defaults_calls().is_empty());
+
+    // Render armed confirmation state ("Confirm Reset" + "Cancel").
+    let commit = rt
+        .step_frame(0.016, PanelGlassSpec::default())
+        .expect("step_frame on About armed reset")
+        .expect("About armed frame commit");
+    assert!(commit.instance_count > 10);
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+
+    let _ = rt.update_state(|state, _| {
+        state.cancel_reset_all();
+        true
+    });
+    assert!(!rt.inspect_state(|s| s.confirm_reset_all));
+    assert!(host.reset_defaults_calls().is_empty());
+
+    let _ = rt.update_state(|state, _| {
+        state.arm_reset_all();
+        state.confirm_reset_all_defaults();
+        true
+    });
+    assert!(!rt.inspect_state(|s| s.confirm_reset_all));
+    assert_eq!(host.reset_defaults_calls(), vec![None]);
+    assert!(rt.inspect_state(|s| s.keybinds.iter().all(|kb| !kb.overridden)));
 }

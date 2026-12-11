@@ -397,6 +397,20 @@ impl LoopData {
                     pressed,
                     repeats,
                 } => {
+                    let is_recording = self
+                        .runtime
+                        .inspect_state(|s| s.recording_keybind.is_some());
+                    if is_recording {
+                        if pressed {
+                            let ev_clone = event.clone();
+                            let _ = self
+                                .runtime
+                                .update_state(|state, tx| state.handle_key(&ev_clone, tx));
+                        }
+                        self.held_key = None;
+                        continue;
+                    }
+
                     if pressed
                         && matches!(event.key, rune::Key::Command('v'))
                         && let Some(pasted) = self.wayland.read_clipboard_utf8(&self.conn)
