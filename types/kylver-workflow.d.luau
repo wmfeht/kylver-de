@@ -49,6 +49,7 @@ export type KylverActions = {
 }
 
 export type KylverApi = {
+	chord: (action_id: string, default_chord: string) -> string,
 	bind: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
 	action: KylverActions,
 	defaults: { [string]: boolean | number | string },
