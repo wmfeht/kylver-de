@@ -49,9 +49,10 @@ pub use tab_strip::{
 pub struct SsdEngine {
     look: KylverLook,
     look_theme_revision: u64,
+    revision: u64,
     animator: DecorationAnimator,
     label_compiler: label::LabelCompiler,
-    resolved_fingerprints: HashMap<WindowId, (u64, u64)>,
+    resolved_fingerprints: HashMap<WindowId, (u64, u64, bool)>,
 }
 
 impl Default for SsdEngine {
@@ -69,10 +70,23 @@ impl SsdEngine {
         Self {
             look,
             look_theme_revision: theme_revision,
+            revision: 0,
             animator: DecorationAnimator::new(),
             label_compiler,
             resolved_fingerprints: HashMap::new(),
         }
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Returns a monotonic revision counter that advances whenever theme tokens, tracked window
+    /// targets, pruned windows, or active decoration animations change (including the final
+    /// settling frame of a spring transition).
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Synchronizes the cached [`KylverLook`] whenever `theme_revision` advances.
@@ -81,14 +95,19 @@ impl SsdEngine {
             self.look = KylverLook::from_tokens(tokens);
             self.look_theme_revision = theme_revision;
             self.resolved_fingerprints.clear();
+            self.bump_revision();
         }
     }
 
     /// Removes animation and fingerprint cache state for closed windows using a caller-supplied
     /// liveness predicate.
     pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) {
-        self.animator.prune_closed_with(&mut is_live);
+        let anim_removed = self.animator.prune_closed_with(&mut is_live);
+        let before_fp = self.resolved_fingerprints.len();
         self.resolved_fingerprints.retain(|&id, _| is_live(id));
+        if anim_removed || self.resolved_fingerprints.len() != before_fp {
+            self.bump_revision();
+        }
     }
 
     /// Removes animation and fingerprint cache state for closed windows.
@@ -106,24 +125,42 @@ impl SsdEngine {
         theme_revision: u64,
     ) {
         self.sync_theme(tokens, theme_revision);
+        let animations_enabled = tokens.motion.animations_enabled;
         let fp = ctx.state_fingerprint();
-        if self.resolved_fingerprints.get(&ctx.window_id) == Some(&(fp, theme_revision))
+        if self.resolved_fingerprints.get(&ctx.window_id)
+            == Some(&(fp, theme_revision, animations_enabled))
             && self.animator.current(ctx.window_id).is_some()
         {
             return;
         }
         let spec = provider.resolve(ctx, theme_revision);
         let resolved = resolve_spec(&spec, tokens, &self.look);
-        self.animator
-            .set_target(ctx.window_id, resolved, tokens.motion.animations_enabled);
+        if self
+            .animator
+            .set_target(ctx.window_id, resolved, animations_enabled)
+        {
+            self.bump_revision();
+        }
         self.resolved_fingerprints
-            .insert(ctx.window_id, (fp, theme_revision));
+            .insert(ctx.window_id, (fp, theme_revision, animations_enabled));
     }
 
     /// Advances all active window decoration springs and continuous animation timers by `dt_secs`.
     /// Returns `true` if another animation frame is needed.
     pub fn tick(&mut self, dt_secs: f32, animations_enabled: bool) -> bool {
-        self.animator.step(dt_secs, animations_enabled)
+        let outcome = self.animator.step_with_change(dt_secs, animations_enabled);
+        if outcome.changed {
+            self.bump_revision();
+        }
+        outcome.animating
+    }
+
+    /// Returns `true` when `window_id` has an active unsettled spring transition or, when
+    /// `animations_enabled` is `true`, a continuous decoration effect.
+    #[must_use]
+    pub fn is_window_transitioning(&self, window_id: WindowId, animations_enabled: bool) -> bool {
+        self.animator
+            .is_window_transitioning(window_id, animations_enabled)
     }
 
     /// Returns `true` while any window decoration is mid-spring or running a continuous effect.
@@ -1399,8 +1436,278 @@ mod tests {
         );
 
         // prune_closed_with drops only non-live windows.
-        animator.prune_closed_with(|id| id == WindowId(1));
+        assert!(animator.prune_closed_with(|id| id == WindowId(1)));
+        assert!(!animator.prune_closed_with(|id| id == WindowId(1)));
         assert!(animator.current(WindowId(1)).is_some());
         assert!(animator.current(WindowId(2)).is_none());
+    }
+
+    #[test]
+    fn ssd_revision_and_window_transitioning_track_spring_settle_continuous_and_prune() {
+        use kylver_core::{GlowLayerSpec, GlowPlacement, GlowPulseSpec};
+
+        struct StaticProvider(DecorationSpec);
+        impl DecorationProvider for StaticProvider {
+            fn resolve(
+                &mut self,
+                _ctx: &WindowDecorationContext<'_>,
+                _theme_revision: u64,
+            ) -> DecorationSpec {
+                self.0.clone()
+            }
+        }
+
+        let tokens = SemanticTokens::dark_default();
+        let mut set = CompiledDecorationSet::builtin_default();
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        let win_a = WindowId(10);
+        let win_b = WindowId(20);
+        assert_eq!(engine.revision(), 0);
+        assert!(!engine.is_window_transitioning(win_a, true));
+
+        // Same theme revision does not bump revision; new theme revision does.
+        engine.sync_theme(&tokens, 1);
+        assert_eq!(engine.revision(), 0);
+        engine.sync_theme(&tokens, 2);
+        assert_eq!(engine.revision(), 1);
+
+        // Initial window registration bumps revision once and starts settled.
+        let mut ctx_a = WindowDecorationContext {
+            window_id: win_a,
+            focused: false,
+            title: "Alpha",
+            ..WindowDecorationContext::default()
+        };
+        let ctx_b = WindowDecorationContext {
+            window_id: win_b,
+            focused: false,
+            title: "Beta",
+            ..WindowDecorationContext::default()
+        };
+        engine.update_window(&mut set, &ctx_a, &tokens, 2);
+        assert_eq!(engine.revision(), 2);
+        engine.update_window(&mut set, &ctx_b, &tokens, 2);
+        assert_eq!(engine.revision(), 3);
+        assert!(!engine.is_window_transitioning(win_a, true));
+        assert!(!engine.is_window_transitioning(win_b, true));
+
+        // Redundant updates and title-only changes with identical resolved decoration do not bump.
+        engine.update_window(&mut set, &ctx_a, &tokens, 2);
+        assert_eq!(engine.revision(), 3);
+        ctx_a.title = "Alpha Renamed";
+        engine.update_window(&mut set, &ctx_a, &tokens, 2);
+        assert_eq!(engine.revision(), 3);
+
+        // Idle ticks keep revision constant.
+        for _ in 0..5 {
+            assert!(!engine.tick(1.0 / 60.0, true));
+            assert_eq!(engine.revision(), 3);
+        }
+
+        // Focus change starts a spring transition on win_a only and bumps revision.
+        ctx_a.focused = true;
+        engine.update_window(&mut set, &ctx_a, &tokens, 2);
+        let after_focus_rev = engine.revision();
+        assert_eq!(after_focus_rev, 4);
+        assert!(engine.is_window_transitioning(win_a, true));
+        assert!(!engine.is_window_transitioning(win_b, true));
+
+        // Every mid-transition tick AND the final settling tick (when tick() returns false)
+        // must bump revision so callers can switch back to steady-state 9-slice patches!
+        let mut prev_rev = after_focus_rev;
+        let mut mid_frames = 0_u32;
+        let mut saw_settling_frame = false;
+        for _ in 0..240 {
+            let animating = engine.tick(1.0 / 60.0, true);
+            let now_rev = engine.revision();
+            assert!(
+                now_rev > prev_rev,
+                "revision must bump on every active AND final settling tick (animating={animating}, prev={prev_rev}, now={now_rev})"
+            );
+            prev_rev = now_rev;
+            if animating {
+                mid_frames += 1;
+                assert!(engine.is_window_transitioning(win_a, true));
+                assert!(!engine.is_window_transitioning(win_b, true));
+            } else {
+                saw_settling_frame = true;
+                assert!(
+                    !engine.is_window_transitioning(win_a, true),
+                    "window must no longer report transitioning on settling frame"
+                );
+                break;
+            }
+        }
+        assert!(mid_frames > 0, "expected multi-frame spring transition");
+        assert!(saw_settling_frame, "spring must converge and settle");
+
+        // Subsequent idle ticks keep revision strictly constant.
+        let settled_rev = engine.revision();
+        for _ in 0..10 {
+            assert!(!engine.tick(1.0 / 60.0, true));
+            assert_eq!(engine.revision(), settled_rev);
+        }
+
+        // Continuous animation (breathing glow) reports transitioning iff animations_enabled.
+        let win_c = WindowId(30);
+        let mut pulse_provider = StaticProvider(DecorationSpec {
+            glows: vec![GlowLayerSpec {
+                placement: GlowPlacement::Outer,
+                blur: 14.0,
+                spread: 2.0,
+                color: ColorRef::token("border.accent"),
+                opacity: 0.6,
+                pulse: Some(GlowPulseSpec {
+                    period_secs: 2.0,
+                    min_opacity: 0.2,
+                    max_opacity: 0.9,
+                }),
+                ..GlowLayerSpec::default()
+            }],
+            shadows: Vec::new(),
+            ..DecorationSpec::default()
+        });
+        let ctx_c = WindowDecorationContext {
+            window_id: win_c,
+            ..WindowDecorationContext::default()
+        };
+        engine.update_window(&mut pulse_provider, &ctx_c, &tokens, 2);
+        assert!(engine.is_window_transitioning(win_c, true));
+        assert!(!engine.is_window_transitioning(win_c, false));
+
+        let before_pulse_tick = engine.revision();
+        assert!(engine.tick(1.0 / 60.0, true));
+        assert!(engine.revision() > before_pulse_tick);
+
+        // Disabling animations stops continuous ticks (one transition tick, then idle).
+        assert!(!engine.tick(1.0 / 60.0, false));
+        let disabled_rev = engine.revision();
+        assert!(!engine.tick(1.0 / 60.0, false));
+        assert_eq!(engine.revision(), disabled_rev);
+
+        // Re-enable continuous ticks so `any_continuous` is active, then prune win_c while
+        // static windows win_a/win_b remain live: is_animating() must drop to false immediately
+        // and subsequent idle ticks must keep revision strictly constant.
+        assert!(engine.tick(1.0 / 60.0, true));
+        assert!(engine.is_animating());
+
+        // Pruning live windows is a no-op (revision unchanged); pruning closed win_c bumps.
+        let before_prune = engine.revision();
+        engine.prune_closed_with(|_| true);
+        assert_eq!(engine.revision(), before_prune);
+
+        engine.prune_closed_with(|id| id != win_c);
+        let after_prune_rev = engine.revision();
+        assert_eq!(after_prune_rev, before_prune + 1);
+        assert!(!engine.is_window_transitioning(win_c, true));
+        assert!(
+            !engine.is_animating(),
+            "pruning the last continuous window must clear any_continuous immediately"
+        );
+        for _ in 0..5 {
+            assert!(!engine.tick(1.0 / 60.0, true));
+            assert_eq!(
+                engine.revision(),
+                after_prune_rev,
+                "subsequent idle ticks after pruning continuous window must not bump revision"
+            );
+        }
+
+        // Second prune with same predicate removes nothing -> revision stays unchanged.
+        engine.prune_closed_with(|id| id != win_c);
+        assert_eq!(engine.revision(), after_prune_rev);
+    }
+
+    #[test]
+    fn update_window_snaps_in_flight_transition_when_animations_disabled_at_same_theme_revision() {
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.motion.animations_enabled = true;
+        let mut set = CompiledDecorationSet::builtin_default();
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        let win = WindowId(42);
+        let mut ctx = WindowDecorationContext {
+            window_id: win,
+            focused: false,
+            ..WindowDecorationContext::default()
+        };
+        engine.update_window(&mut set, &ctx, &tokens, 1);
+        assert!(!engine.is_window_transitioning(win, true));
+
+        // Trigger a spring transition on focus change.
+        ctx.focused = true;
+        engine.update_window(&mut set, &ctx, &tokens, 1);
+        assert!(engine.is_window_transitioning(win, true));
+        assert!(engine.tick(1.0 / 60.0, true));
+        assert!(engine.is_window_transitioning(win, true));
+
+        // Flip animations_enabled from true -> false without changing ctx or theme_revision:
+        // update_window must not short-circuit on the fingerprint cache, must snap the window
+        // out of transitioning, and must bump revision().
+        let rev_before_snap = engine.revision();
+        tokens.motion.animations_enabled = false;
+        engine.update_window(&mut set, &ctx, &tokens, 1);
+        assert!(
+            !engine.is_window_transitioning(win, false),
+            "disabling animations mid-transition must snap window out of transitioning"
+        );
+        assert!(
+            !engine.is_window_transitioning(win, true),
+            "snapped window must be settled"
+        );
+        assert_eq!(
+            engine.revision(),
+            rev_before_snap + 1,
+            "snapping mid-transition must bump revision"
+        );
+
+        // Repeated update_window with animations still disabled is a cache hit (no revision bump).
+        let rev_after_snap = engine.revision();
+        engine.update_window(&mut set, &ctx, &tokens, 1);
+        assert_eq!(engine.revision(), rev_after_snap);
+    }
+
+    #[test]
+    fn animator_set_target_reports_changes_and_snaps_when_animations_disabled() {
+        let tokens = SemanticTokens::dark_default();
+        let look = KylverLook::from_tokens(&tokens);
+        let set = CompiledDecorationSet::builtin_default();
+
+        let unfocused = resolve_spec(
+            &set.evaluate(&WindowDecorationContext {
+                window_id: WindowId(1),
+                focused: false,
+                ..WindowDecorationContext::default()
+            }),
+            &tokens,
+            &look,
+        );
+        let focused = resolve_spec(
+            &set.evaluate(&WindowDecorationContext {
+                window_id: WindowId(1),
+                focused: true,
+                ..WindowDecorationContext::default()
+            }),
+            &tokens,
+            &look,
+        );
+
+        let mut animator = DecorationAnimator::new();
+        assert!(animator.set_target(WindowId(1), unfocused.clone(), true));
+        assert!(!animator.set_target(WindowId(1), unfocused, true));
+
+        // Start spring transition -> returns true and marks window transitioning.
+        assert!(animator.set_target(WindowId(1), focused.clone(), true));
+        assert!(animator.is_window_transitioning(WindowId(1), true));
+        // Repeating the exact same target while still animating does not restart or claim change.
+        assert!(!animator.set_target(WindowId(1), focused.clone(), true));
+
+        // Turning animations off snaps the in-flight transition to target and returns true.
+        assert!(animator.set_target(WindowId(1), focused.clone(), false));
+        assert!(!animator.is_window_transitioning(WindowId(1), false));
+        assert_eq!(animator.current(WindowId(1)), Some(&focused));
+        // Now settled -> repeating returns false.
+        assert!(!animator.set_target(WindowId(1), focused, false));
     }
 }
