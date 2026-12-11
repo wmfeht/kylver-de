@@ -8,7 +8,9 @@ pub mod error;
 pub mod panel_host;
 
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
-pub use device::{VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles};
+pub use device::{
+    DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
+};
 pub use dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
     DmabufPanelTarget, ExportedDmabuf, PanelRenderOutput, PanelRenderTarget,
@@ -735,6 +737,60 @@ mod tests {
         assert!(
             rgba_2.iter().all(|&b| b == 0),
             "zero-instance commit must clear all pixels to transparent black"
+        );
+    }
+
+    #[test]
+    fn stage_b_gpu_error_variants_format_cleanly() {
+        let cases = [
+            (
+                GpuError::DmabufImport("bad modifier".to_owned()),
+                "DMA-BUF import failed: bad modifier",
+            ),
+            (
+                GpuError::SyncObj("invalid timeline point".to_owned()),
+                "explicit sync error: invalid timeline point",
+            ),
+            (
+                GpuError::ShaderCompile("wgsl parse error".to_owned()),
+                "shader compilation failed: wgsl parse error",
+            ),
+            (
+                GpuError::SurfacePresent("surface outdated".to_owned()),
+                "surface presentation failed: surface outdated",
+            ),
+            (
+                GpuError::ScanoutTarget("unsupported modifier".to_owned()),
+                "DRM scanout target error: unsupported modifier",
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn memfd_panel_host_handle_gpu_reset_preserves_preferred_drm_node() {
+        let target_node = super::DrmNodeId::new(226, 0);
+        let ctx = VulkanHostContext::new_for_drm_node(Some(target_node))
+            .expect("init VulkanHostContext for DRM node");
+        assert_eq!(ctx.preferred_drm_node(), Some(target_node));
+
+        let mut host = MemfdPanelHost::new_offscreen(ctx);
+        host.register_panel(PanelId(55), "drm-node-reset-panel", 64, 64)
+            .expect("register panel");
+
+        host.context().mark_lost();
+        assert!(host.gpu_lost());
+
+        host.handle_gpu_reset()
+            .expect("handle_gpu_reset must succeed");
+        assert!(!host.gpu_lost());
+        assert_eq!(
+            host.context().preferred_drm_node(),
+            Some(target_node),
+            "handle_gpu_reset must preserve preferred_drm_node on the recreated context"
         );
     }
 }
