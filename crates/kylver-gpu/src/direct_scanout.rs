@@ -1,0 +1,1348 @@
+//! Pure, Smithay-free Direct Scanout & KMS primary-plane eligibility evaluator.
+//!
+//! Determines on a per-output basis whether the compositor can bypass GPU compositing and
+//! frosted-glass backdrop blur entirely (0 `wgpu` passes) by presenting a fullscreen client's
+//! DMA-BUF directly on the DRM CRTC primary plane, or whether it must fall back to GPU
+//! compositing with an explicit [`DirectScanoutFallbackReason`] for telemetry and diagnostics.
+
+use std::fmt;
+
+use kylver_core::{Rect, Size, WindowId};
+
+use crate::device::DrmFormatModifier;
+
+/// Maximum positional or dimensional deviation (in physical pixels) still considered exact
+/// fullscreen output coverage.
+const FULLSCREEN_TOLERANCE_PX: f32 = 0.5;
+
+/// Tolerance for identity scale (`1.0`) and zero rotation (`0.0` rad) checks.
+const TRANSFORM_EPSILON: f32 = 1e-4;
+
+/// Minimum surface opacity considered fully opaque for Direct Scanout.
+const OPACITY_OPAQUE_THRESHOLD: f32 = 0.999;
+
+/// Linux DRM `(fourcc, modifier)` format pair supported by a KMS primary plane or client buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScanoutFormatModifier {
+    /// Linux DRM FourCC pixel format code (e.g. `XR24`, `AR24`, `XB24`, `AB24`).
+    pub fourcc: u32,
+    /// Linux DRM format modifier (e.g. `0` for `DRM_FORMAT_MOD_LINEAR`).
+    pub modifier: u64,
+}
+
+impl ScanoutFormatModifier {
+    /// Creates a new [`ScanoutFormatModifier`] from a DRM FourCC code and format modifier.
+    #[must_use]
+    pub const fn new(fourcc: u32, modifier: u64) -> Self {
+        Self { fourcc, modifier }
+    }
+}
+
+impl From<DrmFormatModifier> for ScanoutFormatModifier {
+    fn from(value: DrmFormatModifier) -> Self {
+        Self {
+            fourcc: value.fourcc,
+            modifier: value.modifier,
+        }
+    }
+}
+
+impl From<(u32, u64)> for ScanoutFormatModifier {
+    fn from((fourcc, modifier): (u32, u64)) -> Self {
+        Self { fourcc, modifier }
+    }
+}
+
+/// Output or client buffer orientation transform (matching Wayland `wl_output::Transform`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OutputTransform {
+    /// No rotation or flip.
+    #[default]
+    Normal,
+    /// 90-degree counter-clockwise rotation.
+    Rotate90,
+    /// 180-degree rotation.
+    Rotate180,
+    /// 270-degree counter-clockwise rotation.
+    Rotate270,
+    /// Horizontal flip without rotation.
+    Flipped,
+    /// Horizontal flip followed by 90-degree counter-clockwise rotation.
+    Flipped90,
+    /// Horizontal flip followed by 180-degree rotation.
+    Flipped180,
+    /// Horizontal flip followed by 270-degree counter-clockwise rotation.
+    Flipped270,
+}
+
+/// Per-output KMS primary plane and hardware scanout capabilities.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputScanoutCaps {
+    /// Active physical output dimensions in pixels.
+    pub output_size: Size,
+    /// Fractional or integer output scale factor.
+    pub scale: f32,
+    /// Active physical output transform.
+    pub transform: OutputTransform,
+    /// DRM `(fourcc, modifier)` pairs accepted by the output's KMS primary plane.
+    pub primary_plane_formats: Vec<ScanoutFormatModifier>,
+    /// Whether explicit synchronization (`linux-drm-syncobj-v1` / KMS `IN_FENCE_FD`) is available.
+    pub supports_explicit_sync: bool,
+    /// Whether the pointer cursor is presented on a dedicated KMS hardware cursor plane.
+    pub has_hardware_cursor: bool,
+    /// Whether a software color transform (e.g. Night Light without HW CRTC CTM) is active.
+    pub has_ctm_color_override: bool,
+}
+
+impl OutputScanoutCaps {
+    /// Returns the output's physical pixel bounding rectangle anchored at `(0, 0)`.
+    #[must_use]
+    pub const fn output_rect(&self) -> Rect {
+        Rect::new(
+            0.0,
+            0.0,
+            self.output_size.width as f32,
+            self.output_size.height as f32,
+        )
+    }
+
+    /// Returns `true` if `format` is supported by this output's KMS primary plane.
+    #[must_use]
+    pub fn supports_format(&self, format: ScanoutFormatModifier) -> bool {
+        self.primary_plane_formats.contains(&format)
+    }
+}
+
+/// Pure description of a client surface being considered for zero-copy Direct Scanout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanoutCandidateSurface {
+    /// Compositor-assigned window identifier.
+    pub window_id: WindowId,
+    /// Stable compositor buffer identifier (`ClientBufferId` / `wl_buffer` key).
+    pub buffer_id: u64,
+    /// Visual destination rectangle in physical output pixels.
+    pub rect: Rect,
+    /// Uniform visual scale factor applied by the compositor (`1.0` for identity).
+    pub scale: f32,
+    /// Clockwise rotation in radians (`0.0` for unrotated).
+    pub rotation: f32,
+    /// Effective surface opacity in `[0.0, 1.0]`.
+    pub opacity: f32,
+    /// Whether the surface's opaque region covers the full output or uses an opaque `XRGB*`/`XBGR*`
+    /// pixel format.
+    pub is_opaque: bool,
+    /// Client DMA-BUF Linux DRM FourCC code.
+    pub fourcc: u32,
+    /// Client DMA-BUF Linux DRM format modifier.
+    pub modifier: u64,
+    /// Buffer orientation transform reported by the Wayland surface.
+    pub buffer_transform: OutputTransform,
+    /// Whether the compositor is drawing server-side decorations around this window.
+    pub has_ssd: bool,
+    /// Whether the surface currently has attached subsurfaces or active popups.
+    pub has_subsurfaces_or_popups: bool,
+    /// Whether the surface is undergoing a spring animation, move/resize, or resize crossfade.
+    pub has_active_animation_or_crossfade: bool,
+    /// Whether the surface committed an explicit acquire sync point that must be honored.
+    pub requires_explicit_sync: bool,
+}
+
+impl ScanoutCandidateSurface {
+    /// Returns this candidate's [`ScanoutFormatModifier`].
+    #[must_use]
+    pub const fn format_modifier(&self) -> ScanoutFormatModifier {
+        ScanoutFormatModifier::new(self.fourcc, self.modifier)
+    }
+}
+
+/// Classification of an overlay or compositor state that can obstruct Direct Scanout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverlayBlockerKind {
+    /// Out-of-process shell panel (top bar, dock, quick settings, launcher).
+    ShellPanel,
+    /// Transient notification toast popup.
+    NotificationToast,
+    /// Volume, brightness, or system HUD/OSD overlay.
+    HudOrOsd,
+    /// Interactive screenshot/recording selection overlay or HUD.
+    CaptureOverlay,
+    /// Modal backdrop dimming scrim.
+    BackdropScrim,
+    /// Software-composited pointer cursor (ignored when hardware cursor plane is active).
+    SoftwareCursor,
+    /// Active screenshot, screen recording, or `zwlr_screencopy` capture frame.
+    CaptureInProgress,
+    /// Active interactive window drag or crossfade transition overlay.
+    ActiveDragOrCrossfade,
+}
+
+impl fmt::Display for OverlayBlockerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShellPanel => f.write_str("shell panel"),
+            Self::NotificationToast => f.write_str("notification toast"),
+            Self::HudOrOsd => f.write_str("HUD/OSD"),
+            Self::CaptureOverlay => f.write_str("capture overlay"),
+            Self::BackdropScrim => f.write_str("backdrop scrim"),
+            Self::SoftwareCursor => f.write_str("software cursor"),
+            Self::CaptureInProgress => f.write_str("capture in progress"),
+            Self::ActiveDragOrCrossfade => f.write_str("active drag or crossfade"),
+        }
+    }
+}
+
+/// An overlay surface or global compositor blocker evaluated against an output's bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayBlocker {
+    /// Semantic kind of blocker.
+    pub kind: OverlayBlockerKind,
+    /// Bounding rectangle in physical output pixels.
+    pub rect: Rect,
+    /// Whether this overlay or state is currently visible/active.
+    pub visible: bool,
+    /// Requested frosted-glass backdrop blur radius in pixels (retained for P2 overlay promotion).
+    pub blur_px: u32,
+    /// Effective alpha opacity in `0..=255` (`0` is non-obstructing unless `blur_px > 0` or the
+    /// blocker is [`OverlayBlockerKind::CaptureInProgress`] /
+    /// [`OverlayBlockerKind::ActiveDragOrCrossfade`]).
+    pub opacity_u8: u8,
+}
+
+/// Structured reason why Direct Scanout could not be engaged on the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirectScanoutFallbackReason {
+    /// No client scanout candidate surface exists on this output.
+    NoCandidate,
+    /// The top-most candidate does not exactly cover the physical output rectangle.
+    NotFullscreen,
+    /// The top-most candidate is not fully opaque (`!is_opaque` or `opacity` outside
+    /// `[0.999, 1.0]`).
+    NotOpaque,
+    /// Output scale is invalid, or candidate `scale`, `rotation`, or `buffer_transform` does not
+    /// match the output.
+    TransformMismatch,
+    /// Candidate has server-side decorations that must be rendered by the compositor.
+    HasSsd,
+    /// Candidate has active subsurfaces or popups that must be composited above it.
+    HasPopupOrSubsurface,
+    /// Candidate has an active spring animation or resize crossfade.
+    ActiveAnimationOrCrossfade,
+    /// A visible, active overlay (non-zero opacity, backdrop blur, or drag/crossfade) obstructs
+    /// the output.
+    ObstructedByOverlay(OverlayBlockerKind),
+    /// A software cursor is visible on the output and no KMS hardware cursor plane is active.
+    SoftwareCursorActive,
+    /// A screenshot, recording, or `zwlr_screencopy` capture is in progress.
+    CaptureInProgress,
+    /// A software color transform (e.g. Night Light without HW CRTC CTM) requires compositing.
+    ColorTransformRequiresComposite,
+    /// Candidate DRM `(fourcc, modifier)` is not supported by the KMS primary plane.
+    UnsupportedFormatOrModifier,
+    /// Candidate requires explicit synchronization not supported on this output.
+    ExplicitSyncUnavailable,
+}
+
+impl fmt::Display for DirectScanoutFallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCandidate => f.write_str("no scanout candidate surface"),
+            Self::NotFullscreen => f.write_str("candidate surface does not cover full output"),
+            Self::NotOpaque => f.write_str("candidate surface is not opaque"),
+            Self::TransformMismatch => {
+                f.write_str("candidate transform, scale, or rotation does not match output")
+            }
+            Self::HasSsd => f.write_str("candidate surface has server-side decorations"),
+            Self::HasPopupOrSubsurface => {
+                f.write_str("candidate surface has active subsurfaces or popups")
+            }
+            Self::ActiveAnimationOrCrossfade => {
+                f.write_str("candidate surface has an active animation or crossfade")
+            }
+            Self::ObstructedByOverlay(kind) => write!(f, "obstructed by visible {kind}"),
+            Self::SoftwareCursorActive => {
+                f.write_str("software cursor is active without hardware cursor plane")
+            }
+            Self::CaptureInProgress => f.write_str("screen or video capture is in progress"),
+            Self::ColorTransformRequiresComposite => {
+                f.write_str("software color transform requires GPU compositing")
+            }
+            Self::UnsupportedFormatOrModifier => {
+                f.write_str("surface DRM format or modifier is unsupported by primary plane")
+            }
+            Self::ExplicitSyncUnavailable => {
+                f.write_str("candidate requires explicit sync unavailable on this output")
+            }
+        }
+    }
+}
+
+/// Output presentation plan returned by [`evaluate_direct_scanout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirectScanoutDecision {
+    /// Bypass GPU compositing and commit the client's buffer directly to the KMS primary plane.
+    DirectScanout {
+        /// Fullscreen client window being scanned out.
+        window_id: WindowId,
+        /// Stable buffer identifier for DRM framebuffer lookup/caching.
+        buffer_id: u64,
+        /// Matched KMS primary plane `(fourcc, modifier)` format pair.
+        format: ScanoutFormatModifier,
+    },
+    /// Fall back to the single-pass `wgpu` compositor pipeline for this frame.
+    Composite {
+        /// Deterministic reason explaining why Direct Scanout was not engaged.
+        reason: DirectScanoutFallbackReason,
+    },
+}
+
+impl DirectScanoutDecision {
+    /// Returns `true` if this decision engages zero-copy Direct Scanout.
+    #[must_use]
+    pub const fn is_direct_scanout(&self) -> bool {
+        matches!(self, Self::DirectScanout { .. })
+    }
+
+    /// Returns the structured fallback reason if this decision fell back to compositing.
+    #[must_use]
+    pub const fn fallback_reason(&self) -> Option<DirectScanoutFallbackReason> {
+        match self {
+            Self::DirectScanout { .. } => None,
+            Self::Composite { reason } => Some(*reason),
+        }
+    }
+}
+
+/// Per-output Direct Scanout telemetry tracker useful for diagnostics and `kylverctl status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirectScanoutStats {
+    /// Total number of evaluated frames recorded.
+    pub total_frames: u64,
+    /// Number of frames that engaged Direct Scanout.
+    pub scanout_frames: u64,
+    /// Number of frames that fell back to GPU compositing.
+    pub composite_frames: u64,
+    /// Most recently recorded [`DirectScanoutDecision`], if any.
+    pub last_decision: Option<DirectScanoutDecision>,
+}
+
+impl DirectScanoutStats {
+    /// Creates an empty [`DirectScanoutStats`] tracker with zeroed counters.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            total_frames: 0,
+            scanout_frames: 0,
+            composite_frames: 0,
+            last_decision: None,
+        }
+    }
+
+    /// Records a frame's [`DirectScanoutDecision`], advancing counters with saturating arithmetic.
+    pub fn record(&mut self, decision: DirectScanoutDecision) {
+        self.total_frames = self.total_frames.saturating_add(1);
+        if decision.is_direct_scanout() {
+            self.scanout_frames = self.scanout_frames.saturating_add(1);
+        } else {
+            self.composite_frames = self.composite_frames.saturating_add(1);
+        }
+        self.last_decision = Some(decision);
+    }
+
+    /// Resets all frame counters and clears [`Self::last_decision`].
+    pub fn reset(&mut self) {
+        self.total_frames = 0;
+        self.scanout_frames = 0;
+        self.composite_frames = 0;
+        self.last_decision = None;
+    }
+
+    /// Returns the fraction of evaluated frames that engaged Direct Scanout in `[0.0, 1.0]`.
+    ///
+    /// Returns `0.0` if no frames have been recorded yet.
+    #[must_use]
+    pub fn scanout_ratio(&self) -> f64 {
+        if self.total_frames == 0 {
+            0.0
+        } else {
+            self.scanout_frames as f64 / self.total_frames as f64
+        }
+    }
+
+    /// Returns `true` if the most recently recorded frame engaged Direct Scanout.
+    #[must_use]
+    pub const fn is_currently_scanning_out(&self) -> bool {
+        match self.last_decision {
+            Some(decision) => decision.is_direct_scanout(),
+            None => false,
+        }
+    }
+}
+
+/// Evaluates whether an output can bypass GPU compositing via zero-copy KMS Direct Scanout.
+///
+/// `candidates` are ordered back-to-front (painter's order), matching compositor stacking order so
+/// `candidates.last()` is the top-most client surface.
+///
+/// Evaluation order:
+/// 1. Global blockers (`CaptureInProgress`, `ColorTransformRequiresComposite`, and
+///    `SoftwareCursorActive` when `!caps.has_hardware_cursor`).
+/// 2. Visible overlapping overlay blockers:
+///    - [`OverlayBlockerKind::ActiveDragOrCrossfade`] blocks regardless of `opacity_u8` whenever
+///      the output has valid positive dimensions and `rect` is zero-sized (`0×0`), non-finite, or
+///      intersects the output.
+///    - Other visual overlays block when `opacity_u8 > 0 || blur_px > 0` (since a `blur_px > 0`
+///      frosted-glass region still blurs the backdrop even at `opacity_u8 == 0`) and `rect`
+///      intersects the output or has any non-finite component on a valid output.
+/// 3. Top-most candidate eligibility: exact fullscreen coverage (`< 0.5px` tolerance on all four
+///    edges), valid positive output `scale`, identity candidate `scale` (`|scale - 1.0| < 1e-4`),
+///    zero `rotation` (`|rotation| < 1e-4`), matching `buffer_transform`, full finite opaqueness
+///    (`0.999 <= opacity <= 1.0 + 1e-4 && is_opaque`), no SSD, no subsurfaces or popups, no active
+///    animation/crossfade, explicit sync availability, and KMS primary plane `(fourcc, modifier)`
+///    support.
+#[must_use]
+pub fn evaluate_direct_scanout(
+    caps: &OutputScanoutCaps,
+    candidates: &[ScanoutCandidateSurface],
+    blockers: &[OverlayBlocker],
+) -> DirectScanoutDecision {
+    let output_valid = caps.output_size.width > 0 && caps.output_size.height > 0;
+
+    // 1. Global blockers first.
+    if blockers
+        .iter()
+        .any(|b| b.visible && b.kind == OverlayBlockerKind::CaptureInProgress)
+    {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::CaptureInProgress,
+        };
+    }
+
+    if caps.has_ctm_color_override {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ColorTransformRequiresComposite,
+        };
+    }
+
+    if !caps.has_hardware_cursor
+        && blockers.iter().any(|b| {
+            b.visible
+                && b.kind == OverlayBlockerKind::SoftwareCursor
+                && b.opacity_u8 > 0
+                && blocker_obstructs_output(b.rect, caps.output_size)
+        })
+    {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::SoftwareCursorActive,
+        };
+    }
+
+    // 2. Visible overlapping overlay blockers.
+    for blocker in blockers {
+        if !blocker.visible {
+            continue;
+        }
+        match blocker.kind {
+            OverlayBlockerKind::CaptureInProgress | OverlayBlockerKind::SoftwareCursor => {}
+            OverlayBlockerKind::ActiveDragOrCrossfade => {
+                let is_zero_sized = blocker.rect.width == 0.0 && blocker.rect.height == 0.0;
+                if (output_valid && is_zero_sized)
+                    || blocker_obstructs_output(blocker.rect, caps.output_size)
+                {
+                    return DirectScanoutDecision::Composite {
+                        reason: DirectScanoutFallbackReason::ObstructedByOverlay(blocker.kind),
+                    };
+                }
+            }
+            _ => {
+                if (blocker.opacity_u8 > 0 || blocker.blur_px > 0)
+                    && blocker_obstructs_output(blocker.rect, caps.output_size)
+                {
+                    return DirectScanoutDecision::Composite {
+                        reason: DirectScanoutFallbackReason::ObstructedByOverlay(blocker.kind),
+                    };
+                }
+            }
+        }
+    }
+
+    // 3. Evaluate top-most candidate surface.
+    let Some(candidate) = candidates.last() else {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::NoCandidate,
+        };
+    };
+
+    if !covers_output_exact(candidate.rect, caps.output_size) {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::NotFullscreen,
+        };
+    }
+
+    if !(caps.scale.is_finite()
+        && caps.scale > 0.0
+        && candidate.scale.is_finite()
+        && (candidate.scale - 1.0).abs() < TRANSFORM_EPSILON
+        && candidate.rotation.is_finite()
+        && candidate.rotation.abs() < TRANSFORM_EPSILON
+        && candidate.buffer_transform == caps.transform)
+    {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::TransformMismatch,
+        };
+    }
+
+    if !(candidate.opacity.is_finite()
+        && candidate.opacity >= OPACITY_OPAQUE_THRESHOLD
+        && candidate.opacity <= 1.0 + TRANSFORM_EPSILON
+        && candidate.is_opaque)
+    {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::NotOpaque,
+        };
+    }
+
+    if candidate.has_ssd {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::HasSsd,
+        };
+    }
+
+    if candidate.has_subsurfaces_or_popups {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::HasPopupOrSubsurface,
+        };
+    }
+
+    if candidate.has_active_animation_or_crossfade {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ActiveAnimationOrCrossfade,
+        };
+    }
+
+    if candidate.requires_explicit_sync && !caps.supports_explicit_sync {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ExplicitSyncUnavailable,
+        };
+    }
+
+    let format = candidate.format_modifier();
+    if !caps.supports_format(format) {
+        return DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::UnsupportedFormatOrModifier,
+        };
+    }
+
+    DirectScanoutDecision::DirectScanout {
+        window_id: candidate.window_id,
+        buffer_id: candidate.buffer_id,
+        format,
+    }
+}
+
+/// Returns `true` if `rect` matches `(0, 0, output_size.width, output_size.height)` within
+/// [`FULLSCREEN_TOLERANCE_PX`] across origin, dimensions, and right/bottom edges. Non-finite
+/// coordinates or non-positive outputs always return `false`.
+fn covers_output_exact(rect: Rect, output_size: Size) -> bool {
+    if output_size.width <= 0 || output_size.height <= 0 {
+        return false;
+    }
+    let out_w = output_size.width as f32;
+    let out_h = output_size.height as f32;
+    rect.x.abs() < FULLSCREEN_TOLERANCE_PX
+        && rect.y.abs() < FULLSCREEN_TOLERANCE_PX
+        && (rect.width - out_w).abs() < FULLSCREEN_TOLERANCE_PX
+        && (rect.height - out_h).abs() < FULLSCREEN_TOLERANCE_PX
+        && (rect.x + rect.width - out_w).abs() < FULLSCREEN_TOLERANCE_PX
+        && (rect.y + rect.height - out_h).abs() < FULLSCREEN_TOLERANCE_PX
+}
+
+/// Returns `true` if all four components of `rect` are finite.
+const fn rect_is_finite(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
+}
+
+/// Returns `true` if a blocker rectangle obstructs an output of `output_size`.
+///
+/// When `output_size` has valid positive dimensions, any non-finite blocker coordinate is treated
+/// conservatively as obstructing so invalid bounds fail closed to GPU compositing.
+fn blocker_obstructs_output(blocker_rect: Rect, output_size: Size) -> bool {
+    if output_size.width <= 0 || output_size.height <= 0 {
+        return false;
+    }
+    if !rect_is_finite(blocker_rect) {
+        return true;
+    }
+    let output_rect = Rect::new(
+        0.0,
+        0.0,
+        output_size.width as f32,
+        output_size.height as f32,
+    );
+    rects_intersect(blocker_rect, output_rect)
+}
+
+/// Returns `true` if two finite axis-aligned half-open rectangles have non-empty area overlap.
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    if !rect_is_finite(a) || !rect_is_finite(b) {
+        return false;
+    }
+    if a.width <= 0.0 || a.height <= 0.0 || b.width <= 0.0 || b.height <= 0.0 {
+        return false;
+    }
+    let a_right = a.x + a.width;
+    let a_bottom = a.y + a.height;
+    let b_right = b.x + b.width;
+    let b_bottom = b.y + b.height;
+    a.x < b_right && a_right > b.x && a.y < b_bottom && a_bottom > b.y
+}
+
+#[cfg(test)]
+mod tests {
+    use kylver_core::{Rect, Size, WindowId};
+
+    use super::{
+        DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats, OutputScanoutCaps,
+        OutputTransform, OverlayBlocker, OverlayBlockerKind, ScanoutCandidateSurface,
+        ScanoutFormatModifier, evaluate_direct_scanout,
+    };
+    use crate::device::DrmFormatModifier;
+    use crate::dmabuf_bridge::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR};
+
+    const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+    const MOD_AMD_TILED: u64 = 0x0200_0000_0000_0001;
+
+    fn sample_caps() -> OutputScanoutCaps {
+        OutputScanoutCaps {
+            output_size: Size::new(1920, 1080),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: vec![
+                ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+                ScanoutFormatModifier::new(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+                ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
+            ],
+            supports_explicit_sync: true,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+        }
+    }
+
+    fn fullscreen_game_candidate() -> ScanoutCandidateSurface {
+        ScanoutCandidateSurface {
+            window_id: WindowId(101),
+            buffer_id: 777,
+            rect: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            scale: 1.0,
+            rotation: 0.0,
+            opacity: 1.0,
+            is_opaque: true,
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifier: MOD_AMD_TILED,
+            buffer_transform: OutputTransform::Normal,
+            has_ssd: false,
+            has_subsurfaces_or_popups: false,
+            has_active_animation_or_crossfade: false,
+            requires_explicit_sync: true,
+        }
+    }
+
+    fn overlay(kind: OverlayBlockerKind, rect: Rect) -> OverlayBlocker {
+        OverlayBlocker {
+            kind,
+            rect,
+            visible: true,
+            blur_px: 0,
+            opacity_u8: 255,
+        }
+    }
+
+    #[test]
+    fn direct_scanout_engages_for_valid_fullscreen_opaque_candidate() {
+        let caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+        let decision = evaluate_direct_scanout(&caps, &[candidate], &[]);
+
+        assert!(decision.is_direct_scanout());
+        assert_eq!(decision.fallback_reason(), None);
+        assert_eq!(
+            decision,
+            DirectScanoutDecision::DirectScanout {
+                window_id: WindowId(101),
+                buffer_id: 777,
+                format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
+            }
+        );
+
+        let drm_fmt = DrmFormatModifier {
+            fourcc: DRM_FORMAT_ABGR8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            sampleable: true,
+            renderable: true,
+        };
+        assert_eq!(
+            ScanoutFormatModifier::from(drm_fmt),
+            ScanoutFormatModifier::from((DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR))
+        );
+    }
+
+    #[test]
+    fn direct_scanout_accepts_subpixel_tolerance_under_half_pixel() {
+        let caps = sample_caps();
+        let mut candidate = fullscreen_game_candidate();
+        candidate.rect = Rect::new(0.25, -0.25, 1919.75, 1080.25);
+
+        assert!(evaluate_direct_scanout(&caps, &[candidate], &[]).is_direct_scanout());
+
+        // Exactly 0.5px off must fail with NotFullscreen.
+        let mut edge_x = fullscreen_game_candidate();
+        edge_x.rect.x = 0.5;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[edge_x], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+
+        let mut edge_w = fullscreen_game_candidate();
+        edge_w.rect.width = 1919.5;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[edge_w], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+
+        // Opposite-sign drift accumulates past 0.5px on the right/bottom edge and must fail.
+        let mut right_edge_drift = fullscreen_game_candidate();
+        right_edge_drift.rect = Rect::new(-0.4, 0.0, 1919.6, 1080.0);
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[right_edge_drift], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+
+        let mut bottom_edge_drift = fullscreen_game_candidate();
+        bottom_edge_drift.rect = Rect::new(0.0, 0.4, 1920.0, 1080.4);
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[bottom_edge_drift], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+    }
+
+    #[test]
+    fn direct_scanout_rejects_no_candidate() {
+        let caps = sample_caps();
+        let decision = evaluate_direct_scanout(&caps, &[], &[]);
+        assert!(!decision.is_direct_scanout());
+        assert_eq!(
+            decision,
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::NoCandidate,
+            }
+        );
+    }
+
+    #[test]
+    fn direct_scanout_rejects_not_fullscreen_and_invalid_geometry() {
+        let caps = sample_caps();
+
+        let mut windowed = fullscreen_game_candidate();
+        windowed.rect = Rect::new(100.0, 50.0, 1280.0, 720.0);
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[windowed], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+
+        let mut nan_rect = fullscreen_game_candidate();
+        nan_rect.rect.width = f32::NAN;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[nan_rect], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+
+        for invalid_size in [
+            Size::new(0, 1080),
+            Size::new(1920, 0),
+            Size::new(-1920, 1080),
+            Size::new(1920, -1080),
+        ] {
+            let mut invalid_out = sample_caps();
+            invalid_out.output_size = invalid_size;
+            assert_eq!(
+                evaluate_direct_scanout(&invalid_out, &[fullscreen_game_candidate()], &[])
+                    .fallback_reason(),
+                Some(DirectScanoutFallbackReason::NotFullscreen)
+            );
+        }
+    }
+
+    #[test]
+    fn direct_scanout_rejects_not_opaque() {
+        let caps = sample_caps();
+
+        let mut alpha_surface = fullscreen_game_candidate();
+        alpha_surface.is_opaque = false;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[alpha_surface], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotOpaque)
+        );
+
+        for bad_opacity in [0.998, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5] {
+            let mut bad_candidate = fullscreen_game_candidate();
+            bad_candidate.opacity = bad_opacity;
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[bad_candidate], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::NotOpaque),
+                "opacity {bad_opacity} must fail with NotOpaque"
+            );
+        }
+
+        // Threshold 0.999 with is_opaque == true passes.
+        let mut threshold_ok = fullscreen_game_candidate();
+        threshold_ok.opacity = 0.999;
+        assert!(evaluate_direct_scanout(&caps, &[threshold_ok], &[]).is_direct_scanout());
+    }
+
+    #[test]
+    fn direct_scanout_rejects_transform_scale_and_rotation_mismatches() {
+        let caps = sample_caps();
+
+        for bad_scale in [1.001, 0.999, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut scaled = fullscreen_game_candidate();
+            scaled.scale = bad_scale;
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[scaled], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::TransformMismatch),
+                "candidate scale {bad_scale} must fail with TransformMismatch"
+            );
+        }
+
+        for bad_rotation in [0.001, -0.001, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut rotated = fullscreen_game_candidate();
+            rotated.rotation = bad_rotation;
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[rotated], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::TransformMismatch),
+                "candidate rotation {bad_rotation} must fail with TransformMismatch"
+            );
+        }
+
+        for bad_output_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+            let mut invalid_scale_caps = sample_caps();
+            invalid_scale_caps.scale = bad_output_scale;
+            assert_eq!(
+                evaluate_direct_scanout(&invalid_scale_caps, &[fullscreen_game_candidate()], &[])
+                    .fallback_reason(),
+                Some(DirectScanoutFallbackReason::TransformMismatch),
+                "output scale {bad_output_scale} must fail with TransformMismatch"
+            );
+        }
+
+        let mut transform_diff = fullscreen_game_candidate();
+        transform_diff.buffer_transform = OutputTransform::Rotate90;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[transform_diff], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::TransformMismatch)
+        );
+
+        // Non-normal transforms and fractional positive output scale succeed when matched.
+        let mut rotated_caps = sample_caps();
+        rotated_caps.scale = 1.5;
+        rotated_caps.transform = OutputTransform::Rotate270;
+        let mut matching_candidate = fullscreen_game_candidate();
+        matching_candidate.buffer_transform = OutputTransform::Rotate270;
+        assert!(
+            evaluate_direct_scanout(&rotated_caps, &[matching_candidate], &[]).is_direct_scanout()
+        );
+    }
+
+    #[test]
+    fn direct_scanout_rejects_ssd_popups_and_animations() {
+        let caps = sample_caps();
+
+        let mut ssd = fullscreen_game_candidate();
+        ssd.has_ssd = true;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[ssd], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::HasSsd)
+        );
+
+        let mut popup = fullscreen_game_candidate();
+        popup.has_subsurfaces_or_popups = true;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[popup], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::HasPopupOrSubsurface)
+        );
+
+        let mut animating = fullscreen_game_candidate();
+        animating.has_active_animation_or_crossfade = true;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[animating], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::ActiveAnimationOrCrossfade)
+        );
+    }
+
+    #[test]
+    fn direct_scanout_checks_explicit_sync_and_primary_plane_formats() {
+        let mut no_sync_caps = sample_caps();
+        no_sync_caps.supports_explicit_sync = false;
+
+        let req_sync = fullscreen_game_candidate();
+        assert_eq!(
+            evaluate_direct_scanout(&no_sync_caps, &[req_sync], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::ExplicitSyncUnavailable)
+        );
+
+        // Candidate not requiring explicit sync still engages scanout without explicit sync.
+        let mut implicit_candidate = fullscreen_game_candidate();
+        implicit_candidate.requires_explicit_sync = false;
+        assert!(
+            evaluate_direct_scanout(&no_sync_caps, &[implicit_candidate], &[]).is_direct_scanout()
+        );
+
+        // Unsupported modifier rejects with UnsupportedFormatOrModifier.
+        let caps = sample_caps();
+        let mut bad_mod = fullscreen_game_candidate();
+        bad_mod.modifier = 0xDEAD_BEEF;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[bad_mod], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::UnsupportedFormatOrModifier)
+        );
+
+        // Unsupported FourCC rejects with UnsupportedFormatOrModifier.
+        let mut bad_fourcc = fullscreen_game_candidate();
+        bad_fourcc.fourcc = DRM_FORMAT_ABGR8888;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[bad_fourcc], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::UnsupportedFormatOrModifier)
+        );
+    }
+
+    #[test]
+    fn direct_scanout_checks_global_capture_and_color_transform_blockers_first() {
+        let mut caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+
+        // CaptureInProgress blocks even with empty rect and zero opacity, and takes priority even
+        // when no candidates exist.
+        let capture_blocker = OverlayBlocker {
+            kind: OverlayBlockerKind::CaptureInProgress,
+            rect: Rect::default(),
+            visible: true,
+            blur_px: 0,
+            opacity_u8: 0,
+        };
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[], &[capture_blocker]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::CaptureInProgress)
+        );
+
+        // Inactive CaptureInProgress does not block scanout.
+        let inactive_capture = OverlayBlocker {
+            visible: false,
+            ..capture_blocker
+        };
+        assert!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[inactive_capture])
+                .is_direct_scanout()
+        );
+
+        // Software color transform override blocks scanout.
+        caps.has_ctm_color_override = true;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[candidate], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::ColorTransformRequiresComposite)
+        );
+    }
+
+    #[test]
+    fn direct_scanout_gates_hardware_vs_software_cursor() {
+        let mut caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+        let cursor = overlay(
+            OverlayBlockerKind::SoftwareCursor,
+            Rect::new(960.0, 540.0, 24.0, 24.0),
+        );
+
+        // Hardware cursor plane active -> cursor does NOT break Direct Scanout.
+        caps.has_hardware_cursor = true;
+        assert!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[cursor])
+                .is_direct_scanout()
+        );
+
+        // Hardware cursor unavailable + visible on-screen cursor -> SoftwareCursorActive.
+        caps.has_hardware_cursor = false;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[cursor])
+                .fallback_reason(),
+            Some(DirectScanoutFallbackReason::SoftwareCursorActive)
+        );
+
+        // Hardware cursor unavailable, but cursor hidden / zero-opacity / on another output -> OK.
+        let hidden_cursor = OverlayBlocker {
+            visible: false,
+            ..cursor
+        };
+        let transparent_cursor = OverlayBlocker {
+            opacity_u8: 0,
+            ..cursor
+        };
+        let offscreen_cursor = OverlayBlocker {
+            rect: Rect::new(1920.0, 540.0, 24.0, 24.0),
+            ..cursor
+        };
+        assert!(
+            evaluate_direct_scanout(
+                &caps,
+                &[candidate],
+                &[hidden_cursor, transparent_cursor, offscreen_cursor],
+            )
+            .is_direct_scanout()
+        );
+    }
+
+    #[test]
+    fn direct_scanout_blocks_on_each_visible_overlapping_overlay_kind() {
+        let caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+        let kinds = [
+            OverlayBlockerKind::ShellPanel,
+            OverlayBlockerKind::NotificationToast,
+            OverlayBlockerKind::HudOrOsd,
+            OverlayBlockerKind::CaptureOverlay,
+            OverlayBlockerKind::BackdropScrim,
+            OverlayBlockerKind::ActiveDragOrCrossfade,
+        ];
+
+        for kind in kinds {
+            let blocker = overlay(kind, Rect::new(0.0, 0.0, 1920.0, 36.0));
+            let decision =
+                evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[blocker]);
+            assert_eq!(
+                decision,
+                DirectScanoutDecision::Composite {
+                    reason: DirectScanoutFallbackReason::ObstructedByOverlay(kind),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_zero_opacity_degenerate_and_offscreen_overlays_do_not_block_scanout() {
+        let caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+        let non_blocking = [
+            // Hidden shell panel
+            OverlayBlocker {
+                kind: OverlayBlockerKind::ShellPanel,
+                rect: Rect::new(0.0, 0.0, 1920.0, 36.0),
+                visible: false,
+                blur_px: 16,
+                opacity_u8: 230,
+            },
+            // Zero-opacity, unblurred HUD
+            OverlayBlocker {
+                kind: OverlayBlockerKind::HudOrOsd,
+                rect: Rect::new(780.0, 900.0, 360.0, 64.0),
+                visible: true,
+                blur_px: 0,
+                opacity_u8: 0,
+            },
+            // Zero-width / zero-height notification
+            OverlayBlocker {
+                kind: OverlayBlockerKind::NotificationToast,
+                rect: Rect::new(1500.0, 48.0, 0.0, 80.0),
+                visible: true,
+                blur_px: 8,
+                opacity_u8: 255,
+            },
+            OverlayBlocker {
+                kind: OverlayBlockerKind::NotificationToast,
+                rect: Rect::new(1500.0, 48.0, 320.0, 0.0),
+                visible: true,
+                blur_px: 8,
+                opacity_u8: 255,
+            },
+            // Off-screen on adjacent monitors (touching edges only)
+            overlay(
+                OverlayBlockerKind::ShellPanel,
+                Rect::new(1920.0, 0.0, 1920.0, 36.0),
+            ),
+            overlay(
+                OverlayBlockerKind::ShellPanel,
+                Rect::new(-400.0, 0.0, 400.0, 1080.0),
+            ),
+            overlay(
+                OverlayBlockerKind::HudOrOsd,
+                Rect::new(200.0, -64.0, 300.0, 64.0),
+            ),
+            overlay(
+                OverlayBlockerKind::HudOrOsd,
+                Rect::new(200.0, 1080.0, 300.0, 64.0),
+            ),
+        ];
+
+        assert!(evaluate_direct_scanout(&caps, &[candidate], &non_blocking).is_direct_scanout());
+    }
+
+    #[test]
+    fn zero_opacity_frosted_glass_overlay_with_blur_blocks_scanout() {
+        let caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+        let frosted_hud = OverlayBlocker {
+            kind: OverlayBlockerKind::HudOrOsd,
+            rect: Rect::new(780.0, 900.0, 360.0, 64.0),
+            visible: true,
+            blur_px: 12,
+            opacity_u8: 0,
+        };
+
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[candidate], &[frosted_hud]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd
+            ))
+        );
+    }
+
+    #[test]
+    fn active_drag_or_crossfade_blocks_with_zero_rect_or_zero_opacity() {
+        let caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+
+        let zero_rect_drag = OverlayBlocker {
+            kind: OverlayBlockerKind::ActiveDragOrCrossfade,
+            rect: Rect::default(),
+            visible: true,
+            blur_px: 0,
+            opacity_u8: 0,
+        };
+        assert_eq!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[zero_rect_drag])
+                .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::ActiveDragOrCrossfade
+            ))
+        );
+
+        let zero_opacity_intersecting = OverlayBlocker {
+            kind: OverlayBlockerKind::ActiveDragOrCrossfade,
+            rect: Rect::new(200.0, 200.0, 400.0, 300.0),
+            visible: true,
+            blur_px: 0,
+            opacity_u8: 0,
+        };
+        assert_eq!(
+            evaluate_direct_scanout(
+                &caps,
+                std::slice::from_ref(&candidate),
+                &[zero_opacity_intersecting],
+            )
+            .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::ActiveDragOrCrossfade
+            ))
+        );
+
+        // Inactive or strictly off-screen non-zero ActiveDragOrCrossfade does not block.
+        let hidden_drag = OverlayBlocker {
+            visible: false,
+            ..zero_rect_drag
+        };
+        let other_monitor_drag = OverlayBlocker {
+            rect: Rect::new(1920.0, 0.0, 400.0, 300.0),
+            ..zero_opacity_intersecting
+        };
+        assert!(
+            evaluate_direct_scanout(&caps, &[candidate], &[hidden_drag, other_monitor_drag])
+                .is_direct_scanout()
+        );
+    }
+
+    #[test]
+    fn non_finite_blocker_rects_fail_closed_to_composite() {
+        let mut caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+
+        for bad_rect in [
+            Rect::new(f32::NAN, 0.0, 100.0, 100.0),
+            Rect::new(0.0, f32::INFINITY, 100.0, 100.0),
+            Rect::new(0.0, 0.0, f32::NEG_INFINITY, 100.0),
+            Rect::new(0.0, 0.0, 100.0, f32::NAN),
+        ] {
+            let panel = overlay(OverlayBlockerKind::ShellPanel, bad_rect);
+            assert_eq!(
+                evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[panel])
+                    .fallback_reason(),
+                Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ShellPanel
+                ))
+            );
+
+            let drag = OverlayBlocker {
+                kind: OverlayBlockerKind::ActiveDragOrCrossfade,
+                rect: bad_rect,
+                visible: true,
+                blur_px: 0,
+                opacity_u8: 0,
+            };
+            assert_eq!(
+                evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[drag])
+                    .fallback_reason(),
+                Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ActiveDragOrCrossfade
+                ))
+            );
+        }
+
+        // SoftwareCursor with non-finite rect fails closed to SoftwareCursorActive when no HW
+        // cursor plane is available.
+        caps.has_hardware_cursor = false;
+        let nan_cursor = overlay(
+            OverlayBlockerKind::SoftwareCursor,
+            Rect::new(f32::NAN, 540.0, 24.0, 24.0),
+        );
+        let inf_cursor = overlay(
+            OverlayBlockerKind::SoftwareCursor,
+            Rect::new(960.0, f32::INFINITY, 24.0, 24.0),
+        );
+        assert_eq!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[nan_cursor])
+                .fallback_reason(),
+            Some(DirectScanoutFallbackReason::SoftwareCursorActive)
+        );
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[candidate], &[inf_cursor]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::SoftwareCursorActive)
+        );
+    }
+
+    #[test]
+    fn direct_scanout_evaluates_topmost_candidate_in_back_to_front_order() {
+        let caps = sample_caps();
+
+        let mut background_tiled = fullscreen_game_candidate();
+        background_tiled.window_id = WindowId(1);
+        background_tiled.rect = Rect::new(16.0, 48.0, 940.0, 1016.0);
+        background_tiled.has_ssd = true;
+
+        let fullscreen_game = fullscreen_game_candidate();
+
+        // Fullscreen opaque game on top of tiled desktop window -> engages Direct Scanout.
+        let decision = evaluate_direct_scanout(&caps, &[background_tiled, fullscreen_game], &[]);
+        assert_eq!(
+            decision,
+            DirectScanoutDecision::DirectScanout {
+                window_id: WindowId(101),
+                buffer_id: 777,
+                format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
+            }
+        );
+
+        // Floating dialog on top of fullscreen game -> falls back with NotFullscreen.
+        let mut floating_dialog = fullscreen_game_candidate();
+        floating_dialog.window_id = WindowId(202);
+        floating_dialog.rect = Rect::new(660.0, 340.0, 600.0, 400.0);
+        let obstructed =
+            evaluate_direct_scanout(&caps, &[fullscreen_game_candidate(), floating_dialog], &[]);
+        assert_eq!(
+            obstructed.fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+    }
+
+    #[test]
+    fn fullscreen_game_osd_appear_and_hide_lifecycle_and_stats() {
+        let caps = sample_caps();
+        let game = fullscreen_game_candidate();
+        let mut stats = DirectScanoutStats::new();
+        assert_eq!(stats.scanout_ratio(), 0.0);
+        assert!(!stats.is_currently_scanning_out());
+
+        // Frame 1: Fullscreen game unobstructed -> Direct Scanout engaged.
+        let frame_1 = evaluate_direct_scanout(&caps, std::slice::from_ref(&game), &[]);
+        stats.record(frame_1);
+        assert!(frame_1.is_direct_scanout());
+        assert!(stats.is_currently_scanning_out());
+        assert_eq!(stats.total_frames, 1);
+        assert_eq!(stats.scanout_frames, 1);
+        assert_eq!(stats.composite_frames, 0);
+
+        // Frame 2: Volume/brightness OSD appears -> instant fallback to Composite(HudOrOsd).
+        let osd_visible = OverlayBlocker {
+            kind: OverlayBlockerKind::HudOrOsd,
+            rect: Rect::new(820.0, 940.0, 280.0, 56.0),
+            visible: true,
+            blur_px: 16,
+            opacity_u8: 225,
+        };
+        let frame_2 = evaluate_direct_scanout(&caps, std::slice::from_ref(&game), &[osd_visible]);
+        stats.record(frame_2);
+        assert_eq!(
+            frame_2,
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::HudOrOsd
+                ),
+            }
+        );
+        assert!(!stats.is_currently_scanning_out());
+        assert_eq!(stats.total_frames, 2);
+        assert_eq!(stats.scanout_frames, 1);
+        assert_eq!(stats.composite_frames, 1);
+        assert!((stats.scanout_ratio() - 0.5).abs() < 1e-9);
+
+        // Frame 3: OSD hides -> instant re-engagement of Direct Scanout.
+        let osd_hidden = OverlayBlocker {
+            visible: false,
+            ..osd_visible
+        };
+        let frame_3 = evaluate_direct_scanout(&caps, &[game], &[osd_hidden]);
+        stats.record(frame_3);
+        assert!(frame_3.is_direct_scanout());
+        assert!(stats.is_currently_scanning_out());
+        assert_eq!(stats.total_frames, 3);
+        assert_eq!(stats.scanout_frames, 2);
+        assert_eq!(stats.composite_frames, 1);
+        assert_eq!(stats.last_decision, Some(frame_3));
+        assert!((stats.scanout_ratio() - (2.0 / 3.0)).abs() < 1e-9);
+
+        // Reset clears counters and last_decision.
+        stats.reset();
+        assert_eq!(stats, DirectScanoutStats::default());
+        assert_eq!(stats.scanout_ratio(), 0.0);
+        assert!(!stats.is_currently_scanning_out());
+    }
+
+    #[test]
+    fn fallback_reason_display_covers_all_variants() {
+        let reasons = [
+            DirectScanoutFallbackReason::NoCandidate,
+            DirectScanoutFallbackReason::NotFullscreen,
+            DirectScanoutFallbackReason::NotOpaque,
+            DirectScanoutFallbackReason::TransformMismatch,
+            DirectScanoutFallbackReason::HasSsd,
+            DirectScanoutFallbackReason::HasPopupOrSubsurface,
+            DirectScanoutFallbackReason::ActiveAnimationOrCrossfade,
+            DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::ShellPanel),
+            DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::NotificationToast),
+            DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::HudOrOsd),
+            DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::CaptureOverlay),
+            DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::BackdropScrim),
+            DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::SoftwareCursor),
+            DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::CaptureInProgress),
+            DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::ActiveDragOrCrossfade,
+            ),
+            DirectScanoutFallbackReason::SoftwareCursorActive,
+            DirectScanoutFallbackReason::CaptureInProgress,
+            DirectScanoutFallbackReason::ColorTransformRequiresComposite,
+            DirectScanoutFallbackReason::UnsupportedFormatOrModifier,
+            DirectScanoutFallbackReason::ExplicitSyncUnavailable,
+        ];
+
+        for reason in reasons {
+            let formatted = reason.to_string();
+            assert!(
+                !formatted.is_empty(),
+                "Display output for {reason:?} must be non-empty"
+            );
+        }
+    }
+}
