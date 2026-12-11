@@ -10,7 +10,7 @@ pub mod overview_filter;
 pub mod resolve;
 pub mod tab_strip;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use kylver_core::{DecorationProvider, TabStripSpec, WindowDecorationContext, WindowId};
 use kylver_kit::KylverLook;
@@ -51,6 +51,7 @@ pub struct SsdEngine {
     look_theme_revision: u64,
     animator: DecorationAnimator,
     label_compiler: label::LabelCompiler,
+    resolved_fingerprints: HashMap<WindowId, (u64, u64)>,
 }
 
 impl Default for SsdEngine {
@@ -70,6 +71,7 @@ impl SsdEngine {
             look_theme_revision: theme_revision,
             animator: DecorationAnimator::new(),
             label_compiler,
+            resolved_fingerprints: HashMap::new(),
         }
     }
 
@@ -78,28 +80,44 @@ impl SsdEngine {
         if self.look_theme_revision != theme_revision {
             self.look = KylverLook::from_tokens(tokens);
             self.look_theme_revision = theme_revision;
+            self.resolved_fingerprints.clear();
         }
     }
 
-    /// Removes animation state for closed windows.
-    pub fn prune_closed(&mut self, live: &HashSet<WindowId>) {
-        self.animator.prune_closed(live);
+    /// Removes animation and fingerprint cache state for closed windows using a caller-supplied
+    /// liveness predicate.
+    pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) {
+        self.animator.prune_closed_with(&mut is_live);
+        self.resolved_fingerprints.retain(|&id, _| is_live(id));
     }
 
-    /// Evaluates `provider` for `ctx`, updates the window's spring target, and returns the
-    /// resolved target decoration.
+    /// Removes animation and fingerprint cache state for closed windows.
+    pub fn prune_closed(&mut self, live: &HashSet<WindowId>) {
+        self.prune_closed_with(|id| live.contains(&id));
+    }
+
+    /// Evaluates `provider` for `ctx` and updates the window's spring target when either the
+    /// window's decoration context fingerprint or `theme_revision` changed.
     pub fn update_window(
         &mut self,
         provider: &mut impl DecorationProvider,
-        ctx: &WindowDecorationContext,
+        ctx: &WindowDecorationContext<'_>,
         tokens: &SemanticTokens,
         theme_revision: u64,
     ) {
         self.sync_theme(tokens, theme_revision);
+        let fp = ctx.state_fingerprint();
+        if self.resolved_fingerprints.get(&ctx.window_id) == Some(&(fp, theme_revision))
+            && self.animator.current(ctx.window_id).is_some()
+        {
+            return;
+        }
         let spec = provider.resolve(ctx, theme_revision);
         let resolved = resolve_spec(&spec, tokens, &self.look);
         self.animator
             .set_target(ctx.window_id, resolved, tokens.motion.animations_enabled);
+        self.resolved_fingerprints
+            .insert(ctx.window_id, (fp, theme_revision));
     }
 
     /// Advances all active window decoration springs and continuous animation timers by `dt_secs`.
@@ -1250,5 +1268,139 @@ mod tests {
             OVERVIEW_EMPTY_STATE_MIN_WIDTH
         );
         assert!(quantize_empty_state_width(999) <= OVERVIEW_EMPTY_STATE_MAX_WIDTH);
+    }
+
+    #[test]
+    fn update_window_caches_by_fingerprint_and_re_resolves_on_changes_or_prune() {
+        struct CountingProvider {
+            inner: CompiledDecorationSet,
+            calls: usize,
+        }
+
+        impl DecorationProvider for CountingProvider {
+            fn resolve(
+                &mut self,
+                ctx: &WindowDecorationContext<'_>,
+                theme_revision: u64,
+            ) -> DecorationSpec {
+                self.calls += 1;
+                self.inner.resolve(ctx, theme_revision)
+            }
+        }
+
+        let tokens = SemanticTokens::dark_default();
+        let mut provider = CountingProvider {
+            inner: CompiledDecorationSet::builtin_default(),
+            calls: 0,
+        };
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        let mut ctx = WindowDecorationContext {
+            window_id: WindowId(7),
+            focused: false,
+            title: "Terminal",
+            scale: 1.0,
+            ..WindowDecorationContext::default()
+        };
+
+        // First call resolves; repeated identical calls hit the fingerprint cache.
+        engine.update_window(&mut provider, &ctx, &tokens, 1);
+        assert_eq!(provider.calls, 1);
+        for _ in 0..10 {
+            engine.update_window(&mut provider, &ctx, &tokens, 1);
+        }
+        assert_eq!(provider.calls, 1);
+
+        // Focus change invalidates cache immediately.
+        ctx.focused = true;
+        engine.update_window(&mut provider, &ctx, &tokens, 1);
+        assert_eq!(provider.calls, 2);
+        engine.update_window(&mut provider, &ctx, &tokens, 1);
+        assert_eq!(provider.calls, 2);
+
+        // Scale change invalidates cache.
+        ctx.scale = 0.65;
+        engine.update_window(&mut provider, &ctx, &tokens, 1);
+        assert_eq!(provider.calls, 3);
+
+        // Title change invalidates cache.
+        ctx.title = "Editor";
+        engine.update_window(&mut provider, &ctx, &tokens, 1);
+        assert_eq!(provider.calls, 4);
+
+        // Theme revision bump invalidates cache.
+        engine.update_window(&mut provider, &ctx, &tokens, 2);
+        assert_eq!(provider.calls, 5);
+        engine.update_window(&mut provider, &ctx, &tokens, 2);
+        assert_eq!(provider.calls, 5);
+
+        // Pruning closed window removes both animation state and fingerprint entry.
+        engine.prune_closed_with(|id| id != WindowId(7));
+        assert!(engine.animator.current(WindowId(7)).is_none());
+        assert!(!engine.resolved_fingerprints.contains_key(&WindowId(7)));
+
+        // Re-adding window resolves again.
+        engine.update_window(&mut provider, &ctx, &tokens, 2);
+        assert_eq!(provider.calls, 6);
+    }
+
+    #[test]
+    fn animator_step_stays_settled_and_prunes_closed_windows_with_predicate() {
+        let tokens = SemanticTokens::dark_default();
+        let look = KylverLook::from_tokens(&tokens);
+        let set = CompiledDecorationSet::builtin_default();
+
+        let unfocused = resolve_spec(
+            &set.evaluate(&WindowDecorationContext {
+                window_id: WindowId(1),
+                focused: false,
+                ..WindowDecorationContext::default()
+            }),
+            &tokens,
+            &look,
+        );
+        let focused = resolve_spec(
+            &set.evaluate(&WindowDecorationContext {
+                window_id: WindowId(1),
+                focused: true,
+                ..WindowDecorationContext::default()
+            }),
+            &tokens,
+            &look,
+        );
+
+        let mut animator = DecorationAnimator::new();
+        animator.set_target(WindowId(1), unfocused.clone(), true);
+        animator.set_target(WindowId(2), unfocused, true);
+        assert!(!animator.is_animating());
+        assert!(!animator.step(1.0 / 60.0, true));
+
+        // Transition WindowId(1) -> focused, then step to rest.
+        animator.set_target(WindowId(1), focused.clone(), true);
+        assert!(animator.is_animating());
+        for _ in 0..180 {
+            if !animator.step(1.0 / 60.0, true) {
+                break;
+            }
+        }
+        assert!(!animator.is_animating());
+        assert_eq!(animator.current(WindowId(1)), Some(&focused));
+
+        // Pointer identity of last_resolved's border buffer stays stable on subsequent idle steps
+        // because settled windows must not re-clone `target` into `last_resolved`.
+        let settled_ptr = animator.current(WindowId(1)).expect("w1").borders.as_ptr();
+        for _ in 0..10 {
+            assert!(!animator.step(1.0 / 60.0, true));
+        }
+        assert_eq!(
+            animator.current(WindowId(1)).expect("w1").borders.as_ptr(),
+            settled_ptr,
+            "settled step must not re-clone target into last_resolved"
+        );
+
+        // prune_closed_with drops only non-live windows.
+        animator.prune_closed_with(|id| id == WindowId(1));
+        assert!(animator.current(WindowId(1)).is_some());
+        assert!(animator.current(WindowId(2)).is_none());
     }
 }

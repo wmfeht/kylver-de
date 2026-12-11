@@ -152,6 +152,12 @@ impl SpringScalar {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StepStatus {
+    any_active: bool,
+    scale_active: bool,
+}
+
 #[derive(Debug, Clone)]
 struct AnimatedWindow {
     workspace: u32,
@@ -219,7 +225,7 @@ impl AnimatedWindow {
         cfg: SpringConfig,
         dt_secs: f32,
         use_overview_omega: bool,
-    ) -> bool {
+    ) -> StepStatus {
         let pos_omega = if use_overview_omega {
             cfg.overview_omega
         } else {
@@ -260,13 +266,14 @@ impl AnimatedWindow {
             cfg.position_epsilon,
             cfg.velocity_epsilon,
         );
-        active |= self.scale.step(
+        let scale_active = self.scale.step(
             target.scale,
             scale_omega,
             dt_secs,
             cfg.scalar_epsilon,
             cfg.scalar_velocity_epsilon,
         );
+        active |= scale_active;
         active |= self.rotation.step(
             target.rotation,
             cfg.visual_omega,
@@ -300,7 +307,10 @@ impl AnimatedWindow {
             tab_strip: target.tab_strip.clone(),
         };
 
-        active
+        StepStatus {
+            any_active: active,
+            scale_active,
+        }
     }
 }
 
@@ -316,6 +326,7 @@ pub struct SpringReconciler {
     last_overview_active: bool,
     last_output_height: i32,
     workspace_slide: Option<WorkspaceSlide>,
+    scale_animating: bool,
 }
 
 impl SpringReconciler {
@@ -330,6 +341,7 @@ impl SpringReconciler {
             last_overview_active: false,
             last_output_height: 0,
             workspace_slide: None,
+            scale_animating: false,
         }
     }
 
@@ -343,6 +355,12 @@ impl SpringReconciler {
     #[must_use]
     pub const fn is_workspace_sliding(&self) -> bool {
         self.workspace_slide.is_some()
+    }
+
+    /// Returns `true` if any window still has an active unsettled `scale` spring.
+    #[must_use]
+    pub const fn is_scale_animating(&self) -> bool {
+        self.scale_animating
     }
 
     /// Returns the active [`SpringConfig`].
@@ -377,6 +395,12 @@ impl SpringReconciler {
         let mut pose = anim.pose.clone();
         pose.rect.y += self.slot_offset_y(anim.workspace);
         Some(pose)
+    }
+
+    /// Returns the current reconciled visual `scale` for `id` without cloning its [`WindowPose`].
+    #[must_use]
+    pub fn visual_scale(&self, id: WindowId) -> Option<f32> {
+        self.windows.get(&id).map(|w| w.pose.scale)
     }
 
     /// Returns all on-screen windows across the active workspace and any transitioning outgoing
@@ -631,6 +655,7 @@ impl SpringReconciler {
 
         let snap_tiled = state.snap_tiled_springs();
         let mut any_active = slide_active;
+        let mut any_scale_active = false;
         for &id in &visible_order {
             let Some(win) = state.window(id) else {
                 continue;
@@ -657,14 +682,17 @@ impl SpringReconciler {
 
             if snap_now {
                 entry.snap(target);
-            } else if entry.step(target, self.config, clamped_dt, use_overview_omega) {
-                any_active = true;
+            } else {
+                let status = entry.step(target, self.config, clamped_dt, use_overview_omega);
+                any_active |= status.any_active;
+                any_scale_active |= status.scale_active;
             }
         }
 
         self.last_active_workspace = Some(active_ws);
         self.last_overview_active = now_overview;
         self.animating = any_active;
+        self.scale_animating = any_scale_active;
         any_active
     }
 
@@ -1394,5 +1422,73 @@ mod tests {
         );
         settle(&mut reconciler, &state);
         assert_eq!(reconciler.visible_windows(&state)[0].id, ids[2]);
+    }
+
+    #[test]
+    fn visual_scale_and_is_scale_animating_track_scale_and_settling_frame() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        assert_eq!(reconciler.visual_scale(w1), None);
+        assert!(!reconciler.is_scale_animating());
+
+        // Spawn starts at 0.94 -> scale spring is active.
+        assert!(reconciler.reconcile(&state, 0.0));
+        assert!(reconciler.is_scale_animating());
+        assert_eq!(
+            reconciler.visual_scale(w1),
+            reconciler.visual_pose(w1).map(|p| p.scale)
+        );
+
+        // Advance until settled.
+        let mut saw_settling_transition = false;
+        for _ in 0..200 {
+            let was_scale_anim = reconciler.is_scale_animating();
+            let active = reconciler.reconcile(&state, 1.0 / 60.0);
+            if was_scale_anim && !reconciler.is_scale_animating() {
+                saw_settling_transition = true;
+                assert_eq!(reconciler.visual_scale(w1), Some(1.0));
+            }
+            if !active {
+                break;
+            }
+        }
+        assert!(saw_settling_transition);
+        assert!(!reconciler.is_scale_animating());
+        assert_eq!(reconciler.visual_scale(w1), Some(1.0));
+
+        // Pure geometry resize must animate pose WITHOUT marking scale as animating.
+        let _ = reduce(&mut state, Action::ResizeFocused { dx: 120.0, dy: 0.0 });
+        assert!(reconciler.reconcile(&state, 1.0 / 60.0));
+        assert!(reconciler.is_animating());
+        assert!(!reconciler.is_scale_animating());
+
+        // Overview zoom-in animates scale and transitions cleanly through its settling frame.
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let overview_target_scale = state.window(w1).expect("w1").desired_pose.scale;
+        assert!(overview_target_scale < 0.95);
+        assert!(reconciler.reconcile(&state, 1.0 / 60.0));
+        assert!(reconciler.is_scale_animating());
+        assert_eq!(
+            reconciler.visual_scale(w1),
+            reconciler.visual_pose(w1).map(|p| p.scale)
+        );
+
+        let mut settled_overview = false;
+        for _ in 0..200 {
+            let was_scale_anim = reconciler.is_scale_animating();
+            reconciler.reconcile(&state, 1.0 / 60.0);
+            if was_scale_anim && !reconciler.is_scale_animating() {
+                settled_overview = true;
+                assert_eq!(reconciler.visual_scale(w1), Some(overview_target_scale));
+                break;
+            }
+        }
+        assert!(settled_overview);
+        assert!(!reconciler.is_scale_animating());
     }
 }
