@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use kylver_luau::{
     DEFAULT_RESIZE_STEP_PX, KeybindCategory, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX,
+    SettingFieldKind, SettingFieldSchema,
 };
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
@@ -12,9 +13,9 @@ use kylver_services::{
     NotificationsConfig, PinnedLayout,
 };
 use kylver_settings::{
-    ExtensionHealth, InMemorySettingsHost, KylverSettingsHost, SETTINGS_HEIGHT, SETTINGS_WIDTH,
-    SettingsPage, SettingsState, SingleInstanceServer, key_event_to_chord, pages,
-    try_focus_existing_at, view,
+    ExtensionHealth, ExtensionSettingsDescriptor, InMemorySettingsHost, KylverSettingsHost,
+    SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsPage, SettingsState, SingleInstanceServer,
+    key_event_to_chord, pages, try_focus_existing_at, view,
 };
 use kylver_shell_core::CpuPanelRuntime;
 use kylver_tokens::{ThemeOverride, TypeOverride, WallpaperFit};
@@ -895,4 +896,325 @@ fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
     assert!(!rt.inspect_state(|s| s.confirm_reset_all));
     assert_eq!(host.reset_defaults_calls(), vec![None]);
     assert!(rt.inspect_state(|s| s.keybinds.iter().all(|kb| !kb.overridden)));
+}
+
+#[test]
+fn keybind_recording_handles_wayland_ctrl_cmd_modifiers_rejects_bare_text_and_yields_to_text_focus()
+{
+    // Wayland sets `cmd: ctrl` alongside `ctrl: true`; `Ctrl+<key>` must NOT become `Mod+Ctrl+<key>`.
+    let ctrl_d = KeyEvent {
+        key: Key::Command('d'),
+        mods: Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(key_event_to_chord(&ctrl_d).as_deref(), Some("Ctrl+D"));
+
+    let ctrl_shift_d = KeyEvent {
+        key: Key::Command('d'),
+        mods: Mods {
+            ctrl: true,
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(
+        key_event_to_chord(&ctrl_shift_d).as_deref(),
+        Some("Ctrl+Shift+D")
+    );
+
+    let alt_d = KeyEvent {
+        key: Key::Text("d".to_owned()),
+        mods: Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(key_event_to_chord(&alt_d).as_deref(), Some("Mod+D"));
+
+    let super_shift_1 = KeyEvent {
+        key: Key::Text("!".to_owned()),
+        mods: Mods {
+            logo: true,
+            shift: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(
+        key_event_to_chord(&super_shift_1).as_deref(),
+        Some("Mod+Shift+1")
+    );
+
+    // Special keys: arrows, function keys, Backspace, Print.
+    assert_eq!(
+        key_event_to_chord(&KeyEvent {
+            key: Key::Left,
+            mods: Mods {
+                logo: true,
+                ..Mods::default()
+            },
+        })
+        .as_deref(),
+        Some("Mod+Left")
+    );
+    assert_eq!(
+        key_event_to_chord(&KeyEvent::from(Key::Function(5))).as_deref(),
+        Some("F5")
+    );
+    assert_eq!(
+        key_event_to_chord(&KeyEvent {
+            key: Key::Backspace,
+            mods: Mods {
+                logo: true,
+                ..Mods::default()
+            },
+        })
+        .as_deref(),
+        Some("Mod+BackSpace")
+    );
+    assert_eq!(
+        key_event_to_chord(&KeyEvent::from(Key::PrintScreen)).as_deref(),
+        Some("Print")
+    );
+
+    // Bare printable characters (even with Shift only) must be rejected.
+    let bare_f = KeyEvent::from(Key::Text("f".to_owned()));
+    let bare_space = KeyEvent::from(Key::Text(" ".to_owned()));
+    let shift_a = KeyEvent {
+        key: Key::Text("A".to_owned()),
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(key_event_to_chord(&bare_f), None);
+    assert_eq!(key_event_to_chord(&bare_space), None);
+    assert_eq!(key_event_to_chord(&shift_a), None);
+
+    // Verify interactive recording behavior in SettingsState via CpuPanelRuntime.
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Keybinds);
+
+    // 1. Bare printable key during recording shows guidance banner and does not overwrite chord.
+    let _ = rt.update_state(|state, tx| {
+        state.start_recording_keybind("launcher_toggle");
+        assert!(state.handle_key(&bare_f, tx));
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.recording_keybind.as_deref().map(str::to_owned)),
+        Some("launcher_toggle".to_owned())
+    );
+    assert!(rt.inspect_state(|s| {
+        s.status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("Mod") && b.contains("Ctrl"))
+    }));
+    assert_eq!(
+        rt.inspect_state(|s| {
+            s.keybinds
+                .iter()
+                .find(|kb| kb.id == "launcher_toggle")
+                .expect("launcher_toggle")
+                .current_chord
+                .clone()
+        }),
+        "Mod+Space"
+    );
+
+    // 2. Wayland Ctrl+D commits "Ctrl+D" (not "Mod+Ctrl+D").
+    let _ = rt.update_state(|state, tx| {
+        assert!(state.handle_key(&ctrl_d, tx));
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| {
+            s.keybinds
+                .iter()
+                .find(|kb| kb.id == "launcher_toggle")
+                .expect("launcher_toggle")
+                .current_chord
+                .clone()
+        }),
+        "Ctrl+D"
+    );
+
+    // 3. Focusing a text input (such as global search) cancels recording and does not hijack keys.
+    let _ = rt.update_state(|state, tx| {
+        state.start_recording_keybind("window_close");
+        state.search_query.focused = true;
+        let consumed = state.handle_key(&ctrl_d, tx);
+        assert!(
+            !consumed,
+            "focused text input must cancel recording and pass key through"
+        );
+        assert!(state.recording_keybind.is_none());
+        true
+    });
+
+    // 4. `poll()` also clears recording if a text input gains focus.
+    let _ = rt.update_state(|state, tx| {
+        state.start_recording_keybind("window_close");
+        state.search_query.focused = true;
+        assert!(state.poll(tx));
+        assert!(state.recording_keybind.is_none());
+        true
+    });
+}
+
+#[test]
+fn extensions_pathological_numeric_schema_bounds_render_without_panicking() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Extensions);
+
+    let _ = rt.update_state(|state, _| {
+        state.extensions.push(ExtensionSettingsDescriptor {
+            id: "test.pathological".to_owned(),
+            name: "Pathological Bounds".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: "Tests defensive numeric schema bounds".to_owned(),
+            enabled: true,
+            is_bar_widget: false,
+            health: ExtensionHealth::Active,
+            settings_schema: vec![
+                SettingFieldSchema {
+                    key: "inverted_int".to_owned(),
+                    label: "Inverted Int".to_owned(),
+                    description: None,
+                    section: None,
+                    kind: SettingFieldKind::Int {
+                        min: Some(100),
+                        max: Some(10),
+                        step: Some(0),
+                        unit: None,
+                    },
+                },
+                SettingFieldSchema {
+                    key: "high_min_int".to_owned(),
+                    label: "High Min Int".to_owned(),
+                    description: None,
+                    section: None,
+                    kind: SettingFieldKind::Int {
+                        min: Some(20_000),
+                        max: None,
+                        step: Some(-5),
+                        unit: None,
+                    },
+                },
+                SettingFieldSchema {
+                    key: "low_max_int".to_owned(),
+                    label: "Low Max Int".to_owned(),
+                    description: None,
+                    section: None,
+                    kind: SettingFieldKind::Int {
+                        min: None,
+                        max: Some(-20_000),
+                        step: None,
+                        unit: None,
+                    },
+                },
+                SettingFieldSchema {
+                    key: "nan_float".to_owned(),
+                    label: "NaN Float".to_owned(),
+                    description: None,
+                    section: None,
+                    kind: SettingFieldKind::Float {
+                        min: Some(f64::NAN),
+                        max: Some(f64::INFINITY),
+                        step: Some(0.0),
+                        unit: None,
+                    },
+                },
+                SettingFieldSchema {
+                    key: "inverted_float".to_owned(),
+                    label: "Inverted Float".to_owned(),
+                    description: None,
+                    section: None,
+                    kind: SettingFieldKind::Float {
+                        min: Some(50.0),
+                        max: Some(10.0),
+                        step: Some(-1.0),
+                        unit: None,
+                    },
+                },
+            ],
+            values: json!({
+                "inverted_int": 50,
+                "high_min_int": 25_000,
+                "low_max_int": -25_000,
+                "nan_float": 1.0,
+                "inverted_float": 25.0,
+            }),
+            bundled_dir: None,
+            user_dir: None,
+            entry_file: "init.luau".to_owned(),
+        });
+        state.select_extension("test.pathological");
+        true
+    });
+
+    let commit = rt
+        .step_frame(0.016, PanelGlassSpec::default())
+        .expect("step_frame must not panic on pathological bounds")
+        .expect("frame commit");
+    assert!(commit.instance_count > 10);
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+}
+
+#[test]
+fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(
+        Arc::clone(&host) as Arc<dyn KylverSettingsHost>,
+        SettingsPage::Keybinds,
+    );
+
+    // Every keyword in SEARCH_KEYWORDS for Pages 5-8 must produce non-empty build() output.
+    let cases: &[(SettingsPage, &str)] = &[
+        (SettingsPage::Keybinds, pages::keybinds::SEARCH_KEYWORDS),
+        (SettingsPage::Extensions, pages::extensions::SEARCH_KEYWORDS),
+        (SettingsPage::System, pages::system::SEARCH_KEYWORDS),
+        (SettingsPage::About, pages::about::SEARCH_KEYWORDS),
+    ];
+
+    for &(page, keywords) in cases {
+        for word in keywords.split_whitespace() {
+            state.navigate_to(page);
+            state.search_query.replace_text(word);
+            assert!(
+                state.page_matches_search(page),
+                "page {page:?} must report match for its own keyword `{word}`"
+            );
+            let mut menu_layer = Vec::new();
+            let built = match page {
+                SettingsPage::Keybinds => pages::keybinds::build(&state),
+                SettingsPage::Extensions => pages::extensions::build(&state, &mut menu_layer),
+                SettingsPage::System => pages::system::build(&state),
+                SettingsPage::About => pages::about::build(&state),
+                _ => unreachable!(),
+            };
+            assert!(
+                !built.is_empty(),
+                "page {page:?} build() must not return empty for keyword `{word}`"
+            );
+        }
+    }
+
+    // Searching a schema field on a NON-selected extension (`kylver.clock` while `kylver.workspaces`
+    // is selected) must surface `kylver.clock`'s settings section cleanly.
+    state.navigate_to(SettingsPage::Extensions);
+    state.select_extension("kylver.workspaces");
+    state.search_query.replace_text("world clocks");
+    assert!(state.page_matches_search(SettingsPage::Extensions));
+    let mut menu_layer = Vec::new();
+    let built = pages::extensions::build(&state, &mut menu_layer);
+    // Expect both INSTALLED SHELL EXTENSIONS (heading + card) AND CLOCK SETTINGS (heading + card).
+    assert!(
+        built.len() >= 4,
+        "searching a non-selected extension's schema field must render its settings section, got {} elements",
+        built.len()
+    );
 }

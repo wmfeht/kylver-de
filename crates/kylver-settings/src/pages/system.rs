@@ -73,7 +73,7 @@ fn idle_power_section(
     let mut rows = Vec::new();
     let idle = &state.shell_config.idle;
 
-    if matches("idle power stay awake inhibit screensaver sleep caffeine") {
+    if matches("system integrations idle power stay awake inhibit screensaver sleep caffeine") {
         rows.push(Some(switch_row(
             look,
             RowSpec::new(
@@ -149,8 +149,9 @@ fn editor_integrations_section(
     let diag = &state.diagnostics;
     let c = &look.kit.c;
 
-    let editor_matches = matches("preferred text editor visual xdg-open code nvim zed detected")
-        || (!needle.is_empty() && diag.detected_editor.to_ascii_lowercase().contains(needle));
+    let editor_matches =
+        matches("system integrations preferred text editor visual xdg-open code nvim zed detected")
+            || (!needle.is_empty() && diag.detected_editor.to_ascii_lowercase().contains(needle));
 
     if editor_matches {
         let current = state.shell_config.general.editor.as_deref().unwrap_or("");

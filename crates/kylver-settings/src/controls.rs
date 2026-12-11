@@ -51,13 +51,29 @@ pub struct Range {
 
 impl Range {
     /// Creates a new bounded numeric range `[min, max]` with increment `step`.
+    ///
+    /// Defensively sanitizes non-finite bounds, enforces `min <= max`, and ensures `step` is a
+    /// positive finite increment so downstream clamping can never panic.
     #[must_use]
     pub fn new(min: f64, max: f64, step: f64) -> Self {
+        let lo = if min.is_finite() { min } else { 0.0 };
+        let hi = if max.is_finite() { max } else { lo };
+        let (min, max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let step = if step.is_finite() && step > 0.0 {
+            step
+        } else {
+            1.0
+        };
+        let page = if (step * 10.0).is_finite() {
+            step * 10.0
+        } else {
+            step
+        };
         Self {
             min,
             max,
             step,
-            page: step * 10.0,
+            page,
             decimals: decimals_of(step),
         }
     }
@@ -65,7 +81,9 @@ impl Range {
     /// Configures the PageUp / PageDown step size.
     #[must_use]
     pub fn page(mut self, page: f64) -> Self {
-        self.page = page.max(self.step);
+        if page.is_finite() && page > 0.0 {
+            self.page = page.max(self.step);
+        }
         self
     }
 
@@ -2668,5 +2686,24 @@ mod tests {
         assert_eq!(field.commit_text(), None);
         assert!(!field.invalid);
         assert_eq!(field.value(), 0.0);
+    }
+
+    #[test]
+    fn range_sanitizes_pathological_bounds_without_panicking() {
+        let inverted = Range::new(100.0, 10.0, 0.0);
+        assert_eq!(inverted.min(), 10.0);
+        assert_eq!(inverted.max(), 100.0);
+        assert_eq!(inverted.step(), 1.0);
+        assert_eq!(inverted.clamp(50.0), 50.0);
+        assert_eq!(inverted.clamp(0.0), 10.0);
+
+        let non_finite = Range::new(f64::NAN, f64::INFINITY, -5.0).page(f64::NAN);
+        assert!(non_finite.min().is_finite());
+        assert!(non_finite.max().is_finite());
+        assert!(non_finite.min() <= non_finite.max());
+        assert!(non_finite.step() > 0.0);
+        assert_eq!(non_finite.clamp(f64::NAN), non_finite.min());
+        assert_eq!(non_finite.snap_to_grid(f64::NEG_INFINITY), non_finite.min());
+        assert_eq!(non_finite.stepped(0.0, 1), non_finite.min());
     }
 }

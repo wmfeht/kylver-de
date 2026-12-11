@@ -176,6 +176,8 @@ fn kylver_settings_e2e_memfd_render_single_instance_workflow_reload_and_clean_cl
 
     let wayland_sock = runtime_dir.join("kylver-settings-e2e.sock");
     let control_sock = runtime_dir.join("kylver-control.sock");
+    let settings_sock = runtime_dir.join("kylver-settings.sock");
+    let keybinds_path = config_dir.join("kylver/keybinds.toml");
     let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
     let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
 
@@ -187,6 +189,8 @@ fn kylver_settings_e2e_memfd_render_single_instance_workflow_reload_and_clean_cl
         workflows_dir: Some(workflows_dir),
         control_socket: Some(control_sock.clone()),
         user_theme_path: Some(config_dir.join("kylver/theme.toml")),
+        keybinds_path: Some(keybinds_path.clone()),
+        settings_socket_path: Some(settings_sock),
         spawn_shell: false,
         ..CompositorConfig::default()
     };
@@ -266,7 +270,9 @@ fn kylver_settings_e2e_memfd_render_single_instance_workflow_reload_and_clean_cl
         .collect();
     assert_eq!(settings_windows.len(), 1);
 
-    // 4. Verify `ControlRequest::Settings` focuses the running `org.kylver.Settings` window.
+    // 4. Verify `ControlRequest::Settings` focuses the running `org.kylver.Settings` window
+    //    AND delivers the navigation message over the isolated single-instance Unix socket so
+    //    the running child advances its committed `frame_seq`.
     let (settings_msg, settings_data) = ipc_ok(
         &control_sock,
         &ControlRequest::Settings {
@@ -282,16 +288,40 @@ fn kylver_settings_e2e_memfd_render_single_instance_workflow_reload_and_clean_cl
     );
     assert_eq!(settings_payload["page"], serde_json::json!("system"));
 
-    // 5. Verify `ControlRequest::WorkflowReload` succeeds cleanly over live compositor IPC.
+    let ipc_navigated_seq = poll_until(
+        "ControlRequest::Settings reaches isolated kylver-settings child and commits fresh frame",
+        || {
+            let surfaces = handle.rune_surfaces().ok()?;
+            surfaces
+                .into_iter()
+                .find(|s| s.has_ring)
+                .and_then(|s| s.last_frame_seq)
+                .filter(|&seq| seq > navigated_seq)
+        },
+    );
+    assert!(ipc_navigated_seq > navigated_seq);
+
+    // 5. Write a keybind override into the isolated TempDir `keybinds.toml` and verify
+    //    `ControlRequest::WorkflowReload` picks it up without touching host `$HOME`.
+    fs::create_dir_all(keybinds_path.parent().expect("keybinds parent"))
+        .expect("create kylver dir");
+    fs::write(&keybinds_path, "[bindings]\nlauncher_toggle = \"Mod+D\"\n")
+        .expect("write isolated keybinds.toml");
+
     let (wf_msg, wf_data) = ipc_ok(&control_sock, &ControlRequest::WorkflowReload);
     assert_eq!(wf_msg, "Workflows reloaded");
+    let wf_payload = wf_data.expect("WorkflowReload must include payload");
     assert!(
-        wf_data
-            .as_ref()
-            .and_then(|d| d.get("workflows"))
+        wf_payload
+            .get("workflows")
             .and_then(serde_json::Value::as_array)
             .is_some(),
         "WorkflowReload must report loaded workflows"
+    );
+    assert_eq!(
+        wf_payload["override_count"],
+        serde_json::json!(1),
+        "WorkflowReload must load the isolated TempDir keybinds.toml override"
     );
 
     // 6. Send `ControlRequest::WindowClose` (`xdg_toplevel::close`) and verify clean exit `0`

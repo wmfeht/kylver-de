@@ -413,8 +413,18 @@ fn format_key_name(canonical: &str) -> String {
         "escape" => "Escape".to_owned(),
         "space" => "Space".to_owned(),
         "tab" => "Tab".to_owned(),
+        "backspace" => "BackSpace".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "insert" => "Insert".to_owned(),
         "print" => "Print".to_owned(),
+        "pause" => "Pause".to_owned(),
+        "menu" => "Menu".to_owned(),
         "comma" => "Comma".to_owned(),
+        "period" => "Period".to_owned(),
+        "semicolon" => "Semicolon".to_owned(),
+        "apostrophe" => "Apostrophe".to_owned(),
+        "slash" => "Slash".to_owned(),
+        "backslash" => "Backslash".to_owned(),
         "grave" => "Grave".to_owned(),
         "prior" => "Prior".to_owned(),
         "next" => "Next".to_owned(),
@@ -430,6 +440,13 @@ fn format_key_name(canonical: &str) -> String {
         "bracketright" => "BracketRight".to_owned(),
         "home" => "Home".to_owned(),
         "end" => "End".to_owned(),
+        other
+            if other.starts_with('f')
+                && other.len() >= 2
+                && other[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            other.to_ascii_uppercase()
+        }
         other if other.len() == 1 => other.to_ascii_uppercase(),
         other => other.to_owned(),
     }

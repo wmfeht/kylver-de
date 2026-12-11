@@ -121,8 +121,9 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card);
     }
 
-    let ext_list_matches =
-        matches("installed shell extensions plugins luau enable disable reload error traceback");
+    let ext_list_matches = matches(
+        "installed shell extensions plugins luau enable disable reload error traceback schema settings",
+    );
     let visible_extensions: Vec<&ExtensionSettingsDescriptor> = if ext_list_matches {
         state.extensions.iter().collect()
     } else {
@@ -141,11 +142,19 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card);
     }
 
-    let selected = state
-        .selected_extension_id
-        .as_deref()
-        .and_then(|id| state.extensions.iter().find(|ext| ext.id == id))
-        .or_else(|| visible_extensions.first().copied());
+    let selected = if needle.is_empty() {
+        state
+            .selected_extension_id
+            .as_deref()
+            .and_then(|id| state.extensions.iter().find(|ext| ext.id == id))
+            .or_else(|| state.extensions.first())
+    } else {
+        state
+            .selected_extension_id
+            .as_deref()
+            .and_then(|id| visible_extensions.iter().copied().find(|ext| ext.id == id))
+            .or_else(|| visible_extensions.first().copied())
+    };
 
     if let Some(ext) = selected
         && (needle.is_empty()
@@ -654,9 +663,10 @@ fn schema_field_row(
                         .map(|f| f.round() as i64)
                 })
                 .unwrap_or_else(|| min.unwrap_or(0));
-            let step_f = step.unwrap_or(1).max(1) as f64;
+            let step_f = step.filter(|&s| s > 0).unwrap_or(1) as f64;
             let unit_str = unit.as_deref().unwrap_or("");
             let control = if let (Some(lo), Some(hi)) = (*min, *max) {
+                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
                 keyed_slider_control(
                     state,
                     look,
@@ -674,14 +684,13 @@ fn schema_field_row(
                     },
                 )
             } else {
-                let lo = min.unwrap_or(-10_000) as f64;
-                let hi = max.unwrap_or(10_000) as f64;
+                let (lo, hi) = unbounded_int_range(*min, *max, val);
                 keyed_number_stepper(
                     look,
                     row_key.clone(),
                     field.label.clone(),
                     val as f64,
-                    Range::new(lo, hi, step_f),
+                    Range::new(lo as f64, hi as f64, step_f),
                     unit_str,
                     false,
                     move |s, v, _| {
@@ -701,12 +710,19 @@ fn schema_field_row(
             step,
             unit,
         } => {
+            let finite_min = min.filter(|v| v.is_finite());
+            let finite_max = max.filter(|v| v.is_finite());
             let val = current_val
                 .and_then(Value::as_f64)
-                .unwrap_or_else(|| min.unwrap_or(0.0));
-            let step_f = step.unwrap_or(0.1).max(0.001);
+                .filter(|v| v.is_finite())
+                .unwrap_or_else(|| finite_min.unwrap_or(0.0));
+            let step_f = step
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(0.1)
+                .max(0.001);
             let unit_str = unit.as_deref().unwrap_or("");
-            let control = if let (Some(lo), Some(hi)) = (*min, *max) {
+            let control = if let (Some(lo), Some(hi)) = (finite_min, finite_max) {
+                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
                 keyed_slider_control(
                     state,
                     look,
@@ -722,8 +738,7 @@ fn schema_field_row(
                     },
                 )
             } else {
-                let lo = min.unwrap_or(-10_000.0);
-                let hi = max.unwrap_or(10_000.0);
+                let (lo, hi) = unbounded_float_range(finite_min, finite_max, val);
                 keyed_number_stepper(
                     look,
                     row_key.clone(),
@@ -1000,4 +1015,51 @@ fn string_list_schema_row(
 fn format_layout_label(id: &str) -> String {
     let short = id.strip_prefix("kylver.").unwrap_or(id);
     format_theme_display_name(short)
+}
+
+fn unbounded_int_range(min: Option<i64>, max: Option<i64>, val: i64) -> (i64, i64) {
+    const SPAN: i64 = 10_000;
+    match (min, max) {
+        (Some(lo), None) => (lo, lo.saturating_add(SPAN).max(val)),
+        (None, Some(hi)) => (hi.saturating_sub(SPAN).min(val), hi),
+        (None, None) => (val.min(-SPAN), val.max(SPAN)),
+        (Some(lo), Some(hi)) => {
+            if lo <= hi {
+                (lo, hi)
+            } else {
+                (hi, lo)
+            }
+        }
+    }
+}
+
+fn unbounded_float_range(min: Option<f64>, max: Option<f64>, val: f64) -> (f64, f64) {
+    const SPAN: f64 = 10_000.0;
+    let v = if val.is_finite() { val } else { 0.0 };
+    match (min, max) {
+        (Some(lo), None) => {
+            let hi = if (lo + SPAN).is_finite() {
+                (lo + SPAN).max(v)
+            } else {
+                lo.max(v)
+            };
+            (lo, hi)
+        }
+        (None, Some(hi)) => {
+            let lo = if (hi - SPAN).is_finite() {
+                (hi - SPAN).min(v)
+            } else {
+                hi.min(v)
+            };
+            (lo, hi)
+        }
+        (None, None) => (v.min(-SPAN), v.max(SPAN)),
+        (Some(lo), Some(hi)) => {
+            if lo <= hi {
+                (lo, hi)
+            } else {
+                (hi, lo)
+            }
+        }
+    }
 }

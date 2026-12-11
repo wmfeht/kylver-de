@@ -379,7 +379,28 @@ impl LoopData {
                     button,
                     pressed,
                 } => {
+                    let prev_recording = if pressed {
+                        self.runtime.inspect_state(|s| {
+                            s.recording_keybind
+                                .is_some()
+                                .then_some(s.recording_generation)
+                        })
+                    } else {
+                        None
+                    };
                     self.runtime.pointer_button(x, y, button, pressed);
+                    if let Some(gen_before) = prev_recording {
+                        let _ = self.runtime.update_state(|state, _| {
+                            if state.recording_keybind.is_some()
+                                && state.recording_generation == gen_before
+                            {
+                                state.cancel_recording_keybind();
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
                 }
                 WindowEvent::PointerScroll { x, y, dx, dy } => {
                     self.runtime.pointer_scroll(x, y, dx, dy);
@@ -397,9 +418,9 @@ impl LoopData {
                     pressed,
                     repeats,
                 } => {
-                    let is_recording = self
-                        .runtime
-                        .inspect_state(|s| s.recording_keybind.is_some());
+                    let is_recording = self.runtime.inspect_state(|s| {
+                        s.recording_keybind.is_some() && !s.has_focused_text_input()
+                    });
                     if is_recording {
                         if pressed {
                             let ev_clone = event.clone();
@@ -548,6 +569,7 @@ impl LoopData {
 
     fn handle_config_change(&mut self, _change: ConfigChange) {
         let _ = self.runtime.update_state(|state, tx| {
+            state.refresh_unfocused_editors();
             state.refresh_from_host();
             if state.pending_font_sync {
                 state.pending_font_sync = false;

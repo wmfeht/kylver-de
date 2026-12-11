@@ -18,18 +18,32 @@ use crate::state::SettingsState;
 /// Searchable keywords for global settings search across the Keybinds page.
 pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload";
 
+const PAGE_WIDE_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind conflict";
+
 /// Returns `true` if `needle` (already lowercased) matches any keybind or section on this page.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
         return true;
     }
-    state.keybinds.iter().any(|kb| keybind_matches(kb, needle))
+    let any_conflicts = state.keybinds.iter().any(|kb| !kb.conflict_with.is_empty());
+    state
+        .keybinds
+        .iter()
+        .any(|kb| keybind_matches(kb, needle, any_conflicts))
 }
 
-fn keybind_matches(kb: &KeybindEntry, needle: &str) -> bool {
-    needle.is_empty()
-        || kb.label.to_ascii_lowercase().contains(needle)
+fn keybind_matches(kb: &KeybindEntry, needle: &str, any_conflicts: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle == "conflict" && any_conflicts {
+        return !kb.conflict_with.is_empty();
+    }
+    if PAGE_WIDE_KEYWORDS.contains(needle) {
+        return true;
+    }
+    kb.label.to_ascii_lowercase().contains(needle)
         || kb.id.to_ascii_lowercase().contains(needle)
         || kb.description.to_ascii_lowercase().contains(needle)
         || kb.current_chord.to_ascii_lowercase().contains(needle)
@@ -98,8 +112,9 @@ fn category_section(
 ) -> Option<El> {
     let mut rows: Vec<Option<El>> = Vec::new();
 
+    let any_conflicts = state.keybinds.iter().any(|kb| !kb.conflict_with.is_empty());
     for entry in state.keybinds.iter().filter(|kb| kb.category == category) {
-        if !keybind_matches(entry, needle) {
+        if !keybind_matches(entry, needle, any_conflicts) {
             continue;
         }
         rows.push(Some(keybind_row(state, look, entry)));

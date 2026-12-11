@@ -1009,16 +1009,18 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn set_bar_visible(&self, visible: bool) -> Result<(), String> {
-        if let Ok(mut guard) = self.cached_bar_hidden.lock() {
-            *guard = !visible;
-        }
         let action = if visible {
             BarAction::Show
         } else {
             BarAction::Hide
         };
         match self.send_ipc(&ControlRequest::Bar { action })? {
-            ControlResponse::Ok { .. } => Ok(()),
+            ControlResponse::Ok { .. } => {
+                if let Ok(mut guard) = self.cached_bar_hidden.lock() {
+                    *guard = !visible;
+                }
+                Ok(())
+            }
             ControlResponse::Err { message } => Err(message),
         }
     }
@@ -1258,10 +1260,10 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn set_stay_awake(&self, enabled: bool) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("set-stay-awake", vec![enabled.to_string()])?;
         if let Ok(mut guard) = self.cached_stay_awake.lock() {
             *guard = enabled;
         }
-        let _ = self.dispatch_shell_settings("set-stay-awake", vec![enabled.to_string()])?;
         Ok(())
     }
 

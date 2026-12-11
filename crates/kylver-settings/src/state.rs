@@ -233,6 +233,9 @@ pub struct SettingsState {
     pub open_choice: Option<String>,
     /// Action ID currently recording a new keybind chord (used by Page 5).
     pub recording_keybind: Option<String>,
+    /// Monotonic counter incremented whenever a keybind capture button is pressed so pointer
+    /// presses outside any capture button can cancel recording cleanly.
+    pub(crate) recording_generation: u64,
     /// Selected extension ID on the Extensions page (used by Page 6 & Bar gear jump).
     pub selected_extension_id: Option<String>,
     /// Expanded Luau traceback panels keyed by extension ID.
@@ -417,6 +420,7 @@ impl SettingsState {
             theme_filter: ThemeFilter::All,
             open_choice: None,
             recording_keybind: None,
+            recording_generation: 0,
             selected_extension_id,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
@@ -577,6 +581,40 @@ impl SettingsState {
         self.slider_fields.retain(|_, sf| sf.slider.dragging());
     }
 
+    /// Clears unfocused dynamic text & slider caches on external config reloads without clobbering
+    /// any currently focused text box, draft input, or actively dragged slider.
+    pub fn refresh_unfocused_editors(&mut self) {
+        self.text_edits.retain(|_, ed| ed.focused);
+        self.slider_fields.retain(|_, sf| sf.slider.dragging());
+    }
+
+    /// Returns `true` when any text or numeric input inside Settings currently holds keyboard
+    /// focus.
+    #[must_use]
+    pub fn has_focused_text_input(&self) -> bool {
+        self.search_query.focused
+            || self.theme_query.focused
+            || self.font_picker_sans.query_focused()
+            || self.font_picker_mono.query_focused()
+            || self.roundness_field.edit.focused
+            || self.base_radius_field.edit.focused
+            || self.scrollbar_hover_width.focused()
+            || self.bg_transparency.focused()
+            || self.raised_transparency.focused()
+            || self.backdrop_blur.focused()
+            || self.unfocused_multiplier.focused()
+            || self.glow_blur.focused()
+            || self.glow_spread.focused()
+            || self.shadow_blur.focused()
+            || self.shadow_spread.focused()
+            || self.shadow_offset_y.focused()
+            || self.menu_backdrop_dim.focused()
+            || self.workspace_slide_gap.focused()
+            || self.bar_height_scale.focused()
+            || self.text_edits.values().any(|ed| ed.focused)
+            || self.draft_edits.values().any(|ed| ed.focused)
+    }
+
     /// Returns `true` if `page` contains any setting matching [`Self::search_query`].
     #[must_use]
     pub fn page_matches_search(&self, page: SettingsPage) -> bool {
@@ -628,6 +666,11 @@ impl SettingsState {
     /// pending font-family updates.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = font_picker::drain_loaded(self, tx);
+
+        if self.recording_keybind.is_some() && self.has_focused_text_input() {
+            self.recording_keybind = None;
+            changed = true;
+        }
 
         if self.pending_font_sync {
             self.pending_font_sync = false;
@@ -747,6 +790,10 @@ impl SettingsState {
     /// the next non-modifier key chord cleanly).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(active_id) = self.recording_keybind.clone() {
+            if self.has_focused_text_input() {
+                self.recording_keybind = None;
+                return false;
+            }
             if tx.key_repeat() {
                 return true;
             }
@@ -754,10 +801,20 @@ impl SettingsState {
                 self.recording_keybind = None;
                 return true;
             }
-            if let Some(chord) = key_event_to_chord(ev) {
-                self.set_keybind(&active_id, &chord);
+            match classify_key_event(ev) {
+                RecordedKey::Chord(chord) => {
+                    self.set_keybind(&active_id, &chord);
+                }
+                RecordedKey::NeedsModifier => {
+                    self.status_banner = Some(
+                        "Shortcut requires Mod (Super/Alt) or Ctrl for printable keys \u{2014} press Escape to cancel"
+                            .to_owned(),
+                    );
+                }
+                RecordedKey::Ignore => {
+                    // Modifier-only / lock keys wait without finishing recording.
+                }
             }
-            // Modifier-only / lock keys wait without finishing recording.
             return true;
         }
 
@@ -1093,6 +1150,7 @@ impl SettingsState {
         self.open_choice = None;
         self.close_font_pickers();
         self.save_error = None;
+        self.recording_generation = self.recording_generation.wrapping_add(1);
         if self.recording_keybind.as_deref() == Some(id) {
             self.recording_keybind = None;
         } else {
@@ -1384,48 +1442,73 @@ fn build_look(snapshot: &ThemeSnapshot, shell: &ShellConfig, window_active: bool
         .with_scrollbar_hover_width(hover_width)
 }
 
-/// Converts a Rune [`KeyEvent`] into a canonical keybind chord string (e.g. `"Mod+Shift+D"`),
-/// returning `None` for modifier-only / lock keys that should wait during capture.
-#[must_use]
-pub fn key_event_to_chord(ev: &KeyEvent) -> Option<String> {
-    let key_name: String = match &ev.key {
-        Key::Enter => "Return".to_owned(),
-        Key::Tab => "Tab".to_owned(),
-        Key::Backspace => "BackSpace".to_owned(),
-        Key::Delete => "Delete".to_owned(),
-        Key::Insert => "Insert".to_owned(),
-        Key::Left => "Left".to_owned(),
-        Key::Right => "Right".to_owned(),
-        Key::Up => "Up".to_owned(),
-        Key::Down => "Down".to_owned(),
-        Key::Home => "Home".to_owned(),
-        Key::End => "End".to_owned(),
-        Key::PageUp => "Prior".to_owned(),
-        Key::PageDown => "Next".to_owned(),
-        Key::PrintScreen => "Print".to_owned(),
-        Key::Pause => "Pause".to_owned(),
-        Key::ContextMenu => "Menu".to_owned(),
-        Key::BrowserBack => "XF86Back".to_owned(),
-        Key::BrowserForward => "XF86Forward".to_owned(),
-        Key::Function(n) => format!("F{n}"),
-        Key::Command(ch) => char_to_chord_key(*ch, ev.mods.shift)?,
+enum RecordedKey {
+    Chord(String),
+    NeedsModifier,
+    Ignore,
+}
+
+fn classify_key_event(ev: &KeyEvent) -> RecordedKey {
+    // On Wayland, `ev.mods.cmd` mirrors `ev.mods.ctrl` for Rune text-editing commands, so `Mod`
+    // must only map from `logo` (Super) or `alt` — never `cmd`.
+    let has_mod = ev.mods.logo || ev.mods.alt;
+    let has_ctrl = ev.mods.ctrl;
+    let has_primary_mod = has_mod || has_ctrl;
+
+    let (key_name, requires_primary_mod): (String, bool) = match &ev.key {
+        Key::Enter => ("Return".to_owned(), false),
+        Key::Tab => ("Tab".to_owned(), false),
+        Key::Backspace => ("BackSpace".to_owned(), false),
+        Key::Delete => ("Delete".to_owned(), false),
+        Key::Insert => ("Insert".to_owned(), false),
+        Key::Left => ("Left".to_owned(), false),
+        Key::Right => ("Right".to_owned(), false),
+        Key::Up => ("Up".to_owned(), false),
+        Key::Down => ("Down".to_owned(), false),
+        Key::Home => ("Home".to_owned(), false),
+        Key::End => ("End".to_owned(), false),
+        Key::PageUp => ("Prior".to_owned(), false),
+        Key::PageDown => ("Next".to_owned(), false),
+        Key::PrintScreen => ("Print".to_owned(), false),
+        Key::Pause => ("Pause".to_owned(), false),
+        Key::ContextMenu => ("Menu".to_owned(), false),
+        Key::BrowserBack => ("XF86Back".to_owned(), false),
+        Key::BrowserForward => ("XF86Forward".to_owned(), false),
+        Key::Function(n) => (format!("F{n}"), false),
+        Key::Command(ch) => {
+            let Some(name) = char_to_chord_key(*ch, ev.mods.shift) else {
+                return RecordedKey::Ignore;
+            };
+            (name, true)
+        }
         Key::Text(txt) => {
             let mut chars = txt.chars();
-            let ch = chars.next()?;
+            let Some(ch) = chars.next() else {
+                return RecordedKey::Ignore;
+            };
             if chars.next().is_some() {
-                return None;
+                return RecordedKey::Ignore;
             }
-            char_to_chord_key(ch, ev.mods.shift)?
+            let Some(name) = char_to_chord_key(ch, ev.mods.shift) else {
+                return RecordedKey::Ignore;
+            };
+            (name, true)
         }
-        Key::Escape | Key::CapsLock | Key::NumLock | Key::ScrollLock => return None,
-        _ => return None,
+        Key::Escape | Key::CapsLock | Key::NumLock | Key::ScrollLock => {
+            return RecordedKey::Ignore;
+        }
+        _ => return RecordedKey::Ignore,
     };
 
+    if requires_primary_mod && !has_primary_mod {
+        return RecordedKey::NeedsModifier;
+    }
+
     let mut parts: Vec<&str> = Vec::with_capacity(4);
-    if ev.mods.logo || ev.mods.alt || ev.mods.cmd {
+    if has_mod {
         parts.push("Mod");
     }
-    if ev.mods.ctrl {
+    if has_ctrl {
         parts.push("Ctrl");
     }
     if ev.mods.shift {
@@ -1433,8 +1516,20 @@ pub fn key_event_to_chord(ev: &KeyEvent) -> Option<String> {
     }
     parts.push(&key_name);
     let raw = parts.join("+");
-    let parsed = validate_chord(&raw).ok()?;
-    Some(format_key_chord(&parsed))
+    let Ok(parsed) = validate_chord(&raw) else {
+        return RecordedKey::Ignore;
+    };
+    RecordedKey::Chord(format_key_chord(&parsed))
+}
+
+/// Converts a Rune [`KeyEvent`] into a canonical keybind chord string (e.g. `"Mod+Shift+D"`),
+/// returning `None` for modifier-only / lock keys or bare printable characters without `Mod`/`Ctrl`.
+#[must_use]
+pub fn key_event_to_chord(ev: &KeyEvent) -> Option<String> {
+    match classify_key_event(ev) {
+        RecordedKey::Chord(chord) => Some(chord),
+        RecordedKey::NeedsModifier | RecordedKey::Ignore => None,
+    }
 }
 
 fn char_to_chord_key(ch: char, shift: bool) -> Option<String> {
