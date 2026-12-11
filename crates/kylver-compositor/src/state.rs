@@ -1,7 +1,11 @@
 //! Shared Smithay Wayland protocol state wired to [`kylver_core`].
 
 use std::{
-    collections::HashMap, os::unix::io::OwnedFd, path::Path, process::Command, sync::Arc,
+    collections::HashMap,
+    os::unix::io::OwnedFd,
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -9,7 +13,7 @@ use kylver_core::{
     Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, Size, SpringConfig,
     SpringReconciler, WindowId, WindowPose,
 };
-use kylver_gpu::PanelId;
+use kylver_gpu::{ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier};
 use kylver_luau::{LayoutPluginRegistry, PluginWatcher, WorkflowContext, WorkflowRegistry};
 use kylver_protocol::{
     ipc::{
@@ -24,6 +28,7 @@ use kylver_tokens::{ThemeOverride, ThemeSnapshot, ThemeStore, preset_by_name};
 use smithay::{
     backend::{
         allocator::{Format, dmabuf::Dmabuf},
+        drm::DrmDeviceFd,
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
             KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
@@ -31,7 +36,7 @@ use smithay::{
         renderer::utils::on_commit_buffer_handler,
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
+    delegate_drm_syncobj, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
     delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
     delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_keyboard_grab,
@@ -69,11 +74,13 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
-            TraversalAction, with_states, with_surface_tree_downward,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes, TraversalAction, add_pre_commit_hook, with_states,
+            with_surface_tree_downward,
         },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        drm_syncobj::{DrmSyncobjHandler, DrmSyncobjState},
         fractional_scale::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
@@ -118,11 +125,32 @@ use crate::{
     capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
     shell_protocol::{ShellProtocolState, panel_layer_rank},
+    syncobj::{
+        SyncobjInitStatus, build_vulkan_dmabuf_feedback, clear_surface_sync_points,
+        evaluate_syncobj_readiness, snapshot_surface_sync_points,
+    },
     xwayland::ManagedWindow,
 };
 
+pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
+
 /// Minimum number of workspace slots included in [`CompositorSnapshot`] broadcasts.
 const MIN_WORKSPACE_SLOTS: u32 = 5;
+
+/// Classification of the `wl_surface::attach` buffer assignment pending on the current commit,
+/// recorded in a pre-commit hook before `pending` merges into `current`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PendingBufferCommitKind {
+    #[default]
+    None,
+    NewBuffer,
+    Removed,
+}
+
+#[derive(Debug, Default)]
+struct PendingCommitBufferFlag {
+    kind: Mutex<PendingBufferCommitKind>,
+}
 
 /// Active client-supplied drag-and-drop preview surface and accumulated hotspot offset.
 #[derive(Debug, Clone)]
@@ -210,6 +238,12 @@ pub struct KylverState {
     pub shm_state: ShmState,
     /// `zwp_linux_dmabuf_v1` global state (enabled by GPU-backed backends).
     pub dmabuf_state: DmabufState,
+    /// Active `zwp_linux_dmabuf_v1` global handle, destroyed before re-advertising on GPU reset or
+    /// software fallback so clients never observe duplicate globals.
+    dmabuf_global: Option<DmabufGlobal>,
+    /// `wp_linux_drm_syncobj_manager_v1` explicit synchronization state (enabled when both Vulkan
+    /// explicit sync and DRM kernel `syncobj_eventfd` are available).
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
     /// `wl_output` / `xdg_output` global state.
     pub output_manager_state: OutputManagerState,
     /// `wl_seat` global state.
@@ -280,6 +314,13 @@ pub struct KylverState {
     pub pending_vt_switch: Option<i32>,
     /// Whether renderer buffer bookkeeping (`on_commit_buffer_handler`) should run on commits.
     pub track_renderer_buffers: bool,
+    /// Monotonic counter allocating unique [`ClientBufferId`] values for live `wl_buffer` objects.
+    next_client_buffer_id: u64,
+    /// Live `wl_buffer` Wayland [`ObjectId`] to stable [`ClientBufferId`] registry.
+    buffer_ids: HashMap<ObjectId, ClientBufferId>,
+    /// Queue of [`ClientBufferId`]s whose backing `wl_buffer` was destroyed and must be evicted
+    /// from GPU caches (`DmabufImportCache` / `ShmTextureCache`).
+    evicted_client_buffers: Vec<ClientBufferId>,
     /// Terminal executable used by `Alt+Return` in interactive dev sessions.
     pub terminal_cmd: String,
 }
@@ -407,6 +448,8 @@ impl KylverState {
             xdg_decoration_state,
             shm_state,
             dmabuf_state,
+            dmabuf_global: None,
+            drm_syncobj_state: None,
             output_manager_state,
             seat_state,
             data_device_state,
@@ -442,25 +485,155 @@ impl KylverState {
             needs_redraw: true,
             pending_vt_switch: None,
             track_renderer_buffers,
+            next_client_buffer_id: 1,
+            buffer_ids: HashMap::new(),
+            evicted_client_buffers: Vec::new(),
             terminal_cmd,
         })
     }
 
-    /// Advertises `zwp_linux_dmabuf_v1` for GPU-accelerated Wayland clients.
+    /// Advertises `zwp_linux_dmabuf_v1` for GPU-accelerated Wayland clients, destroying any
+    /// previously advertised global first so clients never see duplicate globals.
     pub fn init_dmabuf(
         &mut self,
         formats: impl IntoIterator<Item = Format>,
         default_feedback: Option<&DmabufFeedback>,
     ) {
-        if let Some(feedback) = default_feedback {
-            let _global = self
-                .dmabuf_state
-                .create_global_with_default_feedback::<Self>(&self.display_handle, feedback);
-        } else {
-            let _global = self
-                .dmabuf_state
-                .create_global::<Self>(&self.display_handle, formats);
+        if let Some(prev) = self.dmabuf_global.take() {
+            self.dmabuf_state
+                .destroy_global::<Self>(&self.display_handle, prev);
         }
+        let global = if let Some(feedback) = default_feedback {
+            self.dmabuf_state
+                .create_global_with_default_feedback::<Self>(&self.display_handle, feedback)
+        } else {
+            self.dmabuf_state
+                .create_global::<Self>(&self.display_handle, formats)
+        };
+        self.dmabuf_global = Some(global);
+    }
+
+    /// Advertises `zwp_linux_dmabuf_v1` directly from Vulkan-probed [`DrmFormatModifier`] pairs
+    /// (`VulkanHostContext::drm_format_modifiers()`), optionally attaching a `SCANOUT` preference
+    /// tranche from KMS primary-plane formats when `main_device_rdev` is available.
+    ///
+    /// Gracefully skips advertisement (and destroys any previously advertised global, e.g. on
+    /// software fallback after `GPU_LOST`) and returns `false` when `modifiers` yields no
+    /// sampleable formats.
+    pub fn init_dmabuf_from_vulkan(
+        &mut self,
+        modifiers: &[DrmFormatModifier],
+        scanout_formats: Option<&[ScanoutFormatModifier]>,
+        main_device_rdev: Option<u64>,
+    ) -> bool {
+        let (formats, feedback) =
+            build_vulkan_dmabuf_feedback(modifiers, scanout_formats, main_device_rdev);
+        if formats.is_empty() {
+            if let Some(prev) = self.dmabuf_global.take() {
+                self.dmabuf_state
+                    .destroy_global::<Self>(&self.display_handle, prev);
+            }
+            debug!("skipping zwp_linux_dmabuf_v1 advertisement: no sampleable Vulkan formats");
+            return false;
+        }
+        info!(
+            format_count = formats.len(),
+            has_feedback = feedback.is_some(),
+            has_scanout_hints = scanout_formats.is_some_and(|s| !s.is_empty()),
+            "advertising Vulkan-driven zwp_linux_dmabuf_v1"
+        );
+        self.init_dmabuf(formats, feedback.as_ref());
+        true
+    }
+
+    /// Returns `true` if `zwp_linux_dmabuf_v1` is currently advertised.
+    #[must_use]
+    pub const fn has_dmabuf(&self) -> bool {
+        self.dmabuf_global.is_some()
+    }
+
+    /// Advertises `wp_linux_drm_syncobj_manager_v1` when both the Vulkan device supports explicit
+    /// sync (`VulkanHostContext::supports_explicit_sync()`) and `drm_node_fd` supports kernel
+    /// `syncobj_eventfd`.
+    ///
+    /// Gracefully skips advertisement on headless runs, software Vulkan (`llvmpipe`), or missing
+    /// DRM node FDs without failing compositor startup.
+    pub fn init_drm_syncobj(
+        &mut self,
+        drm_node_fd: Option<DrmDeviceFd>,
+        supports_explicit_sync: bool,
+    ) -> SyncobjInitStatus {
+        let status = evaluate_syncobj_readiness(
+            drm_node_fd.as_ref(),
+            supports_explicit_sync,
+            self.drm_syncobj_state.is_some(),
+        );
+        if status == SyncobjInitStatus::Advertised
+            && let Some(fd) = drm_node_fd
+        {
+            self.drm_syncobj_state = Some(DrmSyncobjState::new::<Self>(&self.display_handle, fd));
+            info!("advertised wp_linux_drm_syncobj_manager_v1 explicit sync global");
+        } else {
+            debug!(
+                ?status,
+                "skipping wp_linux_drm_syncobj_manager_v1 advertisement"
+            );
+        }
+        status
+    }
+
+    /// Updates the DRM import device used by an active `wp_linux_drm_syncobj_manager_v1` global
+    /// (for example after DRM session resume or GPU reset). Returns `true` if updated.
+    pub fn update_drm_syncobj_device(&mut self, drm_node_fd: DrmDeviceFd) -> bool {
+        if let Some(state) = self.drm_syncobj_state.as_mut() {
+            state.update_device(drm_node_fd);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `wp_linux_drm_syncobj_manager_v1` is currently advertised.
+    #[must_use]
+    pub const fn has_drm_syncobj(&self) -> bool {
+        self.drm_syncobj_state.is_some()
+    }
+
+    /// Returns the stable, monotonically allocated [`ClientBufferId`] for a live `wl_buffer`,
+    /// assigning a new ID if this buffer has not been tracked yet.
+    ///
+    /// Dead buffers (`!buffer.is_alive()`) are never inserted into the live tracking map so
+    /// stale references can never leak entries after `buffer_destroyed` has already fired.
+    pub fn client_buffer_id(&mut self, buffer: &wl_buffer::WlBuffer) -> ClientBufferId {
+        let object_id = buffer.id();
+        if let Some(&existing) = self.buffer_ids.get(&object_id) {
+            return existing;
+        }
+        let assigned = ClientBufferId(self.next_client_buffer_id);
+        self.next_client_buffer_id = self.next_client_buffer_id.wrapping_add(1).max(1);
+        if buffer.is_alive() {
+            self.buffer_ids.insert(object_id, assigned);
+        }
+        assigned
+    }
+
+    /// Pure read-only lookup for an already-tracked `wl_buffer`'s [`ClientBufferId`] (assigned
+    /// eagerly on `wl_surface::commit` or via [`Self::client_buffer_id`]).
+    #[must_use]
+    pub fn lookup_client_buffer_id(&self, buffer: &wl_buffer::WlBuffer) -> Option<ClientBufferId> {
+        self.buffer_ids.get(&buffer.id()).copied()
+    }
+
+    /// Drains and returns all [`ClientBufferId`]s whose backing `wl_buffer` objects were destroyed
+    /// since the previous call, ready for `DmabufImportCache::evict` / `ShmTextureCache::evict`.
+    pub fn take_evicted_client_buffers(&mut self) -> Vec<ClientBufferId> {
+        std::mem::take(&mut self.evicted_client_buffers)
+    }
+
+    /// Returns the number of currently live tracked `wl_buffer` identities.
+    #[must_use]
+    pub fn tracked_client_buffer_count(&self) -> usize {
+        self.buffer_ids.len()
     }
 
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
@@ -2035,27 +2208,82 @@ impl CompositorHandler for KylverState {
             .compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        let _ = add_pre_commit_hook::<Self, _>(surface, |_state, _dh, surface| {
+            with_states(surface, |states| {
+                let kind = {
+                    let mut cached = states.cached_state.get::<SurfaceAttributes>();
+                    match cached.pending().buffer.as_ref() {
+                        Some(BufferAssignment::NewBuffer(_)) => PendingBufferCommitKind::NewBuffer,
+                        Some(BufferAssignment::Removed) => PendingBufferCommitKind::Removed,
+                        None => PendingBufferCommitKind::None,
+                    }
+                };
+                states
+                    .data_map
+                    .insert_if_missing_threadsafe(PendingCommitBufferFlag::default);
+                if let Some(flag) = states.data_map.get::<PendingCommitBufferFlag>() {
+                    let mut guard = flag
+                        .kind
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = kind;
+                }
+            });
+        });
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         self.needs_redraw = true;
-        // Read committed logical buffer dimensions and surface delta BEFORE
+        // Read committed logical buffer dimensions, attached buffer, and surface delta BEFORE
         // `on_commit_buffer_handler` takes the buffer assignment out of `SurfaceAttributes`.
-        let (committed_size, buffer_delta) =
-            smithay::wayland::compositor::with_states(surface, |states| {
+        let (committed_size, committed_buffer, commit_buffer_kind, buffer_delta) =
+            with_states(surface, |states| {
+                let commit_kind = states
+                    .data_map
+                    .get::<PendingCommitBufferFlag>()
+                    .map(|flag| {
+                        let mut guard = flag
+                            .kind
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        std::mem::take(&mut *guard)
+                    })
+                    .unwrap_or(PendingBufferCommitKind::None);
+
                 let mut guard = states.cached_state.get::<SurfaceAttributes>();
                 let attrs = guard.current();
                 let scale = attrs.buffer_scale.max(1);
-                let size = attrs.buffer.as_ref().and_then(|assignment| {
-                    if let smithay::wayland::compositor::BufferAssignment::NewBuffer(buf) =
-                        assignment
-                    {
-                        smithay::backend::renderer::buffer_dimensions(buf)
-                            .map(|dims| Size::new((dims.w / scale).max(1), (dims.h / scale).max(1)))
-                    } else {
-                        None
+                let (size, buffer) = match attrs.buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buf)) => {
+                        let size = if buf.is_alive() {
+                            smithay::backend::renderer::buffer_dimensions(buf).map(|dims| {
+                                Size::new((dims.w / scale).max(1), (dims.h / scale).max(1))
+                            })
+                        } else {
+                            None
+                        };
+                        let newly_attached = (commit_kind == PendingBufferCommitKind::NewBuffer)
+                            .then(|| buf.clone());
+                        (size, newly_attached)
                     }
-                });
-                (size, attrs.buffer_delta)
+                    Some(BufferAssignment::Removed) | None => (None, None),
+                };
+                (size, buffer, commit_kind, attrs.buffer_delta)
             });
+
+        match commit_buffer_kind {
+            PendingBufferCommitKind::NewBuffer => {
+                if let Some(ref buf) = committed_buffer {
+                    let _ = self.client_buffer_id(buf);
+                }
+                let _ = snapshot_surface_sync_points(surface, !self.track_renderer_buffers);
+            }
+            PendingBufferCommitKind::Removed => {
+                clear_surface_sync_points(surface);
+            }
+            PendingBufferCommitKind::None => {}
+        }
 
         if let Some(delta) = buffer_delta
             && let Some(ref mut dnd_icon) = self.dnd_icon
@@ -2095,7 +2323,17 @@ impl CompositorHandler for KylverState {
 }
 
 impl BufferHandler for KylverState {
-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+        if let Some(id) = self.buffer_ids.remove(&buffer.id()) {
+            self.evicted_client_buffers.push(id);
+        }
+    }
+}
+
+impl DrmSyncobjHandler for KylverState {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.drm_syncobj_state.as_mut()
+    }
 }
 
 impl ShmHandler for KylverState {
@@ -2520,6 +2758,7 @@ impl PointerConstraintsHandler for KylverState {
 delegate_compositor!(KylverState);
 delegate_shm!(KylverState);
 delegate_dmabuf!(KylverState);
+delegate_drm_syncobj!(KylverState);
 delegate_output!(KylverState);
 delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);

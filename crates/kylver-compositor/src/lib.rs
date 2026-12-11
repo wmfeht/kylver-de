@@ -9,6 +9,7 @@ pub mod focus;
 pub mod ipc;
 pub mod shell_protocol;
 pub mod state;
+pub mod syncobj;
 pub mod xwayland;
 
 use std::{
