@@ -8,6 +8,7 @@ pub mod dbus;
 pub mod focus;
 pub mod ipc;
 pub mod shell_protocol;
+pub mod ssd_input;
 pub mod state;
 pub mod syncobj;
 pub mod xwayland;
