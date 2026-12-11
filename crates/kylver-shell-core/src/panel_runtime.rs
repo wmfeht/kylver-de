@@ -555,6 +555,10 @@ type ActionDrainHook<S> = Box<dyn FnMut(&mut S, &ShellDispatcher)>;
 type LifecycleHook<S> = Box<dyn FnMut(&mut S)>;
 type GlassHook<S> = Box<dyn Fn(&S, &SurfaceSpec) -> PanelGlassSpec>;
 type KeyboardModeHook<S> = Box<dyn Fn(&S, &SurfaceSpec) -> crate::surface::KeyboardMode>;
+type GeometryHook<S> =
+    Box<dyn Fn(&S, &SurfaceSpec, (f32, f32), bool) -> crate::overlay_host::LogicalRect>;
+type ExclusiveZoneHook<S> =
+    Box<dyn Fn(&S, &SurfaceSpec, bool, bool) -> Option<(crate::surface::BarEdge, u32)>>;
 
 /// Generic [`PanelDriver`] wrapper hosting any concrete Rune state type `S` inside a CPU-only
 /// [`CpuPanelRuntime<S>`] without requiring components to touch Wayland or `memfd` plumbing.
@@ -570,6 +574,8 @@ pub struct RunePanelComponent<S: 'static> {
     on_hide: Option<LifecycleHook<S>>,
     glass_fn: Option<GlassHook<S>>,
     keyboard_mode_fn: Option<KeyboardModeHook<S>>,
+    geometry_fn: Option<GeometryHook<S>>,
+    exclusive_zone_fn: Option<ExclusiveZoneHook<S>>,
 }
 
 impl<S: 'static> RunePanelComponent<S> {
@@ -610,6 +616,8 @@ impl<S: 'static> RunePanelComponent<S> {
             on_hide: None,
             glass_fn: None,
             keyboard_mode_fn: None,
+            geometry_fn: None,
+            exclusive_zone_fn: None,
         })
     }
 
@@ -692,6 +700,28 @@ impl<S: 'static> RunePanelComponent<S> {
         hook: impl Fn(&S, &SurfaceSpec) -> crate::surface::KeyboardMode + 'static,
     ) -> Self {
         self.keyboard_mode_fn = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a dynamic output-local [`crate::overlay_host::LogicalRect`] geometry resolver
+    /// reading live state `S` (e.g. dynamic bar edge, thickness, or floating margins).
+    #[must_use]
+    pub fn with_geometry_fn(
+        mut self,
+        hook: impl Fn(&S, &SurfaceSpec, (f32, f32), bool) -> crate::overlay_host::LogicalRect + 'static,
+    ) -> Self {
+        self.geometry_fn = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a dynamic exclusive zone resolver `(state, spec, visible, floating)` reading live
+    /// state `S`.
+    #[must_use]
+    pub fn with_exclusive_zone_fn(
+        mut self,
+        hook: impl Fn(&S, &SurfaceSpec, bool, bool) -> Option<(crate::surface::BarEdge, u32)> + 'static,
+    ) -> Self {
+        self.exclusive_zone_fn = Some(Box::new(hook));
         self
     }
 
@@ -867,6 +897,40 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         match &self.keyboard_mode_fn {
             Some(f) => f(&self.runtime.runtime().state, &self.spec),
             None => self.spec.keyboard_mode,
+        }
+    }
+
+    fn desired_geometry(
+        &self,
+        output_size: (f32, f32),
+        floating: bool,
+    ) -> crate::overlay_host::LogicalRect {
+        match &self.geometry_fn {
+            Some(f) => f(
+                &self.runtime.runtime().state,
+                &self.spec,
+                output_size,
+                floating,
+            ),
+            None => self.spec.resolve_geometry(output_size, floating),
+        }
+    }
+
+    fn desired_exclusive_zone(&self, floating: bool) -> Option<(crate::surface::BarEdge, u32)> {
+        match &self.exclusive_zone_fn {
+            Some(f) => f(
+                &self.runtime.runtime().state,
+                &self.spec,
+                self.visible,
+                floating,
+            ),
+            None => {
+                if !self.visible || (self.spec.placement.is_bar() && floating) {
+                    None
+                } else {
+                    self.spec.exclusive_zone
+                }
+            }
         }
     }
 }

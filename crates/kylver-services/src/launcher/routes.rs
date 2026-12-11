@@ -51,10 +51,10 @@ impl ResolvedRoute {
     }
 }
 
-/// Builds the canonical Kylver launcher [`MenuTree`] populated with installed `apps` and bundled
-/// theme `preset_names`.
+/// Builds the canonical Kylver launcher [`MenuTree`] populated with installed `apps` and available
+/// theme `preset_names` (built-in presets plus user custom themes).
 #[must_use]
-pub fn build_kylver_menu_tree(apps: &[DesktopApp], preset_names: &[&str]) -> MenuTree {
+pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: &[S]) -> MenuTree {
     let mut tree = MenuTree::new();
     let mut order = 0usize;
     let mut next_order = || {
@@ -146,6 +146,27 @@ pub fn build_kylver_menu_tree(apps: &[DesktopApp], preset_names: &[&str]) -> Men
     });
 
     tree.insert(MenuItem {
+        id: "appearance.wallpapers".to_owned(),
+        parent: "appearance".to_owned(),
+        kind: MenuKind::Action,
+        icon: "image".to_owned(),
+        label: "Wallpapers".to_owned(),
+        title: "Wallpapers".to_owned(),
+        description: "Browse and switch desktop wallpapers".to_owned(),
+        action_kind: LauncherActionKind::OpenModal {
+            modal_id: "kylver.wallpaper-picker".to_owned(),
+        },
+        aliases: vec![
+            "wallpaper".to_owned(),
+            "wallpapers".to_owned(),
+            "background".to_owned(),
+            "backgrounds".to_owned(),
+        ],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    tree.insert(MenuItem {
         id: "appearance.themes".to_owned(),
         parent: "appearance".to_owned(),
         kind: MenuKind::Menu,
@@ -161,7 +182,8 @@ pub fn build_kylver_menu_tree(apps: &[DesktopApp], preset_names: &[&str]) -> Men
         ..MenuItem::default()
     });
 
-    for &preset in preset_names {
+    for preset in preset_names {
+        let preset = preset.as_ref();
         let display = format_preset_label(preset);
         tree.insert(MenuItem {
             id: format!("appearance.themes.{preset}"),
@@ -178,6 +200,26 @@ pub fn build_kylver_menu_tree(apps: &[DesktopApp], preset_names: &[&str]) -> Men
             ..MenuItem::default()
         });
     }
+
+    // Top-level: Settings
+    tree.insert(MenuItem {
+        id: "settings".to_owned(),
+        parent: "root".to_owned(),
+        kind: MenuKind::Action,
+        icon: "settings".to_owned(),
+        label: "Settings".to_owned(),
+        title: "Settings".to_owned(),
+        description: "Configure appearance, bar, launcher, notifications, keybinds, and extensions"
+            .to_owned(),
+        action_kind: LauncherActionKind::OpenSettings { page: None },
+        aliases: vec![
+            "preferences".to_owned(),
+            "config".to_owned(),
+            "control-center".to_owned(),
+        ],
+        order: next_order(),
+        ..MenuItem::default()
+    });
 
     // Top-level: Session / Power
     tree.insert(MenuItem {
@@ -616,6 +658,14 @@ mod tests {
                 action_kind: LauncherActionKind::PowerAction {
                     action: PowerActionKind::Reboot,
                 },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "settings"),
+            ResolvedRoute::Action {
+                item_id: "settings".to_owned(),
+                parent_path: Vec::new(),
+                action_kind: LauncherActionKind::OpenSettings { page: None },
             }
         );
         assert_eq!(

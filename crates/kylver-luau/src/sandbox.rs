@@ -14,6 +14,8 @@ use crate::error::LuauError;
 
 /// Default per-callback CPU/time budget for compositor layout plugins (20 ms).
 pub const DEFAULT_LAYOUT_BUDGET: Duration = Duration::from_millis(20);
+/// Default per-callback CPU/time budget for window decoration plugins (4 ms).
+pub const DEFAULT_DECORATION_BUDGET: Duration = Duration::from_millis(4);
 
 /// Creates a fresh, sandboxed Luau VM with safe standard libraries only.
 ///

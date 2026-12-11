@@ -7,7 +7,7 @@
 //! chrome zones for cursor icon feedback, and routes pointer button presses into
 //! [`kylver_core::Action`]s or client pass-throughs.
 
-use kylver_core::{Action, DecorationStyle, WindowId, WindowPose};
+use kylver_core::{Action, DecorationStyle, ResizeEdges, WindowId, WindowPose};
 use kylver_ssd::{
     ResizeEdge, SsdHitZone, SsdNegotiationPolicy, SsdTabItem, SsdWindowSpec, SsdWindowState,
     hit_test_window, negotiate_decoration_style,
@@ -223,7 +223,9 @@ pub fn build_ssd_window_spec_with_policy(
     policy: SsdNegotiationPolicy,
 ) -> Option<SsdWindowSpec> {
     let win = state.core.window(window_id)?;
-    let pose = state.visual_pose(window_id).unwrap_or(win.desired_pose);
+    let pose = state
+        .visual_pose(window_id)
+        .unwrap_or_else(|| win.desired_pose.clone());
 
     let (app_id, title, client_prefers_csd, is_maximized) = state
         .windows
@@ -419,6 +421,7 @@ pub fn route_ssd_button_press_with_policy(
             action: Some(Action::BeginResize {
                 window: window_id,
                 pointer: (point_x, point_y),
+                edges: Some(resize_edge_to_core_edges(edge)),
             }),
             start_move: false,
             start_resize: Some(edge),
@@ -449,13 +452,48 @@ pub fn route_ssd_button_press_with_policy(
     }
 }
 
+const fn resize_edge_to_core_edges(edge: ResizeEdge) -> ResizeEdges {
+    match edge {
+        ResizeEdge::Top => ResizeEdges::TOP,
+        ResizeEdge::Bottom => ResizeEdges::BOTTOM,
+        ResizeEdge::Left => ResizeEdges::LEFT,
+        ResizeEdge::Right => ResizeEdges::RIGHT,
+        ResizeEdge::TopLeft => ResizeEdges {
+            left: true,
+            right: false,
+            top: true,
+            bottom: false,
+        },
+        ResizeEdge::TopRight => ResizeEdges {
+            left: false,
+            right: true,
+            top: true,
+            bottom: false,
+        },
+        ResizeEdge::BottomLeft => ResizeEdges {
+            left: true,
+            right: false,
+            top: false,
+            bottom: true,
+        },
+        ResizeEdge::BottomRight => ResizeEdges {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        },
+    }
+}
+
 fn active_windows_front_to_back(state: &KylverState) -> Vec<(WindowId, WindowPose)> {
     let mut ordered: Vec<(WindowId, WindowPose)> = state
         .core
         .windows_back_to_front()
         .into_iter()
         .map(|win| {
-            let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
+            let pose = state
+                .visual_pose(win.id)
+                .unwrap_or_else(|| win.desired_pose.clone());
             (win.id, pose)
         })
         .collect();
@@ -489,7 +527,9 @@ fn collect_tab_strip_items(
         if win.workspace != workspace || win.floating || win.fullscreen {
             continue;
         }
-        let pose = state.visual_pose(id).unwrap_or(win.desired_pose);
+        let pose = state
+            .visual_pose(id)
+            .unwrap_or_else(|| win.desired_pose.clone());
         if pose.decorations != DecorationStyle::TabStrip && id != active_window_id {
             continue;
         }
@@ -729,6 +769,7 @@ mod tests {
                 action: Some(Action::BeginResize {
                     window: win_id,
                     pointer: (resize_x, resize_y),
+                    edges: Some(ResizeEdges::RIGHT),
                 }),
                 start_move: false,
                 start_resize: Some(ResizeEdge::Right),
@@ -747,6 +788,12 @@ mod tests {
                 action: Some(Action::BeginResize {
                     window: win_id,
                     pointer: (corner_x, corner_y),
+                    edges: Some(ResizeEdges {
+                        left: false,
+                        right: true,
+                        top: false,
+                        bottom: true,
+                    }),
                 }),
                 start_move: false,
                 start_resize: Some(ResizeEdge::BottomRight),

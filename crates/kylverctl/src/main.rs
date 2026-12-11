@@ -57,13 +57,14 @@ fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::thread;
 
     use kylver_protocol::ipc::{
         BarAction, CompositorSnapshot, ControlRequest, ControlResponse, LauncherAction,
-        OutputSummary, PanelSummary, ThemeCommand, WindowSummary, WorkspaceSnapshot, bind_listener,
-        read_request, write_response,
+        OutputSummary, OverviewAction, PanelSummary, ThemeCommand, WindowSummary,
+        WorkspaceSnapshot, bind_listener, read_request, write_response,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -144,6 +145,7 @@ mod tests {
                 refresh_mhz: 60_000,
                 scale_120: 120,
                 focused: true,
+                ..OutputSummary::default()
             }],
             panels: vec![PanelSummary {
                 panel_id: "bar:HDMI-A-1".to_owned(),
@@ -155,6 +157,9 @@ mod tests {
                 height: 30,
             }],
             capture: Default::default(),
+            overview: None,
+            compositor_fps: 60,
+            compositor_cpu_tenths: 15,
         };
         let reply = ControlResponse::ok_data(
             "status",
@@ -367,5 +372,144 @@ mod tests {
             decoded,
             ControlResponse::Err { ref message } if message.contains("does-not-exist.sock")
         ));
+    }
+
+    #[test]
+    fn mock_socket_overview_and_layout_cmd_round_trip() {
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Overview {
+                    action: OverviewAction::Toggle,
+                },
+                ControlResponse::ok_data(
+                    "Overview opened",
+                    json!({
+                        "active": true,
+                        "workspace": 1,
+                        "selected_window_id": 7,
+                        "window_ids": [7, 9],
+                    }),
+                ),
+            ),
+            (
+                ControlRequest::Overview {
+                    action: OverviewAction::SetFilter {
+                        query: "firefox".to_owned(),
+                    },
+                },
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::Overview {
+                    action: OverviewAction::SetFilter {
+                        query: String::new(),
+                    },
+                },
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::Overview {
+                    action: OverviewAction::Close { confirm: false },
+                },
+                ControlResponse::ok_data(
+                    "Overview cancelled",
+                    json!({
+                        "active": false,
+                        "workspace": 1,
+                        "selected_window_id": null,
+                        "window_ids": [],
+                    }),
+                ),
+            ),
+            (
+                ControlRequest::LayoutCommand {
+                    command: "set_column_width".to_owned(),
+                    args: BTreeMap::from([("spec".to_owned(), json!("+10%"))]),
+                },
+                ControlResponse::ok_data(
+                    "Dispatched layout command set_column_width",
+                    json!({
+                        "command": "set_column_width",
+                        "active_layout": "kylver.scroll",
+                    }),
+                ),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["overview", "toggle"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Overview opened");
+
+        let (code, out, err) = run_cli(&sock_path, &["overview", "filter", "firefox"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Overview filter set to \"firefox\"");
+
+        let (code, out, err) = run_cli(&sock_path, &["overview", "filter", ""]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Cleared overview filter");
+
+        let (code, out, err) = run_cli(&sock_path, &["overview", "close", "--cancel"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Overview cancelled");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &["layout", "cmd", "set_column_width", "spec=+10%"],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Dispatched layout command set_column_width");
+
+        server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn mock_socket_settings_and_workflow_reload_round_trip() {
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Settings { page: None },
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::Settings {
+                    page: Some("notifications".to_owned()),
+                },
+                ControlResponse::ok("Focused Kylver Settings"),
+            ),
+            (
+                ControlRequest::WorkflowReload,
+                ControlResponse::ok("Workflows reloaded"),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["settings"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Opened settings");
+
+        let (code, out, err) = run_cli(&sock_path, &["settings", "notifications"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Focused Kylver Settings");
+
+        let (code, out, err) = run_cli(&sock_path, &["workflow", "reload"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Workflows reloaded");
+
+        server.join().expect("server thread finished");
     }
 }

@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureStatusSnapshot, CompositorSnapshot, ControlRequest,
-    ControlResponse, IpcError, LauncherAction, OutputSummary, PanelSummary, ThemeCommand,
-    WindowSummary, WorkspaceSnapshot,
+    ControlResponse, DecorationCommand, IpcError, LauncherAction, MonitorCommand, OutputSummary,
+    OverviewAction, PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
@@ -41,6 +41,27 @@ pub fn format_response(
         ControlRequest::Theme {
             command: ThemeCommand::Get,
         } => format_theme_get(message.as_deref(), data.as_ref()),
+        ControlRequest::Theme {
+            command: ThemeCommand::List,
+        } => format_theme_list(message.as_deref(), data.as_ref()),
+        ControlRequest::Decoration {
+            command: DecorationCommand::List,
+        } => format_decoration_list(message.as_deref(), data.as_ref()),
+        ControlRequest::Decoration {
+            command: DecorationCommand::Get,
+        } => format_decoration_get(message.as_deref(), data.as_ref()),
+        ControlRequest::Wallpaper {
+            command: WallpaperCommand::List { .. },
+        } => format_wallpaper_list(message.as_deref(), data.as_ref()),
+        ControlRequest::Wallpaper {
+            command: WallpaperCommand::Get,
+        } => format_wallpaper_get(message.as_deref(), data.as_ref()),
+        ControlRequest::Monitor {
+            command: MonitorCommand::List,
+        } => format_monitor_list(message.as_deref(), data.as_ref()),
+        ControlRequest::Monitor {
+            command: MonitorCommand::Get { .. },
+        } => format_monitor_get(message.as_deref(), data.as_ref()),
         ControlRequest::Capture {
             action: CaptureAction::Status,
         } => format_capture_status(message.as_deref(), data.as_ref()),
@@ -120,6 +141,35 @@ fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
 
     let focused_str = format_focused_window(snapshot.focused_window_id, &snapshot.windows);
     let _ = writeln!(out, "Focused:    {focused_str}");
+
+    if let Some(ref ov) = snapshot.overview
+        && ov.active
+    {
+        let selected = ov
+            .selected_window_id
+            .map_or_else(|| "none".to_owned(), |id| id.to_string());
+        if ov.filter_query.is_empty() {
+            let _ = writeln!(
+                out,
+                "Overview:   active (workspace {}, {} windows, selected: {})",
+                ov.workspace,
+                ov.window_ids.len(),
+                selected
+            );
+        } else {
+            let total = ov.total_window_count.max(ov.window_ids.len());
+            let _ = writeln!(
+                out,
+                "Overview:   active (workspace {}, {} windows, selected: {}, filter: {:?} ({}/{}))",
+                ov.workspace,
+                ov.window_ids.len(),
+                selected,
+                ov.filter_query,
+                ov.window_ids.len(),
+                total
+            );
+        }
+    }
 
     let shell_state = if snapshot.shell_connected {
         "connected"
@@ -228,6 +278,232 @@ fn format_layout_get(message: Option<&str>, data: Option<&Value>) -> String {
     fallback_text(message, data, "unknown")
 }
 
+fn format_decoration_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some((decorations, active)) = extract_decorations(data) else {
+        return fallback_text(message, data, "No decorations registered.");
+    };
+
+    if decorations.is_empty() {
+        return "No decorations registered.".to_owned();
+    }
+
+    if let Some(active_id) = active {
+        let rows: Vec<Vec<String>> = decorations
+            .into_iter()
+            .map(|id| {
+                let state = if id == active_id { "active" } else { "-" };
+                vec![id, state.to_owned()]
+            })
+            .collect();
+        format_table(&["DECORATION", "STATE"], &rows)
+    } else {
+        let rows: Vec<Vec<String>> = decorations.into_iter().map(|id| vec![id]).collect();
+        format_table(&["DECORATION"], &rows)
+    }
+}
+
+fn format_decoration_get(message: Option<&str>, data: Option<&Value>) -> String {
+    if let Some(value) = data {
+        if let Some(id) = value.as_str().filter(|s| !s.trim().is_empty()) {
+            return id.trim().to_owned();
+        }
+        if let Some(obj) = value.as_object() {
+            for key in ["active_decoration", "decoration", "id"] {
+                if let Some(id) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return id.trim().to_owned();
+                }
+            }
+        }
+    }
+
+    fallback_text(message, data, "unknown")
+}
+
+fn extract_decorations(data: Option<&Value>) -> Option<(Vec<String>, Option<String>)> {
+    let value = data?;
+    if let Some(arr) = value.as_array() {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(ToOwned::to_owned)
+                    .or_else(|| v.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+            })
+            .collect();
+        return Some((ids, None));
+    }
+    let obj = value.as_object()?;
+    let arr = obj.get("decorations")?.as_array()?;
+    let ids: Vec<String> = arr
+        .iter()
+        .filter_map(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .or_else(|| v.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+        })
+        .collect();
+    let active = obj
+        .get("active")
+        .or_else(|| obj.get("active_decoration"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some((ids, active))
+}
+
+fn format_wallpaper_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(entries) = data
+        .and_then(|v| v.get("wallpapers"))
+        .and_then(Value::as_array)
+    else {
+        return fallback_text(message, data, "No wallpapers found.");
+    };
+
+    if entries.is_empty() {
+        return "No wallpapers found.".to_owned();
+    }
+
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .filter_map(|v| {
+            let obj = v.as_object()?;
+            let label = obj.get("label").and_then(Value::as_str).unwrap_or("-");
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("-");
+            let active = obj
+                .get("is_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let state = if active { "active" } else { "-" };
+            Some(vec![label.to_owned(), state.to_owned(), path.to_owned()])
+        })
+        .collect();
+    if rows.is_empty() {
+        return "No wallpapers found.".to_owned();
+    }
+    format_table(&["WALLPAPER", "STATE", "PATH"], &rows)
+}
+
+fn format_wallpaper_get(message: Option<&str>, data: Option<&Value>) -> String {
+    if let Some(obj) = data.and_then(Value::as_object) {
+        let path = obj
+            .get("wallpaper")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let fit = obj.get("fit").and_then(Value::as_str).unwrap_or("cover");
+        let theme = obj
+            .get("theme")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        return match path {
+            Some(p) => format!("Wallpaper: {p} (fit: {fit}, theme: {theme})"),
+            None => format!("Wallpaper: none (solid theme backdrop, theme: {theme})"),
+        };
+    }
+    fallback_text(message, data, "none")
+}
+
+fn format_monitor_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(outputs) =
+        data.and_then(|v| serde_json::from_value::<Vec<OutputSummary>>(v.clone()).ok())
+    else {
+        return fallback_text(message, data, "No monitors connected.");
+    };
+    if outputs.is_empty() {
+        return "No monitors connected.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = outputs
+        .iter()
+        .map(|out| {
+            vec![
+                if out.focused {
+                    "*".to_owned()
+                } else {
+                    " ".to_owned()
+                },
+                out.name.clone(),
+                format!("{}x{}", out.width, out.height),
+                format!("{:.2} Hz", f64::from(out.refresh_mhz) / 1000.0),
+                format!("{:.2}x", f64::from(out.scale_120) / 120.0),
+                format!("{}°", u16::from(out.transform % 4) * 90),
+                format!("{},{}", out.x, out.y),
+            ]
+        })
+        .collect();
+    format_table(
+        &["", "NAME", "MODE", "REFRESH", "SCALE", "ROT", "POS"],
+        &rows,
+    )
+}
+
+fn format_monitor_get(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(out) = data.and_then(|v| serde_json::from_value::<OutputSummary>(v.clone()).ok())
+    else {
+        return fallback_text(message, data, "No monitor found.");
+    };
+    format!(
+        "Monitor: {} ({}x{} @ {:.2} Hz, scale {:.2}x, rot {}°, pos {},{}, {} modes)",
+        out.name,
+        out.width,
+        out.height,
+        f64::from(out.refresh_mhz) / 1000.0,
+        f64::from(out.scale_120) / 120.0,
+        u16::from(out.transform % 4) * 90,
+        out.x,
+        out.y,
+        out.available_modes.len(),
+    )
+}
+
+fn format_theme_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some((themes, active)) = extract_themes(data) else {
+        return fallback_text(message, data, "No themes available.");
+    };
+
+    if themes.is_empty() {
+        return "No themes available.".to_owned();
+    }
+
+    if let Some(active_name) = active {
+        let rows: Vec<Vec<String>> = themes
+            .into_iter()
+            .map(|name| {
+                let state = if name == active_name { "active" } else { "-" };
+                vec![name, state.to_owned()]
+            })
+            .collect();
+        format_table(&["THEME", "STATE"], &rows)
+    } else {
+        let rows: Vec<Vec<String>> = themes.into_iter().map(|name| vec![name]).collect();
+        format_table(&["THEME"], &rows)
+    }
+}
+
+fn extract_themes(data: Option<&Value>) -> Option<(Vec<String>, Option<String>)> {
+    let value = data?;
+    if let Some(arr) = value.as_array() {
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        return Some((names, None));
+    }
+    let obj = value.as_object()?;
+    let arr = obj.get("themes")?.as_array()?;
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    let active = obj
+        .get("active")
+        .or_else(|| obj.get("active_preset"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some((names, active))
+}
+
 fn format_shell_list(message: Option<&str>, data: Option<&Value>) -> String {
     let Some(panels) = extract_panels(data) else {
         return fallback_text(message, data, "No shell panels registered.");
@@ -300,6 +576,7 @@ fn render_semantic_tokens(
         "Roundness:   {roundness_pct:.0}% ({:.2}x, base radius {:.1}px)",
         tokens.roundness, tokens.base_radius
     );
+    let _ = writeln!(out, "Decoration:  {}", tokens.decoration);
     let _ = writeln!(
         out,
         "Surfaces:    base {}  raised {}  bar {}  accent {}",
@@ -407,6 +684,22 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::LayoutGet => "unknown".to_owned(),
         ControlRequest::LayoutSet { id } => format!("Layout set to {id}"),
         ControlRequest::LayoutCycle => "Cycled active layout".to_owned(),
+        ControlRequest::LayoutCommand { command, .. } => {
+            format!("Dispatched layout command {command}")
+        }
+        ControlRequest::Overview { action } => match action {
+            OverviewAction::Toggle => "Toggled overview".to_owned(),
+            OverviewAction::Open => "Overview opened".to_owned(),
+            OverviewAction::Close { confirm: true } => "Overview confirmed".to_owned(),
+            OverviewAction::Close { confirm: false } => "Overview cancelled".to_owned(),
+            OverviewAction::SetFilter { query } => {
+                if query.is_empty() {
+                    "Cleared overview filter".to_owned()
+                } else {
+                    format!("Overview filter set to {query:?}")
+                }
+            }
+        },
         ControlRequest::WindowList => "No open windows.".to_owned(),
         ControlRequest::WindowFocus { id } => format!("Focused window {id}"),
         ControlRequest::WindowClose { id: Some(id) } => format!("Closed window {id}"),
@@ -442,9 +735,30 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         },
         ControlRequest::Theme { command } => match command {
             ThemeCommand::Get => "ok".to_owned(),
+            ThemeCommand::List => "No themes available.".to_owned(),
             ThemeCommand::Reload => "Theme reloaded".to_owned(),
             ThemeCommand::Set { name } => format!("Theme set to {name}"),
             ThemeCommand::Roundness { percent } => format!("Theme roundness set to {percent}%"),
+        },
+        ControlRequest::Decoration { command } => match command {
+            DecorationCommand::Get => "unknown".to_owned(),
+            DecorationCommand::List => "No decorations registered.".to_owned(),
+            DecorationCommand::Set { id } => format!("Decoration set to {id}"),
+            DecorationCommand::Reload => "Decorations reloaded".to_owned(),
+        },
+        ControlRequest::Wallpaper { command } => match command {
+            WallpaperCommand::Get => "none".to_owned(),
+            WallpaperCommand::List { .. } => "No wallpapers found.".to_owned(),
+            WallpaperCommand::Set { path, .. } => format!("Wallpaper set to {path}"),
+            WallpaperCommand::Next => "Switched to next wallpaper".to_owned(),
+            WallpaperCommand::Prev => "Switched to previous wallpaper".to_owned(),
+            WallpaperCommand::Clear => "Wallpaper cleared".to_owned(),
+            WallpaperCommand::Picker => "Toggled wallpaper picker".to_owned(),
+        },
+        ControlRequest::Monitor { command } => match command {
+            MonitorCommand::List => "No monitors connected.".to_owned(),
+            MonitorCommand::Get { .. } => "No monitor found.".to_owned(),
+            MonitorCommand::Set { name, .. } => format!("Updated monitor {name}"),
         },
         ControlRequest::ShellList => "No shell panels registered.".to_owned(),
         ControlRequest::ShellShow { id } => format!("Shown panel {id}"),
@@ -454,6 +768,9 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             format!("Dispatched {target}.{action}")
         }
         ControlRequest::ShellReload => "Shell reloaded".to_owned(),
+        ControlRequest::Settings { page: Some(page) } => format!("Opened settings ({page})"),
+        ControlRequest::Settings { page: None } => "Opened settings".to_owned(),
+        ControlRequest::WorkflowReload => "Workflows reloaded".to_owned(),
         ControlRequest::Capture { action } => match action {
             CaptureAction::Overlay { .. } => "Capture overlay opened".to_owned(),
             CaptureAction::Screenshot { .. } => "Screenshot queued".to_owned(),
@@ -779,6 +1096,7 @@ mod tests {
                 refresh_mhz: 240_000,
                 scale_120: 120,
                 focused: true,
+                ..OutputSummary::default()
             }],
             panels: vec![PanelSummary {
                 panel_id: "bar:DP-1".to_owned(),
@@ -790,6 +1108,9 @@ mod tests {
                 height: 30,
             }],
             capture: CaptureStatusSnapshot::default(),
+            overview: None,
+            compositor_fps: 240,
+            compositor_cpu_tenths: 45,
         }
     }
 
@@ -952,5 +1273,201 @@ mod tests {
         let parsed: ControlResponse =
             serde_json::from_str(&err_json).expect("valid error response JSON");
         assert_eq!(parsed, err_resp);
+    }
+
+    #[test]
+    fn formats_overview_status_and_layout_command_confirmations() {
+        let mut snapshot = sample_snapshot();
+        snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+            active: true,
+            workspace: 2,
+            selected_window_id: Some(1001),
+            window_ids: vec![1001, 1002],
+            filter_query: String::new(),
+            total_window_count: 2,
+        });
+        let resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize snapshot"),
+        );
+        let human = format_response(&ControlRequest::Status, &resp, false).expect("human status");
+        assert!(human.contains("Overview:   active (workspace 2, 2 windows, selected: 1001)"));
+        assert!(!human.contains("filter:"));
+
+        // Filtered overview status includes filter query and match/total counts.
+        snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+            active: true,
+            workspace: 2,
+            selected_window_id: Some(1001),
+            window_ids: vec![1001, 1002],
+            filter_query: "fire".to_owned(),
+            total_window_count: 7,
+        });
+        let filtered_resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize filtered snapshot"),
+        );
+        let filtered_human = format_response(&ControlRequest::Status, &filtered_resp, false)
+            .expect("filtered human status");
+        assert!(filtered_human.contains(
+            "Overview:   active (workspace 2, 2 windows, selected: 1001, filter: \"fire\" (2/7))"
+        ));
+
+        // Zero-match filtered overview status shows 0/N and selected: none.
+        snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+            active: true,
+            workspace: 2,
+            selected_window_id: None,
+            window_ids: Vec::new(),
+            filter_query: "zzz".to_owned(),
+            total_window_count: 7,
+        });
+        let zero_match_resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize zero-match snapshot"),
+        );
+        let zero_match_human = format_response(&ControlRequest::Status, &zero_match_resp, false)
+            .expect("zero-match human status");
+        assert!(zero_match_human.contains(
+            "Overview:   active (workspace 2, 0 windows, selected: none, filter: \"zzz\" (0/7))"
+        ));
+
+        // Legacy filtered snapshot with omitted/zero total_window_count clamps denominator to matched count.
+        snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+            active: true,
+            workspace: 2,
+            selected_window_id: Some(1001),
+            window_ids: vec![1001, 1002],
+            filter_query: "code oss".to_owned(),
+            total_window_count: 0,
+        });
+        let legacy_total_resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize legacy-total snapshot"),
+        );
+        let legacy_total_human =
+            format_response(&ControlRequest::Status, &legacy_total_resp, false)
+                .expect("legacy-total human status");
+        assert!(legacy_total_human.contains(
+            "Overview:   active (workspace 2, 2 windows, selected: 1001, filter: \"code oss\" (2/2))"
+        ));
+
+        // Embedded quotes, spaces, and newlines in filter_query are safely escaped.
+        snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+            active: true,
+            workspace: 2,
+            selected_window_id: Some(1001),
+            window_ids: vec![1001],
+            filter_query: "my \"app\"\nline2".to_owned(),
+            total_window_count: 4,
+        });
+        let escaped_resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&snapshot).expect("serialize escaped filter snapshot"),
+        );
+        let escaped_human = format_response(&ControlRequest::Status, &escaped_resp, false)
+            .expect("escaped filter human status");
+        assert!(escaped_human.contains(
+            "Overview:   active (workspace 2, 1 windows, selected: 1001, filter: \"my \\\"app\\\"\\nline2\" (1/4))"
+        ));
+
+        let empty_ok = ControlResponse::Ok {
+            message: None,
+            data: None,
+        };
+        assert_eq!(
+            format_response(
+                &ControlRequest::Overview {
+                    action: OverviewAction::Toggle,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("overview toggle"),
+            "Toggled overview"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Overview {
+                    action: OverviewAction::Close { confirm: false },
+                },
+                &empty_ok,
+                false
+            )
+            .expect("overview cancel"),
+            "Overview cancelled"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Overview {
+                    action: OverviewAction::SetFilter {
+                        query: "firefox".to_owned(),
+                    },
+                },
+                &empty_ok,
+                false
+            )
+            .expect("overview set filter"),
+            "Overview filter set to \"firefox\""
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Overview {
+                    action: OverviewAction::SetFilter {
+                        query: "my \"app\"\nline2".to_owned(),
+                    },
+                },
+                &empty_ok,
+                false
+            )
+            .expect("overview set filter escaped"),
+            "Overview filter set to \"my \\\"app\\\"\\nline2\""
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Overview {
+                    action: OverviewAction::SetFilter {
+                        query: String::new(),
+                    },
+                },
+                &empty_ok,
+                false
+            )
+            .expect("overview clear filter"),
+            "Cleared overview filter"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::LayoutCommand {
+                    command: "center_column".to_owned(),
+                    args: std::collections::BTreeMap::new(),
+                },
+                &empty_ok,
+                false
+            )
+            .expect("layout command"),
+            "Dispatched layout command center_column"
+        );
+        assert_eq!(
+            format_response(&ControlRequest::Settings { page: None }, &empty_ok, false)
+                .expect("settings bare"),
+            "Opened settings"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Settings {
+                    page: Some("notifications".to_owned()),
+                },
+                &empty_ok,
+                false
+            )
+            .expect("settings notifications"),
+            "Opened settings (notifications)"
+        );
+        assert_eq!(
+            format_response(&ControlRequest::WorkflowReload, &empty_ok, false)
+                .expect("workflow reload"),
+            "Workflows reloaded"
+        );
     }
 }

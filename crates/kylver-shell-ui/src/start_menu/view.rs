@@ -4,8 +4,8 @@
 use kylver_kit::icons::{self, AppIconSpec, IconName};
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::{ScrollBarLook, bounded_scroll_with_bar};
-use kylver_services::LauncherLayout;
 use kylver_services::launcher::{AppBadge, DisplayRow, MenuKind, PowerActionKind};
+use kylver_services::{LauncherLayout, PinnedLayout};
 use kylver_shell_core::{ComponentHost, ShellAction, SurfaceContext};
 use rune::{
     Color, Cursor, Cx, El, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col,
@@ -84,16 +84,19 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
         })
         .preserve_focus_on_press(true);
 
+    let backdrop_color = launcher_scrim_color(look, state.config.backdrop_dim);
     let backdrop = el()
         .key("startmenu-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(look.fill.panel_scrim)
+        .fill(backdrop_color)
         .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.dismiss(Some(tx)));
 
+    let top_inset = state.effective_top_inset().max(0.0);
     let stage = col()
         .key("startmenu-stage")
         .w_full()
         .h_full()
+        .pt(top_inset)
         .center()
         .child(backdrop)
         .child(panel);
@@ -104,12 +107,21 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
 }
 
 /// Renders a read/dispatch Start Menu view suitable for [`kylver_shell_core::ShellComponent::view`].
+///
+/// Mirrors the visual layout of [`view`] (search header, two-column Home with KYLVER menu tree +
+/// PINNED quick-launch grid and preview strip, Browse/Search lists, and Kylver footer with power
+/// controls) while binding interactive chrome to [`ComponentHost`] and [`ShellAction`].
 pub fn component_view(
     state: &StartMenuState,
     ctx: &SurfaceContext,
     _cx: &mut Cx<ComponentHost>,
 ) -> El {
-    let look = &state.look;
+    let dynamic_look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+    let look = if ctx.snapshot.theme.revision > 0 {
+        &dynamic_look
+    } else {
+        &state.look
+    };
     let kit = &look.kit;
     let (panel_w, panel_h) = panel_size(state.config.layout);
     let panel_radius = look.round(PANEL_RADIUS_BASE);
@@ -118,148 +130,16 @@ pub fn component_view(
         .transparency
         .frosted_border(kit.alpha(look.border_base, look.border_base.a * 0.85));
 
-    let query_display = if state.query.text.is_empty() {
-        text("Type to search apps, windows, files, and system actions")
-            .font(kit.ty.ui)
-            .color(kit.c.text_weak)
+    let header = component_header_bar(state, look);
+    let body = if state.is_searching() {
+        component_search_body(state, look)
     } else {
-        text(state.query.text.clone())
-            .font(kit.ty.ui)
-            .color(look.text_strong)
+        match &state.mode {
+            ViewMode::Home => component_home_body(state, look),
+            ViewMode::Browse { breadcrumbs, .. } => component_browse_body(state, breadcrumbs, look),
+        }
     };
-
-    let header = row()
-        .key("startmenu-header")
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .child(
-            row()
-                .w_full()
-                .h(42.0)
-                .px(12.0)
-                .gap(10.0)
-                .items_center()
-                .radius(look.round(6.0))
-                .fill(look.bg_raised)
-                .border(1.0, look.border_base)
-                .child(look.icon_el(IconName::Search, 15.0, look.text_accent))
-                .child(query_display.grow(1.0).min_w(0.0).truncate())
-                .child(
-                    text(format!("{} matches", state.current_item_count()))
-                        .font(kit.ty.small)
-                        .color(look.text_muted),
-                ),
-        );
-
-    let mut summary_col = col()
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .px(16.0)
-        .py(12.0)
-        .gap(4.0);
-
-    if state.is_searching() {
-        for (idx, entry) in state.search_rows.iter().take(12).enumerate() {
-            let active = idx == state.search_selected;
-            summary_col = summary_col.child(
-                row()
-                    .key(row_element_key(idx))
-                    .w_full()
-                    .h(38.0)
-                    .px(10.0)
-                    .gap(10.0)
-                    .items_center()
-                    .radius(look.round(4.0))
-                    .fill(if active {
-                        look.fill.highlight
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .child(
-                        text(entry.row.label.clone())
-                            .font(kit.ty.ui_compact)
-                            .color(look.text_base)
-                            .grow(1.0)
-                            .truncate(),
-                    )
-                    .child(
-                        text(entry.section.title())
-                            .font(kit.ty.small)
-                            .color(look.text_muted),
-                    ),
-            );
-        }
-    } else if matches!(state.mode, ViewMode::Home) {
-        for (idx, item) in state.tree_rows.iter().take(12).enumerate() {
-            let active = state.home_focus == HomeFocus::Menu && idx == state.tree_selected;
-            summary_col = summary_col.child(
-                row()
-                    .key(tree_row_key(&item.item_id))
-                    .w_full()
-                    .h(36.0)
-                    .px(10.0)
-                    .gap(10.0)
-                    .items_center()
-                    .radius(look.round(4.0))
-                    .fill(if active {
-                        look.fill.highlight
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .child(
-                        text(item.label.clone())
-                            .font(kit.ty.ui_compact)
-                            .color(look.text_base)
-                            .grow(1.0)
-                            .truncate(),
-                    ),
-            );
-        }
-    } else {
-        for (idx, item) in state.browse_rows.iter().take(12).enumerate() {
-            let active = idx == state.browse_selected;
-            summary_col = summary_col.child(
-                row()
-                    .key(row_element_key(idx))
-                    .w_full()
-                    .h(38.0)
-                    .px(10.0)
-                    .gap(10.0)
-                    .items_center()
-                    .radius(look.round(4.0))
-                    .fill(if active {
-                        look.fill.highlight
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .child(
-                        text(item.label.clone())
-                            .font(kit.ty.ui_compact)
-                            .color(look.text_base)
-                            .grow(1.0)
-                            .truncate(),
-                    ),
-            );
-        }
-    }
-
-    let footer = row()
-        .w_full()
-        .h(FOOTER_HEIGHT)
-        .px(16.0)
-        .items_center()
-        .child(
-            text(format!(
-                "{} · {} pinned · Esc Close",
-                ctx.panel_id,
-                state.pinned_tiles.len()
-            ))
-            .font(kit.ty.small)
-            .color(look.text_muted),
-        );
+    let footer = component_footer_bar(state, look);
 
     let mut panel = col()
         .key("startmenu-panel")
@@ -271,10 +151,19 @@ pub fn component_view(
         .fill(card_fill)
         .child(header)
         .child(hairline(look.border_subtle))
-        .child(summary_col)
+        .child(body)
         .child(hairline(look.border_subtle))
-        .child(footer)
-        .child(solid_panel_border(panel_radius, 1.0, border_color));
+        .child(footer);
+
+    if look.effects.panel_border {
+        let width = look
+            .effects
+            .panel_border_width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or(1.0);
+        let color = look.effects.panel_border_color.unwrap_or(border_color);
+        panel = panel.child(solid_panel_border(panel_radius, width, color));
+    }
 
     // Compositor-side frosted glass is signaled via `StartMenuState::glass_spec`
     // (`PanelGlassSpec`); avoid Rune's in-surface `El::backdrop_blur`, which would run a
@@ -284,21 +173,498 @@ pub fn component_view(
         .on_background_press(|_host: &mut ComponentHost| {})
         .preserve_focus_on_press(true);
 
+    let backdrop_color = launcher_scrim_color(look, state.config.backdrop_dim);
     let backdrop = el()
         .key("startmenu-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(look.fill.panel_scrim)
+        .fill(backdrop_color)
         .on_press(|host: &mut ComponentHost| {
             host.dispatch(ShellAction::HideLauncher);
         });
 
+    let top_inset = state.effective_top_inset().max(0.0);
     col()
         .key("startmenu-stage")
         .w_full()
         .h_full()
+        .pt(top_inset)
         .center()
         .child(backdrop)
         .child(panel)
+}
+
+fn launcher_scrim_color(look: &KylverLook, backdrop_dim: u8) -> Color {
+    let alpha = (f32::from(backdrop_dim.min(100)) / 100.0).clamp(0.0, 1.0);
+    look.kit.alpha(look.fill.panel_scrim, alpha)
+}
+
+fn component_header_bar(state: &StartMenuState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let is_omacast = state.config.layout == LauncherLayout::Omacast;
+
+    let placeholder = match &state.mode {
+        ViewMode::Home => "Search apps, open windows, recent files, and actions...".to_owned(),
+        ViewMode::Browse { .. } => format!("Search {}...", state.header_title()),
+    };
+
+    let search_icon = look.icon_el(
+        IconName::Search,
+        if is_omacast { 17.0 } else { 15.0 },
+        kit.c.icon_accent,
+    );
+
+    let input_font = if is_omacast {
+        TextStyle {
+            size: 15.0,
+            ..kit.ty.ui
+        }
+        .lh(22.0)
+    } else {
+        kit.ty.ui
+    };
+
+    let query_display = if state.query.text.is_empty() {
+        text(placeholder)
+            .font(input_font)
+            .color(kit.c.text_weak)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+    } else {
+        text(state.query.text.clone())
+            .font(input_font)
+            .color(kit.c.text_strong)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+    };
+
+    let right_adornment = row()
+        .px(7.0)
+        .py(3.0)
+        .items_center()
+        .radius(look.round(4.0))
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_muted)
+        .child(
+            text("Super Space")
+                .font(kit.ty.small)
+                .color(kit.c.text_weak),
+        );
+
+    if is_omacast {
+        return row()
+            .key("startmenu-header")
+            .w_full()
+            .h(56.0)
+            .px(20.0)
+            .gap(12.0)
+            .items_center()
+            .child(search_icon)
+            .child(query_display)
+            .child(right_adornment);
+    }
+
+    let search_box = row()
+        .key("startmenu-search-box")
+        .w_full()
+        .h(42.0)
+        .px(12.0)
+        .gap(10.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_base)
+        .child(search_icon)
+        .child(query_display)
+        .child(right_adornment);
+
+    row()
+        .key("startmenu-header")
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .child(search_box)
+}
+
+fn component_home_body(state: &StartMenuState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let col_width = match state.config.layout {
+        LauncherLayout::StartMenu => MENU_COL_WIDTH,
+        LauncherLayout::Omacast => OMACAST_MENU_COL_WIDTH,
+    };
+
+    let all_apps_btn = row()
+        .key("startmenu-all-apps-btn")
+        .role("button")
+        .label("All apps")
+        .px(10.0)
+        .py(4.0)
+        .gap(4.0)
+        .items_center()
+        .radius(look.round(4.0))
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_base)
+        .child(
+            text("All apps")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base),
+        )
+        .child(look.icon_el(IconName::ChevronRight, 12.0, kit.c.icon_muted));
+
+    let menu_header = row()
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(10.0)
+        .items_center()
+        .child(text("KYLVER").font(look.ty.heading).color(kit.c.text_weak))
+        .child(spacer())
+        .child(all_apps_btn);
+
+    let mut menu_list = col()
+        .key("startmenu-menu-rows")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(8.0)
+        .pb(12.0)
+        .gap(2.0);
+
+    if state.tree_rows.is_empty() {
+        menu_list = menu_list.child(
+            row().px(10.0).py(12.0).child(
+                text("No menu items available")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_weak),
+            ),
+        );
+    } else {
+        for (idx, item) in state.tree_rows.iter().enumerate() {
+            let selected = state.home_focus == HomeFocus::Menu && idx == state.tree_selected;
+            menu_list =
+                menu_list.child(tree_row_visual(item, selected, state.recent_expanded, look));
+        }
+    }
+
+    let menu_col = col()
+        .key("startmenu-menu-col")
+        .w(col_width)
+        .h_full()
+        .child(menu_header)
+        .child(menu_list);
+
+    let pin_count = state.pinned_tiles.len();
+    let header_meta = if pin_count == 0 {
+        "Optional".to_owned()
+    } else {
+        format!("{pin_count} · Alt 1-9")
+    };
+
+    let pin_header = row()
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(10.0)
+        .items_center()
+        .child(text("PINNED").font(look.ty.heading).color(kit.c.text_weak))
+        .child(spacer())
+        .child(text(header_meta).font(kit.ty.small).color(kit.c.text_weak));
+
+    let pin_body = if state.pinned_tiles.is_empty() {
+        col()
+            .key("startmenu-pinned-empty")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .px(24.0)
+            .gap(8.0)
+            .center()
+            .child(
+                row()
+                    .w(40.0)
+                    .h(40.0)
+                    .center()
+                    .radius(look.round(6.0))
+                    .fill(look.fill.tile)
+                    .child(look.icon_el(IconName::Pin, 18.0, kit.c.icon_muted)),
+            )
+            .child(
+                text("No pinned shortcuts yet")
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_muted),
+            )
+            .child(
+                text("Right-click any app or menu item to pin it here. Slots 1–9 map to Alt+1–9.")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_weak),
+            )
+    } else {
+        let mut grid_col = col()
+            .key("startmenu-pinned-rows")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .px(16.0)
+            .pb(8.0)
+            .gap(PIN_TILE_GAP);
+
+        let cols = state.pinned_cols();
+        for (row_idx, chunk) in state.pinned_tiles.chunks(cols).enumerate() {
+            let mut tile_row = row()
+                .key(format!("startmenu-pinned-row-{row_idx}"))
+                .w_full()
+                .gap(PIN_TILE_GAP);
+
+            for (col_idx, tile) in chunk.iter().enumerate() {
+                let idx = row_idx * cols + col_idx;
+                let selected =
+                    state.home_focus == HomeFocus::Pinned && idx == state.pinned_selected;
+                tile_row = tile_row.child(pinned_tile_visual(tile, selected, look));
+            }
+            grid_col = grid_col.child(tile_row);
+        }
+        grid_col
+    };
+
+    let pinned_col = col()
+        .key("startmenu-pinned-col")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .child(pin_header)
+        .child(pin_body)
+        .child(pinned_preview_strip(state, look));
+
+    row()
+        .key("startmenu-home-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(menu_col)
+        .child(v_hairline(look.border_subtle))
+        .child(pinned_col)
+}
+
+fn component_browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let mut trail = row().gap(4.0).items_center().child(
+        row()
+            .key("startmenu-crumb-home")
+            .px(6.0)
+            .py(2.0)
+            .radius(look.round(4.0))
+            .child(text("HOME").font(look.ty.heading).color(kit.c.text_weak)),
+    );
+
+    let last_idx = breadcrumbs.len().saturating_sub(1);
+    for (idx, crumb) in breadcrumbs.iter().enumerate() {
+        let is_last = idx == last_idx;
+        trail =
+            trail
+                .child(look.icon_el(IconName::ChevronRight, 11.0, kit.c.icon_muted))
+                .child(
+                    row()
+                        .key(format!("startmenu-crumb-{idx}"))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(look.round(4.0))
+                        .child(text(crumb.to_uppercase()).font(look.ty.heading).color(
+                            if is_last {
+                                kit.c.text_base
+                            } else {
+                                kit.c.text_weak
+                            },
+                        )),
+                );
+    }
+
+    let route_header = row()
+        .key("startmenu-browse-header")
+        .w_full()
+        .px(12.0)
+        .pt(10.0)
+        .pb(6.0)
+        .items_center()
+        .child(trail)
+        .child(spacer())
+        .child(
+            text(format!("{} items", state.browse_rows.len()))
+                .font(kit.ty.small)
+                .color(kit.c.text_weak),
+        );
+
+    let mut list_col = col()
+        .key("startmenu-browse-rows")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(12.0)
+        .pb(12.0)
+        .gap(2.0);
+
+    for (idx, item) in state.browse_rows.iter().take(12).enumerate() {
+        let active = idx == state.browse_selected;
+        let is_active_theme = matches!(
+            &item.action_kind,
+            kylver_services::launcher::LauncherActionKind::SwitchTheme { preset }
+                if preset == &state.active_theme_name
+        );
+        list_col = list_col.child(display_list_row_visual(
+            item,
+            idx,
+            active,
+            is_active_theme,
+            look,
+        ));
+    }
+
+    col()
+        .key("startmenu-browse-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(route_header)
+        .child(list_col)
+}
+
+fn component_search_body(state: &StartMenuState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    if state.search_rows.is_empty() {
+        return col()
+            .key("startmenu-search-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(6.0)
+            .child(look.icon_el(IconName::Search, 22.0, kit.c.icon_muted))
+            .child(
+                text("No matching apps, open windows, files, or actions")
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_weak),
+            );
+    }
+
+    let mut list_col = col()
+        .key("startmenu-search-rows")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(2.0);
+
+    let mut last_section: Option<SearchSection> = None;
+    for (idx, SearchRow { section, row }) in state.search_rows.iter().take(12).enumerate() {
+        if last_section != Some(*section) {
+            list_col = list_col.child(section_label(section.title(), look));
+            last_section = Some(*section);
+        }
+        let active = idx == state.search_selected;
+        let is_active_theme = matches!(
+            &row.action_kind,
+            kylver_services::launcher::LauncherActionKind::SwitchTheme { preset }
+                if preset == &state.active_theme_name
+        );
+        list_col = list_col.child(display_list_row_visual(
+            row,
+            idx,
+            active,
+            is_active_theme,
+            look,
+        ));
+    }
+
+    list_col
+}
+
+fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let is_omacast = state.config.layout == LauncherLayout::Omacast;
+    let action_size = if is_omacast { 28.0 } else { 30.0 };
+    let footer_h = if is_omacast {
+        OMACAST_FOOTER_HEIGHT
+    } else {
+        FOOTER_HEIGHT
+    };
+
+    let left_block = footer_left_block(state, look);
+
+    let reload_btn = row()
+        .key("startmenu-reload-theme-btn")
+        .role("button")
+        .label("Reload Theme (Ctrl+R)")
+        .w(action_size)
+        .h(action_size)
+        .center()
+        .radius(look.round(4.0))
+        .hover(kit.c.hover)
+        .cursor(Cursor::Pointer)
+        .on_press(|host: &mut ComponentHost| {
+            host.dispatch(ShellAction::ReloadTheme);
+        })
+        .child(look.icon_el(IconName::Refresh, 15.0, kit.c.icon_muted));
+
+    let mut actions_row = row()
+        .gap(4.0)
+        .items_center()
+        .child(reload_btn)
+        .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
+
+    for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
+        let icon_name = match action.kind {
+            PowerActionKind::Lock => IconName::Lock,
+            PowerActionKind::Suspend => IconName::Moon,
+            PowerActionKind::Logout => IconName::LogOut,
+            PowerActionKind::Reboot => IconName::Refresh,
+            PowerActionKind::Shutdown => IconName::Power,
+        };
+        let (icon_color, hover_bg) = if action.danger {
+            (kit.c.danger.icon, kit.c.danger.bg)
+        } else {
+            (kit.c.icon_muted, kit.c.hover)
+        };
+        let btn = row()
+            .key(format!("startmenu-power-{idx}"))
+            .role("button")
+            .label(action.label)
+            .w(action_size)
+            .h(action_size)
+            .center()
+            .radius(look.round(4.0))
+            .hover(hover_bg)
+            .cursor(Cursor::Pointer)
+            .child(look.icon_el(icon_name, 15.0, icon_color));
+        actions_row = actions_row.child(btn);
+    }
+
+    let mut bar = row()
+        .key("startmenu-footer")
+        .w_full()
+        .h(footer_h)
+        .px(16.0)
+        .gap(12.0)
+        .items_center()
+        .child(left_block)
+        .child(spacer())
+        .child(actions_row);
+
+    if is_omacast {
+        let r = look.round(PANEL_RADIUS_BASE);
+        bar = bar.fill(kit.c.layer_01).corners([0.0, 0.0, r, r]);
+    }
+
+    bar
 }
 
 fn solid_panel_border(radius: f32, width: f32, color: Color) -> El {
@@ -701,13 +1067,7 @@ fn menu_column(state: &StartMenuState, look: &KylverLook) -> El {
         .child(scrolled)
 }
 
-fn tree_row(
-    item: &TreeRow,
-    idx: usize,
-    selected: bool,
-    recent_expanded: bool,
-    look: &KylverLook,
-) -> El {
+fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: &KylverLook) -> El {
     let kit = &look.kit;
 
     let row_height = match &item.row_kind {
@@ -888,7 +1248,18 @@ fn tree_row(
         }
     }
 
-    row_el = apply_row_selection(row_el, selected, look);
+    apply_row_selection(row_el, selected, look)
+}
+
+fn tree_row(
+    item: &TreeRow,
+    idx: usize,
+    selected: bool,
+    recent_expanded: bool,
+    look: &KylverLook,
+) -> El {
+    let kit = &look.kit;
+    let mut row_el = tree_row_visual(item, selected, recent_expanded, look);
 
     row_el = row_el
         .cursor(Cursor::Pointer)
@@ -977,6 +1348,42 @@ fn pinned_column(state: &StartMenuState, look: &KylverLook) -> El {
                     .font(kit.ty.small)
                     .color(kit.c.text_weak),
             )
+    } else if state.config.pinned_layout == PinnedLayout::List {
+        let mut list_col = col()
+            .key("startmenu-pinned-list")
+            .w_full()
+            .px(12.0)
+            .pb(8.0)
+            .gap(3.0);
+
+        for (idx, tile) in state.pinned_tiles.iter().enumerate() {
+            let selected = state.home_focus == HomeFocus::Pinned && idx == state.pinned_selected;
+            list_col = list_col.child(pinned_list_row(tile, idx, selected, look));
+        }
+
+        let viewport = col()
+            .key(PINNED_VIEWPORT_KEY)
+            .role("listbox")
+            .label("Pinned applications and shortcuts")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .on_scroll_offset(state.pinned_bar.watch())
+            .preserve_focus_on_press(true)
+            .child(list_col);
+
+        bounded_scroll_with_bar::<StartMenuState>(
+            viewport,
+            &state.pinned_bar,
+            "startmenu-pinned-scrollbar",
+            PINNED_VIEWPORT_KEY,
+            startmenu_bar_look(look),
+        )
+        .grow(1.0)
     } else {
         let mut grid_col = col()
             .key("startmenu-pinned-rows")
@@ -1037,7 +1444,124 @@ fn pinned_column(state: &StartMenuState, look: &KylverLook) -> El {
         .child(pinned_preview_strip(state, look))
 }
 
-fn pinned_tile(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverLook) -> El {
+fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let is_container = matches!(tile.kind, MenuKind::Menu | MenuKind::Link);
+    let icon_spec = icons::resolve_app_icon(
+        &tile.item_id,
+        &tile.app_id,
+        &tile.label,
+        is_container,
+        tile.badge == AppBadge::Tui,
+        tile.badge == AppBadge::WebApp,
+    );
+
+    let tooltip = match tile.shortcut {
+        Some(key) => format!("{} (Alt+{key})", tile.label),
+        None => tile.label.clone(),
+    };
+
+    let icon_tile = app_icon_tile(look, icon_spec, &tile.label, selected);
+    let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
+        text(tile.label.clone())
+            .font(TextStyle {
+                weight: if selected {
+                    kit.ty.ui_medium.weight
+                } else {
+                    kit.ty.ui.weight
+                },
+                ..kit.ty.ui_compact
+            })
+            .color(if selected {
+                kit.c.text_strong
+            } else {
+                kit.c.text_base
+            })
+            .truncate(),
+    );
+    if !tile.detail.is_empty() {
+        text_col = text_col.child(
+            text(tile.detail.clone())
+                .font(kit.ty.small)
+                .color(kit.c.text_weak)
+                .truncate(),
+        );
+    }
+
+    let mut row_el = row()
+        .key(pinned_tile_key(&tile.item_id))
+        .role("option")
+        .label(tooltip.clone())
+        .help(tooltip)
+        .w_full()
+        .min_h(40.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(10.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .child(icon_tile)
+        .child(text_col);
+
+    if let Some(digit) = tile.shortcut {
+        row_el = row_el.child(
+            row()
+                .px(6.0)
+                .py(2.0)
+                .radius(look.round(4.0))
+                .fill(if selected {
+                    kit.alpha(look.accent, 0.20)
+                } else {
+                    look.fill.muted
+                })
+                .child(
+                    text(format!("Alt+{digit}"))
+                        .font(kit.ty.small)
+                        .color(if selected {
+                            kit.c.text_accent
+                        } else {
+                            kit.c.text_weak
+                        }),
+                ),
+        );
+    }
+
+    row_el = apply_row_selection(row_el, selected, look);
+
+    let ctx_id = tile.item_id.clone();
+    let ctx_label = tile.label.clone();
+
+    row_el
+        .cursor(Cursor::Pointer)
+        .press_fill(kit.c.pressed)
+        .on_pointer_move_local(
+            move |s: &mut StartMenuState, ev: PointerEvent, tx: &mut Tx| {
+                if !s.hover_pinned_tile(idx, ev.window()) {
+                    tx.live_only();
+                }
+            },
+        )
+        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            s.home_focus = HomeFocus::Pinned;
+            s.pinned_selected = idx;
+            s.activate_pinned_tile(idx, Some(tx));
+        })
+        .on_secondary_press(
+            move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
+                s.home_focus = HomeFocus::Pinned;
+                s.pinned_selected = idx;
+                s.open_context_menu(
+                    ctx_id.clone(),
+                    ctx_label.clone(),
+                    is_container,
+                    ContextMenuOrigin::PinnedTile { index: idx },
+                    point,
+                );
+            },
+        )
+}
+
+fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> El {
     let kit = &look.kit;
     let is_container = matches!(tile.kind, MenuKind::Menu | MenuKind::Link);
     let icon_spec = icons::resolve_app_icon(
@@ -1169,6 +1693,13 @@ fn pinned_tile(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverLook)
         cell = cell.border(1.0, kit.c.border_muted);
     }
 
+    cell
+}
+
+fn pinned_tile(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let is_container = matches!(tile.kind, MenuKind::Menu | MenuKind::Link);
+    let cell = pinned_tile_visual(tile, selected, look);
     let ctx_id = tile.item_id.clone();
     let ctx_label = tile.label.clone();
 
@@ -1459,19 +1990,17 @@ enum ListRowTarget {
     Browse,
 }
 
-fn display_list_row(
+fn display_list_row_visual(
     item: &DisplayRow,
     idx: usize,
     active: bool,
     active_theme: bool,
     look: &KylverLook,
-    target: ListRowTarget,
 ) -> El {
     let kit = &look.kit;
     let has_detail = !item.detail.is_empty();
     let height = if has_detail { 46.0 } else { 38.0 };
     let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
-    let pinnable = !matches!(item.kind, MenuKind::Window | MenuKind::RecentFile);
 
     let tile = if item.kind == MenuKind::RecentFile {
         let icon_name = recent_file_icon(&item.label, item.icon == "folder");
@@ -1565,7 +2094,22 @@ fn display_list_row(
         ));
     }
 
-    row_el = apply_row_selection(row_el, active, look);
+    apply_row_selection(row_el, active, look)
+}
+
+fn display_list_row(
+    item: &DisplayRow,
+    idx: usize,
+    active: bool,
+    active_theme: bool,
+    look: &KylverLook,
+    target: ListRowTarget,
+) -> El {
+    let kit = &look.kit;
+    let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
+    let pinnable = !matches!(item.kind, MenuKind::Window | MenuKind::RecentFile);
+
+    let mut row_el = display_list_row_visual(item, idx, active, active_theme, look);
 
     row_el = row_el
         .cursor(Cursor::Pointer)
@@ -1615,15 +2159,8 @@ fn display_list_row(
     row_el
 }
 
-fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
     let kit = &look.kit;
-    let is_omacast = state.config.layout == LauncherLayout::Omacast;
-    let action_size = if is_omacast { 28.0 } else { 30.0 };
-    let footer_h = if is_omacast {
-        OMACAST_FOOTER_HEIGHT
-    } else {
-        FOOTER_HEIGHT
-    };
 
     let brand_badge = row()
         .w(28.0)
@@ -1652,7 +2189,7 @@ fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
         .clone()
         .unwrap_or_else(|| "↑↓ Navigate · ↵ Open · Alt+1–9 Pins · Esc Close".to_owned());
 
-    let left_block = row()
+    row()
         .gap(10.0)
         .items_center()
         .shrink()
@@ -1680,7 +2217,20 @@ fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
                         .color(kit.c.text_weak)
                         .truncate(),
                 ),
-        );
+        )
+}
+
+fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let is_omacast = state.config.layout == LauncherLayout::Omacast;
+    let action_size = if is_omacast { 28.0 } else { 30.0 };
+    let footer_h = if is_omacast {
+        OMACAST_FOOTER_HEIGHT
+    } else {
+        FOOTER_HEIGHT
+    };
+
+    let left_block = footer_left_block(state, look);
 
     let reload_btn = row()
         .key("startmenu-reload-theme-btn")

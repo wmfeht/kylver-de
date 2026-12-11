@@ -87,6 +87,29 @@ impl LauncherSnapshot {
         windows: &[WindowSummary],
         icon_cache: Option<&XdgIconCache>,
     ) -> Self {
+        Self::load_from_with_themes(
+            app_dirs,
+            pins_path,
+            recent_xbel_path,
+            max_recent,
+            windows,
+            icon_cache,
+            bundled_preset_names(),
+        )
+    }
+
+    /// Scans apps, pins, and recent files from explicit paths while populating
+    /// `Appearance › Themes` with `theme_names`.
+    #[must_use]
+    pub fn load_from_with_themes<S: AsRef<str>>(
+        app_dirs: &[PathBuf],
+        pins_path: Option<&Path>,
+        recent_xbel_path: Option<&Path>,
+        max_recent: usize,
+        windows: &[WindowSummary],
+        icon_cache: Option<&XdgIconCache>,
+        theme_names: &[S],
+    ) -> Self {
         let apps = load_desktop_apps_from(app_dirs, icon_cache);
         let open_windows: Vec<OpenWindowEntry> =
             windows.iter().map(OpenWindowEntry::from).collect();
@@ -95,7 +118,7 @@ impl LauncherSnapshot {
             .unwrap_or_default();
         let mut pins = pins_path.map(PinStore::load_or_default).unwrap_or_default();
         pins.seed_defaults_from_apps(&apps);
-        let menu_tree = build_kylver_menu_tree(&apps, bundled_preset_names());
+        let menu_tree = build_kylver_menu_tree(&apps, theme_names);
         Self {
             apps,
             open_windows,

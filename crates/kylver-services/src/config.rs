@@ -1,6 +1,7 @@
 //! Kylver shell configuration (`~/.config/kylver/shell.toml`) with atomic persistence and safe
 //! defaults.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::ServiceError;
+use crate::idle::{DEFAULT_LOCK_SECS, DEFAULT_SCREENSAVER_SECS};
+use crate::notifications::NotificationsConfig;
 
 /// Default maximum number of recent files displayed in the launcher.
 pub const DEFAULT_MAX_RECENT: usize = 8;
@@ -18,6 +21,52 @@ pub const MAX_RECENT_LIMIT: usize = 50;
 pub const MIN_BAR_HEIGHT_SCALE: f32 = 0.5;
 /// Maximum allowed bar height scale multiplier.
 pub const MAX_BAR_HEIGHT_SCALE: f32 = 2.0;
+/// Default horizontal floating bar margin in logical pixels.
+pub const DEFAULT_FLOATING_MARGIN_X: f32 = 10.0;
+/// Default vertical floating bar margin in logical pixels.
+pub const DEFAULT_FLOATING_MARGIN_Y: f32 = 8.0;
+/// Maximum allowed floating bar margin in logical pixels.
+pub const MAX_FLOATING_MARGIN: f32 = 64.0;
+/// Default custom launcher top inset in logical pixels.
+pub const DEFAULT_LAUNCHER_TOP_INSET_PX: f32 = 36.0;
+/// Maximum allowed custom launcher top inset in logical pixels.
+pub const MAX_LAUNCHER_TOP_INSET_PX: f32 = 240.0;
+/// Default launcher backdrop dim percentage (`0..=100`).
+pub const DEFAULT_LAUNCHER_BACKDROP_DIM: u8 = 36;
+/// Maximum launcher backdrop dim percentage (`0..=100`).
+pub const MAX_LAUNCHER_BACKDROP_DIM: u8 = 100;
+/// Default expanded overlay scrollbar width on hover in logical pixels.
+pub const DEFAULT_SCROLLBAR_HOVER_WIDTH: u32 = 8;
+/// Minimum allowed expanded overlay scrollbar width in logical pixels.
+pub const MIN_SCROLLBAR_HOVER_WIDTH: u32 = 6;
+/// Maximum allowed expanded overlay scrollbar width in logical pixels.
+pub const MAX_SCROLLBAR_HOVER_WIDTH: u32 = 24;
+/// Maximum configurable idle timeout in seconds (24 hours).
+pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
+
+/// `[general]` section of `~/.config/kylver/shell.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    /// Optional user-preferred text editor command (e.g. `"zed"`, `"nvim"`, `"code --wait"`).
+    /// Blank strings normalize to `None` so editor resolution falls back to `$VISUAL`, `$EDITOR`,
+    /// common GUI editors on `$PATH`, and finally `xdg-open`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
+}
+
+impl GeneralConfig {
+    /// Returns a normalized copy with leading/trailing whitespace trimmed and blank editor
+    /// strings collapsed to `None`.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.editor = self
+            .editor
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self
+    }
+}
 
 /// Screen edge where the shell bar is anchored (`bar.position`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -65,6 +114,210 @@ pub enum BarBackgroundMode {
     Transparent,
 }
 
+/// Named 5-zone bar layout slot (`[bar.layout]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BarZone {
+    /// Leading edge zone (`left`).
+    Left,
+    /// Center-adjacent leading zone (`center_begin`).
+    #[serde(alias = "center_begin")]
+    CenterBegin,
+    /// Primary center zone (`center`).
+    Center,
+    /// Center-adjacent trailing zone (`center_end`).
+    #[serde(alias = "center_end")]
+    CenterEnd,
+    /// Trailing edge zone (`right`).
+    Right,
+}
+
+impl BarZone {
+    /// All five bar layout zones in canonical display order.
+    pub const ALL: [Self; 5] = [
+        Self::Left,
+        Self::CenterBegin,
+        Self::Center,
+        Self::CenterEnd,
+        Self::Right,
+    ];
+
+    /// Stable TOML/config key for this zone (`"left"`, `"center_begin"`, `"center"`,
+    /// `"center_end"`, `"right"`).
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::CenterBegin => "center_begin",
+            Self::Center => "center",
+            Self::CenterEnd => "center_end",
+            Self::Right => "right",
+        }
+    }
+
+    /// Human-readable display label for this zone.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::CenterBegin => "Center Begin",
+            Self::Center => "Center",
+            Self::CenterEnd => "Center End",
+            Self::Right => "Right",
+        }
+    }
+
+    /// Parses a zone key in snake_case or kebab-case (case-insensitive).
+    #[must_use]
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "center_begin" | "center-begin" => Some(Self::CenterBegin),
+            "center" => Some(Self::Center),
+            "center_end" | "center-end" => Some(Self::CenterEnd),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit 5-zone widget ordering for `[bar.layout]`.
+///
+/// When [`BarConfig::layout`] is `None`, bar extensions fall back to their manifest-declared
+/// default sections and priorities.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarLayoutConfig {
+    /// Widget extension IDs placed in the left zone.
+    pub left: Vec<String>,
+    /// Widget extension IDs placed immediately before the center zone.
+    #[serde(alias = "center-begin")]
+    pub center_begin: Vec<String>,
+    /// Widget extension IDs placed in the center zone.
+    pub center: Vec<String>,
+    /// Widget extension IDs placed immediately after the center zone.
+    #[serde(alias = "center-end")]
+    pub center_end: Vec<String>,
+    /// Widget extension IDs placed in the right zone.
+    pub right: Vec<String>,
+}
+
+impl BarLayoutConfig {
+    /// Returns the ordered slice of widget IDs assigned to `zone`.
+    #[must_use]
+    pub fn zone(&self, zone: BarZone) -> &[String] {
+        match zone {
+            BarZone::Left => &self.left,
+            BarZone::CenterBegin => &self.center_begin,
+            BarZone::Center => &self.center,
+            BarZone::CenterEnd => &self.center_end,
+            BarZone::Right => &self.right,
+        }
+    }
+
+    /// Returns a mutable reference to the ordered widget ID list for `zone`.
+    pub fn zone_mut(&mut self, zone: BarZone) -> &mut Vec<String> {
+        match zone {
+            BarZone::Left => &mut self.left,
+            BarZone::CenterBegin => &mut self.center_begin,
+            BarZone::Center => &mut self.center,
+            BarZone::CenterEnd => &mut self.center_end,
+            BarZone::Right => &mut self.right,
+        }
+    }
+
+    /// Returns the [`BarZone`] currently containing `widget_id`, if any.
+    #[must_use]
+    pub fn contains(&self, widget_id: &str) -> Option<BarZone> {
+        let needle = widget_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        BarZone::ALL
+            .into_iter()
+            .find(|&zone| self.zone(zone).iter().any(|id| id == needle))
+    }
+
+    /// Appends `widget_id` to `zone` if it is non-empty and not already present in any zone.
+    ///
+    /// Returns `true` when the widget was added, or `false` if blank or already placed.
+    pub fn add_to_zone(&mut self, zone: BarZone, widget_id: impl Into<String>) -> bool {
+        let id = widget_id.into().trim().to_owned();
+        if id.is_empty() || self.contains(&id).is_some() {
+            return false;
+        }
+        self.zone_mut(zone).push(id);
+        true
+    }
+
+    /// Removes `widget_id` from `zone`, returning `true` if an entry was removed.
+    pub fn remove_from_zone(&mut self, zone: BarZone, widget_id: &str) -> bool {
+        let needle = widget_id.trim();
+        let list = self.zone_mut(zone);
+        let before = list.len();
+        list.retain(|id| id != needle);
+        list.len() != before
+    }
+
+    /// Shifts `widget_id` inside `zone` by `delta` positions (negative moves earlier, positive
+    /// moves later), clamping to the zone's bounds. Returns `true` if its position changed.
+    pub fn move_in_zone(&mut self, zone: BarZone, widget_id: &str, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let needle = widget_id.trim();
+        let list = self.zone_mut(zone);
+        let Some(idx) = list.iter().position(|id| id == needle) else {
+            return false;
+        };
+        let max_idx = list.len().saturating_sub(1);
+        let target = idx.saturating_add_signed(delta).min(max_idx);
+        if target == idx {
+            return false;
+        }
+        let item = list.remove(idx);
+        list.insert(target, item);
+        true
+    }
+
+    /// Moves an existing `widget_id` from its current zone to the end of `target`.
+    ///
+    /// Returns `true` if `widget_id` was present in a different zone and moved, or `false` if it
+    /// is absent or already in `target`.
+    pub fn move_to_zone(&mut self, widget_id: &str, target: BarZone) -> bool {
+        let needle = widget_id.trim();
+        let Some(current) = self.contains(needle) else {
+            return false;
+        };
+        if current == target {
+            return false;
+        }
+        let id = needle.to_owned();
+        self.remove_from_zone(current, &id);
+        self.zone_mut(target).push(id);
+        true
+    }
+
+    /// Returns a normalized copy with whitespace trimmed, empty IDs dropped, and duplicate widget
+    /// IDs deduplicated across all five zones in [`BarZone::ALL`] order.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        let mut seen = HashSet::new();
+        for zone in BarZone::ALL {
+            let list = self.zone_mut(zone);
+            let mut cleaned = Vec::with_capacity(list.len());
+            for raw in list.drain(..) {
+                let id = raw.trim().to_owned();
+                if !id.is_empty() && seen.insert(id.clone()) {
+                    cleaned.push(id);
+                }
+            }
+            *list = cleaned;
+        }
+        self
+    }
+}
+
 /// Launcher presentation layout (`launcher.layout`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -77,6 +330,17 @@ pub enum LauncherLayout {
     Omacast,
 }
 
+/// Presentation style for pinned items inside the launcher (`launcher.pinned_layout`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PinnedLayout {
+    /// Compact grid of pinned tiles.
+    #[default]
+    Tiles,
+    /// Single-column vertical list rows.
+    List,
+}
+
 /// `[bar]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,12 +351,24 @@ pub struct BarConfig {
     pub background: BarBackgroundMode,
     /// Whether the bar floats inset from the screen edges instead of spanning edge-to-edge.
     pub floating: bool,
+    /// Horizontal outer inset when `floating == true` (`0.0..=64.0`, default `10.0`).
+    pub floating_margin_x: f32,
+    /// Vertical outer inset when `floating == true` (`0.0..=64.0`, default `8.0`).
+    pub floating_margin_y: f32,
     /// Whether to display the center clock widget.
     pub show_clock: bool,
     /// Whether to display the focused window title in the bar.
     pub show_window_title: bool,
     /// Scale multiplier applied to the semantic token `space.bar_height` (`0.5..=2.0`).
     pub bar_height_scale: f32,
+    /// Whether pointer clicks pass through the bar region while a fullscreen window is active.
+    pub fullscreen_passthrough: bool,
+    /// Whether bar layout adapts automatically around display cutouts/notches.
+    pub display_cutouts_enabled: bool,
+    /// Optional explicit 5-zone bar widget layout; when `None`, bar extensions use manifest
+    /// default sections and priorities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<BarLayoutConfig>,
 }
 
 impl Default for BarConfig {
@@ -101,56 +377,329 @@ impl Default for BarConfig {
             position: BarPosition::Top,
             background: BarBackgroundMode::Opaque,
             floating: false,
+            floating_margin_x: DEFAULT_FLOATING_MARGIN_X,
+            floating_margin_y: DEFAULT_FLOATING_MARGIN_Y,
             show_clock: true,
             show_window_title: true,
             bar_height_scale: 1.0,
+            fullscreen_passthrough: true,
+            display_cutouts_enabled: true,
+            layout: None,
         }
     }
 }
 
 impl BarConfig {
-    /// Returns a normalized copy with `bar_height_scale` clamped into safe finite bounds.
+    /// Returns a normalized copy with numeric values clamped into safe finite bounds and optional
+    /// layout widget IDs deduplicated.
     #[must_use]
     pub fn normalized(mut self) -> Self {
-        if !self.bar_height_scale.is_finite() {
-            self.bar_height_scale = 1.0;
-        } else {
-            self.bar_height_scale = self
-                .bar_height_scale
-                .clamp(MIN_BAR_HEIGHT_SCALE, MAX_BAR_HEIGHT_SCALE);
-        }
+        self.bar_height_scale = clamp_finite(
+            self.bar_height_scale,
+            1.0,
+            MIN_BAR_HEIGHT_SCALE,
+            MAX_BAR_HEIGHT_SCALE,
+        );
+        self.floating_margin_x = clamp_finite(
+            self.floating_margin_x,
+            DEFAULT_FLOATING_MARGIN_X,
+            0.0,
+            MAX_FLOATING_MARGIN,
+        );
+        self.floating_margin_y = clamp_finite(
+            self.floating_margin_y,
+            DEFAULT_FLOATING_MARGIN_Y,
+            0.0,
+            MAX_FLOATING_MARGIN,
+        );
+        self.layout = self.layout.map(BarLayoutConfig::normalized);
         self
     }
 }
 
 /// `[launcher]` section of `~/.config/kylver/shell.toml`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
     /// Visual layout mode for the launcher surface.
     pub layout: LauncherLayout,
+    /// Presentation style for pinned items (`tiles` or `list`).
+    pub pinned_layout: PinnedLayout,
     /// Maximum number of recent files included in the launcher.
     pub max_recent: usize,
     /// Whether open compositor windows are surfaced in launcher search and views.
     pub show_open_windows: bool,
+    /// Whether the launcher automatically computes its top inset from the active bar height.
+    pub top_inset_auto: bool,
+    /// Custom top inset in logical pixels when `top_inset_auto == false` (`0.0..=240.0`).
+    pub top_inset_px: f32,
+    /// Backdrop dimming percentage behind the launcher overlay (`0..=100`, default `36`).
+    pub backdrop_dim: u8,
 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             layout: LauncherLayout::StartMenu,
+            pinned_layout: PinnedLayout::Tiles,
             max_recent: DEFAULT_MAX_RECENT,
             show_open_windows: true,
+            top_inset_auto: true,
+            top_inset_px: DEFAULT_LAUNCHER_TOP_INSET_PX,
+            backdrop_dim: DEFAULT_LAUNCHER_BACKDROP_DIM,
         }
     }
 }
 
 impl LauncherConfig {
-    /// Returns a normalized copy with `max_recent` clamped to [`MAX_RECENT_LIMIT`].
+    /// Returns a normalized copy with numeric bounds clamped safely.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.max_recent = self.max_recent.min(MAX_RECENT_LIMIT);
+        self.top_inset_px = clamp_finite(
+            self.top_inset_px,
+            DEFAULT_LAUNCHER_TOP_INSET_PX,
+            0.0,
+            MAX_LAUNCHER_TOP_INSET_PX,
+        );
+        self.backdrop_dim = self.backdrop_dim.min(MAX_LAUNCHER_BACKDROP_DIM);
         self
+    }
+}
+
+/// `[scrollbars]` section of `~/.config/kylver/shell.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrollbarsConfig {
+    /// Whether overlay scrollbars expand smoothly on pointer hover.
+    pub expand_on_hover: bool,
+    /// Expanded scrollbar width in logical pixels (`6..=24`, default `8`).
+    pub hover_width: u32,
+}
+
+impl Default for ScrollbarsConfig {
+    fn default() -> Self {
+        Self {
+            expand_on_hover: true,
+            hover_width: DEFAULT_SCROLLBAR_HOVER_WIDTH,
+        }
+    }
+}
+
+impl ScrollbarsConfig {
+    /// Returns a normalized copy with `hover_width` clamped into `6..=24`.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.hover_width = self
+            .hover_width
+            .clamp(MIN_SCROLLBAR_HOVER_WIDTH, MAX_SCROLLBAR_HOVER_WIDTH);
+        self
+    }
+}
+
+/// `[idle]` section of `~/.config/kylver/shell.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdleConfig {
+    /// Screensaver/dim timeout in seconds (`0` disables, clamped `0..=86400`).
+    pub screensaver_secs: u64,
+    /// Screen lock timeout in seconds (`0` disables, clamped `0..=86400`).
+    pub lock_secs: u64,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            screensaver_secs: DEFAULT_SCREENSAVER_SECS,
+            lock_secs: DEFAULT_LOCK_SECS,
+        }
+    }
+}
+
+impl IdleConfig {
+    /// Returns a normalized copy with timeouts clamped to `0..=86400` seconds.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.screensaver_secs = self.screensaver_secs.min(MAX_IDLE_TIMEOUT_SECS);
+        self.lock_secs = self.lock_secs.min(MAX_IDLE_TIMEOUT_SECS);
+        self
+    }
+}
+
+/// `[extensions]` section of `~/.config/kylver/shell.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionsConfig {
+    /// Extension IDs explicitly disabled by the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
+    /// Per-extension TOML setting overrides (`[extensions.settings."<ext-id>"]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, toml::Table>,
+}
+
+impl ExtensionsConfig {
+    /// Returns `true` if `id` is listed in [`Self::disabled`].
+    #[must_use]
+    pub fn is_disabled(&self, id: &str) -> bool {
+        let needle = id.trim();
+        !needle.is_empty() && self.disabled.iter().any(|entry| entry == needle)
+    }
+
+    /// Enables or disables `id`, maintaining a trimmed, deduplicated [`Self::disabled`] list.
+    pub fn set_disabled(&mut self, id: &str, disabled: bool) {
+        let needle = id.trim();
+        if needle.is_empty() {
+            return;
+        }
+        if disabled {
+            if !self.disabled.iter().any(|entry| entry == needle) {
+                self.disabled.push(needle.to_owned());
+            }
+        } else {
+            self.disabled.retain(|entry| entry != needle);
+        }
+    }
+
+    /// Returns the persisted TOML settings table for extension `id`, if any.
+    #[must_use]
+    pub fn extension_settings(&self, id: &str) -> Option<&toml::Table> {
+        let needle = id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.settings.get(needle)
+    }
+
+    /// Returns the persisted settings for extension `id` converted into a JSON object
+    /// (empty `{}` when no overrides are stored).
+    #[must_use]
+    pub fn extension_settings_json(&self, id: &str) -> serde_json::Value {
+        let Some(table) = self.extension_settings(id) else {
+            return serde_json::Value::Object(serde_json::Map::new());
+        };
+        toml_table_to_json(table)
+    }
+
+    /// Updates a single setting `key` for extension `id` from a JSON value.
+    ///
+    /// Passing [`serde_json::Value::Null`] removes `key` (cleaning up empty extension tables)
+    /// because TOML cannot represent `null`. Non-finite numbers or empty `id`/`key` are ignored
+    /// and return `false`.
+    pub fn set_extension_setting(&mut self, id: &str, key: &str, val: serde_json::Value) -> bool {
+        let ext_id = id.trim();
+        let setting_key = key.trim();
+        if ext_id.is_empty() || setting_key.is_empty() {
+            return false;
+        }
+        if val.is_null() {
+            let removed = if let Some(table) = self.settings.get_mut(ext_id) {
+                let existed = table.remove(setting_key).is_some();
+                if table.is_empty() {
+                    self.settings.remove(ext_id);
+                }
+                existed
+            } else {
+                false
+            };
+            return removed;
+        }
+        let Some(toml_val) = json_to_toml_value(val) else {
+            return false;
+        };
+        self.settings
+            .entry(ext_id.to_owned())
+            .or_default()
+            .insert(setting_key.to_owned(), toml_val);
+        true
+    }
+
+    /// Returns a normalized copy with `disabled` trimmed & deduplicated and empty extension
+    /// setting tables pruned.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        let mut seen = HashSet::new();
+        let mut cleaned = Vec::with_capacity(self.disabled.len());
+        for raw in self.disabled.drain(..) {
+            let id = raw.trim().to_owned();
+            if !id.is_empty() && seen.insert(id.clone()) {
+                cleaned.push(id);
+            }
+        }
+        self.disabled = cleaned;
+
+        let mut cleaned_settings = BTreeMap::new();
+        for (raw_id, table) in self.settings {
+            let id = raw_id.trim().to_owned();
+            if !id.is_empty() && !table.is_empty() {
+                cleaned_settings.insert(id, table);
+            }
+        }
+        self.settings = cleaned_settings;
+        self
+    }
+}
+
+fn json_to_toml_value(val: serde_json::Value) -> Option<toml::Value> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(toml::Value::Boolean(b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(toml::Value::Integer(i))
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u)
+                    .ok()
+                    .map(toml::Value::Integer)
+                    .or(Some(toml::Value::Float(u as f64)))
+            } else {
+                n.as_f64().filter(|f| f.is_finite()).map(toml::Value::Float)
+            }
+        }
+        serde_json::Value::String(s) => Some(toml::Value::String(s)),
+        serde_json::Value::Array(items) => Some(toml::Value::Array(
+            items.into_iter().filter_map(json_to_toml_value).collect(),
+        )),
+        serde_json::Value::Object(map) => {
+            let mut tbl = toml::Table::new();
+            for (k, v) in map {
+                if let Some(tv) = json_to_toml_value(v) {
+                    tbl.insert(k, tv);
+                }
+            }
+            Some(toml::Value::Table(tbl))
+        }
+    }
+}
+
+fn toml_table_to_json(table: &toml::Table) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(table.len());
+    for (k, v) in table {
+        map.insert(k.clone(), toml_to_json_value(v));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn toml_to_json_value(val: &toml::Value) -> serde_json::Value {
+    match val {
+        toml::Value::Boolean(b) => serde_json::Value::Bool(*b),
+        toml::Value::Integer(i) => serde_json::Value::Number((*i).into()),
+        toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        toml::Value::String(s) => serde_json::Value::String(s.clone()),
+        toml::Value::Datetime(dt) => serde_json::Value::String(dt.to_string()),
+        toml::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(toml_to_json_value).collect())
+        }
+        toml::Value::Table(table) => toml_table_to_json(table),
+    }
+}
+
+fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
     }
 }
 
@@ -158,10 +707,20 @@ impl LauncherConfig {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
+    /// General shell preferences (such as preferred text editor).
+    pub general: GeneralConfig,
     /// Status bar behavior and visual configuration.
     pub bar: BarConfig,
     /// Launcher layout and provider settings.
     pub launcher: LauncherConfig,
+    /// Overlay scrollbar behavior and hover width.
+    pub scrollbars: ScrollbarsConfig,
+    /// Native desktop notification daemon and toast configuration.
+    pub notifications: NotificationsConfig,
+    /// Screensaver and lock timeout configuration.
+    pub idle: IdleConfig,
+    /// Luau shell extension enablement and per-extension setting overrides.
+    pub extensions: ExtensionsConfig,
 }
 
 impl ShellConfig {
@@ -233,16 +792,21 @@ impl ShellConfig {
     /// # Errors
     /// Returns [`ServiceError`] if serialization, temp-file creation, sync, or rename fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ServiceError> {
-        let toml_text = self.to_toml_string_pretty()?;
+        let toml_text = self.clone().normalized().to_toml_string_pretty()?;
         write_file_atomic(path, toml_text.as_bytes())
     }
 
-    /// Returns a normalized copy with all numeric bounds clamped cleanly.
+    /// Returns a normalized copy with all numeric bounds clamped and collections cleaned.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
+            general: self.general.normalized(),
             bar: self.bar.normalized(),
             launcher: self.launcher.normalized(),
+            scrollbars: self.scrollbars.normalized(),
+            notifications: self.notifications.clamped(),
+            idle: self.idle.normalized(),
+            extensions: self.extensions.normalized(),
         }
     }
 }
@@ -360,69 +924,239 @@ fn write_file_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    use crate::notifications::{
+        MAX_NOTIFICATION_HISTORY_LIMIT, MAX_NOTIFICATION_MAX_VISIBLE, MAX_NOTIFICATION_TIMEOUT_MS,
+        MAX_NOTIFICATION_WIDTH, NotificationAnchor,
+    };
+
     use super::*;
 
     #[test]
     fn parses_defaults_and_partial_toml_overrides() {
         let defaults = ShellConfig::from_toml_str("").expect("empty toml parses");
         assert_eq!(defaults, ShellConfig::default());
+        assert_eq!(defaults.general.editor, None);
         assert_eq!(defaults.bar.position, BarPosition::Top);
         assert!(defaults.bar.position.is_horizontal());
         assert!(!defaults.bar.position.is_vertical());
         assert_eq!(defaults.bar.background, BarBackgroundMode::Opaque);
         assert!(!defaults.bar.floating);
+        assert_eq!(defaults.bar.floating_margin_x, DEFAULT_FLOATING_MARGIN_X);
+        assert_eq!(defaults.bar.floating_margin_y, DEFAULT_FLOATING_MARGIN_Y);
         assert!(defaults.bar.show_clock);
         assert!(defaults.bar.show_window_title);
         assert_eq!(defaults.bar.bar_height_scale, 1.0);
+        assert!(defaults.bar.fullscreen_passthrough);
+        assert!(defaults.bar.display_cutouts_enabled);
+        assert!(defaults.bar.layout.is_none());
         assert_eq!(defaults.launcher.layout, LauncherLayout::StartMenu);
+        assert_eq!(defaults.launcher.pinned_layout, PinnedLayout::Tiles);
         assert_eq!(defaults.launcher.max_recent, DEFAULT_MAX_RECENT);
         assert!(defaults.launcher.show_open_windows);
+        assert!(defaults.launcher.top_inset_auto);
+        assert_eq!(
+            defaults.launcher.top_inset_px,
+            DEFAULT_LAUNCHER_TOP_INSET_PX
+        );
+        assert_eq!(
+            defaults.launcher.backdrop_dim,
+            DEFAULT_LAUNCHER_BACKDROP_DIM
+        );
+        assert!(defaults.scrollbars.expand_on_hover);
+        assert_eq!(
+            defaults.scrollbars.hover_width,
+            DEFAULT_SCROLLBAR_HOVER_WIDTH
+        );
+        assert_eq!(defaults.notifications, NotificationsConfig::default());
+        assert_eq!(defaults.idle.screensaver_secs, DEFAULT_SCREENSAVER_SECS);
+        assert_eq!(defaults.idle.lock_secs, DEFAULT_LOCK_SECS);
+        assert!(defaults.extensions.disabled.is_empty());
+        assert!(defaults.extensions.settings.is_empty());
 
         let custom = ShellConfig::from_toml_str(
             r#"
+[general]
+editor = "  zed --wait  "
+
 [bar]
 position = "left"
 background = "glassy"
 floating = true
+floating_margin_x = 16.0
+floating_margin_y = 12.0
 show_clock = false
 bar_height_scale = 1.25
+fullscreen_passthrough = false
+display_cutouts_enabled = false
+
+[bar.layout]
+left = ["kylver.workspaces"]
+center_begin = ["kylver.perf"]
+center = ["kylver.clock"]
+center_end = ["kylver.capture"]
+right = ["kylver.audio", "kylver.power"]
 
 [launcher]
 layout = "omacast"
+pinned_layout = "list"
 max_recent = 12
 show_open_windows = false
+top_inset_auto = false
+top_inset_px = 48.0
+backdrop_dim = 55
+
+[scrollbars]
+expand_on_hover = false
+hover_width = 14
+
+[notifications]
+anchor = "bottom-left"
+max_visible = 6
+width = 380
+default_timeout_ms = 6000
+group_by_app = false
+sound_enabled = true
+muted_apps = ["Slack", "Discord"]
+
+[idle]
+screensaver_secs = 240
+lock_secs = 600
+
+[extensions]
+disabled = ["kylver.perf", " kylver.perf ", ""]
+
+[extensions.settings."kylver.clock"]
+format_24h = true
+show_seconds = false
 "#,
         )
         .expect("custom toml parses");
 
+        assert_eq!(custom.general.editor.as_deref(), Some("zed --wait"));
         assert_eq!(custom.bar.position, BarPosition::Left);
         assert!(custom.bar.position.is_vertical());
         assert_eq!(custom.bar.background, BarBackgroundMode::Glassy);
         assert!(custom.bar.floating);
+        assert_eq!(custom.bar.floating_margin_x, 16.0);
+        assert_eq!(custom.bar.floating_margin_y, 12.0);
         assert!(!custom.bar.show_clock);
         assert!(custom.bar.show_window_title);
         assert_eq!(custom.bar.bar_height_scale, 1.25);
+        assert!(!custom.bar.fullscreen_passthrough);
+        assert!(!custom.bar.display_cutouts_enabled);
+        let layout = custom.bar.layout.as_ref().expect("bar layout parsed");
+        assert_eq!(layout.contains("kylver.clock"), Some(BarZone::Center));
+        assert_eq!(layout.contains("kylver.power"), Some(BarZone::Right));
         assert_eq!(custom.launcher.layout, LauncherLayout::Omacast);
+        assert_eq!(custom.launcher.pinned_layout, PinnedLayout::List);
         assert_eq!(custom.launcher.max_recent, 12);
         assert!(!custom.launcher.show_open_windows);
+        assert!(!custom.launcher.top_inset_auto);
+        assert_eq!(custom.launcher.top_inset_px, 48.0);
+        assert_eq!(custom.launcher.backdrop_dim, 55);
+        assert!(!custom.scrollbars.expand_on_hover);
+        assert_eq!(custom.scrollbars.hover_width, 14);
+        assert_eq!(custom.notifications.anchor, NotificationAnchor::BottomLeft);
+        assert_eq!(custom.notifications.max_visible, 6);
+        assert_eq!(custom.notifications.width, 380);
+        assert_eq!(custom.notifications.default_timeout_ms, 6000);
+        assert!(!custom.notifications.group_by_app);
+        assert!(custom.notifications.sound_enabled);
+        assert_eq!(custom.notifications.muted_apps, vec!["Slack", "Discord"]);
+        assert_eq!(custom.idle.screensaver_secs, 240);
+        assert_eq!(custom.idle.lock_secs, 600);
+        assert_eq!(custom.extensions.disabled, vec!["kylver.perf"]);
+        assert!(custom.extensions.is_disabled("kylver.perf"));
+        assert_eq!(
+            custom.extensions.extension_settings_json("kylver.clock"),
+            serde_json::json!({ "format_24h": true, "show_seconds": false })
+        );
     }
 
     #[test]
     fn clamps_numeric_bounds_and_round_trips_atomically() {
         let clamped = ShellConfig::from_toml_str(
             r#"
+[general]
+editor = "   "
+
 [bar]
 bar_height_scale = 9.0
+floating_margin_x = 120.0
+floating_margin_y = -4.0
 background = "transparent"
 
 [launcher]
 max_recent = 999
+top_inset_px = 500.0
+backdrop_dim = 200
+
+[scrollbars]
+hover_width = 99
+
+[notifications]
+width = 999
+maxVisible = 50
+defaultTimeoutMs = 999999
+historyLimit = 9999
+
+[idle]
+screensaver_secs = 999999
+lock_secs = 999999
 "#,
         )
         .expect("clamped parse");
+
+        assert_eq!(clamped.general.editor, None);
         assert_eq!(clamped.bar.bar_height_scale, MAX_BAR_HEIGHT_SCALE);
+        assert_eq!(clamped.bar.floating_margin_x, MAX_FLOATING_MARGIN);
+        assert_eq!(clamped.bar.floating_margin_y, 0.0);
         assert_eq!(clamped.bar.background, BarBackgroundMode::Transparent);
         assert_eq!(clamped.launcher.max_recent, MAX_RECENT_LIMIT);
+        assert_eq!(clamped.launcher.top_inset_px, MAX_LAUNCHER_TOP_INSET_PX);
+        assert_eq!(clamped.launcher.backdrop_dim, MAX_LAUNCHER_BACKDROP_DIM);
+        assert_eq!(clamped.scrollbars.hover_width, MAX_SCROLLBAR_HOVER_WIDTH);
+        assert_eq!(clamped.notifications.width, MAX_NOTIFICATION_WIDTH);
+        assert_eq!(
+            clamped.notifications.max_visible,
+            MAX_NOTIFICATION_MAX_VISIBLE
+        );
+        assert_eq!(
+            clamped.notifications.default_timeout_ms,
+            MAX_NOTIFICATION_TIMEOUT_MS
+        );
+        assert_eq!(
+            clamped.notifications.history_limit,
+            MAX_NOTIFICATION_HISTORY_LIMIT
+        );
+        assert_eq!(clamped.idle.screensaver_secs, MAX_IDLE_TIMEOUT_SECS);
+        assert_eq!(clamped.idle.lock_secs, MAX_IDLE_TIMEOUT_SECS);
+
+        let mut full = clamped;
+        full.bar.layout = Some(BarLayoutConfig {
+            left: vec!["kylver.workspaces".to_owned()],
+            center_begin: Vec::new(),
+            center: vec!["kylver.clock".to_owned()],
+            center_end: Vec::new(),
+            right: vec!["kylver.audio".to_owned(), "kylver.power".to_owned()],
+        });
+        full.extensions.set_disabled("kylver.tray", true);
+        assert!(full.extensions.set_extension_setting(
+            "kylver.clock",
+            "format",
+            serde_json::json!("%H:%M"),
+        ));
+        // Null strips the key instead of failing TOML serialization.
+        assert!(full.extensions.set_extension_setting(
+            "kylver.clock",
+            "nested",
+            serde_json::json!({ "keep": 1, "drop": null }),
+        ));
+        assert!(!full.extensions.set_extension_setting(
+            "kylver.clock",
+            "missing",
+            serde_json::Value::Null,
+        ));
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("kylver/shell.toml");
@@ -431,8 +1165,121 @@ max_recent = 999
             ShellConfig::default()
         );
 
-        clamped.save_atomic(&path).expect("save atomic");
+        full.save_atomic(&path).expect("save atomic");
         let reloaded = ShellConfig::load_from_path(&path).expect("reload saved");
-        assert_eq!(reloaded, clamped);
+        assert_eq!(reloaded, full);
+        assert_eq!(
+            reloaded.extensions.extension_settings_json("kylver.clock"),
+            serde_json::json!({ "format": "%H:%M", "nested": { "keep": 1 } })
+        );
+    }
+
+    #[test]
+    fn bar_layout_config_zone_helpers_prevent_duplicates_and_reorder_cleanly() {
+        assert_eq!(BarZone::ALL.len(), 5);
+        for zone in BarZone::ALL {
+            assert_eq!(BarZone::from_key(zone.key()), Some(zone));
+            assert!(!zone.label().is_empty());
+        }
+
+        let mut layout = BarLayoutConfig::default();
+        assert!(layout.add_to_zone(BarZone::Left, "kylver.workspaces"));
+        assert!(layout.add_to_zone(BarZone::Left, "kylver.perf"));
+        // Duplicate prevention across zones.
+        assert!(!layout.add_to_zone(BarZone::Right, "kylver.workspaces"));
+        assert!(!layout.add_to_zone(BarZone::Left, "   "));
+
+        assert_eq!(
+            layout.zone(BarZone::Left),
+            &["kylver.workspaces", "kylver.perf"]
+        );
+        assert!(layout.move_in_zone(BarZone::Left, "kylver.perf", -1));
+        assert_eq!(
+            layout.zone(BarZone::Left),
+            &["kylver.perf", "kylver.workspaces"]
+        );
+        // Out-of-bounds move is a no-op returning false.
+        assert!(!layout.move_in_zone(BarZone::Left, "kylver.perf", -1));
+
+        assert!(layout.move_to_zone("kylver.perf", BarZone::CenterBegin));
+        assert_eq!(layout.contains("kylver.perf"), Some(BarZone::CenterBegin));
+        assert!(!layout.move_to_zone("kylver.perf", BarZone::CenterBegin));
+        assert!(!layout.move_to_zone("kylver.missing", BarZone::Right));
+
+        assert!(layout.remove_from_zone(BarZone::CenterBegin, "kylver.perf"));
+        assert_eq!(layout.contains("kylver.perf"), None);
+    }
+
+    #[test]
+    fn extensions_config_helpers_toggle_and_clear_settings() {
+        let mut ext = ExtensionsConfig::default();
+        ext.set_disabled("kylver.perf", true);
+        ext.set_disabled("kylver.perf", true);
+        assert_eq!(ext.disabled, vec!["kylver.perf"]);
+        assert!(ext.is_disabled("kylver.perf"));
+
+        ext.set_disabled("kylver.perf", false);
+        assert!(!ext.is_disabled("kylver.perf"));
+        assert!(ext.disabled.is_empty());
+
+        assert!(ext.set_extension_setting("kylver.audio", "step", serde_json::json!(5),));
+        assert_eq!(
+            ext.extension_settings("kylver.audio")
+                .and_then(|t| t.get("step"))
+                .and_then(toml::Value::as_integer),
+            Some(5)
+        );
+        // Setting Null deletes key and prunes empty table.
+        assert!(ext.set_extension_setting("kylver.audio", "step", serde_json::Value::Null,));
+        assert!(ext.extension_settings("kylver.audio").is_none());
+        assert!(ext.settings.is_empty());
+    }
+
+    #[test]
+    fn non_finite_floats_reset_to_safe_defaults_and_nested_table_before_scalar_round_trips() {
+        let non_finite = ShellConfig::from_toml_str(
+            r#"
+[bar]
+bar_height_scale = nan
+floating_margin_x = inf
+floating_margin_y = -inf
+
+[launcher]
+top_inset_px = nan
+"#,
+        )
+        .expect("non-finite TOML floats parse and normalize");
+        assert_eq!(non_finite.bar.bar_height_scale, 1.0);
+        assert_eq!(non_finite.bar.floating_margin_x, DEFAULT_FLOATING_MARGIN_X);
+        assert_eq!(non_finite.bar.floating_margin_y, DEFAULT_FLOATING_MARGIN_Y);
+        assert_eq!(
+            non_finite.launcher.top_inset_px,
+            DEFAULT_LAUNCHER_TOP_INSET_PX
+        );
+
+        // Nested table key ("alpha") sorting lexicographically before a scalar key ("zebra")
+        // must serialize to valid TOML and round-trip identically.
+        let mut cfg = ShellConfig::default();
+        assert!(cfg.extensions.set_extension_setting(
+            "kylver.demo",
+            "alpha",
+            serde_json::json!({ "keep": 1 }),
+        ));
+        assert!(cfg.extensions.set_extension_setting(
+            "kylver.demo",
+            "zebra",
+            serde_json::json!("value"),
+        ));
+
+        let serialized = cfg
+            .to_toml_string_pretty()
+            .expect("serialize nested table + trailing scalar");
+        let reparsed =
+            ShellConfig::from_toml_str(&serialized).expect("reparse nested table + scalar");
+        assert_eq!(reparsed, cfg);
+        assert_eq!(
+            reparsed.extensions.extension_settings_json("kylver.demo"),
+            serde_json::json!({ "alpha": { "keep": 1 }, "zebra": "value" })
+        );
     }
 }

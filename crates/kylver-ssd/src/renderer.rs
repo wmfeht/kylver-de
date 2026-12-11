@@ -929,6 +929,7 @@ mod tests {
                 z_index: 100,
                 opacity: 1.0,
                 decorations: DecorationStyle::FloatingTitlebar,
+                ..WindowPose::default()
             },
             tabs: Vec::new(),
             hovered_zone: None,

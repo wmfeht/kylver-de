@@ -1835,8 +1835,10 @@ dependencies = [
  "kylver-protocol",
  "kylver-ssd",
  "kylver-tokens",
+ "notify",
  "rune",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
  "smithay",
  "tempfile",
@@ -1853,6 +1855,9 @@ dependencies = [
 [[package]]
 name = "kylver-core"
 version = "0.1.0"
+dependencies = [
+ "kylver-tokens",
+]
 
 [[package]]
 name = "kylver-gpu"
@@ -1887,6 +1892,7 @@ name = "kylver-luau"
 version = "0.1.0"
 dependencies = [
  "kylver-core",
+ "kylver-tokens",
  "mlua",
  "notify",
  "serde",
@@ -1936,6 +1942,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "kylver-settings"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calloop 0.13.0",
+ "calloop-wayland-source",
+ "clap",
+ "kylver-kit",
+ "kylver-luau",
+ "kylver-protocol",
+ "kylver-services",
+ "kylver-shell-core",
+ "kylver-tokens",
+ "notify",
+ "rune",
+ "rune-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "wayland-client",
+ "wayland-protocols",
+ "xkbcommon",
+]
+
+[[package]]
 name = "kylver-shell"
 version = "0.1.0"
 dependencies = [
@@ -1975,6 +2009,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kylver-shell-harness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "image",
+ "kylver-kit",
+ "kylver-luau",
+ "kylver-protocol",
+ "kylver-services",
+ "kylver-shell-core",
+ "kylver-shell-ui",
+ "kylver-tokens",
+ "rune",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "kylver-shell-ui"
 version = "0.1.0"
 dependencies = [
@@ -1996,10 +2051,12 @@ dependencies = [
 name = "kylver-ssd"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "kylver-core",
  "kylver-kit",
  "kylver-tokens",
  "rune",
+ "tracing",
 ]
 
 [[package]]

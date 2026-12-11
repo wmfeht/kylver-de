@@ -18,13 +18,13 @@ use kylver_shell_core::{
     DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
     LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge,
     ShellComponent, ShellDispatcher, ShellHost, SurfaceContext, discover_bundled_extensions_dir,
-    discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge,
+    discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge, sync_extensions_config,
     wire_service_events_to_extensions,
 };
 use kylver_shell_ui::{
     CaptureHudSurface, CaptureOverlay, LuauBarExtensions, LuauHudSurface, LuauModalSurface,
-    LuauPanelSurface, NotificationToastSurface, RightIndicatorsHook, StartMenu,
-    status_bar_factory_with_indicators,
+    LuauPanelSurface, NotificationToastSurface, StartMenu, ZoneIndicatorsHook,
+    status_bar_factory_with_zone_indicators,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -223,7 +223,7 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         &dispatcher,
     )?;
 
-    let mut right_indicators: Option<RightIndicatorsHook> = None;
+    let mut zone_indicators: Option<ZoneIndicatorsHook> = None;
     let mut ext_event_guard = None;
     let mut ext_hot_reload_guard = None;
     let mut loaded_extension_count = 0usize;
@@ -281,9 +281,12 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 for err in load_errors {
                     warn!(error = %err, "isolated Luau extension load error");
                 }
+                let _ = sync_extensions_config(&mut mgr, &hub.snapshot().config.extensions);
                 loaded_extension_count = mgr.list_extensions().len();
                 bridge.refresh_modal_cache_from(&mgr);
             }
+
+            host.set_extensions(Arc::clone(&ext_mgr));
 
             ext_event_guard = Some(wire_service_events_to_extensions(
                 &hub,
@@ -322,7 +325,7 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 Arc::clone(&bar_anchors),
                 dispatcher.clone(),
             );
-            right_indicators = Some(bar_exts.right_indicators_hook());
+            zone_indicators = Some(bar_exts.zone_indicators_hook());
 
             mount_component(
                 &mut host,
@@ -360,10 +363,10 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         }
     }
 
-    let host = host.with_bar_factory(status_bar_factory_with_indicators(
+    let host = host.with_bar_factory(status_bar_factory_with_zone_indicators(
         hub,
         cutouts,
-        right_indicators,
+        zone_indicators,
     ));
 
     Ok(ShellRuntimeBundle {

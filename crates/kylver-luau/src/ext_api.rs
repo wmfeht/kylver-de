@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -10,7 +11,7 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, SerializeOptions, Table, Valu
 use serde::Serialize;
 
 use crate::{
-    error::HostError,
+    error::{HostError, HostResult},
     ext_manifest::ExtensionCapability,
     ext_runtime::InterruptBudget,
     host_bridge::{
@@ -140,9 +141,22 @@ struct ApiContext {
 }
 
 impl ApiContext {
-    fn with_host_io<T>(&self, f: impl FnOnce() -> T) -> T {
+    fn with_host_io<T>(&self, f: impl FnOnce() -> HostResult<T>) -> HostResult<T> {
         let _pause = self.interrupt_budget.pause();
-        f()
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(result) => result,
+            Err(payload) => {
+                let detail = panic_payload_to_string(payload.as_ref());
+                tracing::error!(
+                    extension = %self.ext_id,
+                    panic = %detail,
+                    "isolated host bridge panic during Luau extension call"
+                );
+                Err(HostError::OperationFailed(format!(
+                    "host call panicked: {detail}"
+                )))
+            }
+        }
     }
 
     fn require_cap(&self, cap: ExtensionCapability, api: &str) -> mlua::Result<()> {
@@ -176,6 +190,16 @@ impl ApiContext {
             list.raw_set(next_idx, cb)?;
         }
         Ok(())
+    }
+}
+
+fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_owned()
     }
 }
 
@@ -514,6 +538,8 @@ fn build_theme_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         "next_background",
         "remove",
         "prefetch_thumbnails",
+        "text_size",
+        "set_text_size",
     ] {
         let c = ctx.clone();
         t.set(
@@ -1612,8 +1638,7 @@ fn build_tz_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     None => serde_json::Value::Null,
                 };
                 let res = c
-                    .host
-                    .tz_query(&c.ext_id, &act, json_params)
+                    .with_host_io(|| c.host.tz_query(&c.ext_id, &act, json_params))
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -1749,6 +1774,10 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "focus_window",
             "close_window",
             "toggle_float",
+            "set_monitor",
+            "brightness_get",
+            "brightness_set",
+            "brightness_adjust",
         ],
         "compositor.changed",
     )?;

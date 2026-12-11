@@ -199,10 +199,14 @@ impl NotificationUrgency {
 #[serde(rename_all = "camelCase")]
 pub struct NotificationRule {
     /// Case-insensitive glob matched against `app_name`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "app_name", skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
     /// Case-insensitive glob matched against `desktop-entry`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "desktop_entry",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub desktop_entry: Option<String>,
     /// Case-insensitive glob matched against Freedesktop `category`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,7 +215,11 @@ pub struct NotificationRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub urgency: Option<NotificationUrgency>,
     /// Case-insensitive substring matched against `summary`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "summary_contains",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub summary_contains: Option<String>,
     /// Drop matching notifications silently.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -220,13 +228,17 @@ pub struct NotificationRule {
     #[serde(default, skip_serializing_if = "is_false")]
     pub ignore: bool,
     /// Allow matching notifications to show even during DND or fullscreen quiet.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, alias = "bypass_dnd", skip_serializing_if = "is_false")]
     pub bypass_dnd: bool,
     /// Optional explicit auto-expiry timeout override (`Some(0)` = never expire).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "timeout_ms", skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u32>,
     /// Optional urgency override applied to matching notifications.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "urgency_override",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub urgency_override: Option<NotificationUrgency>,
 }
 
@@ -241,40 +253,43 @@ pub struct NotificationsConfig {
     #[serde(default = "default_notif_width")]
     pub width: u32,
     /// Maximum simultaneously visible toast cards (`1..=8`).
-    #[serde(default = "default_notif_max_visible")]
+    #[serde(default = "default_notif_max_visible", alias = "max_visible")]
     pub max_visible: usize,
     /// Default auto-expiry timeout for normal notifications in ms.
-    #[serde(default = "default_notif_timeout_ms")]
+    #[serde(default = "default_notif_timeout_ms", alias = "default_timeout_ms")]
     pub default_timeout_ms: u32,
     /// Default auto-expiry timeout for low-urgency notifications in ms.
-    #[serde(default = "default_notif_low_timeout_ms")]
+    #[serde(default = "default_notif_low_timeout_ms", alias = "low_timeout_ms")]
     pub low_timeout_ms: u32,
     /// Default auto-expiry timeout for critical notifications in ms (`0` = sticky).
-    #[serde(default = "default_notif_critical_timeout_ms")]
+    #[serde(
+        default = "default_notif_critical_timeout_ms",
+        alias = "critical_timeout_ms"
+    )]
     pub critical_timeout_ms: u32,
     /// Whether hovering over toast cards pauses auto-expiry countdowns.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "pause_on_hover")]
     pub pause_on_hover: bool,
     /// Whether non-critical toasts are silenced while a fullscreen window is active.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "quiet_on_fullscreen")]
     pub quiet_on_fullscreen: bool,
     /// Whether critical notifications bypass Do Not Disturb.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "critical_bypasses_dnd")]
     pub critical_bypasses_dnd: bool,
     /// Whether Notification Center groups history entries by application.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "group_by_app")]
     pub group_by_app: bool,
     /// Whether alert chimes are enabled for visible toasts.
-    #[serde(default)]
+    #[serde(default, alias = "sound_enabled")]
     pub sound_enabled: bool,
     /// Maximum number of persistent Notification Center history records (`20..=500`).
-    #[serde(default = "default_notif_history_limit")]
+    #[serde(default = "default_notif_history_limit", alias = "history_limit")]
     pub history_limit: usize,
     /// Whether non-transient history is persisted across restarts.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "persist_history")]
     pub persist_history: bool,
     /// Configured list of muted app names / globs.
-    #[serde(default)]
+    #[serde(default, alias = "muted_apps")]
     pub muted_apps: Vec<String>,
     /// Ordered matching rules evaluated top-to-bottom.
     #[serde(default)]

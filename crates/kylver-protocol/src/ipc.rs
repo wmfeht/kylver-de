@@ -1,6 +1,7 @@
 //! JSON-line Unix domain socket control protocol shared between `kylver`, `kylver-shell`, and
 //! `kylverctl`, plus zero-dependency systemd `sd_notify` readiness helpers.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -191,6 +192,52 @@ const fn default_true() -> bool {
     true
 }
 
+/// Global horizontal window overview control actions dispatched via IPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum OverviewAction {
+    /// Toggle overview mode (confirms if active, opens if inactive).
+    Toggle,
+    /// Open overview mode if currently inactive.
+    Open,
+    /// Close overview mode, either confirming the selected window (`confirm: true`) or
+    /// cancelling back to the pre-overview workspace and window (`confirm: false`).
+    Close {
+        /// Whether to focus the selected window (`true`) or restore origin (`false`).
+        #[serde(default = "default_true")]
+        confirm: bool,
+    },
+    /// Replace the active overview snippet filter query (empty string clears the filter).
+    SetFilter {
+        /// New filter query string.
+        #[serde(default)]
+        query: String,
+    },
+}
+
+/// Live horizontal window overview state embedded in [`CompositorSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverviewSnapshot {
+    /// Whether overview mode is currently active.
+    #[serde(default)]
+    pub active: bool,
+    /// 1-based workspace currently being previewed in overview.
+    #[serde(default)]
+    pub workspace: u32,
+    /// Currently selected window ID in overview, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_window_id: Option<u64>,
+    /// Ordered list of window IDs presented horizontally in overview.
+    #[serde(default)]
+    pub window_ids: Vec<u64>,
+    /// Active snippet filter query in overview mode (empty when unfiltered).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filter_query: String,
+    /// Total number of windows on the previewed workspace before filtering.
+    #[serde(default)]
+    pub total_window_count: usize,
+}
+
 /// Screen and video capture control actions dispatched via IPC or `kylver_shell_v1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -354,6 +401,8 @@ pub enum CaptureEventPayload {
 pub enum ThemeCommand {
     /// Return the active theme metadata and token summary.
     Get,
+    /// List all available themes (built-in presets plus custom `.toml` themes).
+    List,
     /// Reload theme TOML files from disk and broadcast updates.
     Reload,
     /// Switch to a named theme preset.
@@ -365,6 +414,97 @@ pub enum ThemeCommand {
     Roundness {
         /// Parametric roundness percentage (`0..=200`).
         percent: u16,
+    },
+}
+
+/// Window decoration pack inspection and live update subcommands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum DecorationCommand {
+    /// Return the active window decoration pack ID and status.
+    Get,
+    /// List all discovered `.luau` window decoration packs.
+    List,
+    /// Switch to a named window decoration pack (e.g. `"kylver.default"`, `"kylver.neon"`).
+    Set {
+        /// Decoration pack identifier.
+        id: String,
+    },
+    /// Rescan and reload all `.luau` window decoration packs from disk.
+    Reload,
+}
+
+/// Wallpaper inspection, switching, and picker subcommands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum WallpaperCommand {
+    /// Return the active wallpaper path, fit mode, and active theme.
+    Get,
+    /// List discovered Kylver wallpapers for the active theme and global folders.
+    List {
+        /// Include wallpapers from other theme subdirectories as well.
+        #[serde(default)]
+        all: bool,
+    },
+    /// Set the active theme's wallpaper to `path` (with optional `fit` mode:
+    /// `"cover"`, `"contain"`, `"stretch"`, `"center"`).
+    Set {
+        /// Filesystem path to a supported still image.
+        path: String,
+        /// Optional fit mode override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit: Option<String>,
+    },
+    /// Cycle forward to the next discovered wallpaper.
+    Next,
+    /// Cycle backward to the previous discovered wallpaper.
+    Prev,
+    /// Clear the active theme's wallpaper back to the solid theme backdrop (`surface.base`).
+    Clear,
+    /// Toggle the interactive `kylver-shell` wallpaper picker modal.
+    Picker,
+}
+
+/// Display monitor inspection and live reconfiguration subcommands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum MonitorCommand {
+    /// List all connected display outputs with available modes and geometry.
+    List,
+    /// Query a single output by connector name (or the focused/primary output when omitted).
+    Get {
+        /// Optional Wayland connector name (e.g. `"DP-1"`, `"eDP-1"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Apply and persist display mode, fractional scale, rotation, position, or mirroring.
+    Set {
+        /// Target connector name (e.g. `"DP-1"`, `"eDP-1"`).
+        name: String,
+        /// Optional physical mode width in pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        /// Optional physical mode height in pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        /// Optional refresh rate in millihertz (e.g. `144_000` for 144 Hz).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_mhz: Option<u32>,
+        /// Optional fractional scale numerator in 1/120th units (`120` = 1.0x, `150` = 1.25x).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_120: Option<u32>,
+        /// Optional quarter-turn rotation (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<u8>,
+        /// Optional horizontal logical layout coordinate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        /// Optional vertical logical layout coordinate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+        /// Optional mirror target connector name (empty string clears mirroring).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror_of: Option<String>,
     },
 }
 
@@ -392,6 +532,19 @@ pub enum ControlRequest {
     },
     /// Cycle the active workspace to the next registered layout.
     LayoutCycle,
+    /// Dispatch a named layout command with optional JSON arguments to the active layout plugin.
+    LayoutCommand {
+        /// Command name understood by the active layout plugin (e.g. `"set_column_width"`).
+        command: String,
+        /// Optional key-value JSON arguments forwarded to the layout plugin.
+        #[serde(default)]
+        args: BTreeMap<String, serde_json::Value>,
+    },
+    /// Open, close, or toggle the global horizontal window overview.
+    Overview {
+        /// Overview operation to execute.
+        action: OverviewAction,
+    },
     /// List open top-level windows.
     WindowList,
     /// Focus a window by 64-bit compositor ID.
@@ -432,6 +585,21 @@ pub enum ControlRequest {
         /// Theme operation.
         command: ThemeCommand,
     },
+    /// Query, switch, or reload `.luau` window decoration packs.
+    Decoration {
+        /// Decoration operation.
+        command: DecorationCommand,
+    },
+    /// Query, switch, cycle, or open the picker for desktop wallpapers.
+    Wallpaper {
+        /// Wallpaper operation.
+        command: WallpaperCommand,
+    },
+    /// Query or reconfigure connected display monitors.
+    Monitor {
+        /// Monitor operation.
+        command: MonitorCommand,
+    },
     /// List shell panels registered by `kylver-shell`.
     ShellList,
     /// Show a shell panel by stable panel ID.
@@ -461,6 +629,14 @@ pub enum ControlRequest {
     },
     /// Ask `kylver-shell` to reload its configuration and extensions.
     ShellReload,
+    /// Open or focus the Kylver Desktop Settings window, optionally navigating to `page`.
+    Settings {
+        /// Optional settings page slug (e.g. `"appearance"`, `"bar"`, `"notifications"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<String>,
+    },
+    /// Reload `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
+    WorkflowReload,
     /// Execute a screen/video capture command or open the capture overlay.
     Capture {
         /// Capture operation to execute.
@@ -573,14 +749,26 @@ pub struct WindowSummary {
     pub geometry: [i32; 4],
 }
 
+/// Single supported display mode reported for an output.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputModeSummary {
+    /// Physical mode width in pixels.
+    pub width: u32,
+    /// Physical mode height in pixels.
+    pub height: u32,
+    /// Refresh rate in millihertz (e.g. `144_000` for 144 Hz).
+    #[serde(default)]
+    pub refresh_mhz: u32,
+}
+
 /// Summary of a connected display output in [`CompositorSnapshot`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputSummary {
     /// Wayland output connector name (e.g. `"DP-1"`).
     pub name: String,
-    /// Logical width in pixels.
+    /// Physical mode width in pixels.
     pub width: u32,
-    /// Logical height in pixels.
+    /// Physical mode height in pixels.
     pub height: u32,
     /// Refresh rate in millihertz (e.g. `120_000` for 120 Hz).
     #[serde(default)]
@@ -591,6 +779,39 @@ pub struct OutputSummary {
     /// Whether this output currently holds pointer/workspace focus.
     #[serde(default)]
     pub focused: bool,
+    /// Logical X coordinate in the multi-monitor desktop layout.
+    #[serde(default)]
+    pub x: i32,
+    /// Logical Y coordinate in the multi-monitor desktop layout.
+    #[serde(default)]
+    pub y: i32,
+    /// Quarter-turn rotation (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
+    #[serde(default)]
+    pub transform: u8,
+    /// Physical panel width in millimeters (from EDID / DRM connector), if known.
+    #[serde(default)]
+    pub physical_width_mm: u32,
+    /// Physical panel height in millimeters (from EDID / DRM connector), if known.
+    #[serde(default)]
+    pub physical_height_mm: u32,
+    /// Whether this connector is an integrated/internal panel (`eDP-*`, `LVDS-*`, `DSI-*`).
+    #[serde(default)]
+    pub internal: bool,
+    /// Optional monitor manufacturer string.
+    #[serde(default)]
+    pub make: String,
+    /// Optional monitor model string.
+    #[serde(default)]
+    pub model: String,
+    /// Human-readable display description.
+    #[serde(default)]
+    pub description: String,
+    /// Connector name being mirrored when mirror mode is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_of: Option<String>,
+    /// Supported display modes reported by the backend.
+    #[serde(default)]
+    pub available_modes: Vec<OutputModeSummary>,
 }
 
 /// Summary of a registered `kylver_shell_panel_v1` surface in [`CompositorSnapshot`].
@@ -659,6 +880,15 @@ pub struct CompositorSnapshot {
     /// Live screen/video capture state.
     #[serde(default)]
     pub capture: CaptureStatusSnapshot,
+    /// Live horizontal window overview state, present when overview mode is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<OverviewSnapshot>,
+    /// Recent compositor presented frame rate (frames per second).
+    #[serde(default)]
+    pub compositor_fps: u32,
+    /// Recent `kylver` compositor process CPU load in tenths of a percent (`34` = `3.4%`).
+    #[serde(default)]
+    pub compositor_cpu_tenths: u32,
 }
 
 const fn default_scale_120() -> u32 {
@@ -880,6 +1110,40 @@ mod tests {
                 id: "dwindle".to_owned(),
             },
             ControlRequest::LayoutCycle,
+            ControlRequest::LayoutCommand {
+                command: "maximize_column".to_owned(),
+                args: BTreeMap::new(),
+            },
+            ControlRequest::LayoutCommand {
+                command: "set_column_width".to_owned(),
+                args: BTreeMap::from([
+                    ("spec".to_owned(), json!("+10%")),
+                    ("animate".to_owned(), json!(true)),
+                    ("count".to_owned(), json!(2)),
+                ]),
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: true },
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: false },
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: String::new(),
+                },
+            },
             ControlRequest::WindowList,
             ControlRequest::WindowFocus { id: 42 },
             ControlRequest::WindowClose { id: None },
@@ -913,6 +1177,27 @@ mod tests {
             ControlRequest::Theme {
                 command: ThemeCommand::Roundness { percent: 150 },
             },
+            ControlRequest::Monitor {
+                command: MonitorCommand::List,
+            },
+            ControlRequest::Monitor {
+                command: MonitorCommand::Get {
+                    name: Some("DP-1".to_owned()),
+                },
+            },
+            ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-1".to_owned(),
+                    width: Some(2560),
+                    height: Some(1440),
+                    refresh_mhz: Some(144_000),
+                    scale_120: Some(150),
+                    transform: Some(1),
+                    x: Some(0),
+                    y: Some(0),
+                    mirror_of: None,
+                },
+            },
             ControlRequest::ShellList,
             ControlRequest::ShellShow {
                 id: "bar:DP-1".to_owned(),
@@ -929,6 +1214,11 @@ mod tests {
                 args: vec!["apps".to_owned()],
             },
             ControlRequest::ShellReload,
+            ControlRequest::Settings { page: None },
+            ControlRequest::Settings {
+                page: Some("notifications".to_owned()),
+            },
+            ControlRequest::WorkflowReload,
             ControlRequest::Quit,
         ];
 
@@ -989,6 +1279,12 @@ mod tests {
                 refresh_mhz: 240_000,
                 scale_120: 120,
                 focused: true,
+                available_modes: vec![OutputModeSummary {
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: 240_000,
+                }],
+                ..OutputSummary::default()
             }],
             panels: vec![PanelSummary {
                 panel_id: "bar:DP-1".to_owned(),
@@ -1000,12 +1296,143 @@ mod tests {
                 height: 30,
             }],
             capture: CaptureStatusSnapshot::default(),
+            overview: Some(OverviewSnapshot {
+                active: true,
+                workspace: 2,
+                selected_window_id: Some(1001),
+                window_ids: vec![1001, 1002],
+                filter_query: "term".to_owned(),
+                total_window_count: 5,
+            }),
+            compositor_fps: 144,
+            compositor_cpu_tenths: 34,
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
         let parsed: CompositorSnapshot =
             serde_json::from_str(&json_str).expect("deserialize snapshot");
         assert_eq!(parsed, snapshot);
+
+        let inactive = CompositorSnapshot {
+            overview: None,
+            ..snapshot
+        };
+        let inactive_json = serde_json::to_string(&inactive).expect("serialize inactive snapshot");
+        assert!(
+            !inactive_json.contains("\"overview\""),
+            "inactive overview must be omitted from JSON"
+        );
+        let parsed_inactive: CompositorSnapshot =
+            serde_json::from_str(&inactive_json).expect("deserialize inactive snapshot");
+        assert_eq!(parsed_inactive, inactive);
+    }
+
+    #[test]
+    fn overview_and_layout_command_defaults_deserialize_cleanly() {
+        let close_default: OverviewAction =
+            serde_json::from_str(r#"{"op":"close"}"#).expect("close defaults confirm=true");
+        assert_eq!(close_default, OverviewAction::Close { confirm: true });
+
+        let close_cancel: OverviewAction =
+            serde_json::from_str(r#"{"op":"close","confirm":false}"#).expect("close cancel");
+        assert_eq!(close_cancel, OverviewAction::Close { confirm: false });
+
+        let cmd_no_args: ControlRequest =
+            serde_json::from_str(r#"{"cmd":"layout-command","command":"center_column"}"#)
+                .expect("layout-command without args");
+        assert_eq!(
+            cmd_no_args,
+            ControlRequest::LayoutCommand {
+                command: "center_column".to_owned(),
+                args: BTreeMap::new(),
+            }
+        );
+
+        let overview_req: ControlRequest =
+            serde_json::from_str(r#"{"cmd":"overview","action":{"op":"toggle"}}"#)
+                .expect("overview toggle request");
+        assert_eq!(
+            overview_req,
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            }
+        );
+
+        let set_filter_default: OverviewAction =
+            serde_json::from_str(r#"{"op":"set-filter"}"#).expect("set-filter defaults query");
+        assert_eq!(
+            set_filter_default,
+            OverviewAction::SetFilter {
+                query: String::new(),
+            }
+        );
+
+        let set_filter_req: ControlRequest = serde_json::from_str(
+            r#"{"cmd":"overview","action":{"op":"set-filter","query":"firefox"}}"#,
+        )
+        .expect("overview set-filter request");
+        assert_eq!(
+            set_filter_req,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            }
+        );
+
+        // Legacy OverviewSnapshot JSON without filter_query or total_window_count must deserialize cleanly.
+        let legacy_overview: OverviewSnapshot = serde_json::from_str(
+            r#"{"active":true,"workspace":2,"selected_window_id":1001,"window_ids":[1001,1002]}"#,
+        )
+        .expect("legacy overview snapshot");
+        assert_eq!(
+            legacy_overview,
+            OverviewSnapshot {
+                active: true,
+                workspace: 2,
+                selected_window_id: Some(1001),
+                window_ids: vec![1001, 1002],
+                filter_query: String::new(),
+                total_window_count: 0,
+            }
+        );
+
+        // Empty filter_query must be omitted when serializing OverviewSnapshot.
+        let unfiltered_json =
+            serde_json::to_string(&legacy_overview).expect("serialize unfiltered overview");
+        assert!(
+            !unfiltered_json.contains("\"filter_query\""),
+            "empty filter_query must be omitted from JSON"
+        );
+    }
+
+    #[test]
+    fn settings_and_workflow_reload_serde_wire_format() {
+        let bare = ControlRequest::Settings { page: None };
+        let bare_json = serde_json::to_string(&bare).expect("serialize bare settings");
+        assert_eq!(bare_json, r#"{"cmd":"settings"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&bare_json).expect("decode bare settings"),
+            bare
+        );
+
+        let paged = ControlRequest::Settings {
+            page: Some("keybinds".to_owned()),
+        };
+        let paged_json = serde_json::to_string(&paged).expect("serialize paged settings");
+        assert_eq!(paged_json, r#"{"cmd":"settings","page":"keybinds"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&paged_json).expect("decode paged settings"),
+            paged
+        );
+
+        let reload = ControlRequest::WorkflowReload;
+        let reload_json = serde_json::to_string(&reload).expect("serialize workflow reload");
+        assert_eq!(reload_json, r#"{"cmd":"workflow-reload"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&reload_json).expect("decode workflow reload"),
+            reload
+        );
     }
 
     #[test]

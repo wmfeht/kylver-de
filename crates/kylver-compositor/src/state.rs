@@ -2,38 +2,54 @@
 
 use std::{
     collections::HashMap,
-    os::unix::io::OwnedFd,
-    path::Path,
+    io::{BufRead, BufReader, Write},
+    os::unix::{io::OwnedFd, net::UnixStream},
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use kylver_core::{
-    Action, CompositorState as CoreState, Effect, KeyChord, KeyModifiers, Size, SpringConfig,
-    SpringReconciler, WindowId, WindowPose,
+    Action, CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, Effect, GesturePhase,
+    KeyChord, KeyModifiers, Rect, ResizeEdges, Size, SpringConfig, SpringReconciler,
+    WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier};
-use kylver_luau::{LayoutPluginRegistry, PluginWatcher, WorkflowContext, WorkflowRegistry};
+use kylver_luau::{
+    DecorationPluginRegistry, FocusPolicy, KeybindOverrides, LayoutPluginRegistry, PluginWatcher,
+    WorkflowContext, WorkflowRegistry,
+};
 use kylver_protocol::{
     ipc::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
-        CompositorSnapshot, OutputSummary, WindowSummary, WorkspaceSnapshot,
+        CompositorSnapshot, OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
-    wayland::server::kylver_shell_manager_v1::{
-        KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+    wayland::server::{
+        kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
+        kylver_shell_manager_v1::{
+            KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+        },
     },
 };
-use kylver_tokens::{ThemeOverride, ThemeSnapshot, ThemeStore, preset_by_name};
+use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine, hit_test_tab_segment, quantize_label_width};
+use kylver_tokens::{
+    ThemeOverride, ThemeSnapshot, ThemeStore, WallpaperEntry, WallpaperFit,
+    discover_wallpapers_in_dirs, is_supported_wallpaper_path,
+};
 use smithay::{
     backend::{
         allocator::{Format, dmabuf::Dmabuf},
         drm::DrmDeviceFd,
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-            KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+            GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
+            KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
-        renderer::utils::on_commit_buffer_handler,
+        renderer::{
+            sync::Fence,
+            utils::{on_commit_buffer_handler, with_renderer_surface_state},
+        },
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
     delegate_drm_syncobj, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
@@ -53,7 +69,7 @@ use smithay::{
             RelativeMotionEvent,
         },
     },
-    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
+    output::{Mode as OutputMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel},
     reexports::{
         calloop::LoopHandle,
         wayland_protocols::xdg::{
@@ -75,12 +91,14 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, TraversalAction, add_pre_commit_hook, with_states,
+            SurfaceAttributes, TraversalAction, add_blocker, add_pre_commit_hook, with_states,
             with_surface_tree_downward,
         },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
-        drm_syncobj::{DrmSyncobjHandler, DrmSyncobjState},
+        drm_syncobj::{
+            DrmSyncPointSource, DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState,
+        },
         fractional_scale::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
@@ -109,7 +127,7 @@ use smithay::{
         shm::{ShmHandler, ShmState},
         single_pixel_buffer::{SinglePixelBufferState, get_single_pixel_buffer},
         tablet_manager::TabletSeatHandler,
-        viewporter::ViewporterState,
+        viewporter::{ViewportCachedState, ViewporterState},
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
@@ -123,11 +141,18 @@ use tracing::{debug, info, warn};
 use crate::{
     capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
+    monitors::{
+        MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, is_internal_connector,
+        logical_output_size, transform_from_quarter_turns,
+    },
+    perf::PerfMonitor,
+    rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
     shell_protocol::{ShellProtocolState, panel_layer_rank},
     syncobj::{
         SyncobjInitStatus, build_vulkan_dmabuf_feedback, clear_surface_sync_points,
         evaluate_syncobj_readiness, snapshot_surface_sync_points,
     },
+    theme_watch::ThemeWatcher,
     xwayland::ManagedWindow,
 };
 
@@ -151,6 +176,109 @@ struct PendingCommitBufferFlag {
     kind: Mutex<PendingBufferCommitKind>,
 }
 
+/// Canonical Wayland `app_id` for the standalone Kylver Desktop Settings application.
+pub const SETTINGS_APP_ID: &str = "org.kylver.Settings";
+
+/// Canonical executable name for the standalone Kylver Desktop Settings application.
+pub const SETTINGS_BIN_NAME: &str = "kylver-settings";
+
+/// Single-instance Unix socket filename for `kylver-settings`.
+const SETTINGS_SOCKET_NAME: &str = "kylver-settings.sock";
+
+/// Bounded timeout for non-blocking background focus pings to `kylver-settings.sock`.
+const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Outcome of handling a settings launch/focus request in the compositor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsLaunchOutcome {
+    /// Focused an already-open `org.kylver.Settings` window and queued an async focus/navigation
+    /// message over its single-instance Unix socket.
+    Focused {
+        /// Stable compositor window ID that received focus.
+        window_id: WindowId,
+    },
+    /// Spawned a new `kylver-settings` process via [`Action::Spawn`].
+    Spawned {
+        /// Resolved executable path or binary name.
+        program: String,
+        /// Positional CLI arguments forwarded to `kylver-settings`.
+        args: Vec<String>,
+    },
+}
+
+/// Resolves the `kylver-settings` executable using `KYLVER_SETTINGS_BIN`, a sibling binary next to
+/// `std::env::current_exe()`, or falling back to `"kylver-settings"` on `$PATH`.
+#[must_use]
+pub fn resolve_settings_binary() -> String {
+    let env_override = std::env::var("KYLVER_SETTINGS_BIN").ok();
+    let current_exe = std::env::current_exe().ok();
+    resolve_settings_binary_with(env_override.as_deref(), current_exe.as_deref())
+}
+
+/// Deterministic helper backing [`resolve_settings_binary`] for isolated unit tests.
+#[must_use]
+pub fn resolve_settings_binary_with(
+    env_override: Option<&str>,
+    current_exe: Option<&Path>,
+) -> String {
+    if let Some(bin) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return bin.to_owned();
+    }
+    if let Some(sibling) = current_exe
+        .and_then(Path::parent)
+        .map(|dir| dir.join(SETTINGS_BIN_NAME))
+        .filter(|path| path.is_file())
+    {
+        return sibling.to_string_lossy().into_owned();
+    }
+    SETTINGS_BIN_NAME.to_owned()
+}
+
+/// Resolves the single-instance Unix socket path for `kylver-settings`
+/// (`$XDG_RUNTIME_DIR/kylver-settings.sock`, falling back to `/tmp/kylver-settings.sock`).
+#[must_use]
+pub fn settings_socket_path() -> PathBuf {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    settings_socket_path_with(runtime_dir.as_deref())
+}
+
+/// Deterministic helper backing [`settings_socket_path`] for isolated unit tests.
+#[must_use]
+pub fn settings_socket_path_with(xdg_runtime_dir: Option<&Path>) -> PathBuf {
+    match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(SETTINGS_SOCKET_NAME),
+        None => PathBuf::from("/tmp").join(SETTINGS_SOCKET_NAME),
+    }
+}
+
+fn send_settings_focus_async(socket_path: PathBuf, page: Option<String>) {
+    let _ = std::thread::Builder::new()
+        .name("kylver-settings-focus".to_owned())
+        .spawn(move || {
+            let Ok(mut stream) = UnixStream::connect(&socket_path) else {
+                return;
+            };
+            let _ = stream.set_write_timeout(Some(SETTINGS_SOCKET_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(SETTINGS_SOCKET_TIMEOUT));
+            let payload = serde_json::json!({
+                "op": "focus",
+                "page": page,
+            });
+            let Ok(mut encoded) = serde_json::to_vec(&payload) else {
+                return;
+            };
+            encoded.push(b'\n');
+            if stream.write_all(&encoded).is_err() || stream.flush().is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+        });
+}
+
 /// Active client-supplied drag-and-drop preview surface and accumulated hotspot offset.
 #[derive(Debug, Clone)]
 pub struct DndIcon {
@@ -158,6 +286,32 @@ pub struct DndIcon {
     pub surface: WlSurface,
     /// Accumulated surface attach/offset delta relative to the pointer hotspot.
     pub offset: Point<i32, Logical>,
+}
+
+/// Axis latched once an overview 3-finger swipe crosses the deadzone threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwipeAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Active multi-finger touchpad swipe gesture tracking accumulators and smoothed velocity.
+#[derive(Debug, Clone, Copy)]
+struct ActiveSwipeGesture {
+    fingers: u32,
+    accum_dx: f64,
+    accum_dy: f64,
+    last_time_ms: u32,
+    vx: f64,
+    vy: f64,
+    locked_axis: Option<SwipeAxis>,
+}
+
+/// Outcome of handling a key press while global overview mode is active.
+enum OverviewKeyOutcome {
+    Actions(Vec<Action>),
+    CloseWindow(WindowId),
+    Swallow,
 }
 
 /// Per-client Wayland state attached to each connected client.
@@ -205,14 +359,44 @@ pub struct KylverState {
     pub layout_registry: LayoutPluginRegistry,
     /// Capability-gated Luau keybind & workflow plugin registry (`kylver.keybinds` by default).
     pub workflow_registry: WorkflowRegistry,
-    /// Live `notify` filesystem watcher for `.luau` layout and workflow hot-reloads.
+    /// Sandboxed Luau window decoration pack registry (`kylver.default` by default).
+    pub decoration_registry: DecorationPluginRegistry,
+    /// Stateful Rune SSD engine (token look cache, spring transitions, Instance compiler).
+    pub ssd_engine: SsdEngine,
+    /// Set to `true` whenever decoration-relevant window, layout, theme, or plugin state changes.
+    pub(crate) decorations_dirty: bool,
+    /// Monotonic revision bumped whenever managed window membership, metadata (`app_id`/`title`),
+    /// or floating state changes (used by the O(1) `sync_window_decorations` fast-path skip key).
+    metadata_revision: u64,
+    /// Counts `sync_window_decorations_state` invocations in unit tests.
+    #[cfg(test)]
+    decoration_sync_count: usize,
+    /// Counts `refresh_tab_badge_cache` invocations in unit tests.
+    #[cfg(test)]
+    tab_badge_refresh_count: usize,
+    /// Live `notify` filesystem watcher for `.luau` layout, decoration, and workflow hot-reloads.
     pub plugin_watcher: Option<PluginWatcher>,
+    /// Live `notify` filesystem watcher for `~/.config/kylver/keybinds.toml` hot-reloads.
+    pub keybinds_watcher: Option<ThemeWatcher>,
+    /// Live `notify` filesystem watcher for layered `theme.toml` and `themes/*.toml` reloads.
+    pub theme_watcher: Option<ThemeWatcher>,
     /// Atomic layered TOML theme store shared with control IPC and `kylver_shell_v1`.
     pub theme_store: ThemeStore,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
+    /// Unprivileged `kylver_rune_surface_v1` protocol server state for standalone GPU-free
+    /// `xdg_toplevel` apps rendering via `memfd` Rune rings.
+    pub rune_surfaces: RuneSurfaceState,
     /// Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` state.
     pub capture: CaptureManager,
+    /// Live presented FPS and compositor process CPU% sampler.
+    pub perf: PerfMonitor,
+    /// Persisted `~/.config/kylver/monitors.toml` display configuration store.
+    pub monitor_store: MonitorConfigStore,
+    /// Rich primary output metadata (physical modes, scale, transform, EDID dimensions).
+    pub output_info: OutputSummary,
+    /// Queued live output reconfiguration awaiting backend application (`drm` / `nested`).
+    pending_output_change: Option<PendingOutputChange>,
     /// Whether this compositor instance is running in `--backend headless` (no Vulkan/GPU context).
     pub headless_mode: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
@@ -243,6 +427,8 @@ pub struct KylverState {
     /// `wp_linux_drm_syncobj_manager_v1` explicit synchronization state (enabled when both Vulkan
     /// explicit sync and DRM kernel `syncobj_eventfd` are available).
     pub drm_syncobj_state: Option<DrmSyncobjState>,
+    /// Queued explicit-sync acquire-point `calloop` sources produced by surface pre-commit hooks.
+    pending_syncobj_sources: Vec<(Client, DrmSyncPointSource)>,
     /// `wl_output` / `xdg_output` global state.
     pub output_manager_state: OutputManagerState,
     /// `wl_seat` global state.
@@ -322,6 +508,22 @@ pub struct KylverState {
     evicted_client_buffers: Vec<ClientBufferId>,
     /// Terminal executable used by `Alt+Return` in interactive dev sessions.
     pub terminal_cmd: String,
+    /// Whether a right-button drag pan is currently active inside overview mode.
+    overview_pan_drag: bool,
+    /// Active libinput multi-finger touchpad swipe gesture state.
+    active_swipe: Option<ActiveSwipeGesture>,
+    /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before
+    /// overview mode strips per-column `tab_strip` metadata.
+    tab_badge_cache: HashMap<(u32, WindowId), (usize, usize)>,
+    /// Optional override for the `kylver-settings` single-instance Unix socket path (primarily
+    /// for isolated tests; defaults to `$XDG_RUNTIME_DIR/kylver-settings.sock` when `None`).
+    pub(crate) settings_socket_override: Option<PathBuf>,
+    /// Test-only override for the `kylver-settings` binary path.
+    #[cfg(test)]
+    pub(crate) settings_bin_override: Option<String>,
+    /// Test-only log of `(program, args)` dispatched through [`Effect::SpawnProcess`].
+    #[cfg(test)]
+    pub(crate) spawned_commands: Vec<(String, Vec<String>)>,
 }
 
 impl KylverState {
@@ -338,14 +540,122 @@ impl KylverState {
         workflows_dir: Option<&Path>,
         active_layout: Option<&str>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_theme_store(
+            display_handle,
+            socket_name,
+            initial_size,
+            track_renderer_buffers,
+            layouts_dir,
+            workflows_dir,
+            active_layout,
+            ThemeStore::load_default(),
+        )
+    }
+
+    /// Initializes Smithay protocol globals and the pure [`kylver_core`] model with an explicit
+    /// [`ThemeStore`] (useful for isolated tests or custom theme paths).
+    ///
+    /// # Errors
+    /// Returns an error if adding the XKB keyboard to the primary seat fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compositor startup wires explicit backend paths and theme store"
+    )]
+    pub fn new_with_theme_store(
+        display_handle: DisplayHandle,
+        socket_name: String,
+        initial_size: Size,
+        track_renderer_buffers: bool,
+        layouts_dir: Option<&Path>,
+        workflows_dir: Option<&Path>,
+        active_layout: Option<&str>,
+        theme_store: ThemeStore,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_config_paths(
+            display_handle,
+            socket_name,
+            initial_size,
+            track_renderer_buffers,
+            layouts_dir,
+            workflows_dir,
+            active_layout,
+            theme_store,
+            None,
+            None,
+        )
+    }
+
+    /// Initializes Smithay protocol globals and the pure [`kylver_core`] model with explicit
+    /// theme, `keybinds.toml`, and `kylver-settings` socket paths.
+    ///
+    /// # Errors
+    /// Returns an error if adding the XKB keyboard to the primary seat fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compositor startup wires explicit backend paths and theme store"
+    )]
+    pub fn new_with_config_paths(
+        display_handle: DisplayHandle,
+        socket_name: String,
+        initial_size: Size,
+        track_renderer_buffers: bool,
+        layouts_dir: Option<&Path>,
+        workflows_dir: Option<&Path>,
+        active_layout: Option<&str>,
+        theme_store: ThemeStore,
+        keybinds_path: Option<PathBuf>,
+        settings_socket_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let initial_theme = theme_store.snapshot();
+
+        let mut theme_files = Vec::new();
+        if let Some(p) = theme_store.system_path() {
+            theme_files.push(p.to_path_buf());
+        }
+        if let Some(p) = theme_store.user_path() {
+            theme_files.push(p.to_path_buf());
+        }
+        if let Some(p) = theme_store.wallpaper_state_path() {
+            theme_files.push(p.to_path_buf());
+        }
+        let theme_watcher = if theme_files.is_empty() && theme_store.themes_dirs().is_empty() {
+            None
+        } else {
+            match ThemeWatcher::new(theme_files, theme_store.themes_dirs().to_vec()) {
+                Ok(watcher) => Some(watcher),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize theme.toml hot-reload watcher");
+                    None
+                }
+            }
+        };
+
         let layout_roots = LayoutPluginRegistry::default_roots(layouts_dir);
         let layout_registry = LayoutPluginRegistry::discover(layout_roots, active_layout);
 
+        let keybinds_path = keybinds_path.or_else(KeybindOverrides::default_path);
         let workflow_roots = WorkflowRegistry::default_roots(workflows_dir);
-        let workflow_registry = WorkflowRegistry::discover(workflow_roots);
+        let workflow_registry =
+            WorkflowRegistry::discover_with_keybinds_path(workflow_roots, keybinds_path.clone());
+        let keybinds_watcher =
+            keybinds_path.and_then(|path| match ThemeWatcher::new(vec![path], Vec::new()) {
+                Ok(watcher) => Some(watcher),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize keybinds.toml hot-reload watcher");
+                    None
+                }
+            });
+
+        let decoration_roots = DecorationPluginRegistry::default_roots(None);
+        let decoration_registry = DecorationPluginRegistry::discover(
+            decoration_roots,
+            Some(&initial_theme.tokens.decoration),
+        );
+        let ssd_engine = SsdEngine::new(&initial_theme.tokens, initial_theme.revision);
 
         let mut watch_roots = layout_registry.roots().to_vec();
         watch_roots.extend(workflow_registry.roots().iter().cloned());
+        watch_roots.extend(decoration_registry.roots().iter().cloned());
         let plugin_watcher = match PluginWatcher::new(watch_roots) {
             Ok(watcher) => Some(watcher),
             Err(err) => {
@@ -374,11 +684,13 @@ impl KylverState {
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
             display_handle.create_global::<Self, KylverShellManagerV1, ()>(1, ());
+        let _rune_surface_manager_global =
+            display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
             display_handle.create_global::<Self, ZwlrScreencopyManagerV1, ()>(3, ());
         let popups = PopupManager::default();
-        let theme_store = ThemeStore::load_default();
         let shell = ShellProtocolState::new();
+        let rune_surfaces = RuneSurfaceState::new();
         let capture = CaptureManager::new();
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
@@ -423,18 +735,63 @@ impl KylverState {
             },
         );
 
+        let initial_w = u32::try_from(initial_size.width.max(1)).unwrap_or(1);
+        let initial_h = u32::try_from(initial_size.height.max(1)).unwrap_or(1);
+        let output_info = OutputSummary {
+            name: output.name(),
+            width: initial_w,
+            height: initial_h,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            focused: true,
+            x: 0,
+            y: 0,
+            transform: 0,
+            physical_width_mm: 0,
+            physical_height_mm: 0,
+            internal: false,
+            make: "Kylver".to_owned(),
+            model: "Virtual".to_owned(),
+            description: "Kylver Virtual".to_owned(),
+            mirror_of: None,
+            available_modes: vec![kylver_protocol::ipc::OutputModeSummary {
+                width: initial_w,
+                height: initial_h,
+                refresh_mhz: 60_000,
+            }],
+        };
+
         let now = Instant::now();
+        let spring_config = SpringConfig {
+            workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
+            ..SpringConfig::default()
+        };
         Ok(Self {
             core,
-            reconciler: SpringReconciler::new(SpringConfig::default()),
+            reconciler: SpringReconciler::new(spring_config),
             last_tick: now,
             last_plugin_poll: now,
             layout_registry,
             workflow_registry,
+            decoration_registry,
+            ssd_engine,
+            decorations_dirty: true,
+            metadata_revision: 0,
+            #[cfg(test)]
+            decoration_sync_count: 0,
+            #[cfg(test)]
+            tab_badge_refresh_count: 0,
             plugin_watcher,
+            keybinds_watcher,
+            theme_watcher,
             theme_store,
             shell,
+            rune_surfaces,
             capture,
+            perf: PerfMonitor::new(),
+            monitor_store: MonitorConfigStore::load_default(),
+            output_info,
+            pending_output_change: None,
             headless_mode: false,
             state_revision: 1,
             default_top_inset: 0,
@@ -449,6 +806,7 @@ impl KylverState {
             dmabuf_state,
             dmabuf_global: None,
             drm_syncobj_state: None,
+            pending_syncobj_sources: Vec::new(),
             output_manager_state,
             seat_state,
             data_device_state,
@@ -488,6 +846,14 @@ impl KylverState {
             buffer_ids: HashMap::new(),
             evicted_client_buffers: Vec::new(),
             terminal_cmd,
+            overview_pan_drag: false,
+            active_swipe: None,
+            tab_badge_cache: HashMap::new(),
+            settings_socket_override: settings_socket_path,
+            #[cfg(test)]
+            settings_bin_override: None,
+            #[cfg(test)]
+            spawned_commands: Vec::new(),
         })
     }
 
@@ -610,8 +976,8 @@ impl KylverState {
         }
         let assigned = ClientBufferId(self.next_client_buffer_id);
         self.next_client_buffer_id = self.next_client_buffer_id.wrapping_add(1).max(1);
-        // Never collide with `StageBSceneHost`'s reserved software cursor sentinel (`u64::MAX`).
-        if self.next_client_buffer_id == u64::MAX {
+        // Never collide with `StageBSceneHost`'s reserved internal texture sentinels (`u64::MAX - 16..=u64::MAX`).
+        if self.next_client_buffer_id >= u64::MAX - 16 {
             self.next_client_buffer_id = 1;
         }
         if buffer.is_alive() {
@@ -639,12 +1005,86 @@ impl KylverState {
         self.buffer_ids.len()
     }
 
+    /// Drains any explicit-sync acquire-point event sources queued by surface pre-commit hooks so
+    /// the active `calloop` event loop can register them and unblock transactions on signal.
+    pub fn take_pending_syncobj_sources(&mut self) -> Vec<(Client, DrmSyncPointSource)> {
+        std::mem::take(&mut self.pending_syncobj_sources)
+    }
+
+    /// Returns a monotonic revision counter bumped whenever managed window membership,
+    /// `app_id`/`title` metadata, or floating state changes.
+    #[must_use]
+    pub(crate) const fn metadata_revision(&self) -> u64 {
+        self.metadata_revision
+    }
+
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted [`Effect`]s.
     pub fn dispatch(&mut self, action: Action) {
+        let was_overview = self.core.is_overview_active();
+        let entering_overview =
+            !was_overview && matches!(action, Action::OpenOverview | Action::ToggleOverview);
+        if entering_overview {
+            self.refresh_tab_badge_cache();
+        }
+        if entering_overview
+            && let Some(swipe) = self.active_swipe.take()
+            && swipe.fingers == 3
+        {
+            let cancel_effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::LayoutGesture {
+                    phase: GesturePhase::Cancel,
+                    fingers: 3,
+                    dx: 0.0,
+                    dy: 0.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                },
+                Some(&mut self.layout_registry),
+            );
+            for effect in cancel_effects {
+                self.execute_effect(effect);
+            }
+        }
+        if matches!(
+            action,
+            Action::WindowMetadataChanged { .. }
+                | Action::WindowAdded { .. }
+                | Action::WindowRemoved { .. }
+                | Action::ToggleFloating { .. }
+                | Action::ToggleFocusedFloating
+                | Action::SetFloatingRect { .. }
+        ) {
+            self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        }
+        let skip_tab_badge_refresh = matches!(
+            action,
+            Action::FocusWindow { .. }
+                | Action::UpdateGrab { .. }
+                | Action::WindowCommittedSize { .. }
+                | Action::OverviewHoverWindow(_)
+                | Action::OverviewPanCamera(_)
+                | Action::OverviewFilterAppend(_)
+                | Action::OverviewFilterPop
+                | Action::OverviewFilterPopWord
+                | Action::OverviewFilterClear
+                | Action::OverviewSetFilter(_)
+                | Action::LayoutGesture {
+                    phase: GesturePhase::Update,
+                    ..
+                }
+        );
         let should_broadcast = !matches!(
             action,
-            Action::UpdateGrab { .. } | Action::WindowCommittedSize { .. }
+            Action::UpdateGrab { .. }
+                | Action::WindowCommittedSize { .. }
+                | Action::OverviewHoverWindow(_)
+                | Action::OverviewPanCamera(_)
+                | Action::LayoutGesture {
+                    phase: GesturePhase::Update,
+                    ..
+                }
         );
         let effects = kylver_core::reduce_with_layout(
             &mut self.core,
@@ -654,13 +1094,116 @@ impl KylverState {
         for effect in effects {
             self.execute_effect(effect);
         }
+        let now_overview = self.core.is_overview_active();
+        if was_overview != now_overview
+            && let Some(swipe) = self.active_swipe.take()
+            && !was_overview
+            && swipe.fingers == 3
+        {
+            let cancel_effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::LayoutGesture {
+                    phase: GesturePhase::Cancel,
+                    fingers: 3,
+                    dx: 0.0,
+                    dy: 0.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                },
+                Some(&mut self.layout_registry),
+            );
+            for effect in cancel_effects {
+                self.execute_effect(effect);
+            }
+        }
+        if now_overview {
+            self.deactivate_pointer_constraint();
+        } else {
+            self.overview_pan_drag = false;
+            if !skip_tab_badge_refresh {
+                self.refresh_tab_badge_cache();
+            }
+        }
         // Keep visual state synchronized immediately for snapped live drags and newly opened windows.
-        let _ = self.reconciler.reconcile(&self.core, 0.0);
+        let animations_enabled = self.theme_store.snapshot().tokens.motion.animations_enabled;
+        let _ = self
+            .reconciler
+            .reconcile_with_animations(&self.core, 0.0, animations_enabled);
         self.sync_x11_geometries();
         if should_broadcast {
             self.push_shell_state_snapshot();
         }
+        self.decorations_dirty = true;
         self.needs_redraw = true;
+    }
+
+    fn refresh_tab_badge_cache(&mut self) {
+        #[cfg(test)]
+        {
+            self.tab_badge_refresh_count += 1;
+        }
+        let ws = self.core.active_workspace();
+        self.tab_badge_cache.retain(|&(cached_ws, id), _| {
+            cached_ws != ws
+                && self
+                    .core
+                    .window(id)
+                    .is_some_and(|w| w.workspace == cached_ws)
+        });
+        for &id in self.core.window_order() {
+            let Some(win) = self.core.window(id) else {
+                continue;
+            };
+            if win.workspace != ws {
+                continue;
+            }
+            if let Some(ref strip) = win.desired_pose.tab_strip
+                && strip.tabs.len() > 1
+            {
+                let total = strip.tabs.len();
+                for (idx, entry) in strip.tabs.iter().enumerate() {
+                    self.tab_badge_cache
+                        .insert((ws, entry.id), (idx + 1, total));
+                }
+            }
+        }
+    }
+
+    /// Computes the optional overview label badge text (`"Float"` or `"Tab N/M"`) for `id`.
+    #[must_use]
+    pub(crate) fn overview_badge_for_window(&self, id: WindowId) -> Option<String> {
+        let win = self.core.window(id)?;
+        if win.floating {
+            return Some("Float".to_owned());
+        }
+        if let Some(ref strip) = win.desired_pose.tab_strip
+            && strip.tabs.len() > 1
+            && let Some(pos) = strip.tabs.iter().position(|t| t.id == id)
+        {
+            return Some(format!("Tab {}/{}", pos + 1, strip.tabs.len()));
+        }
+        self.tab_badge_cache
+            .get(&(win.workspace, id))
+            .map(|&(idx, total)| format!("Tab {idx}/{total}"))
+    }
+
+    /// Synchronizes Wayland `app_id`/`title` or X11 `class`/`title` into [`Self::core`] whenever
+    /// it differs from the cached [`kylver_core::WindowState`] metadata.
+    pub(crate) fn sync_window_metadata(&mut self, id: WindowId) -> bool {
+        let Some(managed) = self.windows.get(&id) else {
+            return false;
+        };
+        let (app_id, title) = managed_window_metadata(managed);
+        let changed = self
+            .core
+            .window(id)
+            .is_some_and(|w| w.app_id != app_id || w.title != title);
+        if changed {
+            self.dispatch(Action::WindowMetadataChanged { id, app_id, title });
+            true
+        } else {
+            false
+        }
     }
 
     /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
@@ -669,7 +1212,6 @@ impl KylverState {
     pub fn compositor_snapshot(&self) -> CompositorSnapshot {
         let theme = self.theme_store.snapshot();
         let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
-        let out_size = self.core.output_size();
 
         let workspaces = self
             .core
@@ -685,14 +1227,21 @@ impl KylverState {
             })
             .collect();
 
-        let outputs = vec![OutputSummary {
-            name: self.output.name(),
-            width: u32::try_from(out_size.width.max(1)).unwrap_or(1),
-            height: u32::try_from(out_size.height.max(1)).unwrap_or(1),
-            refresh_mhz: u32::try_from(self.last_output_refresh_mhz.max(0)).unwrap_or(60_000),
-            scale_120: 120,
-            focused: true,
-        }];
+        let outputs = vec![self.output_info.clone()];
+        let perf_snap = self.perf.snapshot();
+        let overview = if self.core.is_overview_active() {
+            let ov = self.core.overview();
+            Some(OverviewSnapshot {
+                active: ov.active,
+                workspace: ov.workspace,
+                selected_window_id: ov.selected.map(|id| id.0),
+                window_ids: ov.items.iter().map(|id| id.0).collect(),
+                filter_query: ov.filter_query.clone(),
+                total_window_count: ov.all_items.len(),
+            })
+        } else {
+            None
+        };
 
         CompositorSnapshot {
             wayland_display: self.socket_name.clone(),
@@ -708,6 +1257,9 @@ impl KylverState {
             outputs,
             panels: self.shell.panel_summaries(),
             capture: self.capture.status_snapshot(),
+            overview,
+            compositor_fps: perf_snap.fps,
+            compositor_cpu_tenths: perf_snap.cpu_tenths,
         }
     }
 
@@ -725,12 +1277,18 @@ impl KylverState {
                     .get(&id)
                     .map(managed_window_metadata)
                     .unwrap_or_default();
-                let pose = self.visual_pose(id).unwrap_or(win_state.desired_pose);
+                let pose = self
+                    .visual_pose(id)
+                    .unwrap_or_else(|| win_state.desired_pose.clone());
+                let vis_w_f = (pose.rect.width * pose.scale).max(0.0);
+                let vis_h_f = (pose.rect.height * pose.scale).max(0.0);
+                let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+                let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
                 let geometry = [
-                    pose.rect.x.round() as i32,
-                    pose.rect.y.round() as i32,
-                    (pose.rect.width.round() as i32).max(0),
-                    (pose.rect.height.round() as i32).max(0),
+                    vis_x_f.round() as i32,
+                    vis_y_f.round() as i32,
+                    (vis_w_f.round() as i32).max(0),
+                    (vis_h_f.round() as i32).max(0),
                 ];
                 Some(WindowSummary {
                     id: id.0,
@@ -767,39 +1325,283 @@ impl KylverState {
         toml::to_string_pretty(&snap.tokens).unwrap_or_default()
     }
 
+    /// Synchronizes motion tokens (such as `motion.workspace_slide_gap`) from the active theme
+    /// snapshot into [`Self::reconciler`]'s [`SpringConfig`].
+    pub fn sync_motion_config(&mut self) {
+        let gap = self
+            .theme_store
+            .snapshot()
+            .tokens
+            .motion
+            .workspace_slide_gap;
+        let mut cfg = self.reconciler.config();
+        if (cfg.workspace_slide_gap - gap).abs() > f32::EPSILON {
+            cfg.workspace_slide_gap = gap;
+            self.reconciler.set_config(cfg);
+        }
+    }
+
     /// Reloads layered system/user theme TOML files and broadcasts `theme_changed` +
     /// `state_snapshot` to any connected `kylver-shell`.
     pub fn reload_theme(&mut self) -> Arc<ThemeSnapshot> {
         let snap = self.theme_store.reload();
+        self.sync_motion_config();
+        self.decoration_registry
+            .sync_from_theme(&snap.tokens.decoration);
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         snap
     }
 
-    /// Switches the active theme to a recognized bundled preset (e.g. `"nord"`, `"tokyo-night"`)
-    /// and broadcasts `theme_changed` + `state_snapshot`.
+    /// Switches the active theme to a recognized custom theme (`~/.config/kylver/themes/*.toml`)
+    /// or bundled preset (e.g. `"everforest"`, `"nord"`, `"tokyo-night"`), persists `preset` into
+    /// the configured user `theme.toml`, and broadcasts `theme_changed` + `state_snapshot`.
     ///
     /// # Errors
-    /// Returns an error string if `name` does not match any bundled theme preset.
+    /// Returns an error string if `name` does not match any custom or built-in theme.
     pub fn set_theme_preset(&mut self, name: &str) -> Result<Arc<ThemeSnapshot>, String> {
-        let Some(preset) = preset_by_name(name) else {
+        let Some((slug, _)) = self.theme_store.resolve_theme(name) else {
             return Err(format!("unknown theme preset `{name}`"));
         };
-        let snap = self.theme_store.replace(preset);
+        let persisted = if self.theme_store.user_path().is_some() {
+            match self.theme_store.persist_user_preset(&slug) {
+                Ok(()) => {
+                    if let Some(watcher) = &self.theme_watcher {
+                        watcher.drain();
+                    }
+                    true
+                }
+                Err(err) => {
+                    warn!(
+                        preset = %slug,
+                        error = %err,
+                        "failed to persist theme preset to theme.toml; applying in memory"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let snap = if persisted {
+            self.theme_store.reload()
+        } else {
+            self.theme_store
+                .set_theme(&slug)
+                .map_err(|err| err.to_string())?
+        };
+        self.sync_motion_config();
+        self.decoration_registry
+            .sync_from_theme(&snap.tokens.decoration);
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         Ok(snap)
     }
 
-    /// Updates the `0–200%` parametric roundness multiplier in memory and broadcasts
-    /// `theme_changed` + `state_snapshot`.
+    /// Switches the active `.luau` window decoration pack by ID or short alias (e.g. `"neon"` ->
+    /// `"kylver.neon"`), persists `decoration` into user `theme.toml`, synchronizes the active
+    /// theme token snapshot, and triggers a redraw.
+    ///
+    /// # Errors
+    /// Returns an error message if no matching decoration pack exists or loading fails.
+    pub fn set_decoration_pack(&mut self, requested: &str) -> Result<String, String> {
+        let canonical = self
+            .decoration_registry
+            .set_active(requested)
+            .map_err(|err| err.to_string())?;
+        if let Err(err) = self.theme_store.persist_user_decoration(&canonical) {
+            warn!(
+                decoration = %canonical,
+                error = %err,
+                "failed to persist decoration pack to theme.toml; applying in memory"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
+        let snap = self.theme_store.apply_override(&ThemeOverride {
+            decoration: Some(canonical.clone()),
+            ..ThemeOverride::default()
+        });
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+        Ok(canonical)
+    }
+
+    /// Rescans and reloads all `.luau` window decoration packs from disk.
+    pub fn reload_decorations(&mut self) {
+        self.decoration_registry.rescan_and_reload();
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    /// Lists discovered Kylver wallpapers for the active theme and global wallpaper folders.
+    #[must_use]
+    pub fn list_wallpapers(&self, include_all_themes: bool) -> Vec<WallpaperEntry> {
+        let active_theme = self.theme_store.snapshot().active_preset.clone();
+        discover_wallpapers_in_dirs(
+            self.theme_store.wallpaper_dirs(),
+            Some(&active_theme),
+            include_all_themes,
+        )
+    }
+
+    /// Sets the active theme's desktop wallpaper to `path` (with optional `fit`), persists the
+    /// per-theme selection to `wallpapers.toml`, and broadcasts `theme_changed` + `state_snapshot`.
+    ///
+    /// # Errors
+    /// Returns an error string if `path` does not exist or is not a supported still-image format.
+    pub fn set_wallpaper(
+        &mut self,
+        path: &str,
+        fit: Option<WallpaperFit>,
+    ) -> Result<Arc<ThemeSnapshot>, String> {
+        let raw = Path::new(path.trim());
+        if !raw.is_file() {
+            return Err(format!("wallpaper file not found: {}", raw.display()));
+        }
+        if !is_supported_wallpaper_path(raw) {
+            return Err(format!(
+                "unsupported wallpaper format (expected png, jpg, jpeg, webp, bmp, or gif): {}",
+                raw.display()
+            ));
+        }
+        let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+        let canon_str = canonical.to_string_lossy().into_owned();
+        let active_preset = self.theme_store.snapshot().active_preset.clone();
+        let persisted = if self.theme_store.wallpaper_state_path().is_some() {
+            match self
+                .theme_store
+                .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
+            {
+                Ok(()) => {
+                    if let Some(watcher) = &self.theme_watcher {
+                        watcher.drain();
+                    }
+                    true
+                }
+                Err(err) => {
+                    warn!(
+                        wallpaper = %canon_str,
+                        error = %err,
+                        "failed to persist wallpaper selection; applying in memory"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let snap = if persisted {
+            self.theme_store.reload()
+        } else {
+            self.theme_store.apply_override(&ThemeOverride {
+                wallpaper: Some(canon_str),
+                wallpaper_fit: fit,
+                ..ThemeOverride::default()
+            })
+        };
+        self.sync_motion_config();
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+        Ok(snap)
+    }
+
+    /// Clears the active theme's wallpaper back to the solid theme backdrop (`surface.base`).
+    pub fn clear_wallpaper(&mut self) -> Arc<ThemeSnapshot> {
+        let active_preset = self.theme_store.snapshot().active_preset.clone();
+        if let Err(err) = self
+            .theme_store
+            .persist_user_wallpaper(&active_preset, None, None)
+        {
+            warn!(
+                theme = %active_preset,
+                error = %err,
+                "failed to clear persisted wallpaper selection"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
+        let snap = self.theme_store.apply_override(&ThemeOverride {
+            wallpaper: Some(String::new()),
+            ..ThemeOverride::default()
+        });
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+        snap
+    }
+
+    /// Cycles forward (`delta > 0`) or backward (`delta < 0`) through discovered wallpapers for
+    /// the active theme and global folders.
+    ///
+    /// # Errors
+    /// Returns an error string if no wallpapers are found in the configured Kylver directories.
+    pub fn cycle_wallpaper(&mut self, delta: isize) -> Result<Arc<ThemeSnapshot>, String> {
+        let entries = self.list_wallpapers(false);
+        if entries.is_empty() {
+            return Err(
+                "no wallpapers found in ~/.config/kylver/wallpapers or ~/Pictures/Wallpapers"
+                    .to_owned(),
+            );
+        }
+        let current = self.theme_store.snapshot().tokens.wallpaper.clone();
+        let current_idx = current.as_deref().and_then(|cur| {
+            let cur_canon = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.into());
+            entries
+                .iter()
+                .position(|e| e.path == cur_canon || e.path.to_string_lossy() == cur)
+        });
+        let len = entries.len() as isize;
+        let next_idx = match current_idx {
+            Some(idx) => ((idx as isize + delta).rem_euclid(len)) as usize,
+            None if delta < 0 => entries.len() - 1,
+            None => 0,
+        };
+        let target = entries[next_idx].path.to_string_lossy().into_owned();
+        self.set_wallpaper(&target, None)
+    }
+
+    /// Requests `kylver-shell` to toggle the interactive `kylver.wallpaper-picker` modal.
+    pub fn open_wallpaper_picker(&mut self) -> bool {
+        if !self.shell.is_connected() {
+            debug!("ignoring OpenWallpaperPicker while kylver-shell is not connected");
+            return false;
+        }
+        let seq = self.shell.next_command_seq();
+        let args_json = r#"["kylver.wallpaper-picker"]"#;
+        self.shell
+            .send_shell_command(seq, "luau-modal", "toggle", args_json);
+        true
+    }
+
+    /// Updates the `0–200%` parametric roundness multiplier, persists it to user `theme.toml`,
+    /// and broadcasts `theme_changed` + `state_snapshot`.
     pub fn set_theme_roundness(&mut self, percent: u16) -> Arc<ThemeSnapshot> {
         let clamped_pct = percent.min(200);
         let roundness = f32::from(clamped_pct) / 100.0;
+        if let Err(err) = self.theme_store.persist_user_roundness(roundness) {
+            warn!(
+                roundness_percent = clamped_pct,
+                error = %err,
+                "failed to persist roundness to theme.toml; applying in memory"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
         let snap = self.theme_store.apply_override(&ThemeOverride {
             roundness: Some(roundness),
             ..ThemeOverride::default()
@@ -807,6 +1609,7 @@ impl KylverState {
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
         self.needs_redraw = true;
         snap
     }
@@ -818,7 +1621,7 @@ impl KylverState {
     /// Returns an error message if no registered layout plugin matches `requested`.
     pub fn set_layout(&mut self, requested: &str) -> Result<String, String> {
         let needle = requested.trim();
-        let available = self.core.available_layouts().to_vec();
+        let available = self.core.available_layouts();
         let resolved = available
             .iter()
             .find(|id| id.eq_ignore_ascii_case(needle))
@@ -831,11 +1634,8 @@ impl KylverState {
             .cloned()
             .ok_or_else(|| format!("layout `{needle}` is not registered"))?;
 
-        for _ in 0..available.len() {
-            if self.core.active_layout_id() == resolved {
-                break;
-            }
-            self.dispatch(Action::CycleWorkspaceLayout);
+        if self.core.active_layout_id() != resolved {
+            self.dispatch(Action::SetWorkspaceLayout(resolved.clone()));
         }
         Ok(resolved)
     }
@@ -851,6 +1651,69 @@ impl KylverState {
         }
         self.dispatch(Action::FocusWindow { id });
         true
+    }
+
+    /// Finds the first managed window matching `app_id` (checking live Wayland/X11 surface
+    /// metadata first and falling back to [`kylver_core::WindowState::app_id`]).
+    #[must_use]
+    pub fn find_window_by_app_id(&self, app_id: &str) -> Option<WindowId> {
+        let needle = app_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.core.window_order().iter().copied().find(|&id| {
+            if let Some(managed) = self.windows.get(&id) {
+                let (live_app_id, _) = managed_window_metadata(managed);
+                if live_app_id == needle {
+                    return true;
+                }
+            }
+            self.core.window(id).is_some_and(|win| win.app_id == needle)
+        })
+    }
+
+    /// Reloads `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
+    pub fn reload_workflows(&mut self) {
+        self.workflow_registry.rescan_and_reload();
+        if let Some(watcher) = &self.keybinds_watcher {
+            watcher.drain();
+        }
+        info!(
+            workflows = ?self.workflow_registry.loaded_ids(),
+            overrides = self.workflow_registry.overrides().bindings.len(),
+            "reloaded Luau workflows and keybinds.toml overrides"
+        );
+    }
+
+    /// Focuses an already-open `org.kylver.Settings` window (notifying its single-instance socket
+    /// asynchronously so the compositor loop never blocks) or spawns `kylver-settings` via
+    /// [`Action::Spawn`].
+    pub fn open_settings(&mut self, page: Option<String>) -> SettingsLaunchOutcome {
+        let normalized_page = page.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+
+        if let Some(window_id) = self.find_window_by_app_id(SETTINGS_APP_ID) {
+            self.focus_window(window_id);
+            let socket_path = self
+                .settings_socket_override
+                .clone()
+                .unwrap_or_else(settings_socket_path);
+            send_settings_focus_async(socket_path, normalized_page);
+            return SettingsLaunchOutcome::Focused { window_id };
+        }
+
+        #[cfg(test)]
+        let program = self
+            .settings_bin_override
+            .clone()
+            .unwrap_or_else(resolve_settings_binary);
+        #[cfg(not(test))]
+        let program = resolve_settings_binary();
+        let args: Vec<String> = normalized_page.into_iter().collect();
+        self.dispatch(Action::Spawn {
+            program: program.clone(),
+            args: args.clone(),
+        });
+        SettingsLaunchOutcome::Spawned { program, args }
     }
 
     /// Sends a graceful close request to window `id`. Returns `true` if the window exists.
@@ -932,14 +1795,24 @@ impl KylverState {
         }
     }
 
-    /// Immediately acknowledges any pending `commit_frame`s with `frame_done` when no GPU
-    /// `MemfdPanelHost` is available (headless or fallback mode).
+    /// Immediately acknowledges any pending `commit_frame`s with `frame_done` for both
+    /// `kylver_shell_panel_v1` and `kylver_rune_surface_v1` when no GPU `MemfdPanelHost` is
+    /// available (headless or fallback mode).
     pub fn ack_headless_shell_frames(&mut self) {
         for panel in self.shell.panels_mut() {
             if let Some(meta) = panel.pending_commit.take() {
                 panel.last_frame_seq = Some(meta.frame_seq);
                 if panel.resource.is_alive() {
                     panel.resource.frame_done(meta.slot_idx, meta.frame_seq);
+                }
+            }
+        }
+        let _ = self.rune_surfaces.prune_dead_surfaces();
+        for record in self.rune_surfaces.surfaces_mut() {
+            if let Some(meta) = record.pending_commit.take() {
+                record.last_frame_seq = Some(meta.frame_seq);
+                if record.resource.is_alive() {
+                    record.resource.frame_done(meta.slot_idx, meta.frame_seq);
                 }
             }
         }
@@ -1006,13 +1879,105 @@ impl KylverState {
         std::mem::replace(&mut self.needs_redraw, false)
     }
 
-    /// Advances critically damped window springs by elapsed frame time. Returns `true` if any
-    /// animation is still in progress.
+    /// Advances critically damped window pose and SSD decoration springs by elapsed frame time.
+    /// Returns `true` if any animation is still in progress.
     pub fn tick_animations(&mut self) -> bool {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
-        self.reconciler.reconcile(&self.core, dt)
+        let scale_was_animating = self.reconciler.is_scale_animating();
+        let slide_was_active = self.reconciler.is_workspace_sliding();
+        let snap = self.theme_store.snapshot();
+        let pose_anim = self.reconciler.reconcile_with_animations(
+            &self.core,
+            dt,
+            snap.tokens.motion.animations_enabled,
+        );
+        if self.decorations_dirty
+            || scale_was_animating
+            || self.reconciler.is_scale_animating()
+            || slide_was_active != self.reconciler.is_workspace_sliding()
+        {
+            self.sync_window_decorations_state(&snap);
+        }
+        let ssd_anim = self
+            .ssd_engine
+            .tick(dt, snap.tokens.motion.animations_enabled);
+        pose_anim || ssd_anim
+    }
+
+    /// Evaluates active `.luau` window decoration rules for every visible window (including
+    /// outgoing workspace windows sliding off-screen), advances decoration springs/clocks by
+    /// `dt_secs`, and prunes closed windows.
+    pub fn update_window_decorations(&mut self, dt_secs: f32) -> bool {
+        let snap = self.theme_store.snapshot();
+        self.sync_window_decorations_state(&snap);
+        self.ssd_engine
+            .tick(dt_secs, snap.tokens.motion.animations_enabled)
+    }
+
+    fn sync_window_decorations_state(&mut self, snap: &ThemeSnapshot) {
+        #[cfg(test)]
+        {
+            self.decoration_sync_count += 1;
+        }
+        let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
+        let focused_id = self.core.focused_window();
+        let grabbed_id = self.core.grabbed_window();
+        let drop_target_id = self.core.active_drop_target();
+        let overview = self.core.overview();
+        let visible_windows = self.reconciler.visible_windows(&self.core);
+
+        let windows = &self.windows;
+        let core = &self.core;
+        self.ssd_engine
+            .prune_closed_with(|id| windows.contains_key(&id) || core.window(id).is_some());
+
+        for entry in &visible_windows {
+            let Some(win) = self.core.window(entry.id) else {
+                continue;
+            };
+            let window_count = visible_windows
+                .iter()
+                .filter(|other| other.workspace == entry.workspace)
+                .count();
+            let layout_id = self.core.workspace_layout_id(entry.workspace);
+            let xwayland = matches!(self.windows.get(&entry.id), Some(ManagedWindow::X11(_)));
+            let ctx = WindowDecorationContext {
+                window_id: entry.id,
+                focused: !entry.outgoing && focused_id == Some(entry.id),
+                grabbed: !entry.outgoing && grabbed_id == Some(entry.id),
+                drop_target: !entry.outgoing && drop_target_id == Some(entry.id),
+                floating: win.floating,
+                fullscreen: win.fullscreen,
+                urgent: false,
+                xwayland,
+                is_light: snap.tokens.is_light,
+                decoration_style: entry.pose.decorations,
+                layout_id,
+                workspace: entry.workspace,
+                window_count,
+                app_id: &win.app_id,
+                title: &win.title,
+                in_overview: entry.in_overview,
+                overview_selected: entry.in_overview
+                    && !entry.outgoing
+                    && overview.selected == Some(entry.id),
+                overview_hovered: entry.in_overview
+                    && !entry.outgoing
+                    && overview.hovered == Some(entry.id),
+                scale: entry.pose.scale,
+                tab_strip: entry.pose.tab_strip.as_ref(),
+            };
+            self.ssd_engine.update_window(
+                &mut self.decoration_registry,
+                &ctx,
+                &snap.tokens,
+                theme_rev,
+            );
+        }
+
+        self.decorations_dirty = false;
     }
 
     /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose.
@@ -1020,13 +1985,19 @@ impl KylverState {
     pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
         self.reconciler
             .visual_pose(id)
-            .or_else(|| self.core.window(id).map(|w| w.desired_pose))
+            .or_else(|| self.core.window(id).map(|w| w.desired_pose.clone()))
     }
 
     fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
-        self.reconciler
-            .window_at(px, py)
-            .or_else(|| self.core.window_at(px, py))
+        if let Some(hit) = self.reconciler.window_at(px, py) {
+            return Some(hit);
+        }
+        if !self.reconciler.is_workspace_sliding()
+            && self.reconciler.visible_windows(&self.core).is_empty()
+        {
+            return self.core.window_at(px, py);
+        }
+        None
     }
 
     /// Polls the filesystem watcher (throttled to ~4 Hz) and live-reloads `.luau` layout and
@@ -1047,10 +2018,14 @@ impl KylverState {
         if changed {
             info!(
                 active_layout = %self.layout_registry.active_id(),
-                "detected Luau plugin change; reloading layouts and workflows"
+                active_decoration = %self.decoration_registry.active_id(),
+                "detected Luau plugin change; reloading layouts, decorations, and workflows"
             );
             self.layout_registry.rescan_and_reload();
             self.workflow_registry.rescan_and_reload();
+            self.decoration_registry.rescan_and_reload();
+            self.decorations_dirty = true;
+            self.needs_redraw = true;
             let available_layouts = self.layout_registry.ordered_layout_ids();
             let default_layout = self.layout_registry.active_id().to_owned();
             self.dispatch(Action::SetAvailableLayouts {
@@ -1059,11 +2034,84 @@ impl KylverState {
             });
             self.dispatch(Action::Relayout);
         }
+
+        let keybinds_changed = self
+            .keybinds_watcher
+            .as_ref()
+            .is_some_and(ThemeWatcher::poll_changed);
+        if keybinds_changed {
+            info!("detected keybinds.toml change; reloading workflows");
+            self.workflow_registry.rescan_and_reload();
+        }
+
+        let theme_changed = self
+            .theme_watcher
+            .as_ref()
+            .is_some_and(ThemeWatcher::poll_changed);
+        if theme_changed {
+            let prev = self.theme_store.snapshot();
+            let next = self.theme_store.reload();
+            if prev.tokens != next.tokens || prev.active_preset != next.active_preset {
+                info!(
+                    theme = %next.tokens.name,
+                    active_preset = %next.active_preset,
+                    decoration = %next.tokens.decoration,
+                    "detected theme.toml change; reloaded compositor theme"
+                );
+                self.sync_motion_config();
+                self.decoration_registry
+                    .sync_from_theme(&next.tokens.decoration);
+                let payload = toml::to_string_pretty(&next.tokens).unwrap_or_default();
+                self.shell.broadcast_theme_changed(&payload);
+                self.push_shell_state_snapshot();
+                self.decorations_dirty = true;
+                self.needs_redraw = true;
+            }
+        }
+
+        if self.perf.poll() {
+            self.push_shell_state_snapshot();
+        }
     }
 
-    /// Evaluates `chord` against the active `.luau` workflow plugins and dispatches any emitted
-    /// [`Action`]s through the pure Elm reducer. Returns `true` if the chord was intercepted.
+    /// Records a presented compositor frame for live FPS telemetry.
+    pub fn record_presented_frame(&mut self) {
+        self.perf.record_frame();
+    }
+
+    /// Evaluates `chord` against the active `.luau` workflow plugins (or overview keyboard handler
+    /// while overview mode is active) and dispatches any emitted [`Action`]s through the pure Elm
+    /// reducer. Returns `true` if the chord was intercepted.
     pub fn trigger_key_chord(&mut self, chord: &KeyChord) -> bool {
+        if self.core.is_overview_active() {
+            let typed_char = if !chord.modifiers.ctrl && !chord.modifiers.mod_key {
+                let mut chars = chord.key.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if !ch.is_control() => {
+                        if chord.modifiers.shift {
+                            Some(ch.to_ascii_uppercase())
+                        } else {
+                            Some(ch)
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            match self.overview_key_outcome(&chord.key, chord.modifiers, typed_char) {
+                OverviewKeyOutcome::Actions(actions) => {
+                    for action in actions {
+                        self.dispatch(action);
+                    }
+                }
+                OverviewKeyOutcome::CloseWindow(win_id) => {
+                    let _ = self.close_window(win_id);
+                }
+                OverviewKeyOutcome::Swallow => {}
+            }
+            return true;
+        }
         let ctx = self.workflow_context();
         let Some(actions) = self.workflow_registry.dispatch_key(chord, &ctx) else {
             return false;
@@ -1072,6 +2120,247 @@ impl KylverState {
             self.dispatch(action);
         }
         true
+    }
+
+    fn overview_key_outcome(
+        &self,
+        raw_key_name: &str,
+        modifiers: KeyModifiers,
+        typed_char: Option<char>,
+    ) -> OverviewKeyOutcome {
+        let key = raw_key_name.trim().to_ascii_lowercase();
+        let overview = self.core.overview();
+
+        // Check command chords first before printable text fallback.
+        if modifiers.mod_key && key == "o" {
+            return OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }]);
+        }
+
+        if modifiers.mod_key && !modifiers.ctrl && key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if (b'1'..=b'9').contains(&b) {
+                return OverviewKeyOutcome::Actions(vec![Action::SwitchWorkspace(u32::from(
+                    b - b'0',
+                ))]);
+            }
+        }
+
+        if modifiers.ctrl && !modifiers.mod_key && key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if (b'1'..=b'9').contains(&b) {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
+                    usize::from(b - b'1'),
+                )]);
+            }
+        }
+
+        match key.as_str() {
+            "iso_left_tab" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]);
+            }
+            "tab" => {
+                let delta = if modifiers.shift { -1 } else { 1 };
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(delta)]);
+            }
+            "left" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]),
+            "right" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]),
+            "home" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(0)]),
+            "end" => {
+                return if overview.items.is_empty() {
+                    OverviewKeyOutcome::Swallow
+                } else {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
+                        overview.items.len() - 1,
+                    )])
+                };
+            }
+            "up" | "prior" | "page_up" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)]);
+            }
+            "down" | "next" | "page_down" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)]);
+            }
+            "return" | "enter" | "kp_enter" => {
+                return if overview.selected.is_some() {
+                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "escape" | "esc" => {
+                return if !overview.filter_query.is_empty() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewFilterClear])
+                } else {
+                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: false }])
+                };
+            }
+            "backspace" => {
+                return if modifiers.ctrl && !modifiers.mod_key {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewFilterPopWord])
+                } else if !modifiers.ctrl && !modifiers.mod_key {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewFilterPop])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "delete" => {
+                return if let Some(sel) = overview.selected {
+                    OverviewKeyOutcome::CloseWindow(sel)
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "kp_delete" if typed_char.is_none() => {
+                return if let Some(sel) = overview.selected {
+                    OverviewKeyOutcome::CloseWindow(sel)
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "w" if modifiers.mod_key && !modifiers.ctrl => {
+                return if let Some(sel) = overview.selected {
+                    OverviewKeyOutcome::CloseWindow(sel)
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "w" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewFilterPopWord]);
+            }
+            "u" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewFilterClear]);
+            }
+            "h" | "p" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]);
+            }
+            "l" | "n" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]);
+            }
+            "k" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)]);
+            }
+            "j" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)]);
+            }
+            "space" | "spacebar" | "kp_space" => {
+                return if !modifiers.ctrl && !modifiers.mod_key && !overview.filter_query.is_empty()
+                {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewFilterAppend(" ".to_owned())])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            _ => {}
+        }
+
+        if !modifiers.ctrl
+            && !modifiers.mod_key
+            && let Some(ch) = typed_char
+            && !ch.is_control()
+        {
+            if ch.is_whitespace() && overview.filter_query.is_empty() {
+                return OverviewKeyOutcome::Swallow;
+            }
+            return OverviewKeyOutcome::Actions(vec![Action::OverviewFilterAppend(ch.to_string())]);
+        }
+
+        OverviewKeyOutcome::Swallow
+    }
+
+    /// Hit-tests currently matched active-workspace overview window cards and their underneath
+    /// label pills front-to-back using live spring-reconciled visual poses, strictly ignoring
+    /// outgoing workspace windows, filtered-out cards, and hidden/faded windows.
+    #[must_use]
+    pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
+        if !self.core.is_overview_active() {
+            return None;
+        }
+        let overview_items = &self.core.overview().items;
+        if overview_items.is_empty() {
+            return None;
+        }
+
+        for entry in self
+            .reconciler
+            .visible_windows(&self.core)
+            .into_iter()
+            .rev()
+        {
+            if entry.outgoing || entry.pose.hidden || entry.pose.opacity <= 0.01 {
+                continue;
+            }
+            if !overview_items.contains(&entry.id) {
+                continue;
+            }
+            let pose = &entry.pose;
+            let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+            let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+            let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+            let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+
+            let card_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+            if card_rect.contains(px, py) {
+                return Some(entry.id);
+            }
+
+            let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
+            let label_w = quantize_label_width(vis_w_u32) as f32;
+            let label_h = DEFAULT_LABEL_HEIGHT as f32;
+            let label_x = vis_x_f + (vis_w_f - label_w) * 0.5;
+            let label_y = vis_y_f + vis_h_f + DEFAULT_OVERVIEW_LABEL_GAP;
+            let label_rect = Rect::new(label_x, label_y, label_w, label_h);
+            if label_rect.contains(px, py) {
+                return Some(entry.id);
+            }
+        }
+        None
+    }
+
+    fn tab_indicator_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
+        if self.core.is_overview_active() {
+            return None;
+        }
+        let snap = self.theme_store.snapshot();
+        let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
+
+        for entry in self
+            .reconciler
+            .visible_windows(&self.core)
+            .into_iter()
+            .rev()
+        {
+            if entry.outgoing || entry.pose.hidden || entry.pose.opacity <= 0.01 {
+                continue;
+            }
+            let pose = &entry.pose;
+            let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+            let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+            let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+            let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+
+            if let Some(ref spec) = pose.tab_strip {
+                let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
+                let vis_h_u32 = vis_h_f.round().max(1.0) as u32;
+                if let Some(compiled) = self.ssd_engine.compile_tab_indicator(
+                    spec,
+                    vis_w_u32,
+                    vis_h_u32,
+                    &snap.tokens,
+                    theme_rev,
+                ) && let Some(clicked_id) =
+                    hit_test_tab_segment(&compiled, px - vis_x_f, py - vis_y_f)
+                {
+                    return Some(clicked_id);
+                }
+            }
+
+            // A higher-z window covering `(px, py)` occludes any lower-z tab strips beneath it.
+            let vis_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+            if vis_rect.contains(px, py) {
+                return None;
+            }
+        }
+        None
     }
 
     fn workflow_context(&self) -> WorkflowContext {
@@ -1085,6 +2374,8 @@ impl KylverState {
             window_count: self.core.window_order().len(),
             master_ratio: self.core.master_ratio(),
             focused_floating,
+            active_layout: self.core.active_layout_id().to_owned(),
+            overview_active: self.core.is_overview_active(),
         }
     }
 
@@ -1183,6 +2474,8 @@ impl KylverState {
                 }
             }
             Effect::SpawnProcess { program, args } => {
+                #[cfg(test)]
+                self.spawned_commands.push((program.clone(), args.clone()));
                 info!(
                     cmd = %program,
                     ?args,
@@ -1213,6 +2506,14 @@ impl KylverState {
                     self.shell.send_launcher_command("toggle", "");
                 } else {
                     debug!("ignoring ToggleLauncher effect while kylver-shell is not connected");
+                }
+            }
+            Effect::OpenWallpaperPicker => {
+                let _ = self.open_wallpaper_picker();
+            }
+            Effect::NextWallpaper => {
+                if let Err(err) = self.cycle_wallpaper(1) {
+                    debug!(error = %err, "NextWallpaper skipped");
                 }
             }
             Effect::OpenCaptureOverlay { mode } => {
@@ -1330,20 +2631,198 @@ impl KylverState {
         let clamped = Size::new(size.width.max(1), size.height.max(1));
         let refresh = refresh_mhz.max(1_000);
         self.last_output_refresh_mhz = refresh;
+        self.output_info.width = u32::try_from(clamped.width).unwrap_or(1);
+        self.output_info.height = u32::try_from(clamped.height).unwrap_or(1);
+        self.output_info.refresh_mhz = u32::try_from(refresh).unwrap_or(60_000);
+        self.apply_output_info_to_wayland();
+    }
+
+    /// Populates rich primary display metadata (connector name, EDID physical size, supported
+    /// modes, fractional scale, and rotation) from the active backend (`drm` / `nested`).
+    pub fn configure_primary_output(&mut self, mut info: OutputSummary) {
+        if info.scale_120 == 0 {
+            info.scale_120 = 120;
+        }
+        info.transform %= 4;
+        info.focused = true;
+        if info.description.trim().is_empty() {
+            info.description = if !info.make.is_empty() && !info.model.is_empty() {
+                format!("{} {}", info.make, info.model)
+            } else if !info.model.is_empty() {
+                info.model.clone()
+            } else {
+                info.name.clone()
+            };
+        }
+        if !info.internal {
+            info.internal = is_internal_connector(&info.name);
+        }
+        self.last_output_refresh_mhz = i32::try_from(info.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        self.output_info = info;
+        self.apply_output_info_to_wayland();
+        self.push_shell_state_snapshot();
+    }
+
+    /// Applies a `MonitorCommand::Set` update to the active output, persists it to
+    /// `~/.config/kylver/monitors.toml`, updates Wayland/shell logical geometry, and queues a
+    /// [`PendingOutputChange`] for the active hardware backend.
+    ///
+    /// # Errors
+    /// Returns an error string if the target connector name is unknown or parameters are invalid.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "maps MonitorCommand::Set fields directly without intermediate wrapper boilerplate"
+    )]
+    pub fn apply_monitor_set(
+        &mut self,
+        name: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        refresh_mhz: Option<u32>,
+        scale_120: Option<u32>,
+        transform: Option<u8>,
+        x: Option<i32>,
+        y: Option<i32>,
+        mirror_of: Option<String>,
+    ) -> Result<OutputSummary, String> {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && trimmed != self.output_info.name {
+            return Err(format!(
+                "unknown monitor `{trimmed}` (connected: {})",
+                self.output_info.name
+            ));
+        }
+
+        let mut next = self.output_info.clone();
+        if let Some(w) = width {
+            if w == 0 {
+                return Err("monitor width must be > 0".to_owned());
+            }
+            next.width = w;
+        }
+        if let Some(h) = height {
+            if h == 0 {
+                return Err("monitor height must be > 0".to_owned());
+            }
+            next.height = h;
+        }
+        if let Some(hz) = refresh_mhz {
+            if hz < 1_000 {
+                return Err("monitor refresh_mhz must be >= 1000".to_owned());
+            }
+            next.refresh_mhz = hz;
+        } else if (width.is_some() || height.is_some())
+            && !next.available_modes.is_empty()
+            && let Some(best) = next
+                .available_modes
+                .iter()
+                .filter(|m| m.width == next.width && m.height == next.height)
+                .max_by_key(|m| m.refresh_mhz)
+        {
+            next.refresh_mhz = best.refresh_mhz;
+        }
+        if let Some(s120) = scale_120 {
+            if !(60..=480).contains(&s120) {
+                return Err(format!(
+                    "monitor scale_120 must be in 60..=480 (0.5x..=4.0x), got {s120}"
+                ));
+            }
+            next.scale_120 = s120;
+        }
+        if let Some(t) = transform {
+            if t > 3 {
+                return Err(format!("monitor transform must be 0..=3, got {t}"));
+            }
+            next.transform = t;
+        }
+        if let Some(nx) = x {
+            next.x = nx;
+        }
+        if let Some(ny) = y {
+            next.y = ny;
+        }
+        if let Some(mirror) = mirror_of {
+            let trimmed_m = mirror.trim();
+            next.mirror_of = if trimmed_m.is_empty() {
+                None
+            } else {
+                Some(trimmed_m.to_owned())
+            };
+        }
+
+        self.output_info = next.clone();
+        self.last_output_refresh_mhz = i32::try_from(next.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        self.apply_output_info_to_wayland();
+
+        self.pending_output_change = Some(PendingOutputChange {
+            name: next.name.clone(),
+            width: next.width,
+            height: next.height,
+            refresh_mhz: next.refresh_mhz,
+            scale_120: next.scale_120,
+            transform: next.transform,
+            x: next.x,
+            y: next.y,
+        });
+
+        let saved = SavedMonitorConfig {
+            name: next.name.clone(),
+            width: Some(next.width),
+            height: Some(next.height),
+            refresh_mhz: Some(next.refresh_mhz),
+            scale_120: Some(next.scale_120),
+            transform: Some(next.transform),
+            x: Some(next.x),
+            y: Some(next.y),
+            mirror_of: next.mirror_of.clone(),
+        };
+        if let Err(err) = self.monitor_store.upsert_and_save(saved) {
+            warn!(error = %err, "failed to persist monitors.toml");
+        }
+
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        Ok(next)
+    }
+
+    /// Consumes a queued live output reconfiguration request for the active backend.
+    #[must_use]
+    pub fn take_pending_output_change(&mut self) -> Option<PendingOutputChange> {
+        self.pending_output_change.take()
+    }
+
+    fn apply_output_info_to_wayland(&mut self) {
+        let phys_w = i32::try_from(self.output_info.width.max(1)).unwrap_or(1);
+        let phys_h = i32::try_from(self.output_info.height.max(1)).unwrap_or(1);
+        let refresh = i32::try_from(self.output_info.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        let scale_120 = self.output_info.scale_120.max(60);
+        let scale_f64 = f64::from(scale_120) / 120.0;
+        let transform = transform_from_quarter_turns(self.output_info.transform);
         let mode = OutputMode {
-            size: (clamped.width, clamped.height).into(),
+            size: (phys_w, phys_h).into(),
             refresh,
         };
-        self.output
-            .change_current_state(Some(mode), None, None, None);
-        self.output.set_preferred(mode);
-        self.shell.configure_all_panels(
-            u32::try_from(clamped.width).unwrap_or(1),
-            u32::try_from(clamped.height).unwrap_or(1),
-            120,
-            &self.output.name(),
+        self.output.change_current_state(
+            Some(mode),
+            Some(transform),
+            Some(OutputScale::Fractional(scale_f64)),
+            Some((self.output_info.x, self.output_info.y).into()),
         );
-        self.dispatch(Action::OutputResized(clamped));
+        self.output.set_preferred(mode);
+
+        let logical = logical_output_size(
+            self.output_info.width,
+            self.output_info.height,
+            scale_120,
+            self.output_info.transform,
+        );
+        self.shell.configure_all_panels(
+            u32::try_from(logical.width.max(1)).unwrap_or(1),
+            u32::try_from(logical.height.max(1)).unwrap_or(1),
+            scale_120,
+            &self.output_info.name,
+        );
+        self.dispatch(Action::OutputResized(logical));
     }
 
     /// Consumes a pending virtual terminal switch target (`1..=12`) triggered via `Ctrl+Alt+F1..F12`.
@@ -1414,7 +2893,9 @@ impl KylverState {
         if let Some(&win_id) = self.surface_to_window.get(&surface.id())
             && let Some(win) = self.core.window(win_id)
         {
-            let pose = self.visual_pose(win_id).unwrap_or(win.desired_pose);
+            let pose = self
+                .visual_pose(win_id)
+                .unwrap_or_else(|| win.desired_pose.clone());
             let vis_w = f64::from((pose.rect.width * pose.scale).max(1.0));
             let vis_h = f64::from((pose.rect.height * pose.scale).max(1.0));
             let vis_x = f64::from(pose.rect.x)
@@ -1431,10 +2912,17 @@ impl KylverState {
             } else {
                 (0, 0).into()
             };
+            let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
             return Some(Rectangle::new(
                 (
-                    f64::from(vis_x.round() as i32 - geo_offset.x),
-                    f64::from(vis_y.round() as i32 - geo_offset.y),
+                    f64::from(
+                        vis_x.round() as i32
+                            - (f64::from(geo_offset.x) * pose_scale).round() as i32,
+                    ),
+                    f64::from(
+                        vis_y.round() as i32
+                            - (f64::from(geo_offset.y) * pose_scale).round() as i32,
+                    ),
                 )
                     .into(),
                 (vis_w, vis_h).into(),
@@ -1481,6 +2969,117 @@ impl KylverState {
         });
     }
 
+    /// Returns the active workspace layout's declared [`FocusPolicy`] (`Hover` for tiling layouts,
+    /// `Click` for floating layouts).
+    #[must_use]
+    pub fn active_focus_policy(&self) -> FocusPolicy {
+        self.layout_registry
+            .focus_policy_for(self.core.active_layout_id())
+    }
+
+    fn maybe_focus_on_hover(
+        &mut self,
+        under: Option<&FocusTarget>,
+        hit_window_id: Option<WindowId>,
+        serial: Serial,
+    ) {
+        let Some(win_id) = hit_window_id else {
+            return;
+        };
+        if self.core.focused_window() == Some(win_id) {
+            return;
+        }
+        if self.core.is_overview_active() || self.active_focus_policy() != FocusPolicy::Hover {
+            return;
+        }
+        if self.pointer.is_grabbed()
+            || self.core.active_grab().is_some()
+            || self.shell.exclusive_keyboard_surface().is_some()
+        {
+            return;
+        }
+        if !matches!(under, Some(FocusTarget::Wayland(_) | FocusTarget::X11(_))) {
+            return;
+        }
+        if !self
+            .core
+            .window(win_id)
+            .is_some_and(|w| w.desired_pose.hover_focusable)
+        {
+            return;
+        }
+        if self.popup_surface_under_pointer().is_some() {
+            return;
+        }
+        self.dispatch(Action::FocusWindow { id: win_id });
+        let expected = self.focused_window_target();
+        if self.shell.exclusive_keyboard_surface().is_none()
+            && self.keyboard.current_focus() != expected
+        {
+            let keyboard = self.keyboard.clone();
+            keyboard.set_focus(self, expected, serial);
+        }
+    }
+
+    fn handle_overview_pointer_motion(
+        &mut self,
+        next: Point<f64, Logical>,
+        delta: Point<f64, Logical>,
+        time_msec: u32,
+    ) {
+        self.pointer_location = next;
+        self.needs_redraw = true;
+        if self.overview_pan_drag {
+            if delta.x != 0.0 {
+                self.dispatch(Action::OverviewPanCamera(-delta.x as f32));
+            }
+            return;
+        }
+
+        let bar_or_overlay = self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Bar),
+            panel_layer_rank(PanelLayer::Overlay),
+        );
+        if let Some(panel_hit) = bar_or_overlay {
+            let serial = SERIAL_COUNTER.next_serial();
+            let pointer = self.pointer.clone();
+            pointer.motion(
+                self,
+                Some(panel_hit),
+                &MotionEvent {
+                    location: next,
+                    serial,
+                    time: time_msec,
+                },
+            );
+            pointer.frame(self);
+            if self.core.overview().hovered.is_some() {
+                self.dispatch(Action::OverviewHoverWindow(None));
+            }
+            return;
+        }
+
+        if self.pointer.current_focus().is_some() {
+            let serial = SERIAL_COUNTER.next_serial();
+            let pointer = self.pointer.clone();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: next,
+                    serial,
+                    time: time_msec,
+                },
+            );
+            pointer.frame(self);
+        }
+
+        let hovered = self.overview_window_at(next.x as f32, next.y as f32);
+        if hovered != self.core.overview().hovered {
+            self.dispatch(Action::OverviewHoverWindow(hovered));
+        }
+    }
+
     /// Processes a relative pointer device motion event (`libinput` / hardware mouse) with full
     /// `zwp_relative_pointer_v1` and `zwp_pointer_constraints_v1` (locked / confined) support.
     ///
@@ -1492,6 +3091,12 @@ impl KylverState {
         time_msec: u32,
         utime: u64,
     ) -> bool {
+        if self.core.is_overview_active() {
+            let next = self.clamp_pointer(self.pointer_location + delta);
+            self.handle_overview_pointer_motion(next, delta, time_msec);
+            return true;
+        }
+
         if self.core.active_grab().is_some() {
             let next = self.clamp_pointer(self.pointer_location + delta);
             self.pointer_location = next;
@@ -1604,7 +3209,9 @@ impl KylverState {
         // any pending pointer constraint on the surface under the cursor.
         let next = self.clamp_pointer(self.pointer_location + delta);
         self.pointer_location = next;
-        let under = self.surface_under_pointer();
+        let under_hit = self.surface_under_pointer_with_window();
+        let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
+        let under = under_hit.map(|(target, origin, _)| (target, origin));
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -1621,6 +3228,9 @@ impl KylverState {
         if let Some((ref target, origin)) = under {
             self.try_activate_pointer_constraint(target, origin);
         }
+        if delta.x != 0.0 || delta.y != 0.0 {
+            self.maybe_focus_on_hover(under.as_ref().map(|(t, _)| t), hit_window_id, serial);
+        }
         true
     }
 
@@ -1629,6 +3239,11 @@ impl KylverState {
         let prev = self.pointer_location;
         let pos = self.clamp_pointer(pos);
         let delta = pos - prev;
+
+        if self.core.is_overview_active() {
+            self.handle_overview_pointer_motion(pos, delta, time_msec);
+            return;
+        }
 
         if self.core.active_grab().is_some() {
             self.pointer_location = pos;
@@ -1646,7 +3261,9 @@ impl KylverState {
 
         self.pointer_location = pos;
         let serial = SERIAL_COUNTER.next_serial();
-        let under = self.surface_under_pointer();
+        let under_hit = self.surface_under_pointer_with_window();
+        let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
+        let under = under_hit.map(|(target, origin, _)| (target, origin));
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -1672,6 +3289,47 @@ impl KylverState {
         if let Some((ref target, origin)) = under {
             self.try_activate_pointer_constraint(target, origin);
         }
+        if delta.x != 0.0 || delta.y != 0.0 {
+            self.maybe_focus_on_hover(under.as_ref().map(|(t, _)| t), hit_window_id, serial);
+        }
+    }
+
+    /// Returns `true` if any mapped window, popup, override-redirect surface, cursor, or DnD icon
+    /// currently has pending `wl_surface.frame` callbacks waiting to be signaled.
+    #[must_use]
+    pub fn has_pending_frame_callbacks(&self) -> bool {
+        for window in self.windows.values() {
+            if let Some(wl) = window.wl_surface() {
+                if surface_tree_has_frame_callbacks(&wl) {
+                    return true;
+                }
+                if window.as_wayland().is_some() {
+                    for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
+                        if surface_tree_has_frame_callbacks(popup.wl_surface()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        for or_win in &self.override_redirect_windows {
+            if let Some(wl) = or_win.wl_surface()
+                && surface_tree_has_frame_callbacks(&wl)
+            {
+                return true;
+            }
+        }
+        if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status
+            && surface_tree_has_frame_callbacks(cursor_surface)
+        {
+            return true;
+        }
+        if let Some(ref dnd_icon) = self.dnd_icon
+            && surface_tree_has_frame_callbacks(&dnd_icon.surface)
+        {
+            return true;
+        }
+        false
     }
 
     /// Sends Wayland frame-done callbacks to every mapped toplevel, X11 surface, override-redirect
@@ -1756,10 +3414,74 @@ impl KylverState {
     pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
         const BTN_LEFT: u32 = 0x110;
         const BTN_RIGHT: u32 = 0x111;
+        const BTN_MIDDLE: u32 = 0x112;
 
         let serial = SERIAL_COUNTER.next_serial();
         let px = self.pointer_location.x as f32;
         let py = self.pointer_location.y as f32;
+
+        if self.core.is_overview_active() {
+            if state == ButtonState::Released && button == BTN_RIGHT && self.overview_pan_drag {
+                self.overview_pan_drag = false;
+                return;
+            }
+
+            if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self
+                .shell_panel_under_pointer_in_layers(
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
+            {
+                if state == ButtonState::Pressed
+                    && self.shell.exclusive_keyboard_surface().is_none()
+                    && self
+                        .shell
+                        .panel_for_surface(&panel_surface)
+                        .is_some_and(|p| {
+                            p.keyboard_interactivity == KeyboardInteractivity::OnDemand
+                        })
+                {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(self, Some(FocusTarget::ShellPanel(panel_surface)), serial);
+                }
+                let pointer = self.pointer.clone();
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state,
+                        serial,
+                        time: time_msec,
+                    },
+                );
+                pointer.frame(self);
+                return;
+            }
+
+            if state == ButtonState::Pressed {
+                match button {
+                    BTN_LEFT => {
+                        if let Some(win_id) = self.overview_window_at(px, py) {
+                            self.dispatch(Action::OverviewSelectWindow(win_id));
+                            self.dispatch(Action::CloseOverview { confirm: true });
+                        } else {
+                            self.dispatch(Action::CloseOverview { confirm: false });
+                        }
+                        self.refresh_pointer_focus(time_msec);
+                    }
+                    BTN_MIDDLE => {
+                        if let Some(win_id) = self.overview_window_at(px, py) {
+                            let _ = self.close_window(win_id);
+                        }
+                    }
+                    BTN_RIGHT => {
+                        self.overview_pan_drag = true;
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
 
         if state == ButtonState::Released && self.core.active_grab().is_some() {
             self.dispatch(Action::EndGrab);
@@ -1769,6 +3491,30 @@ impl KylverState {
         // When an xdg_popup or DnD grab is active, deliver button events directly to Smithay's
         // grab without starting window move/resize grabs or stealing focus mid-drag.
         if !self.pointer.is_grabbed() {
+            let has_top_panel = self
+                .shell_panel_under_pointer_in_layers(
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
+                .is_some();
+            if state == ButtonState::Pressed
+                && button == BTN_LEFT
+                && !self.is_mod_held()
+                && !has_top_panel
+                && self.popup_surface_under_pointer().is_none()
+                && let Some(clicked_id) = self.tab_indicator_window_at(px, py)
+            {
+                self.dispatch(Action::FocusWindow { id: clicked_id });
+                let expected = self.focused_window_target();
+                if self.shell.exclusive_keyboard_surface().is_none()
+                    && self.keyboard.current_focus() != expected
+                {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(self, expected, serial);
+                }
+                return;
+            }
+
             if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self.surface_under_pointer()
             {
                 if state == ButtonState::Pressed
@@ -1798,6 +3544,7 @@ impl KylverState {
                         self.dispatch(Action::BeginResize {
                             window: win_id,
                             pointer: (px, py),
+                            edges: None,
                         });
                     }
                     return;
@@ -1841,77 +3588,114 @@ impl KylverState {
         }
     }
 
-    /// Processes a backend input event (keyboard shortcuts, pointer focus, and forwarding).
+    /// Processes a raw XKB keycode press or release through the seat keyboard, VT switcher,
+    /// overview keyboard interceptor, and Luau workflow keybind registry.
+    pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let keyboard = self.keyboard.clone();
+        let mut cancel_dnd = false;
+        let mut overview_close_window: Option<WindowId> = None;
+
+        let intercepted_actions = keyboard.input::<Vec<Action>, _>(
+            self,
+            keycode,
+            key_state,
+            serial,
+            time,
+            |state, modifiers, keysym_handle| {
+                state.modifiers = *modifiers;
+                if key_state == KeyState::Pressed {
+                    if let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw()) {
+                        state.pending_vt_switch = Some(vt);
+                        return FilterResult::Intercept(Vec::new());
+                    }
+
+                    let sym = keysym_handle
+                        .raw_syms()
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| keysym_handle.modified_sym());
+                    let mod_sym = keysym_handle.modified_sym();
+
+                    if state.core.is_overview_active() {
+                        let key_mods = KeyModifiers {
+                            mod_key: modifiers.logo || modifiers.alt,
+                            shift: modifiers.shift,
+                            ctrl: modifiers.ctrl,
+                        };
+                        let typed_char = (!modifiers.ctrl && !modifiers.logo && !modifiers.alt)
+                            .then(|| mod_sym.key_char())
+                            .flatten()
+                            .filter(|ch| !ch.is_control());
+                        let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                            "ISO_Left_Tab".to_owned()
+                        } else if typed_char.is_some() && sym != mod_sym {
+                            xkb::keysym_get_name(mod_sym)
+                        } else {
+                            xkb::keysym_get_name(sym)
+                        };
+                        return match state.overview_key_outcome(&key_name, key_mods, typed_char) {
+                            OverviewKeyOutcome::Actions(actions) => {
+                                FilterResult::Intercept(actions)
+                            }
+                            OverviewKeyOutcome::CloseWindow(win_id) => {
+                                overview_close_window = Some(win_id);
+                                FilterResult::Intercept(Vec::new())
+                            }
+                            OverviewKeyOutcome::Swallow => FilterResult::Intercept(Vec::new()),
+                        };
+                    }
+
+                    if state.dnd_active && sym.raw() == xkb::keysyms::KEY_Escape {
+                        cancel_dnd = true;
+                        return FilterResult::Intercept(Vec::new());
+                    }
+                    let key_name = xkb::keysym_get_name(sym);
+                    if !key_name.is_empty() {
+                        // Keep `Super` (`Logo`) active everywhere, but stop stealing `Alt`
+                        // chords while a fullscreen app/game is active so in-game `Alt+*`
+                        // hotkeys pass through cleanly.
+                        let allow_alt_mod = !state.core.has_active_fullscreen();
+                        let chord = KeyChord::new(
+                            KeyModifiers {
+                                mod_key: modifiers.logo || (allow_alt_mod && modifiers.alt),
+                                shift: modifiers.shift,
+                                ctrl: modifiers.ctrl,
+                            },
+                            key_name,
+                        );
+                        let ctx = state.workflow_context();
+                        if let Some(actions) = state.workflow_registry.dispatch_key(&chord, &ctx) {
+                            return FilterResult::Intercept(actions);
+                        }
+                    }
+                }
+                FilterResult::Forward
+            },
+        );
+
+        if cancel_dnd {
+            self.cancel_dnd(serial, time);
+        } else if let Some(win_id) = overview_close_window {
+            let _ = self.close_window(win_id);
+        } else if let Some(actions) = intercepted_actions {
+            for action in actions {
+                self.dispatch(action);
+            }
+            // If the user switched workspaces mid-drag (e.g. `Mod+2` while dragging a
+            // file), immediately deliver `wl_data_device::enter` to the newly visible
+            // window under the pointer.
+            if self.dnd_active {
+                self.refresh_pointer_focus(time);
+            }
+        }
+    }
+
+    /// Processes a backend input event (keyboard shortcuts, pointer focus, gestures, and forwarding).
     pub fn handle_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
         match event {
             InputEvent::Keyboard { event } => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = Event::time_msec(&event);
-                let key_state = event.state();
-                let keyboard = self.keyboard.clone();
-                let mut cancel_dnd = false;
-
-                let intercepted_actions = keyboard.input::<Vec<Action>, _>(
-                    self,
-                    event.key_code(),
-                    key_state,
-                    serial,
-                    time,
-                    |state, modifiers, keysym_handle| {
-                        state.modifiers = *modifiers;
-                        if key_state == KeyState::Pressed {
-                            if let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw()) {
-                                state.pending_vt_switch = Some(vt);
-                                return FilterResult::Intercept(Vec::new());
-                            }
-                            let sym = keysym_handle
-                                .raw_syms()
-                                .first()
-                                .copied()
-                                .unwrap_or_else(|| keysym_handle.modified_sym());
-                            if state.dnd_active && sym.raw() == xkb::keysyms::KEY_Escape {
-                                cancel_dnd = true;
-                                return FilterResult::Intercept(Vec::new());
-                            }
-                            let key_name = xkb::keysym_get_name(sym);
-                            if !key_name.is_empty() {
-                                // Keep `Super` (`Logo`) active everywhere, but stop stealing `Alt`
-                                // chords while a fullscreen app/game is active so in-game `Alt+*`
-                                // hotkeys pass through cleanly.
-                                let allow_alt_mod = !state.core.has_active_fullscreen();
-                                let chord = KeyChord::new(
-                                    KeyModifiers {
-                                        mod_key: modifiers.logo || (allow_alt_mod && modifiers.alt),
-                                        shift: modifiers.shift,
-                                        ctrl: modifiers.ctrl,
-                                    },
-                                    key_name,
-                                );
-                                let ctx = state.workflow_context();
-                                if let Some(actions) =
-                                    state.workflow_registry.dispatch_key(&chord, &ctx)
-                                {
-                                    return FilterResult::Intercept(actions);
-                                }
-                            }
-                        }
-                        FilterResult::Forward
-                    },
-                );
-
-                if cancel_dnd {
-                    self.cancel_dnd(serial, time);
-                } else if let Some(actions) = intercepted_actions {
-                    for action in actions {
-                        self.dispatch(action);
-                    }
-                    // If the user switched workspaces mid-drag (e.g. `Mod+2` while dragging a
-                    // file), immediately deliver `wl_data_device::enter` to the newly visible
-                    // window under the pointer.
-                    if self.dnd_active {
-                        self.refresh_pointer_focus(time);
-                    }
-                }
+                self.handle_key_event(event.key_code(), event.state(), Event::time_msec(&event));
             }
             InputEvent::PointerMotion { event } => {
                 let _ = self.apply_relative_pointer_motion(
@@ -1944,6 +3728,33 @@ impl KylverState {
                     .or_else(|| event.amount_v120(Axis::Vertical).map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
 
+                if self.core.is_overview_active() {
+                    let delta = if horizontal.abs() > vertical.abs() {
+                        horizontal
+                    } else {
+                        vertical
+                    };
+                    if delta != 0.0 {
+                        self.dispatch(Action::OverviewPanCamera(delta as f32 * 2.5));
+                    }
+                    return;
+                }
+
+                if self.is_mod_held() {
+                    if horizontal != 0.0 || vertical != 0.0 {
+                        self.dispatch(Action::LayoutScrollAxis {
+                            dx: horizontal as f32,
+                            dy: vertical as f32,
+                            modifiers: KeyModifiers {
+                                mod_key: true,
+                                shift: self.modifiers.shift,
+                                ctrl: self.modifiers.ctrl,
+                            },
+                        });
+                    }
+                    return;
+                }
+
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
                 if horizontal != 0.0 {
                     frame = frame.value(Axis::Horizontal, horizontal);
@@ -1964,52 +3775,196 @@ impl KylverState {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
+            InputEvent::GestureSwipeBegin { event } => {
+                let fingers = event.fingers();
+                let time_ms = event.time_msec();
+                self.active_swipe = Some(ActiveSwipeGesture {
+                    fingers,
+                    accum_dx: 0.0,
+                    accum_dy: 0.0,
+                    last_time_ms: time_ms,
+                    vx: 0.0,
+                    vy: 0.0,
+                    locked_axis: None,
+                });
+                if fingers == 3 && !self.core.is_overview_active() {
+                    self.dispatch(Action::LayoutGesture {
+                        phase: GesturePhase::Begin,
+                        fingers: 3,
+                        dx: 0.0,
+                        dy: 0.0,
+                        vx: 0.0,
+                        vy: 0.0,
+                    });
+                }
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                let delta = event.delta();
+                let time_ms = event.time_msec();
+                let overview_active = self.core.is_overview_active();
+                let Some(swipe) = self.active_swipe.as_mut() else {
+                    return;
+                };
+                let dt_ms = time_ms.wrapping_sub(swipe.last_time_ms);
+                swipe.last_time_ms = time_ms;
+                swipe.accum_dx += delta.x;
+                swipe.accum_dy += delta.y;
+                let cam_dx = -delta.x * 2.0;
+                let cam_dy = -delta.y * 2.0;
+                if dt_ms > 0 && dt_ms < 500 {
+                    let dt_s = f64::from(dt_ms) / 1000.0;
+                    let inst_vx = cam_dx / dt_s;
+                    let inst_vy = cam_dy / dt_s;
+                    const VEL_SMOOTHING: f64 = 0.35;
+                    swipe.vx = swipe.vx * (1.0 - VEL_SMOOTHING) + inst_vx * VEL_SMOOTHING;
+                    swipe.vy = swipe.vy * (1.0 - VEL_SMOOTHING) + inst_vy * VEL_SMOOTHING;
+                }
+                if swipe.fingers == 3
+                    && overview_active
+                    && swipe.locked_axis.is_none()
+                    && swipe.accum_dx.abs().max(swipe.accum_dy.abs()) >= 8.0
+                {
+                    swipe.locked_axis = Some(if swipe.accum_dy.abs() > swipe.accum_dx.abs() {
+                        SwipeAxis::Vertical
+                    } else {
+                        SwipeAxis::Horizontal
+                    });
+                }
+                let fingers = swipe.fingers;
+                let locked_axis = swipe.locked_axis;
+                let vx = swipe.vx;
+                let vy = swipe.vy;
+                if fingers == 3 {
+                    if overview_active {
+                        if locked_axis == Some(SwipeAxis::Horizontal) && delta.x != 0.0 {
+                            self.dispatch(Action::OverviewPanCamera(cam_dx as f32));
+                        }
+                    } else {
+                        self.dispatch(Action::LayoutGesture {
+                            phase: GesturePhase::Update,
+                            fingers: 3,
+                            dx: cam_dx as f32,
+                            dy: cam_dy as f32,
+                            vx: vx as f32,
+                            vy: vy as f32,
+                        });
+                    }
+                }
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                let cancelled = event.cancelled();
+                let Some(swipe) = self.active_swipe.take() else {
+                    return;
+                };
+                let overview_active = self.core.is_overview_active();
+                if swipe.fingers == 3 {
+                    if !overview_active {
+                        self.dispatch(Action::LayoutGesture {
+                            phase: if cancelled {
+                                GesturePhase::Cancel
+                            } else {
+                                GesturePhase::End
+                            },
+                            fingers: 3,
+                            dx: 0.0,
+                            dy: 0.0,
+                            vx: swipe.vx as f32,
+                            vy: swipe.vy as f32,
+                        });
+                    } else if !cancelled
+                        && swipe.locked_axis == Some(SwipeAxis::Vertical)
+                        && swipe.accum_dy.abs() > 40.0
+                    {
+                        let delta = if swipe.accum_dy < 0.0 { 1 } else { -1 };
+                        self.dispatch(Action::OverviewSwitchWorkspaceDelta(delta));
+                    }
+                } else if swipe.fingers == 4 && !cancelled {
+                    if swipe.accum_dy < -40.0 && !overview_active {
+                        self.dispatch(Action::OpenOverview);
+                    } else if swipe.accum_dy > 40.0 && overview_active {
+                        self.dispatch(Action::CloseOverview { confirm: true });
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+    fn active_window_visual_pose_ref<'a>(
+        &'a self,
+        w: &'a kylver_core::WindowState,
+        sliding: bool,
+    ) -> Option<(&'a WindowPose, f32)> {
+        if let Some(visual) = self.reconciler.visual_pose_ref(w.id) {
+            Some(visual)
+        } else if !sliding {
+            Some((&w.desired_pose, 0.0))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        self.surface_under_pointer_with_window()
+            .map(|(target, origin, _)| (target, origin))
+    }
+
+    fn surface_under_pointer_with_window(
+        &self,
+    ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
         // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows
         //    (Top is skipped while a fullscreen window covers the output).
-        if let Some(hit) = self.shell_panel_under_pointer_in_layers(
+        if let Some((target, origin)) = self.shell_panel_under_pointer_in_layers(
             panel_layer_rank(PanelLayer::Top),
             panel_layer_rank(PanelLayer::Overlay),
         ) {
-            return Some(hit);
+            return Some((target, origin, None));
         }
 
         // 2. Popups and X11 override-redirect menus sit above regular windows and the bar.
-        if let Some(hit) = self.popup_surface_under_pointer() {
-            return Some(hit);
+        if let Some((target, origin)) = self.popup_surface_under_pointer() {
+            return Some((target, origin, None));
         }
 
         // 3. Docked Bar layer panels sit above managed windows (unless fullscreen).
-        if let Some(hit) = self.shell_panel_under_pointer_in_layers(
+        if let Some((target, origin)) = self.shell_panel_under_pointer_in_layers(
             panel_layer_rank(PanelLayer::Bar),
             panel_layer_rank(PanelLayer::Bar),
         ) {
-            return Some(hit);
+            return Some((target, origin, None));
         }
 
         let px = self.pointer_location.x;
         let py = self.pointer_location.y;
+        let active_ws = self.core.active_workspace();
+        let sliding = self.reconciler.is_workspace_sliding();
 
-        // Check visible windows front-to-back using Smithay's `under_from_surface_tree` so
-        // Chromium subsurfaces (video overlays, GPU canvases, tab strips) receive exact hits.
-        let mut ordered: Vec<(WindowId, WindowPose)> = self
-            .core
-            .windows_back_to_front()
-            .into_iter()
-            .map(|w| (w.id, self.visual_pose(w.id).unwrap_or(w.desired_pose)))
-            .collect();
-        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
-        ordered.reverse();
-
-        for (win_id, pose) in ordered {
+        // 4. Find the topmost visible managed window on the active workspace containing `(px, py)`
+        //    in a single zero-clone, zero-allocation pass (ordering by highest `(z_index, id)`),
+        //    then resolve subsurfaces via Smithay's `under_from_surface_tree`.
+        let mut best: Option<(i32, WindowId, f32, f32, f32)> = None;
+        for &win_id in self.core.window_order() {
+            let Some(w) = self.core.window(win_id) else {
+                continue;
+            };
+            if w.workspace != active_ws {
+                continue;
+            }
+            let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
+                continue;
+            };
+            if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
+                continue;
+            }
+            if let Some((best_z, best_id, ..)) = best
+                && (pose.z_index, win_id) <= (best_z, best_id)
+            {
+                continue;
+            }
             let vis_w = (pose.rect.width * pose.scale).max(1.0);
             let vis_h = (pose.rect.height * pose.scale).max(1.0);
             let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
-            let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
+            let vis_y = (pose.rect.y + offset_y) + (pose.rect.height - vis_h) * pose.anchor.y;
             if px < f64::from(vis_x)
                 || py < f64::from(vis_y)
                 || px >= f64::from(vis_x + vis_w)
@@ -2017,25 +3972,39 @@ impl KylverState {
             {
                 continue;
             }
-            let Some(window) = self.windows.get(&win_id) else {
+            if self
+                .windows
+                .get(&win_id)
+                .and_then(ManagedWindow::wl_surface)
+                .is_none()
+            {
                 continue;
-            };
-            let Some(wl_surface) = window.wl_surface() else {
-                continue;
-            };
+            }
+            best = Some((pose.z_index, win_id, vis_x, vis_y, pose.scale));
+        }
+
+        if let Some((_, win_id, vis_x, vis_y, scale)) = best
+            && let Some(window) = self.windows.get(&win_id)
+            && let Some(wl_surface) = window.wl_surface()
+        {
             let geo_offset = if window.as_wayland().is_some() {
                 window_geometry_offset(&wl_surface)
             } else {
                 (0, 0).into()
             };
+            let pose_scale = f64::from(scale.clamp(0.05, 8.0));
             let surface_origin: Point<f64, Logical> = (
-                f64::from(vis_x.round() as i32 - geo_offset.x),
-                f64::from(vis_y.round() as i32 - geo_offset.y),
+                f64::from(
+                    vis_x.round() as i32 - (f64::from(geo_offset.x) * pose_scale).round() as i32,
+                ),
+                f64::from(
+                    vis_y.round() as i32 - (f64::from(geo_offset.y) * pose_scale).round() as i32,
+                ),
             )
                 .into();
             let rel: Point<f64, Logical> = (px - surface_origin.x, py - surface_origin.y).into();
             if let ManagedWindow::X11(x11) = window {
-                return Some((FocusTarget::X11(x11.clone()), surface_origin));
+                return Some((FocusTarget::X11(x11.clone()), surface_origin, Some(win_id)));
             }
             if let Some((surf, sub_loc)) = under_from_surface_tree(
                 &wl_surface,
@@ -2048,9 +4017,13 @@ impl KylverState {
                     surface_origin.y + f64::from(sub_loc.y),
                 )
                     .into();
-                return Some((FocusTarget::Wayland(surf), hit_origin));
+                return Some((FocusTarget::Wayland(surf), hit_origin, Some(win_id)));
             }
-            return Some((FocusTarget::Wayland(wl_surface), surface_origin));
+            return Some((
+                FocusTarget::Wayland(wl_surface),
+                surface_origin,
+                Some(win_id),
+            ));
         }
 
         // 5. Bottom and Background shell panels sit behind managed windows.
@@ -2058,9 +4031,13 @@ impl KylverState {
             panel_layer_rank(PanelLayer::Background),
             panel_layer_rank(PanelLayer::Bottom),
         )
+        .map(|(target, origin)| (target, origin, None))
     }
 
     fn popup_surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        if self.core.is_overview_active() {
+            return None;
+        }
         let px = self.pointer_location.x;
         let py = self.pointer_location.y;
 
@@ -2081,22 +4058,46 @@ impl KylverState {
             }
         }
 
-        // 2. Check native Wayland xdg_popup trees front-to-back.
-        let mut ordered: Vec<(WindowId, WindowPose)> = self
-            .core
-            .windows_back_to_front()
-            .into_iter()
-            .map(|w| (w.id, self.visual_pose(w.id).unwrap_or(w.desired_pose)))
-            .collect();
-        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
-        ordered.reverse();
-
-        for (win_id, pose) in ordered {
+        // 2. Check native Wayland xdg_popup trees front-to-back without cloning `WindowPose`
+        //    (zero heap allocation in the common case when no popups are active).
+        let active_ws = self.core.active_workspace();
+        let sliding = self.reconciler.is_workspace_sliding();
+        let mut popup_parents: Vec<(i32, WindowId, f32, f32)> = Vec::new();
+        for &win_id in self.core.window_order() {
+            let Some(w) = self.core.window(win_id) else {
+                continue;
+            };
+            if w.workspace != active_ws {
+                continue;
+            }
             let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id) else {
                 continue;
             };
-            let win_origin_x = pose.rect.x.round() as i32;
-            let win_origin_y = pose.rect.y.round() as i32;
+            if PopupManager::popups_for_surface(toplevel.wl_surface())
+                .next()
+                .is_none()
+            {
+                continue;
+            }
+            let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
+                continue;
+            };
+            if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
+                continue;
+            }
+            popup_parents.push((pose.z_index, win_id, pose.rect.x, pose.rect.y + offset_y));
+        }
+
+        if popup_parents.len() > 1 {
+            popup_parents.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        }
+
+        for (_, win_id, win_x, win_y) in popup_parents {
+            let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id) else {
+                continue;
+            };
+            let win_origin_x = win_x.round() as i32;
+            let win_origin_y = win_y.round() as i32;
 
             // Collect popups and check topmost (last) first for nested submenus.
             let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
@@ -2160,6 +4161,35 @@ impl KylverState {
     }
 }
 
+fn surface_tree_has_frame_callbacks(surface: &WlSurface) -> bool {
+    let found = std::cell::Cell::new(false);
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| {
+            if found.get() {
+                TraversalAction::Break
+            } else {
+                TraversalAction::DoChildren(())
+            }
+        },
+        |_surf, states, &()| {
+            if !found.get()
+                && !states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .frame_callbacks
+                    .is_empty()
+            {
+                found.set(true);
+            }
+        },
+        |_, _, &()| !found.get(),
+    );
+    found.get()
+}
+
 fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
     with_surface_tree_downward(
         surface,
@@ -2196,8 +4226,9 @@ impl CompositorHandler for KylverState {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
-        let _ = add_pre_commit_hook::<Self, _>(surface, |_state, _dh, surface| {
-            with_states(surface, |states| {
+        let _ = add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let syncobj_enabled = state.drm_syncobj_state.is_some();
+            let maybe_acquire = with_states(surface, |states| {
                 let kind = {
                     let mut cached = states.cached_state.get::<SurfaceAttributes>();
                     match cached.pending().buffer.as_ref() {
@@ -2216,15 +4247,40 @@ impl CompositorHandler for KylverState {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     *guard = kind;
                 }
+                if !syncobj_enabled || kind != PendingBufferCommitKind::NewBuffer {
+                    return None;
+                }
+                let mut sync_state = states.cached_state.get::<DrmSyncobjCachedState>();
+                let pending = sync_state.pending();
+                pending.release_point.as_ref()?;
+                pending.acquire_point.clone()
             });
+            let Some(acquire_point) = maybe_acquire else {
+                return;
+            };
+            let Some(client) = surface.client() else {
+                return;
+            };
+            if acquire_point.is_signaled() {
+                return;
+            }
+            match acquire_point.generate_blocker() {
+                Ok((blocker, source)) => {
+                    add_blocker(surface, blocker);
+                    state.pending_syncobj_sources.push((client, source));
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to create DRM syncobj acquire blocker");
+                }
+            }
         });
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         self.needs_redraw = true;
-        // Read committed logical buffer dimensions, attached buffer, and surface delta BEFORE
-        // `on_commit_buffer_handler` takes the buffer assignment out of `SurfaceAttributes`.
-        let (committed_size, committed_buffer, commit_buffer_kind, buffer_delta) =
+        // Read fallback logical buffer dimensions, attached buffer, commit kind, and surface delta
+        // BEFORE `on_commit_buffer_handler` takes the buffer assignment out of `SurfaceAttributes`.
+        let (fallback_size, committed_buffer, commit_buffer_kind, buffer_delta) =
             with_states(surface, |states| {
                 let commit_kind = states
                     .data_map
@@ -2305,7 +4361,27 @@ impl CompositorHandler for KylverState {
             toplevel.send_configure();
         }
 
-        if let Some(size) = committed_size {
+        self.sync_window_metadata(win_id);
+
+        // Resolve logical committed size honoring `xdg_surface::set_window_geometry` and
+        // `wp_viewporter` destination size so Chromium delegated overlays (which may attach a 1x1
+        // `wp_single_pixel_buffer_v1` stretched via `wp_viewport` to the root surface) do not
+        // report bogus 1x1 window sizes or trigger spurious resize crossfades. For bufferless
+        // `kylver_rune_surface_v1` windows, fall back to the logical dimensions from
+        // `commit_frame`.
+        let committed_size =
+            resolve_committed_surface_size(surface, self.track_renderer_buffers, fallback_size)
+                .or_else(|| {
+                    self.rune_surfaces
+                        .surface(&surface.id())
+                        .and_then(RuneSurfaceRecord::logical_size)
+                });
+        if let Some(size) = committed_size
+            && self
+                .core
+                .window(win_id)
+                .is_none_or(|w| w.committed_size != size)
+        {
             self.dispatch(Action::WindowCommittedSize { id: win_id, size });
         }
     }
@@ -2364,6 +4440,7 @@ impl XdgShellHandler for KylverState {
         self.surface_to_window.insert(wl_id, id);
         info!(?id, "new xdg_toplevel");
         self.dispatch(Action::WindowAdded { id });
+        let _ = self.sync_window_metadata(id);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -2372,6 +4449,9 @@ impl XdgShellHandler for KylverState {
             self.windows.remove(&id);
             info!(?id, "xdg_toplevel destroyed");
             self.dispatch(Action::WindowRemoved { id });
+        }
+        if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
+            self.needs_redraw = true;
         }
     }
 
@@ -2462,6 +4542,37 @@ impl XdgShellHandler for KylverState {
         }
     }
 
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        _serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            let pointer = (
+                self.pointer_location.x as f32,
+                self.pointer_location.y as f32,
+            );
+            let mapped = match edges {
+                xdg_toplevel::ResizeEdge::Top => Some(ResizeEdges::TOP),
+                xdg_toplevel::ResizeEdge::Bottom => Some(ResizeEdges::BOTTOM),
+                xdg_toplevel::ResizeEdge::Left => Some(ResizeEdges::LEFT),
+                xdg_toplevel::ResizeEdge::Right => Some(ResizeEdges::RIGHT),
+                xdg_toplevel::ResizeEdge::TopLeft => Some(ResizeEdges::TOP_LEFT),
+                xdg_toplevel::ResizeEdge::TopRight => Some(ResizeEdges::TOP_RIGHT),
+                xdg_toplevel::ResizeEdge::BottomLeft => Some(ResizeEdges::BOTTOM_LEFT),
+                xdg_toplevel::ResizeEdge::BottomRight => Some(ResizeEdges::BOTTOM_RIGHT),
+                _ => None,
+            };
+            self.dispatch(Action::BeginResize {
+                window: id,
+                pointer,
+                edges: mapped,
+            });
+        }
+    }
+
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         surface.send_configure();
     }
@@ -2492,11 +4603,21 @@ impl XdgShellHandler for KylverState {
         }
     }
 
-    fn title_changed(&mut self, _surface: ToplevelSurface) {
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(&win_id) = self.surface_to_window.get(&surface.wl_surface().id())
+            && self.sync_window_metadata(win_id)
+        {
+            return;
+        }
         self.push_shell_state_snapshot();
     }
 
-    fn app_id_changed(&mut self, _surface: ToplevelSurface) {
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(&win_id) = self.surface_to_window.get(&surface.wl_surface().id())
+            && self.sync_window_metadata(win_id)
+        {
+            return;
+        }
         self.push_shell_state_snapshot();
     }
 }
@@ -2764,6 +4885,50 @@ delegate_pointer_constraints!(KylverState);
 delegate_xwayland_shell!(KylverState);
 delegate_xwayland_keyboard_grab!(KylverState);
 
+/// Resolves a committed surface's logical size, preferring `xdg_surface::set_window_geometry`
+/// when positive, then `wp_viewporter`-adjusted `RendererSurfaceState::surface_size` (or
+/// `ViewportCachedState::size` in headless mode), and finally raw buffer dimensions divided by
+/// `buffer_scale`.
+#[must_use]
+pub fn resolve_committed_surface_size(
+    surface: &WlSurface,
+    track_renderer_buffers: bool,
+    fallback_buffer_size: Option<Size>,
+) -> Option<Size> {
+    let xdg_geo_size = with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .and_then(|geo| {
+                (geo.size.w > 0 && geo.size.h > 0).then(|| Size::new(geo.size.w, geo.size.h))
+            })
+    });
+    if xdg_geo_size.is_some() {
+        return xdg_geo_size;
+    }
+
+    if track_renderer_buffers
+        && let Some(surf_size) = with_renderer_surface_state(surface, |rs| rs.surface_size())
+            .flatten()
+            .filter(|sz| sz.w > 0 && sz.h > 0)
+    {
+        return Some(Size::new(surf_size.w, surf_size.h));
+    }
+
+    let viewport_dst = with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<ViewportCachedState>()
+            .current()
+            .size()
+            .filter(|sz| sz.w > 0 && sz.h > 0)
+            .map(|sz| Size::new(sz.w, sz.h))
+    });
+    viewport_dst.or(fallback_buffer_size)
+}
+
 /// Returns the client-declared `xdg_surface::set_window_geometry` top-left offset (used to align
 /// CSD-shadowed clients like Chromium/GTK4 flush against compositor borders and popups).
 #[must_use]
@@ -2792,7 +4957,7 @@ pub const fn vt_switch_target(raw_keysym: u32) -> Option<i32> {
     }
 }
 
-fn managed_window_metadata(window: &ManagedWindow) -> (String, String) {
+pub(crate) fn managed_window_metadata(window: &ManagedWindow) -> (String, String) {
     match window {
         ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
             let data = states
@@ -2809,5 +4974,941 @@ fn managed_window_metadata(window: &ManagedWindow) -> (String, String) {
             )
         }),
         ManagedWindow::X11(x11) => (x11.class(), x11.title()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn set_layout_resolves_short_and_full_ids_and_rejects_unknown() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-state-set-layout-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Full ID (case-insensitive / trimmed)
+        let res = state
+            .set_layout("  kylver.dwindle  ")
+            .expect("set full dwindle id");
+        assert_eq!(res, "kylver.dwindle");
+        assert_eq!(state.core.active_layout_id(), "kylver.dwindle");
+
+        // Direct switch back via short name ("master")
+        let res = state.set_layout("master").expect("set short master id");
+        assert_eq!(res, "kylver.master");
+        assert_eq!(state.core.active_layout_id(), "kylver.master");
+
+        // Short name ("scroll") with uppercase to verify case-insensitive matching
+        let res = state.set_layout("SCROLL").expect("set short scroll id");
+        assert_eq!(res, "kylver.scroll");
+        assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+
+        // Setting the already-active layout succeeds without changing layout or dirtying redraw
+        state.needs_redraw = false;
+        let res = state
+            .set_layout("kylver.scroll")
+            .expect("re-set already active scroll id");
+        assert_eq!(res, "kylver.scroll");
+        assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+        assert!(!state.needs_redraw);
+
+        // Unknown and empty IDs return Err and leave active layout untouched
+        let err = state
+            .set_layout("nonexistent")
+            .expect_err("reject unknown layout");
+        assert!(err.contains("nonexistent"));
+        assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+
+        let empty_err = state.set_layout("   ").expect_err("reject empty layout");
+        assert!(empty_err.contains("not registered"));
+        assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+    }
+
+    #[test]
+    fn overview_key_outcome_covers_command_chords_and_filter_typing() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-keymap-unit".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "org.mozilla.firefox".to_owned(),
+            title: "Firefox".to_owned(),
+        });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w2,
+            app_id: "code-oss".to_owned(),
+            title: "Code".to_owned(),
+        });
+        state.dispatch(Action::OpenOverview);
+        assert_eq!(state.core.overview().selected, Some(w2));
+
+        let none = KeyModifiers::default();
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        let mod_key = KeyModifiers {
+            mod_key: true,
+            ..KeyModifiers::default()
+        };
+
+        // Mod+W and Delete close the currently selected window.
+        assert!(matches!(
+            state.overview_key_outcome("w", mod_key, None),
+            OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Delete", none, None),
+            OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+        // NumLock-OFF KP_Delete closes selected window; NumLock-ON KP_Decimal / printable '.'
+        // appends '.' to the filter query instead of closing.
+        assert!(matches!(
+            state.overview_key_outcome("KP_Delete", none, None),
+            OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Decimal", none, Some('.')),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterAppend(".".to_owned())]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Delete", none, Some('.')),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterAppend(".".to_owned())]
+        ));
+
+        // Space is swallowed when filter_query is empty; printable 'w' appends instead of closing.
+        assert!(matches!(
+            state.overview_key_outcome("space", none, Some(' ')),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("w", none, Some('w')),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterAppend("w".to_owned())]
+        ));
+
+        // Ctrl+W / Ctrl+BackSpace pop word; Ctrl+U clears; BackSpace pops single char.
+        assert!(matches!(
+            state.overview_key_outcome("w", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterPopWord]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("BackSpace", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterPopWord]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("BackSpace", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterPop]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("u", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterClear]
+        ));
+
+        // Ctrl+H/J/K/L, Ctrl+P/N, Mod+1..9, and Ctrl+1..9.
+        assert!(matches!(
+            state.overview_key_outcome("h", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("p", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("l", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("n", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("k", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSwitchWorkspaceDelta(-1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("j", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSwitchWorkspaceDelta(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("3", mod_key, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::SwitchWorkspace(3)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("2", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectIndex(1)]
+        ));
+
+        // Non-empty filter: Space appends ' ', Escape clears filter first.
+        state.dispatch(Action::OverviewSetFilter("zzznomatch".to_owned()));
+        assert!(state.core.overview().items.is_empty());
+        assert_eq!(state.core.overview().selected, None);
+        assert!(matches!(
+            state.overview_key_outcome("space", none, Some(' ')),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterAppend(" ".to_owned())]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Escape", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterClear]
+        ));
+        // On 0 matches: Return, End, Mod+W, Delete are all swallowed safely.
+        assert!(matches!(
+            state.overview_key_outcome("Return", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Enter", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("End", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("w", mod_key, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Delete", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+    }
+
+    #[test]
+    fn numlock_on_keypad_keys_type_into_overview_filter_instead_of_closing() {
+        const EV_NUMLOCK: u32 = 69;
+        const EV_KP1: u32 = 79;
+        const EV_KPDOT: u32 = 83;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-numlock-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "app.v1".to_owned(),
+            title: "Release 1.0".to_owned(),
+        });
+        state.dispatch(Action::OpenOverview);
+
+        // Turn NumLock ON via XKB keycode, then press KP_1 and KP_Dot (<KPDL>).
+        for (idx, ev) in [EV_NUMLOCK, EV_KP1, EV_KPDOT].into_iter().enumerate() {
+            let t = 10 + idx as u32 * 10;
+            state.handle_key_event(Keycode::new(ev + 8), KeyState::Pressed, t);
+            state.handle_key_event(Keycode::new(ev + 8), KeyState::Released, t + 1);
+        }
+        assert!(state.core.is_overview_active());
+        assert_eq!(
+            state.core.overview().filter_query,
+            "1.",
+            "NumLock-ON keypad 1 and decimal must append '1.' to overview filter"
+        );
+        assert_eq!(state.core.overview().items, vec![w1]);
+    }
+
+    #[test]
+    fn window_at_visual_does_not_phantom_hit_incoming_window_over_outgoing_region_mid_slide() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-slide-hit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Place w1 on WS 1 and w2 on WS 2, both occupying the full viewport at rest.
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.dispatch(Action::SwitchWorkspace(2));
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w2 });
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.dispatch(Action::SwitchWorkspace(1));
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+
+        // Start slide WS 1 -> WS 2 and step briefly so w1 is still near the top (`y < 0..~500`)
+        // while incoming w2 is near the bottom (`y > ~500`).
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert!(state.reconciler.is_workspace_sliding());
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.02, true);
+
+        let w2_desired = state.core.window(w2).expect("w2").desired_pose.rect;
+        let w2_visual = state.visual_pose(w2).expect("w2 visual pose").rect;
+        assert!(
+            w2_visual.y > w2_desired.y + 100.0,
+            "w2 must still be sliding up from below ({} vs {})",
+            w2_visual.y,
+            w2_desired.y
+        );
+
+        // Probe a point inside w2's un-offset `desired_pose` (which is currently occupied by
+        // outgoing w1 near the top of the screen, strictly above incoming w2's live visual top).
+        let probe_x = w2_desired.x + w2_desired.width * 0.5;
+        let probe_y = w2_desired.y + 20.0;
+        assert!(probe_y < w2_visual.y);
+        assert!(
+            state.core.window_at(probe_x, probe_y).is_some(),
+            "sanity: un-offset core desired_pose contains probe point"
+        );
+        assert_eq!(
+            state.window_at_visual(probe_x, probe_y),
+            None,
+            "window_at_visual must not fall back to un-offset core.window_at over outgoing region mid-slide"
+        );
+
+        // Probing inside incoming w2's live visual bounds still hits w2 accurately.
+        let live_y = (w2_visual.y + 20.0).min(700.0);
+        assert_eq!(
+            state.window_at_visual(probe_x, live_y).map(|(id, _, _)| id),
+            Some(w2)
+        );
+    }
+
+    #[test]
+    fn decorations_dirty_skips_idle_and_geometry_ticks_and_tracks_all_mutations_and_overview_scale()
+    {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-state-deco-dirty-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            None,
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        let step_16ms = |state: &mut KylverState| -> bool {
+            state.last_tick = Instant::now()
+                .checked_sub(std::time::Duration::from_millis(16))
+                .unwrap_or(state.last_tick);
+            state.tick_animations()
+        };
+
+        // 1. Starts dirty, clears on first tick, stays clean across idle ticks.
+        assert!(state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, 0);
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, 1);
+
+        for _ in 0..5 {
+            assert!(!step_16ms(&mut state));
+        }
+        assert!(!state.decorations_dirty);
+        assert_eq!(
+            state.decoration_sync_count, 1,
+            "idle ticks must not re-sync decorations"
+        );
+
+        // 2. Add two windows and settle their spawn scale pop-in.
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        assert!(state.decorations_dirty);
+
+        for _ in 0..180 {
+            if !step_16ms(&mut state) {
+                break;
+            }
+        }
+        assert!(!state.reconciler.is_animating());
+        assert!(!state.reconciler.is_scale_animating());
+        assert!(!state.decorations_dirty);
+        let count_after_spawn = state.decoration_sync_count;
+        for _ in 0..5 {
+            assert!(!step_16ms(&mut state));
+        }
+        assert_eq!(
+            state.decoration_sync_count, count_after_spawn,
+            "settled windows must not trigger decoration sync on idle ticks"
+        );
+
+        // 3. Pure geometry resize springs must sync once (from dispatch), NOT on subsequent
+        //    geometry-only spring frames.
+        state.dispatch(Action::ResizeFocused { dx: 120.0, dy: 0.0 });
+        assert!(state.decorations_dirty);
+        assert!(step_16ms(&mut state));
+        assert!(!state.decorations_dirty);
+        let count_after_resize_first_tick = state.decoration_sync_count;
+        assert_eq!(count_after_resize_first_tick, count_after_spawn + 1);
+        assert!(state.reconciler.is_animating());
+        assert!(!state.reconciler.is_scale_animating());
+
+        let mut extra_geometry_frames = 0_usize;
+        for _ in 0..120 {
+            let animating = step_16ms(&mut state);
+            extra_geometry_frames += 1;
+            if !animating {
+                break;
+            }
+        }
+        assert!(extra_geometry_frames > 1);
+        assert_eq!(
+            state.decoration_sync_count, count_after_resize_first_tick,
+            "pure geometry springs must not needlessly re-sync decorations"
+        );
+
+        // 4. Focus change re-dirties decorations.
+        state.dispatch(Action::FocusWindow { id: w1 });
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        // 5. Layout change re-dirties decorations.
+        let _ = state.set_layout("dwindle").expect("switch layout");
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        // 6. Theme / roundness / decoration reload re-dirty decorations.
+        let _ = state.set_theme_roundness(150);
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        let _ = state.reload_theme();
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        state.reload_decorations();
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        // 7. Window metadata change re-dirties decorations.
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "com.mitchellh.ghostty".to_owned(),
+            title: "Ghostty".to_owned(),
+        });
+        assert!(state.decorations_dirty);
+        let before = state.decoration_sync_count;
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        assert_eq!(state.decoration_sync_count, before + 1);
+
+        // Settle any pending springs before overview transition test.
+        for _ in 0..180 {
+            if !step_16ms(&mut state) {
+                break;
+            }
+        }
+
+        // 8. Overview zoom-in and zoom-out keep syncing through the EXACT final settling frame,
+        //    then stop on subsequent idle ticks.
+        state.dispatch(Action::OpenOverview);
+        assert!(state.decorations_dirty);
+        let mut synced_on_overview_settle = false;
+        for _ in 0..240 {
+            let scale_was_anim = state.reconciler.is_scale_animating();
+            let before = state.decoration_sync_count;
+            let _ = step_16ms(&mut state);
+            if scale_was_anim && !state.reconciler.is_scale_animating() {
+                assert_eq!(
+                    state.decoration_sync_count,
+                    before + 1,
+                    "overview zoom-in settling frame must sync final scale"
+                );
+                synced_on_overview_settle = true;
+                break;
+            }
+        }
+        assert!(synced_on_overview_settle);
+        let count_settled_in = state.decoration_sync_count;
+        for _ in 0..5 {
+            let _ = step_16ms(&mut state);
+        }
+        assert_eq!(
+            state.decoration_sync_count, count_settled_in,
+            "settled overview must skip redundant decoration syncs"
+        );
+
+        state.dispatch(Action::CloseOverview { confirm: false });
+        assert!(state.decorations_dirty);
+        let mut synced_on_close_settle = false;
+        for _ in 0..240 {
+            let scale_was_anim = state.reconciler.is_scale_animating();
+            let before = state.decoration_sync_count;
+            let _ = step_16ms(&mut state);
+            if scale_was_anim && !state.reconciler.is_scale_animating() {
+                assert_eq!(
+                    state.decoration_sync_count,
+                    before + 1,
+                    "overview zoom-out settling frame must sync final scale = 1.0"
+                );
+                assert_eq!(state.reconciler.visual_scale(w1), Some(1.0));
+                synced_on_close_settle = true;
+                break;
+            }
+        }
+        assert!(synced_on_close_settle);
+        let count_settled_out = state.decoration_sync_count;
+        for _ in 0..5 {
+            let _ = step_16ms(&mut state);
+        }
+        assert_eq!(state.decoration_sync_count, count_settled_out);
+    }
+
+    #[test]
+    fn pointer_motion_hover_focus_respects_policy_hover_focusable_and_workspace_slide() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_registry, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        #[derive(Default)]
+        struct HoverTestClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for HoverTestClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                xdg_surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-hover-focus-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<HoverTestClient>();
+        let qh = queue.handle();
+        let mut client = HoverTestClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<HoverTestClient>,
+                    client: &mut HoverTestClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+
+        let s1 = compositor.create_surface(&qh, ());
+        let x1 = wm_base.get_xdg_surface(&s1, &qh, ());
+        let _t1 = x1.get_toplevel(&qh, ());
+        s1.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let s2 = compositor.create_surface(&qh, ());
+        let x2 = wm_base.get_xdg_surface(&s2, &qh, ());
+        let _t2 = x2.get_toplevel(&qh, ());
+        s2.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let mut ids: Vec<WindowId> = state.windows.keys().copied().collect();
+        ids.sort();
+        assert_eq!(ids.len(), 2);
+        let (w1, w2) = (ids[0], ids[1]);
+
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        assert_eq!(state.core.focused_window(), Some(w2));
+        assert_eq!(state.active_focus_policy(), FocusPolicy::Hover);
+
+        let r1 = state.visual_pose(w1).expect("w1 pose").rect;
+        let r2 = state.visual_pose(w2).expect("w2 pose").rect;
+        let p1: Point<f64, Logical> = (
+            f64::from(r1.x + r1.width * 0.5),
+            f64::from(r1.y + r1.height * 0.5),
+        )
+            .into();
+        let p2: Point<f64, Logical> = (
+            f64::from(r2.x + r2.width * 0.5),
+            f64::from(r2.y + r2.height * 0.5),
+        )
+            .into();
+
+        // 1. Absolute pointer motion into w1 hover-focuses w1.
+        state.apply_pointer_motion(p1, 10);
+        assert_eq!(state.core.focused_window(), Some(w1));
+
+        // 2. Relative pointer motion into w2 hover-focuses w2.
+        let delta = p2 - state.pointer_location;
+        assert!(state.apply_relative_pointer_motion(delta, delta, 20, 20_000));
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        // 3. `FocusPolicy::Click` (`kylver.floating`) must NOT hover-focus w1.
+        let _ = state.set_layout("floating").expect("switch to floating");
+        assert_eq!(state.active_focus_policy(), FocusPolicy::Click);
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        let f_r1 = state.visual_pose(w1).expect("w1 floating pose").rect;
+        state.apply_pointer_motion(
+            (
+                f64::from(f_r1.x + f_r1.width * 0.5),
+                f64::from(f_r1.y + f_r1.height * 0.5),
+            )
+                .into(),
+            30,
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2),
+            "FocusPolicy::Click must not hover-focus another window"
+        );
+
+        // 4. `hover_focusable = false` on a peeking edge column in `kylver.scroll` must block
+        //    hover focus even though `surface_under_pointer_with_window` hits the surface.
+        let _ = state.set_layout("scroll").expect("switch to scroll");
+        assert_eq!(state.active_focus_policy(), FocusPolicy::Hover);
+        state.dispatch(Action::FocusWindow { id: w2 });
+        state.dispatch(Action::LayoutCommand {
+            command: "switch_preset_column_width".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        for _ in 0..120 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        let w1_scroll = state.core.window(w1).expect("w1 scroll");
+        assert!(
+            !w1_scroll.desired_pose.hover_focusable,
+            "widened column 2 must leave peeking column 1 with hover_focusable = false"
+        );
+        let w1_vis = state.visual_pose(w1).expect("w1 scroll vis").rect;
+        let peek_x = f64::from(((w1_vis.x + w1_vis.width) * 0.5).clamp(8.0, 40.0));
+        let peek_y = f64::from(w1_vis.y + w1_vis.height * 0.5);
+        state.apply_pointer_motion((peek_x, peek_y).into(), 40);
+        assert_eq!(
+            state
+                .surface_under_pointer_with_window()
+                .and_then(|(_, _, id)| id),
+            Some(w1),
+            "pointer must hit peeking w1 surface"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2),
+            "hover_focusable = false must prevent hover-focusing peeking column w1"
+        );
+
+        // 5. Mid-workspace-slide hit-testing must never phantom-hit an incoming WS 2 window over
+        //    the outgoing WS 1 region.
+        let _ = state.set_layout("master").expect("switch back to master");
+        state.dispatch(Action::SwitchWorkspace(2));
+        let s3 = compositor.create_surface(&qh, ());
+        let x3 = wm_base.get_xdg_surface(&s3, &qh, ());
+        let _t3 = x3.get_toplevel(&qh, ());
+        s3.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let w3 = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != w1 && id != w2)
+            .expect("w3 on WS 2");
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.dispatch(Action::SwitchWorkspace(1));
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+
+        // Start slide WS 1 -> WS 2 and step briefly so incoming w3 is still near the bottom.
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert!(state.reconciler.is_workspace_sliding());
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.02, true);
+        let w3_desired = state.core.window(w3).expect("w3").desired_pose.rect;
+        let w3_visual = state.visual_pose(w3).expect("w3 visual").rect;
+        assert!(w3_visual.y > w3_desired.y + 100.0);
+
+        let probe_x = f64::from(w3_desired.x + w3_desired.width * 0.5);
+        let outgoing_y = f64::from(w3_desired.y + 20.0);
+        state.apply_pointer_motion((probe_x, outgoing_y).into(), 50);
+        assert_eq!(
+            state
+                .surface_under_pointer_with_window()
+                .and_then(|(_, _, id)| id),
+            None,
+            "surface_under_pointer_with_window must not phantom-hit incoming w3 over outgoing WS 1 region mid-slide"
+        );
+
+        let incoming_y = f64::from((w3_visual.y + 20.0).min(700.0));
+        state.apply_pointer_motion((probe_x, incoming_y).into(), 60);
+        assert_eq!(
+            state
+                .surface_under_pointer_with_window()
+                .and_then(|(_, _, id)| id),
+            Some(w3),
+            "pointer inside incoming w3 live visual bounds must hit w3"
+        );
+    }
+
+    #[test]
+    fn dispatch_trims_tab_badge_cache_refreshes_while_preserving_overview_badges() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-tab-badge-trim-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.scroll"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState with kylver.scroll");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        let w3 = state.core.allocate_window_id();
+
+        // Each non-skipped action refreshes `tab_badge_cache` exactly ONCE (not twice!).
+        let before = state.tab_badge_refresh_count;
+        state.dispatch(Action::WindowAdded { id: w1 });
+        assert_eq!(state.tab_badge_refresh_count, before + 1);
+        state.dispatch(Action::WindowAdded { id: w2 });
+        assert_eq!(state.tab_badge_refresh_count, before + 2);
+        state.dispatch(Action::WindowAdded { id: w3 });
+        assert_eq!(state.tab_badge_refresh_count, before + 3);
+
+        // Combine w1 and w2 into a tabbed column.
+        state.dispatch(Action::FocusWindow { id: w2 });
+        let before_tab_ops = state.tab_badge_refresh_count;
+        state.dispatch(Action::LayoutCommand {
+            command: "consume_or_expel_left".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        assert_eq!(state.tab_badge_refresh_count, before_tab_ops + 1);
+        state.dispatch(Action::LayoutCommand {
+            command: "toggle_column_tabbed_display".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        assert_eq!(state.tab_badge_refresh_count, before_tab_ops + 2);
+
+        // High-frequency / focus-only actions MUST skip `refresh_tab_badge_cache()` completely.
+        let count_before_skips = state.tab_badge_refresh_count;
+        state.dispatch(Action::FocusWindow { id: w3 });
+        state.dispatch(Action::FocusWindow { id: w1 });
+        state.dispatch(Action::UpdateGrab {
+            pointer: (100.0, 100.0),
+        });
+        state.dispatch(Action::WindowCommittedSize {
+            id: w1,
+            size: Size::new(640, 700),
+        });
+        state.dispatch(Action::LayoutGesture {
+            phase: GesturePhase::Update,
+            fingers: 3,
+            dx: 12.0,
+            dy: 0.0,
+            vx: 50.0,
+            vy: 0.0,
+        });
+        assert_eq!(
+            state.tab_badge_refresh_count, count_before_skips,
+            "focus-only and high-frequency actions must not scan tab badges"
+        );
+
+        // Entering overview snapshots `tab_badge_cache` exactly ONCE and keeps badges accurate!
+        state.dispatch(Action::OpenOverview);
+        assert_eq!(
+            state.tab_badge_refresh_count,
+            count_before_skips + 1,
+            "entering overview must snapshot tab badges once before stripping tab_strip"
+        );
+        assert_eq!(
+            state.overview_badge_for_window(w1).as_deref(),
+            Some("Tab 1/2")
+        );
+        assert_eq!(
+            state.overview_badge_for_window(w2).as_deref(),
+            Some("Tab 2/2")
+        );
+        assert_eq!(state.overview_badge_for_window(w3), None);
+
+        // Overview hover/pan/filter actions also skip `refresh_tab_badge_cache()`.
+        let count_in_overview = state.tab_badge_refresh_count;
+        state.dispatch(Action::OverviewHoverWindow(Some(w1)));
+        state.dispatch(Action::OverviewPanCamera(24.0));
+        state.dispatch(Action::OverviewFilterAppend("a".to_owned()));
+        state.dispatch(Action::OverviewFilterPop);
+        state.dispatch(Action::OverviewFilterPopWord);
+        state.dispatch(Action::OverviewFilterClear);
+        state.dispatch(Action::OverviewSetFilter("test".to_owned()));
+        assert_eq!(state.tab_badge_refresh_count, count_in_overview);
     }
 }

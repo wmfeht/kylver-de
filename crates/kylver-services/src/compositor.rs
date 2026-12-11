@@ -88,9 +88,13 @@ impl KylverCompositorSnapshot {
                     refresh_mhz: 60_000,
                     scale_120: 120,
                     focused: true,
+                    ..OutputSummary::default()
                 }],
                 panels: Vec::new(),
                 capture: Default::default(),
+                overview: None,
+                compositor_fps: 60,
+                compositor_cpu_tenths: 12,
             },
             connected: false,
         }
@@ -210,6 +214,18 @@ impl KylverCompositorSnapshot {
     pub const fn roundness_percent(&self) -> u16 {
         self.raw.roundness_percent
     }
+
+    /// Returns the compositor's recent presented frame rate (frames per second).
+    #[must_use]
+    pub const fn compositor_fps(&self) -> u32 {
+        self.raw.compositor_fps
+    }
+
+    /// Returns the `kylver` compositor process CPU load in tenths of a percent (`34` = `3.4%`).
+    #[must_use]
+    pub const fn compositor_cpu_tenths(&self) -> u32 {
+        self.raw.compositor_cpu_tenths
+    }
 }
 
 impl From<CompositorSnapshot> for KylverCompositorSnapshot {
@@ -295,9 +311,13 @@ mod tests {
                 refresh_mhz: 240_000,
                 scale_120: 120,
                 focused: true,
+                ..OutputSummary::default()
             }],
             panels: Vec::new(),
             capture: Default::default(),
+            overview: None,
+            compositor_fps: 144,
+            compositor_cpu_tenths: 28,
         };
 
         let snap = KylverCompositorSnapshot::from_protocol(proto);

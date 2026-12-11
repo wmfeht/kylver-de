@@ -2,12 +2,14 @@
 //! user workflow runtime, declarative shell extension [`ViewNode`] IR, [`HostBridge`] API,
 //! [`ExtensionManager`], and live hot-reload filesystem watchers.
 
+pub mod decoration;
 pub mod error;
 pub mod ext_api;
 pub mod ext_manifest;
 pub mod ext_runtime;
 pub mod ext_watcher;
 pub mod host_bridge;
+pub mod keybinds;
 pub mod layout;
 pub mod manifest;
 pub mod sandbox;
@@ -15,6 +17,9 @@ pub mod view_node;
 pub mod watcher;
 pub mod workflow;
 
+pub use decoration::{
+    DecorationPluginRegistry, LuauDecorationPlugin, MINIMAL_DECORATION_ID, NEON_DECORATION_ID,
+};
 pub use error::{HostError, HostResult, LuauError};
 pub use ext_api::{ExtensionBindings, register_shell_module};
 pub use ext_manifest::{
@@ -31,12 +36,17 @@ pub use host_bridge::{
     MIN_EVERY_MS, MIN_WALL_CLOCK_MS, NoopHostBridge, OverlayInputMode, ProcessRunOutput,
     ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
+pub use keybinds::{
+    BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, KeybindCategory, KeybindOverrides, KeybindSpec,
+    MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, builtin_keybind_by_id, default_keybinds_path,
+    detect_conflicts, format_key_chord, validate_chord,
+};
 pub use layout::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
     DEFAULT_SCROLL_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin,
 };
-pub use manifest::{Capability, DefaultValue, PluginKind, PluginManifest};
-pub use sandbox::DEFAULT_LAYOUT_BUDGET;
+pub use manifest::{Capability, DefaultValue, FocusPolicy, PluginKind, PluginManifest};
+pub use sandbox::{DEFAULT_DECORATION_BUDGET, DEFAULT_LAYOUT_BUDGET};
 pub use view_node::{
     ActionBinding, ActionRef, Align, BarSlotKind, BoxShadowSpec, ButtonVariant, CanvasOp,
     CanvasPoint, ChoiceOption, EdgeInsets, EffectSequencePreset, EffectSequenceSpec, FontWeight,
@@ -69,9 +79,14 @@ mod tests {
                 focused: idx + 1 == count,
                 weight: 1.0,
                 committed_size: Size::default(),
+                app_id: String::new(),
+                title: String::new(),
+                floating: false,
+                fullscreen: false,
             })
             .collect();
         LayoutInput {
+            workspace: 1,
             layout_id: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
             output_size: Size::new(1000, 600),
             top_inset: 0,
@@ -195,9 +210,9 @@ mod tests {
             w.focused = w.id == WindowId(2);
         }
         let f_poses = reg.compute(&float_input).expect("compute floating");
-        let f1 = f_poses[&WindowId(1)];
-        let f2 = f_poses[&WindowId(2)];
-        let f3 = f_poses[&WindowId(3)];
+        let f1 = &f_poses[&WindowId(1)];
+        let f2 = &f_poses[&WindowId(2)];
+        let f3 = &f_poses[&WindowId(3)];
         assert_eq!(f1.decorations, DecorationStyle::FloatingTitlebar);
         assert!(f2.rect.x > f1.rect.x && f2.rect.y > f1.rect.y);
         assert!(f3.rect.x > f2.rect.x && f3.rect.y > f2.rect.y);
@@ -310,6 +325,8 @@ return {
             window_count: 2,
             master_ratio: 0.55,
             focused_floating: false,
+            active_layout: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+            overview_active: false,
         };
 
         let close_actions = plugin
@@ -337,6 +354,110 @@ return {
         assert_eq!(
             resize_actions,
             vec![kylver_core::Action::ResizeFocused { dx: 64.0, dy: 0.0 }]
+        );
+
+        let settings_actions = plugin
+            .trigger(&KeyChord::parse("Mod+Comma").expect("parse"), &ctx)
+            .expect("trigger Mod+Comma")
+            .expect("Mod+Comma bound");
+        assert_eq!(
+            settings_actions,
+            vec![kylver_core::Action::Spawn {
+                program: "kylver-settings".to_owned(),
+                args: Vec::new(),
+            }]
+        );
+
+        let prev_ws_actions = plugin
+            .trigger(&KeyChord::parse("Mod+Grave").expect("parse"), &ctx)
+            .expect("trigger Mod+Grave")
+            .expect("Mod+Grave bound");
+        assert_eq!(
+            prev_ws_actions,
+            vec![kylver_core::Action::FocusWorkspacePrevious]
+        );
+    }
+
+    #[test]
+    fn workflow_registry_rebinds_chords_and_resize_step_via_keybind_overrides() {
+        use std::collections::BTreeMap;
+
+        let workflows_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let tmp = TempDir::new().expect("tempdir");
+        let keybinds_path = tmp.path().join("keybinds.toml");
+
+        let overrides = KeybindOverrides {
+            resize_step_px: Some(96),
+            bindings: BTreeMap::from([
+                ("launcher_toggle".to_owned(), "Mod+D".to_owned()),
+                // Invalid chord override is ignored gracefully and keeps default Mod+W.
+                ("window_close".to_owned(), "Mod+".to_owned()),
+            ]),
+        };
+        overrides
+            .save_atomic(&keybinds_path)
+            .expect("save keybinds.toml");
+
+        let mut registry = WorkflowRegistry::discover_with_keybinds_path(
+            vec![workflows_root],
+            Some(keybinds_path.clone()),
+        );
+        let ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 2,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+            overview_active: false,
+        };
+
+        // Mod+D now toggles the launcher while Mod+Space is no longer bound.
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+D").expect("parse Mod+D"), &ctx),
+            Some(vec![kylver_core::Action::ToggleLauncher])
+        );
+        assert_eq!(
+            registry.dispatch_key(
+                &KeyChord::parse("Mod+Space").expect("parse Mod+Space"),
+                &ctx
+            ),
+            None
+        );
+
+        // Invalid override for window_close fell back cleanly to Mod+W.
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+W").expect("parse Mod+W"), &ctx),
+            Some(vec![kylver_core::Action::CloseFocused])
+        );
+
+        // resize_step_px override flows into kylver.defaults.resize_step_px.
+        assert_eq!(
+            registry.dispatch_key(
+                &KeyChord::parse("Mod+Right").expect("parse Mod+Right"),
+                &ctx
+            ),
+            Some(vec![kylver_core::Action::ResizeFocused {
+                dx: 96.0,
+                dy: 0.0,
+            }])
+        );
+
+        // Updating keybinds.toml on disk and calling rescan_and_reload picks up changes live.
+        KeybindOverrides::default()
+            .save_atomic(&keybinds_path)
+            .expect("reset keybinds.toml");
+        registry.rescan_and_reload();
+        assert_eq!(
+            registry.dispatch_key(
+                &KeyChord::parse("Mod+Space").expect("parse Mod+Space"),
+                &ctx
+            ),
+            Some(vec![kylver_core::Action::ToggleLauncher])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+D").expect("parse Mod+D"), &ctx),
+            None
         );
     }
 
@@ -377,6 +498,8 @@ return M
             window_count: 0,
             master_ratio: 0.55,
             focused_floating: false,
+            active_layout: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+            overview_active: false,
         };
 
         let err = plugin
@@ -389,6 +512,418 @@ return M
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn stateful_layout_hooks_per_workspace_isolation_and_hot_reload_preservation() {
+        use std::collections::BTreeMap;
+
+        use kylver_core::{
+            Direction, LayoutEvent, LayoutValue, Rect, TabPosition, WorkspaceTarget,
+        };
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().join("layouts");
+        let plugin_dir = root.join("stateful");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+        std::fs::write(
+            plugin_dir.join("manifest.toml"),
+            r#"
+id = "test.stateful"
+name = "Stateful"
+kind = "layout"
+entry = "layout.luau"
+"#,
+        )
+        .expect("write manifest");
+
+        let v1_script = r#"
+local M = {}
+
+function M.init_workspace(ctx)
+    return {
+        version = 1,
+        workspace = ctx.workspace,
+        offset_x = 0,
+        tabbed = false,
+        events_seen = 0,
+    }
+end
+
+function M.on_event(state, event, ctx)
+    state.events_seen = state.events_seen + 1
+    if event.type == "focus_direction" and event.dir == "right" then
+        state.offset_x = state.offset_x + 50
+        return state, {
+            handled = true,
+            snap_springs = true,
+            drop_preview = { x = 10, y = 20, width = 300, height = 400 },
+        }
+    end
+    return state, { handled = false }
+end
+
+function M.on_command(state, command, args, ctx)
+    if command == "shift" then
+        state.offset_x = state.offset_x + (args.px or 0)
+        return state, {
+            handled = true,
+            switch_workspace = args.switch_ws,
+        }
+    elseif command == "toggle_tabs" then
+        state.tabbed = not state.tabbed
+        return state, { handled = true }
+    end
+    return state, { handled = false }
+end
+
+function M.overview_order(state, ctx)
+    local ids = {}
+    for i = #ctx.windows, 1, -1 do
+        table.insert(ids, ctx.windows[i].id)
+    end
+    return ids
+end
+
+function M.compute(ctx, state)
+    local out = {}
+    for idx, w in ipairs(ctx.windows) do
+        local is_hidden = state.tabbed and idx > 1
+        local strip = nil
+        if state.tabbed and idx == 1 then
+            strip = {
+                position = "left",
+                place_within_column = true,
+                tabs = {
+                    { id = ctx.windows[1].id, active = true, urgent = false },
+                    { id = ctx.windows[#ctx.windows].id, active = false, urgent = true },
+                },
+            }
+        end
+        out[w.id] = {
+            rect = { x = state.offset_x + (idx - 1) * 400, y = 0, width = 400, height = 600 },
+            hidden = is_hidden,
+            hover_focusable = idx == 1,
+            decorations = if strip then "tab_strip" else "tiling_border",
+            tab_strip = strip,
+        }
+    end
+    return out
+end
+
+return M
+"#;
+        std::fs::write(plugin_dir.join("layout.luau"), v1_script).expect("write v1");
+
+        let mut reg = LayoutPluginRegistry::discover(vec![root], Some("test.stateful"));
+        assert!(reg.is_plugin_loaded());
+
+        let mut ws1_in = sample_input(2, 0.5);
+        ws1_in.workspace = 1;
+        ws1_in.layout_id = "test.stateful".to_owned();
+        ws1_in.windows[0].app_id = "foot".to_owned();
+        ws1_in.windows[0].title = "shell".to_owned();
+
+        let mut ws2_in = sample_input(2, 0.5);
+        ws2_in.workspace = 2;
+        ws2_in.layout_id = "test.stateful".to_owned();
+
+        // Dispatch on_event on workspace 1 only.
+        let fx = reg
+            .on_event(
+                1,
+                &LayoutEvent::FocusDirection {
+                    dir: Direction::Right,
+                },
+                &ws1_in,
+            )
+            .expect("on_event");
+        assert!(fx.handled);
+        assert!(fx.snap_springs);
+        assert_eq!(fx.drop_preview, Some(Rect::new(10.0, 20.0, 300.0, 400.0)));
+
+        // Dispatch on_command on workspace 1 (shift +75) and workspace 2 (shift +200).
+        let mut args1 = BTreeMap::new();
+        args1.insert("px".to_owned(), LayoutValue::Int(75));
+        args1.insert(
+            "switch_ws".to_owned(),
+            LayoutValue::String("down".to_owned()),
+        );
+        let cmd_fx = reg
+            .on_command(1, "shift", &args1, &ws1_in)
+            .expect("on_command ws1");
+        assert!(cmd_fx.handled);
+        assert_eq!(cmd_fx.switch_workspace, Some(WorkspaceTarget::Down));
+
+        let _ = reg
+            .on_command(1, "toggle_tabs", &BTreeMap::new(), &ws1_in)
+            .expect("toggle tabs");
+
+        let mut args2 = BTreeMap::new();
+        args2.insert("px".to_owned(), LayoutValue::Int(200));
+        let _ = reg
+            .on_command(2, "shift", &args2, &ws2_in)
+            .expect("on_command ws2");
+
+        // Verify per-workspace isolation + hidden/hover_focusable/tab_strip parsing.
+        let poses_ws1 = reg.compute(&ws1_in).expect("compute ws1");
+        let p1 = &poses_ws1[&WindowId(1)];
+        let p2 = &poses_ws1[&WindowId(2)];
+        assert_eq!(p1.rect.x, 125.0); // 50 + 75
+        assert!(!p1.hidden);
+        assert!(p1.hover_focusable);
+        assert!(p2.hidden);
+        assert!(!p2.hover_focusable);
+        let strip = p1.tab_strip.as_ref().expect("tab strip parsed");
+        assert_eq!(strip.position, TabPosition::Left);
+        assert!(strip.place_within_column);
+        assert_eq!(strip.tabs.len(), 2);
+        assert!(strip.tabs[0].active);
+        assert!(strip.tabs[1].urgent);
+
+        let poses_ws2 = reg.compute(&ws2_in).expect("compute ws2");
+        assert_eq!(poses_ws2[&WindowId(1)].rect.x, 200.0);
+        assert!(!poses_ws2[&WindowId(2)].hidden);
+
+        // Verify overview_order hook returns reversed order.
+        assert_eq!(
+            reg.overview_order(1, &ws1_in),
+            Some(vec![WindowId(2), WindowId(1)])
+        );
+
+        // LIVE HOT-RELOAD: rewrite script with `migrate_workspace` adding +10 bonus during v1->v2
+        // migration, reload registry, and verify BOTH workspaces survive intact!
+        let v2_script = format!(
+            "{}\n",
+            v1_script.replace(
+                "function M.init_workspace(ctx)",
+                r#"function M.migrate_workspace(saved, ctx)
+    saved.version = 2
+    saved.offset_x = (saved.offset_x or 0) + 10
+    return saved
+end
+
+function M.init_workspace(ctx)"#,
+            )
+        );
+        std::fs::write(plugin_dir.join("layout.luau"), v2_script).expect("write v2");
+        reg.rescan_and_reload();
+        assert!(reg.is_plugin_loaded());
+
+        let reloaded_ws1 = reg.compute(&ws1_in).expect("compute reloaded ws1");
+        let reloaded_ws2 = reg.compute(&ws2_in).expect("compute reloaded ws2");
+        assert_eq!(reloaded_ws1[&WindowId(1)].rect.x, 135.0); // 125 preserved + 10 migrated
+        assert!(reloaded_ws1[&WindowId(2)].hidden); // tabbed flag preserved!
+        assert_eq!(reloaded_ws2[&WindowId(1)].rect.x, 210.0); // 200 preserved + 10 migrated
+
+        // Drop workspace 1 state -> resets cleanly to init_workspace (offset_x = 0).
+        reg.drop_workspace_state(1);
+        let reset_ws1 = reg.compute(&ws1_in).expect("compute reset ws1");
+        assert_eq!(reset_ws1[&WindowId(1)].rect.x, 0.0);
+        assert!(!reset_ws1[&WindowId(2)].hidden);
+    }
+
+    #[test]
+    fn workflow_new_generic_actions_context_fields_and_fallback_overview_bind() {
+        use std::collections::BTreeMap;
+
+        use kylver_core::{Action, Direction, LayoutValue};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("modern_binds");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            r#"
+id = "test.modern"
+name = "Modern"
+kind = "workflow"
+entry = "keybinds.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            dir.join("keybinds.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+O", function(_ctx)
+        return { kylver.action.toggle_overview() }
+    end)
+    kylver.bind("Mod+H", function(ctx)
+        if ctx.active_layout == "kylver.scroll" and not ctx.overview_active then
+            return { kylver.action.focus_direction("left") }
+        end
+        return { kylver.action.focus_prev() }
+    end)
+    kylver.bind("Mod+Ctrl+L", function(_ctx)
+        return { kylver.action.move_direction("right") }
+    end)
+    kylver.bind("Mod+Shift+F", function(_ctx)
+        return { kylver.action.toggle_fullscreen() }
+    end)
+    kylver.bind("Mod+Shift+V", function(_ctx)
+        return { kylver.action.switch_focus_floating_tiling() }
+    end)
+    kylver.bind("Mod+PageDown", function(_ctx)
+        return { kylver.action.focus_workspace_delta(1) }
+    end)
+    kylver.bind("Mod+Grave", function(_ctx)
+        return { kylver.action.focus_workspace_previous() }
+    end)
+    kylver.bind("Mod+R", function(_ctx)
+        return { kylver.action.layout_command("switch_preset_column_width", { backwards = true, step = "next" }) }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write script");
+
+        let plugin = LuauWorkflowPlugin::load_dir(&dir).expect("load modern workflow");
+        let ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 2,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+            overview_active: false,
+        };
+
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+O").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::ToggleOverview]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+H").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::FocusDirection(Direction::Left)]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+Ctrl+L").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::MoveDirection(Direction::Right)]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+Shift+F").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::ToggleFullscreen]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+Shift+V").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::SwitchFocusBetweenFloatingAndTiling]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+PageDown").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::FocusWorkspaceDelta(1)]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+Grave").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::FocusWorkspacePrevious]
+        );
+
+        let mut expected_args = BTreeMap::new();
+        expected_args.insert("backwards".to_owned(), LayoutValue::Bool(true));
+        expected_args.insert("step".to_owned(), LayoutValue::String("next".to_owned()));
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+R").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::LayoutCommand {
+                command: "switch_preset_column_width".to_owned(),
+                args: expected_args,
+            }]
+        );
+
+        // Fallback keybinds (empty registry) map Mod+O to ToggleOverview.
+        let empty_reg = WorkflowRegistry::discover(Vec::new());
+        assert_eq!(
+            empty_reg.dispatch_key(&KeyChord::parse("Mod+O").expect("parse"), &ctx),
+            Some(vec![Action::ToggleOverview])
+        );
+    }
+
+    #[test]
+    fn workflow_nil_return_passes_through_while_empty_table_intercepts() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("passthrough_binds");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            r#"
+id = "test.passthrough"
+name = "Passthrough"
+kind = "workflow"
+entry = "keybinds.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            dir.join("keybinds.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+T", function(ctx)
+        if ctx.active_layout == "kylver.scroll" then
+            return { kylver.action.layout_command("toggle_column_tabbed_display") }
+        end
+        return nil
+    end)
+    kylver.bind("Mod+X", function(_ctx)
+        return {}
+    end)
+end
+return M
+"#,
+        )
+        .expect("write script");
+
+        let registry = WorkflowRegistry::discover(vec![tmp.path().to_path_buf()]);
+        let master_ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 1,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+            overview_active: false,
+        };
+        let scroll_ctx = WorkflowContext {
+            active_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+            ..master_ctx.clone()
+        };
+
+        let mod_t = KeyChord::parse("Mod+T").expect("parse Mod+T");
+        let mod_x = KeyChord::parse("Mod+X").expect("parse Mod+X");
+
+        // Returning `nil` means "not handled" -> pass through to clients (`None`).
+        assert_eq!(registry.dispatch_key(&mod_t, &master_ctx), None);
+        // Active scroll layout handles `Mod+T`.
+        assert!(registry.dispatch_key(&mod_t, &scroll_ctx).is_some());
+        // Returning `{}` explicitly intercepts with zero actions (`Some(vec![])`).
+        assert_eq!(registry.dispatch_key(&mod_x, &master_ctx), Some(Vec::new()));
     }
 }
 
@@ -1529,5 +2064,68 @@ return M
             matches!(timeout_err, LuauError::InterruptTimeout { .. }),
             "expected InterruptTimeout, got {timeout_err:?}"
         );
+    }
+
+    #[test]
+    fn host_bridge_panic_is_caught_across_luau_ffi_boundary() {
+        struct PanickingBridge;
+        impl HostBridge for PanickingBridge {
+            fn pipewire_call(
+                &self,
+                _ext_id: &str,
+                _method: &str,
+                _params: serde_json::Value,
+            ) -> HostResult<serde_json::Value> {
+                panic!("simulated pipewire host panic");
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("panic_probe");
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.panic-probe"
+name = "Panic Probe"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["pipewire"]
+"#,
+            r#"
+local M = {}
+function M.init()
+    return { last_err = "" }
+end
+function M.on_action(state, action_id)
+    if action_id == "boom" then
+        local ok, err = pcall(shell.pipewire.set_volume, 42, 0.5)
+        state.last_err = if ok then "unexpected-ok" else tostring(err)
+    end
+end
+function M.render_bar(state)
+    return ui.text(state.last_err)
+end
+return M
+"#,
+        );
+
+        let mut mgr = ExtensionManager::new(Arc::new(PanickingBridge));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+            .expect("load panic_probe");
+        mgr.dispatch_action("kylver.panic-probe", "boom", serde_json::Value::Null)
+            .expect("panic inside HostBridge must be converted to a Luau error");
+
+        let node = mgr
+            .render_bar("kylver.panic-probe", &MonitorCtx::default())
+            .expect("render_bar after caught host panic");
+        match node {
+            ViewNode::Text { text, .. } => {
+                assert!(
+                    text.contains("simulated pipewire host panic"),
+                    "expected panic message in Luau pcall error, got `{text}`"
+                );
+            }
+            other => panic!("expected ViewNode::Text, got {other:?}"),
+        }
     }
 }

@@ -120,7 +120,7 @@ impl SceneQuadFlags {
 
 /// Geometry, UV crop, rounded-corner SDF radius, opacity, and sampling flags for a textured
 /// compositor quad.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SceneQuad {
     /// Full 2D visual pose (`rect`, `scale`, `anchor`, `rotation`, `z_index`, `opacity`).
     pub pose: WindowPose,
@@ -183,7 +183,7 @@ pub enum SceneTextureKey {
 }
 
 /// In-compositor Server-Side Decoration (SSD) draw request backed by CPU-compiled Rune instances.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SsdDrawItem<'a> {
     /// Owning managed window identifier (used to pool and dirty-cache per-window SSD textures).
     pub window_id: WindowId,
@@ -205,7 +205,7 @@ impl fmt::Debug for SsdDrawItem<'_> {
 }
 
 /// A single back-to-front ordered draw item inside a [`SceneFrame`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum SceneItem<'a> {
     /// Solid-color rounded rectangle (backdrop scrims, grow-pad strips, fallback placeholders).
     ///
@@ -1065,13 +1065,13 @@ impl SceneCompositor {
         self.prepared_draws.clear();
 
         for item in frame.items {
-            match *item {
+            match item {
                 SceneItem::SolidRect {
                     pose,
                     corner_radius_px,
                     color,
                 } => {
-                    if !pose_is_drawable(&pose, None) {
+                    if !pose_is_drawable(pose, None) {
                         continue;
                     }
                     let uniforms = QuadUniforms {
@@ -1084,11 +1084,11 @@ impl SceneCompositor {
                         ],
                         scale: pose.scale,
                         rotation: pose.rotation,
-                        corner_radius_px: sanitize_radius(corner_radius_px),
+                        corner_radius_px: sanitize_radius(*corner_radius_px),
                         opacity: clamp_opacity(pose.opacity),
                         uv_origin: [0.0, 0.0],
                         uv_size: [1.0, 1.0],
-                        solid_color: color,
+                        solid_color: *color,
                         flags: FLAG_SOLID_COLOR,
                         _pad0: 0,
                         _pad1: 0,
@@ -1106,7 +1106,7 @@ impl SceneCompositor {
                         continue;
                     }
                     let Some((view, generation, fmt_flags)) =
-                        resolve_scene_texture(texture, resources)
+                        resolve_scene_texture(*texture, resources)
                     else {
                         trace!(
                             ?texture,
@@ -1115,7 +1115,7 @@ impl SceneCompositor {
                         continue;
                     };
 
-                    let key = BindGroupKey::SceneTexture(texture);
+                    let key = BindGroupKey::SceneTexture(*texture);
                     if self.gpu.ensure_texture_bind_group(
                         device,
                         key,
@@ -1866,7 +1866,7 @@ mod tests {
 
         // 1. Sharp corners (`corner_radius_px = 0.0`): corner pixel (10, 10) must be fully lit.
         let sharp_items = [SceneItem::SolidRect {
-            pose,
+            pose: pose.clone(),
             corner_radius_px: 0.0,
             color: [1.0, 1.0, 1.0, 1.0],
         }];
@@ -1888,7 +1888,7 @@ mod tests {
         //    - Diagonal traversal from (10, 10) toward circle center (34, 34) is monotonically
         //      non-decreasing and exhibits an anti-aliased transition pixel (0 < alpha < 255).
         let rounded_items = [SceneItem::SolidRect {
-            pose,
+            pose: pose.clone(),
             corner_radius_px: 24.0,
             color: [1.0, 1.0, 1.0, 1.0],
         }];
@@ -2127,7 +2127,7 @@ mod tests {
             rect: Rect::new(4.0, 4.0, 32.0, 32.0),
             ..WindowPose::default()
         };
-        let mut old_quad = SceneQuad::new(pose);
+        let mut old_quad = SceneQuad::new(pose.clone());
         old_quad.opacity_override = Some(0.4);
 
         let items = [
@@ -2943,7 +2943,7 @@ mod tests {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("kylver-multiformat-enc"),
                     });
-            let single_item = [items[0]];
+            let single_item = [items[0].clone()];
             let small_frame = SceneFrame {
                 output_width: 16,
                 output_height: 16,

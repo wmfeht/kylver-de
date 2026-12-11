@@ -1056,7 +1056,9 @@ fn is_ssd_pointer_obstructed(state: &KylverState) -> bool {
         let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win.id) else {
             continue;
         };
-        let pose = state.visual_pose(win.id).unwrap_or(win.desired_pose);
+        let pose = state
+            .visual_pose(win.id)
+            .unwrap_or_else(|| win.desired_pose.clone());
         let win_x = pose.rect.x.round() as i32;
         let win_y = pose.rect.y.round() as i32;
         for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
@@ -1359,6 +1361,8 @@ fn recover_nested_gpu(
     let (dmabuf_advertised, syncobj_status) = sync_vulkan_protocols(state, panel_host.context());
     state.shell.flush_frame_dones();
     state.shell.send_gpu_reset();
+    state.rune_surfaces.flush_frame_dones();
+    state.rune_surfaces.send_gpu_reset();
     recovery.record_gpu_reset();
 
     info!(
@@ -1438,7 +1442,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         NestedSurfaceHost::new(panel_host.context(), &window, initial_w, initial_h)
             .context("failed to create and configure nested wgpu::Surface")?;
 
-    let mut state = KylverState::new(
+    let theme_store = match config.user_theme_path.clone() {
+        Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
+        None => kylver_tokens::ThemeStore::load_default(),
+    };
+    let mut state = KylverState::new_with_config_paths(
         display_handle,
         socket_name.clone(),
         initial_size,
@@ -1446,6 +1454,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.layouts_dir.as_deref(),
         config.workflows_dir.as_deref(),
         config.active_layout.as_deref(),
+        theme_store,
+        config.keybinds_path.clone(),
+        config.settings_socket_path.clone(),
     )?;
 
     let (dmabuf_advertised, syncobj_status) =
@@ -1557,6 +1568,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         state.poll_plugin_reloads();
         let _ = state.poll_capture_completions();
+        if state.take_pending_output_change().is_some() {
+            needs_redraw = true;
+        }
 
         // Accept any pending Wayland client connections.
         while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
@@ -1600,10 +1614,21 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             needs_redraw = true;
         }
 
+        let deco_updated = scene.sync_window_decorations(
+            panel_host.context(),
+            panel_host.context_generation(),
+            &mut state,
+        );
+        let wallpaper_updated = scene.sync_wallpaper(&state);
+
         let should_render = needs_redraw
             || animating
+            || deco_updated
+            || wallpaper_updated
             || state.shell.has_pending_commits()
             || state.shell.any_wants_next_frame()
+            || state.rune_surfaces.has_pending_commits()
+            || state.rune_surfaces.any_wants_next_frame()
             || scene.has_active_crossfades();
 
         let mut trigger_gpu_lost = panel_host.gpu_lost();
@@ -1717,8 +1742,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         } else {
                             window.pre_present_notify();
                             panel_host.context().queue().present(frame);
+                            state.record_presented_frame();
                             state.send_frame_callbacks();
                             state.shell.flush_frame_dones();
+                            state.rune_surfaces.flush_frame_dones();
                             if suboptimal {
                                 let (w, h) = sync_nested_window_dimensions(
                                     &window,
@@ -1747,6 +1774,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     }
                 }
             }
+        } else {
+            state.shell.flush_frame_dones();
+            state.rune_surfaces.flush_frame_dones();
         }
 
         if trigger_gpu_lost || panel_host.gpu_lost() {

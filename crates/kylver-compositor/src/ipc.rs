@@ -6,7 +6,7 @@
 //! can never block the compositor event loop.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{ErrorKind, Read, Write},
     os::{
@@ -18,15 +18,19 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, WindowId};
+use kylver_core::{Action, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
-    CaptureAction, ControlRequest, ControlResponse, ThemeCommand, bind_listener,
-    socket_path_for_display,
+    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, MonitorCommand,
+    OverviewAction, ThemeCommand, WallpaperCommand, bind_listener, socket_path_for_display,
 };
+use kylver_tokens::WallpaperFit;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::{shell_protocol::ShellCommandReply, state::KylverState};
+use crate::{
+    shell_protocol::ShellCommandReply,
+    state::{KylverState, SettingsLaunchOutcome},
+};
 
 /// Maximum JSON-line request frame size (4 MiB, matching `kylver-protocol::ipc`).
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -487,6 +491,92 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 json!({ "active_layout": active }),
             ))
         }
+        ControlRequest::LayoutCommand { command, args } => {
+            let trimmed = command.trim();
+            if trimmed.is_empty() {
+                return DispatchOutcome::Immediate(ControlResponse::err(
+                    "layout command name must not be empty",
+                ));
+            }
+            let cmd_name = trimmed.to_owned();
+            let layout_args: BTreeMap<String, LayoutValue> = args
+                .into_iter()
+                .map(|(k, v)| (k, json_to_layout_value(v, 0)))
+                .collect();
+            state.dispatch(Action::LayoutCommand {
+                command: cmd_name.clone(),
+                args: layout_args,
+            });
+            let active_layout = state.core.active_layout_id().to_owned();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                format!("Dispatched layout command {cmd_name}"),
+                json!({
+                    "command": cmd_name,
+                    "active_layout": active_layout,
+                    "active_workspace": state.core.active_workspace(),
+                    "focused_window_id": state.core.focused_window().map(|id| id.0),
+                }),
+            ))
+        }
+        ControlRequest::Overview { action } => {
+            let msg = match action {
+                OverviewAction::Toggle => {
+                    state.dispatch(Action::ToggleOverview);
+                    if state.core.is_overview_active() {
+                        "Overview opened"
+                    } else {
+                        "Overview closed"
+                    }
+                }
+                OverviewAction::Open => {
+                    state.dispatch(Action::OpenOverview);
+                    "Overview opened"
+                }
+                OverviewAction::Close { confirm } => {
+                    state.dispatch(Action::CloseOverview { confirm });
+                    if confirm {
+                        "Overview confirmed"
+                    } else {
+                        "Overview cancelled"
+                    }
+                }
+                OverviewAction::SetFilter { query } => {
+                    if !state.core.is_overview_active() {
+                        return DispatchOutcome::Immediate(ControlResponse::err(
+                            "Overview is not active",
+                        ));
+                    }
+                    state.dispatch(Action::OverviewSetFilter(query));
+                    if state.core.overview().filter_query.is_empty() {
+                        "Cleared overview filter"
+                    } else {
+                        "Overview filter updated"
+                    }
+                }
+            };
+            let ov = state.core.overview();
+            let (selected_window_id, window_ids, filter_query, total_window_count) = if ov.active {
+                (
+                    ov.selected.map(|id| id.0),
+                    ov.items.iter().map(|id| id.0).collect::<Vec<u64>>(),
+                    ov.filter_query.clone(),
+                    ov.all_items.len(),
+                )
+            } else {
+                (None, Vec::new(), String::new(), 0)
+            };
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                msg,
+                json!({
+                    "active": ov.active,
+                    "workspace": ov.workspace,
+                    "selected_window_id": selected_window_id,
+                    "window_ids": window_ids,
+                    "filter_query": filter_query,
+                    "total_window_count": total_window_count,
+                }),
+            ))
+        }
         ControlRequest::WindowList => {
             let windows = state.window_summaries();
             match serde_json::to_value(&windows) {
@@ -536,6 +626,13 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
         ControlRequest::Theme { command } => {
             DispatchOutcome::Immediate(handle_theme_command(state, command))
         }
+        ControlRequest::Decoration { command } => {
+            DispatchOutcome::Immediate(handle_decoration_command(state, command))
+        }
+        ControlRequest::Wallpaper { command } => handle_wallpaper_command(state, command),
+        ControlRequest::Monitor { command } => {
+            DispatchOutcome::Immediate(handle_monitor_command(state, command))
+        }
         ControlRequest::Launcher {
             action,
             route,
@@ -583,6 +680,53 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
             args,
         } => relay_shell_command(state, &target, &action, &args),
         ControlRequest::ShellReload => relay_shell_command(state, "shell", "reload", &[]),
+        ControlRequest::Settings { page } => {
+            let clean_page = page
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            match state.open_settings(clean_page.clone()) {
+                SettingsLaunchOutcome::Focused { window_id } => {
+                    DispatchOutcome::Immediate(ControlResponse::ok_data(
+                        "Focused Kylver Settings",
+                        json!({
+                            "focused": true,
+                            "window_id": window_id.0,
+                            "page": clean_page,
+                        }),
+                    ))
+                }
+                SettingsLaunchOutcome::Spawned { program, args } => {
+                    DispatchOutcome::Immediate(ControlResponse::ok_data(
+                        "Launched Kylver Settings",
+                        json!({
+                            "focused": false,
+                            "program": program,
+                            "args": args,
+                            "page": clean_page,
+                        }),
+                    ))
+                }
+            }
+        }
+        ControlRequest::WorkflowReload => {
+            state.reload_workflows();
+            let workflows: Vec<String> = state
+                .workflow_registry
+                .loaded_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let override_count = state.workflow_registry.overrides().bindings.len();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                "Workflows reloaded",
+                json!({
+                    "workflows": workflows,
+                    "override_count": override_count,
+                }),
+            ))
+        }
         ControlRequest::Capture { action } => match action {
             CaptureAction::Status => {
                 let status = state.capture.status_snapshot();
@@ -641,6 +785,16 @@ fn handle_theme_command(state: &mut KylverState, command: ThemeCommand) -> Contr
                 }),
             )
         }
+        ThemeCommand::List => {
+            let snap = state.theme_store.snapshot();
+            ControlResponse::ok_data(
+                "themes",
+                json!({
+                    "themes": state.theme_store.available_themes(),
+                    "active": snap.active_preset,
+                }),
+            )
+        }
         ThemeCommand::Reload => {
             let snap = state.reload_theme();
             ControlResponse::ok_data(
@@ -678,5 +832,998 @@ fn handle_theme_command(state: &mut KylverState, command: ThemeCommand) -> Contr
                 }),
             )
         }
+    }
+}
+
+fn handle_decoration_command(
+    state: &mut KylverState,
+    command: DecorationCommand,
+) -> ControlResponse {
+    match command {
+        DecorationCommand::Get => ControlResponse::ok_data(
+            "decoration",
+            json!({
+                "active_decoration": state.decoration_registry.active_id(),
+                "loaded": state.decoration_registry.is_plugin_loaded(),
+                "revision": state.decoration_registry.revision(),
+            }),
+        ),
+        DecorationCommand::List => ControlResponse::ok_data(
+            "decorations",
+            json!({
+                "decorations": state.decoration_registry.ordered_decoration_ids(),
+                "active": state.decoration_registry.active_id(),
+            }),
+        ),
+        DecorationCommand::Set { id } => match state.set_decoration_pack(&id) {
+            Ok(canonical) => ControlResponse::ok_data(
+                format!("Decoration set to {canonical}"),
+                json!({
+                    "active_decoration": canonical,
+                    "revision": state.decoration_registry.revision(),
+                }),
+            ),
+            Err(err) => ControlResponse::err(err),
+        },
+        DecorationCommand::Reload => {
+            state.reload_decorations();
+            ControlResponse::ok_data(
+                format!(
+                    "Decorations reloaded ({}, rev {})",
+                    state.decoration_registry.active_id(),
+                    state.decoration_registry.revision()
+                ),
+                json!({
+                    "active_decoration": state.decoration_registry.active_id(),
+                    "decorations": state.decoration_registry.ordered_decoration_ids(),
+                    "revision": state.decoration_registry.revision(),
+                }),
+            )
+        }
+    }
+}
+
+fn handle_wallpaper_command(state: &mut KylverState, command: WallpaperCommand) -> DispatchOutcome {
+    match command {
+        WallpaperCommand::Get => {
+            let snap = state.theme_store.snapshot();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                "wallpaper",
+                json!({
+                    "wallpaper": snap.tokens.wallpaper,
+                    "fit": snap.tokens.wallpaper_fit.as_str(),
+                    "theme": snap.active_preset,
+                    "revision": snap.revision,
+                }),
+            ))
+        }
+        WallpaperCommand::List { all } => {
+            let snap = state.theme_store.snapshot();
+            let active = snap.tokens.wallpaper.as_deref();
+            let entries: Vec<serde_json::Value> = state
+                .list_wallpapers(all)
+                .into_iter()
+                .map(|entry| {
+                    let path_str = entry.path.to_string_lossy().into_owned();
+                    let is_active = active.is_some_and(|a| a == path_str);
+                    json!({
+                        "path": path_str,
+                        "filename": entry.filename,
+                        "label": entry.label,
+                        "theme_slug": entry.theme_slug,
+                        "is_user": entry.is_user,
+                        "is_active": is_active,
+                    })
+                })
+                .collect();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                "wallpapers",
+                json!({
+                    "wallpapers": entries,
+                    "active": snap.tokens.wallpaper,
+                    "theme": snap.active_preset,
+                }),
+            ))
+        }
+        WallpaperCommand::Set { path, fit } => {
+            let parsed_fit = match fit.as_deref() {
+                Some(raw) => match WallpaperFit::parse_str(raw) {
+                    Some(f) => Some(f),
+                    None => {
+                        return DispatchOutcome::Immediate(ControlResponse::err(format!(
+                            "unknown wallpaper fit mode `{raw}` (expected cover, contain, stretch, or center)"
+                        )));
+                    }
+                },
+                None => None,
+            };
+            match state.set_wallpaper(&path, parsed_fit) {
+                Ok(snap) => DispatchOutcome::Immediate(ControlResponse::ok_data(
+                    format!(
+                        "Wallpaper set to {}",
+                        snap.tokens.wallpaper.as_deref().unwrap_or(&path)
+                    ),
+                    json!({
+                        "wallpaper": snap.tokens.wallpaper,
+                        "fit": snap.tokens.wallpaper_fit.as_str(),
+                        "theme": snap.active_preset,
+                        "revision": snap.revision,
+                    }),
+                )),
+                Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+            }
+        }
+        WallpaperCommand::Next => match state.cycle_wallpaper(1) {
+            Ok(snap) => DispatchOutcome::Immediate(ControlResponse::ok_data(
+                format!(
+                    "Wallpaper set to {}",
+                    snap.tokens.wallpaper.as_deref().unwrap_or("none")
+                ),
+                json!({
+                    "wallpaper": snap.tokens.wallpaper,
+                    "fit": snap.tokens.wallpaper_fit.as_str(),
+                    "theme": snap.active_preset,
+                    "revision": snap.revision,
+                }),
+            )),
+            Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+        },
+        WallpaperCommand::Prev => match state.cycle_wallpaper(-1) {
+            Ok(snap) => DispatchOutcome::Immediate(ControlResponse::ok_data(
+                format!(
+                    "Wallpaper set to {}",
+                    snap.tokens.wallpaper.as_deref().unwrap_or("none")
+                ),
+                json!({
+                    "wallpaper": snap.tokens.wallpaper,
+                    "fit": snap.tokens.wallpaper_fit.as_str(),
+                    "theme": snap.active_preset,
+                    "revision": snap.revision,
+                }),
+            )),
+            Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+        },
+        WallpaperCommand::Clear => {
+            let snap = state.clear_wallpaper();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                "Wallpaper cleared",
+                json!({
+                    "wallpaper": snap.tokens.wallpaper,
+                    "theme": snap.active_preset,
+                    "revision": snap.revision,
+                }),
+            ))
+        }
+        WallpaperCommand::Picker => relay_shell_command(
+            state,
+            "luau-modal",
+            "toggle",
+            &["kylver.wallpaper-picker".to_owned()],
+        ),
+    }
+}
+
+fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> ControlResponse {
+    match command {
+        MonitorCommand::List => {
+            let outputs = vec![state.output_info.clone()];
+            match serde_json::to_value(&outputs) {
+                Ok(data) => ControlResponse::ok_data("monitors", data),
+                Err(err) => ControlResponse::err(format!("failed to serialize monitors: {err}")),
+            }
+        }
+        MonitorCommand::Get { name } => {
+            if let Some(ref requested) = name
+                && !requested.trim().is_empty()
+                && requested.trim() != state.output_info.name
+            {
+                return ControlResponse::err(format!(
+                    "unknown monitor `{}` (connected: {})",
+                    requested.trim(),
+                    state.output_info.name
+                ));
+            }
+            match serde_json::to_value(&state.output_info) {
+                Ok(data) => ControlResponse::ok_data(state.output_info.name.clone(), data),
+                Err(err) => ControlResponse::err(format!("failed to serialize monitor: {err}")),
+            }
+        }
+        MonitorCommand::Set {
+            name,
+            width,
+            height,
+            refresh_mhz,
+            scale_120,
+            transform,
+            x,
+            y,
+            mirror_of,
+        } => match state.apply_monitor_set(
+            &name,
+            width,
+            height,
+            refresh_mhz,
+            scale_120,
+            transform,
+            x,
+            y,
+            mirror_of,
+        ) {
+            Ok(updated) => match serde_json::to_value(&updated) {
+                Ok(data) => ControlResponse::ok_data(
+                    format!(
+                        "Monitor {} set to {}x{}@{:.2}Hz (scale {:.2}x, rot {}°)",
+                        updated.name,
+                        updated.width,
+                        updated.height,
+                        f64::from(updated.refresh_mhz) / 1000.0,
+                        f64::from(updated.scale_120) / 120.0,
+                        u16::from(updated.transform % 4) * 90,
+                    ),
+                    data,
+                ),
+                Err(err) => ControlResponse::err(format!("failed to serialize monitor: {err}")),
+            },
+            Err(err) => ControlResponse::err(err),
+        },
+    }
+}
+
+/// Maximum nesting depth when converting JSON IPC arguments into [`LayoutValue`].
+const MAX_JSON_LAYOUT_VALUE_DEPTH: usize = 16;
+
+fn json_to_layout_value(value: serde_json::Value, depth: usize) -> LayoutValue {
+    if depth >= MAX_JSON_LAYOUT_VALUE_DEPTH {
+        return LayoutValue::Null;
+    }
+    match value {
+        serde_json::Value::Null => LayoutValue::Null,
+        serde_json::Value::Bool(b) => LayoutValue::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                LayoutValue::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i) = i64::try_from(u) {
+                    LayoutValue::Int(i)
+                } else {
+                    LayoutValue::Float(u as f64)
+                }
+            } else if let Some(f) = n.as_f64() {
+                LayoutValue::Float(f)
+            } else {
+                LayoutValue::Null
+            }
+        }
+        serde_json::Value::String(s) => LayoutValue::String(s),
+        serde_json::Value::Array(items) => LayoutValue::List(
+            items
+                .into_iter()
+                .map(|item| json_to_layout_value(item, depth + 1))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => LayoutValue::Map(
+            map.into_iter()
+                .map(|(k, v)| (k, json_to_layout_value(v, depth + 1)))
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_json_values_to_layout_values() {
+        assert_eq!(json_to_layout_value(json!(null), 0), LayoutValue::Null);
+        assert_eq!(
+            json_to_layout_value(json!(true), 0),
+            LayoutValue::Bool(true)
+        );
+        assert_eq!(json_to_layout_value(json!(-42), 0), LayoutValue::Int(-42));
+        assert_eq!(
+            json_to_layout_value(json!(0.75), 0),
+            LayoutValue::Float(0.75)
+        );
+        assert_eq!(
+            json_to_layout_value(json!("+10%"), 0),
+            LayoutValue::String("+10%".to_owned())
+        );
+        assert_eq!(
+            json_to_layout_value(json!([1, "a", false]), 0),
+            LayoutValue::List(vec![
+                LayoutValue::Int(1),
+                LayoutValue::String("a".to_owned()),
+                LayoutValue::Bool(false),
+            ])
+        );
+        assert_eq!(
+            json_to_layout_value(json!({ "k": 3 }), 0),
+            LayoutValue::Map(BTreeMap::from([("k".to_owned(), LayoutValue::Int(3))]))
+        );
+        assert_eq!(
+            json_to_layout_value(json!("too-deep"), MAX_JSON_LAYOUT_VALUE_DEPTH),
+            LayoutValue::Null
+        );
+    }
+
+    #[test]
+    fn bundled_keybinds_workflow_dispatches_niri_scroll_and_preserves_master_bindings() {
+        use kylver_core::{Direction, KeyChord};
+        use kylver_luau::{LuauWorkflowPlugin, WorkflowContext};
+
+        let keybinds_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
+        let plugin = LuauWorkflowPlugin::load_dir(&keybinds_dir).expect("load bundled keybinds");
+
+        let scroll_ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 3,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: "kylver.scroll".to_owned(),
+            overview_active: false,
+        };
+        let master_ctx = WorkflowContext {
+            active_layout: "kylver.master".to_owned(),
+            ..scroll_ctx.clone()
+        };
+
+        let trigger = |spec: &str, ctx: &WorkflowContext| -> Vec<Action> {
+            plugin
+                .trigger(&KeyChord::parse(spec).expect("parse chord"), ctx)
+                .expect("trigger chord")
+                .unwrap_or_default()
+        };
+
+        let layout_cmd = |command: &str, pairs: &[(&str, &str)]| -> Action {
+            Action::LayoutCommand {
+                command: command.to_owned(),
+                args: pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), LayoutValue::String((*v).to_owned())))
+                    .collect(),
+            }
+        };
+
+        // Global across all layouts
+        for ctx in [&scroll_ctx, &master_ctx] {
+            assert_eq!(trigger("Mod+W", ctx), vec![Action::CloseFocused]);
+            assert_eq!(trigger("Mod+O", ctx), vec![Action::ToggleOverview]);
+            assert_eq!(trigger("Mod+Shift+F", ctx), vec![Action::ToggleFullscreen]);
+            assert_eq!(trigger("Mod+V", ctx), vec![Action::ToggleFocusedFloating]);
+            assert_eq!(
+                trigger("Mod+Shift+V", ctx),
+                vec![Action::SwitchFocusBetweenFloatingAndTiling]
+            );
+            assert_eq!(
+                trigger("Mod+Prior", ctx),
+                vec![Action::FocusWorkspaceDelta(-1)]
+            );
+            assert_eq!(trigger("Mod+U", ctx), vec![Action::FocusWorkspaceDelta(-1)]);
+            assert_eq!(
+                trigger("Mod+Next", ctx),
+                vec![Action::FocusWorkspaceDelta(1)]
+            );
+            assert_eq!(trigger("Mod+I", ctx), vec![Action::FocusWorkspaceDelta(1)]);
+            assert_eq!(trigger("Mod+Space", ctx), vec![Action::ToggleLauncher]);
+            assert_eq!(
+                trigger("Mod+Shift+W", ctx),
+                vec![Action::OpenWallpaperPicker]
+            );
+            assert_eq!(trigger("Mod+Ctrl+Space", ctx), vec![Action::NextWallpaper]);
+            assert_eq!(
+                trigger("Print", ctx),
+                vec![Action::OpenCaptureOverlay {
+                    mode: Some("screenshot".to_owned()),
+                }]
+            );
+            assert_eq!(
+                trigger("Mod+Shift+S", ctx),
+                vec![Action::OpenCaptureOverlay {
+                    mode: Some("screenshot".to_owned()),
+                }]
+            );
+            assert_eq!(
+                trigger("Mod+Shift+R", ctx),
+                vec![Action::ToggleScreenRecording]
+            );
+            assert_eq!(
+                trigger("Mod+Return", ctx),
+                vec![Action::Spawn {
+                    program: "foot".to_owned(),
+                    args: Vec::new(),
+                }]
+            );
+            assert_eq!(trigger("Mod+1", ctx), vec![Action::SwitchWorkspace(1)]);
+            assert_eq!(
+                trigger("Mod+Shift+3", ctx),
+                vec![Action::MoveFocusedToWorkspace(3)]
+            );
+            assert_eq!(trigger("Mod+Tab", ctx), vec![Action::FocusNext]);
+            assert_eq!(trigger("Mod+Shift+Tab", ctx), vec![Action::FocusPrev]);
+            assert_eq!(trigger("Mod+Shift+Return", ctx), vec![Action::SwapMaster]);
+            assert_eq!(trigger("Mod+Shift+E", ctx), vec![Action::Quit]);
+        }
+
+        // Layout-aware arrows & Mod+F
+        assert_eq!(
+            trigger("Mod+Left", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Left)]
+        );
+        assert_eq!(
+            trigger("Mod+Right", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Right)]
+        );
+        assert_eq!(
+            trigger("Mod+Up", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Up)]
+        );
+        assert_eq!(
+            trigger("Mod+Down", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Down)]
+        );
+        assert_eq!(
+            trigger("Mod+Left", &master_ctx),
+            vec![Action::ResizeFocused { dx: -64.0, dy: 0.0 }]
+        );
+        assert_eq!(
+            trigger("Mod+Right", &master_ctx),
+            vec![Action::ResizeFocused { dx: 64.0, dy: 0.0 }]
+        );
+        assert_eq!(
+            trigger("Mod+Up", &master_ctx),
+            vec![Action::ResizeFocused { dx: 0.0, dy: -64.0 }]
+        );
+        assert_eq!(
+            trigger("Mod+Down", &master_ctx),
+            vec![Action::ResizeFocused { dx: 0.0, dy: 64.0 }]
+        );
+        assert_eq!(
+            trigger("Mod+F", &scroll_ctx),
+            vec![layout_cmd("maximize_column", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+F", &master_ctx),
+            vec![Action::ToggleFocusedFloating]
+        );
+
+        // Vim directional focus & Ctrl directional move
+        assert_eq!(
+            trigger("Mod+H", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Left)]
+        );
+        assert_eq!(
+            trigger("Mod+L", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Right)]
+        );
+        assert_eq!(
+            trigger("Mod+J", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Down)]
+        );
+        assert_eq!(
+            trigger("Mod+K", &scroll_ctx),
+            vec![Action::FocusDirection(Direction::Up)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+H", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Left)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+L", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Right)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+J", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Down)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+K", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Up)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Left", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Left)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Right", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Right)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Down", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Down)]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Up", &scroll_ctx),
+            vec![Action::MoveDirection(Direction::Up)]
+        );
+
+        // Niri-ergonomic scroll commands (active on kylver.scroll, empty on master)
+        assert_eq!(
+            trigger("Mod+Home", &scroll_ctx),
+            vec![layout_cmd("focus_column_first", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+End", &scroll_ctx),
+            vec![layout_cmd("focus_column_last", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+bracketleft", &scroll_ctx),
+            vec![layout_cmd("consume_or_expel_left", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+bracketright", &scroll_ctx),
+            vec![layout_cmd("consume_or_expel_right", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+R", &scroll_ctx),
+            vec![layout_cmd("switch_preset_column_width", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+minus", &scroll_ctx),
+            vec![layout_cmd("set_column_width", &[("spec", "-10%")])]
+        );
+        assert_eq!(
+            trigger("Mod+equal", &scroll_ctx),
+            vec![layout_cmd("set_column_width", &[("spec", "+10%")])]
+        );
+        assert_eq!(
+            trigger("Mod+Shift+minus", &scroll_ctx),
+            vec![layout_cmd("set_window_height", &[("spec", "-10%")])]
+        );
+        assert_eq!(
+            trigger("Mod+Shift+equal", &scroll_ctx),
+            vec![layout_cmd("set_window_height", &[("spec", "+10%")])]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+F", &scroll_ctx),
+            vec![layout_cmd("expand_column_to_available_width", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+C", &scroll_ctx),
+            vec![layout_cmd("center_column", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+C", &scroll_ctx),
+            vec![layout_cmd("center_visible_columns", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+T", &scroll_ctx),
+            vec![layout_cmd("toggle_column_tabbed_display", &[])]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Prior", &scroll_ctx),
+            vec![layout_cmd("move_column_to_workspace", &[("target", "up")])]
+        );
+        assert_eq!(
+            trigger("Mod+Ctrl+Next", &scroll_ctx),
+            vec![layout_cmd(
+                "move_column_to_workspace",
+                &[("target", "down")]
+            )]
+        );
+        // Scroll-only chords MUST return `Ok(None)` on non-scroll layouts so they pass through
+        // cleanly to Wayland clients instead of being swallowed.
+        for scroll_only_chord in [
+            "Mod+Home",
+            "Mod+End",
+            "Mod+bracketleft",
+            "Mod+bracketright",
+            "Mod+R",
+            "Mod+minus",
+            "Mod+equal",
+            "Mod+Shift+minus",
+            "Mod+Shift+equal",
+            "Mod+Ctrl+F",
+            "Mod+C",
+            "Mod+Ctrl+C",
+            "Mod+T",
+            "Mod+Ctrl+Prior",
+            "Mod+Ctrl+Next",
+        ] {
+            let chord = KeyChord::parse(scroll_only_chord).expect("parse scroll-only chord");
+            assert!(
+                plugin
+                    .trigger(&chord, &master_ctx)
+                    .expect("trigger scroll-only chord")
+                    .is_none(),
+                "{scroll_only_chord} must pass through (return None) on non-scroll layouts"
+            );
+        }
+    }
+
+    #[test]
+    fn overview_and_layout_command_ipc_handlers_update_state_and_snapshot() {
+        use kylver_core::Size;
+        use kylver_protocol::ipc::OverviewSnapshot;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "org.mozilla.firefox".to_owned(),
+            title: "Firefox Browser".to_owned(),
+        });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w2,
+            app_id: "code-oss".to_owned(),
+            title: "kylver-de — Code".to_owned(),
+        });
+
+        // Initially inactive: snapshot.overview is None and SetFilter returns an error.
+        assert_eq!(state.compositor_snapshot().overview, None);
+        let DispatchOutcome::Immediate(inactive_err) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "fire".to_owned(),
+                },
+            },
+        ) else {
+            panic!("expected immediate Err response for SetFilter while overview is inactive");
+        };
+        assert!(matches!(inactive_err, ControlResponse::Err { .. }));
+
+        // Open overview via IPC and verify both IPC payload and compositor_snapshot().overview.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Open");
+        };
+        assert_eq!(message.as_deref(), Some("Overview opened"));
+        let open_data = data.expect("overview open data");
+        assert_eq!(open_data["active"], json!(true));
+        assert_eq!(open_data["workspace"], json!(1));
+        assert_eq!(open_data["selected_window_id"], json!(w2.0));
+        assert_eq!(open_data["window_ids"], json!([w1.0, w2.0]));
+        assert_eq!(open_data["filter_query"], json!(""));
+        assert_eq!(open_data["total_window_count"], json!(2));
+        assert_eq!(
+            state.compositor_snapshot().overview,
+            Some(OverviewSnapshot {
+                active: true,
+                workspace: 1,
+                selected_window_id: Some(w2.0),
+                window_ids: vec![w1.0, w2.0],
+                filter_query: String::new(),
+                total_window_count: 2,
+            })
+        );
+
+        // SetFilter narrows visible window_ids while preserving total_window_count.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::SetFilter");
+        };
+        assert_eq!(message.as_deref(), Some("Overview filter updated"));
+        let filtered_data = data.expect("overview filtered data");
+        assert_eq!(filtered_data["active"], json!(true));
+        assert_eq!(filtered_data["selected_window_id"], json!(w1.0));
+        assert_eq!(filtered_data["window_ids"], json!([w1.0]));
+        assert_eq!(filtered_data["filter_query"], json!("firefox"));
+        assert_eq!(filtered_data["total_window_count"], json!(2));
+        assert_eq!(
+            state.compositor_snapshot().overview,
+            Some(OverviewSnapshot {
+                active: true,
+                workspace: 1,
+                selected_window_id: Some(w1.0),
+                window_ids: vec![w1.0],
+                filter_query: "firefox".to_owned(),
+                total_window_count: 2,
+            })
+        );
+
+        // Clearing filter via empty/whitespace SetFilter restores all windows.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "   ".to_owned(),
+                },
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::SetFilter clear");
+        };
+        assert_eq!(message.as_deref(), Some("Cleared overview filter"));
+        let cleared_data = data.expect("overview cleared data");
+        assert_eq!(cleared_data["window_ids"], json!([w1.0, w2.0]));
+        assert_eq!(cleared_data["filter_query"], json!(""));
+        assert_eq!(cleared_data["total_window_count"], json!(2));
+
+        // Toggle closes overview and must clear selected_window_id / window_ids / filter fields.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Toggle");
+        };
+        assert_eq!(message.as_deref(), Some("Overview closed"));
+        let closed_data = data.expect("overview closed data");
+        assert_eq!(closed_data["active"], json!(false));
+        assert_eq!(closed_data["selected_window_id"], json!(null));
+        assert_eq!(closed_data["window_ids"], json!([]));
+        assert_eq!(closed_data["filter_query"], json!(""));
+        assert_eq!(closed_data["total_window_count"], json!(0));
+        assert_eq!(state.compositor_snapshot().overview, None);
+
+        // Open then explicitly close with confirm = false (cancel).
+        let _ = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: false },
+            },
+        ) else {
+            panic!("expected immediate Ok response for Overview::Close");
+        };
+        assert_eq!(message.as_deref(), Some("Overview cancelled"));
+        let cancel_data = data.expect("overview cancel data");
+        assert_eq!(cancel_data["active"], json!(false));
+        assert_eq!(cancel_data["selected_window_id"], json!(null));
+        assert_eq!(cancel_data["window_ids"], json!([]));
+        assert_eq!(state.compositor_snapshot().overview, None);
+
+        // Valid LayoutCommand dispatches cleanly and returns metadata.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::LayoutCommand {
+                command: "set_column_width".to_owned(),
+                args: BTreeMap::from([("spec".to_owned(), json!("+10%"))]),
+            },
+        ) else {
+            panic!("expected immediate Ok response for valid LayoutCommand");
+        };
+        assert_eq!(
+            message.as_deref(),
+            Some("Dispatched layout command set_column_width")
+        );
+        let cmd_data = data.expect("layout command data");
+        assert_eq!(cmd_data["command"], json!("set_column_width"));
+        assert_eq!(cmd_data["active_workspace"], json!(1));
+
+        // Empty/whitespace LayoutCommand is rejected cleanly with Err.
+        let DispatchOutcome::Immediate(err_resp) = handle_request(
+            &mut state,
+            ControlRequest::LayoutCommand {
+                command: "   ".to_owned(),
+                args: BTreeMap::new(),
+            },
+        ) else {
+            panic!("expected immediate Err response for empty LayoutCommand");
+        };
+        assert!(matches!(err_resp, ControlResponse::Err { .. }));
+    }
+
+    #[test]
+    fn workflow_reload_ipc_applies_keybinds_toml_overrides() {
+        use kylver_core::{KeyChord, Size};
+        use kylver_luau::{KeybindOverrides, WorkflowContext, WorkflowRegistry};
+        use smithay::reexports::wayland_server::Display;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let keybinds_path = tmp.path().join("keybinds.toml");
+        let workflows_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-workflow-reload-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            Some(&workflows_root),
+            None,
+        )
+        .expect("init KylverState");
+
+        state.workflow_registry = WorkflowRegistry::discover_with_keybinds_path(
+            vec![workflows_root],
+            Some(keybinds_path.clone()),
+        );
+
+        let ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 1,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: "kylver.master".to_owned(),
+            overview_active: false,
+        };
+
+        // Initially Mod+Space triggers ToggleLauncher and Mod+D is unbound.
+        assert_eq!(
+            state
+                .workflow_registry
+                .dispatch_key(&KeyChord::parse("Mod+Space").expect("parse"), &ctx),
+            Some(vec![Action::ToggleLauncher])
+        );
+        assert_eq!(
+            state
+                .workflow_registry
+                .dispatch_key(&KeyChord::parse("Mod+D").expect("parse"), &ctx),
+            None
+        );
+
+        // Write a keybinds.toml override rebinding launcher_toggle -> Mod+D and reload via IPC.
+        let mut overrides = KeybindOverrides::default();
+        overrides
+            .bindings
+            .insert("launcher_toggle".to_owned(), "Mod+D".to_owned());
+        overrides
+            .save_atomic(&keybinds_path)
+            .expect("save keybinds.toml");
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) =
+            handle_request(&mut state, ControlRequest::WorkflowReload)
+        else {
+            panic!("expected immediate Ok response for WorkflowReload");
+        };
+        assert_eq!(message.as_deref(), Some("Workflows reloaded"));
+        let payload = data.expect("workflow reload payload");
+        assert_eq!(payload["override_count"], json!(1));
+
+        // After reload, Mod+D triggers ToggleLauncher and old default Mod+Space is unbound.
+        assert_eq!(
+            state
+                .workflow_registry
+                .dispatch_key(&KeyChord::parse("Mod+D").expect("parse"), &ctx),
+            Some(vec![Action::ToggleLauncher])
+        );
+        assert_eq!(
+            state
+                .workflow_registry
+                .dispatch_key(&KeyChord::parse("Mod+Space").expect("parse"), &ctx),
+            None
+        );
+    }
+
+    #[test]
+    fn settings_ipc_spawns_when_closed_and_focuses_with_socket_ping_when_open() {
+        use std::io::{BufRead, BufReader, Write as _};
+
+        use kylver_core::Size;
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::state::{
+            SETTINGS_APP_ID, resolve_settings_binary_with, settings_socket_path_with,
+        };
+
+        // Pure path/binary resolver checks.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_exe = tmp.path().join("kylver");
+        let sibling_settings = tmp.path().join("kylver-settings");
+        fs::write(&sibling_settings, b"").expect("create sibling marker");
+        assert_eq!(
+            resolve_settings_binary_with(Some("/opt/custom/kylver-settings"), Some(&fake_exe)),
+            "/opt/custom/kylver-settings"
+        );
+        assert_eq!(
+            resolve_settings_binary_with(Some("   "), Some(&fake_exe)),
+            sibling_settings.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_settings_binary_with(None, Some(Path::new("/nonexistent/bin/kylver"))),
+            "kylver-settings"
+        );
+        assert_eq!(
+            settings_socket_path_with(Some(tmp.path())),
+            tmp.path().join("kylver-settings.sock")
+        );
+        assert_eq!(
+            settings_socket_path_with(None),
+            PathBuf::from("/tmp/kylver-settings.sock")
+        );
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-settings-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // 1. When no settings window is open, ControlRequest::Settings spawns the resolved binary.
+        state.settings_bin_override = Some("/bin/true".to_owned());
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Settings {
+                page: Some("bar".to_owned()),
+            },
+        ) else {
+            panic!("expected immediate Ok response for Settings spawn");
+        };
+        assert_eq!(message.as_deref(), Some("Launched Kylver Settings"));
+        let spawn_data = data.expect("settings spawn payload");
+        assert_eq!(spawn_data["focused"], json!(false));
+        assert_eq!(spawn_data["program"], json!("/bin/true"));
+        assert_eq!(spawn_data["args"], json!(["bar"]));
+        assert_eq!(
+            state.spawned_commands,
+            vec![("/bin/true".to_owned(), vec!["bar".to_owned()])]
+        );
+
+        // 2. When org.kylver.Settings is open on workspace 2, ControlRequest::Settings switches
+        //    workspace, focuses it, and sends `{"op":"focus","page":"notifications"}\n` over the
+        //    single-instance Unix socket without blocking.
+        state.dispatch(Action::SwitchWorkspace(2));
+        let settings_win = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: settings_win });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: settings_win,
+            app_id: SETTINGS_APP_ID.to_owned(),
+            title: "Kylver Settings".to_owned(),
+        });
+        state.dispatch(Action::SwitchWorkspace(1));
+        assert_eq!(state.core.active_workspace(), 1);
+
+        let sock_path = tmp.path().join("kylver-settings.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock settings socket");
+        let receiver = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept focus ping");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read focus line");
+            let _ = stream.write_all(b"{\"ok\":true}\n");
+            line
+        });
+
+        state.settings_socket_override = Some(sock_path);
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Settings {
+                page: Some("notifications".to_owned()),
+            },
+        ) else {
+            panic!("expected immediate Ok response for Settings focus");
+        };
+        assert_eq!(message.as_deref(), Some("Focused Kylver Settings"));
+        let focus_data = data.expect("settings focus payload");
+        assert_eq!(focus_data["focused"], json!(true));
+        assert_eq!(focus_data["window_id"], json!(settings_win.0));
+        assert_eq!(focus_data["page"], json!("notifications"));
+        assert_eq!(state.core.active_workspace(), 2);
+        assert_eq!(state.core.focused_window(), Some(settings_win));
+
+        let received = receiver.join().expect("receiver thread");
+        let decoded: serde_json::Value =
+            serde_json::from_str(received.trim()).expect("valid focus JSON");
+        assert_eq!(decoded, json!({ "op": "focus", "page": "notifications" }));
     }
 }

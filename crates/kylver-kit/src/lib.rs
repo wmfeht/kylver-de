@@ -32,8 +32,8 @@ pub use panel_ui::{
     menu_row_styled, normalize_slider_position, panel_action_button, panel_action_button_styled,
     panel_card_frame, panel_card_frame_with_effects, panel_hero, panel_hero_styled,
     panel_section_header, panel_section_header_styled, panel_separator, panel_slider,
-    panel_slider_styled, segmented_control, segmented_control_styled, toggle_switch,
-    toggle_switch_styled,
+    panel_slider_styled, panel_slider_styled_with_phase, segmented_control,
+    segmented_control_styled, toggle_switch, toggle_switch_styled,
 };
 pub use scrollbar::{
     HOLD as SCROLLBAR_HOLD, ScrollBar, ScrollBarLook, ScrollBarMode, bounded_scroll_with_bar,

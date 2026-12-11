@@ -2,9 +2,10 @@
 
 use crate::color::Rgba;
 use crate::tokens::{
-    BorderTokens, MotionTokens, SemanticTokens, SpaceTokens, SurfaceEffectsTokens, SurfaceTokens,
-    TextTokens, TransparencyTokens, TypeTokens,
+    BorderTokens, DEFAULT_DECORATION_ID, MotionTokens, SemanticTokens, SpaceTokens,
+    SurfaceEffectsTokens, SurfaceTokens, TextTokens, TransparencyTokens, TypeTokens,
 };
+use crate::wallpaper::WallpaperFit;
 
 /// Canonical slug of the default built-in dark theme.
 pub const DEFAULT_PRESET_NAME: &str = "kylver-dark";
@@ -67,6 +68,9 @@ pub fn tokyo_night() -> SemanticTokens {
         is_light: false,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0x1a, 0x1b, 0x26),
             raised: Rgba::from_rgb8(0x24, 0x28, 0x3b),
@@ -101,6 +105,7 @@ pub fn tokyo_night() -> SemanticTokens {
             shadow_offset_y: 7.0,
             glow_blur: 20.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }
@@ -113,6 +118,9 @@ pub fn catppuccin_mocha() -> SemanticTokens {
         is_light: false,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0x1e, 0x1e, 0x2e),
             raised: Rgba::from_rgb8(0x26, 0x26, 0x37),
@@ -147,6 +155,7 @@ pub fn catppuccin_mocha() -> SemanticTokens {
             shadow_offset_y: 7.0,
             glow_blur: 18.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }
@@ -159,6 +168,9 @@ pub fn nord() -> SemanticTokens {
         is_light: false,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0x2e, 0x34, 0x40),
             raised: Rgba::from_rgb8(0x35, 0x3c, 0x4a),
@@ -193,6 +205,7 @@ pub fn nord() -> SemanticTokens {
             shadow_offset_y: 7.0,
             glow_blur: 0.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }
@@ -205,6 +218,9 @@ pub fn gruvbox_dark() -> SemanticTokens {
         is_light: false,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0x28, 0x28, 0x28),
             raised: Rgba::from_rgb8(0x32, 0x30, 0x2f),
@@ -239,6 +255,7 @@ pub fn gruvbox_dark() -> SemanticTokens {
             shadow_offset_y: 8.0,
             glow_blur: 0.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }
@@ -251,6 +268,9 @@ pub fn kylver_light() -> SemanticTokens {
         is_light: true,
         base_radius: 4.0,
         roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
         surface: SurfaceTokens {
             base: Rgba::from_rgb8(0xf4, 0xf6, 0xfa),
             raised: Rgba::from_rgb8(0xff, 0xff, 0xff),
@@ -285,6 +305,7 @@ pub fn kylver_light() -> SemanticTokens {
             shadow_offset_y: 6.0,
             glow_blur: 0.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }

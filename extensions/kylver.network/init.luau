@@ -284,7 +284,13 @@ function M.render_bar(state: NetworkState, monitor_ctx: MonitorCtx): ViewNode
 
 	local glyph, color, opacity = Panel.status_glyph(state)
 	local label: string? = nil
-	if state.show_ssid and state.active_kind == "wifi" and state.active_ssid ~= nil and state.active_ssid ~= "" then
+	if
+		monitor_ctx.vertical ~= true
+		and state.show_ssid
+		and state.active_kind == "wifi"
+		and state.active_ssid ~= nil
+		and state.active_ssid ~= ""
+	then
 		label = state.active_ssid
 	end
 

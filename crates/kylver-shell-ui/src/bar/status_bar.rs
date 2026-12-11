@@ -21,12 +21,15 @@ use kylver_kit::fonts::{
 use kylver_kit::icons::{IconName, icon_el, resolve_layout_icon};
 use kylver_kit::look::KylverLook;
 use kylver_protocol::shm_ring::PanelGlassSpec;
-use kylver_services::{KylverCompositorSnapshot, ServiceHub, ServiceSlice, ShellSnapshot};
+use kylver_services::{
+    KylverCompositorSnapshot, ScrollbarsConfig, ServiceHub, ServiceSlice, ShellSnapshot,
+};
 use kylver_shell_core::{
-    BarEdge, ComponentHost, DEFAULT_LAUNCHER_PANEL_ID, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
-    DisplayCutouts, KeyboardMode, LogicalRect, NotchSpec, OutputInfo, PanelDriver, PanelRole,
-    PanelRuntimeError, RunePanelComponent, ShellAction, ShellComponent, ShellDispatcher,
-    SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, compute_bar_bleed_insets,
+    BarEdge, BarSection, ComponentHost, DEFAULT_LAUNCHER_PANEL_ID, DEFAULT_OUTPUT_HEIGHT,
+    DEFAULT_OUTPUT_WIDTH, DisplayCutouts, KeyboardMode, LogicalRect, NotchSpec, OutputInfo,
+    PanelDriver, PanelRole, PanelRuntimeError, RunePanelComponent, ShellAction, ShellComponent,
+    ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    compute_bar_bleed_insets,
 };
 use rune::{Cursor, Cx, El, Family, TextStyle, col, el, row, text};
 use serde_json::json;
@@ -59,6 +62,12 @@ pub const STATUS_BAR_SLICES: [ServiceSlice; 5] = [
 /// network, battery, DND, or system tray widgets).
 pub type RightIndicatorsHook =
     Arc<dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics) -> Vec<El> + Send + Sync>;
+
+/// Extension hook producing zone-scoped bar widget elements for any of the 5 bar zones
+/// (`Left`, `CenterBegin`, `Center`, `CenterEnd`, `Right`).
+pub type ZoneIndicatorsHook = Arc<
+    dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics, BarSection) -> Vec<El> + Send + Sync,
+>;
 
 /// Returns the canonical per-output status bar panel identifier (`format!("bar:{connector}")`),
 /// falling back to [`STATUS_BAR_ID`] when `connector_name` is empty.
@@ -273,9 +282,10 @@ pub struct StatusBarState {
     pub panel_id: String,
     /// Latest reactive surface context pushed by `ShellHost`.
     pub ctx: SurfaceContext,
-    /// Cached [`KylverLook`] rebuilt whenever `theme.revision` advances.
+    /// Cached [`KylverLook`] rebuilt whenever `theme.revision` or `[scrollbars]` config changes.
     pub look: KylverLook,
     last_theme_revision: u64,
+    last_scrollbars: ScrollbarsConfig,
     edge_override: Option<BarEdge>,
     background_override: Option<BarBackgroundMode>,
     metrics_override: Option<BarMetrics>,
@@ -285,6 +295,7 @@ pub struct StatusBarState {
     /// Pending [`ShellAction`]s queued by Rune button handlers and drained into [`ShellDispatcher`].
     pub queued_actions: Vec<ShellAction>,
     right_indicators: Option<RightIndicatorsHook>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
     layout_rects: HashMap<String, LogicalRect>,
 }
 
@@ -308,14 +319,16 @@ impl StatusBarState {
     #[must_use]
     pub fn new(initial_ctx: SurfaceContext) -> Self {
         let panel_id = initial_ctx.panel_id.clone();
-        let look = KylverLook::from_tokens(&initial_ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&initial_ctx.snapshot);
         let last_theme_revision = initial_ctx.snapshot.theme.revision;
+        let last_scrollbars = initial_ctx.snapshot.config.scrollbars.clone();
         let visible = initial_ctx.visible;
         Self {
             panel_id,
             ctx: initial_ctx,
             look,
             last_theme_revision,
+            last_scrollbars,
             edge_override: None,
             background_override: None,
             metrics_override: None,
@@ -324,6 +337,7 @@ impl StatusBarState {
             visible,
             queued_actions: Vec::new(),
             right_indicators: None,
+            zone_indicators: None,
             layout_rects: HashMap::new(),
         }
     }
@@ -375,17 +389,76 @@ impl StatusBarState {
         self
     }
 
+    /// Attaches a 5-zone bar widget hook rendering extensions across `Left`, `CenterBegin`,
+    /// `Center`, `CenterEnd`, and `Right`.
+    #[must_use]
+    pub fn with_zone_indicators(mut self, hook: Option<ZoneIndicatorsHook>) -> Self {
+        self.zone_indicators = hook;
+        self
+    }
+
     /// Updates state from a newly pushed [`SurfaceContext`], refreshing the cached [`KylverLook`]
     /// when `theme.revision` changes. Returns `true` to trigger a Rune frame rebuild.
     pub fn sync_context(&mut self, ctx: &SurfaceContext) -> bool {
         self.panel_id.clone_from(&ctx.panel_id);
         self.visible = ctx.visible;
-        if ctx.snapshot.theme.revision != self.last_theme_revision {
-            self.look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        if ctx.snapshot.theme.revision != self.last_theme_revision
+            || ctx.snapshot.config.scrollbars != self.last_scrollbars
+        {
+            self.look = crate::look_from_snapshot(&ctx.snapshot);
             self.last_theme_revision = ctx.snapshot.theme.revision;
+            self.last_scrollbars = ctx.snapshot.config.scrollbars.clone();
         }
         self.ctx = ctx.clone();
         true
+    }
+
+    /// Computes live output-local bar geometry from the active bar edge, metrics, notch floor,
+    /// and configured `floating_margin_x` / `floating_margin_y`.
+    #[must_use]
+    pub fn desired_geometry(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
+        let edge = self.effective_edge();
+        let metrics = self.effective_metrics();
+        let base_thickness = metrics.bar_thickness(edge);
+        let thickness = if self.ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let placement = SurfacePlacement::Bar {
+            edge,
+            thickness: thickness.max(1.0),
+            floating_margin_x: self.ctx.snapshot.config.bar.floating_margin_x,
+            floating_margin_y: self.ctx.snapshot.config.bar.floating_margin_y,
+        };
+        placement.resolve_rect(output_size, floating)
+    }
+
+    /// Computes the live exclusive zone reservation `(edge, thickness_px)`, returning `None` when
+    /// hidden or floating.
+    #[must_use]
+    pub fn desired_exclusive_zone(&self, visible: bool, floating: bool) -> Option<(BarEdge, u32)> {
+        if !visible || floating {
+            return None;
+        }
+        let edge = self.effective_edge();
+        let metrics = self.effective_metrics();
+        let base_thickness = metrics.bar_thickness(edge);
+        let thickness = if self.ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let zone_px = if thickness.is_finite() && thickness > 0.0 {
+            thickness.ceil() as u32
+        } else {
+            30
+        };
+        Some((edge, zone_px))
     }
 
     /// Returns the active [`BarEdge`] (explicit override or `config.bar.position`).
@@ -502,6 +575,7 @@ pub fn status_bar_view(state: &StatusBarState, _cx: &mut Cx<StatusBarState>) -> 
         notch: state.notch.as_ref(),
         min_workspaces: state.min_workspaces,
         right_indicators: state.right_indicators.as_ref(),
+        zone_indicators: state.zone_indicators.as_ref(),
     };
     render_status_bar::<StatusBarState>(&state.ctx, &state.look, &params)
 }
@@ -523,6 +597,7 @@ pub struct StatusBar {
     min_workspaces: u32,
     visible: bool,
     right_indicators: Option<RightIndicatorsHook>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
     explicit_fonts: Option<ShellFonts>,
 }
 
@@ -563,6 +638,7 @@ impl StatusBar {
             min_workspaces: DEFAULT_MIN_WORKSPACES,
             visible: true,
             right_indicators: None,
+            zone_indicators: None,
             explicit_fonts: None,
         }
     }
@@ -629,6 +705,13 @@ impl StatusBar {
         self
     }
 
+    /// Attaches a 5-zone bar widget hook rendering Luau extensions across all 5 bar zones.
+    #[must_use]
+    pub fn with_zone_indicators(mut self, hook: ZoneIndicatorsHook) -> Self {
+        self.zone_indicators = Some(hook);
+        self
+    }
+
     /// Configures explicit [`ShellFonts`] applied via [`apply_shell_fonts_to_runtime`] instead of
     /// querying host system fonts (useful for deterministic headless tests).
     #[must_use]
@@ -678,7 +761,7 @@ impl StatusBar {
         self,
         initial_ctx: SurfaceContext,
     ) -> Result<RunePanelComponent<StatusBarState>, PanelRuntimeError> {
-        let look = KylverLook::from_tokens(&initial_ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&initial_ctx.snapshot);
         let effective_edge = if self.edge_overridden {
             self.edge
         } else {
@@ -696,9 +779,13 @@ impl StatusBar {
                 .with_height_scale(initial_ctx.snapshot.config.bar.bar_height_scale)
         };
         let base_thickness = metrics.bar_thickness(effective_edge);
-        let thickness = self.notch.as_ref().map_or(base_thickness, |n| {
-            n.effective_bar_size(effective_edge, base_thickness)
-        });
+        let thickness = if initial_ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(effective_edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
         let glass = bar_glass_spec(effective_bg, &look);
         let mut spec = SurfaceSpec::bar(self.panel_id.clone(), effective_edge, thickness);
         spec.role = PanelRole::Bar;
@@ -710,8 +797,8 @@ impl StatusBar {
         spec.placement = SurfacePlacement::Bar {
             edge: effective_edge,
             thickness: thickness.max(1.0),
-            floating_margin_x: 10.0,
-            floating_margin_y: 6.0,
+            floating_margin_x: initial_ctx.snapshot.config.bar.floating_margin_x,
+            floating_margin_y: initial_ctx.snapshot.config.bar.floating_margin_y,
         };
 
         let logical_size = initial_ctx.logical_size;
@@ -724,12 +811,19 @@ impl StatusBar {
             .with_metrics_override(self.metrics_overridden.then_some(self.metrics))
             .with_notch(self.notch)
             .with_min_workspaces(self.min_workspaces)
-            .with_right_indicators(self.right_indicators);
+            .with_right_indicators(self.right_indicators)
+            .with_zone_indicators(self.zone_indicators);
 
         let mut component = RunePanelComponent::new(spec, state, status_bar_view)?
             .with_interested_slices(&STATUS_BAR_SLICES)
             .with_on_snapshot(|s, ctx| s.sync_context(ctx))
             .with_glass_fn(|s, _spec| s.glass_spec())
+            .with_geometry_fn(|s, _spec, output_size, floating| {
+                s.desired_geometry(output_size, floating)
+            })
+            .with_exclusive_zone_fn(|s, _spec, visible, floating| {
+                s.desired_exclusive_zone(visible, floating)
+            })
             .with_on_show(|s| {
                 s.visible = true;
                 s.ctx.visible = true;
@@ -784,7 +878,7 @@ impl ShellComponent for StatusBar {
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&ctx.snapshot);
         let edge = if self.edge_overridden {
             self.edge
         } else {
@@ -810,6 +904,7 @@ impl ShellComponent for StatusBar {
             notch: self.notch.as_ref(),
             min_workspaces: self.min_workspaces,
             right_indicators: self.right_indicators.as_ref(),
+            zone_indicators: self.zone_indicators.as_ref(),
         };
         render_status_bar::<ComponentHost>(ctx, &look, &params)
     }
@@ -887,21 +982,65 @@ pub fn status_bar_driver(
 /// Returns [`PanelRuntimeError`] if creating the panel's `memfd` ring fails.
 pub fn status_bar_driver_with_indicators(
     output: &OutputInfo,
-    _dispatcher: ShellDispatcher,
+    dispatcher: ShellDispatcher,
     initial_snapshot: Option<Arc<ShellSnapshot>>,
     cutouts: Option<&DisplayCutouts>,
     right_indicators: Option<RightIndicatorsHook>,
 ) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
+    status_bar_driver_inner(
+        output,
+        dispatcher,
+        initial_snapshot,
+        cutouts,
+        right_indicators,
+        None,
+    )
+}
+
+/// Builds a [`PanelDriver`] for a per-output status bar with an optional 5-zone indicators hook
+/// (e.g. [`crate::LuauBarExtensions::zone_indicators_hook`]).
+///
+/// # Errors
+/// Returns [`PanelRuntimeError`] if creating the panel's `memfd` ring fails.
+pub fn status_bar_driver_with_zone_indicators(
+    output: &OutputInfo,
+    dispatcher: ShellDispatcher,
+    initial_snapshot: Option<Arc<ShellSnapshot>>,
+    cutouts: Option<&DisplayCutouts>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
+) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
+    status_bar_driver_inner(
+        output,
+        dispatcher,
+        initial_snapshot,
+        cutouts,
+        None,
+        zone_indicators,
+    )
+}
+
+fn status_bar_driver_inner(
+    output: &OutputInfo,
+    _dispatcher: ShellDispatcher,
+    initial_snapshot: Option<Arc<ShellSnapshot>>,
+    cutouts: Option<&DisplayCutouts>,
+    right_indicators: Option<RightIndicatorsHook>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
+) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
     let snapshot = initial_snapshot.unwrap_or_else(|| Arc::new(ServiceHub::offline().snapshot()));
     let notch = cutouts.and_then(|c| c.get(&output.connector_name)).cloned();
-    let look = KylverLook::from_tokens(&snapshot.theme.tokens);
+    let look = crate::look_from_snapshot(&snapshot);
     let edge = snapshot.config.bar.position;
     let metrics =
         BarMetrics::from_look(&look).with_height_scale(snapshot.config.bar.bar_height_scale);
-    let thickness = notch.as_ref().map_or_else(
-        || metrics.bar_thickness(edge),
-        |n| n.effective_bar_size(edge, metrics.bar_thickness(edge)),
-    );
+    let thickness = if snapshot.config.bar.display_cutouts_enabled {
+        notch.as_ref().map_or_else(
+            || metrics.bar_thickness(edge),
+            |n| n.effective_bar_size(edge, metrics.bar_thickness(edge)),
+        )
+    } else {
+        metrics.bar_thickness(edge)
+    };
     let logical_size = if edge.is_horizontal() {
         (output.logical_width.max(1.0), thickness.max(1.0))
     } else {
@@ -921,6 +1060,9 @@ pub fn status_bar_driver_with_indicators(
     let mut bar = StatusBar::for_output(output).with_notch(notch);
     if let Some(hook) = right_indicators {
         bar = bar.with_right_indicators(hook);
+    }
+    if let Some(hook) = zone_indicators {
+        bar = bar.with_zone_indicators(hook);
     }
     bar.into_driver(ctx)
 }
@@ -955,6 +1097,27 @@ pub fn status_bar_factory_with_indicators(
     }
 }
 
+/// Builds a [`kylver_shell_core::BarDriverFactory`]-compatible closure wired to `hub`, `cutouts`,
+/// and an optional 5-zone [`ZoneIndicatorsHook`] (such as
+/// [`crate::LuauBarExtensions::zone_indicators_hook`]).
+pub fn status_bar_factory_with_zone_indicators(
+    hub: ServiceHub,
+    cutouts: DisplayCutouts,
+    zone_indicators: Option<ZoneIndicatorsHook>,
+) -> impl Fn(&OutputInfo, ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> + 'static
+{
+    move |output, dispatcher| {
+        let snapshot = Arc::new(hub.snapshot());
+        status_bar_driver_with_zone_indicators(
+            output,
+            dispatcher,
+            Some(snapshot),
+            Some(&cutouts),
+            zone_indicators.clone(),
+        )
+    }
+}
+
 // ============================================================================
 // Shared Generic 5-Zone Status Bar Renderer
 // ============================================================================
@@ -966,6 +1129,7 @@ struct RenderBarParams<'a> {
     notch: Option<&'a NotchSpec>,
     min_workspaces: u32,
     right_indicators: Option<&'a RightIndicatorsHook>,
+    zone_indicators: Option<&'a ZoneIndicatorsHook>,
 }
 
 fn render_status_bar<S: StatusBarActionSink>(
@@ -975,29 +1139,111 @@ fn render_status_bar<S: StatusBarActionSink>(
 ) -> El {
     let floating = ctx.snapshot.config.bar.floating;
     let bar_cfg = &ctx.snapshot.config.bar;
+    let bar_width = if ctx.logical_size.0.is_finite() && ctx.logical_size.0 > 0.0 {
+        ctx.logical_size.0
+    } else {
+        ctx.output_size().0
+    };
+    let compact_horizontal = params.edge.is_horizontal()
+        && bar_width > 0.0
+        && bar_width < 1180.0 * params.metrics.font_scale;
+    let workspace_slots = build_workspace_slots(&ctx.snapshot.compositor, params.min_workspaces);
+    let focused_floating = ctx
+        .snapshot
+        .compositor
+        .focused_window()
+        .is_some_and(|w| w.floating);
+    let hide_window_title_for_space = compact_horizontal
+        && bar_width < 1120.0 * params.metrics.font_scale
+        && params.right_indicators.is_some()
+        && (workspace_slots.len() > 5 || ctx.snapshot.capture.status.recording || focused_floating);
+
+    let (left_ext, center_begin_ext, center_ext, center_end_ext, right_ext) =
+        if let Some(zone_hook) = params.zone_indicators {
+            (
+                zone_hook(ctx, look, params.edge, params.metrics, BarSection::Left),
+                zone_hook(
+                    ctx,
+                    look,
+                    params.edge,
+                    params.metrics,
+                    BarSection::CenterBegin,
+                ),
+                zone_hook(ctx, look, params.edge, params.metrics, BarSection::Center),
+                zone_hook(
+                    ctx,
+                    look,
+                    params.edge,
+                    params.metrics,
+                    BarSection::CenterEnd,
+                ),
+                Some(zone_hook(
+                    ctx,
+                    look,
+                    params.edge,
+                    params.metrics,
+                    BarSection::Right,
+                )),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
+        };
+
+    let luau_provides_workspaces = match bar_cfg.layout.as_ref() {
+        Some(layout) => layout.contains("kylver.workspaces").is_some(),
+        None => !left_ext.is_empty(),
+    };
+    let luau_provides_clock = match bar_cfg.layout.as_ref() {
+        Some(layout) => layout.contains("kylver.clock").is_some(),
+        None => !center_ext.is_empty(),
+    };
+
+    let mut left = vec![brand_launcher_button::<S>(
+        ctx,
+        look,
+        params.edge,
+        params.metrics,
+    )];
+    if !luau_provides_workspaces {
+        left.push(workspace_strip::<S>(
+            ctx,
+            look,
+            params.edge,
+            params.min_workspaces,
+            params.metrics,
+        ));
+    }
+    left.extend(left_ext);
 
     let mut center_begin = Vec::new();
     if params.edge.is_horizontal()
         && bar_cfg.show_window_title
-        && let Some(chip) = active_window_chip::<S>(ctx, look, params.metrics)
+        && !hide_window_title_for_space
+        && let Some(chip) = active_window_chip::<S>(ctx, look, params.metrics, compact_horizontal)
     {
         center_begin.push(chip);
     }
+    center_begin.extend(center_begin_ext);
 
     let mut center = Vec::new();
-    if bar_cfg.show_clock {
+    if bar_cfg.show_clock && !luau_provides_clock {
         center.push(clock_chip::<S>(ctx, look, params.edge, params.metrics));
     }
+    center.extend(center_ext);
+
+    let center_end = center_end_ext;
 
     let mut right = vec![
-        layout_chip::<S>(ctx, look, params.edge, params.metrics),
-        window_count_pill::<S>(ctx, look, params.edge, params.metrics),
+        layout_chip::<S>(ctx, look, params.edge, params.metrics, compact_horizontal),
+        window_count_pill::<S>(ctx, look, params.edge, params.metrics, compact_horizontal),
     ];
     if let Some(float_badge) = floating_indicator_badge::<S>(ctx, look, params.edge, params.metrics)
     {
         right.insert(1, float_badge);
     }
-    if let Some(hook) = params.right_indicators {
+    if let Some(zone_right) = right_ext {
+        right.extend(zone_right);
+    } else if let Some(hook) = params.right_indicators {
         right.extend(hook(ctx, look, params.edge, params.metrics));
     } else {
         right.push(fallback_capture_controls::<S>(
@@ -1009,19 +1255,10 @@ fn render_status_bar<S: StatusBarActionSink>(
     }
 
     let zones = FiveZoneSlots {
-        left: vec![
-            brand_launcher_button::<S>(ctx, look, params.edge, params.metrics),
-            workspace_strip::<S>(
-                ctx,
-                look,
-                params.edge,
-                params.min_workspaces,
-                params.metrics,
-            ),
-        ],
+        left,
         center_begin,
         center,
-        center_end: Vec::new(),
+        center_end,
         right,
     };
 
@@ -1034,7 +1271,7 @@ fn render_status_bar<S: StatusBarActionSink>(
             output_size.0.max(DEFAULT_OUTPUT_WIDTH.min(output_size.0)),
             output_size.1.max(DEFAULT_OUTPUT_HEIGHT.min(output_size.1)),
         ),
-        floating.then_some((10.0, 6.0)),
+        floating.then_some((bar_cfg.floating_margin_x, bar_cfg.floating_margin_y)),
         shadow_bleed,
     );
 
@@ -1212,15 +1449,23 @@ fn active_window_chip<S: StatusBarActionSink>(
     ctx: &SurfaceContext,
     look: &KylverLook,
     metrics: BarMetrics,
+    compact: bool,
 ) -> Option<El> {
     let title = focused_window_title(&ctx.snapshot.compositor)?;
     let font_title = TextStyle::new(11.0 * metrics.font_scale, 400.0);
+    let max_width = if compact {
+        140.0 * metrics.font_scale
+    } else {
+        240.0 * metrics.font_scale
+    };
 
     Some(
         row()
             .key("bar-active-window")
             .h(metrics.size_horizontal)
-            .max_w(240.0 * metrics.font_scale)
+            .max_w(max_width)
+            .shrink()
+            .min_w(0.0)
             .px(6.0 * metrics.font_scale)
             .items_center()
             .on_layout(|sink: &mut S, rect: [f32; 4]| {
@@ -1230,6 +1475,8 @@ fn active_window_chip<S: StatusBarActionSink>(
                 text(title)
                     .font(font_title)
                     .color(look.text_muted)
+                    .shrink()
+                    .min_w(0.0)
                     .truncate(),
             ),
     )
@@ -1311,6 +1558,7 @@ fn layout_chip<S: StatusBarActionSink>(
     look: &KylverLook,
     edge: BarEdge,
     metrics: BarMetrics,
+    compact: bool,
 ) -> El {
     let kit = &look.kit;
     let raw_layout = ctx.snapshot.compositor.active_layout();
@@ -1319,12 +1567,16 @@ fn layout_chip<S: StatusBarActionSink>(
     let font_label = TextStyle::new(11.0 * metrics.font_scale, 500.0);
 
     let chip = if edge.is_horizontal() {
-        row()
+        let mut pill = row()
             .key("bar-layout-chip")
             .role("button")
             .label(format!("Active layout: {label_text} — click to cycle"))
             .h((metrics.size_horizontal - 6.0).max(18.0))
-            .px(7.0 * metrics.font_scale)
+            .px(if compact {
+                6.0 * metrics.font_scale
+            } else {
+                7.0 * metrics.font_scale
+            })
             .gap(5.0 * metrics.font_scale)
             .items_center()
             .radius(metrics.corner_radius)
@@ -1337,8 +1589,11 @@ fn layout_chip<S: StatusBarActionSink>(
                 layout_icon,
                 12.5 * metrics.font_scale,
                 look.text_accent,
-            ))
-            .child(text(label_text).font(font_label).color(look.text_strong))
+            ));
+        if !compact {
+            pill = pill.child(text(label_text).font(font_label).color(look.text_strong));
+        }
+        pill
     } else {
         el().key("bar-layout-chip")
             .role("button")
@@ -1429,14 +1684,19 @@ fn window_count_pill<S: StatusBarActionSink>(
     look: &KylverLook,
     edge: BarEdge,
     metrics: BarMetrics,
+    compact: bool,
 ) -> El {
     let kit = &look.kit;
     let count = active_workspace_window_count(&ctx.snapshot.compositor);
     let font_count = TextStyle::new(11.0 * metrics.font_scale, 500.0);
-    let count_label = match count {
-        0 => "0".to_owned(),
-        1 => "1 win".to_owned(),
-        n => format!("{n} wins"),
+    let count_label = if compact {
+        count.to_string()
+    } else {
+        match count {
+            0 => "0".to_owned(),
+            1 => "1 win".to_owned(),
+            n => format!("{n} wins"),
+        }
     };
 
     if edge.is_horizontal() {
@@ -1445,7 +1705,11 @@ fn window_count_pill<S: StatusBarActionSink>(
             .role("status")
             .label(format!("{count} windows on active workspace"))
             .h((metrics.size_horizontal - 6.0).max(18.0))
-            .px(7.0 * metrics.font_scale)
+            .px(if compact {
+                6.0 * metrics.font_scale
+            } else {
+                7.0 * metrics.font_scale
+            })
             .gap(4.0 * metrics.font_scale)
             .items_center()
             .radius(metrics.corner_radius)
@@ -1676,9 +1940,13 @@ mod tests {
                 refresh_mhz: 60_000,
                 scale_120: 120,
                 focused: true,
+                ..OutputSummary::default()
             }],
             panels: Vec::new(),
             capture: Default::default(),
+            overview: None,
+            compositor_fps: 60,
+            compositor_cpu_tenths: 10,
         });
         let mut snap = hub.snapshot();
         snap.config.bar.background = background;
@@ -2244,5 +2512,44 @@ mod tests {
                 "status bar must return to idle immediately after clock tick `{time_seconds}`"
             );
         }
+    }
+
+    #[test]
+    fn status_bar_honors_floating_margins_and_scrollbar_hover_width_config() {
+        let mut snap = (*demo_snapshot(1, true, BarBackgroundMode::Opaque)).clone();
+        snap.config.bar.floating = true;
+        snap.config.bar.floating_margin_x = 24.0;
+        snap.config.bar.floating_margin_y = 14.0;
+        snap.config.scrollbars.expand_on_hover = true;
+        snap.config.scrollbars.hover_width = 16;
+
+        let output = OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap.clone()),
+            Some(output.clone()),
+            (1872.0, 30.0),
+            1.0,
+            true,
+        );
+        let mut state = StatusBarState::new(ctx);
+        assert_eq!(state.look.scrollbar_hover_width, Some(16.0));
+        let rect = state.desired_geometry((1920.0, 1080.0), true);
+        assert!((rect.x - 24.0).abs() < 0.01);
+        assert!((rect.y - 14.0).abs() < 0.01);
+        assert!((rect.width - (1920.0 - 48.0)).abs() < 0.01);
+
+        // Disabling expand_on_hover clears scrollbar_hover_width on sync_context.
+        snap.config.scrollbars.expand_on_hover = false;
+        let next_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap),
+            Some(output),
+            (1872.0, 30.0),
+            1.0,
+            true,
+        );
+        let _ = state.sync_context(&next_ctx);
+        assert_eq!(state.look.scrollbar_hover_width, None);
     }
 }

@@ -1,0 +1,6 @@
+id = "kylver.neon"
+name = "Kylver Neon"
+version = "0.1.0"
+kind = "decoration"
+entry = "decoration.luau"
+description = "Animated rotating conic gradient focused borders with layered outer aura and inner rim glow."

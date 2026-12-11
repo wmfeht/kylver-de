@@ -6,8 +6,10 @@
 //! signals readiness/shutdown via `sd_notify`.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::BorrowedFd;
-use std::path::PathBuf;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +17,7 @@ use std::time::{Duration, Instant};
 use calloop::EventLoop;
 use calloop::channel::{self, Channel, Event as ChannelEvent, Sender};
 use calloop_wayland_source::WaylandSource;
+use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource};
 use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
 use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_services::launcher::actions::{
@@ -27,7 +30,9 @@ use wayland_client::Connection;
 use wayland_client::backend::ObjectId;
 
 use crate::cutout::DisplayCutouts;
-use crate::luau_host::{ActiveModalState, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};
+use crate::luau_host::{
+    ActiveModalState, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, sync_extensions_config,
+};
 use crate::overlay_host::{
     BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager, TooltipRequest,
 };
@@ -35,7 +40,7 @@ use crate::panel_runtime::PanelRuntimeError;
 use crate::surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, DEFAULT_OUTPUT_HEIGHT,
     DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent, OutputInfo, PanelDriver, PanelRole,
-    ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement,
+    ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
 };
 use crate::wayland::{
     KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
@@ -44,6 +49,15 @@ use crate::wayland::{
 
 /// Canonical `panel_id` used for the built-in launcher panel (`StartMenu`).
 pub const DEFAULT_LAUNCHER_PANEL_ID: &str = "launcher";
+
+/// Canonical executable name for the standalone Kylver Desktop Settings application.
+const SETTINGS_BIN_NAME: &str = "kylver-settings";
+
+/// Single-instance Unix socket filename for `kylver-settings`.
+const SETTINGS_SOCKET_NAME: &str = "kylver-settings.sock";
+
+/// Bounded timeout when pinging a running `kylver-settings` single-instance socket.
+const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Factory producing a per-output status bar [`PanelDriver`] whenever a `wl_output` connects.
 pub type BarDriverFactory =
@@ -244,6 +258,7 @@ pub struct ShellHost {
     bar_anchors: Arc<BarAnchorRegistry>,
     popups: Arc<Mutex<PopupCoordinator>>,
     active_modal: ActiveModalState,
+    extensions: Option<Arc<Mutex<ExtensionManager>>>,
     launcher_panel_id: String,
     action_tx: Sender<ShellAction>,
     action_rx: Option<Channel<ShellAction>>,
@@ -262,6 +277,7 @@ impl ShellHost {
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
             active_modal: ActiveModalState::new(),
+            extensions: None,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             action_tx,
             action_rx: Some(action_rx),
@@ -340,6 +356,19 @@ impl ShellHost {
         self
     }
 
+    /// Attaches the shared Luau [`ExtensionManager`] so `kylver-shell` can serve `"settings"`
+    /// IPC extension inspection, enable/disable, reload, and config update commands.
+    #[must_use]
+    pub fn with_extensions(mut self, extensions: Arc<Mutex<ExtensionManager>>) -> Self {
+        self.extensions = Some(extensions);
+        self
+    }
+
+    /// Attaches the shared Luau [`ExtensionManager`] mutably before [`Self::run`].
+    pub fn set_extensions(&mut self, extensions: Arc<Mutex<ExtensionManager>>) {
+        self.extensions = Some(extensions);
+    }
+
     /// Connects to the compositor via `WAYLAND_SOCKET` or `WAYLAND_DISPLAY` and runs the shell
     /// `calloop` event loop until [`ShellAction::Quit`] or compositor disconnect.
     ///
@@ -391,6 +420,7 @@ impl ShellHost {
             bar_anchors: self.bar_anchors,
             popups: self.popups,
             active_modal: self.active_modal,
+            extensions: self.extensions.take(),
             tooltips: TooltipManager::new(),
             launcher_panel_id: self.launcher_panel_id,
             outputs: initial_outputs.clone(),
@@ -400,11 +430,22 @@ impl ShellHost {
             bar_hidden: false,
             held_repeat: None,
             should_quit: false,
+            #[cfg(test)]
+            settings_socket_override: None,
+            #[cfg(test)]
+            settings_bin_override: None,
         };
 
         // Mount registered global panels (e.g. StartMenu) and per-output status bars.
         for driver in self.global_panels.drain(..) {
-            runtime.mount_panel(driver, None)?;
+            let panel_id = driver.spec().panel_id.clone();
+            if let Err(err) = runtime.mount_panel(driver, None) {
+                tracing::error!(
+                    panel_id = %panel_id,
+                    error = %err,
+                    "failed to mount global shell panel; continuing with remaining surfaces"
+                );
+            }
         }
         for output in initial_outputs.values() {
             runtime.mount_bar_for_output(output);
@@ -494,6 +535,7 @@ struct HostRuntime<T: HostTransport> {
     bar_anchors: Arc<BarAnchorRegistry>,
     popups: Arc<Mutex<PopupCoordinator>>,
     active_modal: ActiveModalState,
+    extensions: Option<Arc<Mutex<ExtensionManager>>>,
     tooltips: TooltipManager,
     launcher_panel_id: String,
     outputs: BTreeMap<u32, OutputInfo>,
@@ -503,6 +545,10 @@ struct HostRuntime<T: HostTransport> {
     bar_hidden: bool,
     held_repeat: Option<HeldRepeatKey>,
     should_quit: bool,
+    #[cfg(test)]
+    settings_socket_override: Option<PathBuf>,
+    #[cfg(test)]
+    settings_bin_override: Option<String>,
 }
 
 impl<T: HostTransport> HostRuntime<T> {
@@ -513,6 +559,41 @@ impl<T: HostTransport> HostRuntime<T> {
             .is_some_and(|held| &held.surface_key == surface_key)
         {
             self.held_repeat = None;
+        }
+    }
+
+    fn recover_from_panel_panic(&mut self, panel_id: &str) {
+        if panel_id == LUAU_PANEL_SURFACE_ID {
+            let _ = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dismiss();
+            if let Some(panel) = self.panels.get_mut(panel_id) {
+                panel.in_flight_seq = None;
+                let _ = guard_panel_call(panel_id, "set_visible(false)", || {
+                    panel.driver.set_visible(false);
+                });
+                panel.wayland.set_visible(false);
+                panel.last_visible = Some(false);
+                panel.wayland.set_keyboard_interactivity(KeyboardMode::None);
+                panel.last_keyboard_mode = Some(KeyboardMode::None);
+            }
+            self.refresh_bar_popout_owners();
+        } else if panel_id == LUAU_MODAL_SURFACE_ID {
+            let _ = self.active_modal.clear();
+            if let Some(panel) = self.panels.get_mut(panel_id) {
+                panel.in_flight_seq = None;
+                let _ = guard_panel_call(panel_id, "set_visible(false)", || {
+                    panel.driver.set_visible(false);
+                });
+                panel.wayland.set_visible(false);
+                panel.last_visible = Some(false);
+                panel.wayland.set_keyboard_interactivity(KeyboardMode::None);
+                panel.last_keyboard_mode = Some(KeyboardMode::None);
+            }
+        } else if let Some(panel) = self.panels.get_mut(panel_id) {
+            panel.in_flight_seq = None;
         }
     }
 
@@ -528,8 +609,11 @@ impl<T: HostTransport> HostRuntime<T> {
         if already_mounted || self.panels.contains_key(&panel_id) {
             return;
         }
-        match factory(output, self.dispatcher.clone()) {
-            Ok(driver) => {
+        let created = guard_panel_call(&panel_id, "bar_factory", || {
+            factory(output, self.dispatcher.clone())
+        });
+        match created {
+            Some(Ok(driver)) => {
                 if let Err(err) = self.mount_panel(driver, Some(output.clone())) {
                     tracing::warn!(
                         panel_id = %panel_id,
@@ -538,13 +622,14 @@ impl<T: HostTransport> HostRuntime<T> {
                     );
                 }
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(
                     output = %output.connector_name,
                     error = %err,
                     "bar factory failed to create panel driver"
                 );
             }
+            None => {}
         }
     }
 
@@ -589,7 +674,7 @@ impl<T: HostTransport> HostRuntime<T> {
             scale,
             initial_visible,
         );
-        driver.on_context(&ctx);
+        let _ = guard_panel_call(&panel_id, "on_context", || driver.on_context(&ctx));
 
         let mut mounted = MountedPanel {
             panel_id: panel_id.clone(),
@@ -623,10 +708,25 @@ impl<T: HostTransport> HostRuntime<T> {
         output_size: (f32, f32),
         floating: bool,
     ) -> LogicalRect {
-        let mut rect = driver.desired_geometry(output_size, floating);
-        if let SurfacePlacement::Bar { edge, .. } = driver.spec().placement
+        let panel_id = &driver.spec().panel_id;
+        let mut rect = guard_panel_call(panel_id, "desired_geometry", || {
+            driver.desired_geometry(output_size, floating)
+        })
+        .unwrap_or(LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: output_size.0.max(1.0),
+            height: 30.0,
+        });
+        if self.latest_snapshot.config.bar.display_cutouts_enabled
+            && driver.spec().role == PanelRole::Bar
             && let Some(connector) = output.map(|o| o.connector_name.as_str())
         {
+            let edge = driver
+                .desired_exclusive_zone(false)
+                .map(|(e, _)| e)
+                .or_else(|| driver.spec().placement.bar_edge())
+                .unwrap_or(self.latest_snapshot.config.bar.position);
             if edge.is_horizontal() {
                 let old_h = rect.height;
                 let new_h = self.cutouts.effective_bar_size(connector, edge, old_h);
@@ -658,8 +758,12 @@ impl<T: HostTransport> HostRuntime<T> {
         }
 
         let floating = self.latest_snapshot.config.bar.floating;
-        let mut zone = panel.driver.desired_exclusive_zone(floating);
-        if let Some((edge, size)) = zone
+        let mut zone = guard_panel_call(&panel.panel_id, "desired_exclusive_zone", || {
+            panel.driver.desired_exclusive_zone(floating)
+        })
+        .flatten();
+        if self.latest_snapshot.config.bar.display_cutouts_enabled
+            && let Some((edge, size)) = zone
             && let Some(connector) = panel.output.as_ref().map(|o| o.connector_name.as_str())
         {
             let raised = self
@@ -675,7 +779,10 @@ impl<T: HostTransport> HostRuntime<T> {
 
         let visible = panel.driver.is_visible();
         let kb_mode = if visible {
-            panel.driver.keyboard_mode()
+            guard_panel_call(&panel.panel_id, "keyboard_mode", || {
+                panel.driver.keyboard_mode()
+            })
+            .unwrap_or(KeyboardMode::None)
         } else {
             KeyboardMode::None
         };
@@ -769,37 +876,71 @@ impl<T: HostTransport> HostRuntime<T> {
             if !interested && !config_changed {
                 continue;
             }
-            let output_size = panel.output.as_ref().map_or(
+            let output = panel.output.clone();
+            let output_size = output.as_ref().map_or(
                 (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
                 OutputInfo::logical_size,
             );
-            let rect = self.compute_panel_rect(
-                &*panel.driver,
-                panel.output.as_ref(),
-                output_size,
-                floating,
-            );
-            let ctx = SurfaceContext {
-                panel_id: id.clone(),
-                snapshot: Arc::clone(&self.latest_snapshot),
-                output: panel.output.clone(),
-                logical_size: (rect.width, rect.height),
-                scale: panel.scale,
-                visible: panel.driver.is_visible(),
-                active_popout_owner: popout_owner.clone(),
-            };
-            if let Some(panel) = self.panels.get_mut(&id) {
-                if config_changed {
-                    panel.logical_size = (rect.width, rect.height);
-                    panel.driver.set_viewport(panel.logical_size, panel.scale);
-                }
-                if interested {
-                    panel.driver.on_context(&ctx);
+            let prev_logical_size = panel.logical_size;
+            let scale = panel.scale;
+            let visible = panel.driver.is_visible();
+
+            let mut panicked = false;
+            if interested || config_changed {
+                let pre_ctx = SurfaceContext {
+                    panel_id: id.clone(),
+                    snapshot: Arc::clone(&self.latest_snapshot),
+                    output: output.clone(),
+                    logical_size: prev_logical_size,
+                    scale,
+                    visible,
+                    active_popout_owner: popout_owner.clone(),
+                };
+                if let Some(panel) = self.panels.get_mut(&id)
+                    && guard_panel_call(&id, "on_context", || panel.driver.on_context(&pre_ctx))
+                        .is_none()
+                {
+                    panicked = true;
                 }
             }
+            if panicked {
+                self.recover_from_panel_panic(&id);
+                continue;
+            }
             if config_changed && let Some(mut panel) = self.panels.remove(&id) {
+                let rect = self.compute_panel_rect(
+                    &*panel.driver,
+                    panel.output.as_ref(),
+                    output_size,
+                    floating,
+                );
+                let next_size = (rect.width, rect.height);
+                let mut resized_panicked = false;
+                if panel.logical_size != next_size {
+                    panel.logical_size = next_size;
+                    let _ = guard_panel_call(&id, "set_viewport", || {
+                        panel.driver.set_viewport(next_size, panel.scale);
+                    });
+                    let sized_ctx = SurfaceContext {
+                        panel_id: id.clone(),
+                        snapshot: Arc::clone(&self.latest_snapshot),
+                        output: panel.output.clone(),
+                        logical_size: next_size,
+                        scale: panel.scale,
+                        visible: panel.driver.is_visible(),
+                        active_popout_owner: popout_owner.clone(),
+                    };
+                    if guard_panel_call(&id, "on_context", || panel.driver.on_context(&sized_ctx))
+                        .is_none()
+                    {
+                        resized_panicked = true;
+                    }
+                }
                 self.sync_panel_properties(&mut panel, rect);
-                self.panels.insert(id, panel);
+                self.panels.insert(id.clone(), panel);
+                if resized_panicked {
+                    self.recover_from_panel_panic(&id);
+                }
             }
         }
     }
@@ -835,7 +976,10 @@ impl<T: HostTransport> HostRuntime<T> {
                     tracing::info!("received compositor gpu_reset; resyncing all panel atlases");
                     for panel in self.panels.values_mut() {
                         panel.in_flight_seq = None;
-                        panel.driver.on_gpu_reset();
+                        let id = panel.panel_id.clone();
+                        let _ = guard_panel_call(&id, "on_gpu_reset", || {
+                            panel.driver.on_gpu_reset();
+                        });
                     }
                 }
                 WaylandEvent::CaptureCommand { action, args_json } => {
@@ -862,7 +1006,9 @@ impl<T: HostTransport> HostRuntime<T> {
                         if panel.in_flight_seq == Some(frame_seq) {
                             panel.in_flight_seq = None;
                         }
-                        panel.driver.on_frame_done(slot_idx, frame_seq);
+                        let _ = guard_panel_call(&panel_id, "on_frame_done", || {
+                            panel.driver.on_frame_done(slot_idx, frame_seq);
+                        });
                     }
                 }
                 WaylandEvent::PanelClosed { panel_id } => {
@@ -878,8 +1024,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_pointer_move", || {
+                            panel.driver.on_pointer_move(x, y);
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_pointer_move(x, y);
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::PointerLeave { surface_id } => {
@@ -887,8 +1037,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_pointer_leave", || {
+                            panel.driver.on_pointer_leave();
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_pointer_leave();
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::PointerButton {
@@ -902,8 +1056,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_pointer_button", || {
+                            panel.driver.on_pointer_button(x, y, button, pressed);
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_pointer_button(x, y, button, pressed);
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::PointerScroll {
@@ -917,8 +1075,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_pointer_scroll", || {
+                            panel.driver.on_pointer_scroll(x, y, dx, dy);
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_pointer_scroll(x, y, dx, dy);
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::KeyboardEnter { surface_id } => {
@@ -926,8 +1088,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_keyboard_enter", || {
+                            panel.driver.on_keyboard_enter();
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_keyboard_enter();
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::KeyboardLeave { surface_id } => {
@@ -936,8 +1102,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                         && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_keyboard_leave", || {
+                            panel.driver.on_keyboard_leave();
+                        })
+                        .is_none()
                     {
-                        panel.driver.on_keyboard_leave();
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
                 WaylandEvent::KeyboardKey {
@@ -960,8 +1130,12 @@ impl<T: HostTransport> HostRuntime<T> {
                         if let Some(panel_id) =
                             self.wayland.panel_id_for_surface(&key).map(str::to_owned)
                             && let Some(panel) = self.panels.get_mut(&panel_id)
+                            && guard_panel_call(&panel_id, "on_modifiers", || {
+                                panel.driver.on_modifiers(mods, mod_state);
+                            })
+                            .is_none()
                         {
-                            panel.driver.on_modifiers(mods, mod_state);
+                            self.recover_from_panel_panic(&panel_id);
                         }
                     }
                 }
@@ -1008,8 +1182,12 @@ impl<T: HostTransport> HostRuntime<T> {
             .panel_id_for_surface(&surface_key)
             .map(str::to_owned)
             && let Some(panel) = self.panels.get_mut(&panel_id)
+            && guard_panel_call(&panel_id, "on_key", || {
+                let _ = panel.driver.on_key(event, pressed, false, &self.dispatcher);
+            })
+            .is_none()
         {
-            let _ = panel.driver.on_key(event, pressed, false, &self.dispatcher);
+            self.recover_from_panel_panic(&panel_id);
         }
     }
 
@@ -1040,7 +1218,9 @@ impl<T: HostTransport> HostRuntime<T> {
                             floating,
                         );
                         panel.logical_size = (rect.width, rect.height);
-                        panel.driver.set_viewport(panel.logical_size, panel.scale);
+                        let _ = guard_panel_call(&id, "set_viewport", || {
+                            panel.driver.set_viewport(panel.logical_size, panel.scale);
+                        });
                         let ctx = self.build_context(
                             &id,
                             panel.output.clone(),
@@ -1048,7 +1228,9 @@ impl<T: HostTransport> HostRuntime<T> {
                             panel.scale,
                             panel.driver.is_visible(),
                         );
-                        panel.driver.on_context(&ctx);
+                        let _ = guard_panel_call(&id, "on_context", || {
+                            panel.driver.on_context(&ctx);
+                        });
                         self.sync_panel_properties(&mut panel, rect);
                         self.panels.insert(id, panel);
                     }
@@ -1143,7 +1325,9 @@ impl<T: HostTransport> HostRuntime<T> {
             floating,
         );
         panel.logical_size = (rect.width, rect.height);
-        panel.driver.set_viewport(panel.logical_size, panel.scale);
+        let _ = guard_panel_call(panel_id, "set_viewport", || {
+            panel.driver.set_viewport(panel.logical_size, panel.scale);
+        });
         let ctx = self.build_context(
             panel_id,
             panel.output.clone(),
@@ -1151,7 +1335,9 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.scale,
             panel.driver.is_visible(),
         );
-        panel.driver.on_context(&ctx);
+        let _ = guard_panel_call(panel_id, "on_context", || {
+            panel.driver.on_context(&ctx);
+        });
         self.sync_panel_properties(&mut panel, rect);
         self.panels.insert(panel_id.to_owned(), panel);
     }
@@ -1224,10 +1410,72 @@ impl<T: HostTransport> HostRuntime<T> {
                     tracing::warn!(item_id = %id, error = %err, "failed to unpin launcher item");
                 }
             }
-            ShellAction::ApplyThemePreset(preset) => {
-                if let Err(err) = self.hub.apply_theme_preset(&preset) {
+            ShellAction::ApplyThemePreset(preset) => match self.hub.apply_theme_preset(&preset) {
+                Ok(_) => {
+                    self.wayland.reload_theme();
+                }
+                Err(err) => {
                     tracing::warn!(preset = %preset, error = %err, "failed to apply theme preset");
                 }
+            },
+            ShellAction::OpenModal(modal_id) => {
+                if let Some(panel) = self.panels.get_mut(LUAU_MODAL_SURFACE_ID) {
+                    match guard_panel_call(LUAU_MODAL_SURFACE_ID, "on_command(open)", || {
+                        panel.driver.on_command(
+                            "open",
+                            std::slice::from_ref(&modal_id),
+                            &self.dispatcher,
+                        )
+                    }) {
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            tracing::warn!(
+                                modal_id = %modal_id,
+                                error = %err,
+                                "failed to open Luau modal"
+                            );
+                        }
+                        None => {
+                            self.recover_from_panel_panic(LUAU_MODAL_SURFACE_ID);
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        modal_id = %modal_id,
+                        "cannot open Luau modal: luau-modal surface is not mounted"
+                    );
+                }
+            }
+            ShellAction::OpenSettings(page) => {
+                let page = page.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+                #[cfg(test)]
+                let socket_path = self
+                    .settings_socket_override
+                    .clone()
+                    .unwrap_or_else(settings_socket_path);
+                #[cfg(not(test))]
+                let socket_path = settings_socket_path();
+                #[cfg(test)]
+                let bin = self
+                    .settings_bin_override
+                    .clone()
+                    .unwrap_or_else(resolve_settings_binary);
+                #[cfg(not(test))]
+                let bin = resolve_settings_binary();
+
+                drop(self.hub.spawn_blocking(move || {
+                    if try_focus_running_settings(&socket_path, page.as_deref()) {
+                        return;
+                    }
+                    let args: Vec<String> = page.into_iter().collect();
+                    if let Err(err) = spawn_detached_app(&bin, &args, false) {
+                        tracing::warn!(
+                            program = %bin,
+                            error = %err,
+                            "failed to launch kylver-settings"
+                        );
+                    }
+                }));
             }
             ShellAction::DismissPopout => {
                 let _ = self
@@ -1283,7 +1531,7 @@ impl<T: HostTransport> HostRuntime<T> {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            if let Some(panel) = self.panels.get_mut(&id) {
+            let panicked = if let Some(panel) = self.panels.get_mut(&id) {
                 let mut ctx = SurfaceContext::new(
                     id.clone(),
                     Arc::clone(&self.latest_snapshot),
@@ -1293,7 +1541,15 @@ impl<T: HostTransport> HostRuntime<T> {
                     true,
                 );
                 ctx.active_popout_owner = owner.clone();
-                panel.driver.on_context(&ctx);
+                guard_panel_call(&id, "on_context", || {
+                    panel.driver.on_context(&ctx);
+                })
+                .is_none()
+            } else {
+                false
+            };
+            if panicked {
+                self.recover_from_panel_panic(&id);
             }
         }
     }
@@ -1336,7 +1592,9 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.scale,
             visible,
         );
-        panel.driver.on_context(&ctx);
+        let _ = guard_panel_call(panel_id, "on_context", || {
+            panel.driver.on_context(&ctx);
+        });
         self.sync_panel_properties(&mut panel, rect);
         self.panels.insert(panel_id.to_owned(), panel);
         self.refresh_bar_popout_owners();
@@ -1361,7 +1619,9 @@ impl<T: HostTransport> HostRuntime<T> {
                     panel.driver.is_visible(),
                 );
                 ctx.active_popout_owner = owner.clone();
-                panel.driver.on_context(&ctx);
+                let _ = guard_panel_call(&id, "on_context", || {
+                    panel.driver.on_context(&ctx);
+                });
             }
         }
     }
@@ -1394,14 +1654,20 @@ impl<T: HostTransport> HostRuntime<T> {
                     })
                     .unwrap_or_else(|| "screenshot".to_owned());
                 if let Some(panel) = self.panels.get_mut(CAPTURE_OVERLAY_SURFACE_ID) {
-                    let _ = panel.driver.on_command("show", &[mode], &self.dispatcher);
+                    let _ =
+                        guard_panel_call(CAPTURE_OVERLAY_SURFACE_ID, "on_command(show)", || {
+                            let _ = panel.driver.on_command("show", &[mode], &self.dispatcher);
+                        });
                 }
                 self.set_panel_visibility(CAPTURE_OVERLAY_SURFACE_ID, true);
             }
             "close-overlay" | "close" | "hide" => {
                 self.set_panel_visibility(CAPTURE_OVERLAY_SURFACE_ID, false);
                 if let Some(panel) = self.panels.get_mut(CAPTURE_OVERLAY_SURFACE_ID) {
-                    let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                    let _ =
+                        guard_panel_call(CAPTURE_OVERLAY_SURFACE_ID, "on_command(close)", || {
+                            let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                        });
                 }
             }
             _ => {}
@@ -1416,12 +1682,16 @@ impl<T: HostTransport> HostRuntime<T> {
                 if was_visible {
                     self.set_panel_visibility(&id, false);
                     if let Some(panel) = self.panels.get_mut(&id) {
-                        let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                        let _ = guard_panel_call(&id, "on_command(close)", || {
+                            let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                        });
                     }
                 } else {
                     let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
                     if let Some(panel) = self.panels.get_mut(&id) {
-                        let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                        let _ = guard_panel_call(&id, "on_command(show)", || {
+                            let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                        });
                     }
                     self.set_panel_visibility(&id, true);
                 }
@@ -1429,20 +1699,26 @@ impl<T: HostTransport> HostRuntime<T> {
             "show" => {
                 let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
                 if let Some(panel) = self.panels.get_mut(&id) {
-                    let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                    let _ = guard_panel_call(&id, "on_command(show)", || {
+                        let _ = panel.driver.on_command("show", &args, &self.dispatcher);
+                    });
                 }
                 self.set_panel_visibility(&id, true);
             }
             "close" | "hide" => {
                 self.set_panel_visibility(&id, false);
                 if let Some(panel) = self.panels.get_mut(&id) {
-                    let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                    let _ = guard_panel_call(&id, "on_command(close)", || {
+                        let _ = panel.driver.on_command("close", &[], &self.dispatcher);
+                    });
                 }
             }
             "refresh" => {
                 self.hub.refresh_launcher();
                 if let Some(panel) = self.panels.get_mut(&id) {
-                    let _ = panel.driver.on_command("refresh", &[], &self.dispatcher);
+                    let _ = guard_panel_call(&id, "on_command(refresh)", || {
+                        let _ = panel.driver.on_command("refresh", &[], &self.dispatcher);
+                    });
                 }
             }
             "pin" => {
@@ -1462,7 +1738,9 @@ impl<T: HostTransport> HostRuntime<T> {
             other => {
                 let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
                 if let Some(panel) = self.panels.get_mut(&id) {
-                    let _ = panel.driver.on_command(other, &args, &self.dispatcher);
+                    let _ = guard_panel_call(&id, "on_command", || {
+                        let _ = panel.driver.on_command(other, &args, &self.dispatcher);
+                    });
                 }
             }
         }
@@ -1494,6 +1772,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let args = parse_command_args(args_json);
         let result: Result<serde_json::Value, String> = match target {
             "shell" => self.handle_builtin_shell_command(action, &args),
+            "settings" => self.handle_settings_command(action, &args),
             "bar" => {
                 self.handle_bar_command(action);
                 Ok(serde_json::json!({ "bar_hidden": self.bar_hidden }))
@@ -1507,7 +1786,19 @@ impl<T: HostTransport> HostRuntime<T> {
                 Ok(serde_json::json!({ "panel_id": self.launcher_panel_id, "visible": visible }))
             }
             panel_id => match self.panels.get_mut(panel_id) {
-                Some(panel) => panel.driver.on_command(action, &args, &self.dispatcher),
+                Some(panel) => {
+                    match guard_panel_call(panel_id, "on_command", || {
+                        panel.driver.on_command(action, &args, &self.dispatcher)
+                    }) {
+                        Some(res) => res,
+                        None => {
+                            self.recover_from_panel_panic(panel_id);
+                            Err(format!(
+                                "panel `{panel_id}` panicked while handling command `{action}`"
+                            ))
+                        }
+                    }
+                }
                 None => Err(format!("unknown shell panel `{panel_id}`")),
             },
         };
@@ -1583,12 +1874,256 @@ impl<T: HostTransport> HostRuntime<T> {
                 Ok(serde_json::json!({ "panel_id": id, "visible": !current }))
             }
             "reload" => {
-                let _ = self.hub.reload_config();
+                let cfg = self.hub.reload_config();
                 let _ = self.hub.reload_theme();
                 self.hub.refresh_launcher();
+                if let Some(ext_arc) = &self.extensions {
+                    let mut mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sync_extensions_config(&mut mgr, &cfg.extensions);
+                }
+                self.refresh_visible_panels();
                 Ok(serde_json::json!({ "reloaded": true }))
             }
             other => Err(format!("unknown shell command `{other}`")),
+        }
+    }
+
+    fn handle_settings_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> Result<serde_json::Value, String> {
+        match action {
+            "list-extensions" => {
+                let Some(ext_arc) = &self.extensions else {
+                    return Ok(serde_json::Value::Array(Vec::new()));
+                };
+                let shell_cfg = self.hub.snapshot().config;
+                let summaries = {
+                    let mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    mgr.list_extensions()
+                };
+                let items: Vec<serde_json::Value> = summaries
+                    .into_iter()
+                    .map(|ext| {
+                        let source = match ext.source {
+                            ManifestSource::Bundled => "bundled",
+                            ManifestSource::User => "user",
+                        };
+                        let (enabled, status, error_message, error_traceback) = match &ext.status {
+                            ExtensionStatus::Active => (true, "active", None, None),
+                            ExtensionStatus::Disabled => (false, "disabled", None, None),
+                            ExtensionStatus::Error { message, traceback } => (
+                                true,
+                                "error",
+                                Some(message.clone()),
+                                (!traceback.is_empty()).then(|| traceback.clone()),
+                            ),
+                        };
+                        let mut values = ext.manifest.defaults.clone();
+                        if let serde_json::Value::Object(overrides) =
+                            shell_cfg.extensions.extension_settings_json(&ext.id)
+                        {
+                            for (k, v) in overrides {
+                                values.insert(k, v);
+                            }
+                        }
+                        serde_json::json!({
+                            "id": ext.id,
+                            "name": ext.manifest.name,
+                            "version": ext.manifest.version,
+                            "description": ext.manifest.description,
+                            "is_bar_widget": ext.manifest.has_kind(ExtensionKind::Bar),
+                            "source": source,
+                            "dir_path": ext.dir.to_string_lossy().into_owned(),
+                            "entry_file": ext.manifest.entry,
+                            "enabled": enabled,
+                            "status": status,
+                            "error_message": error_message,
+                            "error_traceback": error_traceback,
+                            "schema": ext.manifest.settings_schema,
+                            "values": values,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::Value::Array(items))
+            }
+            "set-extension-enabled" => {
+                let ext_id = args
+                    .first()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "set-extension-enabled requires [ext_id, \"true\"|\"false\"]".to_owned()
+                    })?;
+                let enabled = parse_bool_arg(args.get(1).map(String::as_str)).ok_or_else(|| {
+                    "set-extension-enabled requires boolean second argument (\"true\" or \"false\")"
+                        .to_owned()
+                })?;
+                let ext_arc = self
+                    .extensions
+                    .as_ref()
+                    .ok_or_else(|| "extension manager is not available".to_owned())?
+                    .clone();
+                {
+                    let mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if mgr.extension_manifest(ext_id).is_none() {
+                        return Err(format!("unknown extension `{ext_id}`"));
+                    }
+                }
+                let updated_cfg = self
+                    .hub
+                    .update_config(|cfg| {
+                        cfg.extensions.set_disabled(ext_id, !enabled);
+                    })
+                    .map_err(|err| format!("failed to persist shell.toml: {err}"))?;
+                {
+                    let mut mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    mgr.set_enabled(ext_id, enabled)
+                        .map_err(|err| err.to_string())?;
+                    if enabled {
+                        let persisted = updated_cfg.extensions.extension_settings_json(ext_id);
+                        if persisted.as_object().is_some_and(|m| !m.is_empty()) {
+                            let _ = mgr.on_config_changed(ext_id, persisted);
+                        }
+                    }
+                }
+                self.refresh_visible_panels();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "reload-extension" => {
+                let ext_id = args
+                    .first()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "reload-extension requires [ext_id]".to_owned())?;
+                let ext_arc = self
+                    .extensions
+                    .as_ref()
+                    .ok_or_else(|| "extension manager is not available".to_owned())?
+                    .clone();
+                {
+                    let mut mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    mgr.reload_extension(ext_id)
+                        .map_err(|err| err.to_string())?;
+                    let ext_cfg = &self.hub.snapshot().config.extensions;
+                    if ext_cfg.is_disabled(ext_id) {
+                        let _ = mgr.set_enabled(ext_id, false);
+                    } else {
+                        let persisted = ext_cfg.extension_settings_json(ext_id);
+                        if persisted.as_object().is_some_and(|m| !m.is_empty()) {
+                            let _ = mgr.on_config_changed(ext_id, persisted);
+                        }
+                    }
+                }
+                self.refresh_visible_panels();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "update-extension-setting" => {
+                let ext_id = args
+                    .first()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "update-extension-setting requires [ext_id, key, json_value]".to_owned()
+                    })?;
+                let key = args
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "update-extension-setting requires non-empty setting key".to_owned()
+                    })?;
+                let raw_json = args.get(2).ok_or_else(|| {
+                    "update-extension-setting requires JSON value string argument".to_owned()
+                })?;
+                let parsed_val: serde_json::Value = serde_json::from_str(raw_json)
+                    .map_err(|err| format!("invalid JSON setting value `{raw_json}`: {err}"))?;
+                let ext_arc = self
+                    .extensions
+                    .as_ref()
+                    .ok_or_else(|| "extension manager is not available".to_owned())?
+                    .clone();
+                {
+                    let mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if mgr.extension_manifest(ext_id).is_none() {
+                        return Err(format!("unknown extension `{ext_id}`"));
+                    }
+                }
+                let updated_cfg = self
+                    .hub
+                    .update_config(|cfg| {
+                        let _ =
+                            cfg.extensions
+                                .set_extension_setting(ext_id, key, parsed_val.clone());
+                    })
+                    .map_err(|err| format!("failed to persist shell.toml: {err}"))?;
+                let new_settings = updated_cfg.extensions.extension_settings_json(ext_id);
+                {
+                    let mut mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    mgr.on_config_changed(ext_id, new_settings)
+                        .map_err(|err| err.to_string())?;
+                }
+                self.refresh_visible_panels();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "notifications-status" => {
+                let snap = self.hub.notifications().snapshot();
+                Ok(serde_json::json!({
+                    "dbus_owned": snap.dbus_owned,
+                    "owner_name": snap.owner_name,
+                    "dnd": snap.dnd,
+                    "muted_apps": snap.muted_apps,
+                }))
+            }
+            "set-dnd" => {
+                let enabled =
+                    parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
+                        "set-dnd requires boolean argument (\"true\" or \"false\")".to_owned()
+                    })?;
+                let _ = self.hub.notifications().set_dnd(enabled);
+                let dnd = self.hub.notifications().is_dnd();
+                Ok(serde_json::json!({ "ok": true, "dnd": dnd }))
+            }
+            "send-test-notification" => {
+                let id = self.hub.notifications().send_test();
+                Ok(serde_json::json!({ "id": id }))
+            }
+            "idle-status" => {
+                let snap = self.hub.idle().snapshot();
+                Ok(serde_json::json!({
+                    "stay_awake": snap.stay_awake,
+                    "active_inhibitors": snap.active_inhibitors,
+                }))
+            }
+            "set-stay-awake" => {
+                let enabled =
+                    parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
+                        "set-stay-awake requires boolean argument (\"true\" or \"false\")"
+                            .to_owned()
+                    })?;
+                let next = self
+                    .hub
+                    .set_stay_awake(enabled)
+                    .map_err(|err| err.to_string())?;
+                Ok(serde_json::json!({ "ok": true, "stay_awake": next.stay_awake }))
+            }
+            "bar-state" => Ok(serde_json::json!({ "hidden": self.bar_hidden })),
+            other => Err(format!("unknown settings command `{other}`")),
         }
     }
 
@@ -1623,8 +2158,17 @@ impl<T: HostTransport> HostRuntime<T> {
                 if target_alive && let Some(panel_id) = target_panel_id {
                     let interval = Duration::from_secs_f64(1.0 / (repeat_info.rate_hz as f64));
                     held.next_fire = now + interval;
-                    if let Some(panel) = self.panels.get_mut(&panel_id) {
-                        let _ = panel.driver.on_key(ev, true, true, &self.dispatcher);
+                    let panicked = if let Some(panel) = self.panels.get_mut(&panel_id) {
+                        guard_panel_call(&panel_id, "on_key(repeat)", || {
+                            let _ = panel.driver.on_key(ev, true, true, &self.dispatcher);
+                        })
+                        .is_none()
+                    } else {
+                        false
+                    };
+                    if panicked {
+                        self.held_repeat = None;
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 } else {
                     self.held_repeat = None;
@@ -1647,11 +2191,18 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn commit_pending_frames(&mut self) {
         let now = Instant::now();
+        let mut panicked_panels = Vec::new();
         for panel in self.panels.values_mut() {
-            if !panel.driver.is_visible()
-                || panel.in_flight_seq.is_some()
-                || !panel.driver.needs_frame()
-            {
+            let panel_id = panel.panel_id.clone();
+            let visible = guard_panel_call(&panel_id, "is_visible", || panel.driver.is_visible())
+                .unwrap_or(false);
+            if !visible || panel.in_flight_seq.is_some() {
+                continue;
+            }
+            let needs_frame =
+                guard_panel_call(&panel_id, "needs_frame", || panel.driver.needs_frame())
+                    .unwrap_or(false);
+            if !needs_frame {
                 continue;
             }
             let dt = now
@@ -1660,8 +2211,11 @@ impl<T: HostTransport> HostRuntime<T> {
                 .clamp(0.0, 0.05);
             panel.last_frame_time = now;
 
-            match panel.driver.step_frame(dt, &self.dispatcher) {
-                Ok(Some(meta)) => {
+            let step_result = guard_panel_call(&panel_id, "step_frame", || {
+                panel.driver.step_frame(dt, &self.dispatcher)
+            });
+            match step_result {
+                Some(Ok(Some(meta))) => {
                     if panel.driver.take_ring_reattach() {
                         panel
                             .wayland
@@ -1670,15 +2224,21 @@ impl<T: HostTransport> HostRuntime<T> {
                     panel.wayland.commit_frame(&meta);
                     panel.in_flight_seq = Some(meta.frame_seq);
                 }
-                Ok(None) => {}
-                Err(err) => {
+                Some(Ok(None)) => {}
+                Some(Err(err)) => {
                     tracing::warn!(
                         panel_id = %panel.panel_id,
                         error = %err,
                         "failed to step panel frame"
                     );
                 }
+                None => {
+                    panicked_panels.push(panel_id);
+                }
             }
+        }
+        for panel_id in panicked_panels {
+            self.recover_from_panel_panic(&panel_id);
         }
     }
 
@@ -1690,6 +2250,105 @@ impl<T: HostTransport> HostRuntime<T> {
             let key = panel.wayland.surface_key();
             self.wayland.unregister_surface(&key);
             drop(panel.wayland);
+        }
+    }
+}
+
+fn parse_bool_arg(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn settings_socket_path() -> PathBuf {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    settings_socket_path_with(runtime_dir.as_deref())
+}
+
+fn settings_socket_path_with(xdg_runtime_dir: Option<&Path>) -> PathBuf {
+    match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(SETTINGS_SOCKET_NAME),
+        None => PathBuf::from("/tmp").join(SETTINGS_SOCKET_NAME),
+    }
+}
+
+fn resolve_settings_binary() -> String {
+    let env_override = std::env::var("KYLVER_SETTINGS_BIN").ok();
+    let current_exe = std::env::current_exe().ok();
+    resolve_settings_binary_with(env_override.as_deref(), current_exe.as_deref())
+}
+
+fn resolve_settings_binary_with(env_override: Option<&str>, current_exe: Option<&Path>) -> String {
+    if let Some(bin) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return bin.to_owned();
+    }
+    if let Some(sibling) = current_exe
+        .and_then(Path::parent)
+        .map(|dir| dir.join(SETTINGS_BIN_NAME))
+        .filter(|path| path.is_file())
+    {
+        return sibling.to_string_lossy().into_owned();
+    }
+    SETTINGS_BIN_NAME.to_owned()
+}
+
+fn try_focus_running_settings(socket_path: &Path, page: Option<&str>) -> bool {
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(SETTINGS_SOCKET_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(SETTINGS_SOCKET_TIMEOUT));
+    let payload = serde_json::json!({
+        "op": "focus",
+        "page": page,
+    });
+    let Ok(mut bytes) = serde_json::to_vec(&payload) else {
+        return false;
+    };
+    bytes.push(b'\n');
+    if stream.write_all(&bytes).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let Ok(n) = reader.read_line(&mut line) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(line.trim())
+        .ok()
+        .and_then(|v| v.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+fn guard_panel_call<R>(panel_id: &str, op: &str, f: impl FnOnce() -> R) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(val) => Some(val),
+        Err(payload) => {
+            let msg = panic_payload_message(payload.as_ref());
+            tracing::error!(
+                panel_id = %panel_id,
+                operation = op,
+                panic = %msg,
+                "isolated panic inside shell panel driver; keeping kylver-shell alive"
+            );
+            None
         }
     }
 }
@@ -1974,6 +2633,7 @@ mod tests {
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
             active_modal: ActiveModalState::new(),
+            extensions: None,
             tooltips: TooltipManager::new(),
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             outputs: BTreeMap::new(),
@@ -1983,6 +2643,8 @@ mod tests {
             bar_hidden: false,
             held_repeat: None,
             should_quit: false,
+            settings_socket_override: None,
+            settings_bin_override: None,
         };
         (runtime, records)
     }
@@ -2303,6 +2965,425 @@ mod tests {
                 width: 44.0,
                 height: 1068.0,
             }
+        );
+    }
+
+    #[test]
+    fn settings_shell_commands_cover_all_ten_contract_actions_and_persist_shell_toml() {
+        use std::os::unix::net::UnixListener;
+
+        use kylver_luau::NoopHostBridge;
+        use kylver_services::{ServicePaths, ShellConfig};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_root = tmp.path().join("extensions");
+
+        // 1. Healthy bar widget extension with settings_schema + on_config_changed hook.
+        let good_dir = ext_root.join("good-clock");
+        std::fs::create_dir_all(&good_dir).expect("mkdir good");
+        std::fs::write(
+            good_dir.join("manifest.toml"),
+            r#"
+id = "test.clock"
+name = "Test Clock"
+version = "1.2.3"
+description = "Clock widget"
+kinds = ["bar"]
+
+[defaults]
+format = "24h"
+show_seconds = false
+
+[[settings_schema]]
+key = "format"
+label = "Time format"
+type = "enum"
+options = [
+  { value = "24h", label = "24-hour" },
+  { value = "12h", label = "12-hour" },
+]
+"#,
+        )
+        .expect("write good manifest");
+        std::fs::write(
+            good_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    return { format = "24h", updates = 0 }
+end
+function M.on_config_changed(state, cfg)
+    state.format = cfg.format or state.format
+    state.updates = state.updates + 1
+end
+function M.render_bar(state, _ctx)
+    return ui.text(state.format)
+end
+return M
+"#,
+        )
+        .expect("write good script");
+
+        // 2. Broken extension isolated into Error status.
+        let bad_dir = ext_root.join("broken-ext");
+        std::fs::create_dir_all(&bad_dir).expect("mkdir bad");
+        std::fs::write(
+            bad_dir.join("manifest.toml"),
+            r#"
+id = "test.broken"
+name = "Broken Ext"
+version = "0.0.1"
+kinds = ["service"]
+"#,
+        )
+        .expect("write bad manifest");
+        std::fs::write(bad_dir.join("init.luau"), "syntax error !!!").expect("write bad script");
+
+        let mut mgr =
+            ExtensionManager::with_dirs(Arc::new(NoopHostBridge), Some(ext_root.clone()), None);
+        let _ = mgr.discover_and_load();
+        let ext_mgr = Arc::new(Mutex::new(mgr));
+
+        let hub = ServiceHub::with_paths(ServicePaths::in_dir(tmp.path()));
+        let snap = Arc::new(hub.snapshot());
+        let slices = snap.slices;
+        let (transport, records) = MockHostTransport::new();
+        let mut host = HostRuntime {
+            hub: hub.clone(),
+            wayland: transport,
+            dispatcher: ShellDispatcher::noop(),
+            bar_factory: None,
+            cutouts: DisplayCutouts::empty(),
+            bar_anchors: Arc::new(BarAnchorRegistry::new()),
+            popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+            active_modal: ActiveModalState::new(),
+            extensions: Some(Arc::clone(&ext_mgr)),
+            tooltips: TooltipManager::new(),
+            launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
+            outputs: BTreeMap::new(),
+            panels: BTreeMap::new(),
+            latest_snapshot: snap,
+            last_slices: slices,
+            bar_hidden: false,
+            held_repeat: None,
+            should_quit: false,
+            settings_socket_override: None,
+            settings_bin_override: None,
+        };
+
+        let dispatch = |host: &mut HostRuntime<MockHostTransport>,
+                        seq: u32,
+                        action: &str,
+                        args: &[&str]|
+         -> (bool, serde_json::Value) {
+            let args_json = serde_json::to_string(&args).expect("serialize args");
+            host.wayland.push_event(WaylandEvent::ShellCommand {
+                seq,
+                target: "settings".to_owned(),
+                action: action.to_owned(),
+                args_json,
+            });
+            host.process_wayland_events();
+            let replies = records.lock().expect("records lock");
+            let last = replies.shell_replies.last().expect("shell reply");
+            assert_eq!(last.0, seq);
+            (
+                last.1,
+                serde_json::from_str(&last.2).expect("valid JSON reply"),
+            )
+        };
+
+        // 1. list-extensions
+        let (ok, list) = dispatch(&mut host, 1, "list-extensions", &[]);
+        assert!(ok);
+        let arr = list.as_array().expect("extensions array");
+        assert_eq!(arr.len(), 2);
+        let clock = arr
+            .iter()
+            .find(|e| e["id"] == "test.clock")
+            .expect("test.clock entry");
+        assert_eq!(clock["name"], "Test Clock");
+        assert_eq!(clock["version"], "1.2.3");
+        assert_eq!(clock["description"], "Clock widget");
+        assert_eq!(clock["is_bar_widget"], true);
+        assert_eq!(clock["source"], "bundled");
+        assert_eq!(clock["entry_file"], "init.luau");
+        assert_eq!(clock["enabled"], true);
+        assert_eq!(clock["status"], "active");
+        assert_eq!(clock["error_message"], serde_json::Value::Null);
+        assert_eq!(clock["schema"].as_array().expect("schema").len(), 1);
+        assert_eq!(clock["values"]["format"], "24h");
+
+        let broken = arr
+            .iter()
+            .find(|e| e["id"] == "test.broken")
+            .expect("test.broken entry");
+        assert_eq!(broken["status"], "error");
+        assert!(broken["error_message"].as_str().is_some());
+
+        // 2. update-extension-setting -> persists to shell.toml + calls on_config_changed
+        let (ok, upd) = dispatch(
+            &mut host,
+            2,
+            "update-extension-setting",
+            &["test.clock", "format", "\"12h\""],
+        );
+        assert!(ok, "update-extension-setting failed: {upd}");
+        assert_eq!(upd, serde_json::json!({ "ok": true }));
+        let saved_cfg = ShellConfig::load_from_path(&tmp.path().join("config/shell.toml"))
+            .expect("load shell.toml");
+        assert_eq!(
+            saved_cfg.extensions.extension_settings_json("test.clock")["format"],
+            "12h"
+        );
+        let (ok, list_after) = dispatch(&mut host, 3, "list-extensions", &[]);
+        assert!(ok);
+        let updated_clock = list_after
+            .as_array()
+            .expect("arr")
+            .iter()
+            .find(|e| e["id"] == "test.clock")
+            .expect("test.clock");
+        assert_eq!(updated_clock["values"]["format"], "12h");
+
+        // 3. set-extension-enabled -> persists disabled in shell.toml + calls set_enabled
+        let (ok, dis) = dispatch(
+            &mut host,
+            4,
+            "set-extension-enabled",
+            &["test.clock", "false"],
+        );
+        assert!(ok);
+        assert_eq!(dis, serde_json::json!({ "ok": true }));
+        let saved_cfg = ShellConfig::load_from_path(&tmp.path().join("config/shell.toml"))
+            .expect("load shell.toml");
+        assert!(saved_cfg.extensions.is_disabled("test.clock"));
+        assert!(matches!(
+            ext_mgr.lock().expect("lock").extension_status("test.clock"),
+            Some(ExtensionStatus::Disabled)
+        ));
+
+        let (ok, en) = dispatch(
+            &mut host,
+            5,
+            "set-extension-enabled",
+            &["test.clock", "true"],
+        );
+        assert!(ok);
+        assert_eq!(en, serde_json::json!({ "ok": true }));
+        assert!(matches!(
+            ext_mgr.lock().expect("lock").extension_status("test.clock"),
+            Some(ExtensionStatus::Active)
+        ));
+
+        // 4. reload-extension
+        let (ok, rel) = dispatch(&mut host, 6, "reload-extension", &["test.clock"]);
+        assert!(ok);
+        assert_eq!(rel, serde_json::json!({ "ok": true }));
+
+        // 5. notifications-status + 6. set-dnd + 7. send-test-notification
+        let (ok, nstat) = dispatch(&mut host, 7, "notifications-status", &[]);
+        assert!(ok);
+        assert_eq!(nstat["dbus_owned"], false);
+        assert_eq!(nstat["dnd"], false);
+        assert!(nstat["muted_apps"].is_array());
+
+        let (ok, dnd_on) = dispatch(&mut host, 8, "set-dnd", &["true"]);
+        assert!(ok);
+        assert_eq!(dnd_on, serde_json::json!({ "ok": true, "dnd": true }));
+
+        let (ok, nstat2) = dispatch(&mut host, 9, "notifications-status", &[]);
+        assert!(ok);
+        assert_eq!(nstat2["dnd"], true);
+
+        let (ok, test_notif) = dispatch(&mut host, 10, "send-test-notification", &[]);
+        assert!(ok);
+        assert!(test_notif["id"].as_u64().is_some_and(|id| id > 0));
+
+        // 8. idle-status + 9. set-stay-awake
+        let (ok, istat) = dispatch(&mut host, 11, "idle-status", &[]);
+        assert!(ok);
+        assert_eq!(
+            istat,
+            serde_json::json!({ "stay_awake": false, "active_inhibitors": 0 })
+        );
+
+        let (ok, awake) = dispatch(&mut host, 12, "set-stay-awake", &["true"]);
+        assert!(ok);
+        assert_eq!(awake, serde_json::json!({ "ok": true, "stay_awake": true }));
+
+        let (ok, istat2) = dispatch(&mut host, 13, "idle-status", &[]);
+        assert!(ok);
+        assert_eq!(istat2["stay_awake"], true);
+
+        // 10. bar-state
+        let (ok, bstat) = dispatch(&mut host, 14, "bar-state", &[]);
+        assert!(ok);
+        assert_eq!(bstat, serde_json::json!({ "hidden": false }));
+
+        host.handle_bar_command("hide");
+        let (ok, bstat2) = dispatch(&mut host, 15, "bar-state", &[]);
+        assert!(ok);
+        assert_eq!(bstat2, serde_json::json!({ "hidden": true }));
+
+        // Bonus: ShellAction::OpenSettings focuses a running settings instance over Unix socket.
+        let sock_path = tmp.path().join("kylver-settings.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock settings sock");
+        let receiver = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read line");
+            let _ = stream.write_all(b"{\"ok\":true}\n");
+            line
+        });
+        host.settings_socket_override = Some(sock_path);
+        host.handle_action(ShellAction::OpenSettings(Some("bar".to_owned())));
+        let line = receiver.join().expect("receiver finished");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(line.trim()).expect("json"),
+            serde_json::json!({ "op": "focus", "page": "bar" })
+        );
+    }
+
+    #[test]
+    fn host_runtime_isolates_panicking_panel_driver_and_keeps_siblings_alive() {
+        struct PanickingDriver {
+            spec: SurfaceSpec,
+            visible: bool,
+            panic_on_step: bool,
+            ring_file: std::fs::File,
+        }
+
+        impl PanickingDriver {
+            fn new(panel_id: &str, panic_on_step: bool) -> Self {
+                let mut spec = SurfaceSpec::launcher(panel_id);
+                spec.initially_visible = true;
+                let tmp = tempfile::tempfile().expect("tmp memfd stand-in");
+                Self {
+                    spec,
+                    visible: true,
+                    panic_on_step,
+                    ring_file: tmp,
+                }
+            }
+        }
+
+        impl PanelDriver for PanickingDriver {
+            fn spec(&self) -> &SurfaceSpec {
+                &self.spec
+            }
+            fn ring_fd(&self) -> BorrowedFd<'_> {
+                use std::os::fd::AsFd;
+                self.ring_file.as_fd()
+            }
+            fn ring_byte_size(&self) -> u32 {
+                4096
+            }
+            fn take_ring_reattach(&mut self) -> bool {
+                false
+            }
+            fn is_visible(&self) -> bool {
+                self.visible
+            }
+            fn set_visible(&mut self, visible: bool) {
+                self.visible = visible;
+            }
+            fn set_viewport(&mut self, _size: (f32, f32), _scale: f32) {}
+            fn on_context(&mut self, _ctx: &SurfaceContext) {}
+            fn on_pointer_move(&mut self, _x: f32, _y: f32) {}
+            fn on_pointer_leave(&mut self) {}
+            fn on_pointer_button(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _button: rune::PointerButton,
+                _pressed: bool,
+            ) {
+                panic!("simulated widget pointer panic");
+            }
+            fn on_pointer_scroll(&mut self, _x: f32, _y: f32, _dx: f32, _dy: f32) {}
+            fn on_keyboard_enter(&mut self) {}
+            fn on_keyboard_leave(&mut self) {}
+            fn on_key(
+                &mut self,
+                _event: KeyEvent,
+                _pressed: bool,
+                _repeat: bool,
+                _dispatcher: &ShellDispatcher,
+            ) -> bool {
+                panic!("simulated widget key panic");
+            }
+            fn on_modifiers(&mut self, _mods: rune::Mods, _state: rune::KeyModifierState) {}
+            fn on_command(
+                &mut self,
+                _action: &str,
+                _args: &[String],
+                _dispatcher: &ShellDispatcher,
+            ) -> Result<serde_json::Value, String> {
+                panic!("simulated widget command panic");
+            }
+            fn on_gpu_reset(&mut self) {}
+            fn on_frame_done(&mut self, _slot_idx: u32, _frame_seq: u32) {}
+            fn needs_frame(&self) -> bool {
+                self.visible
+            }
+            fn step_frame(
+                &mut self,
+                _dt: f64,
+                _dispatcher: &ShellDispatcher,
+            ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
+                if self.panic_on_step {
+                    panic!("simulated widget render panic");
+                }
+                Ok(None)
+            }
+        }
+
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+
+        // Mount a healthy sibling bar and a panicking `luau-panel`.
+        let bar_spec = SurfaceSpec::bar("bar:DP-1", BarEdge::Top, 30.0);
+        host.mount_panel(build_mock_panel(bar_spec, "Healthy Bar"), None)
+            .expect("mount healthy bar");
+        host.mount_panel(
+            Box::new(PanickingDriver::new(LUAU_PANEL_SURFACE_ID, true)),
+            None,
+        )
+        .expect("mount panicking luau-panel");
+
+        // Stepping frames must catch the `luau-panel` panic, hide it to prevent panic loops,
+        // and still commit the healthy bar's frame!
+        host.commit_pending_frames();
+        assert!(
+            !host.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible(),
+            "panicking luau-panel must be hidden automatically to avoid panic loops"
+        );
+        assert!(
+            records
+                .lock()
+                .expect("records lock")
+                .commits
+                .iter()
+                .any(|(id, _)| id == "bar:DP-1"),
+            "healthy sibling bar must still commit frames after another panel panics"
+        );
+
+        // Sending a shell_command to a panicking panel must return an error reply instead of crashing.
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 42,
+            target: LUAU_PANEL_SURFACE_ID.to_owned(),
+            action: "boom".to_owned(),
+            args_json: String::new(),
+        });
+        host.process_wayland_events();
+        let replies = records.lock().expect("records lock").shell_replies.clone();
+        assert!(
+            replies
+                .iter()
+                .any(|(seq, ok, body)| *seq == 42 && !ok && body.contains("panicked")),
+            "expected error shell_reply for panicking panel command, got {replies:?}"
         );
     }
 }

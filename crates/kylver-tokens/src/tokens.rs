@@ -5,11 +5,20 @@
 use serde::{Deserialize, Serialize};
 
 use crate::color::Rgba;
+use crate::wallpaper::WallpaperFit;
 
 /// Minimum allowed parametric roundness multiplier (`0%`, square corners).
 pub const MIN_ROUNDNESS: f32 = 0.0;
 /// Maximum allowed parametric roundness multiplier (`200%`, double base radius).
 pub const MAX_ROUNDNESS: f32 = 2.0;
+/// Default bundled window decoration pack identifier.
+pub const DEFAULT_DECORATION_ID: &str = "kylver.default";
+/// Default vertical gap in logical pixels between adjacent workspaces during vertical slide
+/// transitions.
+pub const DEFAULT_WORKSPACE_SLIDE_GAP: f32 = 24.0;
+/// Maximum allowed vertical gap in logical pixels between adjacent workspaces during vertical
+/// slide transitions.
+pub const MAX_WORKSPACE_SLIDE_GAP: f32 = 256.0;
 
 /// Surface background tokens (`surface.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -236,6 +245,9 @@ pub struct MotionTokens {
     pub spring_damping: f32,
     /// Master switch enabling or disabling UI animations.
     pub animations_enabled: bool,
+    /// Vertical gap in logical pixels between adjacent workspaces during vertical slide
+    /// transitions.
+    pub workspace_slide_gap: f32,
 }
 
 impl Default for MotionTokens {
@@ -252,10 +264,11 @@ impl MotionTokens {
             spring_stiffness: 420.0,
             spring_damping: 34.0,
             animations_enabled: true,
+            workspace_slide_gap: DEFAULT_WORKSPACE_SLIDE_GAP,
         }
     }
 
-    /// Clamps spring constants into stable positive ranges.
+    /// Clamps spring constants and workspace slide gap into stable bounds.
     #[must_use]
     pub fn normalized(self) -> Self {
         let defaults = Self::dark_default();
@@ -268,6 +281,12 @@ impl MotionTokens {
             ),
             spring_damping: clamp_finite(self.spring_damping, 1.0, 500.0, defaults.spring_damping),
             animations_enabled: self.animations_enabled,
+            workspace_slide_gap: clamp_finite(
+                self.workspace_slide_gap,
+                0.0,
+                MAX_WORKSPACE_SLIDE_GAP,
+                defaults.workspace_slide_gap,
+            ),
         }
     }
 }
@@ -340,6 +359,26 @@ pub struct SurfaceEffectsTokens {
     pub glow_blur: f32,
     /// Accent glow spread radius in logical pixels (`-12.0..=24.0`).
     pub glow_spread: f32,
+    /// Explicit accent glow toggle (`None` derives `!is_light && glow_blur > 0.0`, while
+    /// `Some(bool)` toggles glow on/off without erasing [`Self::glow_blur`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow_enabled: Option<bool>,
+    /// Whether docked status bars also inherit ambient accent glow.
+    #[serde(default)]
+    pub bar_glow: bool,
+    /// Explicit drop-shadow toggle (`None` derives `shadow_blur > 0.0`, while `Some(bool)` toggles
+    /// drop shadows on/off without erasing [`Self::shadow_blur`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_enabled: Option<bool>,
+    /// Whether docked status bars also inherit drop shadows.
+    #[serde(default)]
+    pub bar_shadow: bool,
+    /// Whether floating panels and popovers render a structural border.
+    #[serde(default = "default_true")]
+    pub panel_border: bool,
+    /// Whether docked status bars render a structural border.
+    #[serde(default = "default_true")]
+    pub bar_border: bool,
 }
 
 impl Default for SurfaceEffectsTokens {
@@ -358,6 +397,12 @@ impl SurfaceEffectsTokens {
             shadow_offset_y: 6.0,
             glow_blur: 18.0,
             glow_spread: 0.0,
+            glow_enabled: None,
+            bar_glow: false,
+            shadow_enabled: None,
+            bar_shadow: false,
+            panel_border: true,
+            bar_border: true,
         }
     }
 
@@ -376,8 +421,18 @@ impl SurfaceEffectsTokens {
             ),
             glow_blur: clamp_finite(self.glow_blur, 0.0, 48.0, defaults.glow_blur),
             glow_spread: clamp_finite(self.glow_spread, -12.0, 24.0, defaults.glow_spread),
+            glow_enabled: self.glow_enabled,
+            bar_glow: self.bar_glow,
+            shadow_enabled: self.shadow_enabled,
+            bar_shadow: self.bar_shadow,
+            panel_border: self.panel_border,
+            bar_border: self.bar_border,
         }
     }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Dark-first semantic token set driving compositor chrome, `kylver-kit`, and the shell.
@@ -395,6 +450,15 @@ pub struct SemanticTokens {
     pub base_radius: f32,
     /// Parametric roundness multiplier in `[0.0, 2.0]` (`0–200%`).
     pub roundness: f32,
+    /// Active window decoration pack ID (e.g. `"kylver.default"`, `"kylver.neon"`,
+    /// `"kylver.minimal"`).
+    pub decoration: String,
+    /// Optional active desktop wallpaper image path associated with this theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper: Option<String>,
+    /// Scaling and alignment mode applied to [`Self::wallpaper`].
+    #[serde(default)]
+    pub wallpaper_fit: WallpaperFit,
     /// Surface backgrounds.
     pub surface: SurfaceTokens,
     /// Hairline and focus borders.
@@ -428,6 +492,9 @@ impl SemanticTokens {
             is_light: false,
             base_radius: 4.0,
             roundness: 1.0,
+            decoration: DEFAULT_DECORATION_ID.to_owned(),
+            wallpaper: None,
+            wallpaper_fit: WallpaperFit::Cover,
             surface: SurfaceTokens::dark_default(),
             border: BorderTokens::dark_default(),
             text: TextTokens::dark_default(),
@@ -443,6 +510,7 @@ impl SemanticTokens {
     #[must_use]
     pub fn normalized(self) -> Self {
         let name = self.name.trim();
+        let decoration = self.decoration.trim();
         Self {
             name: if name.is_empty() {
                 "kylver-dark".to_owned()
@@ -452,6 +520,16 @@ impl SemanticTokens {
             is_light: self.is_light,
             base_radius: clamp_finite(self.base_radius, 0.0, 32.0, 4.0),
             roundness: clamp_roundness(self.roundness),
+            decoration: if decoration.is_empty() {
+                DEFAULT_DECORATION_ID.to_owned()
+            } else {
+                decoration.to_owned()
+            },
+            wallpaper: self.wallpaper.and_then(|raw| {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
+            wallpaper_fit: self.wallpaper_fit,
             surface: self.surface,
             border: self.border,
             text: self.text,

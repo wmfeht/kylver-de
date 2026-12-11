@@ -361,6 +361,7 @@ impl MemfdPanelSurface {
 pub struct MemfdPanelHost {
     ctx: VulkanHostContext,
     target_mode: PanelTargetMode,
+    ctx_generation: u64,
     panels: BTreeMap<PanelId, MemfdPanelSurface>,
     keys: BTreeMap<String, PanelId>,
 }
@@ -416,9 +417,18 @@ impl MemfdPanelHost {
         Self {
             ctx,
             target_mode,
+            ctx_generation: 1,
             panels: BTreeMap::new(),
             keys: BTreeMap::new(),
         }
+    }
+
+    /// Returns a monotonic counter that advances whenever [`Self::context`] is recreated (e.g.
+    /// after `GPU_LOST` recovery), allowing sibling GPU hosts such as
+    /// [`crate::DecorationRenderHost`] to rebuild in lockstep.
+    #[must_use]
+    pub const fn context_generation(&self) -> u64 {
+        self.ctx_generation
     }
 
     /// Returns a reference to the shared [`VulkanHostContext`].
@@ -801,6 +811,7 @@ impl MemfdPanelHost {
         }
 
         self.ctx = next_ctx;
+        self.ctx_generation = self.ctx_generation.wrapping_add(1).max(1);
         for (id, renderer, target) in replacements {
             if let Some(panel) = self.panels.get_mut(&id) {
                 panel.renderer = renderer;

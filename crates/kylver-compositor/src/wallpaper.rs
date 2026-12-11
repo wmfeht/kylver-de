@@ -1,0 +1,443 @@
+//! Compositor-native async still-image wallpaper decoder and crossfade state machine.
+//!
+//! Decodes PNG, JPEG, WebP, BMP, and GIF wallpapers off the compositor thread with strict
+//! [`image::Limits`] and exposes decoded RGBA8 frame layers with a 320 ms ease-out crossfade
+//! transition for Layer 0 compositing in the Stage B Vulkan/`wgpu` scene pipeline.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use image::{ImageReader, Limits, RgbaImage, imageops::FilterType};
+use kylver_tokens::WallpaperFit;
+use tracing::warn;
+
+/// Duration of the ease-out crossfade between wallpaper switches.
+pub const WALLPAPER_CROSSFADE_DURATION: Duration = Duration::from_millis(320);
+
+/// Maximum permitted source image width or height (pixels) during wallpaper decoding.
+const MAX_WALLPAPER_DIM: u32 = 16_384;
+/// Maximum permitted decoder allocation budget (256 MiB).
+const MAX_WALLPAPER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum output buffer edge length for decoded wallpaper surfaces.
+const MAX_OUTPUT_EDGE: u32 = 7680;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WallpaperRequest {
+    path: PathBuf,
+    fit: WallpaperFit,
+    width: u32,
+    height: u32,
+    bg_rgba: [u8; 4],
+}
+
+struct DecodedWallpaper {
+    generation: u64,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+struct WallpaperLayer {
+    generation: u64,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// Borrowed RGBA8 wallpaper layer ready for Layer 0 compositing in back-to-front order.
+#[derive(Debug, Clone, Copy)]
+pub struct WallpaperLayerDraw<'a> {
+    /// Monotonic decode generation identifying this immutable RGBA8 pixel buffer for GPU texture
+    /// cache reuse.
+    pub generation: u64,
+    /// Decoded image width in pixels.
+    pub width: u32,
+    /// Decoded image height in pixels.
+    pub height: u32,
+    /// Tightly packed straight RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: &'a [u8],
+    /// Crossfade opacity in `[0.0, 1.0]`.
+    pub alpha: f32,
+}
+
+/// Manages off-thread wallpaper decoding, GPU buffer caching, and smooth crossfades.
+pub struct WallpaperRenderer {
+    requested: Option<WallpaperRequest>,
+    generation: Arc<AtomicU64>,
+    in_flight_generation: Option<u64>,
+    tx: Sender<DecodedWallpaper>,
+    rx: Receiver<DecodedWallpaper>,
+    current: Option<WallpaperLayer>,
+    previous: Option<WallpaperLayer>,
+    crossfade_start: Option<Instant>,
+}
+
+impl Default for WallpaperRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WallpaperRenderer {
+    /// Creates an idle [`WallpaperRenderer`] with no active wallpaper.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            requested: None,
+            generation: Arc::new(AtomicU64::new(0)),
+            in_flight_generation: None,
+            tx,
+            rx,
+            current: None,
+            previous: None,
+            crossfade_start: None,
+        }
+    }
+
+    /// Synchronizes desired wallpaper settings (`path`, `fit`, output size, and fallback backdrop
+    /// color), draining any completed background decode and dispatching a new off-thread decode
+    /// when the request changed.
+    ///
+    /// Returns `true` if a new frame was committed or an animation step requires a redraw.
+    pub fn sync(
+        &mut self,
+        path: Option<&str>,
+        fit: WallpaperFit,
+        output_width: u32,
+        output_height: u32,
+        bg_rgba: [u8; 4],
+    ) -> bool {
+        let mut dirty = false;
+        let out_w = output_width.clamp(1, MAX_OUTPUT_EDGE);
+        let out_h = output_height.clamp(1, MAX_OUTPUT_EDGE);
+
+        let desired = path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| WallpaperRequest {
+                path: PathBuf::from(s),
+                fit,
+                width: out_w,
+                height: out_h,
+                bg_rgba,
+            });
+
+        if desired != self.requested {
+            self.requested = desired.clone();
+            let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            match desired {
+                Some(req) => {
+                    self.in_flight_generation = Some(next_gen);
+                    spawn_decode_job(req, next_gen, Arc::clone(&self.generation), self.tx.clone());
+                }
+                None => {
+                    self.in_flight_generation = None;
+                    if let Some(prev) = self.current.take() {
+                        self.previous = Some(prev);
+                        self.crossfade_start = Some(Instant::now());
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        // Drain completed background decodes, committing only the latest matching generation.
+        let latest_gen = self.generation.load(Ordering::Acquire);
+        while let Ok(decoded) = self.rx.try_recv() {
+            if decoded.generation != latest_gen {
+                continue;
+            }
+            self.in_flight_generation = None;
+            let new_layer = WallpaperLayer {
+                generation: decoded.generation,
+                width: decoded.width.max(1),
+                height: decoded.height.max(1),
+                rgba: decoded.rgba,
+            };
+            if let Some(old_layer) = self.current.replace(new_layer) {
+                self.previous = Some(old_layer);
+                self.crossfade_start = Some(Instant::now());
+            } else {
+                // Fade cleanly in from the theme backdrop on first wallpaper load.
+                self.previous = None;
+                self.crossfade_start = Some(Instant::now());
+            }
+            dirty = true;
+        }
+
+        if let Some(start) = self.crossfade_start
+            && start.elapsed() >= WALLPAPER_CROSSFADE_DURATION
+        {
+            self.previous = None;
+            self.crossfade_start = None;
+            dirty = true;
+        }
+
+        dirty
+    }
+
+    /// Returns `true` while a background decode or crossfade transition is in flight.
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.in_flight_generation.is_some() || self.crossfade_start.is_some()
+    }
+
+    /// Returns active decoded wallpaper layers in **back-to-front** compositing order (previous
+    /// layer first during a crossfade, followed by the current layer) ready for Layer 0 upload in
+    /// the Stage B `wgpu` scene compositor.
+    #[must_use]
+    pub fn active_layers(&self) -> Vec<WallpaperLayerDraw<'_>> {
+        let mut out = Vec::with_capacity(2);
+        let t = self.crossfade_start.map_or(1.0_f32, |start| {
+            let frac = (start.elapsed().as_secs_f32() / WALLPAPER_CROSSFADE_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+            ease_out_cubic(frac)
+        });
+
+        if let Some(prev) = &self.previous {
+            let prev_alpha = if self.current.is_some() {
+                1.0
+            } else {
+                (1.0 - t).clamp(0.0, 1.0)
+            };
+            if prev_alpha > 0.005 {
+                out.push(WallpaperLayerDraw {
+                    generation: prev.generation,
+                    width: prev.width,
+                    height: prev.height,
+                    rgba: prev.rgba.as_slice(),
+                    alpha: prev_alpha,
+                });
+            }
+        }
+
+        if let Some(cur) = &self.current
+            && t > 0.005
+        {
+            out.push(WallpaperLayerDraw {
+                generation: cur.generation,
+                width: cur.width,
+                height: cur.height,
+                rgba: cur.rgba.as_slice(),
+                alpha: t,
+            });
+        }
+
+        out
+    }
+}
+
+fn spawn_decode_job(
+    req: WallpaperRequest,
+    job_gen: u64,
+    latest_gen: Arc<AtomicU64>,
+    tx: Sender<DecodedWallpaper>,
+) {
+    let _ = thread::Builder::new()
+        .name("kylver-wallpaper-decode".to_owned())
+        .spawn(move || {
+            if latest_gen.load(Ordering::Acquire) != job_gen {
+                return;
+            }
+            match decode_and_fit_wallpaper(&req.path, req.fit, req.width, req.height, req.bg_rgba) {
+                Ok(rgba) => {
+                    if latest_gen.load(Ordering::Acquire) == job_gen {
+                        let _ = tx.send(DecodedWallpaper {
+                            generation: job_gen,
+                            width: req.width,
+                            height: req.height,
+                            rgba,
+                        });
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        path = %req.path.display(),
+                        error = %err,
+                        "failed to decode wallpaper image"
+                    );
+                }
+            }
+        });
+}
+
+/// Decodes `path` with strict [`image::Limits`] and renders it into an exact `out_w × out_h`
+/// premultiplied-ready RGBA8 buffer matching `fit` and fallback `bg_rgba`.
+///
+/// # Errors
+/// Returns an error description if the image cannot be opened, exceeds safe limits, or fails to
+/// decode.
+pub fn decode_and_fit_wallpaper(
+    path: &Path,
+    fit: WallpaperFit,
+    out_w: u32,
+    out_h: u32,
+    bg_rgba: [u8; 4],
+) -> Result<Vec<u8>, String> {
+    let out_w = out_w.clamp(1, MAX_OUTPUT_EDGE);
+    let out_h = out_h.clamp(1, MAX_OUTPUT_EDGE);
+
+    let mut reader = ImageReader::open(path)
+        .map_err(|err| format!("open {}: {err}", path.display()))?
+        .with_guessed_format()
+        .map_err(|err| format!("sniff format {}: {err}", path.display()))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_WALLPAPER_DIM);
+    limits.max_image_height = Some(MAX_WALLPAPER_DIM);
+    limits.max_alloc = Some(MAX_WALLPAPER_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let decoded = reader
+        .decode()
+        .map_err(|err| format!("decode {}: {err}", path.display()))?;
+    let src = decoded.to_rgba8();
+    Ok(fit_rgba_to_output(&src, fit, out_w, out_h, bg_rgba))
+}
+
+/// Pure RGBA8 scaling/cropping helper implementing [`WallpaperFit`] into exact `(out_w, out_h)`.
+#[must_use]
+pub fn fit_rgba_to_output(
+    src: &RgbaImage,
+    fit: WallpaperFit,
+    out_w: u32,
+    out_h: u32,
+    bg_rgba: [u8; 4],
+) -> Vec<u8> {
+    let sw = src.width().max(1);
+    let sh = src.height().max(1);
+    let out_w = out_w.max(1);
+    let out_h = out_h.max(1);
+
+    let filter = if sw > out_w.saturating_mul(2) || sh > out_h.saturating_mul(2) {
+        FilterType::Triangle
+    } else {
+        FilterType::CatmullRom
+    };
+
+    match fit {
+        WallpaperFit::Stretch => {
+            let resized = if sw == out_w && sh == out_h {
+                src.clone()
+            } else {
+                image::imageops::resize(src, out_w, out_h, filter)
+            };
+            resized.into_raw()
+        }
+        WallpaperFit::Cover => {
+            let scale_x = f64::from(out_w) / f64::from(sw);
+            let scale_y = f64::from(out_h) / f64::from(sh);
+            let scale = scale_x.max(scale_y);
+            let scaled_w = ((f64::from(sw) * scale).round() as u32).max(out_w);
+            let scaled_h = ((f64::from(sh) * scale).round() as u32).max(out_h);
+            let resized = if scaled_w == sw && scaled_h == sh {
+                src.clone()
+            } else {
+                image::imageops::resize(src, scaled_w, scaled_h, filter)
+            };
+            let crop_x = (scaled_w.saturating_sub(out_w)) / 2;
+            let crop_y = (scaled_h.saturating_sub(out_h)) / 2;
+            let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+            let src_raw = resized.as_raw();
+            let src_stride = (scaled_w as usize) * 4;
+            let dst_stride = (out_w as usize) * 4;
+            let x_off = (crop_x as usize) * 4;
+            for y in 0..(out_h as usize) {
+                let sy = (crop_y as usize) + y;
+                let s_start = sy * src_stride + x_off;
+                let d_start = y * dst_stride;
+                dst[d_start..d_start + dst_stride]
+                    .copy_from_slice(&src_raw[s_start..s_start + dst_stride]);
+            }
+            dst
+        }
+        WallpaperFit::Contain => {
+            let scale_x = f64::from(out_w) / f64::from(sw);
+            let scale_y = f64::from(out_h) / f64::from(sh);
+            let scale = scale_x.min(scale_y);
+            let scaled_w = ((f64::from(sw) * scale).round() as u32).clamp(1, out_w);
+            let scaled_h = ((f64::from(sh) * scale).round() as u32).clamp(1, out_h);
+            let resized = if scaled_w == sw && scaled_h == sh {
+                src.clone()
+            } else {
+                image::imageops::resize(src, scaled_w, scaled_h, filter)
+            };
+            blit_centered(&resized, out_w, out_h, bg_rgba)
+        }
+        WallpaperFit::Center => blit_centered(src, out_w, out_h, bg_rgba),
+    }
+}
+
+fn blit_centered(src: &RgbaImage, out_w: u32, out_h: u32, bg_rgba: [u8; 4]) -> Vec<u8> {
+    let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for px in dst.as_chunks_mut::<4>().0 {
+        *px = bg_rgba;
+    }
+
+    let sw = src.width();
+    let sh = src.height();
+    let copy_w = sw.min(out_w) as usize;
+    let copy_h = sh.min(out_h) as usize;
+    let src_x = (sw.saturating_sub(out_w) / 2) as usize;
+    let src_y = (sh.saturating_sub(out_h) / 2) as usize;
+    let dst_x = (out_w.saturating_sub(sw) / 2) as usize;
+    let dst_y = (out_h.saturating_sub(sh) / 2) as usize;
+
+    let src_raw = src.as_raw();
+    let src_stride = (sw as usize) * 4;
+    let dst_stride = (out_w as usize) * 4;
+    let row_bytes = copy_w * 4;
+
+    for row in 0..copy_h {
+        let s_start = (src_y + row) * src_stride + src_x * 4;
+        let d_start = (dst_y + row) * dst_stride + dst_x * 4;
+        dst[d_start..d_start + row_bytes].copy_from_slice(&src_raw[s_start..s_start + row_bytes]);
+    }
+    dst
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_modes_produce_exact_output_dimensions() {
+        let mut src = RgbaImage::new(200, 100);
+        for px in src.pixels_mut() {
+            *px = image::Rgba([0x7f, 0xbb, 0xb3, 0xff]);
+        }
+        let bg = [0x2d, 0x35, 0x3b, 0xff];
+
+        for fit in [
+            WallpaperFit::Cover,
+            WallpaperFit::Contain,
+            WallpaperFit::Stretch,
+            WallpaperFit::Center,
+        ] {
+            let out = fit_rgba_to_output(&src, fit, 100, 100, bg);
+            assert_eq!(out.len(), 100 * 100 * 4);
+        }
+
+        // Contain on 2:1 source into 1:1 output must letterbox top/bottom rows with `bg`.
+        let contain = fit_rgba_to_output(&src, WallpaperFit::Contain, 100, 100, bg);
+        assert_eq!(&contain[0..4], &bg);
+        let center_offset = (50 * 100 + 50) * 4;
+        assert_eq!(
+            &contain[center_offset..center_offset + 4],
+            &[0x7f, 0xbb, 0xb3, 0xff]
+        );
+    }
+}

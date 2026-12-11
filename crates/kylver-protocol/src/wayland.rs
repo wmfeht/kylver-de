@@ -1,5 +1,5 @@
-//! `kylver_shell_v1` Wayland protocol bindings (`client` and `server` features) and 64-bit ID
-//! packing helpers for Wayland's 32-bit `uint` wire arguments.
+//! `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings (`client` and `server`
+//! features) and 64-bit ID packing helpers for Wayland's 32-bit `uint` wire arguments.
 
 /// Splits a 64-bit identifier into `(low, high)` 32-bit unsigned halves for Wayland wire requests.
 #[must_use]
@@ -15,8 +15,8 @@ pub const fn unpack_u64(lo: u32, hi: u32) -> u64 {
     (lo as u64) | ((hi as u64) << 32)
 }
 
-/// Client-side `kylver_shell_v1` Wayland protocol bindings generated from
-/// `protocols/kylver-shell-v1.xml`.
+/// Client-side `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings generated
+/// from `protocols/kylver-shell-v1.xml` and `protocols/kylver-rune-surface-v1.xml`.
 #[cfg(feature = "client")]
 #[expect(
     missing_docs,
@@ -34,10 +34,25 @@ pub mod client {
     use self::__interfaces::*;
 
     wayland_scanner::generate_client_code!("../../protocols/kylver-shell-v1.xml");
+
+    mod rune_surface_bindings {
+        use wayland_client;
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!("../../protocols/kylver-rune-surface-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!("../../protocols/kylver-rune-surface-v1.xml");
+    }
+
+    pub use self::rune_surface_bindings::{kylver_rune_surface_manager_v1, kylver_rune_surface_v1};
 }
 
-/// Server-side `kylver_shell_v1` Wayland protocol bindings generated from
-/// `protocols/kylver-shell-v1.xml`.
+/// Server-side `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings generated
+/// from `protocols/kylver-shell-v1.xml` and `protocols/kylver-rune-surface-v1.xml`.
 #[cfg(feature = "server")]
 #[expect(
     missing_docs,
@@ -55,6 +70,21 @@ pub mod server {
     use self::__interfaces::*;
 
     wayland_scanner::generate_server_code!("../../protocols/kylver-shell-v1.xml");
+
+    mod rune_surface_bindings {
+        use wayland_server;
+        use wayland_server::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_server::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!("../../protocols/kylver-rune-surface-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_server_code!("../../protocols/kylver-rune-surface-v1.xml");
+    }
+
+    pub use self::rune_surface_bindings::{kylver_rune_surface_manager_v1, kylver_rune_surface_v1};
 }
 
 #[cfg(test)]
@@ -166,6 +196,30 @@ mod tests {
         };
     }
 
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_rune_surface_bindings_expose_expected_events() {
+        use super::client::kylver_rune_surface_manager_v1::{
+            Error as ManagerError, Event as ManagerEvent,
+        };
+        use super::client::kylver_rune_surface_v1::Event as SurfaceEvent;
+
+        assert_eq!(ManagerError::AlreadyAttached as u32, 0);
+
+        let _assert_manager_events = |ev: ManagerEvent| match ev {
+            ManagerEvent::GpuReset => {}
+        };
+
+        let _assert_surface_events = |ev: SurfaceEvent| match ev {
+            SurfaceEvent::FrameDone {
+                slot_idx,
+                frame_seq,
+            } => {
+                let _ = (slot_idx, frame_seq);
+            }
+        };
+    }
+
     #[cfg(feature = "server")]
     #[test]
     fn server_bindings_expose_expected_enums_and_requests() {
@@ -274,6 +328,60 @@ mod tests {
                 );
             }
             PanelRequest::Destroy => {}
+        };
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn server_rune_surface_bindings_expose_expected_requests() {
+        use super::server::kylver_rune_surface_manager_v1::{
+            Error as ManagerError, Request as ManagerRequest,
+        };
+        use super::server::kylver_rune_surface_v1::Request as SurfaceRequest;
+
+        assert_eq!(ManagerError::AlreadyAttached as u32, 0);
+
+        let _assert_manager_requests = |req: ManagerRequest| match req {
+            ManagerRequest::AttachSurface { id, surface } => {
+                let _ = (id, surface);
+            }
+            ManagerRequest::Destroy => {}
+        };
+
+        let _assert_surface_requests = |req: SurfaceRequest| match req {
+            SurfaceRequest::AttachRing { memfd, byte_size } => {
+                let _ = (memfd, byte_size);
+            }
+            SurfaceRequest::CommitFrame {
+                slot_idx,
+                frame_seq,
+                instance_count,
+                atlas_dirty_y_start,
+                atlas_dirty_y_end,
+                atlas_width,
+                atlas_height,
+                logical_width,
+                logical_height,
+                glass_blur_px,
+                glass_opacity_u8,
+                wants_next_frame,
+            } => {
+                let _ = (
+                    slot_idx,
+                    frame_seq,
+                    instance_count,
+                    atlas_dirty_y_start,
+                    atlas_dirty_y_end,
+                    atlas_width,
+                    atlas_height,
+                    logical_width,
+                    logical_height,
+                    glass_blur_px,
+                    glass_opacity_u8,
+                    wants_next_frame,
+                );
+            }
+            SurfaceRequest::Destroy => {}
         };
     }
 }

@@ -19,6 +19,8 @@ pub enum PluginKind {
     Extension,
     /// Capability-gated user workflow / keybind script.
     Workflow,
+    /// Declarative in-compositor window decoration pack (borders, shadows, glow).
+    Decoration,
 }
 
 /// Fine-grained capability declared in `manifest.toml` and enforced at runtime.
@@ -49,6 +51,19 @@ impl Capability {
             Self::SessionControl => "session.control",
         }
     }
+}
+
+/// Pointer focus policy declared by a layout plugin in `manifest.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FocusPolicy {
+    /// Focus follows mouseover (default for tiling layouts such as `master`, `dwindle`, `scroll`).
+    #[default]
+    #[serde(alias = "sloppy", alias = "mouseover", alias = "focus-follows-mouse")]
+    Hover,
+    /// Focus changes only on pointer click (used by floating layouts such as `kylver.floating`).
+    #[serde(alias = "click-to-focus")]
+    Click,
 }
 
 /// Optional numeric/boolean defaults declared in `[defaults]` inside `manifest.toml`.
@@ -87,6 +102,9 @@ pub struct PluginManifest {
     /// is active (e.g. `"layout-master"`, `"layout-dwindle"`, `"layout-scroll"`, or a custom glyph).
     #[serde(default)]
     pub icon: Option<String>,
+    /// Pointer focus policy for layout plugins (`"hover"` for tiling, `"click"` for floating).
+    #[serde(default)]
+    pub focus_policy: FocusPolicy,
     /// Capabilities granted to this plugin (checked before executing emitted actions).
     #[serde(default)]
     pub capabilities: Vec<Capability>,

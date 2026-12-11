@@ -13,17 +13,19 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::KeyChord;
+use kylver_core::{KeyChord, WindowId, WindowPose};
+use kylver_protocol::ipc::CompositorSnapshot;
 use smithay::{
-    backend::input::ButtonState,
+    backend::input::{ButtonState, KeyState, Keycode},
     reexports::{
         calloop::{
             EventLoop, Interest, Mode, PostAction, channel,
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
-        wayland_server::{Display, ListeningSocket},
+        wayland_server::{Display, ListeningSocket, Resource},
     },
+    wayland::seat::WaylandFocus,
 };
 use tracing::{info, warn};
 
@@ -59,10 +61,47 @@ pub struct HeadlessPanelInfo {
     pub last_frame_seq: Option<u32>,
 }
 
+/// Diagnostic snapshot of an attached `kylver_rune_surface_v1` window surface in the headless
+/// compositor (used by integration tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessRuneSurfaceInfo {
+    /// Logical width reported by the latest valid `commit_frame`.
+    pub logical_width: u32,
+    /// Logical height reported by the latest valid `commit_frame`.
+    pub logical_height: u32,
+    /// Whether a validated `memfd` ring is attached to this surface.
+    pub has_ring: bool,
+    /// Sequence number of the most recently acknowledged `commit_frame`, if any.
+    pub last_frame_seq: Option<u32>,
+    /// Whether the surface requested another animation frame on its latest commit.
+    pub wants_next_frame: bool,
+}
+
+/// Diagnostic pose snapshot of a managed window inside the headless compositor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadlessWindowPose {
+    /// Compositor-assigned window ID.
+    pub id: WindowId,
+    /// Layout-emitted target pose (including `hidden`, `hover_focusable`, and `tab_strip`).
+    pub desired: WindowPose,
+    /// Spring-reconciled live visual pose.
+    pub visual: WindowPose,
+}
+
 enum HeadlessControl {
     KeyChord(KeyChord),
+    KeyEvent(u32, KeyState),
     PointerMotion(f64, f64),
     PointerButton(u32, ButtonState),
+    QuerySnapshot {
+        reply: mpsc::Sender<CompositorSnapshot>,
+    },
+    QueryWindowPoses {
+        reply: mpsc::Sender<Vec<HeadlessWindowPose>>,
+    },
+    QueryPointerTargetWindow {
+        reply: mpsc::Sender<Option<WindowId>>,
+    },
     InsertTrustedShell {
         stream: UnixStream,
         reply: mpsc::Sender<anyhow::Result<()>>,
@@ -74,6 +113,13 @@ enum HeadlessControl {
     },
     QueryShellPanels {
         reply: mpsc::Sender<Vec<HeadlessPanelInfo>>,
+    },
+    QueryRuneSurfaces {
+        reply: mpsc::Sender<Vec<HeadlessRuneSurfaceInfo>>,
+    },
+    QueryWindowCommittedSize {
+        id: WindowId,
+        reply: mpsc::Sender<Option<kylver_core::Size>>,
     },
     Stop,
 }
@@ -173,6 +219,38 @@ impl HeadlessHandle {
             .context("headless compositor exited before replying with shell panels")
     }
 
+    /// Queries the current set of attached `kylver_rune_surface_v1` window surfaces, including
+    /// `memfd` ring status, logical size, and acknowledged `frame_seq`.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn rune_surfaces(&self) -> anyhow::Result<Vec<HeadlessRuneSurfaceInfo>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QueryRuneSurfaces { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with rune surfaces")
+    }
+
+    /// Queries the committed logical [`kylver_core::Size`] recorded in `CoreState` for `id`.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn window_committed_size(&self, id: WindowId) -> anyhow::Result<Option<kylver_core::Size>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QueryWindowCommittedSize {
+                id,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with committed size")
+    }
+
     /// Injects a [`KeyChord`] into the live headless compositor's Luau workflow keybind dispatcher.
     ///
     /// # Errors
@@ -181,6 +259,66 @@ impl HeadlessHandle {
         self.control_tx
             .send(HeadlessControl::KeyChord(chord))
             .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
+    }
+
+    /// Injects a raw Linux `evdev` key press or release (e.g. `106` for `KEY_RIGHT`, `1` for
+    /// `KEY_ESC`, `28` for `KEY_ENTER`) through the full XKB keyboard + overview interceptor path.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn send_key(&self, evdev_keycode: u32, pressed: bool) -> anyhow::Result<()> {
+        let state = if pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        self.control_tx
+            .send(HeadlessControl::KeyEvent(evdev_keycode, state))
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
+    }
+
+    /// Queries the live [`CompositorSnapshot`] (active layout, overview state, window summaries).
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn compositor_snapshot(&self) -> anyhow::Result<CompositorSnapshot> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QuerySnapshot { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with snapshot")
+    }
+
+    /// Queries desired and spring-reconciled visual [`WindowPose`]s for all active-workspace
+    /// windows.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn window_poses(&self) -> anyhow::Result<Vec<HeadlessWindowPose>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QueryWindowPoses { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with window poses")
+    }
+
+    /// Returns the [`WindowId`] of the managed window currently returned by
+    /// `KylverState::surface_under_pointer()` at the current pointer position, if any.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn pointer_target_window(&self) -> anyhow::Result<Option<WindowId>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QueryPointerTargetWindow { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with pointer target")
     }
 
     /// Moves the headless compositor pointer to logical `(x, y)` coordinates.
@@ -320,12 +458,16 @@ fn run_loop(
         || -> anyhow::Result<(EventLoop<'static, LoopData>, LoopData, HeadlessReadyInfo)> {
             let event_loop: EventLoop<'static, LoopData> =
                 EventLoop::try_new().context("failed to create calloop event loop")?;
-            let display: Display<KylverState> =
+            let mut display: Display<KylverState> =
                 Display::new().context("failed to create Wayland display")?;
             let display_handle = display.handle();
 
             let (socket, socket_name, socket_path) = bind_socket(config.socket_name.as_deref())?;
-            let mut state = KylverState::new(
+            let theme_store = match config.user_theme_path.clone() {
+                Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
+                None => kylver_tokens::ThemeStore::load_default(),
+            };
+            let mut state = KylverState::new_with_config_paths(
                 display_handle,
                 socket_name.clone(),
                 config.initial_size,
@@ -333,6 +475,9 @@ fn run_loop(
                 config.layouts_dir.as_deref(),
                 config.workflows_dir.as_deref(),
                 config.active_layout.as_deref(),
+                theme_store,
+                config.keybinds_path.clone(),
+                config.settings_socket_path.clone(),
             )?;
             state.headless_mode = true;
 
@@ -369,6 +514,23 @@ fn run_loop(
                 )
                 .map_err(|err| anyhow::anyhow!("failed to register socket source: {err}"))?;
 
+            // Wake `calloop` immediately whenever any connected Wayland client sends requests
+            // instead of waiting for the 4 ms dispatch timeout. `dispatch_clients()` drains
+            // client readability right after `event_loop.dispatch(...)` returns, so `Mode::Level`
+            // does not busy-spin while clients are idle.
+            let wayland_poll_fd = display
+                .backend()
+                .poll_fd()
+                .try_clone_to_owned()
+                .context("failed to clone Wayland display poll fd")?;
+            event_loop
+                .handle()
+                .insert_source(
+                    Generic::new(wayland_poll_fd, Interest::READ, Mode::Level),
+                    |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
+                )
+                .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
+
             if let Some(ref srv) = ipc {
                 let poll_fd = srv.poll_fd()?;
                 event_loop
@@ -404,6 +566,48 @@ fn run_loop(
                     .insert_source(rx, |event, _, data: &mut LoopData| match event {
                         channel::Event::Msg(HeadlessControl::KeyChord(chord)) => {
                             let _ = data.state.trigger_key_chord(&chord);
+                        }
+                        channel::Event::Msg(HeadlessControl::KeyEvent(evdev_code, key_state)) => {
+                            let time_ms =
+                                u32::try_from(data.state.start_time.elapsed().as_millis())
+                                    .unwrap_or(u32::MAX);
+                            data.state.handle_key_event(
+                                Keycode::new(evdev_code.saturating_add(8)),
+                                key_state,
+                                time_ms,
+                            );
+                        }
+                        channel::Event::Msg(HeadlessControl::QuerySnapshot { reply }) => {
+                            let _ = reply.send(data.state.compositor_snapshot());
+                        }
+                        channel::Event::Msg(HeadlessControl::QueryWindowPoses { reply }) => {
+                            let poses = data
+                                .state
+                                .core
+                                .windows_back_to_front()
+                                .into_iter()
+                                .map(|w| HeadlessWindowPose {
+                                    id: w.id,
+                                    desired: w.desired_pose.clone(),
+                                    visual: data
+                                        .state
+                                        .visual_pose(w.id)
+                                        .unwrap_or_else(|| w.desired_pose.clone()),
+                                })
+                                .collect();
+                            let _ = reply.send(poses);
+                        }
+                        channel::Event::Msg(HeadlessControl::QueryPointerTargetWindow {
+                            reply,
+                        }) => {
+                            let target = data
+                                .state
+                                .surface_under_pointer()
+                                .and_then(|(focus, _)| {
+                                    focus.wl_surface().map(std::borrow::Cow::into_owned)
+                                })
+                                .and_then(|wl| data.state.surface_to_window.get(&wl.id()).copied());
+                            let _ = reply.send(target);
                         }
                         channel::Event::Msg(HeadlessControl::PointerMotion(x, y)) => {
                             let time_ms =
@@ -463,6 +667,28 @@ fn run_loop(
                                 })
                                 .collect();
                             let _ = reply.send(panels);
+                        }
+                        channel::Event::Msg(HeadlessControl::QueryRuneSurfaces { reply }) => {
+                            let surfaces = data
+                                .state
+                                .rune_surfaces
+                                .surfaces()
+                                .map(|record| HeadlessRuneSurfaceInfo {
+                                    logical_width: record.logical_width,
+                                    logical_height: record.logical_height,
+                                    has_ring: record.ring_layout.is_some(),
+                                    last_frame_seq: record.last_frame_seq,
+                                    wants_next_frame: record.wants_next_frame,
+                                })
+                                .collect();
+                            let _ = reply.send(surfaces);
+                        }
+                        channel::Event::Msg(HeadlessControl::QueryWindowCommittedSize {
+                            id,
+                            reply,
+                        }) => {
+                            let size = data.state.core.window(id).map(|w| w.committed_size);
+                            let _ = reply.send(size);
                         }
                         channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
                             data.state.should_quit = true;

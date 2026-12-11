@@ -533,6 +533,7 @@ mod tests {
                         z_index: 10,
                         opacity: 1.0,
                         decorations: DecorationStyle::FloatingTitlebar,
+                        ..WindowPose::default()
                     };
 
                     for (lx, ly) in samples {
@@ -594,8 +595,9 @@ mod tests {
                 z_index: 100,
                 opacity: 1.0,
                 decorations: DecorationStyle::FloatingTitlebar,
+                ..WindowPose::default()
             };
-            let spec = sample_spec(DecorationStyle::FloatingTitlebar, pose);
+            let spec = sample_spec(DecorationStyle::FloatingTitlebar, pose.clone());
             let layout = compute_titlebar_layout(pose.rect.width, spec.state, &metrics);
 
             let close = layout.close_button.expect("close button must fit");
@@ -676,8 +678,9 @@ mod tests {
             z_index: 5,
             opacity: 1.0,
             decorations: DecorationStyle::TabStrip,
+            ..WindowPose::default()
         };
-        let mut spec = sample_spec(DecorationStyle::TabStrip, pose);
+        let mut spec = sample_spec(DecorationStyle::TabStrip, pose.clone());
         spec.is_floating = false;
         spec.tabs = vec![
             SsdTabItem {
@@ -768,7 +771,7 @@ mod tests {
         };
 
         // TilingBorder unfocused (1px border).
-        let mut tiled = sample_spec(DecorationStyle::TilingBorder, pose);
+        let mut tiled = sample_spec(DecorationStyle::TilingBorder, pose.clone());
         tiled.state = SsdWindowState::Normal;
         tiled.is_floating = false;
         assert_eq!(
@@ -792,7 +795,7 @@ mod tests {
         );
 
         // DecorationStyle::None always returns ClientArea inside the pose rect.
-        let none_spec = sample_spec(DecorationStyle::None, pose);
+        let none_spec = sample_spec(DecorationStyle::None, pose.clone());
         assert_eq!(
             hit_test_window(&none_spec, &tokens, 0.5, 0.5),
             Some(SsdHitZone::ClientArea)

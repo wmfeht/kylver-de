@@ -142,40 +142,36 @@ local function battery_health_pct(b: BatteryInfo): number
 	return 100
 end
 
-local function stat_tile(label: string, value: string, color: string?): ViewNode
+local function stat_tile(label: string, value: string, color: string?, tile_w: number): ViewNode
 	return ui.col({
-		padding = { v = 6, h = 8 },
+		width = tile_w,
+		padding = { v = 8, h = 10 },
 		gap = 2,
 		bg = "surface.raised",
-		radius = 4,
+		border_color = "border.muted",
+		border_width = 1,
+		radius = 6,
 	}, {
-		ui.text(label, { font_size = 10, opacity = 0.65 }),
-		ui.text(value, { font_size = 12, font_weight = "semibold", color = color }),
+		ui.text(label, { font_size = 10, color = "text.muted" }),
+		ui.text(value, { font_size = 13, font_weight = "semibold", color = color or "text.strong" }),
 	})
 end
 
 function Panel.build_usage_chart(state: PowerState, width: number, height: number): ViewNode
-	local pad_left = 28
-	local pad_right = 8
-	local pad_top = 10
-	local pad_bottom = 18
+	local pad_left = 30
+	local pad_right = 12
+	local pad_top = 12
+	local pad_bottom = 22
 	local plot_w = math.max(1, width - pad_left - pad_right)
 	local plot_h = math.max(1, height - pad_top - pad_bottom)
 
-	local ops: { CanvasOp } = {
-		ui.draw.rect({
-			x = 0,
-			y = 0,
-			width = width,
-			height = height,
-			fill = "surface.raised",
-			stroke = "popup.border",
-			stroke_width = 1,
-			radius = 4,
-		}),
-	}
+	local ops: { CanvasOp } = {}
 
-	for _, ref in ipairs({ { pct = 100, label = "100" }, { pct = 50, label = "50" }, { pct = 0, label = "0" } }) do
+	for _, ref in ipairs({
+		{ pct = 100, label = "100", est_w = 14 },
+		{ pct = 50, label = "50", est_w = 10 },
+		{ pct = 0, label = "0", est_w = 5 },
+	}) do
 		local y = pad_top + plot_h * (1 - ref.pct / 100)
 		table.insert(
 			ops,
@@ -191,12 +187,11 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 		table.insert(
 			ops,
 			ui.draw.text({
-				x = pad_left - 4,
-				y = y - 4,
+				x = math.max(4, pad_left - 6 - ref.est_w),
+				y = y - 5,
 				text = ref.label,
-				color = "bar.fg",
+				color = "text.muted",
 				font_size = 8,
-				align = "right",
 			})
 		)
 	end
@@ -222,6 +217,7 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 		local slots = 24
 		local slot_w = plot_w / slots
 		local bar_w = math.max(3, slot_w - 3)
+		local bar_inset = (slot_w - bar_w) / 2
 		local start_slot = slots - n
 		local line_points: { CanvasPoint } = {}
 
@@ -229,7 +225,7 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 			local b = buckets[i]
 			local pct = math.clamp(b.avg_percentage or 0, 0, 100)
 			local bar_h = math.max(2, plot_h * (pct / 100))
-			local bx = pad_left + (start_slot + i - 1) * slot_w + 1
+			local bx = pad_left + (start_slot + i - 1) * slot_w + bar_inset
 			local by = pad_top + plot_h - bar_h
 			local bar_color = if pct <= 15
 				then "urgent"
@@ -268,47 +264,44 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 		table.insert(
 			ops,
 			ui.draw.text({
-				x = pad_left + plot_w / 2,
-				y = pad_top + plot_h / 2 - 5,
+				x = math.max(pad_left + 4, pad_left + (plot_w - 154) / 2),
+				y = pad_top + plot_h / 2 - 6,
 				text = "Collecting 24h battery history...",
-				color = "bar.fg",
+				color = "text.muted",
 				font_size = 10,
-				align = "center",
 			})
 		)
 	end
 
+	local label_y = pad_top + plot_h + 6
 	table.insert(
 		ops,
 		ui.draw.text({
 			x = pad_left,
-			y = height - 12,
+			y = label_y,
 			text = "-24h",
-			color = "bar.fg",
+			color = "text.muted",
 			font_size = 8,
-			align = "left",
 		})
 	)
 	table.insert(
 		ops,
 		ui.draw.text({
-			x = pad_left + plot_w / 2,
-			y = height - 12,
+			x = pad_left + plot_w / 2 - 8.5,
+			y = label_y,
 			text = "-12h",
-			color = "bar.fg",
+			color = "text.muted",
 			font_size = 8,
-			align = "center",
 		})
 	)
 	table.insert(
 		ops,
 		ui.draw.text({
-			x = pad_left + plot_w,
-			y = height - 12,
+			x = math.max(pad_left, pad_left + plot_w - 18),
+			y = label_y,
 			text = "Now",
-			color = "bar.fg",
+			color = "text.muted",
 			font_size = 8,
-			align = "right",
 		})
 	)
 
@@ -316,6 +309,11 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 		key = "battery_usage_chart",
 		width = width,
 		height = height,
+		bg = "surface.raised",
+		border_color = "border.muted",
+		border_width = 1,
+		radius = 6,
+		clip = true,
 		ops = ops,
 		tooltip = "24-hour battery history",
 		on_hover_change = "chart_hover",
@@ -323,8 +321,11 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 end
 
 function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
-	local panel_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 360
-	local chart_width = math.max(200, panel_width - 28)
+	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 330
+	local panel_width = math.max(220, raw_width)
+	local chart_width = panel_width
+	local stat_gap = 8
+	local half_w = math.floor((panel_width - stat_gap) / 2)
 
 	local available_profiles = if #state.profiles > 0
 		then state.profiles
@@ -389,19 +390,20 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 			children,
 			ui.grid({
 				key = "power_stats_grid",
+				width = panel_width,
 				columns = 2,
-				col_gap = 8,
-				row_gap = 6,
+				col_gap = stat_gap,
+				row_gap = 8,
 			}, {
-				stat_tile("Capacity", string.format("%.1f Wh", b.energy_full or 0), nil),
-				stat_tile("Health", string.format("%d%%", math.floor(battery_health_pct(b) + 0.5)), nil),
-				stat_tile(time_label, time_value, nil),
-				stat_tile("Power Rate", string.format("%.1f W", b.energy_rate or 0), nil),
+				stat_tile("Capacity", string.format("%.1f Wh", b.energy_full or 0), nil, half_w),
+				stat_tile("Health", string.format("%d%%", math.floor(battery_health_pct(b) + 0.5)), nil, half_w),
+				stat_tile(time_label, time_value, nil, half_w),
+				stat_tile("Power Rate", string.format("%.1f W", b.energy_rate or 0), nil, half_w),
 			})
 		)
-		table.insert(children, ui.section_header({ title = "Last 24 Hours" }))
-		table.insert(children, Panel.build_usage_chart(state, chart_width, 100))
-		table.insert(children, ui.separator())
+		table.insert(children, ui.section_header({ width = panel_width, title = "Last 24 Hours" }))
+		table.insert(children, Panel.build_usage_chart(state, chart_width, 106))
+		table.insert(children, ui.separator({ width = panel_width }))
 		table.insert(
 			children,
 			ui.toggle({
@@ -436,11 +438,12 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 		)
 	end
 
-	table.insert(children, ui.section_header({ title = "Power Profile" }))
+	table.insert(children, ui.section_header({ width = panel_width, title = "Power Profile" }))
 	table.insert(
 		children,
 		ui.segmented({
 			key = "power_profile_picker",
+			width = panel_width,
 			selected = state.active_profile,
 			options = profile_options,
 			on_change = "set_power_profile",
@@ -450,9 +453,7 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	return ui.col({
 		key = "power_panel_root",
 		width = panel_width,
-		padding = 14,
 		gap = 10,
-		bg = "popup.bg",
 		on_key = "panel_key",
 	}, children)
 end

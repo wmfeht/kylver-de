@@ -15,6 +15,7 @@ pub mod clipboard_history;
 pub mod clock;
 pub mod compositor;
 pub mod config;
+pub mod editor;
 pub mod fcitx5;
 pub mod fs_watch;
 pub mod icon_lookup;
@@ -22,6 +23,7 @@ pub mod idle;
 pub mod io_host;
 pub mod launcher;
 pub mod media;
+pub mod monitor;
 pub mod network;
 pub mod notifications;
 pub mod pipewire;
@@ -51,9 +53,18 @@ pub use clock::{
 };
 pub use compositor::{KylverCompositorSnapshot, layout_icon_for};
 pub use config::{
-    BarBackgroundMode, BarConfig, BarEdge, BarPosition, DEFAULT_MAX_RECENT, LauncherConfig,
-    LauncherLayout, MAX_BAR_HEIGHT_SCALE, MAX_RECENT_LIMIT, MIN_BAR_HEIGHT_SCALE, ShellConfig,
+    BarBackgroundMode, BarConfig, BarEdge, BarLayoutConfig, BarPosition, BarZone,
+    DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, DEFAULT_LAUNCHER_BACKDROP_DIM,
+    DEFAULT_LAUNCHER_TOP_INSET_PX, DEFAULT_MAX_RECENT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
+    ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig, LauncherLayout,
+    MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM,
+    MAX_LAUNCHER_TOP_INSET_PX, MAX_RECENT_LIMIT, MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE,
+    MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, ScrollbarsConfig, ShellConfig,
     default_shell_config_path, kylver_cache_dir, kylver_config_dir, kylver_state_dir,
+};
+pub use editor::{
+    EditorTarget, OpenEditorOutcome, ResolvedEditor, detect_editor_display_name, open_in_editor,
+    prepare_editor_target, resolve_editor_command, resolve_editor_command_with_env,
 };
 pub use fcitx5::{Fcitx5Group, Fcitx5InputMethod, Fcitx5Profile, Fcitx5Service, Fcitx5Snapshot};
 pub use fs_watch::{
@@ -80,6 +91,9 @@ pub use launcher::{
     PowerActionKind, RecentFile, ResolvedRoute, RowSection,
 };
 pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
+pub use monitor::{
+    BacklightStatus, adjust_backlight_percent, read_backlight_status, set_backlight_percent,
+};
 pub use network::{
     ConnectivityState, NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot,
     NetworkStats, WifiAccessPoint,
@@ -99,9 +113,14 @@ pub use power::{
     PowerProfileSnapshot, PowerService, PowerSnapshot,
 };
 pub use theme::{
-    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SYSTEM_THEME_PATH, SemanticTokens, ThemeOverride,
-    ThemeService, ThemeSnapshot, ThemeStore, bundled_preset_names, bundled_presets, preset_by_name,
-    user_theme_path,
+    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
+    SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR, SemanticTokens, ThemeOverride, ThemeService,
+    ThemeSnapshot, ThemeStore, ThemeWallpaperSelection, WallpaperCatalogEntry, WallpaperEntry,
+    WallpaperFit, WallpaperState, available_theme_names_in_dirs, bundled_preset_names,
+    bundled_presets, default_themes_dirs, default_wallpaper_dirs, discover_wallpapers_in_dirs,
+    is_supported_wallpaper_path, pictures_wallpapers_dir, preset_by_name, resolve_theme_default,
+    resolve_theme_in_dirs, user_theme_path, user_themes_dir, user_wallpaper_state_path,
+    user_wallpapers_dir,
 };
 pub use thumbnails::{GenerationOutcome, ThumbnailManager, ThumbnailReady};
 pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};
@@ -446,6 +465,9 @@ pub struct ServicePaths {
     pub state_dir: Option<PathBuf>,
     /// Optional Kylver cache directory (`~/.cache/kylver` in live mode).
     pub cache_dir: Option<PathBuf>,
+    /// Wallpaper search directories (Kylver-only: `~/.config/kylver/wallpapers`,
+    /// `~/Pictures/Wallpapers`, `/usr/share/kylver/wallpapers` in live mode).
+    pub wallpaper_dirs: Vec<PathBuf>,
     /// Optional Fcitx5 profile path (`~/.config/fcitx5/profile` in live mode).
     pub fcitx5_profile: Option<PathBuf>,
 }
@@ -467,6 +489,7 @@ impl ServicePaths {
             icon_themes: None,
             state_dir: kylver_state_dir(),
             cache_dir: kylver_cache_dir(),
+            wallpaper_dirs: default_wallpaper_dirs(),
             fcitx5_profile: Some(fcitx5::default_profile_path()),
         }
     }
@@ -485,6 +508,7 @@ impl ServicePaths {
             icon_themes: Some(Vec::new()),
             state_dir: Some(root.join("state")),
             cache_dir: Some(root.join("cache")),
+            wallpaper_dirs: vec![root.join("config/wallpapers")],
             fcitx5_profile: Some(root.join("config/fcitx5/profile")),
         }
     }
@@ -503,6 +527,7 @@ impl ServicePaths {
             icon_themes: Some(Vec::new()),
             state_dir: None,
             cache_dir: None,
+            wallpaper_dirs: Vec::new(),
             fcitx5_profile: None,
         }
     }
@@ -698,15 +723,20 @@ impl ServiceHubInner {
             }
         };
         let mut max_recent_changed = false;
+        let mut notifications_changed = false;
         self.mutate_slice(ServiceSlice::Config, |snap| {
             if snap.config != next {
                 max_recent_changed = snap.config.launcher.max_recent != next.launcher.max_recent;
+                notifications_changed = snap.config.notifications != next.notifications;
                 snap.config = next.clone();
                 true
             } else {
                 false
             }
         });
+        if notifications_changed {
+            self.notifications.update_config(next.notifications.clone());
+        }
         if max_recent_changed {
             self.refresh_launcher();
         }
@@ -748,13 +778,15 @@ impl ServiceHubInner {
 
     fn refresh_launcher(&self) {
         let max_recent = self.snapshot().config.launcher.max_recent;
-        let mut next = LauncherSnapshot::load_from(
+        let theme_names = self.theme.available_themes();
+        let mut next = LauncherSnapshot::load_from_with_themes(
             &self.paths.app_dirs,
             self.paths.pins.as_deref(),
             self.paths.recent_xbel.as_deref(),
             max_recent,
             &[],
             Some(&self.icon_cache),
+            &theme_names,
         );
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
             // Sync open_windows from the live compositor snapshot under the write lock so
@@ -817,7 +849,23 @@ impl ServiceHub {
     #[must_use]
     pub fn with_paths(paths: ServicePaths) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
-        let theme = ThemeService::from_paths(paths.system_theme.clone(), paths.user_theme.clone());
+        let wallpaper_state_path = paths
+            .state_dir
+            .as_ref()
+            .map(|d| d.join("wallpapers.toml"))
+            .or_else(|| {
+                paths
+                    .user_theme
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("wallpapers.toml"))
+            });
+        let theme = ThemeService::from_paths_full(
+            paths.system_theme.clone(),
+            paths.user_theme.clone(),
+            wallpaper_state_path,
+            paths.wallpaper_dirs.clone(),
+        );
         let icon_cache = Arc::new(XdgIconCache::with_roots(
             DEFAULT_ICON_CACHE_CAPACITY,
             paths.icon_dirs.clone(),
@@ -840,13 +888,15 @@ impl ServiceHub {
             .unwrap_or_default();
 
         let compositor = KylverCompositorSnapshot::disconnected();
-        let launcher = LauncherSnapshot::load_from(
+        let theme_names = theme.available_themes();
+        let launcher = LauncherSnapshot::load_from_with_themes(
             &paths.app_dirs,
             paths.pins.as_deref(),
             paths.recent_xbel.as_deref(),
             config.launcher.max_recent,
             compositor.open_windows(),
             Some(&icon_cache),
+            &theme_names,
         );
 
         let tray = TrayService::with_icon_paths(
@@ -911,13 +961,13 @@ impl ServiceHub {
                 notifications::sound::SoundPlayer::disabled()
             };
             NotificationService::offline_with_deps(
-                NotificationsConfig::default(),
+                config.notifications.clone(),
                 NotificationPaths::from_dir(state_dir),
                 resolver,
                 sound,
             )
         } else {
-            NotificationService::in_memory(NotificationsConfig::default())
+            NotificationService::in_memory(config.notifications.clone())
         };
         let thumbnails = ThumbnailManager::new(
             paths
@@ -1351,6 +1401,88 @@ impl ServiceHub {
         self.inner.apply_theme_preset(preset_name)
     }
 
+    /// Returns all available theme slugs (built-in presets plus custom `.toml` themes in
+    /// configured `themes/` directories).
+    #[must_use]
+    pub fn available_themes(&self) -> Vec<String> {
+        self.inner.theme.available_themes()
+    }
+
+    /// Lists discovered Kylver wallpapers for `theme_override` (or the active theme) plus global
+    /// wallpaper folders, enriched with cached thumbnails and image dimensions.
+    #[must_use]
+    pub fn list_wallpapers(
+        &self,
+        theme_override: Option<&str>,
+        include_all_themes: bool,
+    ) -> Vec<WallpaperCatalogEntry> {
+        self.inner
+            .theme
+            .list_wallpapers(theme_override, include_all_themes, &self.inner.thumbnails)
+    }
+
+    /// Returns the currently active wallpaper path, if any.
+    #[must_use]
+    pub fn current_wallpaper(&self) -> Option<String> {
+        self.inner.theme.snapshot().tokens.wallpaper
+    }
+
+    /// Sets the active theme's wallpaper, persists it to `wallpapers.toml`, and wakes
+    /// [`ServiceSlice::Theme`] subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::Config`] if `path` is missing or an unsupported format.
+    pub fn set_wallpaper(
+        &self,
+        path: &str,
+        fit: Option<WallpaperFit>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.set_wallpaper(path, fit)?;
+        self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
+            snap.theme = next.clone();
+            true
+        });
+        Ok(next)
+    }
+
+    /// Cycles forward (`delta > 0`) or backward (`delta < 0`) through discovered wallpapers for
+    /// the active theme and wakes [`ServiceSlice::Theme`] subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::Config`] if no wallpapers exist in the configured directories.
+    pub fn cycle_wallpaper(&self, delta: isize) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.cycle_wallpaper(delta)?;
+        self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
+            snap.theme = next.clone();
+            true
+        });
+        Ok(next)
+    }
+
+    /// Updates the session typography base font size in pixels (`8.0..=28.0`), persists it to
+    /// `theme.toml`, and wakes [`ServiceSlice::Theme`] subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::Config`] if `px` is non-finite.
+    pub fn set_text_size(&self, px: f32) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.set_text_size(px)?;
+        self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
+            snap.theme = next.clone();
+            true
+        });
+        Ok(next)
+    }
+
+    /// Enqueues wallpaper thumbnail generation onto the bounded background [`ThumbnailManager`]
+    /// pool, invoking `on_ready` as each thumbnail finishes writing to disk.
+    pub fn prefetch_wallpaper_thumbnails<I, F>(&self, paths: I, max_px: u32, on_ready: F)
+    where
+        I: IntoIterator<Item = PathBuf>,
+        F: Fn(ThumbnailReady) + Send + Sync + 'static,
+    {
+        self.inner.thumbnails.prefetch(paths, max_px, on_ready);
+    }
+
     /// Reloads the layered system and user `theme.toml` files from disk, invalidates the XDG icon
     /// cache, and wakes [`ServiceSlice::Theme`] subscribers.
     pub fn reload_theme(&self) -> ThemeSnapshot {
@@ -1363,16 +1495,186 @@ impl ServiceHub {
         self.inner.reload_config()
     }
 
+    /// Replaces the in-memory [`ShellConfig`] snapshot directly (without touching disk) and wakes
+    /// [`ServiceSlice::Config`] subscribers when values change.
+    pub fn set_config(&self, config: ShellConfig) {
+        self.inner.mutate_slice(ServiceSlice::Config, |snap| {
+            if snap.config != config {
+                snap.config = config;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Mutates the active [`ShellConfig`], persists it atomically to `shell.toml` when a config
+    /// path is configured, updates dependent services, and wakes [`ServiceSlice::Config`]
+    /// subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `shell.toml` fails.
+    pub fn update_config<F>(&self, mutate: F) -> Result<ShellConfig, ServiceError>
+    where
+        F: FnOnce(&mut ShellConfig),
+    {
+        let mut next = self.snapshot().config;
+        mutate(&mut next);
+        let next = next.normalized();
+        if let Some(path) = self.inner.paths.shell_config.as_deref() {
+            next.save_atomic(path)?;
+        }
+        let mut max_recent_changed = false;
+        let mut notifications_changed = false;
+        self.inner.mutate_slice(ServiceSlice::Config, |snap| {
+            if snap.config != next {
+                max_recent_changed = snap.config.launcher.max_recent != next.launcher.max_recent;
+                notifications_changed = snap.config.notifications != next.notifications;
+                snap.config = next.clone();
+                true
+            } else {
+                false
+            }
+        });
+        if notifications_changed {
+            self.inner
+                .notifications
+                .update_config(next.notifications.clone());
+        }
+        if max_recent_changed {
+            self.inner.refresh_launcher();
+        }
+        Ok(next)
+    }
+
+    /// Enables or disables idle inhibition (`stay_awake`), persisting the stay-awake indicator
+    /// flag file when configured and immediately waking [`ServiceSlice::Idle`] subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if updating the stay-awake flag file fails.
+    pub fn set_stay_awake(&self, enabled: bool) -> Result<IdleSnapshot, ServiceError> {
+        let handle = self.inner.runtime_handle.clone();
+        let idle = self.inner.idle.clone();
+        let next = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || handle.block_on(idle.set_inhibited(enabled)))
+                    .join()
+                    .unwrap_or_else(|_| {
+                        Err(ServiceError::Config("idle worker panicked".to_owned()))
+                    })
+            })?
+        } else {
+            handle.block_on(idle.set_inhibited(enabled))?
+        };
+        self.inner.mutate_slice(ServiceSlice::Idle, |snap| {
+            if snap.idle != next {
+                snap.idle = next.clone();
+                true
+            } else {
+                false
+            }
+        });
+        Ok(next)
+    }
+
     /// Refreshes the wall-clock snapshot immediately and wakes [`ServiceSlice::Clock`]
     /// subscribers if the formatted time changed.
     pub fn refresh_clock(&self) {
         self.inner.refresh_clock();
     }
 
+    /// Replaces the in-memory [`ClockSnapshot`] directly (ideal for deterministic headless runs
+    /// and tests) and wakes [`ServiceSlice::Clock`] subscribers when values change.
+    pub fn set_clock_snapshot(&self, clock: ClockSnapshot) {
+        self.inner.mutate_slice(ServiceSlice::Clock, |snap| {
+            if snap.clock != clock {
+                snap.clock = clock;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// Rescans desktop applications, `pins.toml`, and `recently-used.xbel`, waking
     /// [`ServiceSlice::Launcher`] subscribers if anything changed.
     pub fn refresh_launcher(&self) {
         self.inner.refresh_launcher();
+    }
+
+    /// Replaces the in-memory [`LauncherSnapshot`] directly (ideal for deterministic offline
+    /// previews and tests) and wakes [`ServiceSlice::Launcher`] subscribers.
+    pub fn set_launcher_snapshot(&self, launcher: LauncherSnapshot) {
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            if snap.launcher != launcher {
+                snap.launcher = launcher;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Synchronizes the aggregated [`ShellSnapshot`] from every underlying service's current
+    /// in-memory snapshot (useful in offline mode where background D-Bus loops are not started)
+    /// and notifies subscribers for any slices whose values changed.
+    pub fn sync_service_snapshots(&self) {
+        let tray = self.inner.tray.snapshot();
+        let media = self.inner.media.snapshot();
+        let network = self.inner.network.snapshot();
+        let power = self.inner.power.snapshot();
+        let pipewire = self.inner.pipewire.snapshot();
+        let idle = self.inner.idle.snapshot();
+        let fcitx5 = self.inner.fcitx5.snapshot();
+        let bluetooth = self.inner.bluetooth.snapshot();
+        let clipboard = self.inner.clipboard.list();
+        let notifications = self.inner.notifications.snapshot();
+
+        self.inner.mutate_slices(|snap| {
+            let mut changed = Vec::new();
+            if snap.tray != tray {
+                snap.tray = tray;
+                changed.push(ServiceSlice::Tray);
+            }
+            if snap.media != media {
+                snap.media = media;
+                changed.push(ServiceSlice::Media);
+            }
+            if snap.network != network {
+                snap.network = network;
+                changed.push(ServiceSlice::Network);
+            }
+            if snap.power != power {
+                snap.power = power;
+                changed.push(ServiceSlice::Power);
+            }
+            if snap.pipewire != pipewire {
+                snap.pipewire = pipewire;
+                changed.push(ServiceSlice::PipeWire);
+            }
+            if snap.idle != idle {
+                snap.idle = idle;
+                changed.push(ServiceSlice::Idle);
+            }
+            if snap.fcitx5 != fcitx5 {
+                snap.fcitx5 = fcitx5;
+                changed.push(ServiceSlice::Fcitx5);
+            }
+            if snap.bluetooth != bluetooth {
+                snap.bluetooth = bluetooth;
+                changed.push(ServiceSlice::Bluetooth);
+            }
+            if snap.clipboard != clipboard {
+                snap.clipboard = clipboard;
+                changed.push(ServiceSlice::Clipboard);
+            }
+            if snap.notifications != notifications {
+                snap.notifications = notifications;
+                changed.push(ServiceSlice::Notifications);
+            }
+            changed
+        });
     }
 
     /// Pins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
@@ -1499,17 +1801,21 @@ impl ServiceHub {
             }
         }
 
-        // 3. Layered `theme.toml` live theme watcher.
+        // 3. Layered `theme.toml`, `themes/`, `wallpapers.toml`, and wallpaper directories watcher.
         let theme_paths = self.inner.theme.watched_paths().to_vec();
-        if !theme_paths.is_empty() {
+        let mut theme_targets = file_watch_targets(&theme_paths);
+        theme_targets.extend(dir_watch_targets(self.inner.theme.themes_dirs()));
+        theme_targets.extend(dir_watch_targets(self.inner.theme.wallpaper_dirs()));
+        if !theme_targets.is_empty() {
             let inner = Arc::clone(&self.inner);
             match spawn_debounced_watcher(
                 &rt,
-                file_watch_targets(&theme_paths),
+                theme_targets,
                 DEFAULT_DEBOUNCE,
                 Arc::clone(&self.inner.running),
                 move || {
                     let _ = inner.reload_theme();
+                    inner.refresh_launcher();
                 },
             ) {
                 Ok(guard) => self.record_watcher(guard),
@@ -1888,6 +2194,9 @@ mod tests {
             outputs: Vec::new(),
             panels: Vec::new(),
             capture: CaptureStatusSnapshot::default(),
+            overview: None,
+            compositor_fps: 0,
+            compositor_cpu_tenths: 0,
         };
 
         // Window list changed from empty -> 1 window: both Compositor and Launcher slices bump,
@@ -1983,12 +2292,15 @@ mod tests {
                 show_clock: true,
                 show_window_title: false,
                 bar_height_scale: 1.2,
+                ..BarConfig::default()
             },
             launcher: LauncherConfig {
                 layout: LauncherLayout::Omacast,
                 max_recent: 12,
                 show_open_windows: true,
+                ..LauncherConfig::default()
             },
+            ..ShellConfig::default()
         };
         next_cfg
             .save_atomic(&config_path)

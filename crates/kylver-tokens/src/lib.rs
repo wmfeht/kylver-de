@@ -8,22 +8,34 @@ pub mod error;
 pub mod loader;
 pub mod presets;
 pub mod tokens;
+pub mod wallpaper;
 
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
 pub use error::TokenError;
 pub use loader::{
-    BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SpaceOverride, SurfaceEffectsOverride,
-    SurfaceOverride, TextOverride, ThemeOverride, ThemeSnapshot, ThemeStore, TransparencyOverride,
-    TypeOverride, load_merged_from_paths, user_theme_path,
+    BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, SpaceOverride,
+    SurfaceEffectsOverride, SurfaceOverride, TextOverride, ThemeCatalogInfo, ThemeOverride,
+    ThemeSnapshot, ThemeStore, TransparencyOverride, TypeOverride, available_theme_catalog_in_dirs,
+    available_theme_names_in_dirs, default_themes_dirs, discover_themes_in_dirs,
+    load_merged_from_paths, load_merged_from_paths_with_dirs, load_merged_from_paths_with_state,
+    normalize_theme_slug, resolve_theme_default, resolve_theme_in_dirs, themes_dirs_for_paths,
+    user_theme_path, user_themes_dir,
 };
 pub use presets::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, bundled_preset_names, bundled_presets,
     catppuccin_mocha, gruvbox_dark, kylver_dark, kylver_light, nord, preset_by_name, tokyo_night,
 };
 pub use tokens::{
-    BorderTokens, MAX_ROUNDNESS, MIN_ROUNDNESS, MotionTokens, SemanticTokens, SpaceTokens,
+    BorderTokens, DEFAULT_DECORATION_ID, DEFAULT_WORKSPACE_SLIDE_GAP, MAX_ROUNDNESS,
+    MAX_WORKSPACE_SLIDE_GAP, MIN_ROUNDNESS, MotionTokens, SemanticTokens, SpaceTokens,
     SurfaceEffectsTokens, SurfaceTokens, TextTokens, TransparencyTokens, TypeTokens,
     clamp_roundness,
+};
+pub use wallpaper::{
+    SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_WALLPAPERS_DIR, ThemeWallpaperSelection, WallpaperEntry,
+    WallpaperFit, WallpaperState, default_wallpaper_dirs, discover_wallpapers_in_dirs,
+    format_wallpaper_label, is_supported_wallpaper_path, pictures_wallpapers_dir,
+    user_wallpaper_state_path, user_wallpapers_dir,
 };
 
 #[cfg(test)]
@@ -372,5 +384,578 @@ animations_enabled = false
         let preset = ov.apply_to(&mut tokens);
         assert_eq!(preset.as_deref(), Some("kylver-dark"));
         assert_eq!(tokens, SemanticTokens::dark_default());
+        assert_eq!(
+            tokens.motion.workspace_slide_gap,
+            DEFAULT_WORKSPACE_SLIDE_GAP
+        );
+    }
+
+    #[test]
+    fn motion_workspace_slide_gap_defaults_backwards_compat_and_clamps() {
+        // Default value matches DEFAULT_WORKSPACE_SLIDE_GAP (24.0).
+        let default_motion = MotionTokens::dark_default();
+        assert_eq!(
+            default_motion.workspace_slide_gap,
+            DEFAULT_WORKSPACE_SLIDE_GAP
+        );
+        assert_eq!(DEFAULT_WORKSPACE_SLIDE_GAP, 24.0);
+        assert_eq!(MAX_WORKSPACE_SLIDE_GAP, 256.0);
+
+        // Existing MotionTokens TOML omitting workspace_slide_gap deserializes cleanly with default.
+        let legacy_motion: MotionTokens = toml::from_str(
+            r#"
+spring_stiffness = 380.0
+spring_damping = 30.0
+animations_enabled = true
+"#,
+        )
+        .expect("legacy MotionTokens TOML without workspace_slide_gap must parse");
+        assert_eq!(
+            legacy_motion.workspace_slide_gap,
+            DEFAULT_WORKSPACE_SLIDE_GAP
+        );
+
+        // Existing sparse ThemeOverride TOML omitting workspace_slide_gap preserves default.
+        let legacy_ov = ThemeOverride::from_toml_str(
+            r#"
+[motion]
+animations_enabled = false
+"#,
+        )
+        .expect("legacy ThemeOverride TOML must parse");
+        let mut tokens = SemanticTokens::dark_default();
+        legacy_ov.apply_to(&mut tokens);
+        assert!(!tokens.motion.animations_enabled);
+        assert_eq!(
+            tokens.motion.workspace_slide_gap,
+            DEFAULT_WORKSPACE_SLIDE_GAP
+        );
+
+        // Direct MotionTokens::normalized clamping for boundary and invalid values.
+        let cases = [
+            (-5.0_f32, 0.0_f32),
+            (0.0, 0.0),
+            (48.0, 48.0),
+            (MAX_WORKSPACE_SLIDE_GAP, MAX_WORKSPACE_SLIDE_GAP),
+            (500.0, MAX_WORKSPACE_SLIDE_GAP),
+            (f32::NAN, DEFAULT_WORKSPACE_SLIDE_GAP),
+            (f32::INFINITY, DEFAULT_WORKSPACE_SLIDE_GAP),
+            (f32::NEG_INFINITY, DEFAULT_WORKSPACE_SLIDE_GAP),
+        ];
+        for (input, expected) in cases {
+            let mut motion = MotionTokens::dark_default();
+            motion.workspace_slide_gap = input;
+            let normalized = motion.normalized();
+            assert_eq!(
+                normalized.workspace_slide_gap, expected,
+                "for workspace_slide_gap={input}, expected {expected}"
+            );
+        }
+
+        // Sparse ThemeOverride applies and clamps workspace_slide_gap cleanly.
+        let custom_ov = ThemeOverride::from_toml_str("[motion]\nworkspace_slide_gap = 64.0\n")
+            .expect("custom gap override");
+        let mut custom_tokens = SemanticTokens::dark_default();
+        custom_ov.apply_to(&mut custom_tokens);
+        assert_eq!(custom_tokens.motion.workspace_slide_gap, 64.0);
+
+        let clamped_ov = ThemeOverride::from_toml_str("[motion]\nworkspace_slide_gap = 500.0\n")
+            .expect("clamped gap override");
+        clamped_ov.apply_to(&mut custom_tokens);
+        assert_eq!(
+            custom_tokens.motion.workspace_slide_gap,
+            MAX_WORKSPACE_SLIDE_GAP
+        );
+
+        let neg_ov = ThemeOverride::from_toml_str("[motion]\nworkspace_slide_gap = -5.0\n")
+            .expect("negative gap override");
+        neg_ov.apply_to(&mut custom_tokens);
+        assert_eq!(custom_tokens.motion.workspace_slide_gap, 0.0);
+    }
+
+    #[test]
+    fn named_custom_themes_and_persistence_roundtrip() {
+        let dir = TempDir::new().expect("tempdir");
+        let themes_dir = dir.path().join("themes");
+        fs::create_dir_all(&themes_dir).expect("mkdir themes");
+        let user_path = dir.path().join("theme.toml");
+
+        fs::write(
+            themes_dir.join("everforest.toml"),
+            r##"
+name = "everforest"
+decoration = "everforest"
+[surface]
+base = "#2d353b"
+accent = "#7fbbb3"
+[effects]
+shadow_blur = 16.0
+shadow_spread = -1.0
+shadow_offset_y = 5.0
+glow_blur = 0.0
+"##,
+        )
+        .expect("write everforest.toml");
+
+        fs::write(&user_path, "preset = \"everforest\"\n").expect("write theme.toml");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        assert!(store.available_themes().contains(&"everforest".to_owned()));
+        let snap = store.snapshot();
+        assert_eq!(snap.active_preset, "everforest");
+        assert_eq!(snap.tokens.name, "everforest");
+        assert_eq!(snap.tokens.decoration, "everforest");
+        assert_eq!(snap.tokens.surface.base.to_hex_rgb(), "#2d353b");
+        assert_eq!(snap.tokens.surface.accent.to_hex_rgb(), "#7fbbb3");
+
+        // Persisting roundness & decoration survives reload.
+        store
+            .persist_user_roundness(1.5)
+            .expect("persist roundness");
+        store
+            .persist_user_decoration("kylver.neon")
+            .expect("persist decoration");
+        let reloaded = store.reload();
+        assert_eq!(reloaded.active_preset, "everforest");
+        assert!((reloaded.tokens.roundness - 1.5).abs() < 1e-6);
+        assert_eq!(reloaded.tokens.decoration, "kylver.neon");
+
+        // Switching preset clears stale top-level decoration override while preserving roundness.
+        store
+            .persist_user_preset("tokyo-night")
+            .expect("persist preset");
+        let switched = store.reload();
+        assert_eq!(switched.active_preset, "tokyo-night");
+        assert_eq!(switched.tokens.decoration, DEFAULT_DECORATION_ID);
+        assert!((switched.tokens.roundness - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wallpaper_discovery_and_per_theme_persistence_work_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let themes_dir = dir.path().join("themes");
+        let wp_dir = dir.path().join("wallpapers");
+        let ef_wp_dir = wp_dir.join("everforest");
+        let nord_wp_dir = wp_dir.join("nord");
+        fs::create_dir_all(&themes_dir).expect("mkdir themes");
+        fs::create_dir_all(&ef_wp_dir).expect("mkdir ef wp");
+        fs::create_dir_all(&nord_wp_dir).expect("mkdir nord wp");
+
+        let ef_img = ef_wp_dir.join("01-misty_pines.png");
+        let global_img = wp_dir.join("alpine-lake.webp");
+        let nord_img = nord_wp_dir.join("fjord.jpg");
+        fs::write(&ef_img, b"fake").expect("write ef img");
+        fs::write(&global_img, b"fake").expect("write global img");
+        fs::write(&nord_img, b"fake").expect("write nord img");
+        fs::write(wp_dir.join("readme.txt"), b"ignore").expect("write txt");
+
+        // Active theme `everforest` lists theme-specific wallpapers first, then global; excludes `nord`.
+        let ef_list =
+            discover_wallpapers_in_dirs(std::slice::from_ref(&wp_dir), Some("everforest"), false);
+        assert_eq!(ef_list.len(), 2);
+        assert_eq!(ef_list[0].theme_slug, "everforest");
+        assert_eq!(ef_list[0].label, "Misty Pines");
+        assert_eq!(ef_list[1].theme_slug, "");
+        assert_eq!(ef_list[1].label, "Alpine Lake");
+
+        // With `include_all_themes = true`, other theme subdirectories are included too.
+        let all_list =
+            discover_wallpapers_in_dirs(std::slice::from_ref(&wp_dir), Some("everforest"), true);
+        assert_eq!(all_list.len(), 3);
+        assert_eq!(all_list[2].theme_slug, "nord");
+
+        // Per-theme remembered wallpaper switches automatically when changing themes.
+        fs::write(
+            themes_dir.join("everforest.toml"),
+            "name = \"everforest\"\n",
+        )
+        .expect("write everforest.toml");
+        let user_path = dir.path().join("theme.toml");
+        fs::write(&user_path, "preset = \"everforest\"\n").expect("write theme.toml");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path));
+        store
+            .persist_user_wallpaper("everforest", Some(&ef_img.to_string_lossy()), None)
+            .expect("persist ef wp");
+        store
+            .persist_user_wallpaper(
+                "nord",
+                Some(&nord_img.to_string_lossy()),
+                Some(WallpaperFit::Contain),
+            )
+            .expect("persist nord wp");
+
+        let ef_snap = store.reload();
+        assert_eq!(
+            ef_snap.tokens.wallpaper.as_deref(),
+            Some(ef_img.to_string_lossy().as_ref())
+        );
+        assert_eq!(ef_snap.tokens.wallpaper_fit, WallpaperFit::Cover);
+
+        store.persist_user_preset("nord").expect("switch to nord");
+        let nord_snap = store.reload();
+        assert_eq!(
+            nord_snap.tokens.wallpaper.as_deref(),
+            Some(nord_img.to_string_lossy().as_ref())
+        );
+        assert_eq!(nord_snap.tokens.wallpaper_fit, WallpaperFit::Contain);
+
+        store
+            .persist_user_preset("everforest")
+            .expect("switch back to everforest");
+        let back_snap = store.reload();
+        assert_eq!(
+            back_snap.tokens.wallpaper.as_deref(),
+            Some(ef_img.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn surface_effects_tokens_backwards_compat_and_explicit_toggles() {
+        // Legacy [effects] table without explicit toggle/border flags deserializes cleanly.
+        let legacy: SurfaceEffectsTokens = toml::from_str(
+            r#"
+shadow_blur = 16.0
+shadow_spread = -1.0
+shadow_offset_y = 5.0
+glow_blur = 14.0
+glow_spread = 2.0
+"#,
+        )
+        .expect("legacy SurfaceEffectsTokens must parse");
+        assert_eq!(legacy.shadow_blur, 16.0);
+        assert_eq!(legacy.glow_blur, 14.0);
+        assert_eq!(legacy.glow_enabled, None);
+        assert!(!legacy.bar_glow);
+        assert_eq!(legacy.shadow_enabled, None);
+        assert!(!legacy.bar_shadow);
+        assert!(legacy.panel_border);
+        assert!(legacy.bar_border);
+
+        // Explicit flags deserialize and round-trip cleanly.
+        let explicit: SurfaceEffectsTokens = toml::from_str(
+            r#"
+shadow_blur = 20.0
+shadow_spread = 0.0
+shadow_offset_y = 6.0
+glow_blur = 18.0
+glow_spread = 0.0
+glow_enabled = false
+bar_glow = true
+shadow_enabled = true
+bar_shadow = true
+panel_border = false
+bar_border = false
+"#,
+        )
+        .expect("explicit SurfaceEffectsTokens must parse");
+        assert_eq!(explicit.glow_enabled, Some(false));
+        assert!(explicit.bar_glow);
+        assert_eq!(explicit.shadow_enabled, Some(true));
+        assert!(explicit.bar_shadow);
+        assert!(!explicit.panel_border);
+        assert!(!explicit.bar_border);
+
+        let serialized = toml::to_string_pretty(&explicit).expect("serialize explicit effects");
+        let reparsed: SurfaceEffectsTokens =
+            toml::from_str(&serialized).expect("reparse explicit effects");
+        assert_eq!(reparsed, explicit);
+
+        // Sparse ThemeOverride applies explicit toggles without erasing blur values.
+        let ov = ThemeOverride::from_toml_str(
+            r#"
+[effects]
+glow_enabled = false
+bar_glow = true
+shadow_enabled = false
+bar_shadow = true
+panel_border = false
+bar_border = false
+"#,
+        )
+        .expect("sparse effects override must parse");
+        let mut tokens = SemanticTokens::dark_default();
+        ov.apply_to(&mut tokens);
+        assert_eq!(tokens.effects.glow_enabled, Some(false));
+        assert_eq!(tokens.effects.glow_blur, 18.0);
+        assert!(tokens.effects.bar_glow);
+        assert_eq!(tokens.effects.shadow_enabled, Some(false));
+        assert_eq!(tokens.effects.shadow_blur, 20.0);
+        assert!(tokens.effects.bar_shadow);
+        assert!(!tokens.effects.panel_border);
+        assert!(!tokens.effects.bar_border);
+    }
+
+    #[test]
+    fn theme_store_persist_user_override_merges_atomically_and_preserves_unrelated_keys() {
+        let dir = TempDir::new().expect("tempdir");
+        let user_path = dir.path().join("theme.toml");
+
+        fs::write(
+            &user_path,
+            r#"
+preset = "tokyo-night"
+custom_user_note = "keep-me"
+
+[typography]
+extra_key = 42
+
+[custom_section]
+foo = "bar"
+"#,
+        )
+        .expect("write seed theme.toml");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        store
+            .persist_user_override(&ThemeOverride {
+                roundness: Some(3.5),
+                base_radius: Some(6.0),
+                wallpaper: Some("/tmp/kylver-test-wp.png".to_owned()),
+                wallpaper_fit: Some(WallpaperFit::Contain),
+                typography: Some(TypeOverride {
+                    sans: Some("IBM Plex Sans".to_owned()),
+                    mono: Some("JetBrainsMono Nerd Font".to_owned()),
+                    base_size: Some(14.0),
+                }),
+                transparency: Some(TransparencyOverride {
+                    surface_opacity: Some(0.85),
+                    raised_opacity: Some(0.90),
+                    frosted_glass: Some(false),
+                    backdrop_blur: Some(12.0),
+                    unfocused_multiplier: Some(1.25),
+                }),
+                effects: Some(SurfaceEffectsOverride {
+                    glow_blur: Some(28.0),
+                    glow_enabled: Some(false),
+                    bar_glow: Some(true),
+                    shadow_enabled: Some(true),
+                    bar_shadow: Some(true),
+                    panel_border: Some(false),
+                    bar_border: Some(false),
+                    ..SurfaceEffectsOverride::default()
+                }),
+                motion: Some(MotionOverride {
+                    animations_enabled: Some(false),
+                    workspace_slide_gap: Some(48.0),
+                    ..MotionOverride::default()
+                }),
+                ..ThemeOverride::default()
+            })
+            .expect("persist_user_override must succeed");
+
+        // Unrelated user keys and sections must survive intact.
+        let raw = fs::read_to_string(&user_path).expect("read updated theme.toml");
+        let table: toml::Table = toml::from_str(&raw).expect("parse updated theme.toml");
+        assert_eq!(
+            table.get("custom_user_note").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            table
+                .get("custom_section")
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("foo"))
+                .and_then(toml::Value::as_str),
+            Some("bar")
+        );
+        assert_eq!(
+            table
+                .get("typography")
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("extra_key"))
+                .and_then(toml::Value::as_integer),
+            Some(42)
+        );
+
+        let snap = store.reload();
+        assert_eq!(snap.active_preset, "tokyo-night");
+        assert!((snap.tokens.roundness - MAX_ROUNDNESS).abs() < 1e-6);
+        assert_eq!(snap.tokens.base_radius, 6.0);
+        assert_eq!(
+            snap.tokens.wallpaper.as_deref(),
+            Some("/tmp/kylver-test-wp.png")
+        );
+        assert_eq!(snap.tokens.wallpaper_fit, WallpaperFit::Contain);
+        assert_eq!(snap.tokens.typography.sans, "IBM Plex Sans");
+        assert_eq!(snap.tokens.typography.base_size, 14.0);
+        assert!((snap.tokens.transparency.surface_opacity - 0.85).abs() < 1e-6);
+        assert!((snap.tokens.transparency.raised_opacity - 0.90).abs() < 1e-6);
+        assert!(!snap.tokens.transparency.frosted_glass);
+        assert_eq!(snap.tokens.transparency.backdrop_blur, 12.0);
+        assert!((snap.tokens.transparency.unfocused_multiplier - 1.25).abs() < 1e-6);
+        assert_eq!(snap.tokens.effects.glow_blur, 28.0);
+        assert_eq!(snap.tokens.effects.glow_enabled, Some(false));
+        assert!(snap.tokens.effects.bar_glow);
+        assert_eq!(snap.tokens.effects.shadow_enabled, Some(true));
+        assert!(snap.tokens.effects.bar_shadow);
+        assert!(!snap.tokens.effects.panel_border);
+        assert!(!snap.tokens.effects.bar_border);
+        assert!(!snap.tokens.motion.animations_enabled);
+        assert_eq!(snap.tokens.motion.workspace_slide_gap, 48.0);
+
+        // Clearing wallpaper via Some("") removes the key cleanly.
+        store
+            .persist_user_override(&ThemeOverride {
+                wallpaper: Some(String::new()),
+                ..ThemeOverride::default()
+            })
+            .expect("clear wallpaper");
+        let raw_after_clear = fs::read_to_string(&user_path).expect("read cleared theme.toml");
+        let table_after_clear: toml::Table =
+            toml::from_str(&raw_after_clear).expect("parse cleared theme.toml");
+        assert!(!table_after_clear.contains_key("wallpaper"));
+        let reloaded_clear = store.reload();
+        assert_eq!(reloaded_clear.tokens.wallpaper, None);
+
+        // Store with user_path = None is a clean no-op.
+        let headless = ThemeStore::load_from_paths(None, None);
+        headless
+            .persist_user_override(&ThemeOverride {
+                roundness: Some(0.5),
+                ..ThemeOverride::default()
+            })
+            .expect("no-op when user_path is None");
+    }
+
+    #[test]
+    fn theme_store_reset_user_overrides_preserves_preset_and_strips_overrides() {
+        let dir = TempDir::new().expect("tempdir");
+        let user_path = dir.path().join("theme.toml");
+
+        fs::write(
+            &user_path,
+            r##"
+preset = "nord"
+roundness = 160
+
+[surface]
+accent = "#ff55aa"
+
+[effects]
+glow_enabled = false
+panel_border = false
+"##,
+        )
+        .expect("write overridden theme.toml");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        let before = store.snapshot();
+        assert_eq!(before.active_preset, "nord");
+        assert!((before.tokens.roundness - 1.6).abs() < 1e-6);
+        assert_eq!(before.tokens.effects.glow_enabled, Some(false));
+
+        store
+            .reset_user_overrides()
+            .expect("reset_user_overrides must succeed");
+
+        let raw = fs::read_to_string(&user_path).expect("read reset theme.toml");
+        let table: toml::Table = toml::from_str(&raw).expect("parse reset theme.toml");
+        assert_eq!(table.len(), 1);
+        assert_eq!(
+            table.get("preset").and_then(toml::Value::as_str),
+            Some("nord")
+        );
+
+        let after = store.reload();
+        assert_eq!(after.active_preset, "nord");
+        assert_eq!(after.tokens, nord());
+
+        // When no preset key exists in theme.toml, falls back to active_preset from snapshot.
+        fs::write(&user_path, "roundness = 50\n").expect("write preset-less overrides");
+        let fallback_store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        fallback_store
+            .reset_user_overrides()
+            .expect("reset without preset key");
+        let raw_default = fs::read_to_string(&user_path).expect("read default reset");
+        let table_default: toml::Table = toml::from_str(&raw_default).expect("parse default reset");
+        assert_eq!(
+            table_default.get("preset").and_then(toml::Value::as_str),
+            Some(DEFAULT_PRESET_NAME)
+        );
+
+        // No-op when user_path is None.
+        let headless = ThemeStore::load_from_paths(None, None);
+        headless
+            .reset_user_overrides()
+            .expect("no-op when user_path is None");
+    }
+
+    #[test]
+    fn theme_store_available_theme_catalog_lists_builtins_and_custom_themes() {
+        let dir = TempDir::new().expect("tempdir");
+        let themes_dir = dir.path().join("themes");
+        fs::create_dir_all(&themes_dir).expect("mkdir themes");
+        let user_path = dir.path().join("theme.toml");
+
+        let everforest_path = themes_dir.join("everforest.toml");
+        fs::write(
+            &everforest_path,
+            r##"
+name = "everforest"
+[surface]
+base = "#2d353b"
+accent = "#7fbbb3"
+"##,
+        )
+        .expect("write everforest.toml");
+
+        let custom_nord_path = themes_dir.join("nord.toml");
+        fs::write(
+            &custom_nord_path,
+            r##"
+preset = "nord"
+[surface]
+accent = "#bf616a"
+"##,
+        )
+        .expect("write custom nord.toml");
+
+        // Malformed custom file should be skipped gracefully.
+        fs::write(themes_dir.join("broken.toml"), "[[[invalid toml")
+            .expect("write malformed theme");
+
+        let store = ThemeStore::load_from_paths(None, Some(user_path));
+        let catalog = store.available_theme_catalog();
+
+        // 6 bundled presets + 1 valid custom theme (`everforest`).
+        assert_eq!(catalog.len(), BUNDLED_PRESET_NAMES.len() + 1);
+        assert!(!catalog.iter().any(|entry| entry.slug == "broken"));
+
+        let dark = catalog
+            .iter()
+            .find(|entry| entry.slug == "kylver-dark")
+            .expect("kylver-dark must be present");
+        assert!(!dark.is_custom);
+        assert_eq!(dark.path, None);
+        assert!(!dark.tokens.is_light);
+
+        let light = catalog
+            .iter()
+            .find(|entry| entry.slug == "kylver-light")
+            .expect("kylver-light must be present");
+        assert!(!light.is_custom);
+        assert_eq!(light.path, None);
+        assert!(light.tokens.is_light);
+
+        let ef = catalog
+            .iter()
+            .find(|entry| entry.slug == "everforest")
+            .expect("everforest must be present");
+        assert!(ef.is_custom);
+        assert_eq!(ef.path.as_deref(), Some(everforest_path.as_path()));
+        assert_eq!(ef.tokens.surface.base.to_hex_rgb(), "#2d353b");
+        assert_eq!(ef.tokens.surface.accent.to_hex_rgb(), "#7fbbb3");
+
+        let custom_nord = catalog
+            .iter()
+            .find(|entry| entry.slug == "nord")
+            .expect("custom nord must be present");
+        assert!(custom_nord.is_custom);
+        assert_eq!(
+            custom_nord.path.as_deref(),
+            Some(custom_nord_path.as_path())
+        );
+        assert_eq!(custom_nord.tokens.surface.accent.to_hex_rgb(), "#bf616a");
     }
 }

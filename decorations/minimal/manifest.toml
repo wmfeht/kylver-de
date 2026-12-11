@@ -1,0 +1,6 @@
+id = "kylver.minimal"
+name = "Kylver Minimal"
+version = "0.1.0"
+kind = "decoration"
+entry = "decoration.luau"
+description = "Crisp 1px structural hairline borders with subtle corners and zero shadow/glow overhead."

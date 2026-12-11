@@ -340,8 +340,10 @@ impl SurfaceEffects {
     #[must_use]
     pub fn from_tokens(tokens: &SurfaceEffectsTokens, accent: Color, is_light: bool) -> Self {
         let norm = tokens.normalized();
-        let glow_on = !is_light && norm.glow_blur > 0.0;
-        let shadow_on = norm.shadow_blur > 0.0;
+        let glow_on = norm
+            .glow_enabled
+            .unwrap_or(!is_light && norm.glow_blur > 0.0);
+        let shadow_on = norm.shadow_enabled.unwrap_or(norm.shadow_blur > 0.0);
         Self {
             glow_on,
             glow_color: accent,
@@ -354,7 +356,7 @@ impl SurfaceEffects {
             glow_spread: norm.glow_spread,
             glow_offset_x: 0.0,
             glow_offset_y: 0.0,
-            bar_glow: false,
+            bar_glow: norm.bar_glow,
             shadow_on,
             shadow_color: Color::BLACK,
             shadow_opacity: if is_light { 0.22 } else { 0.45 },
@@ -362,9 +364,9 @@ impl SurfaceEffects {
             shadow_spread: norm.shadow_spread,
             shadow_offset_x: 0.0,
             shadow_offset_y: norm.shadow_offset_y,
-            bar_shadow: false,
-            bar_border: true,
-            panel_border: true,
+            bar_shadow: norm.bar_shadow,
+            bar_border: norm.bar_border,
+            panel_border: norm.panel_border,
             panel_border_color: None,
             panel_border_width: None,
         }
@@ -718,6 +720,16 @@ impl KylverLook {
     #[must_use]
     pub fn font_families(&self) -> (&str, &str) {
         (self.families.sans.as_str(), self.families.mono.as_str())
+    }
+
+    /// Sets the expanded scrollbar width on pointer hover (`6.0..=24.0` logical px), or `None`
+    /// when hover expansion is disabled. Non-finite or non-positive values normalize to `None`.
+    #[must_use]
+    pub fn with_scrollbar_hover_width(mut self, width: Option<f32>) -> Self {
+        self.scrollbar_hover_width = width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w.clamp(6.0, 24.0));
+        self
     }
 
     /// Renders a semantic Lucide [`IconName`] with optical stroke-weight scaling.
@@ -1092,5 +1104,93 @@ mod tests {
         fx.glow_offset_y = f32::NEG_INFINITY;
         fx.glow_opacity = 3.0;
         let _sanitized = fx.apply_to(el().size(200.0, 120.0));
+    }
+
+    #[test]
+    fn surface_effects_from_tokens_honors_explicit_toggle_and_border_flags() {
+        let accent = Color::WHITE;
+
+        // Default derived behavior (`None`) preserves dark glow and disables light glow.
+        let mut tokens = SurfaceEffectsTokens::dark_default();
+        let derived_dark = SurfaceEffects::from_tokens(&tokens, accent, false);
+        assert!(derived_dark.glow_on);
+        assert!(derived_dark.shadow_on);
+        assert!(!derived_dark.bar_glow);
+        assert!(!derived_dark.bar_shadow);
+        assert!(derived_dark.panel_border);
+        assert!(derived_dark.bar_border);
+
+        let derived_light = SurfaceEffects::from_tokens(&tokens, accent, true);
+        assert!(!derived_light.glow_on);
+        assert!(derived_light.shadow_on);
+
+        // Explicit `glow_enabled: Some(false)` disables glow without erasing `glow_blur`.
+        tokens.glow_enabled = Some(false);
+        tokens.shadow_enabled = Some(false);
+        let disabled = SurfaceEffects::from_tokens(&tokens, accent, false);
+        assert!(!disabled.glow_on);
+        assert_eq!(disabled.glow_blur, 18.0);
+        assert!(!disabled.shadow_on);
+        assert_eq!(disabled.shadow_blur, 20.0);
+
+        // Explicit `glow_enabled: Some(true)` enables glow even on light themes, and bar/border
+        // flags propagate cleanly.
+        tokens.glow_enabled = Some(true);
+        tokens.shadow_enabled = Some(true);
+        tokens.bar_glow = true;
+        tokens.bar_shadow = true;
+        tokens.panel_border = false;
+        tokens.bar_border = false;
+        let explicit_light = SurfaceEffects::from_tokens(&tokens, accent, true);
+        assert!(explicit_light.glow_on);
+        assert!(explicit_light.shadow_on);
+        assert!(explicit_light.bar_glow);
+        assert!(explicit_light.bar_shadow);
+        assert!(!explicit_light.panel_border);
+        assert!(!explicit_light.bar_border);
+
+        let bar_fx = explicit_light.for_bar();
+        assert!(bar_fx.glow_on);
+        assert!(bar_fx.shadow_on);
+    }
+
+    #[test]
+    fn kylver_look_with_scrollbar_hover_width_sanitizes_and_clamps() {
+        let base = KylverLook::default();
+        assert_eq!(base.scrollbar_hover_width, Some(8.0));
+
+        assert_eq!(
+            base.clone()
+                .with_scrollbar_hover_width(Some(12.0))
+                .scrollbar_hover_width,
+            Some(12.0)
+        );
+        assert_eq!(
+            base.clone()
+                .with_scrollbar_hover_width(Some(2.0))
+                .scrollbar_hover_width,
+            Some(6.0)
+        );
+        assert_eq!(
+            base.clone()
+                .with_scrollbar_hover_width(Some(40.0))
+                .scrollbar_hover_width,
+            Some(24.0)
+        );
+        assert_eq!(
+            base.clone()
+                .with_scrollbar_hover_width(None)
+                .scrollbar_hover_width,
+            None
+        );
+        for invalid in [0.0, -4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                base.clone()
+                    .with_scrollbar_hover_width(Some(invalid))
+                    .scrollbar_hover_width,
+                None,
+                "invalid width {invalid} must normalize to None"
+            );
+        }
     }
 }

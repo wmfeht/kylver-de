@@ -20,8 +20,10 @@ kylver-luau.workspace = true
 kylver-protocol = { workspace = true, features = ["server"] }
 kylver-ssd.workspace = true
 kylver-tokens.workspace = true
+notify.workspace = true
 rune.workspace = true
 rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 smithay.workspace = true
 tokio.workspace = true

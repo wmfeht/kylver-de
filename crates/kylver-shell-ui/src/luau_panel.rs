@@ -4,7 +4,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
 use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, OverlayCtx, PanelCtx};
 use kylver_services::ServiceSlice;
@@ -178,12 +177,20 @@ impl ShellComponent for LuauPanelSurface {
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if mgr
-                .dispatch_action(&ext_id, "key", key_event_to_json(key))
-                .is_ok()
-            {
-                dispatcher.dispatch(ShellAction::RequestRedraw);
-                return true;
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mgr.dispatch_action(&ext_id, "key", key_event_to_json(key))
+            })) {
+                Ok(Ok(())) => {
+                    dispatcher.dispatch(ShellAction::RequestRedraw);
+                    return true;
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    tracing::error!(
+                        extension = %ext_id,
+                        "isolated panic inside Luau panel key handler"
+                    );
+                }
             }
         }
         false
@@ -194,13 +201,31 @@ impl ShellComponent for LuauPanelSurface {
             return el().w_full().h_full();
         };
 
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
         let output_size = ctx.output_size();
+        let outer_width = if card_rect.width.is_finite() {
+            card_rect.width.clamp(220.0, 2400.0)
+        } else {
+            360.0
+        };
+        let card_x = if card_rect.x.is_finite() {
+            card_rect.x.max(0.0)
+        } else {
+            8.0
+        };
+        let card_y = if card_rect.y.is_finite() {
+            card_rect.y.max(0.0)
+        } else {
+            38.0
+        };
+        // `panel_card_frame_with_effects` applies 14px horizontal padding + 1px border on each
+        // side (30px total); pass the exact inner content width so Luau panel rows never clip.
+        let inner_content_width = (outer_width - 30.0).max(190.0);
         let panel_ctx = PanelCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
             panel_id: Some(owner_id.clone()),
-            width: card_rect.width.max(220.0),
+            width: inner_content_width,
             max_height: (output_size.1 - 64.0).max(240.0),
             font_scale: panel_style.font_scale,
             reduce_motion: !look.animations,
@@ -211,7 +236,18 @@ impl ShellComponent for LuauPanelSurface {
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mgr.render_panel(&owner_id, &panel_ctx)
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mgr.render_panel(&owner_id, &panel_ctx)
+            })) {
+                Ok(node) => node,
+                Err(_) => {
+                    tracing::error!(
+                        extension = %owner_id,
+                        "isolated panic inside Luau extension render_panel"
+                    );
+                    None
+                }
+            }
         };
 
         let Some(view_node) = maybe_node else {
@@ -230,7 +266,7 @@ impl ShellComponent for LuauPanelSurface {
         let card = panel_card_frame_with_effects(
             &format!("luau-panel-card:{owner_id}"),
             &owner_id,
-            card_rect.width.max(220.0),
+            outer_width,
             panel_style.corner_radius,
             1.0,
             &look,
@@ -251,7 +287,7 @@ impl ShellComponent for LuauPanelSurface {
             .child(backdrop)
             .child(
                 el().key(format!("luau-panel-pos:{owner_id}"))
-                    .absolute(card_rect.x.max(0.0), card_rect.y.max(0.0))
+                    .absolute(card_x, card_y)
                     .child(card),
             )
     }
@@ -313,7 +349,7 @@ impl ShellComponent for LuauHudSurface {
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&ctx.snapshot);
         let output_size = ctx.output_size();
         let overlay_ctx = OverlayCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
@@ -351,7 +387,18 @@ impl ShellComponent for LuauHudSurface {
                     .extensions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                mgr.render_hud(&ext_id, &overlay_ctx)
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mgr.render_hud(&ext_id, &overlay_ctx)
+                })) {
+                    Ok(node) => node,
+                    Err(_) => {
+                        tracing::error!(
+                            extension = %ext_id,
+                            "isolated panic inside Luau extension render_hud"
+                        );
+                        None
+                    }
+                }
             };
             if let Some(view_node) = maybe_node {
                 let render_ctx = RenderViewCtx::panel(&look, ext_id, Arc::clone(&action_sink))

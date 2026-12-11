@@ -7,10 +7,15 @@ pub mod capture;
 pub mod dbus;
 pub mod focus;
 pub mod ipc;
+pub mod monitors;
+pub mod perf;
+pub mod rune_surface;
 pub mod shell_protocol;
 pub mod ssd_input;
 pub mod state;
 pub mod syncobj;
+pub mod theme_watch;
+pub mod wallpaper;
 pub mod xwayland;
 
 use std::{
@@ -22,7 +27,9 @@ use anyhow::Context;
 use kylver_core::Size;
 use tracing::{info, warn};
 
-pub use backend::headless::{HeadlessHandle, HeadlessPanelInfo, spawn_headless};
+pub use backend::headless::{
+    HeadlessHandle, HeadlessPanelInfo, HeadlessRuneSurfaceInfo, HeadlessWindowPose, spawn_headless,
+};
 
 /// Compositor execution backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +86,16 @@ pub struct CompositorConfig {
     pub active_layout: Option<String>,
     /// Optional explicit Unix domain socket path for `kylverctl` control IPC.
     pub control_socket: Option<PathBuf>,
+    /// Optional explicit per-user `theme.toml` override path (primarily for isolated tests; when
+    /// `None`, loads from `/usr/share/kylver/theme.toml` and `~/.config/kylver/theme.toml`).
+    pub user_theme_path: Option<PathBuf>,
+    /// Optional explicit per-user `keybinds.toml` override path (primarily for isolated tests;
+    /// when `None`, loads from `$XDG_CONFIG_HOME/kylver/keybinds.toml` /
+    /// `~/.config/kylver/keybinds.toml`).
+    pub keybinds_path: Option<PathBuf>,
+    /// Optional explicit path for `kylver-settings`'s single-instance Unix socket (primarily for
+    /// isolated tests; when `None`, uses `$XDG_RUNTIME_DIR/kylver-settings.sock`).
+    pub settings_socket_path: Option<PathBuf>,
     /// Whether to automatically spawn the trusted out-of-process `kylver-shell` daemon on startup.
     pub spawn_shell: bool,
 }
@@ -95,6 +112,9 @@ impl Default for CompositorConfig {
             workflows_dir: None,
             active_layout: None,
             control_socket: None,
+            user_theme_path: None,
+            keybinds_path: None,
+            settings_socket_path: None,
             spawn_shell: false,
         }
     }
@@ -323,5 +343,1558 @@ mod tests {
             disp.starts_with(':'),
             "expected X11 DISPLAY like `:1`, got `{disp}`"
         );
+    }
+
+    #[test]
+    fn committed_size_honors_viewport_and_xdg_geometry_over_single_pixel_buffer() {
+        use std::{os::unix::net::UnixStream, sync::Arc};
+
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_buffer, wl_callback, wl_compositor, wl_registry, wl_subcompositor,
+                wl_subsurface, wl_surface,
+            },
+        };
+        use wayland_protocols::wp::{
+            single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1,
+            viewporter::client::{wp_viewport, wp_viewporter},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        use crate::state::{ClientState, KylverState};
+
+        #[derive(Default)]
+        struct MiniClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            viewporter: Option<wp_viewporter::WpViewporter>,
+            spb: Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
+            last_configure_serial: Option<u32>,
+            frame_done_count: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for MiniClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_subcompositor" => {
+                            state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wp_viewporter" => {
+                            state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "wp_single_pixel_buffer_manager_v1" => {
+                            state.spb = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_subcompositor::WlSubcompositor,
+                _: wl_subcompositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_subsurface::WlSubsurface, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_subsurface::WlSubsurface,
+                _: wl_subsurface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for MiniClient {
+            fn event(
+                state: &mut Self,
+                xdg_surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surf.ack_configure(serial);
+                    state.last_configure_serial = Some(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wp_viewporter::WpViewporter, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wp_viewporter::WpViewporter,
+                _: wp_viewporter::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wp_viewport::WpViewport, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wp_viewport::WpViewport,
+                _: wp_viewport::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1,
+                _: wp_single_pixel_buffer_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for MiniClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_callback::WlCallback, ()> for MiniClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                event: wl_callback::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(event, wl_callback::Event::Done { .. }) {
+                    state.frame_done_count += 1;
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-viewport-committed-size-test".to_owned(),
+            Size::new(3840, 2160),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<MiniClient>();
+        let qh = queue.handle();
+        let mut client = MiniClient::default();
+
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<MiniClient>,
+                    client: &mut MiniClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor bound");
+        let subcompositor = client
+            .subcompositor
+            .clone()
+            .expect("wl_subcompositor bound");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
+        let viewporter = client.viewporter.clone().expect("wp_viewporter bound");
+        let spb = client
+            .spb
+            .clone()
+            .expect("wp_single_pixel_buffer_manager_v1 bound");
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.last_configure_serial.is_some(),
+            "initial xdg_surface configure must be sent"
+        );
+
+        // Simulate Chromium delegated overlay mode: attach a 1x1 `wp_single_pixel_buffer_v1`
+        // stretched to 1920x1080 via `wp_viewport.set_destination`.
+        let viewport = viewporter.get_viewport(&surface, &qh, ());
+        viewport.set_destination(1920, 1080);
+        let one_px = spb.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &qh, ());
+        surface.attach(Some(&one_px), 0, 0);
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let win_id = *state.windows.keys().next().expect("toplevel registered");
+        assert_eq!(
+            state
+                .core
+                .window(win_id)
+                .expect("core window")
+                .committed_size,
+            Size::new(1920, 1080),
+            "committed_size must use wp_viewport destination size instead of 1x1 raw buffer size"
+        );
+
+        // When `xdg_surface.set_window_geometry` is set, it takes precedence even with a 1x1 buffer.
+        xdg_surface.set_window_geometry(10, 10, 1600, 900);
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            state
+                .core
+                .window(win_id)
+                .expect("core window")
+                .committed_size,
+            Size::new(1600, 900),
+            "committed_size must honor xdg_surface.set_window_geometry"
+        );
+
+        // Verify `has_pending_frame_callbacks` detects callbacks on child subsurfaces too.
+        assert!(!state.has_pending_frame_callbacks());
+        let child_surface = compositor.create_surface(&qh, ());
+        let _subsurface = subcompositor.get_subsurface(&child_surface, &surface, &qh, ());
+        let _cb = child_surface.frame(&qh, ());
+        child_surface.commit();
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(
+            state.has_pending_frame_callbacks(),
+            "has_pending_frame_callbacks must detect pending callbacks on child subsurfaces"
+        );
+        state.send_frame_callbacks();
+        assert!(
+            !state.has_pending_frame_callbacks(),
+            "has_pending_frame_callbacks must clear once send_frame_callbacks drains them"
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.frame_done_count, 1);
+    }
+
+    #[test]
+    fn touchpad_gestures_mod_wheel_and_overview_pointer_controls_work_end_to_end() {
+        use std::path::Path;
+
+        use kylver_core::{Action, WindowId};
+        use smithay::{
+            backend::input::{
+                Axis, AxisRelativeDirection, AxisSource, ButtonState, Device, DeviceCapability,
+                Event, GestureBeginEvent, GestureEndEvent, GestureSwipeBeginEvent,
+                GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
+                Keycode, PointerAxisEvent, UnusedEvent,
+            },
+            reexports::wayland_server::Display,
+        };
+
+        use crate::state::KylverState;
+
+        #[derive(PartialEq, Eq, Hash)]
+        struct TestDevice;
+        impl Device for TestDevice {
+            fn id(&self) -> String {
+                "test-touchpad".to_owned()
+            }
+            fn name(&self) -> String {
+                "Test Touchpad".to_owned()
+            }
+            fn has_capability(&self, _cap: DeviceCapability) -> bool {
+                true
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+
+        struct TestAxis {
+            dx: f64,
+            dy: f64,
+            time: u32,
+        }
+        impl Event<TestBackend> for TestAxis {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+        impl PointerAxisEvent<TestBackend> for TestAxis {
+            fn amount(&self, axis: Axis) -> Option<f64> {
+                match axis {
+                    Axis::Horizontal => Some(self.dx),
+                    Axis::Vertical => Some(self.dy),
+                }
+            }
+            fn amount_v120(&self, _axis: Axis) -> Option<f64> {
+                None
+            }
+            fn source(&self) -> AxisSource {
+                AxisSource::Wheel
+            }
+            fn relative_direction(&self, _axis: Axis) -> AxisRelativeDirection {
+                AxisRelativeDirection::Identical
+            }
+        }
+
+        struct TestSwipeBegin {
+            fingers: u32,
+            time: u32,
+        }
+        impl Event<TestBackend> for TestSwipeBegin {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+        impl GestureBeginEvent<TestBackend> for TestSwipeBegin {
+            fn fingers(&self) -> u32 {
+                self.fingers
+            }
+        }
+        impl GestureSwipeBeginEvent<TestBackend> for TestSwipeBegin {}
+
+        struct TestSwipeUpdate {
+            dx: f64,
+            dy: f64,
+            time: u32,
+        }
+        impl Event<TestBackend> for TestSwipeUpdate {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+        impl GestureSwipeUpdateEvent<TestBackend> for TestSwipeUpdate {
+            fn delta_x(&self) -> f64 {
+                self.dx
+            }
+            fn delta_y(&self) -> f64 {
+                self.dy
+            }
+        }
+
+        struct TestSwipeEnd {
+            cancelled: bool,
+            time: u32,
+        }
+        impl Event<TestBackend> for TestSwipeEnd {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+        impl GestureEndEvent<TestBackend> for TestSwipeEnd {
+            fn cancelled(&self) -> bool {
+                self.cancelled
+            }
+        }
+        impl GestureSwipeEndEvent<TestBackend> for TestSwipeEnd {}
+
+        struct TestBackend;
+        impl InputBackend for TestBackend {
+            type Device = TestDevice;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = TestAxis;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = TestSwipeBegin;
+            type GestureSwipeUpdateEvent = TestSwipeUpdate;
+            type GestureSwipeEndEvent = TestSwipeEnd;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-gestures-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            Some(&workflows_dir),
+            Some("kylver.scroll"),
+        )
+        .expect("init KylverState with kylver.scroll");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        let w3 = state.core.allocate_window_id();
+        let w4 = state.core.allocate_window_id();
+        let w5 = state.core.allocate_window_id();
+        for id in [w1, w2, w3, w4, w5] {
+            state.dispatch(Action::WindowAdded { id });
+        }
+        assert_eq!(state.core.focused_window(), Some(w5));
+
+        // 1. Mod+Wheel left/up switches focused column left (`w5` -> `w4` -> `w3`).
+        state.modifiers.logo = true;
+        state.handle_input_event::<TestBackend>(InputEvent::PointerAxis {
+            event: TestAxis {
+                dx: 0.0,
+                dy: -15.0,
+                time: 100,
+            },
+        });
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w4),
+            "Mod+Wheel negative delta must focus column left"
+        );
+        state.handle_input_event::<TestBackend>(InputEvent::PointerAxis {
+            event: TestAxis {
+                dx: 0.0,
+                dy: -15.0,
+                time: 110,
+            },
+        });
+        assert_eq!(state.core.focused_window(), Some(w3));
+        state.modifiers.logo = false;
+
+        // 2. 4-finger swipe up (`accum_dy < -40.0`) opens overview!
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 4,
+                time: 200,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: 0.0,
+                dy: -60.0,
+                time: 220,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 240,
+            },
+        });
+        assert!(
+            state.core.is_overview_active(),
+            "4-finger swipe up must open overview"
+        );
+
+        // 3. Home / End / Ctrl+1..9 keys inside overview select first / last / indexed windows.
+        //    KEY_HOME = 102, KEY_END = 107, KEY_LEFTCTRL = 29, KEY_3 = 4 (evdev + 8 for XKB).
+        state.handle_key_event(Keycode::new(102 + 8), KeyState::Pressed, 250);
+        assert_eq!(state.core.overview().selected, Some(w1));
+        state.handle_key_event(Keycode::new(107 + 8), KeyState::Pressed, 260);
+        assert_eq!(state.core.overview().selected, Some(w5));
+        state.handle_key_event(Keycode::new(29 + 8), KeyState::Pressed, 265);
+        state.handle_key_event(Keycode::new(4 + 8), KeyState::Pressed, 270);
+        state.handle_key_event(Keycode::new(29 + 8), KeyState::Released, 275);
+        assert_eq!(state.core.overview().selected, Some(w3));
+
+        // 4. Right-drag pan in overview shifts `camera_x` on an overflowing 5-card strip and
+        //    stops panning cleanly after `BTN_RIGHT` release.
+        let cam_before = state.core.overview().camera_x;
+        state.apply_pointer_motion((500.0, 360.0).into(), 280);
+        state.apply_pointer_button(0x111, ButtonState::Pressed, 285);
+        state.apply_pointer_motion((420.0, 360.0).into(), 295);
+        assert!(state.core.overview().manual_pan);
+        let cam_after_drag = state.core.overview().camera_x;
+        assert!(
+            cam_after_drag > cam_before + 10.0,
+            "right-drag left must increase overview camera_x ({cam_before} -> {cam_after_drag})"
+        );
+        state.apply_pointer_button(0x111, ButtonState::Released, 300);
+        state.apply_pointer_motion((300.0, 360.0).into(), 305);
+        assert_eq!(
+            state.core.overview().camera_x,
+            cam_after_drag,
+            "pointer motion after BTN_RIGHT release must not continue panning overview camera"
+        );
+
+        // Dominant-axis wheel selection in overview: small horizontal noise must not beat vertical.
+        state.handle_input_event::<TestBackend>(InputEvent::PointerAxis {
+            event: TestAxis {
+                dx: 2.0,
+                dy: -30.0,
+                time: 308,
+            },
+        });
+        assert!(
+            state.core.overview().camera_x < cam_after_drag,
+            "dominant vertical negative wheel must pan overview camera left"
+        );
+
+        // 5. 4-finger swipe down (`accum_dy > 40.0`) confirms and closes overview!
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 4,
+                time: 310,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: 0.0,
+                dy: 65.0,
+                time: 330,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 350,
+            },
+        });
+        assert!(
+            !state.core.is_overview_active(),
+            "4-finger swipe down must confirm and close overview"
+        );
+        assert_eq!(state.core.focused_window(), Some(w3));
+
+        // 6. Clicking empty backdrop in overview cancels back to origin window.
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        state.dispatch(Action::OverviewSelectWindow(w1));
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.apply_pointer_motion((5.0, 5.0).into(), 400);
+        assert_eq!(state.overview_window_at(5.0, 5.0), None);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 405);
+        assert!(
+            !state.core.is_overview_active(),
+            "clicking empty overview backdrop must cancel overview"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w3),
+            "empty backdrop cancel must restore origin focused window"
+        );
+
+        // 7. 3-finger swipe RIGHT (`delta.x > 0`) moves windows right, revealing & focusing a
+        //    column to the LEFT of `w3` (`w1` or `w2`); 3-finger swipe LEFT (`delta.x < 0`) moves
+        //    windows left, advancing focus back RIGHT!
+        let w3_x_before = state.core.window(w3).expect("w3").desired_pose.rect.x;
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 3,
+                time: 500,
+            },
+        });
+        assert!(state.core.snap_tiled_springs());
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: 280.0,
+                dy: 0.0,
+                time: 540,
+            },
+        });
+        let w3_x_mid = state.core.window(w3).expect("w3").desired_pose.rect.x;
+        assert!(
+            w3_x_mid > w3_x_before,
+            "swiping 3 fingers right must move windows right ({w3_x_before} -> {w3_x_mid})"
+        );
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 560,
+            },
+        });
+        assert!(!state.core.snap_tiled_springs());
+        let focused_after_right = state
+            .core
+            .focused_window()
+            .expect("focused after right swipe");
+        assert!(
+            focused_after_right.0 < w3.0,
+            "swiping 3 fingers right from w3 must focus a column to the left, got {focused_after_right:?}"
+        );
+
+        // Swipe LEFT (`delta.x < 0`) to move back to a column to the right.
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 3,
+                time: 600,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: -320.0,
+                dy: 0.0,
+                time: 640,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 660,
+            },
+        });
+        let focused_after_left = state
+            .core
+            .focused_window()
+            .expect("focused after left swipe");
+        assert!(
+            focused_after_left.0 > focused_after_right.0,
+            "swiping 3 fingers left from {focused_after_right:?} must focus a column to the right, got {focused_after_left:?}"
+        );
+
+        // 8. Entering overview mid-3-finger-swipe cancels the active swipe cleanly so subsequent
+        //    updates do not pan overview and closing overview does not leave snap_tiled_springs set.
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
+            event: TestSwipeBegin {
+                fingers: 3,
+                time: 700,
+            },
+        });
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: 120.0,
+                dy: 0.0,
+                time: 720,
+            },
+        });
+        assert!(state.core.snap_tiled_springs());
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        assert!(!state.core.snap_tiled_springs());
+        let ov_cam_before_stray = state.core.overview().camera_x;
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeUpdate {
+            event: TestSwipeUpdate {
+                dx: -150.0,
+                dy: 0.0,
+                time: 740,
+            },
+        });
+        assert_eq!(
+            state.core.overview().camera_x,
+            ov_cam_before_stray,
+            "stray update from pre-overview swipe must be ignored after overview transition"
+        );
+        state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeEnd {
+            event: TestSwipeEnd {
+                cancelled: false,
+                time: 760,
+            },
+        });
+        state.dispatch(Action::CloseOverview { confirm: false });
+        assert!(!state.core.snap_tiled_springs());
+
+        // 9. Higher-z floating window covering a tabbed column's tab strip blocks tab click-through.
+        state.dispatch(Action::FocusWindow { id: w5 });
+        state.dispatch(Action::LayoutCommand {
+            command: "consume_or_expel_left".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        state.dispatch(Action::LayoutCommand {
+            command: "toggle_column_tabbed_display".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        let w5_pose = state.visual_pose(w5).expect("w5 pose");
+        let tab_spec = state
+            .core
+            .window(w5)
+            .expect("w5")
+            .desired_pose
+            .tab_strip
+            .clone()
+            .expect("w5 must expose tab_strip");
+        let compiled_tab = state
+            .ssd_engine
+            .compile_tab_indicator(
+                &tab_spec,
+                w5_pose.rect.width.round().max(1.0) as u32,
+                w5_pose.rect.height.round().max(1.0) as u32,
+                &state.theme_store.snapshot().tokens,
+                0,
+            )
+            .expect("compile tab strip");
+        let w4_seg = compiled_tab
+            .segments
+            .iter()
+            .find(|(id, _)| *id == w4)
+            .expect("w4 tab segment")
+            .1;
+        let seg_x = f64::from(w5_pose.rect.x + w4_seg.x + w4_seg.width * 0.5);
+        let seg_y = f64::from(w5_pose.rect.y + w4_seg.y + w4_seg.height * 0.5);
+
+        // Place floating `w1` over the tab strip region -> click must hit `w1`, NOT hidden tab `w4`!
+        state.dispatch(Action::SetFloatingRect {
+            id: w1,
+            rect: kylver_core::Rect::new(0.0, 0.0, 1280.0, 720.0),
+        });
+        state.dispatch(Action::FocusWindow { id: w5 });
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.apply_pointer_motion((seg_x, seg_y).into(), 800);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 805);
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w1),
+            "floating window covering a lower-z tab strip must occlude tab clicks"
+        );
+        let _ = WindowId(0);
+    }
+
+    #[test]
+    fn overview_xkb_type_to_filter_two_stage_escape_and_hit_testing() {
+        use crate::state::KylverState;
+        use kylver_core::{Action, KeyChord, KeyModifiers, Size};
+        use smithay::{
+            backend::input::KeyState, input::keyboard::Keycode, reexports::wayland_server::Display,
+        };
+
+        const EV_ESC: u32 = 1;
+        const EV_1: u32 = 2;
+        const EV_2: u32 = 3;
+        const EV_BACKSPACE: u32 = 14;
+        const EV_W: u32 = 17;
+        const EV_E: u32 = 18;
+        const EV_U: u32 = 22;
+        const EV_O: u32 = 24;
+        const EV_P: u32 = 25;
+        const EV_ENTER: u32 = 28;
+        const EV_LEFTCTRL: u32 = 29;
+        const EV_S: u32 = 31;
+        const EV_D: u32 = 32;
+        const EV_H: u32 = 35;
+        const EV_J: u32 = 36;
+        const EV_K: u32 = 37;
+        const EV_L: u32 = 38;
+        const EV_Z: u32 = 44;
+        const EV_C: u32 = 46;
+        const EV_N: u32 = 49;
+        const EV_SPACE: u32 = 57;
+        const EV_LEFTMETA: u32 = 125;
+
+        let press = |state: &mut KylverState, evdev: u32, t: u32| {
+            state.handle_key_event(Keycode::new(evdev + 8), KeyState::Pressed, t);
+            state.handle_key_event(Keycode::new(evdev + 8), KeyState::Released, t + 1);
+        };
+        let press_mod = |state: &mut KylverState, modifier: u32, evdev: u32, t: u32| {
+            state.handle_key_event(Keycode::new(modifier + 8), KeyState::Pressed, t);
+            state.handle_key_event(Keycode::new(evdev + 8), KeyState::Pressed, t + 1);
+            state.handle_key_event(Keycode::new(evdev + 8), KeyState::Released, t + 2);
+            state.handle_key_event(Keycode::new(modifier + 8), KeyState::Released, t + 3);
+        };
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-filter-xkb-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w_firefox = state.core.allocate_window_id();
+        let w_code = state.core.allocate_window_id();
+        let w_term = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w_firefox });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w_firefox,
+            app_id: "org.mozilla.firefox".to_owned(),
+            title: "Firefox Browser".to_owned(),
+        });
+        state.dispatch(Action::WindowAdded { id: w_code });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w_code,
+            app_id: "code-oss".to_owned(),
+            title: "kylver-de — Code".to_owned(),
+        });
+        state.dispatch(Action::WindowAdded { id: w_term });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w_term,
+            app_id: "com.mitchellh.ghostty".to_owned(),
+            title: "Ghostty Terminal".to_owned(),
+        });
+
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        assert_eq!(state.core.overview().items, vec![w_firefox, w_code, w_term]);
+        assert_eq!(state.core.overview().selected, Some(w_term));
+
+        // Settle overview poses so cards have non-zero opacity for hit-testing.
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        let firefox_pose = state.visual_pose(w_firefox).expect("firefox pose");
+        let firefox_cx = firefox_pose.rect.x + firefox_pose.rect.width * 0.5;
+        let firefox_cy = firefox_pose.rect.y + firefox_pose.rect.height * 0.5;
+        assert_eq!(
+            state.overview_window_at(firefox_cx, firefox_cy),
+            Some(w_firefox)
+        );
+
+        // Space when filter_query is empty must be swallowed (no exit, no leading space).
+        press(&mut state, EV_SPACE, 100);
+        assert!(state.core.is_overview_active());
+        assert!(state.core.overview().filter_query.is_empty());
+
+        // Ctrl+H / Ctrl+L / Ctrl+P / Ctrl+N / Ctrl+1 navigate cards without typing into filter.
+        press_mod(&mut state, EV_LEFTCTRL, EV_H, 110);
+        assert_eq!(state.core.overview().selected, Some(w_code));
+        press_mod(&mut state, EV_LEFTCTRL, EV_P, 120);
+        assert_eq!(state.core.overview().selected, Some(w_firefox));
+        press_mod(&mut state, EV_LEFTCTRL, EV_L, 130);
+        assert_eq!(state.core.overview().selected, Some(w_code));
+        press_mod(&mut state, EV_LEFTCTRL, EV_N, 140);
+        assert_eq!(state.core.overview().selected, Some(w_term));
+        press_mod(&mut state, EV_LEFTCTRL, EV_1, 150);
+        assert_eq!(state.core.overview().selected, Some(w_firefox));
+        assert!(state.core.overview().filter_query.is_empty());
+
+        // Type "code oss" via raw XKB key events; Space now appends once query is non-empty!
+        for (idx, ev) in [EV_C, EV_O, EV_D, EV_E, EV_SPACE, EV_O, EV_S, EV_S]
+            .into_iter()
+            .enumerate()
+        {
+            press(&mut state, ev, 200 + idx as u32 * 5);
+        }
+        assert_eq!(state.core.overview().filter_query, "code oss");
+        assert_eq!(state.core.overview().items, vec![w_code]);
+        assert_eq!(state.core.overview().selected, Some(w_code));
+
+        // Filtered-out `w_firefox` must immediately stop matching `overview_window_at` even before
+        // its fade-out spring finishes!
+        assert_eq!(
+            state.overview_window_at(firefox_cx, firefox_cy),
+            None,
+            "filtered-out window must never be hit-testable in overview_window_at"
+        );
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        let code_pose = state.visual_pose(w_code).expect("code pose");
+        let code_cx = code_pose.rect.x + code_pose.rect.width * 0.5;
+        let code_cy = code_pose.rect.y + code_pose.rect.height * 0.5;
+        assert_eq!(state.overview_window_at(code_cx, code_cy), Some(w_code));
+
+        // BackSpace pops one char; Ctrl+W pops the trailing word; Ctrl+U clears the query.
+        press(&mut state, EV_BACKSPACE, 300);
+        assert_eq!(state.core.overview().filter_query, "code os");
+        press_mod(&mut state, EV_LEFTCTRL, EV_W, 310);
+        assert_eq!(state.core.overview().filter_query, "code ");
+        press_mod(&mut state, EV_LEFTCTRL, EV_U, 320);
+        assert!(state.core.overview().filter_query.is_empty());
+        assert_eq!(state.core.overview().items, vec![w_firefox, w_code, w_term]);
+
+        // Type non-matching query "zzz": 0 matches -> Return is swallowed and stays in overview.
+        for (idx, ev) in [EV_Z, EV_Z, EV_Z].into_iter().enumerate() {
+            press(&mut state, ev, 350 + idx as u32 * 5);
+        }
+        assert_eq!(state.core.overview().filter_query, "zzz");
+        assert!(state.core.overview().items.is_empty());
+        assert_eq!(state.core.overview().selected, None);
+        press(&mut state, EV_ENTER, 370);
+        assert!(
+            state.core.is_overview_active(),
+            "Return with 0 matches must stay in overview"
+        );
+
+        // Two-stage Escape: first Escape clears filter while staying in overview; second cancels!
+        press(&mut state, EV_ESC, 380);
+        assert!(state.core.is_overview_active());
+        assert!(state.core.overview().filter_query.is_empty());
+        assert_eq!(state.core.overview().items, vec![w_firefox, w_code, w_term]);
+
+        press(&mut state, EV_ESC, 390);
+        assert!(!state.core.is_overview_active());
+        assert_eq!(state.core.focused_window(), Some(w_term));
+
+        // Re-open, type via trigger_key_chord parity + Mod+2 / Ctrl+K / Ctrl+J workspace switch,
+        // then filter and confirm via Return.
+        state.dispatch(Action::OpenOverview);
+        assert!(state.trigger_key_chord(&KeyChord::new(KeyModifiers::default(), "f")));
+        assert!(state.trigger_key_chord(&KeyChord::new(KeyModifiers::default(), "i")));
+        assert_eq!(state.core.overview().filter_query, "fi");
+        assert_eq!(state.core.overview().items, vec![w_firefox]);
+
+        // Mod+2 switches to WS 2 while staying in overview (and clears active filter).
+        press_mod(&mut state, EV_LEFTMETA, EV_2, 410);
+        assert!(state.core.is_overview_active());
+        assert_eq!(state.core.active_workspace(), 2);
+        assert!(state.core.overview().filter_query.is_empty());
+
+        // Ctrl+K returns to WS 1, Ctrl+J goes to WS 2, Ctrl+K returns to WS 1.
+        press_mod(&mut state, EV_LEFTCTRL, EV_K, 420);
+        assert_eq!(state.core.active_workspace(), 1);
+        press_mod(&mut state, EV_LEFTCTRL, EV_J, 430);
+        assert_eq!(state.core.active_workspace(), 2);
+        press_mod(&mut state, EV_LEFTCTRL, EV_K, 440);
+        assert_eq!(state.core.active_workspace(), 1);
+
+        // Type "code" and press Return -> closes overview and focuses `w_code`!
+        for (idx, ev) in [EV_C, EV_O, EV_D, EV_E].into_iter().enumerate() {
+            press(&mut state, ev, 460 + idx as u32 * 5);
+        }
+        assert_eq!(state.core.overview().selected, Some(w_code));
+        press(&mut state, EV_ENTER, 490);
+        assert!(!state.core.is_overview_active());
+        assert_eq!(state.core.focused_window(), Some(w_code));
+    }
+
+    #[test]
+    fn overview_three_finger_vertical_swipe_switches_workspaces() {
+        use crate::state::KylverState;
+        use kylver_core::{Action, Size};
+        use smithay::{
+            backend::input::{
+                AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability,
+                Event, GestureBeginEvent, GestureEndEvent, GestureSwipeBeginEvent,
+                GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
+                KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+                ProximityState, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
+                TabletToolTipEvent, TabletToolTipState, TouchEvent, UnusedEvent,
+            },
+            input::keyboard::Keycode,
+            reexports::wayland_server::Display,
+            utils::{Logical, Point},
+        };
+
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        struct SwipeDev;
+        impl Device for SwipeDev {
+            fn id(&self) -> String {
+                "swipe-dev".to_owned()
+            }
+            fn name(&self) -> String {
+                "SwipeDev".to_owned()
+            }
+            fn has_capability(&self, _cap: DeviceCapability) -> bool {
+                true
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+
+        struct SwipeBegin {
+            fingers: u32,
+            time: u32,
+        }
+        impl Event<SwipeBackend> for SwipeBegin {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> SwipeDev {
+                SwipeDev
+            }
+        }
+        impl GestureBeginEvent<SwipeBackend> for SwipeBegin {
+            fn fingers(&self) -> u32 {
+                self.fingers
+            }
+        }
+        impl GestureSwipeBeginEvent<SwipeBackend> for SwipeBegin {}
+
+        struct SwipeUpdate {
+            dx: f64,
+            dy: f64,
+            time: u32,
+        }
+        impl Event<SwipeBackend> for SwipeUpdate {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> SwipeDev {
+                SwipeDev
+            }
+        }
+        impl GestureSwipeUpdateEvent<SwipeBackend> for SwipeUpdate {
+            fn delta_x(&self) -> f64 {
+                self.dx
+            }
+            fn delta_y(&self) -> f64 {
+                self.dy
+            }
+        }
+
+        struct SwipeEnd {
+            cancelled: bool,
+            time: u32,
+        }
+        impl Event<SwipeBackend> for SwipeEnd {
+            fn time(&self) -> u64 {
+                u64::from(self.time) * 1000
+            }
+            fn device(&self) -> SwipeDev {
+                SwipeDev
+            }
+        }
+        impl GestureEndEvent<SwipeBackend> for SwipeEnd {
+            fn cancelled(&self) -> bool {
+                self.cancelled
+            }
+        }
+        impl GestureSwipeEndEvent<SwipeBackend> for SwipeEnd {}
+
+        struct SwipeBackend;
+        impl InputBackend for SwipeBackend {
+            type Device = SwipeDev;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = UnusedEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = SwipeBegin;
+            type GestureSwipeUpdateEvent = SwipeUpdate;
+            type GestureSwipeEndEvent = SwipeEnd;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+        let _ = (
+            std::marker::PhantomData::<(
+                Axis,
+                AxisSource,
+                ButtonState,
+                KeyState,
+                Keycode,
+                Point<f64, Logical>,
+                ProximityState,
+                TabletToolTipState,
+            )>,
+            std::marker::PhantomData::<(
+                &dyn AbsolutePositionEvent<SwipeBackend>,
+                &dyn KeyboardKeyEvent<SwipeBackend>,
+                &dyn PointerAxisEvent<SwipeBackend>,
+                &dyn PointerButtonEvent<SwipeBackend>,
+                &dyn PointerMotionEvent<SwipeBackend>,
+                &dyn TabletToolButtonEvent<SwipeBackend>,
+                &dyn TabletToolEvent<SwipeBackend>,
+                &dyn TabletToolProximityEvent<SwipeBackend>,
+                &dyn TabletToolTipEvent<SwipeBackend>,
+                &dyn TouchEvent<SwipeBackend>,
+            )>,
+        );
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-vswipe-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.scroll"),
+        )
+        .expect("init KylverState with kylver.scroll");
+
+        for _ in 0..5 {
+            let id = state.core.allocate_window_id();
+            state.dispatch(Action::WindowAdded { id });
+        }
+        state.dispatch(Action::OpenOverview);
+        state.dispatch(Action::OverviewSelectIndex(0));
+        assert_eq!(state.core.active_workspace(), 1);
+
+        // 1. Dominant vertical 3-finger swipe UP (`accum_dy < -40.0`) must NOT pan camera_x and
+        //    must switch to workspace 2 while staying in overview.
+        let cam_before = state.core.overview().camera_x;
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
+            event: SwipeBegin {
+                fingers: 3,
+                time: 10,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: 5.0,
+                dy: -65.0,
+                time: 30,
+            },
+        });
+        assert_eq!(
+            state.core.overview().camera_x,
+            cam_before,
+            "vertical-dominant 3-finger swipe must not pan horizontal overview camera"
+        );
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeEnd {
+            event: SwipeEnd {
+                cancelled: false,
+                time: 50,
+            },
+        });
+        assert!(state.core.is_overview_active());
+        assert_eq!(state.core.active_workspace(), 2);
+
+        // 2. Cancelled vertical 3-finger swipe must not change workspace.
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
+            event: SwipeBegin {
+                fingers: 3,
+                time: 100,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: 0.0,
+                dy: 70.0,
+                time: 120,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeEnd {
+            event: SwipeEnd {
+                cancelled: true,
+                time: 140,
+            },
+        });
+        assert_eq!(state.core.active_workspace(), 2);
+
+        // 3. Dominant vertical 3-finger swipe DOWN (`accum_dy > 40.0`) switches back to WS 1.
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
+            event: SwipeBegin {
+                fingers: 3,
+                time: 200,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: 2.0,
+                dy: 70.0,
+                time: 220,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeEnd {
+            event: SwipeEnd {
+                cancelled: false,
+                time: 240,
+            },
+        });
+        assert!(state.core.is_overview_active());
+        assert_eq!(state.core.active_workspace(), 1);
+
+        // 4. Dominant horizontal 3-finger swipe pans `camera_x` and does NOT switch workspace,
+        //    even if the gesture later drifts vertically past 40px after latching horizontal!
+        state.dispatch(Action::OverviewSelectIndex(0));
+        let cam_h_before = state.core.overview().camera_x;
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
+            event: SwipeBegin {
+                fingers: 3,
+                time: 300,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: -30.0,
+                dy: -2.0,
+                time: 320,
+            },
+        });
+        assert!(
+            state.core.overview().camera_x > cam_h_before,
+            "horizontal-dominant 3-finger swipe must pan overview camera ({cam_h_before} -> {})",
+            state.core.overview().camera_x
+        );
+        // Subsequent large vertical drift must remain locked to horizontal and NOT switch WS.
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: -5.0,
+                dy: -85.0,
+                time: 340,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeEnd {
+            event: SwipeEnd {
+                cancelled: false,
+                time: 360,
+            },
+        });
+        assert_eq!(
+            state.core.active_workspace(),
+            1,
+            "horizontally-locked pan that later drifts vertically must not switch workspaces"
+        );
+
+        // 5. Initial small horizontal jitter (< 8px deadzone) followed by a vertical swipe must
+        //    latch Vertical without panning `camera_x` or setting `manual_pan`, then switch WS!
+        state.dispatch(Action::OverviewSelectIndex(0));
+        assert!(!state.core.overview().manual_pan);
+        let cam_jitter_before = state.core.overview().camera_x;
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
+            event: SwipeBegin {
+                fingers: 3,
+                time: 400,
+            },
+        });
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: -4.0,
+                dy: 0.0,
+                time: 410,
+            },
+        });
+        assert_eq!(
+            state.core.overview().camera_x,
+            cam_jitter_before,
+            "sub-deadzone horizontal jitter (< 8px) must not pan camera_x"
+        );
+        assert!(
+            !state.core.overview().manual_pan,
+            "sub-deadzone horizontal jitter must not set manual_pan"
+        );
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeUpdate {
+            event: SwipeUpdate {
+                dx: 0.0,
+                dy: -60.0,
+                time: 430,
+            },
+        });
+        assert_eq!(state.core.overview().camera_x, cam_jitter_before);
+        assert!(!state.core.overview().manual_pan);
+        state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeEnd {
+            event: SwipeEnd {
+                cancelled: false,
+                time: 450,
+            },
+        });
+        assert!(state.core.is_overview_active());
+        assert_eq!(
+            state.core.active_workspace(),
+            2,
+            "vertical swipe after sub-deadzone horizontal jitter must switch workspaces"
+        );
+    }
+
+    #[test]
+    fn workspace_slide_visible_windows_motion_gap_and_reduced_motion() {
+        use crate::state::KylverState;
+        use kylver_core::{Action, Size};
+        use kylver_tokens::ThemeStore;
+        use smithay::reexports::wayland_server::Display;
+
+        let tmp = std::env::temp_dir().join(format!("kylver-ws-slide-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp theme dir");
+        let theme_path = tmp.join("theme.toml");
+        std::fs::write(
+            &theme_path,
+            "[motion]\nanimations_enabled = true\nworkspace_slide_gap = 48.0\n",
+        )
+        .expect("write initial theme.toml");
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-ws-slide-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+            ThemeStore::load_from_paths(None, Some(theme_path.clone())),
+        )
+        .expect("init KylverState with custom theme");
+
+        assert!(
+            (state.reconciler.config().workspace_slide_gap - 48.0).abs() < 1e-4,
+            "initial motion.workspace_slide_gap must sync into SpringConfig"
+        );
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        for _ in 0..80 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+
+        // Switch to WS 2, add w2, settle, then switch back to WS 1 and settle.
+        state.dispatch(Action::SwitchWorkspace(2));
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w2 });
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.dispatch(Action::SwitchWorkspace(1));
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        assert!(!state.reconciler.is_workspace_sliding());
+
+        let w1_rest_y = state.visual_pose(w1).expect("w1 rest pose").rect.y;
+        let w2_desired_y = state.core.window(w2).expect("w2").desired_pose.rect.y;
+
+        // 1. Normal mode vertical slide WS 1 -> WS 2 with custom stride = 720 + 48 = 768.
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert!(state.reconciler.is_workspace_sliding());
+        let initial_vis = state.reconciler.visible_windows(&state.core);
+        let vis_w1 = initial_vis
+            .iter()
+            .find(|e| e.id == w1)
+            .expect("w1 outgoing");
+        let vis_w2 = initial_vis
+            .iter()
+            .find(|e| e.id == w2)
+            .expect("w2 incoming");
+        assert!(vis_w1.outgoing && !vis_w1.in_overview);
+        assert!(!vis_w2.outgoing && !vis_w2.in_overview);
+        assert!(
+            (vis_w2.pose.rect.y - (w2_desired_y + 768.0)).abs() < 1.0,
+            "incoming workspace must start at +stride (720 + 48 = 768), got {}",
+            vis_w2.pose.rect.y - w2_desired_y
+        );
+
+        // Step mid-flight and run update_window_decorations across both slots.
+        let animating = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.04, true);
+        assert!(animating);
+        let _ = state.update_window_decorations(0.04);
+        let mid_vis = state.reconciler.visible_windows(&state.core);
+        let mid_w1 = mid_vis.iter().find(|e| e.id == w1).expect("mid w1");
+        let mid_w2 = mid_vis.iter().find(|e| e.id == w2).expect("mid w2");
+        assert!(
+            mid_w1.pose.rect.y < w1_rest_y,
+            "outgoing WS 1 slides UP (-Y)"
+        );
+        assert!(
+            mid_w2.pose.rect.y > w2_desired_y && mid_w2.pose.rect.y < w2_desired_y + 768.0,
+            "incoming WS 2 slides UP toward target y"
+        );
+
+        // Settle to idle.
+        for _ in 0..120 {
+            let _ = state
+                .reconciler
+                .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
+        }
+        assert!(!state.reconciler.is_workspace_sliding());
+        let settled = state.reconciler.visible_windows(&state.core);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].id, w2);
+
+        // 2. Overview mode slide: WS 2 -> WS 1 via OverviewSwitchWorkspaceDelta(-1) keeps both
+        //    slots with `in_overview == true`, and `overview_window_at` ignores outgoing `w2`!
+        state.dispatch(Action::OpenOverview);
+        for _ in 0..80 {
+            let _ = state
+                .reconciler
+                .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
+        }
+        state.dispatch(Action::OverviewSwitchWorkspaceDelta(-1));
+        assert!(state.core.is_overview_active());
+        assert!(state.reconciler.is_workspace_sliding());
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.04, true);
+        let ov_vis = state.reconciler.visible_windows(&state.core);
+        let ov_w2 = ov_vis.iter().find(|e| e.id == w2).expect("outgoing ov w2");
+        let ov_w1 = ov_vis.iter().find(|e| e.id == w1).expect("incoming ov w1");
+        assert!(ov_w2.outgoing && ov_w2.in_overview);
+        assert!(!ov_w1.outgoing && ov_w1.in_overview);
+
+        // Pointer over outgoing `w2`'s live visual card center must NOT hit `w2`!
+        let ov_w2_vis_w = ov_w2.pose.rect.width * ov_w2.pose.scale;
+        let ov_w2_vis_h = ov_w2.pose.rect.height * ov_w2.pose.scale;
+        let ov_w2_cx = ov_w2.pose.rect.x
+            + (ov_w2.pose.rect.width - ov_w2_vis_w) * ov_w2.pose.anchor.x
+            + ov_w2_vis_w * 0.5;
+        let ov_w2_cy = ov_w2.pose.rect.y
+            + (ov_w2.pose.rect.height - ov_w2_vis_h) * ov_w2.pose.anchor.y
+            + ov_w2_vis_h * 0.5;
+        assert_ne!(
+            state.overview_window_at(ov_w2_cx, ov_w2_cy),
+            Some(w2),
+            "outgoing workspace card must never be hit-testable in overview_window_at"
+        );
+
+        // Settle overview on WS 1, then cancel overview back to origin WS 2 -> mixed `in_overview`!
+        for _ in 0..120 {
+            let _ = state
+                .reconciler
+                .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
+        }
+        state.dispatch(Action::CloseOverview { confirm: false });
+        assert!(!state.core.is_overview_active());
+        assert_eq!(state.core.active_workspace(), 2);
+        assert!(state.reconciler.is_workspace_sliding());
+        let cancel_vis = state.reconciler.visible_windows(&state.core);
+        let cancel_w1 = cancel_vis
+            .iter()
+            .find(|e| e.id == w1)
+            .expect("outgoing overview w1");
+        let cancel_w2 = cancel_vis
+            .iter()
+            .find(|e| e.id == w2)
+            .expect("incoming desktop w2");
+        assert!(cancel_w1.outgoing && cancel_w1.in_overview);
+        assert!(!cancel_w2.outgoing && !cancel_w2.in_overview);
+        for _ in 0..120 {
+            let _ = state
+                .reconciler
+                .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
+        }
+
+        // 3. Theme hot-reload updates `workspace_slide_gap` and reduced-motion snaps immediately.
+        std::fs::write(
+            &theme_path,
+            "[motion]\nanimations_enabled = false\nworkspace_slide_gap = 96.0\n",
+        )
+        .expect("update theme.toml");
+        let _ = state.reload_theme();
+        assert!(
+            (state.reconciler.config().workspace_slide_gap - 96.0).abs() < 1e-4,
+            "reload_theme must sync updated motion.workspace_slide_gap into SpringConfig"
+        );
+
+        state.dispatch(Action::SwitchWorkspace(1));
+        assert!(
+            !state.reconciler.is_workspace_sliding(),
+            "reduced-motion must snap workspace switch immediately without sliding"
+        );
+        let snapped = state.reconciler.visible_windows(&state.core);
+        assert_eq!(snapped.len(), 1);
+        assert_eq!(snapped[0].id, w1);
+        assert!(!snapped[0].outgoing);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

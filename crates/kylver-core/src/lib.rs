@@ -3,11 +3,35 @@
 //! reconciliation ([`SpringReconciler`]), inverse hit-testing, interactive move/resize grab state
 //! machines, and pluggable [`LayoutEngine`] support.
 
+pub mod decoration;
+pub mod layout_contract;
+pub mod overview;
 pub mod spring;
 
 use std::collections::BTreeMap;
 
-pub use spring::{SpringConfig, SpringReconciler, SpringScalar};
+pub use decoration::{
+    BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,
+    BorderWidths, ColorRef, CompiledDecorationSet, CornerRadiusSpec, DecorationPatch,
+    DecorationProvider, DecorationRule, DecorationSpec, DecorationTransitionSpec, GlowLayerSpec,
+    GlowPlacement, GlowPulseSpec, GradientKind, GradientStopSpec, MAX_BLEED_PX, MAX_BLUR_PX,
+    MAX_BORDER_WIDTH_PX, MAX_DECORATION_BORDERS, MAX_DECORATION_GLOWS,
+    MAX_DECORATION_GRADIENT_STOPS, MAX_DECORATION_RULES, MAX_DECORATION_SHADOWS, MAX_OFFSET_PX,
+    MAX_RADIUS_PX, MAX_SPREAD_PX, MIN_SPREAD_PX, RadiusKind, RulePredicate, ShadowLayerSpec,
+    StringMatcher, WindowDecorationContext,
+};
+pub use layout_contract::{
+    Direction, DragKind, GesturePhase, LayoutEffects, LayoutEvent, LayoutValue, TabEntrySpec,
+    TabPosition, TabStripSpec, WorkspaceTarget,
+};
+pub use overview::{
+    DEFAULT_OVERVIEW_CARD_GAP, DEFAULT_OVERVIEW_LABEL_GAP, DEFAULT_OVERVIEW_LABEL_HEIGHT,
+    DEFAULT_OVERVIEW_ZOOM, MAX_OVERVIEW_FILTER_CHARS, OVERVIEW_FILTER_HUD_INSET,
+    OverviewCardGeometry, OverviewFilterResult, OverviewLayout, OverviewLayoutInput, OverviewState,
+    OverviewWindow, compute_overview_poses, derive_overview_cards, filter_overview_items,
+    hit_test_card_or_label, match_overview_window,
+};
+pub use spring::{ReconciledWindow, SpringConfig, SpringReconciler, SpringScalar};
 
 /// Unique compositor-assigned identifier for a managed toplevel window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -92,7 +116,7 @@ pub enum DecorationStyle {
 }
 
 /// Transform-rich visual pose emitted by layout engines and reconciled by springs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WindowPose {
     /// Target logical bounds.
     pub rect: Rect,
@@ -108,6 +132,13 @@ pub struct WindowPose {
     pub opacity: f32,
     /// Layout-aware decoration hint.
     pub decorations: DecorationStyle,
+    /// When `true`, skips rendering and hit-testing without resizing the client (e.g. inactive tab).
+    pub hidden: bool,
+    /// When `false`, suppresses pointer hover-to-focus on this window (e.g. partially visible
+    /// edge columns in scrollable layouts).
+    pub hover_focusable: bool,
+    /// Optional tab indicator strip metadata rendered by server-side decorations.
+    pub tab_strip: Option<TabStripSpec>,
 }
 
 impl Default for WindowPose {
@@ -120,16 +151,19 @@ impl Default for WindowPose {
             z_index: 0,
             opacity: 1.0,
             decorations: DecorationStyle::TilingBorder,
+            hidden: false,
+            hover_focusable: true,
+            tab_strip: None,
         }
     }
 }
 
 impl WindowPose {
     /// Maps a compositor-space point into window-local coordinates using the inverse pose
-    /// transform. Returns `None` if the point falls outside the window's logical rect.
+    /// transform. Returns `None` if the window is hidden or the point falls outside its logical rect.
     #[must_use]
     pub fn hit_test_local(&self, px: f32, py: f32) -> Option<(f32, f32)> {
-        if self.scale <= f32::EPSILON || self.opacity <= 0.0 {
+        if self.hidden || self.scale <= f32::EPSILON || self.opacity <= 0.0 {
             return None;
         }
         let origin_x = self.rect.x + self.rect.width * self.anchor.x;
@@ -170,6 +204,14 @@ pub struct LayoutWindow {
     pub weight: f32,
     /// Last buffer size actually committed by the Wayland client.
     pub committed_size: Size,
+    /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
+    pub app_id: String,
+    /// Window title (empty when unset).
+    pub title: String,
+    /// Whether this window is currently floating.
+    pub floating: bool,
+    /// Whether this window is currently fullscreen.
+    pub fullscreen: bool,
 }
 
 /// Summary of a single workspace shown in the top-bar workspace switcher.
@@ -186,6 +228,8 @@ pub struct WorkspaceSummary {
 /// Pure input snapshot provided to a [`LayoutEngine`] (Rust fallback or Luau plugin).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutInput {
+    /// 1-based workspace ID being laid out.
+    pub workspace: u32,
     /// Active workspace's requested layout plugin ID (e.g. `"kylver.master"`, `"kylver.dwindle"`,
     /// `"kylver.scroll"`).
     pub layout_id: String,
@@ -215,6 +259,62 @@ pub trait LayoutEngine {
     /// # Errors
     /// Returns a human-readable error description if layout evaluation fails.
     fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String>;
+
+    /// Handles a compositor lifecycle, directional, drag, scroll, or gesture [`LayoutEvent`] on
+    /// `workspace` and optionally returns declarative [`LayoutEffects`].
+    ///
+    /// Stateless layouts inherit the default no-op implementation.
+    ///
+    /// # Errors
+    /// Returns a human-readable error description if event handling fails.
+    fn on_event(
+        &mut self,
+        _workspace: u32,
+        _event: &LayoutEvent,
+        _input: &LayoutInput,
+    ) -> Result<LayoutEffects, String> {
+        Ok(LayoutEffects::default())
+    }
+
+    /// Handles a named layout command dispatched by keybinds or `kylverctl` on `workspace` and
+    /// optionally returns declarative [`LayoutEffects`].
+    ///
+    /// Stateless layouts inherit the default no-op implementation.
+    ///
+    /// # Errors
+    /// Returns a human-readable error description if command execution fails.
+    fn on_command(
+        &mut self,
+        _workspace: u32,
+        _command: &str,
+        _args: &BTreeMap<String, LayoutValue>,
+        _input: &LayoutInput,
+    ) -> Result<LayoutEffects, String> {
+        Ok(LayoutEffects::default())
+    }
+
+    /// Returns the layout's canonical horizontal window ordering (including hidden background
+    /// tabs) for `Mod+O` overview mode on `workspace`, or `None` to fall back to compositor order.
+    fn overview_order(&mut self, _workspace: u32, _input: &LayoutInput) -> Option<Vec<WindowId>> {
+        None
+    }
+
+    /// Optionally computes custom zero-reflow overview poses for the already-filtered
+    /// `input.items`. Returning `Ok(None)` uses the built-in horizontal strip
+    /// ([`compute_overview_poses`]).
+    ///
+    /// # Errors
+    /// Returns a human-readable error description if custom overview layout evaluation fails.
+    fn compute_overview(
+        &mut self,
+        _workspace: u32,
+        _input: &OverviewLayoutInput,
+    ) -> Result<Option<OverviewLayout>, String> {
+        Ok(None)
+    }
+
+    /// Releases any plugin-owned state associated with `workspace`.
+    fn drop_workspace_state(&mut self, _workspace: u32) {}
 }
 
 /// Built-in Rust fallback master-stack tiling layout used when no plugin is active or on error.
@@ -351,6 +451,113 @@ pub struct StackDividerGrab {
     pub stack_count: usize,
 }
 
+/// Edges actively pulled during an interactive window resize grab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ResizeEdges {
+    /// Pulling the left edge (adjusts `x` and `width`, keeping right edge anchored).
+    pub left: bool,
+    /// Pulling the right edge (adjusts `width`, keeping left edge anchored).
+    pub right: bool,
+    /// Pulling the top edge (adjusts `y` and `height`, keeping bottom edge anchored).
+    pub top: bool,
+    /// Pulling the bottom edge (adjusts `height`, keeping top edge anchored).
+    pub bottom: bool,
+}
+
+impl ResizeEdges {
+    /// Top edge only.
+    pub const TOP: Self = Self {
+        left: false,
+        right: false,
+        top: true,
+        bottom: false,
+    };
+    /// Bottom edge only.
+    pub const BOTTOM: Self = Self {
+        left: false,
+        right: false,
+        top: false,
+        bottom: true,
+    };
+    /// Left edge only.
+    pub const LEFT: Self = Self {
+        left: true,
+        right: false,
+        top: false,
+        bottom: false,
+    };
+    /// Right edge only.
+    pub const RIGHT: Self = Self {
+        left: false,
+        right: true,
+        top: false,
+        bottom: false,
+    };
+    /// Top-left corner.
+    pub const TOP_LEFT: Self = Self {
+        left: true,
+        right: false,
+        top: true,
+        bottom: false,
+    };
+    /// Top-right corner.
+    pub const TOP_RIGHT: Self = Self {
+        left: false,
+        right: true,
+        top: true,
+        bottom: false,
+    };
+    /// Bottom-left corner.
+    pub const BOTTOM_LEFT: Self = Self {
+        left: true,
+        right: false,
+        top: false,
+        bottom: true,
+    };
+    /// Bottom-right corner.
+    pub const BOTTOM_RIGHT: Self = Self {
+        left: false,
+        right: true,
+        top: false,
+        bottom: true,
+    };
+
+    /// Returns `true` when no edges are selected.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.left && !self.right && !self.top && !self.bottom
+    }
+
+    /// Resolves which edges/corners to pull from a pointer position inside `rect` using a 3×3
+    /// edge/corner grid (falling back to the nearest corner quadrant in the center cell).
+    #[must_use]
+    pub fn from_pointer(rect: Rect, pointer: (f32, f32)) -> Self {
+        let rx = ((pointer.0 - rect.x) / rect.width.max(1.0)).clamp(0.0, 1.0);
+        let ry = ((pointer.1 - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
+
+        let left = rx < (1.0 / 3.0);
+        let right = rx > (2.0 / 3.0);
+        let top = ry < (1.0 / 3.0);
+        let bottom = ry > (2.0 / 3.0);
+
+        if left || right || top || bottom {
+            Self {
+                left,
+                right,
+                top,
+                bottom,
+            }
+        } else {
+            Self {
+                left: rx < 0.5,
+                right: rx >= 0.5,
+                top: ry < 0.5,
+                bottom: ry >= 0.5,
+            }
+        }
+    }
+}
+
 /// Active interactive pointer grab state (`Mod+LeftClick-drag` or `Mod+RightClick-drag`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActiveGrab {
@@ -375,12 +582,16 @@ pub enum ActiveGrab {
         window: WindowId,
         /// Pointer coordinates when the resize began.
         start_pointer: (f32, f32),
+        /// Latest pointer coordinates.
+        current_pointer: (f32, f32),
         /// Window rect when the resize began.
         start_rect: Rect,
         /// `master_ratio` when the resize began.
         start_master_ratio: f32,
         /// Adjacent stack divider pair when resizing a stack window vertically, if any.
         stack_divider: Option<StackDividerGrab>,
+        /// Edges actively pulled during this resize grab.
+        edges: ResizeEdges,
         /// Whether the resize operates in free-floating mode vs tiled layout parameters.
         floating_mode: bool,
     },
@@ -415,6 +626,10 @@ pub struct WindowState {
     pub configured_tiled: bool,
     /// Whether the last configure marked this window as `Fullscreen`.
     pub configured_fullscreen: bool,
+    /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
+    pub app_id: String,
+    /// Window title (empty when unset).
+    pub title: String,
 }
 
 /// Pure compositor model driven by [`reduce`] / [`reduce_with_layout`].
@@ -426,6 +641,7 @@ pub struct CompositorState {
     inner_gap: i32,
     master_ratio: f32,
     active_workspace: u32,
+    prev_workspace: u32,
     default_layout_id: String,
     available_layouts: Vec<String>,
     workspace_layouts: BTreeMap<u32, String>,
@@ -433,7 +649,13 @@ pub struct CompositorState {
     order: Vec<WindowId>,
     windows: BTreeMap<WindowId, WindowState>,
     focused: Option<WindowId>,
+    last_tiled_focus: BTreeMap<u32, WindowId>,
+    last_floating_focus: BTreeMap<u32, WindowId>,
     active_grab: Option<ActiveGrab>,
+    drag_plugin_handled: bool,
+    snap_tiled_springs: bool,
+    drop_preview: Option<Rect>,
+    overview: OverviewState,
 }
 
 impl CompositorState {
@@ -447,6 +669,7 @@ impl CompositorState {
             inner_gap: 10,
             master_ratio: DEFAULT_MASTER_RATIO,
             active_workspace: 1,
+            prev_workspace: 1,
             default_layout_id: DEFAULT_LAYOUT_ID.to_owned(),
             available_layouts: vec![DEFAULT_LAYOUT_ID.to_owned()],
             workspace_layouts: BTreeMap::new(),
@@ -454,7 +677,13 @@ impl CompositorState {
             order: Vec::new(),
             windows: BTreeMap::new(),
             focused: None,
+            last_tiled_focus: BTreeMap::new(),
+            last_floating_focus: BTreeMap::new(),
             active_grab: None,
+            drag_plugin_handled: false,
+            snap_tiled_springs: false,
+            drop_preview: None,
+            overview: OverviewState::default(),
         }
     }
 
@@ -481,6 +710,37 @@ impl CompositorState {
     #[must_use]
     pub const fn active_workspace(&self) -> u32 {
         self.active_workspace
+    }
+
+    /// Returns the previously active 1-based workspace ID (used by `FocusWorkspacePrevious`).
+    #[must_use]
+    pub const fn prev_workspace(&self) -> u32 {
+        self.prev_workspace
+    }
+
+    /// Returns `true` when the active layout plugin requested 1:1 spring snapping for tiled
+    /// windows (e.g. during a live touchpad swipe or live interactive resize).
+    #[must_use]
+    pub const fn snap_tiled_springs(&self) -> bool {
+        self.snap_tiled_springs
+    }
+
+    /// Returns the optional drop-zone preview rectangle emitted by a stateful layout during drag.
+    #[must_use]
+    pub const fn drop_preview(&self) -> Option<Rect> {
+        self.drop_preview
+    }
+
+    /// Returns the current [`OverviewState`].
+    #[must_use]
+    pub const fn overview(&self) -> &OverviewState {
+        &self.overview
+    }
+
+    /// Returns `true` when the global `Mod+O` horizontal overview mode is active.
+    #[must_use]
+    pub const fn is_overview_active(&self) -> bool {
+        self.overview.active
     }
 
     /// Returns the active layout plugin ID for workspace `ws`.
@@ -606,13 +866,19 @@ impl CompositorState {
     /// Returns ordered window IDs belonging to the currently active workspace.
     #[must_use]
     pub fn active_workspace_window_order(&self) -> Vec<WindowId> {
+        self.workspace_window_order(self.active_workspace)
+    }
+
+    /// Returns ordered window IDs belonging to `workspace`.
+    #[must_use]
+    pub fn workspace_window_order(&self, workspace: u32) -> Vec<WindowId> {
         self.order
             .iter()
             .copied()
             .filter(|id| {
                 self.windows
                     .get(id)
-                    .is_some_and(|w| w.workspace == self.active_workspace)
+                    .is_some_and(|w| w.workspace == workspace)
             })
             .collect()
     }
@@ -632,10 +898,16 @@ impl CompositorState {
     /// Builds a [`LayoutInput`] snapshot for all currently tiled windows on the active workspace.
     #[must_use]
     pub fn layout_input(&self) -> LayoutInput {
+        self.layout_input_for_workspace(self.active_workspace)
+    }
+
+    /// Builds a [`LayoutInput`] snapshot for all currently tiled windows on `workspace`.
+    #[must_use]
+    pub fn layout_input_for_workspace(&self, workspace: u32) -> LayoutInput {
         let mut windows = Vec::new();
         for &id in &self.order {
             if let Some(win) = self.windows.get(&id)
-                && win.workspace == self.active_workspace
+                && win.workspace == workspace
                 && !win.floating
             {
                 let order = windows.len();
@@ -645,17 +917,27 @@ impl CompositorState {
                     focused: self.focused == Some(id),
                     weight: win.weight,
                     committed_size: win.committed_size,
+                    app_id: win.app_id.clone(),
+                    title: win.title.clone(),
+                    floating: win.floating,
+                    fullscreen: win.fullscreen,
                 });
             }
         }
+        let focused = self.focused.filter(|id| {
+            self.windows
+                .get(id)
+                .is_some_and(|w| w.workspace == workspace)
+        });
         LayoutInput {
-            layout_id: self.active_layout_id().to_owned(),
+            workspace,
+            layout_id: self.workspace_layout_id(workspace).to_owned(),
             output_size: self.output_size,
             top_inset: self.top_inset,
             outer_gap: self.outer_gap,
             inner_gap: self.inner_gap,
             master_ratio: self.master_ratio,
-            focused: self.focused,
+            focused,
             windows,
         }
     }
@@ -835,12 +1117,16 @@ pub enum Action {
         /// Pointer coordinates at grab start.
         pointer: (f32, f32),
     },
-    /// Begin an interactive resize grab (`Mod+RightClick-drag`).
+    /// Begin an interactive resize grab (`Mod+RightClick-drag`, `xdg_toplevel::resize`, or X11
+    /// `_NET_WM_MOVERESIZE`). When `edges` is `None`, edges are inferred from `pointer` within
+    /// the window's 3×3 edge/corner grid.
     BeginResize {
         /// Grabbed window ID.
         window: WindowId,
         /// Pointer coordinates at grab start.
         pointer: (f32, f32),
+        /// Optional explicit edges requested by the client; inferred from `pointer` when `None`.
+        edges: Option<ResizeEdges>,
     },
     /// Update an active move or resize grab with new pointer coordinates.
     UpdateGrab {
@@ -853,6 +1139,10 @@ pub enum Action {
     Relayout,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Toggle the interactive desktop wallpaper switcher modal (`Mod+Shift+W`).
+    OpenWallpaperPicker,
+    /// Cycle to the next discovered desktop wallpaper for the active theme (`Mod+Ctrl+Space`).
+    NextWallpaper,
     /// Open the interactive Rune screen/video capture overlay (`Print` / `Mod+Shift+S`).
     OpenCaptureOverlay {
         /// Optional initial mode (`"screenshot"` or `"video"`).
@@ -877,6 +1167,8 @@ pub enum Action {
     },
     /// Explicitly cycle the active workspace's layout to the next registered layout plugin.
     CycleWorkspaceLayout,
+    /// Directly set the active workspace's layout to a registered layout plugin ID.
+    SetWorkspaceLayout(String),
     /// Float a window at an explicit logical rectangle (e.g. X11 dialogs/splashes or Steam popups).
     SetFloatingRect {
         /// Target window ID.
@@ -884,6 +1176,100 @@ pub enum Action {
         /// Target floating bounds.
         rect: Rect,
     },
+    /// Update tracked Wayland `app_id` / X11 class and window title metadata.
+    WindowMetadataChanged {
+        /// Target window ID.
+        id: WindowId,
+        /// Updated Wayland `app_id` or X11 `WM_CLASS`.
+        app_id: String,
+        /// Updated window title.
+        title: String,
+    },
+    /// Dispatch a named layout plugin command with optional dynamic arguments.
+    LayoutCommand {
+        /// Command name understood by the active layout plugin's `on_command`.
+        command: String,
+        /// Optional key-value argument map.
+        args: BTreeMap<String, LayoutValue>,
+    },
+    /// Move keyboard focus in a cardinal spatial direction (forwarded to the active layout plugin,
+    /// falling back to `FocusPrev`/`FocusNext` for stateless layouts).
+    FocusDirection(Direction),
+    /// Move the focused window or container in a cardinal spatial direction (forwarded to the
+    /// active layout plugin, falling back to swapping tiled neighbors for stateless layouts).
+    MoveDirection(Direction),
+    /// Forward a multi-finger touchpad swipe gesture to the active layout plugin.
+    LayoutGesture {
+        /// Current gesture phase.
+        phase: GesturePhase,
+        /// Number of fingers involved.
+        fingers: u32,
+        /// Horizontal delta in logical pixels.
+        dx: f32,
+        /// Vertical delta in logical pixels.
+        dy: f32,
+        /// Estimated horizontal velocity in logical pixels/sec.
+        vx: f32,
+        /// Estimated vertical velocity in logical pixels/sec.
+        vy: f32,
+    },
+    /// Forward a modifier-qualified pointer scroll axis event to the active layout plugin.
+    LayoutScrollAxis {
+        /// Horizontal scroll delta.
+        dx: f32,
+        /// Vertical scroll delta.
+        dy: f32,
+        /// Active keyboard modifiers.
+        modifiers: KeyModifiers,
+    },
+    /// Toggle fullscreen state on the currently focused window.
+    ToggleFullscreen,
+    /// Toggle keyboard focus between the floating and tiled window layers on the active workspace.
+    SwitchFocusBetweenFloatingAndTiling,
+    /// Switch to a workspace offset from the active workspace by `delta` (clamped to `>= 1`).
+    FocusWorkspaceDelta(i32),
+    /// Switch back to the previously active workspace.
+    FocusWorkspacePrevious,
+    /// Move a group of windows (e.g. an entire scrolling column) to `workspace`.
+    MoveWindowsToWorkspace {
+        /// Window IDs to move.
+        windows: Vec<WindowId>,
+        /// Target 1-based workspace ID.
+        workspace: u32,
+    },
+    /// Toggle the global `Mod+O` zoomed-out horizontal window overview (confirms if active, opens
+    /// if inactive).
+    ToggleOverview,
+    /// Enter the global zoomed-out horizontal window overview.
+    OpenOverview,
+    /// Exit overview mode (`confirm: true` focuses the selected window; `confirm: false` restores
+    /// the pre-overview workspace and window).
+    CloseOverview {
+        /// Whether to confirm the selected window (`true`) or cancel back to origin (`false`).
+        confirm: bool,
+    },
+    /// Move overview selection horizontally by `delta` (wrapping around the strip).
+    OverviewSelectDelta(i32),
+    /// Directly select the overview card at zero-based index `usize`.
+    OverviewSelectIndex(usize),
+    /// Select a specific window card in overview mode.
+    OverviewSelectWindow(WindowId),
+    /// Update the pointer-hovered window card in overview mode.
+    OverviewHoverWindow(Option<WindowId>),
+    /// Manually pan the horizontal overview camera by `dx` logical pixels.
+    OverviewPanCamera(f32),
+    /// Preview an adjacent workspace inside overview mode by `delta` (clamped to `>= 1`).
+    OverviewSwitchWorkspaceDelta(i32),
+    /// Append UTF-8 text snippet to the active overview filter query.
+    OverviewFilterAppend(String),
+    /// Remove the last Unicode scalar value from the active overview filter query.
+    OverviewFilterPop,
+    /// Remove the trailing word (and adjacent whitespace) from the active overview filter query.
+    OverviewFilterPopWord,
+    /// Clear the active overview filter query while remaining in overview mode.
+    OverviewFilterClear,
+    /// Replace the active overview filter query directly (used by IPC / `kylverctl`).
+    OverviewSetFilter(String),
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -923,6 +1309,10 @@ pub enum Effect {
     QuitCompositor,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Toggle the interactive desktop wallpaper switcher modal (`Mod+Shift+W`).
+    OpenWallpaperPicker,
+    /// Cycle to the next discovered desktop wallpaper for the active theme (`Mod+Ctrl+Space`).
+    NextWallpaper,
     /// Open the interactive Rune screen/video capture overlay (`Print` / `Mod+Shift+S`).
     OpenCaptureOverlay {
         /// Optional initial mode (`"screenshot"` or `"video"`).
@@ -944,11 +1334,12 @@ pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
 pub fn reduce_with_layout(
     state: &mut CompositorState,
     action: Action,
-    layout: Option<&mut dyn LayoutEngine>,
+    mut layout: Option<&mut dyn LayoutEngine>,
 ) -> Vec<Effect> {
     let mut effects = Vec::new();
     let mut layout_dirty = false;
     let mut configure_dirty = false;
+    let mut force_focus_event = false;
     let prev_focus = state.focused;
 
     match action {
@@ -967,16 +1358,38 @@ pub fn reduce_with_layout(
         }
         Action::SwitchWorkspace(ws) => {
             let target_ws = ws.max(1);
-            if state.active_workspace != target_ws {
-                state.active_grab = None;
-                state.active_workspace = target_ws;
-                state.focused = state.active_workspace_window_order().last().copied();
-                layout_dirty = true;
-            } else if state.available_layouts.len() > 1 {
-                // Pressing Mod+<number> for the already-active workspace cycles its layout!
-                cycle_active_workspace_layout(state);
-                layout_dirty = true;
-            }
+            switch_workspace_internal(
+                state,
+                target_ws,
+                true,
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
+        }
+        Action::FocusWorkspaceDelta(delta) => {
+            let target_ws =
+                u32::try_from((i64::from(state.active_workspace) + i64::from(delta)).max(1))
+                    .unwrap_or(1);
+            switch_workspace_internal(
+                state,
+                target_ws,
+                false,
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
+        }
+        Action::FocusWorkspacePrevious => {
+            let target_ws = state.prev_workspace.max(1);
+            switch_workspace_internal(
+                state,
+                target_ws,
+                false,
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
         }
         Action::SetAvailableLayouts {
             layouts,
@@ -1004,6 +1417,17 @@ pub fn reduce_with_layout(
                 layout_dirty = true;
             }
         }
+        Action::SetWorkspaceLayout(layout_id) => {
+            if !layout_id.is_empty()
+                && state.available_layouts.iter().any(|id| id == &layout_id)
+                && state.active_layout_id() != layout_id
+            {
+                state
+                    .workspace_layouts
+                    .insert(state.active_workspace, layout_id);
+                layout_dirty = true;
+            }
+        }
         Action::SetFloatingRect { id, rect } => {
             if let Some(win) = state.windows.get_mut(&id) {
                 win.floating = true;
@@ -1012,28 +1436,63 @@ pub fn reduce_with_layout(
                 layout_dirty = true;
             }
         }
-        Action::MoveFocusedToWorkspace(ws) => {
-            let target_ws = ws.max(1);
-            if let Some(focused_id) = state.focused
-                && let Some(win) = state.windows.get_mut(&focused_id)
-                && win.workspace != target_ws
+        Action::WindowMetadataChanged { id, app_id, title } => {
+            let mut changed_ws = None;
+            if let Some(win) = state.windows.get_mut(&id)
+                && (win.app_id != app_id || win.title != title)
             {
-                win.workspace = target_ws;
-                if state.grabbed_window() == Some(focused_id) {
-                    state.active_grab = None;
-                }
-                state.focused = state.active_workspace_window_order().last().copied();
-                layout_dirty = true;
+                win.app_id = app_id;
+                win.title = title;
+                changed_ws = Some(win.workspace);
             }
+            if let Some(ws) = changed_ws
+                && state.overview.active
+                && state.overview.workspace == ws
+                && !state.overview.filter_query.is_empty()
+            {
+                let prev_items = state.overview.items.clone();
+                let prev_selected = state.overview.selected;
+                let prev_hovered = state.overview.hovered;
+                apply_overview_filter(state);
+                if state.overview.items != prev_items
+                    || state.overview.selected != prev_selected
+                    || state.overview.hovered != prev_hovered
+                {
+                    layout_dirty = true;
+                }
+            }
+        }
+        Action::MoveFocusedToWorkspace(ws) => {
+            if let Some(focused_id) = state.focused {
+                move_windows_to_workspace_internal(
+                    state,
+                    &[focused_id],
+                    ws.max(1),
+                    &mut layout,
+                    &mut effects,
+                    &mut layout_dirty,
+                );
+            }
+        }
+        Action::MoveWindowsToWorkspace { windows, workspace } => {
+            move_windows_to_workspace_internal(
+                state,
+                &windows,
+                workspace.max(1),
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
         }
         Action::WindowAdded { id } => {
             if !state.windows.contains_key(&id) {
+                let ws = state.active_workspace;
                 state.order.push(id);
                 state.windows.insert(
                     id,
                     WindowState {
                         id,
-                        workspace: state.active_workspace,
+                        workspace: ws,
                         configured_size: Size::default(),
                         committed_size: Size::default(),
                         desired_pose: WindowPose::default(),
@@ -1045,20 +1504,81 @@ pub fn reduce_with_layout(
                         activated: false,
                         configured_tiled: false,
                         configured_fullscreen: false,
+                        app_id: String::new(),
+                        title: String::new(),
                     },
                 );
                 state.focused = Some(id);
+                let _ = dispatch_layout_event(
+                    state,
+                    &mut layout,
+                    ws,
+                    &LayoutEvent::WindowAdded {
+                        id,
+                        app_id: String::new(),
+                        title: String::new(),
+                    },
+                    &mut effects,
+                    &mut layout_dirty,
+                );
+                if state.overview.active && state.overview.workspace == ws {
+                    refresh_overview_items(state, &mut layout);
+                }
                 layout_dirty = true;
             }
         }
         Action::WindowRemoved { id } => {
-            if state.windows.remove(&id).is_some() {
+            if let Some(removed) = state.windows.remove(&id) {
+                let removed_ws = removed.workspace;
+                let was_focused = state.focused == Some(id);
                 state.order.retain(|w| *w != id);
+                state.last_tiled_focus.retain(|_, w| *w != id);
+                state.last_floating_focus.retain(|_, w| *w != id);
                 if state.grabbed_window() == Some(id) {
                     state.active_grab = None;
+                    state.drag_plugin_handled = false;
+                    state.snap_tiled_springs = false;
+                    state.drop_preview = None;
                 }
-                if state.focused == Some(id) {
+                if was_focused {
+                    state.focused = None;
+                }
+                let _ = dispatch_layout_event(
+                    state,
+                    &mut layout,
+                    removed_ws,
+                    &LayoutEvent::WindowRemoved { id },
+                    &mut effects,
+                    &mut layout_dirty,
+                );
+                if was_focused && state.focused.is_none() {
                     state.focused = state.active_workspace_window_order().last().copied();
+                }
+                if state.overview.active && removed_ws == state.overview.workspace {
+                    state.overview.all_items.retain(|w| *w != id);
+                    if let Some(pos) = state.overview.items.iter().position(|w| *w == id) {
+                        state.overview.items.remove(pos);
+                        if state.overview.selected == Some(id) {
+                            state.overview.selected = if state.overview.items.is_empty() {
+                                None
+                            } else {
+                                let next_idx = pos.min(state.overview.items.len() - 1);
+                                Some(state.overview.items[next_idx])
+                            };
+                        }
+                    }
+                    if state.overview.hovered == Some(id) {
+                        state.overview.hovered = None;
+                    }
+                    if state.overview.all_items.is_empty() {
+                        state.overview.active = false;
+                        state.overview.selected = None;
+                        state.overview.hovered = None;
+                        state.overview.filter_query.clear();
+                        state.overview.items.clear();
+                        state.overview.cards.clear();
+                        state.overview.manual_pan = false;
+                    }
                 }
                 layout_dirty = true;
             }
@@ -1074,25 +1594,124 @@ pub fn reduce_with_layout(
             }
         }
         Action::FocusNext => {
-            let visible = state.active_workspace_window_order();
-            if !visible.is_empty() {
-                let next_idx = state
-                    .focused
-                    .and_then(|cur| visible.iter().position(|id| *id == cur))
-                    .map_or(0, |idx| (idx + 1) % visible.len());
-                state.focused = Some(visible[next_idx]);
-            }
+            focus_cycle(state, true);
         }
         Action::FocusPrev => {
-            let visible = state.active_workspace_window_order();
-            if !visible.is_empty() {
-                let len = visible.len();
-                let prev_idx = state
-                    .focused
-                    .and_then(|cur| visible.iter().position(|id| *id == cur))
-                    .map_or(0, |idx| (idx + len - 1) % len);
-                state.focused = Some(visible[prev_idx]);
+            focus_cycle(state, false);
+        }
+        Action::FocusDirection(dir) => {
+            let ws = state.active_workspace;
+            let handled = dispatch_layout_event(
+                state,
+                &mut layout,
+                ws,
+                &LayoutEvent::FocusDirection { dir },
+                &mut effects,
+                &mut layout_dirty,
+            );
+            if !handled {
+                match dir {
+                    Direction::Left | Direction::Up => focus_cycle(state, false),
+                    Direction::Right | Direction::Down => focus_cycle(state, true),
+                }
             }
+        }
+        Action::MoveDirection(dir) => {
+            let ws = state.active_workspace;
+            let handled = dispatch_layout_event(
+                state,
+                &mut layout,
+                ws,
+                &LayoutEvent::MoveDirection { dir },
+                &mut effects,
+                &mut layout_dirty,
+            );
+            if !handled && let Some(focused) = state.focused {
+                let tiled: Vec<WindowId> = state
+                    .layout_input()
+                    .windows
+                    .into_iter()
+                    .map(|w| w.id)
+                    .collect();
+                if let Some(idx) = tiled.iter().position(|id| *id == focused) {
+                    let target = match dir {
+                        Direction::Left | Direction::Up => idx.checked_sub(1),
+                        Direction::Right | Direction::Down => {
+                            if idx + 1 < tiled.len() {
+                                Some(idx + 1)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(target_idx) = target {
+                        swap_window_order(&mut state.order, focused, tiled[target_idx]);
+                        layout_dirty = true;
+                    }
+                }
+            }
+        }
+        Action::LayoutCommand { command, args } => {
+            let ws = state.active_workspace;
+            let maybe_fx = if let Some(engine) = layout.as_deref_mut() {
+                let input = state.layout_input_for_workspace(ws);
+                engine.on_command(ws, &command, &args, &input).ok()
+            } else {
+                None
+            };
+            if let Some(fx) = maybe_fx {
+                let should_relayout = fx.handled;
+                apply_layout_effects(
+                    state,
+                    &mut layout,
+                    fx,
+                    false,
+                    &mut effects,
+                    &mut layout_dirty,
+                );
+                if should_relayout {
+                    layout_dirty = true;
+                }
+            }
+        }
+        Action::LayoutGesture {
+            phase,
+            fingers,
+            dx,
+            dy,
+            vx,
+            vy,
+        } => {
+            let ws = state.active_workspace;
+            let _ = dispatch_layout_event(
+                state,
+                &mut layout,
+                ws,
+                &LayoutEvent::GestureSwipe {
+                    phase,
+                    fingers,
+                    dx,
+                    dy,
+                    vx,
+                    vy,
+                },
+                &mut effects,
+                &mut layout_dirty,
+            );
+            if matches!(phase, GesturePhase::End | GesturePhase::Cancel) {
+                state.snap_tiled_springs = false;
+            }
+        }
+        Action::LayoutScrollAxis { dx, dy, modifiers } => {
+            let ws = state.active_workspace;
+            let _ = dispatch_layout_event(
+                state,
+                &mut layout,
+                ws,
+                &LayoutEvent::ScrollAxis { dx, dy, modifiers },
+                &mut effects,
+                &mut layout_dirty,
+            );
         }
         Action::SwapMaster => {
             let tiled: Vec<WindowId> = state
@@ -1118,22 +1737,106 @@ pub fn reduce_with_layout(
             }
         }
         Action::ToggleFloating { id } => {
-            toggle_window_floating(state, id);
-            layout_dirty = true;
-        }
-        Action::ToggleFocusedFloating => {
-            if let Some(id) = state.focused {
-                toggle_window_floating(state, id);
+            if let Some((ws, floating)) = toggle_window_floating(state, id) {
+                let _ = dispatch_layout_event(
+                    state,
+                    &mut layout,
+                    ws,
+                    &LayoutEvent::WindowFloatingChanged { id, floating },
+                    &mut effects,
+                    &mut layout_dirty,
+                );
                 layout_dirty = true;
             }
         }
+        Action::ToggleFocusedFloating => {
+            if let Some(id) = state.focused
+                && let Some((ws, floating)) = toggle_window_floating(state, id)
+            {
+                let _ = dispatch_layout_event(
+                    state,
+                    &mut layout,
+                    ws,
+                    &LayoutEvent::WindowFloatingChanged { id, floating },
+                    &mut effects,
+                    &mut layout_dirty,
+                );
+                layout_dirty = true;
+            }
+        }
+        Action::ToggleFullscreen => {
+            if let Some(id) = state.focused
+                && let Some(win) = state.windows.get_mut(&id)
+            {
+                win.fullscreen = !win.fullscreen;
+                layout_dirty = true;
+            }
+        }
+        Action::SwitchFocusBetweenFloatingAndTiling => {
+            let ws = state.active_workspace;
+            let currently_floating = state
+                .focused
+                .and_then(|id| state.windows.get(&id))
+                .is_some_and(|w| w.floating);
+            let target = if currently_floating {
+                state
+                    .last_tiled_focus
+                    .get(&ws)
+                    .copied()
+                    .filter(|id| {
+                        state
+                            .windows
+                            .get(id)
+                            .is_some_and(|w| w.workspace == ws && !w.floating)
+                    })
+                    .or_else(|| {
+                        state.order.iter().copied().find(|id| {
+                            state
+                                .windows
+                                .get(id)
+                                .is_some_and(|w| w.workspace == ws && !w.floating)
+                        })
+                    })
+            } else {
+                state
+                    .last_floating_focus
+                    .get(&ws)
+                    .copied()
+                    .filter(|id| {
+                        state
+                            .windows
+                            .get(id)
+                            .is_some_and(|w| w.workspace == ws && w.floating)
+                    })
+                    .or_else(|| {
+                        state.order.iter().copied().find(|id| {
+                            state
+                                .windows
+                                .get(id)
+                                .is_some_and(|w| w.workspace == ws && w.floating)
+                        })
+                    })
+            };
+            if let Some(next) = target {
+                state.focused = Some(next);
+            }
+        }
         Action::ResizeFocused { dx, dy } => {
-            if let Some(id) = state.focused {
-                let applied = apply_keyboard_resize(state, id, dx, dy);
-                if applied {
-                    layout_dirty = true;
-                    configure_dirty = true;
-                }
+            let ws = state.active_workspace;
+            let handled = dispatch_layout_event(
+                state,
+                &mut layout,
+                ws,
+                &LayoutEvent::ResizeFocused { dx, dy },
+                &mut effects,
+                &mut layout_dirty,
+            );
+            if !handled
+                && let Some(id) = state.focused
+                && apply_keyboard_resize(state, id, dx, dy)
+            {
+                layout_dirty = true;
+                configure_dirty = true;
             }
         }
         Action::ResizeMaster { delta } => {
@@ -1153,9 +1856,28 @@ pub fn reduce_with_layout(
         }
         Action::BeginMove { window, pointer } => {
             if let Some(win) = state.windows.get(&window) {
+                let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
                 let was_floating = win.floating || state.is_floating_layout();
                 state.focused = Some(window);
+                let handled = if !was_floating {
+                    dispatch_layout_event(
+                        state,
+                        &mut layout,
+                        ws,
+                        &LayoutEvent::DragBegin {
+                            kind: DragKind::Move,
+                            window,
+                            pointer,
+                            edges: None,
+                        },
+                        &mut effects,
+                        &mut layout_dirty,
+                    )
+                } else {
+                    false
+                };
+                state.drag_plugin_handled = handled;
                 state.active_grab = Some(ActiveGrab::Move {
                     window,
                     start_pointer: pointer,
@@ -1164,167 +1886,320 @@ pub fn reduce_with_layout(
                     hovered_target: None,
                     was_floating,
                 });
-                apply_active_move_pose(state);
+                if handled {
+                    layout_dirty = true;
+                } else {
+                    apply_active_move_pose(state);
+                }
             }
         }
-        Action::BeginResize { window, pointer } => {
+        Action::BeginResize {
+            window,
+            pointer,
+            edges,
+        } => {
             if let Some(win) = state.windows.get(&window) {
+                let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
+                let win_floating = win.floating;
                 let floating_layout = state.is_floating_layout();
-                let floating_mode =
-                    win.floating || floating_layout || state.tiled_window_count() <= 1;
-                let stack_divider = if floating_mode {
-                    None
+                let resolved_edges = edges
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| ResizeEdges::from_pointer(start_rect, pointer));
+                let handled = if !win_floating && !floating_layout {
+                    dispatch_layout_event(
+                        state,
+                        &mut layout,
+                        ws,
+                        &LayoutEvent::DragBegin {
+                            kind: DragKind::Resize,
+                            window,
+                            pointer,
+                            edges: Some(resolved_edges),
+                        },
+                        &mut effects,
+                        &mut layout_dirty,
+                    )
                 } else {
-                    compute_stack_divider_grab(state, window, start_rect, pointer.1)
+                    false
                 };
                 state.focused = Some(window);
-                if floating_mode && let Some(win_mut) = state.windows.get_mut(&window) {
-                    if !floating_layout {
-                        win_mut.floating = true;
+                state.drag_plugin_handled = handled;
+                if handled {
+                    state.active_grab = Some(ActiveGrab::Resize {
+                        window,
+                        start_pointer: pointer,
+                        current_pointer: pointer,
+                        start_rect,
+                        start_master_ratio: state.master_ratio,
+                        stack_divider: None,
+                        edges: resolved_edges,
+                        floating_mode: false,
+                    });
+                    layout_dirty = true;
+                } else {
+                    let floating_mode =
+                        win_floating || floating_layout || state.tiled_window_count() <= 1;
+                    let stack_divider =
+                        if floating_mode || !(resolved_edges.top || resolved_edges.bottom) {
+                            None
+                        } else {
+                            let probe_y = if resolved_edges.top && !resolved_edges.bottom {
+                                start_rect.y
+                            } else if resolved_edges.bottom && !resolved_edges.top {
+                                start_rect.y + start_rect.height
+                            } else {
+                                pointer.1
+                            };
+                            compute_stack_divider_grab(state, window, start_rect, probe_y)
+                        };
+                    if floating_mode && let Some(win_mut) = state.windows.get_mut(&window) {
+                        if !floating_layout {
+                            win_mut.floating = true;
+                        }
+                        win_mut.floating_rect = Some(start_rect);
                     }
-                    win_mut.floating_rect = Some(start_rect);
+                    state.active_grab = Some(ActiveGrab::Resize {
+                        window,
+                        start_pointer: pointer,
+                        current_pointer: pointer,
+                        start_rect,
+                        start_master_ratio: state.master_ratio,
+                        stack_divider,
+                        edges: resolved_edges,
+                        floating_mode,
+                    });
                 }
-                state.active_grab = Some(ActiveGrab::Resize {
-                    window,
-                    start_pointer: pointer,
-                    start_rect,
-                    start_master_ratio: state.master_ratio,
-                    stack_divider,
-                    floating_mode,
-                });
             }
         }
         Action::UpdateGrab { pointer } => {
-            match state.active_grab.clone() {
-                Some(ActiveGrab::Move {
-                    window,
-                    start_pointer,
-                    start_rect,
-                    was_floating,
-                    ..
-                }) => {
-                    let hovered_target = if was_floating {
-                        None
-                    } else {
-                        state.tiled_slot_at(pointer.0, pointer.1, window)
-                    };
-                    state.active_grab = Some(ActiveGrab::Move {
+            if state.drag_plugin_handled {
+                let drag_info = match &mut state.active_grab {
+                    Some(ActiveGrab::Move {
+                        window,
+                        current_pointer,
+                        ..
+                    }) => {
+                        *current_pointer = pointer;
+                        Some((DragKind::Move, *window))
+                    }
+                    Some(ActiveGrab::Resize {
+                        window,
+                        current_pointer,
+                        ..
+                    }) => {
+                        *current_pointer = pointer;
+                        Some((DragKind::Resize, *window))
+                    }
+                    None => None,
+                };
+                if let Some((kind, window)) = drag_info {
+                    let ws = state.active_workspace;
+                    let _ = dispatch_layout_event(
+                        state,
+                        &mut layout,
+                        ws,
+                        &LayoutEvent::DragUpdate {
+                            kind,
+                            window,
+                            pointer,
+                        },
+                        &mut effects,
+                        &mut layout_dirty,
+                    );
+                }
+            } else {
+                match state.active_grab.clone() {
+                    Some(ActiveGrab::Move {
                         window,
                         start_pointer,
                         start_rect,
-                        current_pointer: pointer,
-                        hovered_target,
                         was_floating,
-                    });
-                    apply_active_move_pose(state);
-                }
-                Some(ActiveGrab::Resize {
-                    window,
-                    start_pointer,
-                    start_rect,
-                    start_master_ratio,
-                    stack_divider,
-                    floating_mode,
-                }) => {
-                    let dx = pointer.0 - start_pointer.0;
-                    let dy = pointer.1 - start_pointer.1;
-                    if floating_mode {
-                        let new_rect = Rect::new(
-                            start_rect.x,
-                            start_rect.y,
-                            (start_rect.width + dx).max(MIN_WINDOW_WIDTH),
-                            (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
-                        );
-                        let keep_tiled_membership = state.is_floating_layout();
-                        if let Some(win) = state.windows.get_mut(&window) {
-                            if !keep_tiled_membership {
-                                win.floating = true;
-                            }
-                            win.floating_rect = Some(new_rect);
-                            win.desired_pose.rect = new_rect;
-                            win.desired_pose.decorations = DecorationStyle::FloatingTitlebar;
-                        }
-                        configure_dirty = true;
-                    } else {
-                        // Tiled horizontal resize: exact 1:1 tracking against available split width.
-                        let usable_w = (state.output_size.width - state.outer_gap * 2).max(1);
-                        let avail_w = (usable_w - state.inner_gap).max(2) as f32;
-                        state.master_ratio = (start_master_ratio + dx / avail_w)
-                            .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
-
-                        // Tiled vertical resize: transfer weight conservatively between the two
-                        // stack windows sharing the moved horizontal divider so `total_weight`
-                        // stays constant and the divider tracks `dy` 1:1 in both directions.
-                        if let Some(div) = stack_divider {
-                            let usable_h =
-                                (state.output_size.height - state.top_inset - state.outer_gap * 2)
-                                    .max(1);
-                            let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
-                            let inner_total = state
-                                .inner_gap
-                                .saturating_mul(stack_count_i32.saturating_sub(1));
-                            let avail_h = (usable_h - inner_total).max(stack_count_i32) as f32;
-
-                            let pair_sum = div.start_upper_weight + div.start_lower_weight;
-                            let min_weight = ((MIN_WINDOW_HEIGHT / avail_h)
-                                * div.total_stack_weight)
-                                .clamp(0.05, pair_sum * 0.45);
-                            let delta_weight = (dy / avail_h) * div.total_stack_weight;
-                            let new_upper = (div.start_upper_weight + delta_weight)
-                                .clamp(min_weight, pair_sum - min_weight);
-                            let new_lower = pair_sum - new_upper;
-
-                            if let Some(upper_win) = state.windows.get_mut(&div.upper) {
-                                upper_win.weight = new_upper;
-                            }
-                            if let Some(lower_win) = state.windows.get_mut(&div.lower) {
-                                lower_win.weight = new_lower;
-                            }
-                        }
-                        layout_dirty = true;
+                        ..
+                    }) => {
+                        let hovered_target = if was_floating {
+                            None
+                        } else {
+                            state.tiled_slot_at(pointer.0, pointer.1, window)
+                        };
+                        state.active_grab = Some(ActiveGrab::Move {
+                            window,
+                            start_pointer,
+                            start_rect,
+                            current_pointer: pointer,
+                            hovered_target,
+                            was_floating,
+                        });
+                        apply_active_move_pose(state);
                     }
+                    Some(ActiveGrab::Resize {
+                        window,
+                        start_pointer,
+                        start_rect,
+                        start_master_ratio,
+                        stack_divider,
+                        edges,
+                        floating_mode,
+                        ..
+                    }) => {
+                        if let Some(ActiveGrab::Resize {
+                            current_pointer, ..
+                        }) = &mut state.active_grab
+                        {
+                            *current_pointer = pointer;
+                        }
+                        let dx = pointer.0 - start_pointer.0;
+                        let dy = pointer.1 - start_pointer.1;
+                        if floating_mode {
+                            let (new_x, new_w) = if edges.left && !edges.right {
+                                let w = (start_rect.width - dx).max(MIN_WINDOW_WIDTH);
+                                (start_rect.x + start_rect.width - w, w)
+                            } else if edges.right && !edges.left {
+                                (start_rect.x, (start_rect.width + dx).max(MIN_WINDOW_WIDTH))
+                            } else {
+                                (start_rect.x, start_rect.width)
+                            };
+                            let (new_y, new_h) = if edges.top && !edges.bottom {
+                                let h = (start_rect.height - dy).max(MIN_WINDOW_HEIGHT);
+                                (start_rect.y + start_rect.height - h, h)
+                            } else if edges.bottom && !edges.top {
+                                (
+                                    start_rect.y,
+                                    (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
+                                )
+                            } else {
+                                (start_rect.y, start_rect.height)
+                            };
+                            let new_rect = Rect::new(new_x, new_y, new_w, new_h);
+                            let keep_tiled_membership = state.is_floating_layout();
+                            if let Some(win) = state.windows.get_mut(&window) {
+                                if !keep_tiled_membership {
+                                    win.floating = true;
+                                }
+                                win.floating_rect = Some(new_rect);
+                                win.desired_pose.rect = new_rect;
+                                win.desired_pose.decorations = DecorationStyle::FloatingTitlebar;
+                            }
+                            configure_dirty = true;
+                        } else {
+                            // Tiled horizontal resize: exact 1:1 tracking when pulling left/right edges.
+                            if edges.left || edges.right {
+                                let usable_w =
+                                    (state.output_size.width - state.outer_gap * 2).max(1);
+                                let avail_w = (usable_w - state.inner_gap).max(2) as f32;
+                                state.master_ratio = (start_master_ratio + dx / avail_w)
+                                    .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                            }
+
+                            // Tiled vertical resize: transfer weight conservatively between the two
+                            // stack windows sharing the moved horizontal divider so `total_weight`
+                            // stays constant and the divider tracks `dy` 1:1 in both directions.
+                            if let Some(div) = stack_divider {
+                                let usable_h = (state.output_size.height
+                                    - state.top_inset
+                                    - state.outer_gap * 2)
+                                    .max(1);
+                                let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
+                                let inner_total = state
+                                    .inner_gap
+                                    .saturating_mul(stack_count_i32.saturating_sub(1));
+                                let avail_h = (usable_h - inner_total).max(stack_count_i32) as f32;
+
+                                let pair_sum = div.start_upper_weight + div.start_lower_weight;
+                                let min_weight = ((MIN_WINDOW_HEIGHT / avail_h)
+                                    * div.total_stack_weight)
+                                    .clamp(0.05, pair_sum * 0.45);
+                                let delta_weight = (dy / avail_h) * div.total_stack_weight;
+                                let new_upper = (div.start_upper_weight + delta_weight)
+                                    .clamp(min_weight, pair_sum - min_weight);
+                                let new_lower = pair_sum - new_upper;
+
+                                if let Some(upper_win) = state.windows.get_mut(&div.upper) {
+                                    upper_win.weight = new_upper;
+                                }
+                                if let Some(lower_win) = state.windows.get_mut(&div.lower) {
+                                    lower_win.weight = new_lower;
+                                }
+                            }
+                            layout_dirty = true;
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
             }
         }
         Action::EndGrab => {
             if let Some(grab) = state.active_grab.take() {
-                match grab {
-                    ActiveGrab::Move {
-                        window,
-                        start_pointer,
-                        start_rect,
-                        current_pointer,
-                        hovered_target,
-                        was_floating,
-                    } => {
-                        let dx = current_pointer.0 - start_pointer.0;
-                        let dy = current_pointer.1 - start_pointer.1;
-                        let moved_rect = Rect::new(
-                            start_rect.x + dx,
-                            start_rect.y + dy,
-                            start_rect.width,
-                            start_rect.height,
-                        );
+                if state.drag_plugin_handled {
+                    state.drag_plugin_handled = false;
+                    state.snap_tiled_springs = false;
+                    state.drop_preview = None;
+                    let (kind, window, pointer) = match grab {
+                        ActiveGrab::Move {
+                            window,
+                            current_pointer,
+                            ..
+                        } => (DragKind::Move, window, current_pointer),
+                        ActiveGrab::Resize {
+                            window,
+                            current_pointer,
+                            ..
+                        } => (DragKind::Resize, window, current_pointer),
+                    };
+                    let ws = state.active_workspace;
+                    let _ = dispatch_layout_event(
+                        state,
+                        &mut layout,
+                        ws,
+                        &LayoutEvent::DragEnd {
+                            kind,
+                            window,
+                            pointer,
+                            cancelled: false,
+                        },
+                        &mut effects,
+                        &mut layout_dirty,
+                    );
+                    state.drop_preview = None;
+                    state.snap_tiled_springs = false;
+                    layout_dirty = true;
+                } else {
+                    match grab {
+                        ActiveGrab::Move {
+                            window,
+                            start_pointer,
+                            start_rect,
+                            current_pointer,
+                            hovered_target,
+                            was_floating,
+                        } => {
+                            let dx = current_pointer.0 - start_pointer.0;
+                            let dy = current_pointer.1 - start_pointer.1;
+                            let moved_rect = Rect::new(
+                                start_rect.x + dx,
+                                start_rect.y + dy,
+                                start_rect.width,
+                                start_rect.height,
+                            );
 
-                        if was_floating {
-                            if let Some(win) = state.windows.get_mut(&window) {
+                            if was_floating {
+                                if let Some(win) = state.windows.get_mut(&window) {
+                                    win.floating_rect = Some(moved_rect);
+                                }
+                            } else if let Some(target) = hovered_target {
+                                swap_window_order(&mut state.order, window, target);
+                            } else if state.tiled_window_count() <= 1
+                                && dx.hypot(dy) >= DETACH_DRAG_THRESHOLD_PX
+                                && let Some(win) = state.windows.get_mut(&window)
+                            {
+                                win.floating = true;
                                 win.floating_rect = Some(moved_rect);
                             }
-                        } else if let Some(target) = hovered_target {
-                            swap_window_order(&mut state.order, window, target);
-                        } else if state.tiled_window_count() <= 1
-                            && dx.hypot(dy) >= DETACH_DRAG_THRESHOLD_PX
-                            && let Some(win) = state.windows.get_mut(&window)
-                        {
-                            win.floating = true;
-                            win.floating_rect = Some(moved_rect);
+                            layout_dirty = true;
                         }
-                        layout_dirty = true;
-                    }
-                    ActiveGrab::Resize { .. } => {
-                        layout_dirty = true;
+                        ActiveGrab::Resize { .. } => {
+                            layout_dirty = true;
+                        }
                     }
                 }
             }
@@ -1334,6 +2209,12 @@ pub fn reduce_with_layout(
         }
         Action::ToggleLauncher => {
             effects.push(Effect::ToggleLauncher);
+        }
+        Action::OpenWallpaperPicker => {
+            effects.push(Effect::OpenWallpaperPicker);
+        }
+        Action::NextWallpaper => {
+            effects.push(Effect::NextWallpaper);
         }
         Action::OpenCaptureOverlay { mode } => {
             effects.push(Effect::OpenCaptureOverlay { mode });
@@ -1352,18 +2233,218 @@ pub fn reduce_with_layout(
                 layout_dirty = true;
             }
         }
+        Action::ToggleOverview => {
+            if state.overview.active {
+                close_overview_internal(
+                    state,
+                    true,
+                    &mut layout,
+                    &mut effects,
+                    &mut layout_dirty,
+                    &mut force_focus_event,
+                );
+            } else {
+                open_overview_internal(state, &mut layout, &mut layout_dirty);
+            }
+        }
+        Action::OpenOverview => {
+            if !state.overview.active {
+                open_overview_internal(state, &mut layout, &mut layout_dirty);
+            }
+        }
+        Action::CloseOverview { confirm } => {
+            if state.overview.active {
+                close_overview_internal(
+                    state,
+                    confirm,
+                    &mut layout,
+                    &mut effects,
+                    &mut layout_dirty,
+                    &mut force_focus_event,
+                );
+            }
+        }
+        Action::OverviewSelectDelta(delta) => {
+            if state.overview.active && !state.overview.items.is_empty() {
+                let len = state.overview.items.len() as i64;
+                let cur = state
+                    .overview
+                    .selected
+                    .and_then(|id| state.overview.items.iter().position(|w| *w == id))
+                    .map_or(0, |idx| idx as i64);
+                let next = (cur + i64::from(delta)).rem_euclid(len) as usize;
+                state.overview.selected = Some(state.overview.items[next]);
+                state.overview.manual_pan = false;
+                layout_dirty = true;
+            }
+        }
+        Action::OverviewSelectIndex(idx) => {
+            if state.overview.active
+                && let Some(&id) = state.overview.items.get(idx)
+            {
+                state.overview.selected = Some(id);
+                state.overview.manual_pan = false;
+                layout_dirty = true;
+            }
+        }
+        Action::OverviewSelectWindow(id) => {
+            if state.overview.active && state.overview.items.contains(&id) {
+                state.overview.selected = Some(id);
+                state.overview.manual_pan = false;
+                layout_dirty = true;
+            }
+        }
+        Action::OverviewHoverWindow(hovered) => {
+            if state.overview.active {
+                let next = hovered.filter(|id| state.overview.items.contains(id));
+                if state.overview.hovered != next {
+                    state.overview.hovered = next;
+                    layout_dirty = true;
+                }
+            }
+        }
+        Action::OverviewPanCamera(dx) => {
+            if state.overview.active && dx.is_finite() {
+                state.overview.camera_x += dx;
+                state.overview.manual_pan = true;
+                layout_dirty = true;
+            }
+        }
+        Action::OverviewSwitchWorkspaceDelta(delta) => {
+            if state.overview.active {
+                let target_ws =
+                    u32::try_from((i64::from(state.overview.workspace) + i64::from(delta)).max(1))
+                        .unwrap_or(1);
+                switch_workspace_internal(
+                    state,
+                    target_ws,
+                    false,
+                    &mut layout,
+                    &mut effects,
+                    &mut layout_dirty,
+                );
+            }
+        }
+        Action::OverviewFilterAppend(text) => {
+            if state.overview.active {
+                let mut count = state.overview.filter_query.chars().count();
+                let mut appended = false;
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    if state.overview.filter_query.is_empty() && ch.is_whitespace() {
+                        continue;
+                    }
+                    if count >= MAX_OVERVIEW_FILTER_CHARS {
+                        break;
+                    }
+                    state.overview.filter_query.push(ch);
+                    count += 1;
+                    appended = true;
+                }
+                if appended {
+                    state.overview.manual_pan = false;
+                    apply_overview_filter(state);
+                    layout_dirty = true;
+                }
+            }
+        }
+        Action::OverviewFilterPop => {
+            if state.overview.active && state.overview.filter_query.pop().is_some() {
+                state.overview.manual_pan = false;
+                apply_overview_filter(state);
+                layout_dirty = true;
+            }
+        }
+        Action::OverviewFilterPopWord => {
+            if state.overview.active && !state.overview.filter_query.is_empty() {
+                let prev_len = state.overview.filter_query.len();
+                while state
+                    .overview
+                    .filter_query
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace)
+                {
+                    state.overview.filter_query.pop();
+                }
+                while state
+                    .overview
+                    .filter_query
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace())
+                {
+                    state.overview.filter_query.pop();
+                }
+                if state.overview.filter_query.len() != prev_len {
+                    state.overview.manual_pan = false;
+                    apply_overview_filter(state);
+                    layout_dirty = true;
+                }
+            }
+        }
+        Action::OverviewFilterClear => {
+            if state.overview.active && !state.overview.filter_query.is_empty() {
+                state.overview.filter_query.clear();
+                state.overview.manual_pan = false;
+                apply_overview_filter(state);
+                layout_dirty = true;
+            }
+        }
+        Action::OverviewSetFilter(query) => {
+            if state.overview.active {
+                let sanitized: String = query
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .skip_while(|c| c.is_whitespace())
+                    .take(MAX_OVERVIEW_FILTER_CHARS)
+                    .collect();
+                if state.overview.filter_query != sanitized {
+                    state.overview.filter_query = sanitized;
+                    state.overview.manual_pan = false;
+                    apply_overview_filter(state);
+                    layout_dirty = true;
+                }
+            }
+        }
     }
 
-    let focus_changed = state.focused != prev_focus;
-    if focus_changed {
+    if (state.focused != prev_focus || force_focus_event) && !state.overview.active {
+        let ws = state.active_workspace;
+        let _ = dispatch_layout_event(
+            state,
+            &mut layout,
+            ws,
+            &LayoutEvent::WindowFocused {
+                id: state.focused,
+                prev_id: prev_focus,
+            },
+            &mut effects,
+            &mut layout_dirty,
+        );
         // Focus-driven layouts (e.g. `kylver.scroll`) shift window poses when focus changes.
         layout_dirty = true;
     }
 
+    // Track last focused tiled/floating window per workspace AFTER `WindowFocused` dispatch so
+    // any focus override returned by the layout plugin is recorded accurately.
+    if let Some(fid) = state.focused
+        && let Some(win) = state.windows.get(&fid)
+    {
+        if win.floating {
+            state.last_floating_focus.insert(win.workspace, fid);
+        } else {
+            state.last_tiled_focus.insert(win.workspace, fid);
+        }
+    }
+
+    let focus_changed = state.focused != prev_focus;
+
     if layout_dirty {
-        apply_layout(state, layout);
-        // If a move grab is still active while a relayout occurred, keep the grabbed window 1:1.
-        apply_active_move_pose(state);
+        apply_layout(state, &mut layout);
+        // If a non-plugin move grab is still active while a relayout occurred, keep it 1:1.
+        if !state.drag_plugin_handled {
+            apply_active_move_pose(state);
+        }
         configure_dirty = true;
     }
 
@@ -1372,7 +2453,9 @@ pub fn reduce_with_layout(
         configure_dirty = true;
     }
 
-    if configure_dirty {
+    // CRITICAL INVARIANT: While overview is active, never emit `ConfigureWindow` size changes
+    // so windows scale smoothly via GPU transforms with zero client reflows.
+    if configure_dirty && !state.overview.active {
         let is_floating_layout = state.is_floating_layout();
         for &id in &state.order {
             if let Some(win) = state.windows.get_mut(&id)
@@ -1409,6 +2492,396 @@ pub fn reduce_with_layout(
     effects
 }
 
+fn focus_cycle(state: &mut CompositorState, forward: bool) {
+    let visible = state.active_workspace_window_order();
+    if visible.is_empty() {
+        return;
+    }
+    let len = visible.len();
+    let idx = state
+        .focused
+        .and_then(|cur| visible.iter().position(|id| *id == cur))
+        .map_or(0, |cur_idx| {
+            if forward {
+                (cur_idx + 1) % len
+            } else {
+                (cur_idx + len - 1) % len
+            }
+        });
+    state.focused = Some(visible[idx]);
+}
+
+fn dispatch_layout_event(
+    state: &mut CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    workspace: u32,
+    event: &LayoutEvent,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) -> bool {
+    let maybe_fx = if let Some(engine) = layout.as_deref_mut() {
+        let input = state.layout_input_for_workspace(workspace);
+        engine.on_event(workspace, event, &input).ok()
+    } else {
+        None
+    };
+    let Some(fx) = maybe_fx else {
+        return false;
+    };
+    let is_drag_event = matches!(
+        event,
+        LayoutEvent::DragBegin { .. }
+            | LayoutEvent::DragUpdate { .. }
+            | LayoutEvent::DragEnd { .. }
+    );
+    let handled = fx.handled;
+    apply_layout_effects(state, layout, fx, is_drag_event, effects, layout_dirty);
+    handled
+}
+
+fn apply_layout_effects(
+    state: &mut CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    fx: LayoutEffects,
+    is_drag_event: bool,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    if fx.handled || fx.snap_springs {
+        state.snap_tiled_springs = fx.snap_springs;
+    }
+    if fx.drop_preview.is_some() || (is_drag_event && fx.handled) {
+        state.drop_preview = fx.drop_preview;
+    }
+    if fx.handled {
+        *layout_dirty = true;
+    }
+    for close_id in fx.close {
+        if state.windows.contains_key(&close_id) {
+            effects.push(Effect::CloseWindow { id: close_id });
+        }
+    }
+    if let Some(float_id) = fx.toggle_floating
+        && let Some((ws, floating)) = toggle_window_floating(state, float_id)
+    {
+        if let Some(engine) = layout.as_deref_mut() {
+            let input = state.layout_input_for_workspace(ws);
+            let _ = engine.on_event(
+                ws,
+                &LayoutEvent::WindowFloatingChanged {
+                    id: float_id,
+                    floating,
+                },
+                &input,
+            );
+        }
+        *layout_dirty = true;
+    }
+    if let Some((fs_id, fullscreen)) = fx.set_fullscreen
+        && let Some(win) = state.windows.get_mut(&fs_id)
+        && win.fullscreen != fullscreen
+    {
+        win.fullscreen = fullscreen;
+        if fullscreen {
+            state.focused = Some(fs_id);
+        }
+        *layout_dirty = true;
+    }
+    if let Some((win_ids, target)) = fx.move_to_workspace {
+        let target_ws = target.resolve(state.active_workspace);
+        move_windows_to_workspace_internal(
+            state,
+            &win_ids,
+            target_ws,
+            layout,
+            effects,
+            layout_dirty,
+        );
+    }
+    if let Some(target) = fx.switch_workspace {
+        let target_ws = target.resolve(state.active_workspace);
+        switch_workspace_internal(state, target_ws, false, layout, effects, layout_dirty);
+    }
+    if let Some(focus_id) = fx.focus
+        && state
+            .windows
+            .get(&focus_id)
+            .is_some_and(|w| w.workspace == state.active_workspace)
+    {
+        state.focused = Some(focus_id);
+    }
+}
+
+fn switch_workspace_internal(
+    state: &mut CompositorState,
+    target_ws: u32,
+    allow_cycle_if_same: bool,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    _effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let target_ws = target_ws.max(1);
+    if state.active_workspace != target_ws {
+        let old_ws = state.active_workspace;
+        if let Some(engine) = layout.as_deref_mut() {
+            let old_input = state.layout_input_for_workspace(old_ws);
+            let _ = engine.on_event(old_ws, &LayoutEvent::WorkspaceDeactivated, &old_input);
+        }
+        state.prev_workspace = old_ws;
+        state.active_grab = None;
+        state.drag_plugin_handled = false;
+        state.snap_tiled_springs = false;
+        state.drop_preview = None;
+        state.active_workspace = target_ws;
+        state.focused = state
+            .last_tiled_focus
+            .get(&target_ws)
+            .copied()
+            .filter(|id| {
+                state
+                    .windows
+                    .get(id)
+                    .is_some_and(|w| w.workspace == target_ws)
+            })
+            .or_else(|| {
+                state
+                    .last_floating_focus
+                    .get(&target_ws)
+                    .copied()
+                    .filter(|id| {
+                        state
+                            .windows
+                            .get(id)
+                            .is_some_and(|w| w.workspace == target_ws)
+                    })
+            })
+            .or_else(|| state.active_workspace_window_order().last().copied());
+        if let Some(engine) = layout.as_deref_mut() {
+            let new_input = state.layout_input_for_workspace(target_ws);
+            let _ = engine.on_event(target_ws, &LayoutEvent::WorkspaceActivated, &new_input);
+        }
+        if state.overview.active {
+            state.overview.workspace = target_ws;
+            state.overview.filter_query.clear();
+            refresh_overview_items(state, layout);
+            state.overview.selected = state
+                .focused
+                .filter(|id| state.overview.items.contains(id))
+                .or_else(|| state.overview.items.first().copied());
+            state.overview.hovered = None;
+            state.overview.manual_pan = false;
+            state.overview.camera_x = 0.0;
+        }
+        *layout_dirty = true;
+    } else if allow_cycle_if_same && !state.overview.active && state.available_layouts.len() > 1 {
+        // Pressing Mod+<number> for the already-active workspace cycles its layout!
+        cycle_active_workspace_layout(state);
+        *layout_dirty = true;
+    }
+}
+
+fn move_windows_to_workspace_internal(
+    state: &mut CompositorState,
+    win_ids: &[WindowId],
+    target_ws: u32,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    _effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let target_ws = target_ws.max(1);
+    let mut moved_any = false;
+    let mut moved_from_active = false;
+    let mut suggested_focus: Option<WindowId> = None;
+
+    for &id in win_ids {
+        let Some((old_ws, app_id, title, is_floating)) = state.windows.get(&id).and_then(|win| {
+            if win.workspace == target_ws {
+                None
+            } else {
+                Some((
+                    win.workspace,
+                    win.app_id.clone(),
+                    win.title.clone(),
+                    win.floating,
+                ))
+            }
+        }) else {
+            continue;
+        };
+
+        if let Some(win) = state.windows.get_mut(&id) {
+            win.workspace = target_ws;
+        }
+        if state.grabbed_window() == Some(id) {
+            state.active_grab = None;
+            state.drag_plugin_handled = false;
+            state.snap_tiled_springs = false;
+            state.drop_preview = None;
+        }
+        if old_ws == state.active_workspace {
+            moved_from_active = true;
+        }
+        moved_any = true;
+
+        if !is_floating && let Some(engine) = layout.as_deref_mut() {
+            let old_input = state.layout_input_for_workspace(old_ws);
+            if let Ok(fx) = engine.on_event(old_ws, &LayoutEvent::WindowRemoved { id }, &old_input)
+                && old_ws == state.active_workspace
+                && let Some(focus_id) = fx.focus
+            {
+                suggested_focus = Some(focus_id);
+            }
+            let new_input = state.layout_input_for_workspace(target_ws);
+            let _ = engine.on_event(
+                target_ws,
+                &LayoutEvent::WindowAdded { id, app_id, title },
+                &new_input,
+            );
+        }
+    }
+
+    if moved_any {
+        if moved_from_active {
+            let active_still_valid = state.focused.is_some_and(|fid| {
+                state
+                    .windows
+                    .get(&fid)
+                    .is_some_and(|w| w.workspace == state.active_workspace)
+            });
+            if !active_still_valid {
+                state.focused = suggested_focus
+                    .filter(|fid| {
+                        state
+                            .windows
+                            .get(fid)
+                            .is_some_and(|w| w.workspace == state.active_workspace)
+                    })
+                    .or_else(|| state.active_workspace_window_order().last().copied());
+            }
+        }
+        if state.overview.active {
+            refresh_overview_items(state, layout);
+        }
+        *layout_dirty = true;
+    }
+}
+
+fn open_overview_internal(
+    state: &mut CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    layout_dirty: &mut bool,
+) {
+    let ws = state.active_workspace;
+    state.active_grab = None;
+    state.drag_plugin_handled = false;
+    state.snap_tiled_springs = false;
+    state.drop_preview = None;
+    state.overview.active = true;
+    state.overview.workspace = ws;
+    state.overview.origin_workspace = ws;
+    state.overview.origin_window = state.focused;
+    state.overview.hovered = None;
+    state.overview.manual_pan = false;
+    state.overview.camera_x = 0.0;
+    state.overview.filter_query.clear();
+    refresh_overview_items(state, layout);
+    state.overview.selected = state
+        .focused
+        .filter(|id| state.overview.items.contains(id))
+        .or_else(|| state.overview.items.first().copied());
+    *layout_dirty = true;
+}
+
+fn close_overview_internal(
+    state: &mut CompositorState,
+    confirm: bool,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+    force_focus_event: &mut bool,
+) {
+    let target_ws = if confirm {
+        state.overview.workspace
+    } else {
+        state.overview.origin_workspace
+    };
+    let target_win = if confirm {
+        state.overview.selected
+    } else {
+        state.overview.origin_window
+    };
+
+    state.overview.active = false;
+    state.overview.hovered = None;
+    state.overview.manual_pan = false;
+    state.overview.filter_query.clear();
+    state.overview.cards.clear();
+
+    if state.active_workspace != target_ws {
+        switch_workspace_internal(state, target_ws, false, layout, effects, layout_dirty);
+    }
+
+    if let Some(win_id) = target_win
+        && state
+            .windows
+            .get(&win_id)
+            .is_some_and(|w| w.workspace == state.active_workspace)
+    {
+        state.focused = Some(win_id);
+        if confirm {
+            *force_focus_event = true;
+        }
+    }
+
+    *layout_dirty = true;
+}
+
+fn refresh_overview_items(state: &mut CompositorState, layout: &mut Option<&mut dyn LayoutEngine>) {
+    let ws = state.overview.workspace;
+    let fallback = state.workspace_window_order(ws);
+    let mut all_items = Vec::with_capacity(fallback.len());
+
+    if let Some(engine) = layout.as_deref_mut() {
+        let input = state.layout_input_for_workspace(ws);
+        if let Some(plugin_order) = engine.overview_order(ws, &input) {
+            for id in plugin_order {
+                if state.windows.get(&id).is_some_and(|w| w.workspace == ws)
+                    && !all_items.contains(&id)
+                {
+                    all_items.push(id);
+                }
+            }
+        }
+    }
+
+    for id in fallback {
+        if !all_items.contains(&id) {
+            all_items.push(id);
+        }
+    }
+
+    state.overview.all_items = all_items;
+    apply_overview_filter(state);
+}
+
+fn apply_overview_filter(state: &mut CompositorState) {
+    let res = filter_overview_items(
+        &state.overview.all_items,
+        &state.overview.filter_query,
+        state.overview.selected,
+        state.overview.hovered,
+        |id| {
+            state
+                .windows
+                .get(&id)
+                .map(|w| (w.title.as_str(), w.app_id.as_str()))
+        },
+    );
+    state.overview.items = res.items;
+    state.overview.selected = res.selected;
+    state.overview.hovered = res.hovered;
+}
+
 fn cycle_active_workspace_layout(state: &mut CompositorState) {
     if state.available_layouts.len() <= 1 {
         return;
@@ -1425,9 +2898,177 @@ fn cycle_active_workspace_layout(state: &mut CompositorState) {
         .insert(state.active_workspace, next_id);
 }
 
-fn apply_layout(state: &mut CompositorState, engine: Option<&mut dyn LayoutEngine>) {
+fn sanitize_plugin_overview(
+    overview: &OverviewState,
+    sizes: &BTreeMap<WindowId, (f32, f32)>,
+    raw: OverviewLayout,
+) -> Option<OverviewLayout> {
+    let mut poses = BTreeMap::new();
+    for &id in &overview.items {
+        let mut pose = raw.poses.get(&id)?.clone();
+        let (orig_w, orig_h) = sizes.get(&id).copied()?;
+        if !pose.rect.x.is_finite() || !pose.rect.y.is_finite() || !pose.scale.is_finite() {
+            return None;
+        }
+        pose.rect.width = orig_w.max(1.0);
+        pose.rect.height = orig_h.max(1.0);
+        pose.scale = pose.scale.clamp(0.15, 1.0);
+        pose.opacity = if pose.opacity.is_finite() {
+            pose.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        pose.anchor.x = if pose.anchor.x.is_finite() {
+            pose.anchor.x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        pose.anchor.y = if pose.anchor.y.is_finite() {
+            pose.anchor.y.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        pose.rotation = if pose.rotation.is_finite() {
+            pose.rotation
+        } else {
+            0.0
+        };
+        pose.hover_focusable = false;
+        pose.tab_strip = None;
+        pose.hidden = false;
+        poses.insert(id, pose);
+    }
+
+    let cards = derive_overview_cards(overview, &poses);
+    let camera_x = if raw.camera_x.is_finite() {
+        raw.camera_x
+    } else {
+        overview.camera_x
+    };
+    Some(OverviewLayout {
+        poses,
+        cards,
+        camera_x,
+    })
+}
+
+fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn LayoutEngine>) {
+    if state.overview.active {
+        let mut sizes = BTreeMap::new();
+        let fallback_w = (state.output_size.width.max(1) as f32 * 0.5).max(1.0);
+        let fallback_h = (state.output_size.height - state.top_inset.max(0)).max(1) as f32;
+        for &id in &state.overview.all_items {
+            if let Some(win) = state.windows.get(&id) {
+                let w = if win.desired_pose.rect.width >= 1.0 {
+                    win.desired_pose.rect.width
+                } else if win.configured_size.width > 0 {
+                    win.configured_size.width as f32
+                } else {
+                    fallback_w
+                };
+                let h = if win.desired_pose.rect.height >= 1.0 {
+                    win.desired_pose.rect.height
+                } else if win.configured_size.height > 0 {
+                    win.configured_size.height as f32
+                } else {
+                    fallback_h
+                };
+                sizes.insert(id, (w, h));
+            }
+        }
+
+        let top_hud_inset = if state.overview.filter_query.is_empty() {
+            0.0
+        } else {
+            OVERVIEW_FILTER_HUD_INSET
+        };
+        let ws = state.overview.workspace;
+        let plugin_ov = if let Some(engine) = layout.as_deref_mut() {
+            let ov_items: Vec<OverviewWindow> = state
+                .overview
+                .items
+                .iter()
+                .filter_map(|&id| {
+                    let win = state.windows.get(&id)?;
+                    let &(width, height) = sizes.get(&id)?;
+                    Some(OverviewWindow {
+                        id,
+                        width,
+                        height,
+                        selected: state.overview.selected == Some(id),
+                        hovered: state.overview.hovered == Some(id),
+                        floating: win.floating,
+                        app_id: win.app_id.clone(),
+                        title: win.title.clone(),
+                    })
+                })
+                .collect();
+            let ov_input = OverviewLayoutInput {
+                workspace: ws,
+                layout_id: state.workspace_layout_id(ws).to_owned(),
+                output_size: state.output_size,
+                top_inset: state.top_inset,
+                top_hud_inset,
+                items: ov_items,
+                camera_x: state.overview.camera_x,
+                manual_pan: state.overview.manual_pan,
+                zoom: state.overview.zoom,
+                card_gap: state.overview.card_gap,
+                label_height: state.overview.label_height,
+                label_gap: state.overview.label_gap,
+            };
+            match engine.compute_overview(ws, &ov_input) {
+                Ok(Some(raw)) => sanitize_plugin_overview(&state.overview, &sizes, raw),
+                Ok(None) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let ov = plugin_ov.unwrap_or_else(|| {
+            compute_overview_poses(&state.overview, &sizes, state.output_size, state.top_inset)
+        });
+        state.overview.camera_x = ov.camera_x;
+        state.overview.cards = ov.cards;
+        for (id, pose) in ov.poses {
+            if let Some(win) = state.windows.get_mut(&id) {
+                win.desired_pose = pose;
+            }
+        }
+
+        // Apply dismissed fade-out poses for filtered-out windows (`all_items \ items`),
+        // preserving exact `(x, y, width, height)` so zero client reflow ever occurs.
+        for &id in &state.overview.all_items {
+            if state.overview.items.contains(&id) {
+                continue;
+            }
+            if let Some(win) = state.windows.get_mut(&id) {
+                let (orig_w, orig_h) = sizes.get(&id).copied().unwrap_or((
+                    win.desired_pose.rect.width.max(1.0),
+                    win.desired_pose.rect.height.max(1.0),
+                ));
+                let already_dismissed =
+                    win.desired_pose.opacity == 0.0 && win.desired_pose.z_index == -10;
+                let dismissed_scale = if already_dismissed {
+                    win.desired_pose.scale.clamp(0.20, 1.0)
+                } else {
+                    (win.desired_pose.scale * 0.88).max(0.20)
+                };
+                win.desired_pose.rect.width = orig_w.max(1.0);
+                win.desired_pose.rect.height = orig_h.max(1.0);
+                win.desired_pose.opacity = 0.0;
+                win.desired_pose.scale = dismissed_scale;
+                win.desired_pose.z_index = -10;
+                win.desired_pose.hidden = false;
+                win.desired_pose.hover_focusable = false;
+                win.desired_pose.tab_strip = None;
+            }
+        }
+        return;
+    }
+
     let input = state.layout_input();
-    let tiled_poses = if let Some(engine) = engine {
+    let tiled_poses = if let Some(engine) = layout.as_deref_mut() {
         match engine.compute(&input) {
             Ok(poses) => poses,
             Err(_) => MasterFallbackLayout.compute(&input).unwrap_or_default(),
@@ -1526,21 +3167,21 @@ fn apply_active_move_pose(state: &mut CompositorState) {
     }
 }
 
-fn toggle_window_floating(state: &mut CompositorState, id: WindowId) {
-    if let Some(win) = state.windows.get_mut(&id) {
-        win.floating = !win.floating;
-        if win.floating {
-            let cur = win.desired_pose.rect;
-            let rect = win.floating_rect.unwrap_or_else(|| {
-                let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
-                let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
-                let x = cur.x + (cur.width - w) * 0.5;
-                let y = cur.y + (cur.height - h) * 0.5;
-                Rect::new(x, y, w, h)
-            });
-            win.floating_rect = Some(rect);
-        }
+fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(u32, bool)> {
+    let win = state.windows.get_mut(&id)?;
+    win.floating = !win.floating;
+    if win.floating {
+        let cur = win.desired_pose.rect;
+        let rect = win.floating_rect.unwrap_or_else(|| {
+            let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
+            let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
+            let x = cur.x + (cur.width - w) * 0.5;
+            let y = cur.y + (cur.height - h) * 0.5;
+            Rect::new(x, y, w, h)
+        });
+        win.floating_rect = Some(rect);
     }
+    Some((win.workspace, win.floating))
 }
 
 fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy: f32) -> bool {
@@ -1785,6 +3426,7 @@ mod tests {
             Action::BeginResize {
                 window: w1,
                 pointer: (400.0, 300.0),
+                edges: None,
             },
         );
         let effects = reduce(
@@ -1827,6 +3469,7 @@ mod tests {
             Action::BeginResize {
                 window: top,
                 pointer: (750.0, 150.0),
+                edges: None,
             },
         );
         let _ = reduce(
@@ -1860,6 +3503,7 @@ mod tests {
             Action::BeginResize {
                 window: bottom,
                 pointer: (750.0, 480.0),
+                edges: None,
             },
         );
         let _ = reduce(
@@ -1914,23 +3558,80 @@ mod tests {
         assert!((moved.x - (start.x + 60.0)).abs() < 0.01);
         assert!((moved.y - (start.y + 40.0)).abs() < 0.01);
 
+        // Grabbing bottom-right corner grows width & height while keeping top-left anchored.
+        let br_x = moved.x + moved.width - 20.0;
+        let br_y = moved.y + moved.height - 20.0;
         let _ = reduce(
             &mut state,
             Action::BeginResize {
                 window: w1,
-                pointer: (300.0, 300.0),
+                pointer: (br_x, br_y),
+                edges: None,
             },
         );
         let _ = reduce(
             &mut state,
             Action::UpdateGrab {
-                pointer: (380.0, 350.0),
+                pointer: (br_x + 80.0, br_y + 50.0),
             },
         );
         let _ = reduce(&mut state, Action::EndGrab);
         let resized = state.window(w1).expect("w1").desired_pose.rect;
+        assert!((resized.x - moved.x).abs() < 0.01);
+        assert!((resized.y - moved.y).abs() < 0.01);
         assert!((resized.width - (moved.width + 80.0)).abs() < 0.01);
         assert!((resized.height - (moved.height + 50.0)).abs() < 0.01);
+
+        // Grabbing top-left corner moves x/y while anchoring bottom-right corner.
+        let tl_x = resized.x + 20.0;
+        let tl_y = resized.y + 20.0;
+        let anchor_r = resized.x + resized.width;
+        let anchor_b = resized.y + resized.height;
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (tl_x, tl_y),
+                edges: None,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (tl_x - 40.0, tl_y - 30.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let after_tl = state.window(w1).expect("w1").desired_pose.rect;
+        assert!((after_tl.x - (resized.x - 40.0)).abs() < 0.01);
+        assert!((after_tl.y - (resized.y - 30.0)).abs() < 0.01);
+        assert!(((after_tl.x + after_tl.width) - anchor_r).abs() < 0.01);
+        assert!(((after_tl.y + after_tl.height) - anchor_b).abs() < 0.01);
+
+        // Grabbing top-center edge adjusts ONLY y/height (leaves x/width untouched) and clamps
+        // safely at MIN_WINDOW_HEIGHT without sliding the anchored bottom edge.
+        let tc_x = after_tl.x + after_tl.width * 0.5;
+        let tc_y = after_tl.y + 15.0;
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (tc_x, tc_y),
+                edges: None,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (tc_x + 90.0, tc_y + 1000.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let after_top = state.window(w1).expect("w1").desired_pose.rect;
+        assert!((after_top.x - after_tl.x).abs() < 0.01);
+        assert!((after_top.width - after_tl.width).abs() < 0.01);
+        assert!((after_top.height - MIN_WINDOW_HEIGHT).abs() < 0.01);
+        assert!(((after_top.y + after_top.height) - anchor_b).abs() < 0.01);
     }
 
     #[test]
@@ -2052,5 +3753,1213 @@ mod tests {
         assert!(win.floating);
         assert_eq!(win.floating_rect, Some(dialog));
         assert_eq!(win.desired_pose.rect, dialog);
+    }
+
+    #[test]
+    fn hidden_window_pose_blocks_hit_testing() {
+        let mut pose = WindowPose {
+            rect: Rect::new(0.0, 0.0, 400.0, 300.0),
+            hidden: false,
+            hover_focusable: false,
+            ..WindowPose::default()
+        };
+        assert_eq!(pose.hit_test_local(100.0, 100.0), Some((100.0, 100.0)));
+        assert!(!pose.hover_focusable);
+
+        pose.hidden = true;
+        assert_eq!(pose.hit_test_local(100.0, 100.0), None);
+    }
+
+    #[test]
+    fn overview_preserves_window_sizes_with_zero_reflow_and_aligned_labels() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(&mut state, Action::SetTopInset(36));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+
+        let before_sizes: BTreeMap<WindowId, (f32, f32)> = [w1, w2, w3]
+            .into_iter()
+            .map(|id| {
+                let r = state.window(id).expect("win").desired_pose.rect;
+                (id, (r.width, r.height))
+            })
+            .collect();
+
+        // Enter overview: zero ConfigureWindow effects and exact rect widths/heights preserved.
+        let open_fx = reduce(&mut state, Action::OpenOverview);
+        assert!(state.is_overview_active());
+        assert!(
+            !open_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "entering overview must emit zero ConfigureWindow events"
+        );
+        assert_eq!(state.overview().selected, Some(w3));
+        assert_eq!(state.overview().cards.len(), 3);
+
+        for (&id, &(w, h)) in &before_sizes {
+            let pose = &state.window(id).expect("win").desired_pose;
+            assert_eq!(pose.rect.width, w);
+            assert_eq!(pose.rect.height, h);
+            assert!(!pose.hidden);
+            assert!(pose.scale < 1.0);
+        }
+
+        // All cards share one bottom baseline and all labels share the exact same Y coordinate.
+        let cards = &state.overview().cards;
+        let baseline = cards[0].visual_rect.y + cards[0].visual_rect.height;
+        let label_y = cards[0].label_rect.y;
+        for card in cards {
+            let b = card.visual_rect.y + card.visual_rect.height;
+            assert!((b - baseline).abs() < 1e-3);
+            assert!((card.label_rect.y - label_y).abs() < 1e-3);
+        }
+
+        // Selected card has elevated z-index, full opacity, and 1.04x lift relative to unselected.
+        let sel_pose = &state.window(w3).expect("w3").desired_pose;
+        let unsel_pose = &state.window(w1).expect("w1").desired_pose;
+        assert_eq!(sel_pose.z_index, 50);
+        assert_eq!(sel_pose.opacity, 1.0);
+        assert!((unsel_pose.opacity - 0.92).abs() < 1e-4);
+        assert!((sel_pose.scale / unsel_pose.scale - 1.04).abs() < 1e-3);
+
+        // Hit-testing hits both card visual rect and label pill rect.
+        let c1 = cards[0];
+        assert_eq!(
+            state
+                .overview()
+                .hit_test_card_or_label(c1.visual_rect.x + 5.0, c1.visual_rect.y + 5.0),
+            Some(c1.id)
+        );
+        assert_eq!(
+            state
+                .overview()
+                .hit_test_card_or_label(c1.label_rect.x + 5.0, c1.label_rect.y + 5.0),
+            Some(c1.id)
+        );
+
+        // Wrap selection forward (+1 wraps from w3 -> w1), hover, pan: still zero ConfigureWindow.
+        let nav_fx = reduce(&mut state, Action::OverviewSelectDelta(1));
+        assert_eq!(state.overview().selected, Some(w1));
+        assert!(
+            !nav_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let hover_fx = reduce(&mut state, Action::OverviewHoverWindow(Some(w2)));
+        assert_eq!(state.overview().hovered, Some(w2));
+        assert!(
+            !hover_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let pan_fx = reduce(&mut state, Action::OverviewPanCamera(120.0));
+        assert!(state.overview().manual_pan);
+        assert!(
+            !pan_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+
+        // Wrap backward (-1 from w1 -> w3) then confirm via ToggleOverview.
+        let _ = reduce(&mut state, Action::OverviewSelectDelta(-1));
+        assert_eq!(state.overview().selected, Some(w3));
+        let close_fx = reduce(&mut state, Action::ToggleOverview);
+        assert!(!state.is_overview_active());
+        assert_eq!(state.focused_window(), Some(w3));
+        assert_eq!(state.window(w3).expect("w3").desired_pose.scale, 1.0);
+        // Same window confirmed -> zero ConfigureWindow events on exit too!
+        assert!(
+            !close_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+    }
+
+    #[test]
+    fn overview_cancel_restores_origin_and_window_removal_auto_exits_when_empty() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(w1));
+
+        // Open overview on ws 1, preview ws 2, then cancel -> restores ws 1 & w1.
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert_eq!(state.overview().workspace, 2);
+        assert_eq!(state.overview().selected, Some(w2));
+
+        let _ = reduce(&mut state, Action::CloseOverview { confirm: false });
+        assert!(!state.is_overview_active());
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(w1));
+
+        // Re-open on ws 1 and remove the only window -> overview auto-exits cleanly.
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert!(state.is_overview_active());
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        assert!(!state.is_overview_active());
+        assert!(state.overview().items.is_empty());
+    }
+
+    #[derive(Default)]
+    struct MockStatefulLayout {
+        events: Vec<(u32, LayoutEvent)>,
+        commands: Vec<(u32, String, BTreeMap<String, LayoutValue>)>,
+        next_effects: Option<LayoutEffects>,
+        custom_overview_order: Option<Vec<WindowId>>,
+    }
+
+    impl LayoutEngine for MockStatefulLayout {
+        fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+            MasterFallbackLayout.compute(input)
+        }
+
+        fn on_event(
+            &mut self,
+            workspace: u32,
+            event: &LayoutEvent,
+            _input: &LayoutInput,
+        ) -> Result<LayoutEffects, String> {
+            self.events.push((workspace, event.clone()));
+            Ok(self.next_effects.take().unwrap_or_default())
+        }
+
+        fn on_command(
+            &mut self,
+            workspace: u32,
+            command: &str,
+            args: &BTreeMap<String, LayoutValue>,
+            _input: &LayoutInput,
+        ) -> Result<LayoutEffects, String> {
+            self.commands
+                .push((workspace, command.to_owned(), args.clone()));
+            Ok(self.next_effects.take().unwrap_or_default())
+        }
+
+        fn overview_order(
+            &mut self,
+            _workspace: u32,
+            _input: &LayoutInput,
+        ) -> Option<Vec<WindowId>> {
+            self.custom_overview_order.clone()
+        }
+    }
+
+    #[test]
+    fn stateful_layout_receives_events_commands_and_applies_layout_effects() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "foot".to_owned(),
+                title: "zsh".to_owned(),
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(state.layout_input().windows[0].app_id, "foot");
+        assert_eq!(state.layout_input().windows[0].title, "zsh");
+
+        // LayoutCommand returns effects: focus w1, snap_springs, drop_preview, close w2.
+        engine.next_effects = Some(LayoutEffects {
+            handled: true,
+            focus: Some(w1),
+            close: vec![w2],
+            snap_springs: true,
+            drop_preview: Some(Rect::new(10.0, 20.0, 300.0, 400.0)),
+            ..LayoutEffects::default()
+        });
+        let mut args = BTreeMap::new();
+        args.insert("spec".to_owned(), LayoutValue::String("+10%".to_owned()));
+        let fx = reduce_with_layout(
+            &mut state,
+            Action::LayoutCommand {
+                command: "set_column_width".to_owned(),
+                args: args.clone(),
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(engine.commands.len(), 1);
+        assert_eq!(engine.commands[0].1, "set_column_width");
+        assert_eq!(engine.commands[0].2, args);
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(state.snap_tiled_springs());
+        assert_eq!(
+            state.drop_preview(),
+            Some(Rect::new(10.0, 20.0, 300.0, 400.0))
+        );
+        assert!(fx.contains(&Effect::CloseWindow { id: w2 }));
+
+        // Custom overview_order is honored and confirming overview fires WindowFocused.
+        engine.custom_overview_order = Some(vec![w2, w1]);
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        assert_eq!(state.overview().items, vec![w2, w1]);
+        engine.events.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::CloseOverview { confirm: true },
+            Some(&mut engine),
+        );
+        assert!(engine.events.iter().any(|(_, ev)| matches!(
+            ev,
+            LayoutEvent::WindowFocused { id: Some(id), .. } if *id == w1
+        )));
+
+        // Workspace switch via LayoutEffects + FocusWorkspacePrevious.
+        engine.next_effects = Some(LayoutEffects {
+            handled: true,
+            switch_workspace: Some(WorkspaceTarget::Down),
+            ..LayoutEffects::default()
+        });
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusDirection(Direction::Down),
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.prev_workspace(), 1);
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusWorkspacePrevious,
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 1);
+
+        // Toggle floating/tiling focus switch.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ToggleFloating { id: w2 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusWindow { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SwitchFocusBetweenFloatingAndTiling,
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w2));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SwitchFocusBetweenFloatingAndTiling,
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w1));
+    }
+
+    #[test]
+    fn plugin_resize_drag_end_passes_final_pointer_coordinates() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+
+        engine.next_effects = Some(LayoutEffects {
+            handled: true,
+            snap_springs: true,
+            ..LayoutEffects::default()
+        });
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (400.0, 300.0),
+                edges: Some(ResizeEdges::RIGHT),
+            },
+            Some(&mut engine),
+        );
+        engine.next_effects = Some(LayoutEffects {
+            handled: true,
+            snap_springs: true,
+            ..LayoutEffects::default()
+        });
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (640.0, 320.0),
+            },
+            Some(&mut engine),
+        );
+        engine.events.clear();
+        let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut engine));
+
+        assert!(engine.events.iter().any(|(_, ev)| matches!(
+            ev,
+            LayoutEvent::DragEnd {
+                kind: DragKind::Resize,
+                window,
+                pointer,
+                cancelled: false,
+            } if *window == w1 && *pointer == (640.0, 320.0)
+        )));
+    }
+
+    #[test]
+    fn layout_effects_applies_focus_after_workspace_switch_and_guards_active_workspace() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w3 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(w1));
+
+        // Return both switch_workspace(2) AND focus(w2): switch_workspace runs first (picking w3),
+        // then fx.focus selects w2 cleanly without being clobbered.
+        engine.next_effects = Some(LayoutEffects {
+            handled: true,
+            focus: Some(w2),
+            switch_workspace: Some(WorkspaceTarget::Id(2)),
+            ..LayoutEffects::default()
+        });
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::LayoutCommand {
+                command: "jump_to_w2".to_owned(),
+                args: BTreeMap::new(),
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Requesting focus on a window belonging to another workspace (w1 on ws 1) must be ignored.
+        engine.next_effects = Some(LayoutEffects {
+            handled: true,
+            focus: Some(w1),
+            ..LayoutEffects::default()
+        });
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::LayoutCommand {
+                command: "bad_cross_ws_focus".to_owned(),
+                args: BTreeMap::new(),
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+    }
+
+    #[test]
+    fn moving_floating_window_to_workspace_does_not_dispatch_tiled_layout_events() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ToggleFloating { id: w1 },
+            Some(&mut engine),
+        );
+
+        engine.events.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1],
+                workspace: 2,
+            },
+            Some(&mut engine),
+        );
+
+        assert_eq!(state.window(w1).expect("w1").workspace, 2);
+        assert!(
+            !engine.events.iter().any(|(_, ev)| matches!(
+                ev,
+                LayoutEvent::WindowAdded { .. } | LayoutEvent::WindowRemoved { .. }
+            )),
+            "floating windows must not emit WindowAdded/WindowRemoved to tiled layout engine: {:?}",
+            engine.events
+        );
+    }
+
+    #[test]
+    fn switching_workspace_during_overview_keeps_overview_synchronized_without_cycling_layout() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let _ = reduce(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec!["kylver.master".to_owned(), "kylver.scroll".to_owned()],
+                default_layout: "kylver.master".to_owned(),
+            },
+        );
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert_eq!(state.overview().workspace, 1);
+        assert_eq!(state.overview().items, vec![w1]);
+
+        // Pressing SwitchWorkspace(1) while already on ws 1 in overview must NOT cycle layout.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // Direct SwitchWorkspace(2) while overview is active must keep overview synchronized!
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert!(state.is_overview_active());
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.overview().workspace, 2);
+        assert_eq!(state.overview().items, vec![w2]);
+        assert_eq!(state.overview().selected, Some(w2));
+
+        // FocusWorkspacePrevious while overview is active returns overview to ws 1!
+        let _ = reduce(&mut state, Action::FocusWorkspacePrevious);
+        assert!(state.is_overview_active());
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.overview().workspace, 1);
+        assert_eq!(state.overview().items, vec![w1]);
+    }
+
+    #[test]
+    fn window_focused_override_updates_focus_effects_and_aborted_grab_clears_snap_springs() {
+        struct FocusRedirectLayout {
+            redirect_to: Option<WindowId>,
+        }
+
+        impl LayoutEngine for FocusRedirectLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                _workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                match event {
+                    LayoutEvent::WindowFocused { .. } => {
+                        if let Some(target) = self.redirect_to.take() {
+                            return Ok(LayoutEffects {
+                                handled: true,
+                                focus: Some(target),
+                                ..LayoutEffects::default()
+                            });
+                        }
+                    }
+                    LayoutEvent::DragBegin { .. } => {
+                        return Ok(LayoutEffects {
+                            handled: true,
+                            snap_springs: true,
+                            ..LayoutEffects::default()
+                        });
+                    }
+                    _ => {}
+                }
+                Ok(LayoutEffects::default())
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = FocusRedirectLayout { redirect_to: None };
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w3 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ToggleFloating { id: w3 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusWindow { id: w1 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w1));
+
+        // Focusing w2 triggers WindowFocused which redirects back to w1:
+        // final focus == prev_focus, so SetKeyboardFocus should NOT be emitted and last_tiled_focus
+        // must remain w1.
+        engine.redirect_to = Some(w1);
+        let fx_same = reduce_with_layout(
+            &mut state,
+            Action::FocusWindow { id: w2 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(
+            !fx_same
+                .iter()
+                .any(|e| matches!(e, Effect::SetKeyboardFocus { .. })),
+            "redirecting focus back to prev_focus must not emit spurious SetKeyboardFocus"
+        );
+        // Switching floating -> tiled must restore w1 (not w2!).
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusWindow { id: w3 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SwitchFocusBetweenFloatingAndTiling,
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w1));
+
+        // Start a plugin-handled drag that enables snap_tiled_springs, then abort via WindowRemoved:
+        // snap_tiled_springs MUST be cleared!
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (100.0, 100.0),
+            },
+            Some(&mut engine),
+        );
+        assert!(state.snap_tiled_springs());
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowRemoved { id: w1 },
+            Some(&mut engine),
+        );
+        assert!(!state.snap_tiled_springs());
+
+        // Same check when a grabbed window is moved to another workspace!
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w2,
+                pointer: (100.0, 100.0),
+            },
+            Some(&mut engine),
+        );
+        assert!(state.snap_tiled_springs());
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w2],
+                workspace: 2,
+            },
+            Some(&mut engine),
+        );
+        assert!(!state.snap_tiled_springs());
+    }
+
+    #[test]
+    fn set_workspace_layout_switches_directly_without_computing_intermediate_layouts() {
+        struct RecordingLayout {
+            computed_layouts: Vec<String>,
+        }
+
+        impl LayoutEngine for RecordingLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                self.computed_layouts.push(input.layout_id.clone());
+                MasterFallbackLayout.compute(input)
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = RecordingLayout {
+            computed_layouts: Vec::new(),
+        };
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec![
+                    "kylver.master".to_owned(),
+                    "kylver.dwindle".to_owned(),
+                    "kylver.scroll".to_owned(),
+                    "kylver.floating".to_owned(),
+                ],
+                default_layout: "kylver.master".to_owned(),
+            },
+            Some(&mut engine),
+        );
+        let w1 = state.allocate_window_id();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+
+        // Move to `kylver.dwindle` first so switching back to `kylver.master` would have cycled
+        // through `kylver.scroll` and `kylver.floating` under the old CycleWorkspaceLayout loop.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.dwindle".to_owned()),
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_layout_id(), "kylver.dwindle");
+
+        // Direct switch dwindle -> master must invoke compute() exactly once for master only.
+        engine.computed_layouts.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.master".to_owned()),
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_layout_id(), "kylver.master");
+        assert_eq!(engine.computed_layouts, vec!["kylver.master".to_owned()]);
+
+        // Setting the already-active layout is a no-op (0 compute() calls, 0 effects).
+        engine.computed_layouts.clear();
+        let noop_effects = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.master".to_owned()),
+            Some(&mut engine),
+        );
+        assert!(engine.computed_layouts.is_empty());
+        assert!(noop_effects.is_empty());
+        assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // Unknown and empty layout IDs are ignored without changing state or recomputing.
+        let unknown_effects = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.nonexistent".to_owned()),
+            Some(&mut engine),
+        );
+        let empty_effects = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout(String::new()),
+            Some(&mut engine),
+        );
+        assert!(engine.computed_layouts.is_empty());
+        assert!(unknown_effects.is_empty());
+        assert!(empty_effects.is_empty());
+        assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // Per-workspace isolation: changing workspace 2 does not alter workspace 1.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.dwindle".to_owned()),
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        engine.computed_layouts.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.scroll".to_owned()),
+            Some(&mut engine),
+        );
+        assert_eq!(engine.computed_layouts, vec!["kylver.scroll".to_owned()]);
+        assert_eq!(state.workspace_layout_id(2), "kylver.scroll");
+        assert_eq!(state.workspace_layout_id(1), "kylver.dwindle");
+
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        assert_eq!(state.active_layout_id(), "kylver.dwindle");
+    }
+
+    #[test]
+    fn overview_filter_actions_sanitize_edit_and_never_emit_configure_window() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "foot".to_owned(),
+                title: "Terminal".to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w2,
+                app_id: "org.mozilla.firefox".to_owned(),
+                title: "GitHub PRs".to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w3,
+                app_id: "code-oss".to_owned(),
+                title: "overview.rs".to_owned(),
+            },
+        );
+
+        let orig_sizes: BTreeMap<WindowId, (f32, f32)> = [w1, w2, w3]
+            .into_iter()
+            .map(|id| {
+                let r = state.window(id).expect("win").desired_pose.rect;
+                (id, (r.width, r.height))
+            })
+            .collect();
+
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert_eq!(state.overview().all_items, vec![w1, w2, w3]);
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+        assert!(state.overview().filter_query.is_empty());
+
+        // Pan manually first so we can verify filter mutations reset `manual_pan`.
+        let _ = reduce(&mut state, Action::OverviewPanCamera(120.0));
+        assert!(state.overview().manual_pan);
+
+        // Leading whitespace when empty is ignored.
+        let fx = reduce(&mut state, Action::OverviewFilterAppend("   ".to_owned()));
+        assert!(fx.is_empty());
+        assert!(state.overview().filter_query.is_empty());
+
+        let prev_w1_scale = state.window(w1).expect("w1").desired_pose.scale;
+        // Leading whitespace + control chars stripped; filters down to code-oss only.
+        let fx = reduce(
+            &mut state,
+            Action::OverviewFilterAppend("  \x07code\n".to_owned()),
+        );
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "overview filtering must never emit ConfigureWindow"
+        );
+        assert_eq!(state.overview().filter_query, "code");
+        assert!(!state.overview().manual_pan);
+        assert_eq!(state.overview().all_items, vec![w1, w2, w3]);
+        assert_eq!(state.overview().items, vec![w3]);
+        assert_eq!(state.overview().selected, Some(w3));
+
+        // Filtered-out windows get dismissed fade pose preserving exact (w, h).
+        let w1_pose = &state.window(w1).expect("w1").desired_pose;
+        assert_eq!(w1_pose.opacity, 0.0);
+        assert_eq!(w1_pose.z_index, -10);
+        assert!(!w1_pose.hidden);
+        assert!(!w1_pose.hover_focusable);
+        assert!(w1_pose.tab_strip.is_none());
+        assert!(
+            (w1_pose.scale - (prev_w1_scale * 0.88).max(0.20)).abs() < 1e-4,
+            "dismissed scale {} should match (prev * 0.88).max(0.20)",
+            w1_pose.scale
+        );
+        for (&id, &(ow, oh)) in &orig_sizes {
+            let r = state.window(id).expect("win").desired_pose.rect;
+            assert_eq!((r.width, r.height), (ow, oh));
+        }
+
+        // Appending second token matches delimiter-normalized app_id "code-oss".
+        let fx = reduce(&mut state, Action::OverviewFilterAppend(" oss".to_owned()));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(state.overview().filter_query, "code oss");
+        assert_eq!(state.overview().items, vec![w3]);
+
+        // Pop single char, then pop word twice back to empty.
+        let _ = reduce(&mut state, Action::OverviewFilterPop);
+        assert_eq!(state.overview().filter_query, "code os");
+        let _ = reduce(&mut state, Action::OverviewFilterPopWord);
+        assert_eq!(state.overview().filter_query, "code ");
+        let _ = reduce(&mut state, Action::OverviewFilterPopWord);
+        assert_eq!(state.overview().filter_query, "");
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+
+        // OverviewSetFilter strips leading whitespace & control chars, so whitespace-only IPC
+        // queries normalize to "" without activating the filter HUD.
+        let _ = reduce(&mut state, Action::OverviewSetFilter("   \t ".to_owned()));
+        assert_eq!(state.overview().filter_query, "");
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+
+        let _ = reduce(&mut state, Action::OverviewSetFilter("   code".to_owned()));
+        assert_eq!(state.overview().filter_query, "code");
+        assert_eq!(state.overview().items, vec![w3]);
+
+        // OverviewSetFilter strips control chars and caps Unicode scalar count at MAX_OVERVIEW_FILTER_CHARS.
+        let long_unicode = format!("\t{}\n", "é".repeat(MAX_OVERVIEW_FILTER_CHARS + 20));
+        let fx = reduce(&mut state, Action::OverviewSetFilter(long_unicode));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(
+            state.overview().filter_query.chars().count(),
+            MAX_OVERVIEW_FILTER_CHARS
+        );
+        assert!(state.overview().items.is_empty());
+        assert_eq!(state.overview().selected, None);
+        assert_eq!(state.overview().hovered, None);
+
+        // Clear restores all items.
+        let _ = reduce(&mut state, Action::OverviewFilterClear);
+        assert!(state.overview().filter_query.is_empty());
+        assert_eq!(state.overview().items, vec![w1, w2, w3]);
+
+        // Workspace switch in overview clears filter_query (locked decision #1).
+        let _ = reduce(&mut state, Action::OverviewSetFilter("code".to_owned()));
+        assert_eq!(state.overview().filter_query, "code");
+        let fx = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert!(state.is_overview_active());
+        assert_eq!(state.overview().workspace, 2);
+        assert!(state.overview().filter_query.is_empty());
+
+        // Close clears filter_query as well.
+        let _ = reduce(&mut state, Action::OverviewSetFilter("abc".to_owned()));
+        let _ = reduce(&mut state, Action::CloseOverview { confirm: false });
+        assert!(!state.is_overview_active());
+        assert!(state.overview().filter_query.is_empty());
+    }
+
+    #[test]
+    fn overview_window_removed_auto_closes_only_when_all_items_empty_and_metadata_refilters() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "foot".to_owned(),
+                title: "Terminal".to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w2,
+                app_id: "org.mozilla.firefox".to_owned(),
+                title: "Firefox".to_owned(),
+            },
+        );
+
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let _ = reduce(&mut state, Action::OverviewSetFilter("fire".to_owned()));
+        assert_eq!(state.overview().all_items, vec![w1, w2]);
+        assert_eq!(state.overview().items, vec![w2]);
+        assert_eq!(state.overview().selected, Some(w2));
+
+        // Removing the ONLY matching window while `all_items` still has `w1` keeps overview open!
+        let fx = reduce(&mut state, Action::WindowRemoved { id: w2 });
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert!(state.is_overview_active());
+        assert_eq!(state.overview().all_items, vec![w1]);
+        assert!(state.overview().items.is_empty());
+        assert_eq!(state.overview().selected, None);
+
+        // Updating `w1`'s metadata while overview is filtered re-runs filtering automatically.
+        let fx = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "firefox".to_owned(),
+                title: "Firefox Dev".to_owned(),
+            },
+        );
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(state.overview().items, vec![w1]);
+        assert_eq!(state.overview().selected, Some(w1));
+
+        // Adding a non-matching window updates `all_items` without breaking filtered `items`.
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        assert_eq!(state.overview().all_items, vec![w1, w3]);
+        assert_eq!(state.overview().items, vec![w1]);
+        assert_eq!(state.overview().selected, Some(w1));
+
+        // Removing all remaining windows empties `all_items` and auto-closes overview cleanly.
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        assert!(state.is_overview_active());
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w3 });
+        assert!(!state.is_overview_active());
+        assert!(state.overview().all_items.is_empty());
+        assert!(state.overview().filter_query.is_empty());
+    }
+
+    #[test]
+    fn overview_compute_overview_contract_sanitizes_and_falls_back_cleanly() {
+        enum Mode {
+            MaliciousCustom,
+            NonFiniteCoords,
+            NonFiniteScale,
+            OmitMatched,
+            RuntimeError,
+        }
+
+        struct CustomOverviewLayout {
+            mode: Mode,
+            seen_item_ids: Vec<WindowId>,
+            seen_top_hud_inset: f32,
+            rogue_id: WindowId,
+        }
+
+        impl LayoutEngine for CustomOverviewLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn compute_overview(
+                &mut self,
+                _workspace: u32,
+                input: &OverviewLayoutInput,
+            ) -> Result<Option<OverviewLayout>, String> {
+                self.seen_item_ids = input.items.iter().map(|w| w.id).collect();
+                self.seen_top_hud_inset = input.top_hud_inset;
+                match self.mode {
+                    Mode::MaliciousCustom => {
+                        let mut poses = BTreeMap::new();
+                        for (idx, w) in input.items.iter().enumerate() {
+                            poses.insert(
+                                w.id,
+                                WindowPose {
+                                    // Maliciously tries to alter width/height, over-scale, hide,
+                                    // set hover_focusable=true, and attach a tab_strip!
+                                    rect: Rect::new(100.0 + idx as f32 * 400.0, 200.0, 42.0, 42.0),
+                                    scale: 3.5,
+                                    anchor: Anchor { x: 0.5, y: 0.5 },
+                                    rotation: 0.0,
+                                    z_index: 20,
+                                    opacity: 2.5,
+                                    decorations: DecorationStyle::TilingBorder,
+                                    hidden: true,
+                                    hover_focusable: true,
+                                    tab_strip: Some(TabStripSpec {
+                                        position: TabPosition::Top,
+                                        place_within_column: false,
+                                        tabs: vec![TabEntrySpec {
+                                            id: w.id,
+                                            active: true,
+                                            urgent: false,
+                                        }],
+                                    }),
+                                },
+                            );
+                        }
+                        // Also sneaks in a filtered-out window ID!
+                        poses.insert(
+                            self.rogue_id,
+                            WindowPose {
+                                rect: Rect::new(0.0, 0.0, 300.0, 300.0),
+                                scale: 0.5,
+                                opacity: 1.0,
+                                ..WindowPose::default()
+                            },
+                        );
+                        Ok(Some(OverviewLayout {
+                            poses,
+                            cards: Vec::new(),
+                            camera_x: 77.0,
+                        }))
+                    }
+                    Mode::NonFiniteCoords => {
+                        let mut poses = BTreeMap::new();
+                        for w in &input.items {
+                            poses.insert(
+                                w.id,
+                                WindowPose {
+                                    rect: Rect::new(f32::NAN, f32::INFINITY, w.width, w.height),
+                                    scale: 0.5,
+                                    ..WindowPose::default()
+                                },
+                            );
+                        }
+                        Ok(Some(OverviewLayout {
+                            poses,
+                            cards: Vec::new(),
+                            camera_x: 888.0,
+                        }))
+                    }
+                    Mode::NonFiniteScale => {
+                        let mut poses = BTreeMap::new();
+                        for w in &input.items {
+                            poses.insert(
+                                w.id,
+                                WindowPose {
+                                    rect: Rect::new(100.0, 100.0, w.width, w.height),
+                                    scale: f32::INFINITY,
+                                    ..WindowPose::default()
+                                },
+                            );
+                        }
+                        Ok(Some(OverviewLayout {
+                            poses,
+                            cards: Vec::new(),
+                            camera_x: 889.0,
+                        }))
+                    }
+                    Mode::OmitMatched => Ok(Some(OverviewLayout {
+                        poses: BTreeMap::new(),
+                        cards: Vec::new(),
+                        camera_x: 999.0,
+                    })),
+                    Mode::RuntimeError => Err("simulated plugin boom".to_owned()),
+                }
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "foot".to_owned(),
+                title: "Terminal".to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w2,
+                app_id: "firefox".to_owned(),
+                title: "Browser".to_owned(),
+            },
+        );
+        let w1_orig = state.window(w1).expect("w1").desired_pose.rect;
+        let w2_orig = state.window(w2).expect("w2").desired_pose.rect;
+
+        let mut engine = CustomOverviewLayout {
+            mode: Mode::MaliciousCustom,
+            seen_item_ids: Vec::new(),
+            seen_top_hud_inset: -1.0,
+            rogue_id: w1,
+        };
+
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        assert_eq!(engine.seen_top_hud_inset, 0.0);
+        assert_eq!(engine.seen_item_ids, vec![w1, w2]);
+
+        // Filter to `w2`: plugin must ONLY see `[w2]` and `top_hud_inset == OVERVIEW_FILTER_HUD_INSET`.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OverviewSetFilter("firefox".to_owned()),
+            Some(&mut engine),
+        );
+        assert_eq!(engine.seen_item_ids, vec![w2]);
+        assert_eq!(engine.seen_top_hud_inset, OVERVIEW_FILTER_HUD_INSET);
+        assert_eq!(state.overview().camera_x, 77.0);
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_eq!(state.overview().cards[0].id, w2);
+
+        // Zero-reflow and sanitization invariants enforced on `w2`.
+        let p2 = &state.window(w2).expect("w2").desired_pose;
+        assert_eq!(p2.rect.width, w2_orig.width);
+        assert_eq!(p2.rect.height, w2_orig.height);
+        assert_eq!(p2.scale, 1.0);
+        assert_eq!(p2.opacity, 1.0);
+        assert!(!p2.hidden);
+        assert!(!p2.hover_focusable);
+        assert!(p2.tab_strip.is_none());
+
+        // Rogue `w1` was discarded from custom layout and dismissed instead!
+        let p1 = &state.window(w1).expect("w1").desired_pose;
+        assert_eq!(p1.rect.width, w1_orig.width);
+        assert_eq!(p1.rect.height, w1_orig.height);
+        assert_eq!(p1.opacity, 0.0);
+        assert_eq!(p1.z_index, -10);
+
+        // Non-finite x/y or scale must be rejected and fall back cleanly to built-in strip.
+        engine.mode = Mode::NonFiniteCoords;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_ne!(state.overview().camera_x, 888.0);
+        assert!(
+            state
+                .window(w2)
+                .expect("w2")
+                .desired_pose
+                .rect
+                .x
+                .is_finite()
+        );
+
+        engine.mode = Mode::NonFiniteScale;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_ne!(state.overview().camera_x, 889.0);
+        assert!(state.window(w2).expect("w2").desired_pose.scale < 0.7);
+
+        // Missing matched ID falls back cleanly to built-in `compute_overview_poses`.
+        engine.mode = Mode::OmitMatched;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
+        assert_ne!(state.overview().camera_x, 999.0);
+        assert!(state.window(w2).expect("w2").desired_pose.scale < 0.7);
+
+        // Error falls back cleanly to built-in `compute_overview_poses`.
+        engine.mode = Mode::RuntimeError;
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(state.overview().cards.len(), 1);
     }
 }

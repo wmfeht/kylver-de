@@ -251,6 +251,12 @@ define_icons! {
     ExternalLink = "external-link" => lucide_svg!(r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#),
     /// Applications / packages blocks.
     Apps = "apps" => lucide_svg!(r#"<rect width="7" height="7" x="14" y="3" rx="1"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"/>"#),
+    /// Modular extensions / blocks grid.
+    Blocks = "blocks" => lucide_svg!(r#"<rect width="7" height="7" x="14" y="3" rx="1"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"/>"#),
+    /// Extensions / plugins puzzle piece.
+    Puzzle = "puzzle" => lucide_svg!(r#"<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>"#),
+    /// Add package / widget / list item.
+    PackagePlus = "package-plus" => lucide_svg!(r#"<path d="M16 16h6"/><path d="M19 13v6"/><path d="M21 10V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l2-1.14"/><path d="m7.5 4.27 9 5.15"/><polyline points="3.29 7 12 12 20.71 7"/><line x1="12" x2="12" y1="22" y2="12"/>"#),
     /// Chat / communications bubble.
     MessageSquare = "message-square" => lucide_svg!(r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#),
     /// Calculator utility.
@@ -277,6 +283,8 @@ define_icons! {
     ArrowLeft = "arrow-left" => lucide_svg!(r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#),
     /// Forward / right arrow.
     ArrowRight = "arrow-right" => lucide_svg!(r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#),
+    /// Indented sub-row / nested child arrow.
+    CornerDownRight = "corner-down-right" => lucide_svg!(r#"<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>"#),
     /// Overflow horizontal ellipsis.
     MoreHorizontal = "more-horizontal" => lucide_svg!(r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#),
 
@@ -620,5 +628,34 @@ mod tests {
         assert_eq!(stroke_scale(64.0, IconStrokeContext::Interface), 1.0);
         assert!(stroke_scale(128.0, IconStrokeContext::Interface) < 1.0);
         assert_eq!(stroke_scale(32.0, IconStrokeContext::Grid), 0.5);
+    }
+
+    #[test]
+    fn settings_icons_round_trip_through_id() {
+        let expected = [
+            (IconName::CornerDownRight, "corner-down-right"),
+            (IconName::ExternalLink, "external-link"),
+            (IconName::Keyboard, "keyboard"),
+            (IconName::Blocks, "blocks"),
+            (IconName::Puzzle, "puzzle"),
+            (IconName::PackagePlus, "package-plus"),
+            (IconName::Trash, "trash"),
+            (IconName::Refresh, "refresh"),
+            (IconName::Play, "play"),
+            (IconName::Pin, "pin"),
+            (IconName::Check, "check"),
+            (IconName::ChevronUp, "chevron-up"),
+            (IconName::ChevronDown, "chevron-down"),
+            (IconName::Info, "info"),
+            (IconName::AppWindow, "app-window"),
+            (IconName::Monitor, "monitor"),
+            (IconName::Plus, "plus"),
+            (IconName::Close, "close"),
+            (IconName::FileCode, "file-code"),
+        ];
+        for (variant, id) in expected {
+            assert_eq!(variant.id(), id);
+            assert_eq!(IconName::from_id(id), Some(variant));
+        }
     }
 }

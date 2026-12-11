@@ -17,6 +17,9 @@ is_light = false
 base_radius = 4.0
 roundness = 1.0
 
+# Active Luau window decoration pack (e.g. "kylver.default", "kylver.neon", "kylver.minimal").
+decoration = "kylver.default"
+
 [surface]
 base = "#111318"
 raised = "#181b23"
@@ -58,6 +61,7 @@ base_size = 12.0
 spring_stiffness = 420.0
 spring_damping = 34.0
 animations_enabled = true
+workspace_slide_gap = 24.0
 
 [transparency]
 surface_opacity = 0.94

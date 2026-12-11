@@ -1,11 +1,13 @@
 //! `clap`-derived CLI definition and [`ControlRequest`] translation for `kylverctl`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
-    LauncherAction, ThemeCommand, default_socket_path,
+    DecorationCommand, LauncherAction, MonitorCommand, OverviewAction, ThemeCommand,
+    WallpaperCommand, default_socket_path,
 };
 use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
 
@@ -80,6 +82,13 @@ pub enum Command {
         command: LayoutSubcommand,
     },
 
+    /// Open, close, toggle, or filter the global horizontal window overview.
+    Overview {
+        /// Overview action to run.
+        #[command(subcommand)]
+        command: OverviewSubcommand,
+    },
+
     /// List, focus, close, or toggle floating state on top-level windows.
     Window {
         /// Window action to run.
@@ -108,11 +117,46 @@ pub enum Command {
         command: ThemeSubcommand,
     },
 
+    /// Inspect, switch, or reload `.luau` window decoration packs.
+    Decoration {
+        /// Decoration action to run.
+        #[command(subcommand)]
+        command: DecorationSubcommand,
+    },
+
+    /// Inspect, switch, cycle, or open the interactive picker for desktop wallpapers.
+    Wallpaper {
+        /// Wallpaper action to run.
+        #[command(subcommand)]
+        command: WallpaperSubcommand,
+    },
+
+    /// Inspect and reconfigure connected display monitors.
+    Monitor {
+        /// Monitor action to run.
+        #[command(subcommand)]
+        command: MonitorSubcommand,
+    },
+
     /// Inspect and dispatch commands to out-of-process `kylver-shell` panels.
     Shell {
         /// Shell action to run.
         #[command(subcommand)]
         command: ShellSubcommand,
+    },
+
+    /// Open or focus the Kylver Desktop Settings window, optionally navigating to a page.
+    Settings {
+        /// Optional settings page slug (`appearance`, `bar`, `launcher`, `notifications`, `keybinds`, `extensions`, `system`, `about`).
+        #[arg(value_name = "PAGE", value_parser = parse_non_empty)]
+        page: Option<String>,
+    },
+
+    /// Manage and reload compositor `.luau` keybind & workflow plugins.
+    Workflow {
+        /// Workflow action to run.
+        #[command(subcommand)]
+        command: WorkflowSubcommand,
     },
 
     /// Capture screenshots, record hardware-accelerated videos, or open the capture overlay.
@@ -135,15 +179,80 @@ impl Command {
             Self::Status => ControlRequest::Status,
             Self::Workspace { id } => ControlRequest::SwitchWorkspace { id: *id },
             Self::Layout { command } => command.to_request(),
+            Self::Overview { command } => command.to_request(),
             Self::Window { command } => command.to_request(),
             Self::Launcher { command } => command.to_request(),
             Self::Bar { command } => command.to_request(),
             Self::Theme { command } => command.to_request(),
+            Self::Decoration { command } => command.to_request(),
+            Self::Wallpaper { command } => command.to_request(),
+            Self::Monitor { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
+            Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
+            Self::Workflow { command } => command.to_request(),
             Self::Capture { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
         }
     }
+}
+
+/// Parsed `key=value` argument passed to `kylverctl layout cmd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutArg {
+    /// Argument key name.
+    pub key: String,
+    /// Typed JSON argument value (`bool`, integer, float, or string).
+    pub value: serde_json::Value,
+}
+
+/// Parses a `key=value` layout command argument, converting `true`/`false`, signed integers, and
+/// finite floating-point numbers into typed JSON values while preserving relative specs (such as
+/// `+10%`, `-10%`, or `+100`) and all other values as strings.
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` does not contain `=` or has an empty key.
+pub fn parse_layout_arg(raw: &str) -> Result<LayoutArg, String> {
+    let Some((raw_key, raw_val)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid layout argument `{raw}`: expected `key=value`"
+        ));
+    };
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return Err(format!(
+            "invalid layout argument `{raw}`: key must not be empty"
+        ));
+    }
+
+    let value = parse_layout_arg_value(raw_val);
+    Ok(LayoutArg {
+        key: key.to_owned(),
+        value,
+    })
+}
+
+fn parse_layout_arg_value(raw: &str) -> serde_json::Value {
+    match raw {
+        "true" => return serde_json::Value::Bool(true),
+        "false" => return serde_json::Value::Bool(false),
+        _ => {}
+    }
+
+    // Preserve leading `+` strings (e.g. `+100` or `+10%`) so relative size specs are never
+    // collapsed into unsigned absolute pixel integers.
+    if !raw.starts_with('+') {
+        if let Ok(int_val) = raw.parse::<i64>() {
+            return serde_json::Value::Number(int_val.into());
+        }
+        if let Ok(float_val) = raw.parse::<f64>()
+            && float_val.is_finite()
+            && let Some(num) = serde_json::Number::from_f64(float_val)
+        {
+            return serde_json::Value::Number(num);
+        }
+    }
+
+    serde_json::Value::String(raw.to_owned())
 }
 
 /// Subcommands under `kylverctl layout`.
@@ -164,6 +273,17 @@ pub enum LayoutSubcommand {
 
     /// List all registered layout plugins.
     List,
+
+    /// Dispatch a named layout command with optional `key=value` arguments to the active layout.
+    Cmd {
+        /// Layout command name (for example: `set_column_width`, `maximize_column`).
+        #[arg(value_name = "COMMAND", value_parser = parse_non_empty)]
+        command: String,
+
+        /// Optional `key=value` arguments parsed as `bool`, `int`, `float`, or `string`.
+        #[arg(value_name = "KEY=VALUE", value_parser = parse_layout_arg)]
+        args: Vec<LayoutArg>,
+    },
 }
 
 impl LayoutSubcommand {
@@ -175,7 +295,54 @@ impl LayoutSubcommand {
             Self::Set { id } => ControlRequest::LayoutSet { id: id.clone() },
             Self::Cycle => ControlRequest::LayoutCycle,
             Self::List => ControlRequest::LayoutList,
+            Self::Cmd { command, args } => ControlRequest::LayoutCommand {
+                command: command.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| (arg.key.clone(), arg.value.clone()))
+                    .collect::<BTreeMap<_, _>>(),
+            },
         }
+    }
+}
+
+/// Subcommands under `kylverctl overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum OverviewSubcommand {
+    /// Toggle overview mode (confirms if active, opens if inactive).
+    Toggle,
+
+    /// Open overview mode if currently inactive.
+    Open,
+
+    /// Close overview mode (confirms selected window by default; pass `--cancel` to restore origin).
+    Close {
+        /// Cancel overview and restore the pre-overview workspace and focused window.
+        #[arg(long, default_value_t = false)]
+        cancel: bool,
+    },
+
+    /// Replace the active overview snippet filter query (omit or pass `""` to clear).
+    Filter {
+        /// Snippet filter query string (empty string clears the filter).
+        #[arg(value_name = "QUERY", default_value = "")]
+        query: String,
+    },
+}
+
+impl OverviewSubcommand {
+    /// Converts this overview subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let action = match self {
+            Self::Toggle => OverviewAction::Toggle,
+            Self::Open => OverviewAction::Open,
+            Self::Close { cancel } => OverviewAction::Close { confirm: !*cancel },
+            Self::Filter { query } => OverviewAction::SetFilter {
+                query: query.clone(),
+            },
+        };
+        ControlRequest::Overview { action }
     }
 }
 
@@ -329,6 +496,9 @@ pub enum ThemeSubcommand {
     /// Display active theme metadata and semantic token summary.
     Get,
 
+    /// List all available themes (built-in presets and custom `~/.config/kylver/themes/*.toml`).
+    List,
+
     /// Reload TOML theme files from disk and broadcast updates atomically.
     Reload,
 
@@ -354,11 +524,251 @@ impl ThemeSubcommand {
     pub fn to_request(&self) -> ControlRequest {
         let command = match self {
             Self::Get => ThemeCommand::Get,
+            Self::List => ThemeCommand::List,
             Self::Reload => ThemeCommand::Reload,
             Self::Set { name } => ThemeCommand::Set { name: name.clone() },
             Self::Roundness { percent } => ThemeCommand::Roundness { percent: *percent },
         };
         ControlRequest::Theme { command }
+    }
+}
+
+/// Subcommands under `kylverctl decoration`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DecorationSubcommand {
+    /// Print the active window decoration pack ID.
+    Get,
+
+    /// List all discovered window decoration packs.
+    List,
+
+    /// Switch the active window decoration pack (for example: `default`, `neon`, `minimal`).
+    Set {
+        /// Decoration pack ID.
+        #[arg(value_name = "ID", value_parser = parse_non_empty)]
+        id: String,
+    },
+
+    /// Reload all `.luau` window decoration packs from disk.
+    Reload,
+}
+
+impl DecorationSubcommand {
+    /// Converts this decoration subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::Get => DecorationCommand::Get,
+            Self::List => DecorationCommand::List,
+            Self::Set { id } => DecorationCommand::Set { id: id.clone() },
+            Self::Reload => DecorationCommand::Reload,
+        };
+        ControlRequest::Decoration { command }
+    }
+}
+
+/// Fit mode CLI argument for `kylverctl wallpaper set --fit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WallpaperFitArg {
+    /// Scale preserving aspect ratio to completely fill the output (default).
+    Cover,
+    /// Scale preserving aspect ratio to fit inside the output.
+    Contain,
+    /// Stretch to fill the exact output dimensions.
+    Stretch,
+    /// Display centered at native pixel size.
+    Center,
+}
+
+impl WallpaperFitArg {
+    /// Returns the canonical wire string for this fit mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+            Self::Stretch => "stretch",
+            Self::Center => "center",
+        }
+    }
+}
+
+/// Subcommands under `kylverctl wallpaper`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum WallpaperSubcommand {
+    /// Print the active wallpaper path and fit mode.
+    Get,
+
+    /// List discovered Kylver wallpapers (`~/.config/kylver/wallpapers`, `~/Pictures/Wallpapers`).
+    List {
+        /// Include wallpapers from other theme subdirectories as well.
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Set the active theme's desktop wallpaper to an image file.
+    Set {
+        /// Path to a PNG, JPEG, WebP, BMP, or GIF image.
+        #[arg(value_name = "PATH", value_parser = parse_non_empty)]
+        path: String,
+
+        /// Scaling/alignment fit mode (`cover`, `contain`, `stretch`, `center`).
+        #[arg(long, value_enum)]
+        fit: Option<WallpaperFitArg>,
+    },
+
+    /// Cycle to the next discovered wallpaper.
+    Next,
+
+    /// Cycle to the previous discovered wallpaper.
+    Prev,
+
+    /// Clear the active theme's wallpaper back to the solid theme backdrop.
+    Clear,
+
+    /// Open or toggle the interactive `kylver-shell` wallpaper picker modal.
+    Picker,
+}
+
+impl WallpaperSubcommand {
+    /// Converts this wallpaper subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::Get => WallpaperCommand::Get,
+            Self::List { all } => WallpaperCommand::List { all: *all },
+            Self::Set { path, fit } => WallpaperCommand::Set {
+                path: path.clone(),
+                fit: fit.map(|f| f.as_str().to_owned()),
+            },
+            Self::Next => WallpaperCommand::Next,
+            Self::Prev => WallpaperCommand::Prev,
+            Self::Clear => WallpaperCommand::Clear,
+            Self::Picker => WallpaperCommand::Picker,
+        };
+        ControlRequest::Wallpaper { command }
+    }
+}
+
+/// Subcommands under `kylverctl monitor`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum MonitorSubcommand {
+    /// List connected monitors with resolution, refresh rate, scale, and rotation.
+    List,
+
+    /// Show details for a single monitor (or the primary/focused monitor when omitted).
+    Get {
+        /// Optional connector name (e.g. `DP-1`, `eDP-1`).
+        #[arg(value_name = "NAME", value_parser = parse_non_empty)]
+        name: Option<String>,
+    },
+
+    /// Apply and persist display resolution, refresh rate, fractional scale, rotation, or layout.
+    Set {
+        /// Target connector name (e.g. `DP-1`, `eDP-1`).
+        #[arg(value_name = "NAME", value_parser = parse_non_empty)]
+        name: String,
+
+        /// Physical mode width in pixels.
+        #[arg(long)]
+        width: Option<u32>,
+
+        /// Physical mode height in pixels.
+        #[arg(long)]
+        height: Option<u32>,
+
+        /// Refresh rate in Hz (e.g. `60`, `144`, `239.96`).
+        #[arg(long, value_parser = parse_refresh_mhz)]
+        refresh: Option<u32>,
+
+        /// Fractional scale factor (e.g. `1`, `1.25`, `1.5`, `1.6`, `2`).
+        #[arg(long, value_parser = parse_scale_120)]
+        scale: Option<u32>,
+
+        /// Quarter-turn rotation in degrees (`0`, `90`, `180`, `270`).
+        #[arg(long, value_parser = parse_rotation_turns)]
+        rotate: Option<u8>,
+
+        /// Logical X position in multi-monitor layout.
+        #[arg(long, allow_hyphen_values = true)]
+        x: Option<i32>,
+
+        /// Logical Y position in multi-monitor layout.
+        #[arg(long, allow_hyphen_values = true)]
+        y: Option<i32>,
+
+        /// Mirror target connector name (pass empty string `""` to disable mirroring).
+        #[arg(long = "mirror-of")]
+        mirror_of: Option<String>,
+    },
+}
+
+impl MonitorSubcommand {
+    /// Converts this monitor subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::List => MonitorCommand::List,
+            Self::Get { name } => MonitorCommand::Get { name: name.clone() },
+            Self::Set {
+                name,
+                width,
+                height,
+                refresh,
+                scale,
+                rotate,
+                x,
+                y,
+                mirror_of,
+            } => MonitorCommand::Set {
+                name: name.clone(),
+                width: *width,
+                height: *height,
+                refresh_mhz: *refresh,
+                scale_120: *scale,
+                transform: *rotate,
+                x: *x,
+                y: *y,
+                mirror_of: mirror_of.clone(),
+            },
+        };
+        ControlRequest::Monitor { command }
+    }
+}
+
+fn parse_refresh_mhz(raw: &str) -> Result<u32, String> {
+    let hz: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid refresh rate `{raw}` (expected Hz, e.g. 144)"))?;
+    if !hz.is_finite() || !(1.0..=1000.0).contains(&hz) {
+        return Err(format!(
+            "refresh rate must be between 1 and 1000 Hz, got `{raw}`"
+        ));
+    }
+    Ok((hz * 1000.0).round() as u32)
+}
+
+fn parse_scale_120(raw: &str) -> Result<u32, String> {
+    let scale: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid scale `{raw}` (expected factor like 1, 1.25, 2)"))?;
+    if !scale.is_finite() || !(0.5..=4.0).contains(&scale) {
+        return Err(format!("scale must be between 0.5 and 4.0, got `{raw}`"));
+    }
+    Ok((scale * 120.0).round() as u32)
+}
+
+fn parse_rotation_turns(raw: &str) -> Result<u8, String> {
+    match raw.trim() {
+        "0" => Ok(0),
+        "90" | "1" => Ok(1),
+        "180" | "2" => Ok(2),
+        "270" | "3" => Ok(3),
+        other => Err(format!(
+            "invalid rotation `{other}` (expected 0, 90, 180, or 270)"
+        )),
     }
 }
 
@@ -427,6 +837,23 @@ impl ShellSubcommand {
                 args: args.clone(),
             },
             Self::Reload => ControlRequest::ShellReload,
+        }
+    }
+}
+
+/// Subcommands under `kylverctl workflow`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum WorkflowSubcommand {
+    /// Reload `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
+    Reload,
+}
+
+impl WorkflowSubcommand {
+    /// Converts this workflow subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub const fn to_request(&self) -> ControlRequest {
+        match self {
+            Self::Reload => ControlRequest::WorkflowReload,
         }
     }
 }
@@ -865,6 +1292,123 @@ mod tests {
                 .to_request(),
             ControlRequest::LayoutList
         );
+        assert_eq!(
+            parse(&["layout", "cmd", "maximize_column"])
+                .expect("layout cmd no args")
+                .to_request(),
+            ControlRequest::LayoutCommand {
+                command: "maximize_column".to_owned(),
+                args: BTreeMap::new(),
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "layout",
+                "cmd",
+                "set_column_width",
+                "spec=+10%",
+                "shrink=-10%",
+                "animate=true",
+                "instant=false",
+                "delta=-2",
+                "count=4",
+                "ratio=0.5",
+                "offset=+100",
+                "target=up",
+            ])
+            .expect("layout cmd typed args")
+            .to_request(),
+            ControlRequest::LayoutCommand {
+                command: "set_column_width".to_owned(),
+                args: BTreeMap::from([
+                    ("spec".to_owned(), serde_json::json!("+10%")),
+                    ("shrink".to_owned(), serde_json::json!("-10%")),
+                    ("animate".to_owned(), serde_json::json!(true)),
+                    ("instant".to_owned(), serde_json::json!(false)),
+                    ("delta".to_owned(), serde_json::json!(-2)),
+                    ("count".to_owned(), serde_json::json!(4)),
+                    ("ratio".to_owned(), serde_json::json!(0.5)),
+                    ("offset".to_owned(), serde_json::json!("+100")),
+                    ("target".to_owned(), serde_json::json!("up")),
+                ]),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_all_overview_subcommands() {
+        assert_eq!(
+            parse(&["overview", "toggle"])
+                .expect("overview toggle")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "open"])
+                .expect("overview open")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "close"])
+                .expect("overview close")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: true },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "close", "--cancel"])
+                .expect("overview close --cancel")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: false },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "filter", "firefox"])
+                .expect("overview filter firefox")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "filter", "code oss"])
+                .expect("overview filter multi-word")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "code oss".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "filter", ""])
+                .expect("overview filter empty")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: String::new(),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["overview", "filter"])
+                .expect("overview filter omitted")
+                .to_request(),
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: String::new(),
+                },
+            }
+        );
     }
 
     #[test]
@@ -1016,6 +1560,109 @@ mod tests {
             parse(&["theme", "get"]).expect("theme get").to_request(),
             ControlRequest::Theme {
                 command: ThemeCommand::Get,
+            }
+        );
+        assert_eq!(
+            parse(&["theme", "list"]).expect("theme list").to_request(),
+            ControlRequest::Theme {
+                command: ThemeCommand::List,
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "get"])
+                .expect("wallpaper get")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::Get,
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "list", "--all"])
+                .expect("wallpaper list --all")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::List { all: true },
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "set", "/tmp/wall.png", "--fit", "contain"])
+                .expect("wallpaper set")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::Set {
+                    path: "/tmp/wall.png".to_owned(),
+                    fit: Some("contain".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "next"])
+                .expect("wallpaper next")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::Next,
+            }
+        );
+        assert_eq!(
+            parse(&["wallpaper", "picker"])
+                .expect("wallpaper picker")
+                .to_request(),
+            ControlRequest::Wallpaper {
+                command: WallpaperCommand::Picker,
+            }
+        );
+        assert_eq!(
+            parse(&["monitor", "list"])
+                .expect("monitor list")
+                .to_request(),
+            ControlRequest::Monitor {
+                command: MonitorCommand::List,
+            }
+        );
+        assert_eq!(
+            parse(&["monitor", "get", "DP-1"])
+                .expect("monitor get")
+                .to_request(),
+            ControlRequest::Monitor {
+                command: MonitorCommand::Get {
+                    name: Some("DP-1".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "monitor",
+                "set",
+                "DP-1",
+                "--width",
+                "2560",
+                "--height",
+                "1440",
+                "--refresh",
+                "144",
+                "--scale",
+                "1.25",
+                "--rotate",
+                "90",
+                "--x",
+                "0",
+                "--y",
+                "0",
+            ])
+            .expect("monitor set")
+            .to_request(),
+            ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-1".to_owned(),
+                    width: Some(2560),
+                    height: Some(1440),
+                    refresh_mhz: Some(144_000),
+                    scale_120: Some(150),
+                    transform: Some(1),
+                    x: Some(0),
+                    y: Some(0),
+                    mirror_of: None,
+                },
             }
         );
         assert_eq!(
@@ -1209,6 +1856,24 @@ mod tests {
                 action: CaptureAction::Status,
             }
         );
+        assert_eq!(
+            parse(&["settings"]).expect("settings bare").to_request(),
+            ControlRequest::Settings { page: None }
+        );
+        assert_eq!(
+            parse(&["settings", "notifications"])
+                .expect("settings notifications")
+                .to_request(),
+            ControlRequest::Settings {
+                page: Some("notifications".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse(&["workflow", "reload"])
+                .expect("workflow reload")
+                .to_request(),
+            ControlRequest::WorkflowReload
+        );
     }
 
     #[test]
@@ -1223,6 +1888,12 @@ mod tests {
             &["layout"],
             &["layout", "set"],
             &["layout", "set", "   "],
+            &["layout", "cmd"],
+            &["layout", "cmd", "   "],
+            &["layout", "cmd", "set_column_width", "missing_equals"],
+            &["layout", "cmd", "set_column_width", "=value"],
+            &["overview"],
+            &["overview", "bogus"],
             &["window"],
             &["window", "focus"],
             &["window", "focus", "not-a-number"],
@@ -1246,6 +1917,9 @@ mod tests {
             &["shell", "dispatch", "launcher"],
             &["shell", "dispatch", "", "toggle"],
             &["shell", "dispatch", "launcher", "  "],
+            &["settings", "   "],
+            &["workflow"],
+            &["workflow", "bogus"],
             &["--socket", "", "ping"],
             &["--socket", "   ", "ping"],
         ];
