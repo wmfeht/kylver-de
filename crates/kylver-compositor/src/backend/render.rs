@@ -193,6 +193,36 @@ struct WindowDecorationPlan {
     tab_indicator: Option<(DecorationSurfaceId, i32, i32, u32, u32)>,
 }
 
+/// O(1) cache key capturing every input that can affect compiled window decorations, overview
+/// label pills, tab strip indicators, or overview HUD pills during [`sync_window_decorations`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecorationSyncKey {
+    ctx_gen: u64,
+    ssd_revision: u64,
+    geometry_revision: u64,
+    metadata_revision: u64,
+    theme_rev: u64,
+    animations_enabled: bool,
+    out_w: u32,
+    live_window_count: usize,
+    overview_active: bool,
+    overview_selected: Option<WindowId>,
+    overview_hovered: Option<WindowId>,
+    overview_workspace: u32,
+    overview_filter_hash: u64,
+    overview_matched_count: usize,
+    overview_total_count: usize,
+}
+
+fn fnv1a_hash_str(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in s.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Persistent per-window render bookkeeping shared across frames by both `nested` and `drm`
 /// backends: stable element IDs for borders/pad strips, zero-copy resize crossfade snapshots,
 /// cached DMA-BUF / RGBA8 backings for out-of-process `kylver-shell` panels and Rune window
@@ -210,6 +240,9 @@ pub struct SceneRenderState {
     overview_filter_bar: Option<(DecorationSurfaceId, u32, u32)>,
     overview_empty_state: Option<(DecorationSurfaceId, u32, u32)>,
     deco_ctx_generation: u64,
+    last_deco_sync_key: Option<DecorationSyncKey>,
+    #[cfg(test)]
+    pub(crate) deco_sync_full_runs: u64,
     rounded_program: Option<GlesTexProgram>,
     rounded_program_attempted: bool,
     solid_white_texture: Option<GlesTexture>,
@@ -240,6 +273,9 @@ impl SceneRenderState {
             overview_filter_bar: None,
             overview_empty_state: None,
             deco_ctx_generation: 0,
+            last_deco_sync_key: None,
+            #[cfg(test)]
+            deco_sync_full_runs: 0,
             rounded_program: None,
             rounded_program_attempted: false,
             solid_white_texture: None,
@@ -294,6 +330,27 @@ impl SceneRenderState {
         self.window_decorations.clear();
         self.overview_filter_bar = None;
         self.overview_empty_state = None;
+        self.last_deco_sync_key = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_decoration_surface_ids(
+        &self,
+        window_id: WindowId,
+    ) -> (Option<DecorationSurfaceId>, Option<DecorationSurfaceId>) {
+        self.window_decorations
+            .get(&window_id)
+            .map_or((None, None), |plan| {
+                (
+                    plan.underlay.map(|(id, _)| id),
+                    plan.overlay.map(|(id, _)| id),
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_decoration_backing(&self, id: DecorationSurfaceId) -> bool {
+        self.decoration_backings.contains_key(&id)
     }
 
     /// Removes any cached GPU/CPU texture backing for a destroyed out-of-process shell panel.
@@ -450,7 +507,8 @@ impl SceneRenderState {
             DecorationSurfaceId::NineSlicePatch(_)
             | DecorationSurfaceId::OverviewFilterBar
             | DecorationSurfaceId::OverviewEmptyState => true,
-            DecorationSurfaceId::WindowFullFrame { window_id, .. }
+            DecorationSurfaceId::WindowNineSlice { window_id, .. }
+            | DecorationSurfaceId::WindowFullFrame { window_id, .. }
             | DecorationSurfaceId::WindowLabel { window_id }
             | DecorationSurfaceId::TabIndicator { window_id } => live.contains(window_id),
         });
@@ -870,6 +928,16 @@ pub fn sync_window_decorations(
     scene: &mut SceneRenderState,
     renderer: &mut GlesRenderer,
 ) -> bool {
+    sync_window_decorations_with_renderer(state, panel_host, decoration_host, scene, Some(renderer))
+}
+
+fn sync_window_decorations_with_renderer(
+    state: &mut KylverState,
+    panel_host: &MemfdPanelHost,
+    decoration_host: &mut DecorationRenderHost,
+    scene: &mut SceneRenderState,
+    mut renderer: Option<&mut GlesRenderer>,
+) -> bool {
     let ctx = panel_host.context();
     if ctx.gpu_lost() {
         return false;
@@ -885,23 +953,53 @@ pub fn sync_window_decorations(
     }
     scene.deco_ctx_generation = ctx_gen;
 
+    let snap = state.theme_store.snapshot();
+    let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
+    let animations_enabled = snap.tokens.motion.animations_enabled;
+    let overview_active = state.core.is_overview_active();
+    let overview = state.core.overview();
+    let overview_selected = overview.selected;
+    let overview_hovered = overview.hovered;
+    let overview_workspace = overview.workspace;
+    let overview_matched_count = overview.items.len();
+    let overview_total_count = overview.all_items.len();
+    let out_w = state.core.output_size().width.max(1) as u32;
+
+    let mut sync_key = DecorationSyncKey {
+        ctx_gen,
+        ssd_revision: state.ssd_engine.revision(),
+        geometry_revision: state.reconciler.geometry_revision(),
+        metadata_revision: state.metadata_revision(),
+        theme_rev,
+        animations_enabled,
+        out_w,
+        live_window_count: state.windows.len(),
+        overview_active,
+        overview_selected,
+        overview_hovered,
+        overview_workspace,
+        overview_filter_hash: fnv1a_hash_str(&overview.filter_query),
+        overview_matched_count,
+        overview_total_count,
+    };
+
+    if !state.decorations_dirty && scene.last_deco_sync_key == Some(sync_key) {
+        return false;
+    }
+
+    #[cfg(test)]
+    {
+        scene.deco_sync_full_runs += 1;
+    }
+
+    let overview_filter_query = overview.filter_query.clone();
+    let started_dmabuf = decoration_host.prefers_dmabuf();
+
     decoration_host.begin_frame();
     let live_ids: HashSet<WindowId> = state.windows.keys().copied().collect();
     for removed in decoration_host.prune_windows(&live_ids) {
         scene.decoration_backings.remove(&removed);
     }
-
-    let snap = state.theme_store.snapshot();
-    let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
-    let animations_enabled = snap.tokens.motion.animations_enabled;
-    let overview_active = state.core.is_overview_active();
-    let overview_selected = state.core.overview().selected;
-    let overview_hovered = state.core.overview().hovered;
-    let overview_workspace = state.core.overview().workspace;
-    let overview_filter_query = state.core.overview().filter_query.clone();
-    let overview_matched_count = state.core.overview().items.len();
-    let overview_total_count = state.core.overview().all_items.len();
-    let out_w = state.core.output_size().width.max(1) as u32;
 
     struct SyncWindowEntry {
         id: WindowId,
@@ -963,6 +1061,9 @@ pub fn sync_window_decorations(
     let mut next_plans = HashMap::new();
 
     for entry in entries {
+        let is_transitioning = state
+            .ssd_engine
+            .is_window_transitioning(entry.id, animations_enabled);
         let compiled =
             state
                 .ssd_engine
@@ -973,9 +1074,10 @@ pub fn sync_window_decorations(
                 ctx,
                 decoration_host,
                 scene,
-                renderer,
+                renderer.as_deref_mut(),
                 entry.id,
                 pass,
+                is_transitioning,
                 &mut updated,
             )
             .map(|id| (id, pass.mode))
@@ -986,9 +1088,10 @@ pub fn sync_window_decorations(
                 ctx,
                 decoration_host,
                 scene,
-                renderer,
+                renderer.as_deref_mut(),
                 entry.id,
                 pass,
+                is_transitioning,
                 &mut updated,
             )
             .map(|id| (id, pass.mode))
@@ -1013,7 +1116,7 @@ pub fn sync_window_decorations(
                 ctx,
                 decoration_host,
                 scene,
-                renderer,
+                renderer.as_deref_mut(),
                 entry.id,
                 &compiled_label,
                 &state.ssd_engine,
@@ -1037,7 +1140,7 @@ pub fn sync_window_decorations(
                 ctx,
                 decoration_host,
                 scene,
-                renderer,
+                renderer.as_deref_mut(),
                 entry.id,
                 &compiled_tab,
                 &mut updated,
@@ -1086,7 +1189,7 @@ pub fn sync_window_decorations(
                 ctx,
                 decoration_host,
                 scene,
-                renderer,
+                renderer.as_deref_mut(),
                 true,
                 &compiled_bar,
                 &state.ssd_engine,
@@ -1147,9 +1250,14 @@ pub fn sync_window_decorations(
                 .overview_empty_state
                 .is_some_and(|(id, _, _)| id == *surf_id),
             DecorationSurfaceId::NineSlicePatch(_)
+            | DecorationSurfaceId::WindowNineSlice { .. }
             | DecorationSurfaceId::WindowFullFrame { .. } => true,
         });
     scene.window_decorations = next_plans;
+    sync_key.ssd_revision = state.ssd_engine.revision();
+    let switched_to_offscreen = started_dmabuf && !decoration_host.prefers_dmabuf();
+    scene.last_deco_sync_key =
+        (!state.decorations_dirty && !switched_to_offscreen).then_some(sync_key);
     updated
 }
 
@@ -1161,7 +1269,7 @@ fn sync_overview_hud_pass(
     ctx: &VulkanHostContext,
     decoration_host: &mut DecorationRenderHost,
     scene: &mut SceneRenderState,
-    renderer: &mut GlesRenderer,
+    mut renderer: Option<&mut GlesRenderer>,
     is_filter_bar: bool,
     compiled: &CompiledOverviewHud,
     ssd_engine: &SsdEngine,
@@ -1202,7 +1310,13 @@ fn sync_overview_hud_pass(
         }
     };
 
-    if sync_decoration_backing(decoration_host, scene, renderer, draw_meta, updated) {
+    if sync_decoration_backing(
+        decoration_host,
+        scene,
+        renderer.as_deref_mut(),
+        draw_meta,
+        updated,
+    ) {
         return Some(draw_meta.surface_id);
     }
 
@@ -1226,7 +1340,7 @@ fn sync_window_label_pass(
     ctx: &VulkanHostContext,
     decoration_host: &mut DecorationRenderHost,
     scene: &mut SceneRenderState,
-    renderer: &mut GlesRenderer,
+    mut renderer: Option<&mut GlesRenderer>,
     window_id: WindowId,
     compiled: &CompiledWindowLabel,
     ssd_engine: &SsdEngine,
@@ -1248,7 +1362,13 @@ fn sync_window_label_pass(
         }
     };
 
-    if sync_decoration_backing(decoration_host, scene, renderer, draw_meta, updated) {
+    if sync_decoration_backing(
+        decoration_host,
+        scene,
+        renderer.as_deref_mut(),
+        draw_meta,
+        updated,
+    ) {
         return Some(draw_meta.surface_id);
     }
 
@@ -1278,7 +1398,7 @@ fn sync_tab_indicator_pass(
     ctx: &VulkanHostContext,
     decoration_host: &mut DecorationRenderHost,
     scene: &mut SceneRenderState,
-    renderer: &mut GlesRenderer,
+    mut renderer: Option<&mut GlesRenderer>,
     window_id: WindowId,
     compiled: &CompiledTabIndicator,
     updated: &mut bool,
@@ -1298,7 +1418,13 @@ fn sync_tab_indicator_pass(
         }
     };
 
-    if sync_decoration_backing(decoration_host, scene, renderer, draw_meta, updated) {
+    if sync_decoration_backing(
+        decoration_host,
+        scene,
+        renderer.as_deref_mut(),
+        draw_meta,
+        updated,
+    ) {
         return Some(draw_meta.surface_id);
     }
 
@@ -1323,13 +1449,18 @@ fn sync_tab_indicator_pass(
     None
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors explicit VulkanHostContext + decoration/scene/renderer/pass/transition inputs"
+)]
 fn sync_single_decoration_pass(
     ctx: &VulkanHostContext,
     decoration_host: &mut DecorationRenderHost,
     scene: &mut SceneRenderState,
-    renderer: &mut GlesRenderer,
+    mut renderer: Option<&mut GlesRenderer>,
     window_id: WindowId,
     pass: &CompiledPass,
+    is_transitioning: bool,
     updated: &mut bool,
 ) -> Option<DecorationSurfaceId> {
     let gradient_draws: Vec<GradientRingDraw> = pass
@@ -1352,6 +1483,30 @@ fn sync_single_decoration_pass(
     };
 
     let draw_meta = match pass.mode {
+        RenderMode::NineSlice {
+            patch_width,
+            patch_height,
+            cache_key,
+            ..
+        } if is_transitioning => match decoration_host.render_window_nine_slice(
+            ctx,
+            window_id,
+            pass_tag,
+            cache_key,
+            patch_width,
+            patch_height,
+            &pass.instances,
+            &gradient_draws,
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to render transient per-window 9-slice Rune decoration"
+                );
+                return None;
+            }
+        },
         RenderMode::NineSlice {
             patch_width,
             patch_height,
@@ -1399,7 +1554,13 @@ fn sync_single_decoration_pass(
         },
     };
 
-    if sync_decoration_backing(decoration_host, scene, renderer, draw_meta, updated) {
+    if sync_decoration_backing(
+        decoration_host,
+        scene,
+        renderer.as_deref_mut(),
+        draw_meta,
+        updated,
+    ) {
         return Some(draw_meta.surface_id);
     }
 
@@ -1409,6 +1570,23 @@ fn sync_single_decoration_pass(
         decoration_host.switch_to_offscreen();
         scene.decoration_backings.clear();
         let retry_meta = match pass.mode {
+            RenderMode::NineSlice {
+                patch_width,
+                patch_height,
+                cache_key,
+                ..
+            } if is_transitioning => decoration_host
+                .render_window_nine_slice(
+                    ctx,
+                    window_id,
+                    pass_tag,
+                    cache_key,
+                    patch_width,
+                    patch_height,
+                    &pass.instances,
+                    &gradient_draws,
+                )
+                .ok(),
             RenderMode::NineSlice {
                 patch_width,
                 patch_height,
@@ -1454,7 +1632,7 @@ fn sync_single_decoration_pass(
 fn sync_decoration_backing(
     decoration_host: &DecorationRenderHost,
     scene: &mut SceneRenderState,
-    renderer: &mut GlesRenderer,
+    renderer: Option<&mut GlesRenderer>,
     meta: DecorationDrawOutput,
     updated: &mut bool,
 ) -> bool {
@@ -1494,6 +1672,9 @@ fn sync_decoration_backing(
                 *updated = true;
                 true
             } else {
+                let Some(renderer) = renderer else {
+                    return false;
+                };
                 match import_exported_dmabuf_texture(renderer, exported) {
                     Ok(tex) => {
                         update_backing_dmabuf(
@@ -2828,4 +3009,470 @@ pub fn rasterize_cursor_rgba(pattern: &[&str]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashSet,
+        os::unix::net::UnixStream,
+        path::Path,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use kylver_core::{Action, Size, WindowId};
+    use kylver_gpu::{
+        DecorationRenderHost, DecorationSurfaceId, MemfdPanelHost, VulkanHostContext,
+    };
+    use kylver_tokens::ThemeStore;
+    use smithay::reexports::wayland_server::Display;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        protocol::{wl_compositor, wl_registry, wl_surface},
+    };
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    use super::{SceneRenderState, sync_window_decorations_with_renderer};
+    use crate::state::{ClientState, KylverState};
+
+    #[derive(Default)]
+    struct TestWaylandClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for TestWaylandClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for TestWaylandClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for TestWaylandClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for TestWaylandClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for TestWaylandClient {
+        fn event(
+            _: &mut Self,
+            xdg_surf: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surf.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for TestWaylandClient {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    fn pump_client(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        conn: &Connection,
+        queue: &mut wayland_client::EventQueue<TestWaylandClient>,
+        client: &mut TestWaylandClient,
+    ) {
+        for _ in 0..4 {
+            let _ = conn.flush();
+            display.dispatch_clients(state).expect("dispatch server");
+            display.flush_clients().expect("flush server");
+            if let Some(guard) = queue.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(client).expect("dispatch client");
+        }
+    }
+
+    fn step_16ms(state: &mut KylverState) -> bool {
+        state.last_tick = Instant::now()
+            .checked_sub(Duration::from_millis(16))
+            .unwrap_or(state.last_tick);
+        state.tick_animations()
+    }
+
+    #[test]
+    fn sync_window_decorations_fast_path_skip_and_transient_nine_slice_routing() {
+        let ctx = VulkanHostContext::new()
+            .or_else(|_| VulkanHostContext::new_headless_fallback())
+            .expect("init VulkanHostContext");
+        let panel_host = MemfdPanelHost::new_offscreen(ctx);
+        let mut deco_host =
+            DecorationRenderHost::new_offscreen(panel_host.context()).expect("decoration host");
+        let mut scene = SceneRenderState::new();
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-render-fastpath-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<TestWaylandClient>();
+        let qh = queue.handle();
+        let mut client = TestWaylandClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+
+        // Map two real Wayland toplevels so `state.windows` and `state.core` are both populated.
+        let s1 = compositor.create_surface(&qh, ());
+        let x1 = wm_base.get_xdg_surface(&s1, &qh, ());
+        let t1 = x1.get_toplevel(&qh, ());
+        s1.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let s2 = compositor.create_surface(&qh, ());
+        let x2 = wm_base.get_xdg_surface(&s2, &qh, ());
+        let _t2 = x2.get_toplevel(&qh, ());
+        s2.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let mut ids: Vec<WindowId> = state.windows.keys().copied().collect();
+        ids.sort();
+        assert_eq!(ids.len(), 2);
+        let (w1, w2) = (ids[0], ids[1]);
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        // Settle initial spawn animations and run an initial decoration sync.
+        for _ in 0..200 {
+            if !step_16ms(&mut state) {
+                break;
+            }
+        }
+        assert!(!state.decorations_dirty);
+        assert!(!state.ssd_engine.is_window_transitioning(w1, true));
+        assert!(!state.ssd_engine.is_window_transitioning(w2, true));
+
+        let _ = sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        );
+        let (u1, o1) = scene.window_decoration_surface_ids(w1);
+        assert!(
+            matches!(u1, Some(DecorationSurfaceId::NineSlicePatch(_)))
+                || matches!(o1, Some(DecorationSurfaceId::NineSlicePatch(_))),
+            "settled window must use shared NineSlicePatch cache: underlay={u1:?}, overlay={o1:?}"
+        );
+
+        // 1. Cursor-only pointer motion frames inside the focused window MUST hit the O(1) skip
+        //    with zero full syncs and zero GPU renders.
+        let w2_rect = state.visual_pose(w2).expect("w2 pose").rect;
+        let w2_cx = f64::from(w2_rect.x + w2_rect.width * 0.5);
+        let w2_cy = f64::from(w2_rect.y + w2_rect.height * 0.5);
+        let runs_settled = scene.deco_sync_full_runs;
+        let renders_settled = deco_host.render_count();
+
+        for i in 0..10 {
+            let dx = f64::from(i) * 3.0;
+            state.apply_pointer_motion((w2_cx + dx, w2_cy).into(), 100 + i * 8);
+            assert!(!step_16ms(&mut state));
+            let updated = sync_window_decorations_with_renderer(
+                &mut state,
+                &panel_host,
+                &mut deco_host,
+                &mut scene,
+                None,
+            );
+            assert!(!updated, "cursor-only frame must return false");
+        }
+        let _ = state.apply_relative_pointer_motion((2.0, 1.0).into(), (2.0, 1.0).into(), 200, 200);
+        assert!(!step_16ms(&mut state));
+        assert!(!sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        ));
+        assert_eq!(
+            scene.deco_sync_full_runs, runs_settled,
+            "cursor-only pointer motion frames must not execute full decoration sync"
+        );
+        assert_eq!(
+            deco_host.render_count(),
+            renders_settled,
+            "cursor-only pointer motion frames must execute zero GPU renders"
+        );
+
+        // 2. Focus change while `decorations_dirty == true` (pre-tick sync) must NOT poison the
+        //    skip cache, and once ticked, transitioning 9-slice passes route to `WindowNineSlice`
+        //    without bloating the shared `NineSlicePatch` LRU cache.
+        state.dispatch(Action::FocusWindow { id: w1 });
+        assert!(state.decorations_dirty);
+        let before_dirty_sync = scene.deco_sync_full_runs;
+        let _ = sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        );
+        assert_eq!(scene.deco_sync_full_runs, before_dirty_sync + 1);
+
+        // Advance one 16ms frame so SSD focus spring starts transitioning.
+        assert!(step_16ms(&mut state));
+        assert!(!state.decorations_dirty);
+        assert!(
+            state.ssd_engine.is_window_transitioning(w1, true),
+            "newly focused window must be mid-SSD transition"
+        );
+        let patch_count_before_transition = deco_host.patch_cache_len();
+        let runs_before_transition = scene.deco_sync_full_runs;
+        let _ = sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        );
+        assert_eq!(
+            scene.deco_sync_full_runs,
+            runs_before_transition + 1,
+            "decoration spring tick must invalidate fast-path skip"
+        );
+        let (u1_mid, o1_mid) = scene.window_decoration_surface_ids(w1);
+        assert_eq!(
+            u1_mid,
+            Some(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 0,
+            }),
+            "transitioning 9-slice underlay must route to WindowNineSlice"
+        );
+        assert_eq!(
+            o1_mid,
+            Some(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 1,
+            }),
+            "transitioning 9-slice overlay must route to WindowNineSlice"
+        );
+
+        // Step several mid-transition frames: shared patch cache must not grow!
+        for _ in 0..5 {
+            if !state.ssd_engine.is_window_transitioning(w1, true) {
+                break;
+            }
+            let _ = step_16ms(&mut state);
+            if !state.ssd_engine.is_window_transitioning(w1, true) {
+                break;
+            }
+            let _ = sync_window_decorations_with_renderer(
+                &mut state,
+                &panel_host,
+                &mut deco_host,
+                &mut scene,
+                None,
+            );
+            assert_eq!(
+                deco_host.patch_cache_len(),
+                patch_count_before_transition,
+                "mid-transition 9-slice frames must not pollute shared NineSlicePatch LRU"
+            );
+        }
+
+        // Step until the SSD spring settles and verify the exact settle tick re-runs sync and
+        // switches back to shared `NineSlicePatch` while keeping `WindowNineSlice` backings warm!
+        let mut saw_settle = false;
+        for _ in 0..240 {
+            let was_trans = state.ssd_engine.is_window_transitioning(w1, true);
+            let _ = step_16ms(&mut state);
+            if was_trans && !state.ssd_engine.is_window_transitioning(w1, true) {
+                let runs_before_settle = scene.deco_sync_full_runs;
+                let _ = sync_window_decorations_with_renderer(
+                    &mut state,
+                    &panel_host,
+                    &mut deco_host,
+                    &mut scene,
+                    None,
+                );
+                assert_eq!(
+                    scene.deco_sync_full_runs,
+                    runs_before_settle + 1,
+                    "settle tick must trigger sync to swap back to NineSlicePatch"
+                );
+                saw_settle = true;
+                break;
+            }
+        }
+        assert!(saw_settle, "SSD focus spring must settle within 240 frames");
+
+        let (u1_settled, o1_settled) = scene.window_decoration_surface_ids(w1);
+        assert!(
+            matches!(u1_settled, Some(DecorationSurfaceId::NineSlicePatch(_))),
+            "settled underlay must switch back to shared NineSlicePatch, got {u1_settled:?}"
+        );
+        assert!(
+            matches!(o1_settled, Some(DecorationSurfaceId::NineSlicePatch(_))),
+            "settled overlay must switch back to shared NineSlicePatch, got {o1_settled:?}"
+        );
+        assert!(
+            scene.has_decoration_backing(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 0,
+            }) && scene.has_decoration_backing(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 1,
+            }),
+            "warm WindowNineSlice backings must remain retained until window closes"
+        );
+
+        // Once settled, subsequent idle frames hit the O(1) fast-path skip again.
+        let runs_after_focus_settle = scene.deco_sync_full_runs;
+        assert!(!sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        ));
+        assert_eq!(scene.deco_sync_full_runs, runs_after_focus_settle);
+
+        // 3. Window metadata change invalidates the fast-path skip.
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "com.example.editor".to_owned(),
+            title: "Editor".to_owned(),
+        });
+        let _ = step_16ms(&mut state);
+        let runs_before_meta = scene.deco_sync_full_runs;
+        let _ = sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        );
+        assert_eq!(
+            scene.deco_sync_full_runs,
+            runs_before_meta + 1,
+            "WindowMetadataChanged must invalidate sync_window_decorations skip cache"
+        );
+
+        // 4. Theme reload / roundness change invalidates the fast-path skip.
+        let _ = state.set_theme_roundness(150);
+        let _ = step_16ms(&mut state);
+        let runs_before_theme = scene.deco_sync_full_runs;
+        let _ = sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        );
+        assert_eq!(
+            scene.deco_sync_full_runs,
+            runs_before_theme + 1,
+            "theme roundness reload must invalidate sync_window_decorations skip cache"
+        );
+
+        // 5. Closing `w1` prunes its `WindowNineSlice` backings via both `prune_closed` and
+        //    `sync_window_decorations`.
+        let only_w2: HashSet<WindowId> = [w2].into_iter().collect();
+        scene.prune_closed(&only_w2);
+        assert!(
+            !scene.has_decoration_backing(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 0,
+            }),
+            "prune_closed must release WindowNineSlice backing for closed window"
+        );
+        assert!(
+            !scene.has_decoration_backing(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 1,
+            }),
+            "prune_closed must release WindowNineSlice overlay backing for closed window"
+        );
+        t1.destroy();
+        x1.destroy();
+        s1.destroy();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!state.windows.contains_key(&w1));
+    }
 }
