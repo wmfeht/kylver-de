@@ -202,7 +202,9 @@ pub struct OverlayBlocker {
     pub visible: bool,
     /// Requested frosted-glass backdrop blur radius in pixels (retained for P2 overlay promotion).
     pub blur_px: u32,
-    /// Effective alpha opacity in `0..=255` (`0` is fully transparent and non-obstructing).
+    /// Effective alpha opacity in `0..=255` (`0` is non-obstructing unless `blur_px > 0` or the
+    /// blocker is [`OverlayBlockerKind::CaptureInProgress`] /
+    /// [`OverlayBlockerKind::ActiveDragOrCrossfade`]).
     pub opacity_u8: u8,
 }
 
@@ -213,9 +215,11 @@ pub enum DirectScanoutFallbackReason {
     NoCandidate,
     /// The top-most candidate does not exactly cover the physical output rectangle.
     NotFullscreen,
-    /// The top-most candidate is not fully opaque (`!is_opaque` or `opacity < 0.999`).
+    /// The top-most candidate is not fully opaque (`!is_opaque` or `opacity` outside
+    /// `[0.999, 1.0]`).
     NotOpaque,
-    /// Candidate `scale`, `rotation`, or `buffer_transform` does not match the output.
+    /// Output scale is invalid, or candidate `scale`, `rotation`, or `buffer_transform` does not
+    /// match the output.
     TransformMismatch,
     /// Candidate has server-side decorations that must be rendered by the compositor.
     HasSsd,
@@ -223,7 +227,8 @@ pub enum DirectScanoutFallbackReason {
     HasPopupOrSubsurface,
     /// Candidate has an active spring animation or resize crossfade.
     ActiveAnimationOrCrossfade,
-    /// A visible, non-transparent overlay intersects the output.
+    /// A visible, active overlay (non-zero opacity, backdrop blur, or drag/crossfade) obstructs
+    /// the output.
     ObstructedByOverlay(OverlayBlockerKind),
     /// A software cursor is visible on the output and no KMS hardware cursor plane is active.
     SoftwareCursorActive,
@@ -381,19 +386,26 @@ impl DirectScanoutStats {
 /// Evaluation order:
 /// 1. Global blockers (`CaptureInProgress`, `ColorTransformRequiresComposite`, and
 ///    `SoftwareCursorActive` when `!caps.has_hardware_cursor`).
-/// 2. Visible, non-transparent overlays whose bounding rectangle intersects the physical output.
-/// 3. Top-most candidate eligibility: exact fullscreen coverage (`< 0.5px` tolerance), identity
-///    `scale` (`|scale - 1.0| < 1e-4`), zero `rotation` (`|rotation| < 1e-4`), matching
-///    `buffer_transform`, full opaqueness (`opacity >= 0.999 && is_opaque`), no SSD, no subsurfaces
-///    or popups, no active animation/crossfade, explicit sync availability, and KMS primary plane
-///    `(fourcc, modifier)` support.
+/// 2. Visible overlapping overlay blockers:
+///    - [`OverlayBlockerKind::ActiveDragOrCrossfade`] blocks regardless of `opacity_u8` whenever
+///      the output has valid positive dimensions and `rect` is zero-sized (`0×0`), non-finite, or
+///      intersects the output.
+///    - Other visual overlays block when `opacity_u8 > 0 || blur_px > 0` (since a `blur_px > 0`
+///      frosted-glass region still blurs the backdrop even at `opacity_u8 == 0`) and `rect`
+///      intersects the output or has any non-finite component on a valid output.
+/// 3. Top-most candidate eligibility: exact fullscreen coverage (`< 0.5px` tolerance on all four
+///    edges), valid positive output `scale`, identity candidate `scale` (`|scale - 1.0| < 1e-4`),
+///    zero `rotation` (`|rotation| < 1e-4`), matching `buffer_transform`, full finite opaqueness
+///    (`0.999 <= opacity <= 1.0 + 1e-4 && is_opaque`), no SSD, no subsurfaces or popups, no active
+///    animation/crossfade, explicit sync availability, and KMS primary plane `(fourcc, modifier)`
+///    support.
 #[must_use]
 pub fn evaluate_direct_scanout(
     caps: &OutputScanoutCaps,
     candidates: &[ScanoutCandidateSurface],
     blockers: &[OverlayBlocker],
 ) -> DirectScanoutDecision {
-    let output_rect = caps.output_rect();
+    let output_valid = caps.output_size.width > 0 && caps.output_size.height > 0;
 
     // 1. Global blockers first.
     if blockers
@@ -416,7 +428,7 @@ pub fn evaluate_direct_scanout(
             b.visible
                 && b.kind == OverlayBlockerKind::SoftwareCursor
                 && b.opacity_u8 > 0
-                && rects_intersect(b.rect, output_rect)
+                && blocker_obstructs_output(b.rect, caps.output_size)
         })
     {
         return DirectScanoutDecision::Composite {
@@ -426,16 +438,30 @@ pub fn evaluate_direct_scanout(
 
     // 2. Visible overlapping overlay blockers.
     for blocker in blockers {
-        if matches!(
-            blocker.kind,
-            OverlayBlockerKind::CaptureInProgress | OverlayBlockerKind::SoftwareCursor
-        ) {
+        if !blocker.visible {
             continue;
         }
-        if blocker.visible && blocker.opacity_u8 > 0 && rects_intersect(blocker.rect, output_rect) {
-            return DirectScanoutDecision::Composite {
-                reason: DirectScanoutFallbackReason::ObstructedByOverlay(blocker.kind),
-            };
+        match blocker.kind {
+            OverlayBlockerKind::CaptureInProgress | OverlayBlockerKind::SoftwareCursor => {}
+            OverlayBlockerKind::ActiveDragOrCrossfade => {
+                let is_zero_sized = blocker.rect.width == 0.0 && blocker.rect.height == 0.0;
+                if (output_valid && is_zero_sized)
+                    || blocker_obstructs_output(blocker.rect, caps.output_size)
+                {
+                    return DirectScanoutDecision::Composite {
+                        reason: DirectScanoutFallbackReason::ObstructedByOverlay(blocker.kind),
+                    };
+                }
+            }
+            _ => {
+                if (blocker.opacity_u8 > 0 || blocker.blur_px > 0)
+                    && blocker_obstructs_output(blocker.rect, caps.output_size)
+                {
+                    return DirectScanoutDecision::Composite {
+                        reason: DirectScanoutFallbackReason::ObstructedByOverlay(blocker.kind),
+                    };
+                }
+            }
         }
     }
 
@@ -452,7 +478,11 @@ pub fn evaluate_direct_scanout(
         };
     }
 
-    if !((candidate.scale - 1.0).abs() < TRANSFORM_EPSILON
+    if !(caps.scale.is_finite()
+        && caps.scale > 0.0
+        && candidate.scale.is_finite()
+        && (candidate.scale - 1.0).abs() < TRANSFORM_EPSILON
+        && candidate.rotation.is_finite()
         && candidate.rotation.abs() < TRANSFORM_EPSILON
         && candidate.buffer_transform == caps.transform)
     {
@@ -461,7 +491,11 @@ pub fn evaluate_direct_scanout(
         };
     }
 
-    if !(candidate.opacity >= OPACITY_OPAQUE_THRESHOLD && candidate.is_opaque) {
+    if !(candidate.opacity.is_finite()
+        && candidate.opacity >= OPACITY_OPAQUE_THRESHOLD
+        && candidate.opacity <= 1.0 + TRANSFORM_EPSILON
+        && candidate.is_opaque)
+    {
         return DirectScanoutDecision::Composite {
             reason: DirectScanoutFallbackReason::NotOpaque,
         };
@@ -506,8 +540,8 @@ pub fn evaluate_direct_scanout(
 }
 
 /// Returns `true` if `rect` matches `(0, 0, output_size.width, output_size.height)` within
-/// [`FULLSCREEN_TOLERANCE_PX`]. Non-finite coordinates or non-positive outputs always return
-/// `false`.
+/// [`FULLSCREEN_TOLERANCE_PX`] across origin, dimensions, and right/bottom edges. Non-finite
+/// coordinates or non-positive outputs always return `false`.
 fn covers_output_exact(rect: Rect, output_size: Size) -> bool {
     if output_size.width <= 0 || output_size.height <= 0 {
         return false;
@@ -518,19 +552,38 @@ fn covers_output_exact(rect: Rect, output_size: Size) -> bool {
         && rect.y.abs() < FULLSCREEN_TOLERANCE_PX
         && (rect.width - out_w).abs() < FULLSCREEN_TOLERANCE_PX
         && (rect.height - out_h).abs() < FULLSCREEN_TOLERANCE_PX
+        && (rect.x + rect.width - out_w).abs() < FULLSCREEN_TOLERANCE_PX
+        && (rect.y + rect.height - out_h).abs() < FULLSCREEN_TOLERANCE_PX
 }
 
-/// Returns `true` if two axis-aligned half-open rectangles have non-empty area overlap.
+/// Returns `true` if all four components of `rect` are finite.
+const fn rect_is_finite(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
+}
+
+/// Returns `true` if a blocker rectangle obstructs an output of `output_size`.
+///
+/// When `output_size` has valid positive dimensions, any non-finite blocker coordinate is treated
+/// conservatively as obstructing so invalid bounds fail closed to GPU compositing.
+fn blocker_obstructs_output(blocker_rect: Rect, output_size: Size) -> bool {
+    if output_size.width <= 0 || output_size.height <= 0 {
+        return false;
+    }
+    if !rect_is_finite(blocker_rect) {
+        return true;
+    }
+    let output_rect = Rect::new(
+        0.0,
+        0.0,
+        output_size.width as f32,
+        output_size.height as f32,
+    );
+    rects_intersect(blocker_rect, output_rect)
+}
+
+/// Returns `true` if two finite axis-aligned half-open rectangles have non-empty area overlap.
 fn rects_intersect(a: Rect, b: Rect) -> bool {
-    if !a.x.is_finite()
-        || !a.y.is_finite()
-        || !a.width.is_finite()
-        || !a.height.is_finite()
-        || !b.x.is_finite()
-        || !b.y.is_finite()
-        || !b.width.is_finite()
-        || !b.height.is_finite()
-    {
+    if !rect_is_finite(a) || !rect_is_finite(b) {
         return false;
     }
     if a.width <= 0.0 || a.height <= 0.0 || b.width <= 0.0 || b.height <= 0.0 {
@@ -654,6 +707,21 @@ mod tests {
             evaluate_direct_scanout(&caps, &[edge_w], &[]).fallback_reason(),
             Some(DirectScanoutFallbackReason::NotFullscreen)
         );
+
+        // Opposite-sign drift accumulates past 0.5px on the right/bottom edge and must fail.
+        let mut right_edge_drift = fullscreen_game_candidate();
+        right_edge_drift.rect = Rect::new(-0.4, 0.0, 1919.6, 1080.0);
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[right_edge_drift], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+
+        let mut bottom_edge_drift = fullscreen_game_candidate();
+        bottom_edge_drift.rect = Rect::new(0.0, 0.4, 1920.0, 1080.4);
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[bottom_edge_drift], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
     }
 
     #[test]
@@ -687,13 +755,20 @@ mod tests {
             Some(DirectScanoutFallbackReason::NotFullscreen)
         );
 
-        let mut zero_out = sample_caps();
-        zero_out.output_size = Size::new(0, 1080);
-        assert_eq!(
-            evaluate_direct_scanout(&zero_out, &[fullscreen_game_candidate()], &[])
-                .fallback_reason(),
-            Some(DirectScanoutFallbackReason::NotFullscreen)
-        );
+        for invalid_size in [
+            Size::new(0, 1080),
+            Size::new(1920, 0),
+            Size::new(-1920, 1080),
+            Size::new(1920, -1080),
+        ] {
+            let mut invalid_out = sample_caps();
+            invalid_out.output_size = invalid_size;
+            assert_eq!(
+                evaluate_direct_scanout(&invalid_out, &[fullscreen_game_candidate()], &[])
+                    .fallback_reason(),
+                Some(DirectScanoutFallbackReason::NotFullscreen)
+            );
+        }
     }
 
     #[test]
@@ -707,19 +782,15 @@ mod tests {
             Some(DirectScanoutFallbackReason::NotOpaque)
         );
 
-        let mut fading = fullscreen_game_candidate();
-        fading.opacity = 0.998;
-        assert_eq!(
-            evaluate_direct_scanout(&caps, &[fading], &[]).fallback_reason(),
-            Some(DirectScanoutFallbackReason::NotOpaque)
-        );
-
-        let mut nan_opacity = fullscreen_game_candidate();
-        nan_opacity.opacity = f32::NAN;
-        assert_eq!(
-            evaluate_direct_scanout(&caps, &[nan_opacity], &[]).fallback_reason(),
-            Some(DirectScanoutFallbackReason::NotOpaque)
-        );
+        for bad_opacity in [0.998, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5] {
+            let mut bad_candidate = fullscreen_game_candidate();
+            bad_candidate.opacity = bad_opacity;
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[bad_candidate], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::NotOpaque),
+                "opacity {bad_opacity} must fail with NotOpaque"
+            );
+        }
 
         // Threshold 0.999 with is_opaque == true passes.
         let mut threshold_ok = fullscreen_game_candidate();
@@ -731,19 +802,36 @@ mod tests {
     fn direct_scanout_rejects_transform_scale_and_rotation_mismatches() {
         let caps = sample_caps();
 
-        let mut scaled = fullscreen_game_candidate();
-        scaled.scale = 1.001;
-        assert_eq!(
-            evaluate_direct_scanout(&caps, &[scaled], &[]).fallback_reason(),
-            Some(DirectScanoutFallbackReason::TransformMismatch)
-        );
+        for bad_scale in [1.001, 0.999, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut scaled = fullscreen_game_candidate();
+            scaled.scale = bad_scale;
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[scaled], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::TransformMismatch),
+                "candidate scale {bad_scale} must fail with TransformMismatch"
+            );
+        }
 
-        let mut rotated = fullscreen_game_candidate();
-        rotated.rotation = 0.001;
-        assert_eq!(
-            evaluate_direct_scanout(&caps, &[rotated], &[]).fallback_reason(),
-            Some(DirectScanoutFallbackReason::TransformMismatch)
-        );
+        for bad_rotation in [0.001, -0.001, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut rotated = fullscreen_game_candidate();
+            rotated.rotation = bad_rotation;
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[rotated], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::TransformMismatch),
+                "candidate rotation {bad_rotation} must fail with TransformMismatch"
+            );
+        }
+
+        for bad_output_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+            let mut invalid_scale_caps = sample_caps();
+            invalid_scale_caps.scale = bad_output_scale;
+            assert_eq!(
+                evaluate_direct_scanout(&invalid_scale_caps, &[fullscreen_game_candidate()], &[])
+                    .fallback_reason(),
+                Some(DirectScanoutFallbackReason::TransformMismatch),
+                "output scale {bad_output_scale} must fail with TransformMismatch"
+            );
+        }
 
         let mut transform_diff = fullscreen_game_candidate();
         transform_diff.buffer_transform = OutputTransform::Rotate90;
@@ -752,8 +840,9 @@ mod tests {
             Some(DirectScanoutFallbackReason::TransformMismatch)
         );
 
-        // Non-normal transforms succeed when candidate and output transforms match identically.
+        // Non-normal transforms and fractional positive output scale succeed when matched.
         let mut rotated_caps = sample_caps();
+        rotated_caps.scale = 1.5;
         rotated_caps.transform = OutputTransform::Rotate270;
         let mut matching_candidate = fullscreen_game_candidate();
         matching_candidate.buffer_transform = OutputTransform::Rotate270;
@@ -947,12 +1036,12 @@ mod tests {
                 blur_px: 16,
                 opacity_u8: 230,
             },
-            // Zero-opacity HUD
+            // Zero-opacity, unblurred HUD
             OverlayBlocker {
                 kind: OverlayBlockerKind::HudOrOsd,
                 rect: Rect::new(780.0, 900.0, 360.0, 64.0),
                 visible: true,
-                blur_px: 12,
+                blur_px: 0,
                 opacity_u8: 0,
             },
             // Zero-width / zero-height notification
@@ -990,6 +1079,138 @@ mod tests {
         ];
 
         assert!(evaluate_direct_scanout(&caps, &[candidate], &non_blocking).is_direct_scanout());
+    }
+
+    #[test]
+    fn zero_opacity_frosted_glass_overlay_with_blur_blocks_scanout() {
+        let caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+        let frosted_hud = OverlayBlocker {
+            kind: OverlayBlockerKind::HudOrOsd,
+            rect: Rect::new(780.0, 900.0, 360.0, 64.0),
+            visible: true,
+            blur_px: 12,
+            opacity_u8: 0,
+        };
+
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[candidate], &[frosted_hud]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd
+            ))
+        );
+    }
+
+    #[test]
+    fn active_drag_or_crossfade_blocks_with_zero_rect_or_zero_opacity() {
+        let caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+
+        let zero_rect_drag = OverlayBlocker {
+            kind: OverlayBlockerKind::ActiveDragOrCrossfade,
+            rect: Rect::default(),
+            visible: true,
+            blur_px: 0,
+            opacity_u8: 0,
+        };
+        assert_eq!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[zero_rect_drag])
+                .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::ActiveDragOrCrossfade
+            ))
+        );
+
+        let zero_opacity_intersecting = OverlayBlocker {
+            kind: OverlayBlockerKind::ActiveDragOrCrossfade,
+            rect: Rect::new(200.0, 200.0, 400.0, 300.0),
+            visible: true,
+            blur_px: 0,
+            opacity_u8: 0,
+        };
+        assert_eq!(
+            evaluate_direct_scanout(
+                &caps,
+                std::slice::from_ref(&candidate),
+                &[zero_opacity_intersecting],
+            )
+            .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::ActiveDragOrCrossfade
+            ))
+        );
+
+        // Inactive or strictly off-screen non-zero ActiveDragOrCrossfade does not block.
+        let hidden_drag = OverlayBlocker {
+            visible: false,
+            ..zero_rect_drag
+        };
+        let other_monitor_drag = OverlayBlocker {
+            rect: Rect::new(1920.0, 0.0, 400.0, 300.0),
+            ..zero_opacity_intersecting
+        };
+        assert!(
+            evaluate_direct_scanout(&caps, &[candidate], &[hidden_drag, other_monitor_drag])
+                .is_direct_scanout()
+        );
+    }
+
+    #[test]
+    fn non_finite_blocker_rects_fail_closed_to_composite() {
+        let mut caps = sample_caps();
+        let candidate = fullscreen_game_candidate();
+
+        for bad_rect in [
+            Rect::new(f32::NAN, 0.0, 100.0, 100.0),
+            Rect::new(0.0, f32::INFINITY, 100.0, 100.0),
+            Rect::new(0.0, 0.0, f32::NEG_INFINITY, 100.0),
+            Rect::new(0.0, 0.0, 100.0, f32::NAN),
+        ] {
+            let panel = overlay(OverlayBlockerKind::ShellPanel, bad_rect);
+            assert_eq!(
+                evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[panel])
+                    .fallback_reason(),
+                Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ShellPanel
+                ))
+            );
+
+            let drag = OverlayBlocker {
+                kind: OverlayBlockerKind::ActiveDragOrCrossfade,
+                rect: bad_rect,
+                visible: true,
+                blur_px: 0,
+                opacity_u8: 0,
+            };
+            assert_eq!(
+                evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[drag])
+                    .fallback_reason(),
+                Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ActiveDragOrCrossfade
+                ))
+            );
+        }
+
+        // SoftwareCursor with non-finite rect fails closed to SoftwareCursorActive when no HW
+        // cursor plane is available.
+        caps.has_hardware_cursor = false;
+        let nan_cursor = overlay(
+            OverlayBlockerKind::SoftwareCursor,
+            Rect::new(f32::NAN, 540.0, 24.0, 24.0),
+        );
+        let inf_cursor = overlay(
+            OverlayBlockerKind::SoftwareCursor,
+            Rect::new(960.0, f32::INFINITY, 24.0, 24.0),
+        );
+        assert_eq!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&candidate), &[nan_cursor])
+                .fallback_reason(),
+            Some(DirectScanoutFallbackReason::SoftwareCursorActive)
+        );
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[candidate], &[inf_cursor]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::SoftwareCursorActive)
+        );
     }
 
     #[test]
