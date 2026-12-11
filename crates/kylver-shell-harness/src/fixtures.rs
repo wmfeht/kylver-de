@@ -189,6 +189,7 @@ pub fn build_compositor_snapshot(
     match profile {
         FixtureProfile::Minimal => CompositorSnapshot {
             wayland_display: "kylver-harness-0".to_owned(),
+            xwayland_display: None,
             active_workspace: 1,
             active_layout: "kylver.dwindle".to_owned(),
             available_layouts: layouts,
@@ -275,6 +276,7 @@ pub fn build_compositor_snapshot(
             ];
             CompositorSnapshot {
                 wayland_display: "kylver-harness-0".to_owned(),
+                xwayland_display: None,
                 active_workspace: 1,
                 active_layout: "kylver.dwindle".to_owned(),
                 available_layouts: layouts,
@@ -328,6 +330,7 @@ pub fn build_compositor_snapshot(
         }
         FixtureProfile::Rich => CompositorSnapshot {
             wayland_display: "kylver-harness-0".to_owned(),
+            xwayland_display: None,
             active_workspace: 1,
             active_layout: "kylver.dwindle".to_owned(),
             available_layouts: layouts,

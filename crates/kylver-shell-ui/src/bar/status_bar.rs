@@ -1873,6 +1873,7 @@ mod tests {
         let hub = ServiceHub::offline();
         hub.update_compositor_snapshot(CompositorSnapshot {
             wayland_display: "wayland-test".to_owned(),
+            xwayland_display: None,
             active_workspace: active_ws,
             active_layout: "dwindle".to_owned(),
             available_layouts: vec![

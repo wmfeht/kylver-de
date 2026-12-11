@@ -3,7 +3,7 @@
 
 use std::{
     os::fd::{AsFd, OwnedFd},
-    process::Stdio,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -135,6 +135,10 @@ impl XWaylandHost {
                             state.xwm = Some(wm);
                             state.xwayland_display = Some(display_str.clone());
                             state.xwayland_client = Some(xwayland_client.clone());
+                            state.push_shell_state_snapshot();
+                            if !state.headless_mode {
+                                sync_activation_environment(&state.socket_name, &display_str);
+                            }
                             info!(
                                 display = %display_str,
                                 "XWayland ready (Steam and X11 apps enabled)"
@@ -502,6 +506,7 @@ impl XwmHandler for KylverState {
         self.xwm = None;
         self.xwayland_display = None;
         self.xwayland_client = None;
+        self.push_shell_state_snapshot();
         self.override_redirect_windows.clear();
         let x11_ids: Vec<WindowId> = self.x11_to_window.values().copied().collect();
         self.x11_to_window.clear();
@@ -651,4 +656,26 @@ pub fn should_auto_float_x11(window: &X11Surface) -> bool {
         return true;
     }
     false
+}
+
+/// Best-effort propagation of `WAYLAND_DISPLAY` and `DISPLAY` to the user's D-Bus and `systemd
+/// --user` activation environments once XWayland is ready, so D-Bus-activated helpers, Steam,
+/// and Electron/X11 services launched outside direct compositor children inherit Kylver's XWayland
+/// display.
+fn sync_activation_environment(wayland_display: &str, xwayland_display: &str) {
+    let _ = Command::new("dbus-update-activation-environment")
+        .args([
+            "--systemd",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XDG_SESSION_TYPE",
+        ])
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .env("DISPLAY", xwayland_display)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }

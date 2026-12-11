@@ -552,7 +552,8 @@ pub fn spawn_trusted_shell_with_args(
     cmd.args(args)
         .env("WAYLAND_SOCKET", child_fd.to_string())
         .env("WAYLAND_DISPLAY", socket_name)
-        .env("XDG_SESSION_TYPE", "wayland");
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("DISPLAY");
 
     let mut child = cmd
         .spawn()

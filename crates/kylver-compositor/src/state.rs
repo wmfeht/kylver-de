@@ -1098,6 +1098,7 @@ impl KylverState {
 
         CompositorSnapshot {
             wayland_display: self.socket_name.clone(),
+            xwayland_display: self.xwayland_display.clone(),
             active_workspace: self.core.active_workspace(),
             active_layout: self.core.active_layout_id().to_owned(),
             available_layouts: self.core.available_layouts().to_vec(),
