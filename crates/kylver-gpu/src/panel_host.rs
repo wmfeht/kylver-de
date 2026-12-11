@@ -611,9 +611,15 @@ impl MemfdPanelHost {
     /// on the next [`Self::encode_dirty_panels`] call.
     ///
     /// Immediately updates the panel's cached [`PanelGlassSpec`] and `wants_next_frame` metadata.
+    /// If an earlier un-encoded commit is already queued and carries incremental dirty `R8` glyph
+    /// atlas rows, those rows are copied into [`MirrorAtlas`] on CPU (`pread`, zero GPU work)
+    /// before being superseded so coalesced commits never drop newly rasterized glyphs.
     ///
     /// # Errors
-    /// Returns [`GpuError::PanelNotFound`] if `panel_id` is not registered.
+    /// Returns [`GpuError::PanelNotFound`] if `panel_id` is not registered, or
+    /// [`GpuError::ShmRing`] / [`GpuError::AtlasWidthUnsupported`] /
+    /// [`GpuError::AtlasHeightExceeded`] if syncing a superseded pending commit's dirty atlas rows
+    /// fails.
     pub fn queue_commit(
         &mut self,
         panel_id: PanelId,
@@ -623,6 +629,7 @@ impl MemfdPanelHost {
             .panels
             .get_mut(&panel_id)
             .ok_or(GpuError::PanelNotFound(panel_id))?;
+        sync_superseded_pending_commit(panel)?;
         panel.last_glass = commit.glass;
         panel.last_wants_next_frame = commit.wants_next_frame;
         panel.pending_commit = Some(commit);
@@ -667,6 +674,8 @@ impl MemfdPanelHost {
     /// panel updates and [`crate::SceneCompositor::encode_scene_pass`] share one
     /// `wgpu::CommandEncoder` and one `wgpu::Queue::submit`.
     ///
+    /// - If a previously queued commit was awaiting [`Self::encode_dirty_panels`], its incremental
+    ///   dirty `R8` atlas rows are first synced into [`MirrorAtlas`] so glyphs are never dropped.
     /// - If `commit.frame_seq` matches the previously rendered frame and the panel target has not
     ///   been invalidated, performs **zero** `memfd` reads and **zero** GPU work and returns
     ///   `Ok(false)`.
@@ -692,12 +701,14 @@ impl MemfdPanelHost {
             .panels
             .get_mut(&panel_id)
             .ok_or(GpuError::PanelNotFound(panel_id))?;
-        panel.pending_commit = None;
+        sync_superseded_pending_commit(panel)?;
         encode_panel_commit(&self.ctx, panel, commit, encoder)
     }
 
     /// Ingests a `kylver_shell_panel_v1.commit_frame` notification for `panel_id`.
     ///
+    /// - If a previously queued commit was awaiting [`Self::encode_dirty_panels`], its incremental
+    ///   dirty `R8` atlas rows are first synced into [`MirrorAtlas`] so glyphs are never dropped.
     /// - If `commit.frame_seq` matches the previously rendered frame and the panel target has not
     ///   been invalidated by a resize, ring re-attach, or GPU reset, performs **zero** `memfd`
     ///   reads and **zero** GPU work and returns `Ok(false)`.
@@ -723,7 +734,7 @@ impl MemfdPanelHost {
             .panels
             .get_mut(&panel_id)
             .ok_or(GpuError::PanelNotFound(panel_id))?;
-        panel.pending_commit = None;
+        sync_superseded_pending_commit(panel)?;
 
         if !panel.needs_rerender && panel.last_frame_seq == Some(commit.frame_seq) {
             panel.last_glass = commit.glass;
@@ -804,6 +815,20 @@ impl MemfdPanelHost {
         }
         Ok(())
     }
+}
+
+/// Copies any un-synced incremental dirty `R8` glyph atlas rows from a superseded pending commit
+/// into `panel.atlas` via CPU `pread` (zero GPU work) so coalesced commits between VSyncs never
+/// drop newly rasterized glyphs.
+fn sync_superseded_pending_commit(panel: &mut MemfdPanelSurface) -> Result<(), GpuError> {
+    let Some(prev) = panel.pending_commit.take() else {
+        return Ok(());
+    };
+    if let Some(ring) = panel.ring.as_ref() {
+        ring.layout().validate_commit(&prev)?;
+        let _dirty = panel.atlas.sync_from_ring(ring, &prev)?;
+    }
+    Ok(())
 }
 
 /// Validates and decodes a panel commit from its `ShmRingReader`, syncs `MirrorAtlas`, prepares

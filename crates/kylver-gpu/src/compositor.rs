@@ -13,8 +13,8 @@
 //! and `WP-B9`/`WP-B10` presentation backends to batch an entire output VSync into **one**
 //! `wgpu::Queue::submit`.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -23,7 +23,7 @@ use std::sync::mpsc;
 use bytemuck::{Pod, Zeroable};
 use kylver_core::{Rect, WindowId, WindowPose};
 use rune::render::{Instance, OFFSCREEN_FORMAT, Renderer};
-use rune::text::Atlas;
+use rune::text::{ATLAS_SIZE, Atlas};
 use tracing::trace;
 
 use crate::client_import::{
@@ -339,15 +339,25 @@ struct SsdSurfaceTarget {
     // Field order is load-bearing: `view` MUST drop before `_texture`.
     view: wgpu::TextureView,
     _texture: wgpu::Texture,
+    renderer: Renderer,
     width: u32,
     height: u32,
     generation: u64,
     last_instances_bytes: Vec<u8>,
     needs_render: bool,
+    // Per-surface pending dirty row bands per glyph atlas page (`0` = primary page, `1..` = overflow).
+    pending_atlas_dirty: Vec<Option<(u32, u32)>>,
+    // When true (newly created renderer or after atlas reset), upload all populated CPU atlas rows
+    // even if `atlas.dirty` is `None`.
+    needs_full_atlas_upload: bool,
 }
 
 impl SsdSurfaceTarget {
-    fn new(device: &wgpu::Device, width: u32, height: u32, generation: u64) -> Self {
+    fn create_target_texture(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::TextureView, wgpu::Texture) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kylver-ssd-surface-tex"),
             size: wgpu::Extent3d {
@@ -365,40 +375,105 @@ impl SsdSurfaceTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Self {
+        (view, texture)
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        generation: u64,
+    ) -> Result<Self, GpuError> {
+        let renderer =
+            Renderer::try_new(device, OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
+        let (view, texture) = Self::create_target_texture(device, width, height);
+        Ok(Self {
             view,
             _texture: texture,
+            renderer,
             width,
             height,
             generation,
             last_instances_bytes: Vec::new(),
             needs_render: true,
+            pending_atlas_dirty: Vec::new(),
+            needs_full_atlas_upload: true,
+        })
+    }
+
+    fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32, generation: u64) {
+        let (view, texture) = Self::create_target_texture(device, width, height);
+        self.view = view;
+        self._texture = texture;
+        self.width = width;
+        self.height = height;
+        self.generation = generation;
+        self.needs_render = true;
+    }
+
+    fn record_dirty_rows(&mut self, page: usize, rows: (u32, u32)) {
+        if self.needs_full_atlas_upload || rows.0 >= rows.1 {
+            return;
         }
+        if self.pending_atlas_dirty.len() <= page {
+            self.pending_atlas_dirty.resize(page + 1, None);
+        }
+        self.pending_atlas_dirty[page] = union_row_range(self.pending_atlas_dirty[page], rows);
+    }
+
+    fn mark_full_atlas_upload(&mut self) {
+        self.needs_full_atlas_upload = true;
+        self.pending_atlas_dirty.clear();
+        self.needs_render = true;
     }
 }
 
-/// Integrated Rune renderer and pooled per-window offscreen textures for [`SceneItem::SsdOverlay`].
+fn union_row_range(existing: Option<(u32, u32)>, incoming: (u32, u32)) -> Option<(u32, u32)> {
+    if incoming.0 >= incoming.1 {
+        return existing;
+    }
+    Some(match existing {
+        Some((a0, a1)) => (a0.min(incoming.0), a1.max(incoming.1)),
+        None => incoming,
+    })
+}
+
+fn populated_page_rows(data: &[u8], shelf_rows: u32) -> u32 {
+    let data_rows = u32::try_from(data.len() / (ATLAS_SIZE as usize)).unwrap_or(ATLAS_SIZE);
+    shelf_rows.max(data_rows).min(ATLAS_SIZE)
+}
+
+/// Integrated per-window Rune renderers and pooled offscreen textures for [`SceneItem::SsdOverlay`].
+///
+/// Each window owns an independent [`Renderer`] (matching [`crate::MemfdPanelSurface`]) so multiple
+/// dirty SSD overlays can safely encode into a single shared `wgpu::CommandEncoder` without
+/// clobbering uniform or instance buffers. Incoming CPU `Atlas` dirty row bands and reset events
+/// are fanned out to every tracked surface so no surface misses newly rasterized glyphs.
 struct SsdGpuHost {
-    renderer: Option<Renderer>,
     surfaces: HashMap<WindowId, SsdSurfaceTarget>,
     next_generation: u64,
     last_atlas_resets: Option<u64>,
+    rendered_this_frame: HashSet<WindowId>,
 }
 
 impl SsdGpuHost {
     fn new() -> Self {
         Self {
-            renderer: None,
             surfaces: HashMap::new(),
             next_generation: 1,
             last_atlas_resets: None,
+            rendered_this_frame: HashSet::new(),
         }
     }
 
+    fn begin_frame(&mut self) {
+        self.rendered_this_frame.clear();
+    }
+
     fn reset(&mut self) {
-        self.renderer = None;
         self.surfaces.clear();
         self.last_atlas_resets = None;
+        self.rendered_this_frame.clear();
     }
 
     fn evict(&mut self, window_id: WindowId) -> bool {
@@ -412,9 +487,38 @@ impl SsdGpuHost {
         self.surfaces.retain(|&id, _| predicate(id));
     }
 
+    /// Consumes pending dirty row bands and reset counters from the shared CPU `atlas` and fans
+    /// them out to every existing per-window `SsdSurfaceTarget` so each surface's `Renderer`
+    /// uploads all newly rasterized glyphs when it next renders.
+    fn sync_shared_atlas_dirty(&mut self, atlas: &mut Atlas) {
+        let current_resets = atlas.resets();
+        let atlas_was_reset = self
+            .last_atlas_resets
+            .is_some_and(|prev| prev != current_resets);
+        self.last_atlas_resets = Some(current_resets);
+
+        if atlas_was_reset {
+            for slot in self.surfaces.values_mut() {
+                slot.mark_full_atlas_upload();
+            }
+        }
+
+        let page_count = atlas.page_count();
+        for page in 0..page_count {
+            if let Some((_x0, y0, _x1, y1)) = atlas.take_dirty_rect(page)
+                && y0 < y1
+            {
+                for slot in self.surfaces.values_mut() {
+                    slot.record_dirty_rows(page, (y0, y1));
+                }
+            }
+        }
+    }
+
     /// Ensures the offscreen SSD texture for `item` is up to date, encoding a Rune render pass
     /// into `encoder` only when the window's dimensions, instance stream, or glyph atlas reset
-    /// state changed. Returns `(generation, did_render)`.
+    /// state changed. Guards against rendering the same `WindowId` twice in one `CommandEncoder`.
+    /// Returns `(generation, did_render)`.
     fn prepare_and_encode(
         &mut self,
         ctx: &VulkanHostContext,
@@ -422,41 +526,32 @@ impl SsdGpuHost {
         item: &SsdDrawItem<'_>,
         atlas: &mut Atlas,
     ) -> Result<(u64, bool), GpuError> {
+        // Guard against duplicate `WindowId` entries in the same `CommandEncoder`: calling
+        // `prepare_lists` twice on the same `Renderer` before submit would overwrite its buffers.
+        if self.rendered_this_frame.contains(&item.window_id)
+            && let Some(slot) = self.surfaces.get(&item.window_id)
+        {
+            return Ok((slot.generation, false));
+        }
+
         let width = sanitize_surface_dim(item.pose.rect.width, ctx.device());
         let height = sanitize_surface_dim(item.pose.rect.height, ctx.device());
 
-        let current_resets = atlas.resets();
-        if self.last_atlas_resets != Some(current_resets) {
-            self.last_atlas_resets = Some(current_resets);
-            for slot in self.surfaces.values_mut() {
-                slot.needs_render = true;
-            }
-        }
-
         let slot = match self.surfaces.entry(item.window_id) {
             Entry::Occupied(mut occupied) => {
-                let existing = occupied.get();
+                let existing = occupied.get_mut();
                 if existing.width != width || existing.height != height {
                     let generation = self.next_generation;
                     self.next_generation = self.next_generation.wrapping_add(1).max(1);
-                    occupied.insert(SsdSurfaceTarget::new(
-                        ctx.device(),
-                        width,
-                        height,
-                        generation,
-                    ));
+                    existing.resize(ctx.device(), width, height, generation);
                 }
                 occupied.into_mut()
             }
             Entry::Vacant(vacant) => {
                 let generation = self.next_generation;
                 self.next_generation = self.next_generation.wrapping_add(1).max(1);
-                vacant.insert(SsdSurfaceTarget::new(
-                    ctx.device(),
-                    width,
-                    height,
-                    generation,
-                ))
+                let created = SsdSurfaceTarget::new(ctx.device(), width, height, generation)?;
+                vacant.insert(created)
             }
         };
 
@@ -466,27 +561,52 @@ impl SsdGpuHost {
             return Ok((slot.generation, false));
         }
 
-        let renderer = match &mut self.renderer {
-            Some(r) => r,
-            None => {
-                let created = Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT)
-                    .map_err(GpuError::RendererInit)?;
-                self.renderer.insert(created)
+        // Stage ONLY this surface's required glyph atlas uploads onto `atlas` right before
+        // `slot.renderer.prepare_lists` consumes them.
+        if slot.needs_full_atlas_upload {
+            atlas.invalidate();
+            let p0_rows = populated_page_rows(&atlas.data, atlas.page_rows(0));
+            if p0_rows > 0 {
+                atlas.dirty = union_row_range(atlas.dirty, (0, p0_rows));
             }
-        };
+            for page_idx in 0..atlas.pages.len() {
+                let shelf_rows = atlas.page_rows(page_idx + 1);
+                let rows = populated_page_rows(&atlas.pages[page_idx].data, shelf_rows);
+                if rows > 0 {
+                    atlas.pages[page_idx].dirty =
+                        union_row_range(atlas.pages[page_idx].dirty, (0, rows));
+                }
+            }
+            slot.pending_atlas_dirty.clear();
+            slot.needs_full_atlas_upload = false;
+        } else {
+            if let Some(dirty_p0) = slot.pending_atlas_dirty.first_mut().and_then(Option::take) {
+                atlas.dirty = union_row_range(atlas.dirty, dirty_p0);
+            }
+            for (page_idx, pending) in slot.pending_atlas_dirty.iter_mut().skip(1).enumerate() {
+                if let Some(dirty_rows) = pending.take()
+                    && let Some(page) = atlas.pages.get_mut(page_idx)
+                {
+                    page.dirty = union_row_range(page.dirty, dirty_rows);
+                }
+            }
+            slot.pending_atlas_dirty.clear();
+        }
 
-        let _ranges = renderer.prepare_lists(
+        let _ranges = slot.renderer.prepare_lists(
             ctx.device(),
             ctx.queue(),
             atlas,
             &[item.instances],
             (width, height),
         );
-        renderer.draw(encoder, &slot.view, [0.0, 0.0, 0.0, 0.0]);
+        slot.renderer
+            .draw(encoder, &slot.view, [0.0, 0.0, 0.0, 0.0]);
 
         slot.last_instances_bytes.clear();
         slot.last_instances_bytes.extend_from_slice(raw_bytes);
         slot.needs_render = false;
+        self.rendered_this_frame.insert(item.window_id);
         Ok((slot.generation, true))
     }
 
@@ -832,6 +952,7 @@ impl SceneCompositor {
     pub fn begin_frame(&mut self) {
         self.frame_index = self.frame_index.wrapping_add(1);
         self.slot_cursor = 0;
+        self.ssd.begin_frame();
         self.stats = SceneCompositorStats {
             cached_bind_groups: self.gpu.cached_bind_groups.len(),
             uniform_slab_capacity: self.gpu.uniform_capacity,
@@ -910,8 +1031,12 @@ impl SceneCompositor {
 
         self.gpu.ensure_pipeline(device, target_format);
 
-        // Phase 1: Rasterize any dirty in-compositor Rune SSD overlays BEFORE opening the main
-        // scene render pass (sharing the exact same `CommandEncoder`).
+        // Phase 1: Fan out shared CPU atlas dirty rows to per-window SSD surfaces, then rasterize
+        // any dirty in-compositor Rune SSD overlays BEFORE opening the main scene render pass
+        // (sharing the exact same `CommandEncoder`).
+        if let Some(atlas) = resources.ssd_atlas.as_deref_mut() {
+            self.ssd.sync_shared_atlas_dirty(atlas);
+        }
         for item in frame.items {
             let SceneItem::SsdOverlay(ssd_item) = item else {
                 continue;
@@ -1092,13 +1217,18 @@ impl SceneCompositor {
         }
 
         // Phase 3: Encode the single render pass into `encoder`.
+        // `frame.clear_color` is documented as straight RGBA; premultiply RGB by alpha to match
+        // the premultiplied-alpha render target and `BlendState::PREMULTIPLIED_ALPHA_BLENDING`.
         let load = match load_op {
-            SceneLoadOp::Clear => wgpu::LoadOp::Clear(wgpu::Color {
-                r: f64::from(frame.clear_color[0]),
-                g: f64::from(frame.clear_color[1]),
-                b: f64::from(frame.clear_color[2]),
-                a: f64::from(frame.clear_color[3]),
-            }),
+            SceneLoadOp::Clear => {
+                let a = clamp_opacity(frame.clear_color[3]);
+                wgpu::LoadOp::Clear(wgpu::Color {
+                    r: f64::from(frame.clear_color[0] * a),
+                    g: f64::from(frame.clear_color[1] * a),
+                    b: f64::from(frame.clear_color[2] * a),
+                    a: f64::from(a),
+                })
+            }
             SceneLoadOp::Load => wgpu::LoadOp::Load,
         };
 
@@ -2328,16 +2458,80 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
+    struct SsdBannerModel {
+        label: &'static str,
+        banner: Color,
+    }
+
+    fn ssd_banner_view(state: &SsdBannerModel, _: &mut Cx<SsdBannerModel>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.05,
+                g: 0.06,
+                b: 0.08,
+                a: 1.0,
+            })
+            .child(el().w_full().h(20.0).fill(state.banner))
+            .child(
+                el().w_full().h(36.0).child(
+                    text(state.label)
+                        .font(TextStyle::new(22.0, 600.0))
+                        .color(Color::WHITE),
+                ),
+            )
+    }
+
+    fn count_white_glyph_pixels(
+        rgba: &[u8],
+        stride_w: u32,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> usize {
+        let mut count = 0_usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = pixel_at(rgba, stride_w, x, y);
+                if p[0] > 180 && p[1] > 180 && p[2] > 180 && p[3] == 255 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     #[test]
     fn ssd_overlays_render_multi_window_in_single_encoder_cache_and_recover_gpu_lost() {
         let mut ctx = VulkanHostContext::new().expect("init VulkanHostContext");
         let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
 
-        // Build two distinct CPU-only Rune SSD instance streams sharing one atlas.
+        let red = Color {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let green = Color {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        };
+
+        // Build two distinct CPU-only Rune SSD instance streams sharing ONE atlas:
+        // Window A: 140x56, bright red banner + "ALPHA"
+        // Window B: 110x56, bright green banner + "OMEGA"
         let mut rt = Runtime::new(
-            TestPanelModel { label: "SSD WIN A" },
-            test_panel_view,
-            (120.0, 48.0),
+            SsdBannerModel {
+                label: "ALPHA",
+                banner: red,
+            },
+            ssd_banner_view,
+            (140.0, 56.0),
             Env::new(true, 1.0),
         );
         rt.set_font_smoothing(FontSmoothing::Off);
@@ -2345,11 +2539,12 @@ mod tests {
         let instances_a = rt.instances.clone();
 
         let _ = rt.update_if(|s, tx| {
-            s.label = "SSD WIN B";
+            s.label = "OMEGA";
+            s.banner = green;
             tx.settle();
             true
         });
-        rt.set_viewport((100.0, 48.0), 1.0);
+        rt.set_viewport((110.0, 56.0), 1.0);
         let _ = rt.frame(0.016);
         let instances_b = rt.instances.clone();
 
@@ -2357,7 +2552,7 @@ mod tests {
             SceneItem::SsdOverlay(SsdDrawItem {
                 window_id: WindowId(1),
                 pose: WindowPose {
-                    rect: Rect::new(10.0, 10.0, 120.0, 48.0),
+                    rect: Rect::new(10.0, 10.0, 140.0, 56.0),
                     ..WindowPose::default()
                 },
                 instances: &instances_a,
@@ -2365,20 +2560,21 @@ mod tests {
             SceneItem::SsdOverlay(SsdDrawItem {
                 window_id: WindowId(2),
                 pose: WindowPose {
-                    rect: Rect::new(150.0, 10.0, 100.0, 48.0),
+                    rect: Rect::new(160.0, 10.0, 110.0, 56.0),
                     ..WindowPose::default()
                 },
                 instances: &instances_b,
             }),
         ];
         let frame = SceneFrame {
-            output_width: 260,
+            output_width: 280,
             output_height: 80,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items,
         };
 
-        // Frame 1: both SSD overlays rasterize in one encoder.
+        // Frame 1: both distinct SSD overlays rasterize in ONE CommandEncoder with zero
+        // cross-contamination of colors, viewports, or text glyphs.
         let mut resources = SceneResources {
             ssd_atlas: Some(&mut rt.text.atlas),
             ..SceneResources::default()
@@ -2389,11 +2585,29 @@ mod tests {
         assert_eq!(compositor.stats().ssd_renders_last_frame, 2);
         assert_eq!(compositor.stats().bind_groups_created_last_frame, 2);
 
-        // Both windows' blue top banners must appear in their respective screen regions.
-        let win_a_px = pixel_at(&rgba_1, 260, 20, 18);
-        let win_b_px = pixel_at(&rgba_1, 260, 160, 18);
-        assert!(win_a_px[2] > 180, "window A SSD missing: {win_a_px:?}");
-        assert!(win_b_px[2] > 180, "window B SSD missing: {win_b_px:?}");
+        // Window A banner at (25, 18) must be bright RED (no green bleed from Window B).
+        let win_a_px = pixel_at(&rgba_1, 280, 25, 18);
+        assert!(
+            win_a_px[0] > 200 && win_a_px[1] < 60 && win_a_px[2] < 60 && win_a_px[3] == 255,
+            "window A SSD must have distinct bright red banner, got {win_a_px:?}"
+        );
+        // Window B banner at (175, 18) must be bright GREEN (no red bleed from Window A).
+        let win_b_px = pixel_at(&rgba_1, 280, 175, 18);
+        assert!(
+            win_b_px[1] > 190 && win_b_px[0] < 60 && win_b_px[2] < 80 && win_b_px[3] == 255,
+            "window B SSD must have distinct bright green banner, got {win_b_px:?}"
+        );
+        // Both "ALPHA" (Window A) and "OMEGA" (Window B) glyphs must render cleanly.
+        let glyphs_a = count_white_glyph_pixels(&rgba_1, 280, 10, 30, 150, 66);
+        let glyphs_b = count_white_glyph_pixels(&rgba_1, 280, 160, 30, 270, 66);
+        assert!(
+            glyphs_a > 25,
+            "expected visible 'ALPHA' glyphs in window A, got {glyphs_a}"
+        );
+        assert!(
+            glyphs_b > 25,
+            "expected visible 'OMEGA' glyphs in window B, got {glyphs_b}"
+        );
 
         // Frame 2: unchanged SSD instances -> 0 Rune SSD passes and 0 bind-group allocations.
         let mut resources_2 = SceneResources {
@@ -2407,7 +2621,110 @@ mod tests {
         assert_eq!(compositor.stats().bind_groups_created_last_frame, 0);
         assert_eq!(rgba_1, rgba_2);
 
-        // Simulate GPU_LOST and recover cleanly.
+        // Frame 3 & 4: verify incremental atlas dirty fan-out across windows!
+        // Rasterize brand-new glyphs "QUARTZ" while ONLY Window A changes on Frame 3;
+        // then switch Window B to "QUARTZ" on Frame 4 when `atlas.dirty` is already `None`.
+        let _ = rt.update_if(|s, tx| {
+            s.label = "QUARTZ";
+            s.banner = red;
+            tx.settle();
+            true
+        });
+        rt.set_viewport((140.0, 56.0), 1.0);
+        let _ = rt.frame(0.032);
+        let instances_a_quartz = rt.instances.clone();
+        assert!(
+            rt.text.atlas.dirty.is_some(),
+            "new glyphs 'QUARTZ' must mark shared CPU atlas dirty"
+        );
+
+        let items_frame3 = [
+            SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: WindowId(1),
+                pose: WindowPose {
+                    rect: Rect::new(10.0, 10.0, 140.0, 56.0),
+                    ..WindowPose::default()
+                },
+                instances: &instances_a_quartz,
+            }),
+            SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: WindowId(2),
+                pose: WindowPose {
+                    rect: Rect::new(160.0, 10.0, 110.0, 56.0),
+                    ..WindowPose::default()
+                },
+                instances: &instances_b,
+            }),
+        ];
+        let frame_3 = SceneFrame {
+            items: &items_frame3,
+            ..frame
+        };
+        let mut resources_3 = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let _rgba_3 = compositor
+            .render_offscreen_rgba(&ctx, &frame_3, &mut resources_3)
+            .expect("render frame 3 (window A dirty)");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 1);
+
+        // Now build Window B using "QUARTZ" (already in CPU atlas -> atlas.dirty == None!).
+        let _ = rt.update_if(|s, tx| {
+            s.label = "QUARTZ";
+            s.banner = green;
+            tx.settle();
+            true
+        });
+        rt.set_viewport((110.0, 56.0), 1.0);
+        let _ = rt.frame(0.048);
+        let instances_b_quartz = rt.instances.clone();
+        assert_eq!(
+            rt.text.atlas.dirty, None,
+            "reusing already-rasterized 'QUARTZ' glyphs leaves atlas.dirty == None"
+        );
+
+        let items_frame4 = [
+            SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: WindowId(1),
+                pose: WindowPose {
+                    rect: Rect::new(10.0, 10.0, 140.0, 56.0),
+                    ..WindowPose::default()
+                },
+                instances: &instances_a_quartz,
+            }),
+            SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: WindowId(2),
+                pose: WindowPose {
+                    rect: Rect::new(160.0, 10.0, 110.0, 56.0),
+                    ..WindowPose::default()
+                },
+                instances: &instances_b_quartz,
+            }),
+        ];
+        let frame_4 = SceneFrame {
+            items: &items_frame4,
+            ..frame
+        };
+        let mut resources_4 = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let rgba_4 = compositor
+            .render_offscreen_rgba(&ctx, &frame_4, &mut resources_4)
+            .expect("render frame 4 (window B picks up fanned-out QUARTZ glyphs)");
+        assert_eq!(compositor.stats().ssd_renders_last_frame, 1);
+        let glyphs_b_quartz = count_white_glyph_pixels(&rgba_4, 280, 160, 30, 270, 66);
+        assert!(
+            glyphs_b_quartz > 25,
+            "window B must render fanned-out 'QUARTZ' glyphs even when atlas.dirty == None, got {glyphs_b_quartz}"
+        );
+
+        // Simulate GPU_LOST and recover cleanly with ZERO manual `atlas.dirty` workaround!
+        assert_eq!(
+            rt.text.atlas.dirty, None,
+            "atlas.dirty must be None before GPU_LOST recovery test"
+        );
         ctx.mark_lost();
         assert!(ctx.gpu_lost());
         ctx.recreate().expect("recreate VulkanHostContext");
@@ -2415,19 +2732,54 @@ mod tests {
             .reset_for_gpu_lost(&ctx)
             .expect("reset SceneCompositor after GPU_LOST");
 
-        // Mark atlas dirty so recreated Rune renderer uploads all glyph rows cleanly.
-        let atlas_rows = u32::try_from(rt.text.atlas.data.len() / (ATLAS_SIZE as usize))
-            .expect("atlas rows fit u32");
-        rt.text.atlas.dirty = Some((0, atlas_rows));
-        let mut resources_3 = SceneResources {
+        let mut resources_5 = SceneResources {
             ssd_atlas: Some(&mut rt.text.atlas),
             ..SceneResources::default()
         };
-        let rgba_3 = compositor
-            .render_offscreen_rgba(&ctx, &frame, &mut resources_3)
-            .expect("render after GPU_LOST recovery");
+        let rgba_5 = compositor
+            .render_offscreen_rgba(&ctx, &frame_4, &mut resources_5)
+            .expect("render after GPU_LOST recovery with atlas.dirty == None");
         assert_eq!(compositor.stats().ssd_renders_last_frame, 2);
-        assert_eq!(rgba_1, rgba_3);
+        assert_eq!(
+            rgba_4, rgba_5,
+            "SSD surfaces (including all glyphs) must recover identically after GPU_LOST without manual atlas.dirty intervention"
+        );
+
+        // Duplicate `WindowId` in the same CommandEncoder must only encode one Rune SSD pass.
+        let dup_items = [
+            SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: WindowId(9),
+                pose: WindowPose {
+                    rect: Rect::new(10.0, 10.0, 140.0, 56.0),
+                    ..WindowPose::default()
+                },
+                instances: &instances_a,
+            }),
+            SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: WindowId(9),
+                pose: WindowPose {
+                    rect: Rect::new(10.0, 10.0, 140.0, 56.0),
+                    ..WindowPose::default()
+                },
+                instances: &instances_a_quartz,
+            }),
+        ];
+        let dup_frame = SceneFrame {
+            items: &dup_items,
+            ..frame
+        };
+        let mut resources_dup = SceneResources {
+            ssd_atlas: Some(&mut rt.text.atlas),
+            ..SceneResources::default()
+        };
+        let _ = compositor
+            .render_offscreen_rgba(&ctx, &dup_frame, &mut resources_dup)
+            .expect("render duplicate WindowId safely");
+        assert_eq!(
+            compositor.stats().ssd_renders_last_frame,
+            1,
+            "duplicate WindowId in one CommandEncoder must not overwrite its Renderer twice"
+        );
     }
 
     #[test]
@@ -2674,5 +3026,273 @@ mod tests {
         assert!(panel_after.texture_view().is_some());
         assert_eq!(panel_after.texture_format(), rune::render::OFFSCREEN_FORMAT);
         assert!(panel_after.target_generation() > gen_before);
+    }
+
+    #[test]
+    fn coalesced_queue_commit_preserves_superseded_dirty_atlas_rows() {
+        let panel_w = 220_u32;
+        let panel_h = 64_u32;
+
+        let mut rt = Runtime::new(
+            TestPanelModel {
+                label: "COALESCED GLYPHS",
+            },
+            test_panel_view,
+            (panel_w as f32, panel_h as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+
+        let layout = RingLayout::new(4096, ATLAS_SIZE, ATLAS_SIZE).expect("ring layout");
+        let writer = ShmRingWriter::create("kylver-coalesced-atlas", layout).expect("writer");
+        let reader =
+            ShmRingReader::from_fd(writer.try_clone_fd().expect("clone"), writer.byte_size())
+                .expect("reader");
+
+        // Commit 1 (slot 0): carries newly rasterized dirty R8 glyph rows.
+        let commit_1 = write_panel_to_ring(&mut rt, &writer, 0, 1);
+        assert!(
+            commit_1.atlas_dirty_y_end > commit_1.atlas_dirty_y_start,
+            "commit_1 must carry dirty atlas rows"
+        );
+
+        // Commit 2 (slot 1): references the exact same glyphs with 0..0 dirty rows!
+        let _ = rt.frame(0.016);
+        let commit_2 = write_panel_to_ring(&mut rt, &writer, 1, 2);
+        assert_eq!(
+            (commit_2.atlas_dirty_y_start, commit_2.atlas_dirty_y_end),
+            (0, 0),
+            "commit_2 must have zero new dirty atlas rows"
+        );
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let panel_id = PanelId(55);
+        panel_host
+            .register_panel(panel_id, "coalesced-panel", panel_w, panel_h)
+            .expect("register");
+        panel_host
+            .attach_ring(panel_id, reader)
+            .expect("attach ring");
+
+        // Queue commit_1 and immediately supersede it with commit_2 BEFORE encode_dirty_panels.
+        panel_host
+            .queue_commit(panel_id, commit_1)
+            .expect("queue commit 1");
+        panel_host
+            .queue_commit(panel_id, commit_2)
+            .expect("queue commit 2 superseding commit 1");
+
+        let mut compositor =
+            SceneCompositor::new(panel_host.context()).expect("init SceneCompositor");
+        let target = panel_host
+            .context()
+            .device()
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("kylver-coalesced-out"),
+                size: wgpu::Extent3d {
+                    width: panel_w,
+                    height: panel_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder =
+            panel_host
+                .context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-coalesced-enc"),
+                });
+        let encoded = panel_host
+            .encode_dirty_panels(&mut encoder)
+            .expect("encode coalesced commit");
+        assert_eq!(
+            encoded, 1,
+            "coalesced commits must execute 1 GPU panel pass"
+        );
+
+        let items = [SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ShellPanel(panel_id),
+            quad: SceneQuad::new(WindowPose {
+                rect: Rect::new(0.0, 0.0, panel_w as f32, panel_h as f32),
+                ..WindowPose::default()
+            }),
+        }];
+        let frame = SceneFrame {
+            output_width: panel_w,
+            output_height: panel_h,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items,
+        };
+        let mut resources = SceneResources {
+            panels: Some(&panel_host),
+            ..SceneResources::default()
+        };
+        compositor
+            .encode_scene_pass(
+                panel_host.context(),
+                &mut encoder,
+                &target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &frame,
+                &mut resources,
+            )
+            .expect("encode scene pass");
+        let _sub = panel_host.context().queue().submit([encoder.finish()]);
+
+        let rgba = readback_texture_rgba(panel_host.context(), &target, panel_w, panel_h)
+            .expect("readback coalesced panel");
+        let lit = count_white_glyph_pixels(&rgba, panel_w, 0, 20, panel_w, panel_h);
+        assert!(
+            lit > 40,
+            "glyphs rasterized in superseded commit_1 must survive coalescing into commit_2, got {lit}"
+        );
+    }
+
+    #[test]
+    fn multi_pass_mid_frame_slab_growth_and_premultiplied_clear_color() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        // 1. Verify straight-RGBA `SceneFrame::clear_color` is premultiplied on Clear.
+        let clear_frame = SceneFrame {
+            output_width: 16,
+            output_height: 16,
+            clear_color: [1.0, 0.5, 0.0, 0.5],
+            items: &[],
+        };
+        let mut empty_res = SceneResources::default();
+        let cleared = compositor
+            .render_offscreen_rgba(&ctx, &clear_frame, &mut empty_res)
+            .expect("render premultiplied clear");
+        let cp = pixel_at(&cleared, 16, 8, 8);
+        assert!(
+            cp[0].abs_diff(128) <= 2
+                && cp[1].abs_diff(64) <= 2
+                && cp[2] == 0
+                && cp[3].abs_diff(128) <= 2,
+            "straight clear_color [1.0, 0.5, 0.0, 0.5] must clear to premultiplied (~128, ~64, 0, ~128), got {cp:?}"
+        );
+
+        // 2. Multi-pass single-encoder mid-frame uniform slab growth:
+        //    Pass 1 draws 50 red quads (fits inside initial 64-slot slab).
+        //    Pass 2 draws 30 blue quads in the SAME CommandEncoder (50 + 30 = 80 > 64 -> slab
+        //    grows mid-encoder!). Both Pass 1 and Pass 2 must render intact.
+        let mut pass1_items = Vec::with_capacity(50);
+        for i in 0..50_u32 {
+            let x = (i % 10) as f32 * 4.0;
+            let y = (i / 10) as f32 * 4.0;
+            pass1_items.push(SceneItem::SolidRect {
+                pose: WindowPose {
+                    rect: Rect::new(x, y, 4.0, 4.0),
+                    ..WindowPose::default()
+                },
+                corner_radius_px: 0.0,
+                color: [1.0, 0.0, 0.0, 1.0],
+            });
+        }
+        let mut pass2_items = Vec::with_capacity(30);
+        for i in 0..30_u32 {
+            let x = (i % 10) as f32 * 4.0;
+            let y = 20.0 + (i / 10) as f32 * 4.0;
+            pass2_items.push(SceneItem::SolidRect {
+                pose: WindowPose {
+                    rect: Rect::new(x, y, 4.0, 4.0),
+                    ..WindowPose::default()
+                },
+                corner_radius_px: 0.0,
+                color: [0.0, 0.0, 1.0, 1.0],
+            });
+        }
+
+        let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-midframe-grow-target"),
+            size: wgpu::Extent3d {
+                width: 40,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let pass1_frame = SceneFrame {
+            output_width: 40,
+            output_height: 32,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &pass1_items,
+        };
+        let pass2_frame = SceneFrame {
+            output_width: 40,
+            output_height: 32,
+            clear_color: [0.0, 0.0, 0.0, 0.0],
+            items: &pass2_items,
+        };
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-midframe-grow-enc"),
+            });
+        compositor.begin_frame();
+        compositor
+            .encode_pass(
+                &ctx,
+                &mut encoder,
+                &view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &pass1_frame,
+                &mut empty_res,
+                SceneLoadOp::Clear,
+            )
+            .expect("pass 1");
+        assert_eq!(compositor.stats().uniform_slab_grows_last_frame, 0);
+
+        compositor
+            .encode_pass(
+                &ctx,
+                &mut encoder,
+                &view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &pass2_frame,
+                &mut empty_res,
+                SceneLoadOp::Load,
+            )
+            .expect("pass 2 triggering mid-frame slab growth");
+        assert_eq!(compositor.stats().uniform_slab_grows_last_frame, 1);
+        assert_eq!(compositor.stats().draws_last_frame, 80);
+
+        let _sub = ctx.queue().submit([encoder.finish()]);
+        let rgba = readback_texture_rgba(&ctx, &target, 40, 32).expect("readback mid-frame grow");
+
+        // Verify Pass 1 red quads (y in 0..20) and Pass 2 blue quads (y in 20..32) both rendered intact.
+        for &(x, y) in &[(2, 2), (38, 2), (18, 10), (38, 18)] {
+            assert_eq!(
+                pixel_at(&rgba, 40, x, y),
+                [255, 0, 0, 255],
+                "pass 1 red quad at ({x}, {y}) must survive mid-frame slab growth"
+            );
+        }
+        for &(x, y) in &[(2, 22), (38, 22), (18, 26), (38, 30)] {
+            assert_eq!(
+                pixel_at(&rgba, 40, x, y),
+                [0, 0, 255, 255],
+                "pass 2 blue quad at ({x}, {y}) must render cleanly after mid-frame slab growth"
+            );
+        }
     }
 }
