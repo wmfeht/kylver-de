@@ -233,10 +233,16 @@ pub struct KylverState {
     /// Stateful Rune SSD engine (token look cache, spring transitions, Instance compiler).
     pub ssd_engine: SsdEngine,
     /// Set to `true` whenever decoration-relevant window, layout, theme, or plugin state changes.
-    decorations_dirty: bool,
+    pub(crate) decorations_dirty: bool,
+    /// Monotonic revision bumped whenever managed window membership, metadata (`app_id`/`title`),
+    /// or floating state changes (used by the O(1) `sync_window_decorations` fast-path skip key).
+    metadata_revision: u64,
     /// Counts `sync_window_decorations_state` invocations in unit tests.
     #[cfg(test)]
     decoration_sync_count: usize,
+    /// Counts `refresh_tab_badge_cache` invocations in unit tests.
+    #[cfg(test)]
+    tab_badge_refresh_count: usize,
     /// Live `notify` filesystem watcher for `.luau` layout, decoration, and workflow hot-reloads.
     pub plugin_watcher: Option<PluginWatcher>,
     /// Live `notify` filesystem watcher for layered `theme.toml` and `themes/*.toml` reloads.
@@ -567,8 +573,11 @@ impl KylverState {
             decoration_registry,
             ssd_engine,
             decorations_dirty: true,
+            metadata_revision: 0,
             #[cfg(test)]
             decoration_sync_count: 0,
+            #[cfg(test)]
+            tab_badge_refresh_count: 0,
             plugin_watcher,
             theme_watcher,
             theme_store,
@@ -674,15 +683,23 @@ impl KylverState {
         std::mem::take(&mut self.pending_syncobj_sources)
     }
 
+    /// Returns a monotonic revision counter bumped whenever managed window membership,
+    /// `app_id`/`title` metadata, or floating state changes.
+    #[must_use]
+    pub(crate) const fn metadata_revision(&self) -> u64 {
+        self.metadata_revision
+    }
+
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted [`Effect`]s.
     pub fn dispatch(&mut self, action: Action) {
         let was_overview = self.core.is_overview_active();
-        if !was_overview {
+        let entering_overview =
+            !was_overview && matches!(action, Action::OpenOverview | Action::ToggleOverview);
+        if entering_overview {
             self.refresh_tab_badge_cache();
         }
-        if !was_overview
-            && matches!(action, Action::OpenOverview | Action::ToggleOverview)
+        if entering_overview
             && let Some(swipe) = self.active_swipe.take()
             && swipe.fingers == 3
         {
@@ -702,6 +719,34 @@ impl KylverState {
                 self.execute_effect(effect);
             }
         }
+        if matches!(
+            action,
+            Action::WindowMetadataChanged { .. }
+                | Action::WindowAdded { .. }
+                | Action::WindowRemoved { .. }
+                | Action::ToggleFloating { .. }
+                | Action::ToggleFocusedFloating
+                | Action::SetFloatingRect { .. }
+        ) {
+            self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        }
+        let skip_tab_badge_refresh = matches!(
+            action,
+            Action::FocusWindow { .. }
+                | Action::UpdateGrab { .. }
+                | Action::WindowCommittedSize { .. }
+                | Action::OverviewHoverWindow(_)
+                | Action::OverviewPanCamera(_)
+                | Action::OverviewFilterAppend(_)
+                | Action::OverviewFilterPop
+                | Action::OverviewFilterPopWord
+                | Action::OverviewFilterClear
+                | Action::OverviewSetFilter(_)
+                | Action::LayoutGesture {
+                    phase: GesturePhase::Update,
+                    ..
+                }
+        );
         let should_broadcast = !matches!(
             action,
             Action::UpdateGrab { .. }
@@ -747,7 +792,9 @@ impl KylverState {
             self.deactivate_pointer_constraint();
         } else {
             self.overview_pan_drag = false;
-            self.refresh_tab_badge_cache();
+            if !skip_tab_badge_refresh {
+                self.refresh_tab_badge_cache();
+            }
         }
         // Keep visual state synchronized immediately for snapped live drags and newly opened windows.
         let animations_enabled = self.theme_store.snapshot().tokens.motion.animations_enabled;
@@ -763,6 +810,10 @@ impl KylverState {
     }
 
     fn refresh_tab_badge_cache(&mut self) {
+        #[cfg(test)]
+        {
+            self.tab_badge_refresh_count += 1;
+        }
         let ws = self.core.active_workspace();
         self.tab_badge_cache.retain(|&(cached_ws, id), _| {
             cached_ws != ws
@@ -771,7 +822,13 @@ impl KylverState {
                     .window(id)
                     .is_some_and(|w| w.workspace == cached_ws)
         });
-        for win in self.core.windows_back_to_front() {
+        for &id in self.core.window_order() {
+            let Some(win) = self.core.window(id) else {
+                continue;
+            };
+            if win.workspace != ws {
+                continue;
+            }
             if let Some(ref strip) = win.desired_pose.tab_strip
                 && strip.tabs.len() > 1
             {
@@ -2524,25 +2581,30 @@ impl KylverState {
             .focus_policy_for(self.core.active_layout_id())
     }
 
-    fn maybe_focus_on_hover(&mut self, under: Option<&FocusTarget>, serial: Serial) {
+    fn maybe_focus_on_hover(
+        &mut self,
+        under: Option<&FocusTarget>,
+        hit_window_id: Option<WindowId>,
+        serial: Serial,
+    ) {
+        let Some(win_id) = hit_window_id else {
+            return;
+        };
+        if self.core.focused_window() == Some(win_id) {
+            return;
+        }
         if self.core.is_overview_active() || self.active_focus_policy() != FocusPolicy::Hover {
             return;
         }
         if self.pointer.is_grabbed()
             || self.core.active_grab().is_some()
             || self.shell.exclusive_keyboard_surface().is_some()
-            || self.popup_surface_under_pointer().is_some()
         {
             return;
         }
         if !matches!(under, Some(FocusTarget::Wayland(_) | FocusTarget::X11(_))) {
             return;
         }
-        let px = self.pointer_location.x as f32;
-        let py = self.pointer_location.y as f32;
-        let Some((win_id, _, _)) = self.window_at_visual(px, py) else {
-            return;
-        };
         if !self
             .core
             .window(win_id)
@@ -2550,7 +2612,7 @@ impl KylverState {
         {
             return;
         }
-        if self.core.focused_window() == Some(win_id) {
+        if self.popup_surface_under_pointer().is_some() {
             return;
         }
         self.dispatch(Action::FocusWindow { id: win_id });
@@ -2751,7 +2813,9 @@ impl KylverState {
         // any pending pointer constraint on the surface under the cursor.
         let next = self.clamp_pointer(self.pointer_location + delta);
         self.pointer_location = next;
-        let under = self.surface_under_pointer();
+        let under_hit = self.surface_under_pointer_with_window();
+        let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
+        let under = under_hit.map(|(target, origin, _)| (target, origin));
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -2769,7 +2833,7 @@ impl KylverState {
             self.try_activate_pointer_constraint(target, origin);
         }
         if delta.x != 0.0 || delta.y != 0.0 {
-            self.maybe_focus_on_hover(under.as_ref().map(|(t, _)| t), serial);
+            self.maybe_focus_on_hover(under.as_ref().map(|(t, _)| t), hit_window_id, serial);
         }
         true
     }
@@ -2801,7 +2865,9 @@ impl KylverState {
 
         self.pointer_location = pos;
         let serial = SERIAL_COUNTER.next_serial();
-        let under = self.surface_under_pointer();
+        let under_hit = self.surface_under_pointer_with_window();
+        let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
+        let under = under_hit.map(|(target, origin, _)| (target, origin));
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -2828,7 +2894,7 @@ impl KylverState {
             self.try_activate_pointer_constraint(target, origin);
         }
         if delta.x != 0.0 || delta.y != 0.0 {
-            self.maybe_focus_on_hover(under.as_ref().map(|(t, _)| t), serial);
+            self.maybe_focus_on_hover(under.as_ref().map(|(t, _)| t), hit_window_id, serial);
         }
     }
 
@@ -3428,57 +3494,81 @@ impl KylverState {
         }
     }
 
+    fn active_window_visual_pose_ref<'a>(
+        &'a self,
+        w: &'a kylver_core::WindowState,
+        sliding: bool,
+    ) -> Option<(&'a WindowPose, f32)> {
+        if let Some(visual) = self.reconciler.visual_pose_ref(w.id) {
+            Some(visual)
+        } else if !sliding {
+            Some((&w.desired_pose, 0.0))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        self.surface_under_pointer_with_window()
+            .map(|(target, origin, _)| (target, origin))
+    }
+
+    fn surface_under_pointer_with_window(
+        &self,
+    ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
         // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows
         //    (Top is skipped while a fullscreen window covers the output).
-        if let Some(hit) = self.shell_panel_under_pointer_in_layers(
+        if let Some((target, origin)) = self.shell_panel_under_pointer_in_layers(
             panel_layer_rank(PanelLayer::Top),
             panel_layer_rank(PanelLayer::Overlay),
         ) {
-            return Some(hit);
+            return Some((target, origin, None));
         }
 
         // 2. Popups and X11 override-redirect menus sit above regular windows and the bar.
-        if let Some(hit) = self.popup_surface_under_pointer() {
-            return Some(hit);
+        if let Some((target, origin)) = self.popup_surface_under_pointer() {
+            return Some((target, origin, None));
         }
 
         // 3. Docked Bar layer panels sit above managed windows (unless fullscreen).
-        if let Some(hit) = self.shell_panel_under_pointer_in_layers(
+        if let Some((target, origin)) = self.shell_panel_under_pointer_in_layers(
             panel_layer_rank(PanelLayer::Bar),
             panel_layer_rank(PanelLayer::Bar),
         ) {
-            return Some(hit);
+            return Some((target, origin, None));
         }
 
         let px = self.pointer_location.x;
         let py = self.pointer_location.y;
+        let active_ws = self.core.active_workspace();
+        let sliding = self.reconciler.is_workspace_sliding();
 
-        // Check visible windows front-to-back using Smithay's `under_from_surface_tree` so
-        // Chromium subsurfaces (video overlays, GPU canvases, tab strips) receive exact hits.
-        let mut ordered: Vec<(WindowId, WindowPose)> = self
-            .core
-            .windows_back_to_front()
-            .into_iter()
-            .map(|w| {
-                (
-                    w.id,
-                    self.visual_pose(w.id)
-                        .unwrap_or_else(|| w.desired_pose.clone()),
-                )
-            })
-            .collect();
-        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
-        ordered.reverse();
-
-        for (win_id, pose) in ordered {
-            if pose.hidden {
+        // 4. Find the topmost visible managed window on the active workspace containing `(px, py)`
+        //    in a single zero-clone, zero-allocation pass (ordering by highest `(z_index, id)`),
+        //    then resolve subsurfaces via Smithay's `under_from_surface_tree`.
+        let mut best: Option<(i32, WindowId, f32, f32, f32)> = None;
+        for &win_id in self.core.window_order() {
+            let Some(w) = self.core.window(win_id) else {
+                continue;
+            };
+            if w.workspace != active_ws {
+                continue;
+            }
+            let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
+                continue;
+            };
+            if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
+                continue;
+            }
+            if let Some((best_z, best_id, ..)) = best
+                && (pose.z_index, win_id) <= (best_z, best_id)
+            {
                 continue;
             }
             let vis_w = (pose.rect.width * pose.scale).max(1.0);
             let vis_h = (pose.rect.height * pose.scale).max(1.0);
             let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
-            let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
+            let vis_y = (pose.rect.y + offset_y) + (pose.rect.height - vis_h) * pose.anchor.y;
             if px < f64::from(vis_x)
                 || py < f64::from(vis_y)
                 || px >= f64::from(vis_x + vis_w)
@@ -3486,18 +3576,27 @@ impl KylverState {
             {
                 continue;
             }
-            let Some(window) = self.windows.get(&win_id) else {
+            if self
+                .windows
+                .get(&win_id)
+                .and_then(ManagedWindow::wl_surface)
+                .is_none()
+            {
                 continue;
-            };
-            let Some(wl_surface) = window.wl_surface() else {
-                continue;
-            };
+            }
+            best = Some((pose.z_index, win_id, vis_x, vis_y, pose.scale));
+        }
+
+        if let Some((_, win_id, vis_x, vis_y, scale)) = best
+            && let Some(window) = self.windows.get(&win_id)
+            && let Some(wl_surface) = window.wl_surface()
+        {
             let geo_offset = if window.as_wayland().is_some() {
                 window_geometry_offset(&wl_surface)
             } else {
                 (0, 0).into()
             };
-            let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
+            let pose_scale = f64::from(scale.clamp(0.05, 8.0));
             let surface_origin: Point<f64, Logical> = (
                 f64::from(
                     vis_x.round() as i32 - (f64::from(geo_offset.x) * pose_scale).round() as i32,
@@ -3509,7 +3608,7 @@ impl KylverState {
                 .into();
             let rel: Point<f64, Logical> = (px - surface_origin.x, py - surface_origin.y).into();
             if let ManagedWindow::X11(x11) = window {
-                return Some((FocusTarget::X11(x11.clone()), surface_origin));
+                return Some((FocusTarget::X11(x11.clone()), surface_origin, Some(win_id)));
             }
             if let Some((surf, sub_loc)) = under_from_surface_tree(
                 &wl_surface,
@@ -3522,9 +3621,13 @@ impl KylverState {
                     surface_origin.y + f64::from(sub_loc.y),
                 )
                     .into();
-                return Some((FocusTarget::Wayland(surf), hit_origin));
+                return Some((FocusTarget::Wayland(surf), hit_origin, Some(win_id)));
             }
-            return Some((FocusTarget::Wayland(wl_surface), surface_origin));
+            return Some((
+                FocusTarget::Wayland(wl_surface),
+                surface_origin,
+                Some(win_id),
+            ));
         }
 
         // 5. Bottom and Background shell panels sit behind managed windows.
@@ -3532,6 +3635,7 @@ impl KylverState {
             panel_layer_rank(PanelLayer::Background),
             panel_layer_rank(PanelLayer::Bottom),
         )
+        .map(|(target, origin)| (target, origin, None))
     }
 
     fn popup_surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
@@ -3558,31 +3662,46 @@ impl KylverState {
             }
         }
 
-        // 2. Check native Wayland xdg_popup trees front-to-back.
-        let mut ordered: Vec<(WindowId, WindowPose)> = self
-            .core
-            .windows_back_to_front()
-            .into_iter()
-            .map(|w| {
-                (
-                    w.id,
-                    self.visual_pose(w.id)
-                        .unwrap_or_else(|| w.desired_pose.clone()),
-                )
-            })
-            .collect();
-        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
-        ordered.reverse();
-
-        for (win_id, pose) in ordered {
-            if pose.hidden {
+        // 2. Check native Wayland xdg_popup trees front-to-back without cloning `WindowPose`
+        //    (zero heap allocation in the common case when no popups are active).
+        let active_ws = self.core.active_workspace();
+        let sliding = self.reconciler.is_workspace_sliding();
+        let mut popup_parents: Vec<(i32, WindowId, f32, f32)> = Vec::new();
+        for &win_id in self.core.window_order() {
+            let Some(w) = self.core.window(win_id) else {
+                continue;
+            };
+            if w.workspace != active_ws {
                 continue;
             }
             let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id) else {
                 continue;
             };
-            let win_origin_x = pose.rect.x.round() as i32;
-            let win_origin_y = pose.rect.y.round() as i32;
+            if PopupManager::popups_for_surface(toplevel.wl_surface())
+                .next()
+                .is_none()
+            {
+                continue;
+            }
+            let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
+                continue;
+            };
+            if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
+                continue;
+            }
+            popup_parents.push((pose.z_index, win_id, pose.rect.x, pose.rect.y + offset_y));
+        }
+
+        if popup_parents.len() > 1 {
+            popup_parents.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        }
+
+        for (_, win_id, win_x, win_y) in popup_parents {
+            let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id) else {
+                continue;
+            };
+            let win_origin_x = win_x.round() as i32;
+            let win_origin_y = win_y.round() as i32;
 
             // Collect popups and check topmost (last) first for nested submenus.
             let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
@@ -4934,5 +5053,406 @@ mod tests {
             let _ = step_16ms(&mut state);
         }
         assert_eq!(state.decoration_sync_count, count_settled_out);
+    }
+
+    #[test]
+    fn pointer_motion_hover_focus_respects_policy_hover_focusable_and_workspace_slide() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_registry, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        #[derive(Default)]
+        struct HoverTestClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for HoverTestClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                xdg_surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for HoverTestClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-hover-focus-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<HoverTestClient>();
+        let qh = queue.handle();
+        let mut client = HoverTestClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<HoverTestClient>,
+                    client: &mut HoverTestClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+
+        let s1 = compositor.create_surface(&qh, ());
+        let x1 = wm_base.get_xdg_surface(&s1, &qh, ());
+        let _t1 = x1.get_toplevel(&qh, ());
+        s1.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let s2 = compositor.create_surface(&qh, ());
+        let x2 = wm_base.get_xdg_surface(&s2, &qh, ());
+        let _t2 = x2.get_toplevel(&qh, ());
+        s2.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let mut ids: Vec<WindowId> = state.windows.keys().copied().collect();
+        ids.sort();
+        assert_eq!(ids.len(), 2);
+        let (w1, w2) = (ids[0], ids[1]);
+
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        assert_eq!(state.core.focused_window(), Some(w2));
+        assert_eq!(state.active_focus_policy(), FocusPolicy::Hover);
+
+        let r1 = state.visual_pose(w1).expect("w1 pose").rect;
+        let r2 = state.visual_pose(w2).expect("w2 pose").rect;
+        let p1: Point<f64, Logical> = (
+            f64::from(r1.x + r1.width * 0.5),
+            f64::from(r1.y + r1.height * 0.5),
+        )
+            .into();
+        let p2: Point<f64, Logical> = (
+            f64::from(r2.x + r2.width * 0.5),
+            f64::from(r2.y + r2.height * 0.5),
+        )
+            .into();
+
+        // 1. Absolute pointer motion into w1 hover-focuses w1.
+        state.apply_pointer_motion(p1, 10);
+        assert_eq!(state.core.focused_window(), Some(w1));
+
+        // 2. Relative pointer motion into w2 hover-focuses w2.
+        let delta = p2 - state.pointer_location;
+        assert!(state.apply_relative_pointer_motion(delta, delta, 20, 20_000));
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        // 3. `FocusPolicy::Click` (`kylver.floating`) must NOT hover-focus w1.
+        let _ = state.set_layout("floating").expect("switch to floating");
+        assert_eq!(state.active_focus_policy(), FocusPolicy::Click);
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        let f_r1 = state.visual_pose(w1).expect("w1 floating pose").rect;
+        state.apply_pointer_motion(
+            (
+                f64::from(f_r1.x + f_r1.width * 0.5),
+                f64::from(f_r1.y + f_r1.height * 0.5),
+            )
+                .into(),
+            30,
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2),
+            "FocusPolicy::Click must not hover-focus another window"
+        );
+
+        // 4. `hover_focusable = false` on a peeking edge column in `kylver.scroll` must block
+        //    hover focus even though `surface_under_pointer_with_window` hits the surface.
+        let _ = state.set_layout("scroll").expect("switch to scroll");
+        assert_eq!(state.active_focus_policy(), FocusPolicy::Hover);
+        state.dispatch(Action::FocusWindow { id: w2 });
+        state.dispatch(Action::LayoutCommand {
+            command: "switch_preset_column_width".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        for _ in 0..120 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        let w1_scroll = state.core.window(w1).expect("w1 scroll");
+        assert!(
+            !w1_scroll.desired_pose.hover_focusable,
+            "widened column 2 must leave peeking column 1 with hover_focusable = false"
+        );
+        let w1_vis = state.visual_pose(w1).expect("w1 scroll vis").rect;
+        let peek_x = f64::from(((w1_vis.x + w1_vis.width) * 0.5).clamp(8.0, 40.0));
+        let peek_y = f64::from(w1_vis.y + w1_vis.height * 0.5);
+        state.apply_pointer_motion((peek_x, peek_y).into(), 40);
+        assert_eq!(
+            state
+                .surface_under_pointer_with_window()
+                .and_then(|(_, _, id)| id),
+            Some(w1),
+            "pointer must hit peeking w1 surface"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2),
+            "hover_focusable = false must prevent hover-focusing peeking column w1"
+        );
+
+        // 5. Mid-workspace-slide hit-testing must never phantom-hit an incoming WS 2 window over
+        //    the outgoing WS 1 region.
+        let _ = state.set_layout("master").expect("switch back to master");
+        state.dispatch(Action::SwitchWorkspace(2));
+        let s3 = compositor.create_surface(&qh, ());
+        let x3 = wm_base.get_xdg_surface(&s3, &qh, ());
+        let _t3 = x3.get_toplevel(&qh, ());
+        s3.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let w3 = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != w1 && id != w2)
+            .expect("w3 on WS 2");
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        state.dispatch(Action::SwitchWorkspace(1));
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+
+        // Start slide WS 1 -> WS 2 and step briefly so incoming w3 is still near the bottom.
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert!(state.reconciler.is_workspace_sliding());
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.02, true);
+        let w3_desired = state.core.window(w3).expect("w3").desired_pose.rect;
+        let w3_visual = state.visual_pose(w3).expect("w3 visual").rect;
+        assert!(w3_visual.y > w3_desired.y + 100.0);
+
+        let probe_x = f64::from(w3_desired.x + w3_desired.width * 0.5);
+        let outgoing_y = f64::from(w3_desired.y + 20.0);
+        state.apply_pointer_motion((probe_x, outgoing_y).into(), 50);
+        assert_eq!(
+            state
+                .surface_under_pointer_with_window()
+                .and_then(|(_, _, id)| id),
+            None,
+            "surface_under_pointer_with_window must not phantom-hit incoming w3 over outgoing WS 1 region mid-slide"
+        );
+
+        let incoming_y = f64::from((w3_visual.y + 20.0).min(700.0));
+        state.apply_pointer_motion((probe_x, incoming_y).into(), 60);
+        assert_eq!(
+            state
+                .surface_under_pointer_with_window()
+                .and_then(|(_, _, id)| id),
+            Some(w3),
+            "pointer inside incoming w3 live visual bounds must hit w3"
+        );
+    }
+
+    #[test]
+    fn dispatch_trims_tab_badge_cache_refreshes_while_preserving_overview_badges() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-tab-badge-trim-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.scroll"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState with kylver.scroll");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        let w3 = state.core.allocate_window_id();
+
+        // Each non-skipped action refreshes `tab_badge_cache` exactly ONCE (not twice!).
+        let before = state.tab_badge_refresh_count;
+        state.dispatch(Action::WindowAdded { id: w1 });
+        assert_eq!(state.tab_badge_refresh_count, before + 1);
+        state.dispatch(Action::WindowAdded { id: w2 });
+        assert_eq!(state.tab_badge_refresh_count, before + 2);
+        state.dispatch(Action::WindowAdded { id: w3 });
+        assert_eq!(state.tab_badge_refresh_count, before + 3);
+
+        // Combine w1 and w2 into a tabbed column.
+        state.dispatch(Action::FocusWindow { id: w2 });
+        let before_tab_ops = state.tab_badge_refresh_count;
+        state.dispatch(Action::LayoutCommand {
+            command: "consume_or_expel_left".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        assert_eq!(state.tab_badge_refresh_count, before_tab_ops + 1);
+        state.dispatch(Action::LayoutCommand {
+            command: "toggle_column_tabbed_display".to_owned(),
+            args: std::collections::BTreeMap::new(),
+        });
+        assert_eq!(state.tab_badge_refresh_count, before_tab_ops + 2);
+
+        // High-frequency / focus-only actions MUST skip `refresh_tab_badge_cache()` completely.
+        let count_before_skips = state.tab_badge_refresh_count;
+        state.dispatch(Action::FocusWindow { id: w3 });
+        state.dispatch(Action::FocusWindow { id: w1 });
+        state.dispatch(Action::UpdateGrab {
+            pointer: (100.0, 100.0),
+        });
+        state.dispatch(Action::WindowCommittedSize {
+            id: w1,
+            size: Size::new(640, 700),
+        });
+        state.dispatch(Action::LayoutGesture {
+            phase: GesturePhase::Update,
+            fingers: 3,
+            dx: 12.0,
+            dy: 0.0,
+            vx: 50.0,
+            vy: 0.0,
+        });
+        assert_eq!(
+            state.tab_badge_refresh_count, count_before_skips,
+            "focus-only and high-frequency actions must not scan tab badges"
+        );
+
+        // Entering overview snapshots `tab_badge_cache` exactly ONCE and keeps badges accurate!
+        state.dispatch(Action::OpenOverview);
+        assert_eq!(
+            state.tab_badge_refresh_count,
+            count_before_skips + 1,
+            "entering overview must snapshot tab badges once before stripping tab_strip"
+        );
+        assert_eq!(
+            state.overview_badge_for_window(w1).as_deref(),
+            Some("Tab 1/2")
+        );
+        assert_eq!(
+            state.overview_badge_for_window(w2).as_deref(),
+            Some("Tab 2/2")
+        );
+        assert_eq!(state.overview_badge_for_window(w3), None);
+
+        // Overview hover/pan/filter actions also skip `refresh_tab_badge_cache()`.
+        let count_in_overview = state.tab_badge_refresh_count;
+        state.dispatch(Action::OverviewHoverWindow(Some(w1)));
+        state.dispatch(Action::OverviewPanCamera(24.0));
+        state.dispatch(Action::OverviewFilterAppend("a".to_owned()));
+        state.dispatch(Action::OverviewFilterPop);
+        state.dispatch(Action::OverviewFilterPopWord);
+        state.dispatch(Action::OverviewFilterClear);
+        state.dispatch(Action::OverviewSetFilter("test".to_owned()));
+        assert_eq!(state.tab_badge_refresh_count, count_in_overview);
     }
 }

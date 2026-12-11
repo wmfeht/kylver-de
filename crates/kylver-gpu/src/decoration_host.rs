@@ -28,7 +28,8 @@ use crate::gradient_ring::{GradientRingDraw, GradientRingPipeline};
 const MAX_PATCH_CACHE_ENTRIES: usize = 64;
 /// Quantization bucket size (in pixels) for full-frame per-window decoration targets.
 const BUCKET_STEP_PX: u32 = 128;
-/// Quantization bucket size (in pixels) for compact label pill and tab strip surfaces.
+/// Quantization bucket size (in pixels) for compact label pill, tab strip, and per-window
+/// transient 9-slice surfaces.
 const COMPACT_BUCKET_STEP_PX: u32 = 64;
 /// Minimum CPU row allocation step matching Rune's `ATLAS_CPU_START_ROWS`.
 const ATLAS_CPU_START_ROWS: u32 = 128;
@@ -38,6 +39,15 @@ const ATLAS_CPU_START_ROWS: u32 = 128;
 pub enum DecorationSurfaceId {
     /// Shared canonical 9-slice patch identified by its 64-bit content hash.
     NineSlicePatch(u64),
+    /// Reusable per-window 9-slice patch target used while a window's decoration is actively
+    /// transitioning or running a continuous animation (avoids thrashing the shared steady-state
+    /// 9-slice LRU cache and avoids per-frame Vulkan/DMA-BUF/EGL allocations).
+    WindowNineSlice {
+        /// Owning compositor window ID.
+        window_id: WindowId,
+        /// Pass discriminator (`0` = underlay, `1` = overlay).
+        pass_tag: u8,
+    },
     /// Per-window full-frame surface (`pass_tag`: `0` = underlay, `1` = overlay).
     WindowFullFrame {
         /// Owning compositor window ID.
@@ -64,6 +74,7 @@ pub enum DecorationSurfaceId {
 /// Internal lookup key for bucketed per-window and singleton overview HUD GPU surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WindowSurfaceKey {
+    NineSlice { window_id: WindowId, pass_tag: u8 },
     FullFrame { window_id: WindowId, pass_tag: u8 },
     Label { window_id: WindowId },
     TabIndicator { window_id: WindowId },
@@ -74,7 +85,8 @@ enum WindowSurfaceKey {
 impl WindowSurfaceKey {
     const fn window_id(self) -> Option<WindowId> {
         match self {
-            Self::FullFrame { window_id, .. }
+            Self::NineSlice { window_id, .. }
+            | Self::FullFrame { window_id, .. }
             | Self::Label { window_id }
             | Self::TabIndicator { window_id } => Some(window_id),
             Self::OverviewFilterBar | Self::OverviewEmptyState => None,
@@ -83,6 +95,13 @@ impl WindowSurfaceKey {
 
     const fn to_surface_id(self) -> DecorationSurfaceId {
         match self {
+            Self::NineSlice {
+                window_id,
+                pass_tag,
+            } => DecorationSurfaceId::WindowNineSlice {
+                window_id,
+                pass_tag,
+            },
             Self::FullFrame {
                 window_id,
                 pass_tag,
@@ -100,7 +119,8 @@ impl WindowSurfaceKey {
     const fn bucket_step(self) -> u32 {
         match self {
             Self::FullFrame { .. } => BUCKET_STEP_PX,
-            Self::Label { .. }
+            Self::NineSlice { .. }
+            | Self::Label { .. }
             | Self::TabIndicator { .. }
             | Self::OverviewFilterBar
             | Self::OverviewEmptyState => COMPACT_BUCKET_STEP_PX,
@@ -396,8 +416,8 @@ impl DecorationRenderHost {
         self.patches.len()
     }
 
-    /// Returns the number of currently cached per-window GPU surfaces (full-frame, label pills,
-    /// and tab strip indicators).
+    /// Returns the number of currently cached per-window GPU surfaces (transient 9-slice,
+    /// full-frame, label pills, tab strip indicators, and overview HUDs).
     #[must_use]
     pub fn window_surface_count(&self) -> usize {
         self.window_surfaces.len()
@@ -408,15 +428,15 @@ impl DecorationRenderHost {
         self.tick = self.tick.saturating_add(1);
     }
 
-    /// Drops all cached GPU surfaces (9-slice patches, full-frame passes, overview label pills,
-    /// and tab strip indicators).
+    /// Drops all cached GPU surfaces (shared 9-slice patches, per-window 9-slice targets,
+    /// full-frame passes, overview label pills, tab strip indicators, and overview HUDs).
     pub fn clear(&mut self) {
         self.patches.clear();
         self.window_surfaces.clear();
     }
 
-    /// Drops per-window targets (`WindowFullFrame`, `WindowLabel`, and `TabIndicator`) belonging
-    /// to closed windows and returns their removed keys.
+    /// Drops per-window targets (`WindowNineSlice`, `WindowFullFrame`, `WindowLabel`, and
+    /// `TabIndicator`) belonging to closed windows and returns their removed keys.
     ///
     /// Singleton overview HUD surfaces (`OverviewFilterBar` and `OverviewEmptyState`) are
     /// preserved across window pruning; call [`Self::clear_overview_huds`] when overview closes.
@@ -459,6 +479,16 @@ impl DecorationRenderHost {
             DecorationSurfaceId::NineSlicePatch(key) => {
                 self.patches.get(&key).and_then(|p| p.output.as_ref())
             }
+            DecorationSurfaceId::WindowNineSlice {
+                window_id,
+                pass_tag,
+            } => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::NineSlice {
+                    window_id,
+                    pass_tag,
+                })
+                .and_then(|s| s.output.as_ref()),
             DecorationSurfaceId::WindowFullFrame {
                 window_id,
                 pass_tag,
@@ -611,6 +641,42 @@ impl DecorationRenderHost {
         ))
     }
 
+    /// Renders a transitioning/animated per-window 9-slice decoration patch into a reusable
+    /// 64px-bucketed GPU target, avoiding per-frame Vulkan/DMA-BUF allocation and shared LRU
+    /// patch-cache thrashing during focus/glow spring transitions.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors explicit VulkanHostContext + window/pass/geometry/instance inputs"
+    )]
+    pub fn render_window_nine_slice(
+        &mut self,
+        ctx: &VulkanHostContext,
+        window_id: WindowId,
+        pass_tag: u8,
+        cache_key: u64,
+        patch_width: u32,
+        patch_height: u32,
+        instances: &[Instance],
+        gradient_effects: &[GradientRingDraw],
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::WindowNineSlice {
+                window_id,
+                pass_tag,
+            },
+            cache_key,
+            patch_width,
+            patch_height,
+            instances,
+            gradient_effects,
+            None,
+        )
+    }
+
     /// Renders a per-window full-frame decoration pass into a 128px-bucketed GPU target, skipping
     /// GPU work whenever `cache_key` matches the previously rendered frame.
     ///
@@ -757,10 +823,10 @@ impl DecorationRenderHost {
         )
     }
 
-    /// Renders any [`DecorationSurfaceId`] (full-frame pass, overview label pill, tab indicator,
-    /// overview HUD pill, or 9-slice patch) with optional incremental synchronization from an
-    /// external [`rune::text::Atlas`], skipping all GPU work whenever `cache_key` and dimensions
-    /// match the last rendered frame.
+    /// Renders any [`DecorationSurfaceId`] (per-window transient 9-slice patch, full-frame pass,
+    /// overview label pill, tab indicator, overview HUD pill, or shared 9-slice patch) with
+    /// optional incremental synchronization from an external [`rune::text::Atlas`], skipping all
+    /// GPU work whenever `cache_key` and dimensions match the last rendered frame.
     ///
     /// # Errors
     /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
@@ -792,6 +858,13 @@ impl DecorationRenderHost {
                 )?;
                 return Ok(meta);
             }
+            DecorationSurfaceId::WindowNineSlice {
+                window_id,
+                pass_tag,
+            } => WindowSurfaceKey::NineSlice {
+                window_id,
+                pass_tag,
+            },
             DecorationSurfaceId::WindowFullFrame {
                 window_id,
                 pass_tag,
@@ -1761,6 +1834,217 @@ mod tests {
             ),
             empty_lit,
             "overview empty state glyphs must render identically after switch_to_offscreen"
+        );
+    }
+
+    #[test]
+    fn window_nine_slice_reuses_target_without_reallocation_or_lru_eviction_and_prunes_cleanly() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host = DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+
+        let make_border_instance = |w: f32, h: f32, blue: f32| {
+            vec![Instance {
+                rect: [4.0, 4.0, w - 8.0, h - 8.0],
+                radii: [8.0; 4],
+                fill: [0.0; 4],
+                border: [0.25, 0.55, blue, 1.0],
+                params: [2.0, KIND_RECT, 0.5, 1.0],
+                uv: [0.0; 4],
+                clip: NO_CLIP,
+                fade: [0; 4],
+            }]
+        };
+
+        // 1. Seed shared steady-state 9-slice LRU cache so we can verify zero eviction/churn.
+        let steady_keys = [0xCAFE_0001_u64, 0xCAFE_0002, 0xCAFE_0003, 0xCAFE_0004];
+        for (idx, &key) in steady_keys.iter().enumerate() {
+            host.begin_frame();
+            let inst = make_border_instance(96.0, 96.0, 0.2 + (idx as f32) * 0.2);
+            let (meta, evicted) = host
+                .ensure_nine_slice_patch(&ctx, key, 96, 96, &inst, &[])
+                .expect("seed steady patch");
+            assert!(meta.rendered);
+            assert!(evicted.is_empty());
+        }
+        assert_eq!(host.patch_cache_len(), steady_keys.len());
+        let renders_after_seed = host.render_count();
+
+        // 2. Simulate a 40-frame focus spring transition across 40 unique cache_keys with slight
+        //    patch-size variation inside the 64px bucket (96..=128px): target_generation must stay
+        //    strictly identical (zero VkImage/DMA-BUF reallocation) and shared LRU patches untouched.
+        let win1 = WindowId(101);
+        let win2 = WindowId(202);
+        let mut underlay_gen = None;
+        let mut overlay_gen = None;
+        let mut last_key = 0_u64;
+        let mut last_dim = 0_u32;
+
+        for frame in 0..40_u64 {
+            host.begin_frame();
+            let dim = 96 + ((frame % 5) as u32) * 8; // 96, 104, 112, 120, 128 -> all bucket to 128
+            let blue = (frame as f32) / 39.0;
+            let inst = make_border_instance(dim as f32, dim as f32, blue);
+            let key_underlay = 0x5000_0000 + frame;
+            let key_overlay = 0x6000_0000 + frame;
+
+            let out_u = host
+                .render_window_nine_slice(&ctx, win1, 0, key_underlay, dim, dim, &inst, &[])
+                .expect("render transient underlay 9-slice");
+            assert!(out_u.rendered);
+            assert_eq!(
+                out_u.surface_id,
+                DecorationSurfaceId::WindowNineSlice {
+                    window_id: win1,
+                    pass_tag: 0,
+                }
+            );
+            assert_eq!(out_u.content_width, dim);
+            assert_eq!(out_u.content_height, dim);
+            assert_eq!(out_u.target_width, 128);
+            assert_eq!(out_u.target_height, 128);
+            if let Some(expected) = underlay_gen {
+                assert_eq!(
+                    out_u.target_generation, expected,
+                    "transient underlay 9-slice must reuse the exact same target_generation across frames"
+                );
+            } else {
+                underlay_gen = Some(out_u.target_generation);
+            }
+
+            let out_o = host
+                .render_window_nine_slice(&ctx, win1, 1, key_overlay, dim, dim, &inst, &[])
+                .expect("render transient overlay 9-slice");
+            assert!(out_o.rendered);
+            assert_eq!(
+                out_o.surface_id,
+                DecorationSurfaceId::WindowNineSlice {
+                    window_id: win1,
+                    pass_tag: 1,
+                }
+            );
+            if let Some(expected) = overlay_gen {
+                assert_eq!(
+                    out_o.target_generation, expected,
+                    "transient overlay 9-slice must reuse the exact same target_generation across frames"
+                );
+            } else {
+                overlay_gen = Some(out_o.target_generation);
+            }
+
+            last_key = key_underlay;
+            last_dim = dim;
+        }
+
+        assert_eq!(host.render_count(), renders_after_seed + 80);
+        assert_eq!(host.window_surface_count(), 2);
+        // Steady-state 9-slice LRU cache must be completely untouched.
+        assert_eq!(host.patch_cache_len(), steady_keys.len());
+        for &key in &steady_keys {
+            assert!(
+                host.output(DecorationSurfaceId::NineSlicePatch(key))
+                    .is_some(),
+                "steady-state 9-slice patch {key:#x} must not be evicted by transient transitions"
+            );
+        }
+
+        // 3. Repeating the same cache_key & dimensions hits cache with zero GPU draw.
+        let count_before_hit = host.render_count();
+        let hit_inst = make_border_instance(last_dim as f32, last_dim as f32, 1.0);
+        let hit = host
+            .render_window_nine_slice(&ctx, win1, 0, last_key, last_dim, last_dim, &hit_inst, &[])
+            .expect("cache hit on repeat cache_key");
+        assert!(!hit.rendered);
+        assert_eq!(hit.target_generation, underlay_gen.expect("underlay gen"));
+        assert_eq!(host.render_count(), count_before_hit);
+        assert!(
+            host.output(DecorationSurfaceId::WindowNineSlice {
+                window_id: win1,
+                pass_tag: 0,
+            })
+            .is_some()
+        );
+
+        // Same cache_key with different dimensions in the same 64px bucket must re-render in
+        // place with updated content_width/content_height and unchanged target_generation.
+        let alt_dim = if last_dim == 96 { 128 } else { 96 };
+        let alt_inst = make_border_instance(alt_dim as f32, alt_dim as f32, 1.0);
+        let resized_same_key = host
+            .render_window_nine_slice(&ctx, win1, 0, last_key, alt_dim, alt_dim, &alt_inst, &[])
+            .expect("same cache_key with different dimensions inside bucket");
+        assert!(resized_same_key.rendered);
+        assert_eq!(resized_same_key.content_width, alt_dim);
+        assert_eq!(resized_same_key.content_height, alt_dim);
+        assert_eq!(resized_same_key.target_width, 128);
+        assert_eq!(resized_same_key.target_height, 128);
+        assert_eq!(
+            resized_same_key.target_generation,
+            underlay_gen.expect("underlay gen")
+        );
+        assert_eq!(host.render_count(), count_before_hit + 1);
+
+        // 4. Add a transient 9-slice surface for win2 and verify prune_windows cleans it up
+        //    while keeping win1's surfaces intact.
+        let win2_out = host
+            .render_window_nine_slice(&ctx, win2, 0, 0x7000_0001, 96, 96, &hit_inst, &[])
+            .expect("render win2 transient 9-slice");
+        assert!(win2_out.rendered);
+        assert_eq!(host.window_surface_count(), 3);
+
+        let live: HashSet<WindowId> = [win1].into_iter().collect();
+        let removed = host.prune_windows(&live);
+        assert_eq!(
+            removed,
+            vec![DecorationSurfaceId::WindowNineSlice {
+                window_id: win2,
+                pass_tag: 0,
+            }]
+        );
+        assert_eq!(host.window_surface_count(), 2);
+        assert!(
+            host.output(DecorationSurfaceId::WindowNineSlice {
+                window_id: win2,
+                pass_tag: 0,
+            })
+            .is_none()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::WindowNineSlice {
+                window_id: win1,
+                pass_tag: 0,
+            })
+            .is_some()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::WindowNineSlice {
+                window_id: win1,
+                pass_tag: 1,
+            })
+            .is_some()
+        );
+
+        // 5. GPU reset, switch_to_offscreen, and clear all drop WindowNineSlice surfaces cleanly.
+        host.handle_gpu_reset(&ctx).expect("gpu reset");
+        assert_eq!(host.window_surface_count(), 0);
+        assert!(
+            host.output(DecorationSurfaceId::WindowNineSlice {
+                window_id: win1,
+                pass_tag: 0,
+            })
+            .is_none()
+        );
+
+        let _ = host
+            .render_window_nine_slice(&ctx, win1, 0, 0x8000_0001, 96, 96, &hit_inst, &[])
+            .expect("re-render after gpu reset");
+        assert_eq!(host.window_surface_count(), 1);
+        host.switch_to_offscreen();
+        assert_eq!(host.window_surface_count(), 0);
+        assert!(
+            host.output(DecorationSurfaceId::WindowNineSlice {
+                window_id: win1,
+                pass_tag: 0,
+            })
+            .is_none()
         );
     }
 }

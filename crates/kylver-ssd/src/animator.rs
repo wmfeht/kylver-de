@@ -22,6 +22,16 @@ fn omega_from_stiffness(stiffness: f32) -> f32 {
     }
 }
 
+struct WindowStepOutcome {
+    still_moving: bool,
+    changed: bool,
+}
+
+pub(crate) struct StepOutcome {
+    pub animating: bool,
+    pub changed: bool,
+}
+
 struct WindowAnimState {
     from: ResolvedDecoration,
     target: ResolvedDecoration,
@@ -44,15 +54,22 @@ impl WindowAnimState {
         }
     }
 
-    fn set_target(&mut self, next: ResolvedDecoration, animations_enabled: bool) {
-        if self.target == next {
-            return;
-        }
-
+    fn set_target(&mut self, next: ResolvedDecoration, animations_enabled: bool) -> bool {
         let snap = !animations_enabled
             || !next.transition_enabled
             || !self.last_resolved.enabled
             || !next.enabled;
+
+        if self.target == next {
+            if snap && !self.settled {
+                self.from = next.clone();
+                self.progress.snap(1.0);
+                self.last_resolved = next;
+                self.settled = true;
+                return true;
+            }
+            return false;
+        }
 
         self.omega = omega_from_stiffness(next.spring_stiffness);
 
@@ -68,6 +85,7 @@ impl WindowAnimState {
             self.progress.snap(0.0);
             self.settled = false;
         }
+        true
     }
 
     fn is_settled(&self) -> bool {
@@ -75,15 +93,27 @@ impl WindowAnimState {
             && self.progress.velocity.abs() <= VELOCITY_EPS
     }
 
-    fn step(&mut self, dt_secs: f32) -> bool {
+    fn step(&mut self, dt_secs: f32) -> WindowStepOutcome {
         if self.settled {
-            return false;
+            return WindowStepOutcome {
+                still_moving: false,
+                changed: false,
+            };
         }
         if self.is_settled() {
             self.progress.snap(1.0);
             self.last_resolved = self.target.clone();
             self.settled = true;
-            return false;
+            return WindowStepOutcome {
+                still_moving: false,
+                changed: true,
+            };
+        }
+        if dt_secs <= 0.0 {
+            return WindowStepOutcome {
+                still_moving: true,
+                changed: false,
+            };
         }
         let still_moving = self
             .progress
@@ -95,7 +125,10 @@ impl WindowAnimState {
         } else {
             self.last_resolved = blend_decoration(&self.from, &self.target, t);
         }
-        still_moving
+        WindowStepOutcome {
+            still_moving,
+            changed: true,
+        }
     }
 
     fn is_transitioning(&self) -> bool {
@@ -119,57 +152,90 @@ impl DecorationAnimator {
     }
 
     /// Removes animation state for closed windows using a caller-supplied liveness predicate.
-    pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) {
+    /// Returns `true` if at least one window was removed.
+    pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) -> bool {
+        let before = self.windows.len();
         self.windows.retain(|&id, _| is_live(id));
-        if self.windows.is_empty() {
-            self.any_continuous = false;
+        let removed = self.windows.len() != before;
+        if removed && self.any_continuous {
+            self.any_continuous = self
+                .windows
+                .values()
+                .any(|w| w.last_resolved.has_continuous_animation());
         }
+        removed
     }
 
-    /// Removes animation state for closed windows.
-    pub fn prune_closed(&mut self, live: &HashSet<WindowId>) {
-        self.prune_closed_with(|id| live.contains(&id));
+    /// Removes animation state for closed windows. Returns `true` if at least one window was
+    /// removed.
+    pub fn prune_closed(&mut self, live: &HashSet<WindowId>) -> bool {
+        self.prune_closed_with(|id| live.contains(&id))
     }
 
     /// Updates a window's target [`ResolvedDecoration`], starting or snapping its spring
-    /// transition as appropriate.
+    /// transition as appropriate. Returns `true` if the window's target or settled state changed.
     pub fn set_target(
         &mut self,
         window_id: WindowId,
         target: ResolvedDecoration,
         animations_enabled: bool,
-    ) {
+    ) -> bool {
         if let Some(entry) = self.windows.get_mut(&window_id) {
-            entry.set_target(target, animations_enabled);
+            entry.set_target(target, animations_enabled)
         } else {
             self.windows.insert(window_id, WindowAnimState::new(target));
+            true
         }
     }
 
     /// Advances all active window decoration springs and the continuous animation clock by
-    /// `dt_secs`. Returns `true` if any window is currently animating.
-    pub fn step(&mut self, dt_secs: f32, animations_enabled: bool) -> bool {
+    /// `dt_secs`, reporting both whether another frame is needed and whether any tracked window's
+    /// resolved state or continuous clock changed (including the final settling frame).
+    pub(crate) fn step_with_change(
+        &mut self,
+        dt_secs: f32,
+        animations_enabled: bool,
+    ) -> StepOutcome {
         let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
             dt_secs.min(0.1)
         } else {
             0.0
         };
 
+        let prev_any_continuous = self.any_continuous;
         let mut any_spring = false;
         let mut any_continuous = false;
+        let mut changed = false;
         for entry in self.windows.values_mut() {
-            if entry.step(dt) {
+            let outcome = entry.step(dt);
+            if outcome.still_moving {
                 any_spring = true;
+            }
+            if outcome.changed {
+                changed = true;
             }
             if animations_enabled && entry.last_resolved.has_continuous_animation() {
                 any_continuous = true;
             }
         }
         self.any_continuous = any_continuous;
-        if any_continuous {
-            self.elapsed_secs = (self.elapsed_secs + dt).rem_euclid(3600.0);
+        if any_continuous != prev_any_continuous {
+            changed = true;
         }
-        any_spring || any_continuous
+        if any_continuous && dt > 0.0 {
+            self.elapsed_secs = (self.elapsed_secs + dt).rem_euclid(3600.0);
+            changed = true;
+        }
+        StepOutcome {
+            animating: any_spring || any_continuous,
+            changed,
+        }
+    }
+
+    /// Advances all active window decoration springs and the continuous animation clock by
+    /// `dt_secs`. Returns `true` if any window is currently animating.
+    pub fn step(&mut self, dt_secs: f32, animations_enabled: bool) -> bool {
+        self.step_with_change(dt_secs, animations_enabled).animating
     }
 
     /// Returns the current interpolated [`ResolvedDecoration`] for `window_id`, if tracked.
@@ -182,6 +248,17 @@ impl DecorationAnimator {
     #[must_use]
     pub const fn elapsed_secs(&self) -> f32 {
         self.elapsed_secs
+    }
+
+    /// Returns `true` when `window_id` has an active unsettled spring transition or, when
+    /// `animations_enabled` is `true`, a continuous decoration effect (marching dashed border,
+    /// rotating gradient, or breathing glow).
+    #[must_use]
+    pub fn is_window_transitioning(&self, window_id: WindowId, animations_enabled: bool) -> bool {
+        self.windows.get(&window_id).is_some_and(|entry| {
+            entry.is_transitioning()
+                || (animations_enabled && entry.last_resolved.has_continuous_animation())
+        })
     }
 
     /// Returns `true` while any window has an in-flight spring transition or an active continuous

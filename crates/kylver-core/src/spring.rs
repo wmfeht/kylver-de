@@ -156,6 +156,7 @@ impl SpringScalar {
 struct StepStatus {
     any_active: bool,
     scale_active: bool,
+    changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -208,7 +209,7 @@ impl AnimatedWindow {
         }
     }
 
-    fn snap(&mut self, target: &WindowPose) {
+    fn snap(&mut self, target: &WindowPose) -> bool {
         self.x.snap(target.rect.x);
         self.y.snap(target.rect.y);
         self.width.snap(target.rect.width);
@@ -216,7 +217,12 @@ impl AnimatedWindow {
         self.scale.snap(target.scale);
         self.rotation.snap(target.rotation);
         self.opacity.snap(target.opacity);
-        self.pose = target.clone();
+        if self.pose != *target {
+            self.pose = target.clone();
+            true
+        } else {
+            false
+        }
     }
 
     fn step(
@@ -289,27 +295,46 @@ impl AnimatedWindow {
             cfg.scalar_velocity_epsilon,
         );
 
-        self.pose = WindowPose {
-            rect: Rect::new(
-                self.x.value,
-                self.y.value,
-                self.width.value.max(1.0),
-                self.height.value.max(1.0),
-            ),
-            scale: self.scale.value.max(0.05),
-            anchor: target.anchor,
-            rotation: self.rotation.value,
-            z_index: target.z_index,
-            opacity: self.opacity.value.clamp(0.0, 1.0),
-            decorations: target.decorations,
-            hidden: target.hidden,
-            hover_focusable: target.hover_focusable,
-            tab_strip: target.tab_strip.clone(),
-        };
+        let new_rect = Rect::new(
+            self.x.value,
+            self.y.value,
+            self.width.value.max(1.0),
+            self.height.value.max(1.0),
+        );
+        let new_scale = self.scale.value.max(0.05);
+        let new_rotation = self.rotation.value;
+        let new_opacity = self.opacity.value.clamp(0.0, 1.0);
+        let tab_strip_changed = self.pose.tab_strip != target.tab_strip;
+        let changed = self.pose.rect != new_rect
+            || self.pose.scale != new_scale
+            || self.pose.anchor != target.anchor
+            || self.pose.rotation != new_rotation
+            || self.pose.z_index != target.z_index
+            || self.pose.opacity != new_opacity
+            || self.pose.decorations != target.decorations
+            || self.pose.hidden != target.hidden
+            || self.pose.hover_focusable != target.hover_focusable
+            || tab_strip_changed;
+
+        if changed {
+            self.pose.rect = new_rect;
+            self.pose.scale = new_scale;
+            self.pose.anchor = target.anchor;
+            self.pose.rotation = new_rotation;
+            self.pose.z_index = target.z_index;
+            self.pose.opacity = new_opacity;
+            self.pose.decorations = target.decorations;
+            self.pose.hidden = target.hidden;
+            self.pose.hover_focusable = target.hover_focusable;
+            if tab_strip_changed {
+                self.pose.tab_strip = target.tab_strip.clone();
+            }
+        }
 
         StepStatus {
             any_active: active,
             scale_active,
+            changed,
         }
     }
 }
@@ -327,6 +352,7 @@ pub struct SpringReconciler {
     last_output_height: i32,
     workspace_slide: Option<WorkspaceSlide>,
     scale_animating: bool,
+    geometry_revision: u64,
 }
 
 impl SpringReconciler {
@@ -342,7 +368,18 @@ impl SpringReconciler {
             last_output_height: 0,
             workspace_slide: None,
             scale_animating: false,
+            geometry_revision: 0,
         }
+    }
+
+    /// Returns a monotonically increasing revision counter that bumps whenever any reconciled
+    /// visual window geometry, pose attribute, visibility set, or workspace slide offset changes.
+    ///
+    /// Remains strictly unchanged across idle calls when all springs are settled and the
+    /// desired state has not changed.
+    #[must_use]
+    pub const fn geometry_revision(&self) -> u64 {
+        self.geometry_revision
     }
 
     /// Returns `true` if any window or workspace slide still has active unsettled spring motion.
@@ -387,13 +424,32 @@ impl SpringReconciler {
             })
     }
 
+    /// Returns a borrowed reference to the current reconciled visual [`WindowPose`] for `id` along
+    /// with its workspace slot's vertical slide `offset_y`, without cloning the pose.
+    ///
+    /// To obtain the composed visual Y coordinate, add the returned `offset_y` to `pose.rect.y`
+    /// (or subtract `offset_y` from a query Y coordinate when hit-testing).
+    #[must_use]
+    pub fn visual_pose_ref(&self, id: WindowId) -> Option<(&WindowPose, f32)> {
+        let anim = self.windows.get(&id)?;
+        Some((&anim.pose, self.slot_offset_y(anim.workspace)))
+    }
+
+    /// Returns the vertical workspace slide offset in logical pixels for the currently active
+    /// workspace, or `0.0` when idle or before the first reconciliation.
+    #[must_use]
+    pub fn active_workspace_offset_y(&self) -> f32 {
+        self.last_active_workspace
+            .map_or(0.0, |ws| self.slot_offset_y(ws))
+    }
+
     /// Returns the current reconciled visual [`WindowPose`] for `id`, including any active
     /// workspace slide vertical offset, if tracked.
     #[must_use]
     pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
-        let anim = self.windows.get(&id)?;
-        let mut pose = anim.pose.clone();
-        pose.rect.y += self.slot_offset_y(anim.workspace);
+        let (pose_ref, offset_y) = self.visual_pose_ref(id)?;
+        let mut pose = pose_ref.clone();
+        pose.rect.y += offset_y;
         Some(pose)
     }
 
@@ -496,6 +552,8 @@ impl SpringReconciler {
         let clamped_dt = dt_secs.clamp(0.0, 0.05);
         let active_ws = state.active_workspace();
         let now_overview = state.is_overview_active();
+        let prev_overview = self.last_overview_active;
+        let slide_was_active = self.workspace_slide.is_some();
         let out_h = state.output_size().height.max(1);
         let stride = out_h as f32 + self.config.workspace_slide_gap.max(0.0);
 
@@ -512,6 +570,7 @@ impl SpringReconciler {
         let ws_changed = self
             .last_active_workspace
             .is_some_and(|old_ws| old_ws != active_ws);
+        let mut geometry_changed = ws_changed || now_overview != prev_overview || slide_was_active;
 
         if let Some(old_ws) = self.last_active_workspace
             && old_ws != active_ws
@@ -626,8 +685,10 @@ impl SpringReconciler {
                 self.workspace_slide = None;
             }
         }
+        geometry_changed |= slide_active || self.workspace_slide.is_some();
 
         // Prune closed windows and windows belonging to slots no longer on the strip.
+        let prev_window_count = self.windows.len();
         if let Some(slide) = &self.workspace_slide {
             self.windows.retain(|&id, anim| {
                 state.window(id).is_some_and(|w| {
@@ -639,6 +700,9 @@ impl SpringReconciler {
         } else {
             self.windows
                 .retain(|&id, _| state.window(id).is_some_and(|w| w.workspace == active_ws));
+        }
+        if self.windows.len() != prev_window_count {
+            geometry_changed = true;
         }
 
         let visible_order = state.active_workspace_window_order();
@@ -664,16 +728,22 @@ impl SpringReconciler {
             let snap_now = !animations_enabled
                 || should_snap_window(state.active_grab(), id, win.floating, snap_tiled);
 
+            let mut inserted = false;
             let entry = self.windows.entry(id).or_insert_with(|| {
+                inserted = true;
                 if ws_changed || !animations_enabled {
                     AnimatedWindow::snapped(active_ws, target)
                 } else {
                     AnimatedWindow::spawn(active_ws, target)
                 }
             });
+            if inserted {
+                geometry_changed = true;
+            }
 
             if entry.workspace != active_ws {
                 entry.workspace = active_ws;
+                geometry_changed = true;
                 if ws_changed || !animations_enabled {
                     entry.snap(target);
                     continue;
@@ -681,12 +751,17 @@ impl SpringReconciler {
             }
 
             if snap_now {
-                entry.snap(target);
+                geometry_changed |= entry.snap(target);
             } else {
                 let status = entry.step(target, self.config, clamped_dt, use_overview_omega);
                 any_active |= status.any_active;
                 any_scale_active |= status.scale_active;
+                geometry_changed |= status.any_active || status.changed;
             }
+        }
+
+        if geometry_changed {
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
         }
 
         self.last_active_workspace = Some(active_ws);
@@ -702,28 +777,26 @@ impl SpringReconciler {
     #[must_use]
     pub fn window_at(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
         let active_ws = self.last_active_workspace;
-        let offset_y = active_ws.map_or(0.0, |ws| self.slot_offset_y(ws));
-        let mut list: Vec<(WindowId, WindowPose)> = self
-            .windows
-            .iter()
-            .filter(|(_, w)| {
-                active_ws.is_none_or(|ws| w.workspace == ws)
-                    && !w.pose.hidden
-                    && w.pose.opacity > 0.01
-            })
-            .map(|(&id, w)| {
-                let mut pose = w.pose.clone();
-                pose.rect.y += offset_y;
-                (id, pose)
-            })
-            .collect();
-        list.sort_by_key(|(id, pose)| (pose.z_index, *id));
-        for (id, pose) in list.into_iter().rev() {
-            if let Some((lx, ly)) = pose.hit_test_local(px, py) {
-                return Some((id, lx, ly));
+        let offset_y = self.active_workspace_offset_y();
+        let local_query_y = py - offset_y;
+
+        let mut best: Option<((i32, WindowId), f32, f32)> = None;
+        for (&id, anim) in &self.windows {
+            if !active_ws.is_none_or(|ws| anim.workspace == ws)
+                || anim.pose.hidden
+                || anim.pose.opacity <= 0.01
+            {
+                continue;
+            }
+            let key = (anim.pose.z_index, id);
+            if best.is_some_and(|(best_key, _, _)| best_key >= key) {
+                continue;
+            }
+            if let Some((lx, ly)) = anim.pose.hit_test_local(px, local_query_y) {
+                best = Some((key, lx, ly));
             }
         }
-        None
+        best.map(|((_, id), lx, ly)| (id, lx, ly))
     }
 }
 
@@ -1490,5 +1563,504 @@ mod tests {
         }
         assert!(settled_overview);
         assert!(!reconciler.is_scale_animating());
+    }
+
+    #[test]
+    fn window_at_z_order_id_tiebreak_rotation_scale_slide_and_filters() {
+        use crate::{Anchor, LayoutEngine, LayoutInput, LayoutOutput};
+
+        struct CustomPoseLayout {
+            poses: BTreeMap<WindowId, WindowPose>,
+        }
+
+        impl LayoutEngine for CustomPoseLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                let mut out = LayoutOutput::new();
+                for w in &input.windows {
+                    if let Some(pose) = self.poses.get(&w.id) {
+                        out.insert(w.id, pose.clone());
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        // Workspace 1: outgoing window with very high z_index to verify outgoing exclusion.
+        let w_out = state.allocate_window_id();
+        // Workspace 2: overlapping active windows covering z-order, ID tie-breaking,
+        // hidden, faded, and rotated+scaled+anchored hit-testing.
+        let w_high_z_low_id = state.allocate_window_id();
+        let w_tie_low_id = state.allocate_window_id();
+        let w_tie_high_id = state.allocate_window_id();
+        let w_hidden = state.allocate_window_id();
+        let w_faded = state.allocate_window_id();
+        let w_transformed = state.allocate_window_id();
+
+        let mut poses = BTreeMap::new();
+        poses.insert(
+            w_out,
+            WindowPose {
+                rect: Rect::new(0.0, 0.0, 1000.0, 600.0),
+                z_index: 999,
+                ..WindowPose::default()
+            },
+        );
+        // Smaller high-z window with LOWER WindowId than the tie windows beneath it
+        // (exercises skipping lower-key candidates once a higher-key hit is recorded).
+        poses.insert(
+            w_high_z_low_id,
+            WindowPose {
+                rect: Rect::new(100.0, 100.0, 100.0, 100.0),
+                z_index: 20,
+                ..WindowPose::default()
+            },
+        );
+        // Two overlapping windows with identical z_index = 5: higher WindowId wins.
+        poses.insert(
+            w_tie_low_id,
+            WindowPose {
+                rect: Rect::new(50.0, 50.0, 300.0, 200.0),
+                z_index: 5,
+                ..WindowPose::default()
+            },
+        );
+        poses.insert(
+            w_tie_high_id,
+            WindowPose {
+                rect: Rect::new(150.0, 50.0, 200.0, 200.0),
+                z_index: 5,
+                ..WindowPose::default()
+            },
+        );
+        // Hidden window on top (z = 50): must be ignored.
+        poses.insert(
+            w_hidden,
+            WindowPose {
+                rect: Rect::new(0.0, 0.0, 500.0, 500.0),
+                z_index: 50,
+                hidden: true,
+                ..WindowPose::default()
+            },
+        );
+        // Faded-out window on top (z = 60, opacity = 0.01): must be ignored.
+        poses.insert(
+            w_faded,
+            WindowPose {
+                rect: Rect::new(0.0, 0.0, 500.0, 500.0),
+                z_index: 60,
+                opacity: 0.01,
+                ..WindowPose::default()
+            },
+        );
+        // Rotated, scaled, custom-anchored window in right half.
+        poses.insert(
+            w_transformed,
+            WindowPose {
+                rect: Rect::new(560.0, 120.0, 240.0, 160.0),
+                scale: 0.85,
+                anchor: Anchor { x: 0.25, y: 0.75 },
+                rotation: 0.35,
+                z_index: 10,
+                ..WindowPose::default()
+            },
+        );
+
+        let mut engine = CustomPoseLayout { poses };
+        let _ = crate::reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w_out },
+            Some(&mut engine),
+        );
+        let _ =
+            crate::reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        for id in [
+            w_high_z_low_id,
+            w_tie_low_id,
+            w_tie_high_id,
+            w_hidden,
+            w_faded,
+            w_transformed,
+        ] {
+            let _ = crate::reduce_with_layout(
+                &mut state,
+                Action::WindowAdded { id },
+                Some(&mut engine),
+            );
+        }
+
+        // Start settled on WS 1 so switching 1 -> 2 initiates a live slide.
+        let _ =
+            crate::reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        settle(&mut reconciler, &state);
+
+        // Switch 1 -> 2 and advance 3 frames so WS 2 has a non-zero vertical slide offset_y.
+        let _ =
+            crate::reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        for _ in 0..3 {
+            reconciler.reconcile(&state, 1.0 / 60.0);
+        }
+        assert!(reconciler.is_workspace_sliding());
+        let slide_offset_y = reconciler.active_workspace_offset_y();
+        assert!(
+            slide_offset_y > 10.0,
+            "expected positive active slide offset, got {slide_offset_y}"
+        );
+
+        // 1. Inside w_high_z_low_id (overlaps both tie windows, hidden, faded, outgoing):
+        //    w_high_z_low_id (z=20) wins despite having a lower WindowId than w_tie_high_id.
+        let hit_high = reconciler
+            .window_at(160.0, 140.0 + slide_offset_y)
+            .expect("should hit w_high_z_low_id");
+        assert_eq!(hit_high.0, w_high_z_low_id);
+        assert!((hit_high.1 - 60.0).abs() < 1e-3);
+        assert!((hit_high.2 - 40.0).abs() < 1e-3);
+
+        // 2. Overlap of w_tie_low_id and w_tie_high_id (both z=5), outside w_high_z_low_id:
+        //    higher WindowId (w_tie_high_id) wins!
+        let hit_tie_high = reconciler
+            .window_at(250.0, 150.0 + slide_offset_y)
+            .expect("should hit w_tie_high_id");
+        assert_eq!(hit_tie_high.0, w_tie_high_id);
+        assert!((hit_tie_high.1 - 100.0).abs() < 1e-3);
+        assert!((hit_tie_high.2 - 100.0).abs() < 1e-3);
+
+        // 3. Region covered ONLY by w_tie_low_id: falls through to w_tie_low_id.
+        let hit_tie_low = reconciler
+            .window_at(75.0, 150.0 + slide_offset_y)
+            .expect("should hit w_tie_low_id");
+        assert_eq!(hit_tie_low.0, w_tie_low_id);
+        assert!((hit_tie_low.1 - 25.0).abs() < 1e-3);
+        assert!((hit_tie_low.2 - 100.0).abs() < 1e-3);
+
+        // 4. Region covered by outgoing w_out (near top of screen, above slid WS 2): must miss!
+        assert_eq!(reconciler.window_at(20.0, 20.0), None);
+
+        // 5. Rotated + scaled + anchored window under active workspace slide offset_y:
+        //    must match shifted `visual_pose(w_transformed).hit_test_local(px, py)` exactly!
+        let shifted_pose = reconciler
+            .visual_pose(w_transformed)
+            .expect("transformed pose");
+        for &(px, py) in &[
+            (640.0, 200.0 + slide_offset_y),
+            (600.0, 230.0 + slide_offset_y),
+            (740.0, 160.0 + slide_offset_y),
+            (565.0, 125.0 + slide_offset_y),
+            (850.0, 125.0 + slide_offset_y),
+        ] {
+            let expected = shifted_pose
+                .hit_test_local(px, py)
+                .map(|(lx, ly)| (w_transformed, lx, ly));
+            let actual = reconciler.window_at(px, py);
+            match (actual, expected) {
+                (Some((aid, alx, aly)), Some((eid, elx, ely))) => {
+                    assert_eq!(aid, eid);
+                    assert!(
+                        (alx - elx).abs() < 1e-4 && (aly - ely).abs() < 1e-4,
+                        "mismatch at ({px}, {py}): actual=({alx}, {aly}), expected=({elx}, {ely})"
+                    );
+                }
+                (None, None) => {}
+                (a, e) => panic!("hit mismatch at ({px}, {py}): actual={a:?}, expected={e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn visual_pose_ref_and_active_offset_match_visual_pose_idle_and_sliding() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        assert_eq!(reconciler.visual_pose_ref(w1), None);
+        assert_eq!(reconciler.active_workspace_offset_y(), 0.0);
+
+        // Idle on WS 1: offset is 0 and borrowed pose matches owned pose exactly.
+        settle(&mut reconciler, &state);
+        assert_eq!(reconciler.active_workspace_offset_y(), 0.0);
+        let (pose_ref_idle, off_idle) = reconciler.visual_pose_ref(w1).expect("w1 ref");
+        assert_eq!(off_idle, 0.0);
+        assert_eq!(
+            *pose_ref_idle,
+            reconciler.visual_pose(w1).expect("w1 owned")
+        );
+
+        // Mid-slide 1 -> 2: both outgoing (w1) and active (w2) offsets match `visual_pose`.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(reconciler.is_workspace_sliding());
+
+        let active_off = reconciler.active_workspace_offset_y();
+        assert!(active_off > 0.0);
+
+        let (p2_ref, p2_off) = reconciler.visual_pose_ref(w2).expect("w2 ref");
+        let p2_owned = reconciler.visual_pose(w2).expect("w2 owned");
+        assert_eq!(p2_off, active_off);
+        let mut p2_composed = p2_ref.clone();
+        p2_composed.rect.y += p2_off;
+        assert_eq!(p2_composed, p2_owned);
+
+        let (p1_ref, p1_off) = reconciler.visual_pose_ref(w1).expect("w1 ref");
+        let p1_owned = reconciler.visual_pose(w1).expect("w1 owned");
+        assert!(p1_off < 0.0);
+        let mut p1_composed = p1_ref.clone();
+        p1_composed.rect.y += p1_off;
+        assert_eq!(p1_composed, p1_owned);
+
+        // After settling: outgoing pruned, active offset back to 0.
+        settle(&mut reconciler, &state);
+        assert_eq!(reconciler.active_workspace_offset_y(), 0.0);
+        assert_eq!(reconciler.visual_pose_ref(w1), None);
+        let (p2_final_ref, p2_final_off) = reconciler.visual_pose_ref(w2).expect("w2 final ref");
+        assert_eq!(p2_final_off, 0.0);
+        assert_eq!(
+            *p2_final_ref,
+            reconciler.visual_pose(w2).expect("w2 final owned")
+        );
+    }
+
+    #[test]
+    fn geometry_revision_tracks_all_changes_and_stays_constant_when_idle() {
+        let mut state = CompositorState::new(Size::new(1200, 700));
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        assert_eq!(reconciler.geometry_revision(), 0);
+
+        // Repeated idle calls on empty state never bump geometry_revision.
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), 0);
+
+        // 1. Spawn bumps on frame 1, every animation step, AND the final settling frame.
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        let mut saw_spawn_settle = false;
+        let mut prev_rev = reconciler.geometry_revision();
+        for _ in 0..200 {
+            let was_anim = reconciler.is_animating();
+            let active = reconciler.reconcile(&state, 1.0 / 60.0);
+            let rev = reconciler.geometry_revision();
+            assert!(
+                rev > prev_rev,
+                "geometry_revision must bump on every active/settling frame (was_anim={was_anim}, active={active})"
+            );
+            prev_rev = rev;
+            if was_anim && !active {
+                saw_spawn_settle = true;
+                break;
+            }
+        }
+        assert!(saw_spawn_settle);
+
+        // Repeated idle calls MUST keep geometry_revision strictly constant.
+        let idle_rev = reconciler.geometry_revision();
+        for _ in 0..10 {
+            assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+            assert_eq!(reconciler.geometry_revision(), idle_rev);
+        }
+        assert!(!reconciler.reconcile(&state, 0.0));
+        assert_eq!(reconciler.geometry_revision(), idle_rev);
+        assert!(!reconciler.reconcile_with_animations(&state, 1.0 / 60.0, false));
+        assert_eq!(reconciler.geometry_revision(), idle_rev);
+
+        // 2. Resize bumps during motion and on final settling step, then stops while idle.
+        let _ = reduce(&mut state, Action::ResizeFocused { dx: 90.0, dy: 0.0 });
+        let mut saw_resize_settle = false;
+        prev_rev = reconciler.geometry_revision();
+        for _ in 0..200 {
+            let was_anim = reconciler.is_animating();
+            let active = reconciler.reconcile(&state, 1.0 / 60.0);
+            let rev = reconciler.geometry_revision();
+            assert!(
+                rev > prev_rev,
+                "resize step and final settling frame must bump geometry_revision"
+            );
+            prev_rev = rev;
+            if was_anim && !active {
+                saw_resize_settle = true;
+                break;
+            }
+        }
+        assert!(saw_resize_settle);
+        let after_resize_rev = reconciler.geometry_revision();
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), after_resize_rev);
+
+        // 3. Overview toggle open & close bumps geometry_revision and returns to constant idle.
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert!(reconciler.reconcile(&state, 1.0 / 60.0));
+        assert!(reconciler.geometry_revision() > after_resize_rev);
+        settle(&mut reconciler, &state);
+        let ov_idle_rev = reconciler.geometry_revision();
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), ov_idle_rev);
+
+        let _ = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert!(reconciler.reconcile(&state, 1.0 / 60.0));
+        assert!(reconciler.geometry_revision() > ov_idle_rev);
+        settle(&mut reconciler, &state);
+        let closed_ov_rev = reconciler.geometry_revision();
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), closed_ov_rev);
+
+        // 4. Window close bumps geometry_revision and settles to constant idle.
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w2 });
+        let rev_before_close = reconciler.geometry_revision();
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(reconciler.geometry_revision() > rev_before_close);
+        settle(&mut reconciler, &state);
+        let after_close_rev = reconciler.geometry_revision();
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), after_close_rev);
+
+        // 5. Workspace slide start, every slide step, AND slide settling frame (Some -> None)
+        //    must bump geometry_revision, followed by strictly constant idle.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+
+        let mut saw_slide_settle = false;
+        prev_rev = reconciler.geometry_revision();
+        for _ in 0..240 {
+            let was_sliding = reconciler.is_workspace_sliding();
+            let active = reconciler.reconcile(&state, 1.0 / 60.0);
+            let now_sliding = reconciler.is_workspace_sliding();
+            let rev = reconciler.geometry_revision();
+            assert!(
+                rev > prev_rev,
+                "workspace slide start/step/settle must bump geometry_revision (was_sliding={was_sliding}, now_sliding={now_sliding})"
+            );
+            prev_rev = rev;
+            if was_sliding && !now_sliding {
+                saw_slide_settle = true;
+            }
+            if !active {
+                break;
+            }
+        }
+        assert!(saw_slide_settle);
+        let after_slide_rev = reconciler.geometry_revision();
+        for _ in 0..5 {
+            assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+            assert_eq!(reconciler.geometry_revision(), after_slide_rev);
+        }
+
+        // 6. Reduced-motion snap (`animations_enabled = false`) bumps on change and stays constant when idle.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert!(!reconciler.reconcile_with_animations(&state, 1.0 / 60.0, false));
+        let after_rm_switch = reconciler.geometry_revision();
+        assert!(after_rm_switch > after_slide_rev);
+        assert!(!reconciler.reconcile_with_animations(&state, 1.0 / 60.0, false));
+        assert_eq!(reconciler.geometry_revision(), after_rm_switch);
+
+        // 7. Empty-workspace overview toggle still bumps geometry_revision once.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+        settle(&mut reconciler, &state);
+        let empty_ws_rev = reconciler.geometry_revision();
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), empty_ws_rev + 1);
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), empty_ws_rev + 1);
+    }
+
+    #[test]
+    fn geometry_revision_bumps_on_non_animated_pose_attribute_changes() {
+        use crate::{
+            LayoutEngine, LayoutInput, LayoutOutput, TabEntrySpec, TabPosition, TabStripSpec,
+        };
+
+        struct TabUpdateLayout {
+            active_tab: usize,
+            z_index: i32,
+        }
+
+        impl LayoutEngine for TabUpdateLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                let mut out = LayoutOutput::new();
+                for w in &input.windows {
+                    out.insert(
+                        w.id,
+                        WindowPose {
+                            rect: Rect::new(0.0, 0.0, 800.0, 600.0),
+                            z_index: self.z_index,
+                            tab_strip: Some(TabStripSpec {
+                                position: TabPosition::Top,
+                                place_within_column: false,
+                                tabs: vec![
+                                    TabEntrySpec {
+                                        id: w.id,
+                                        active: self.active_tab == 0,
+                                        urgent: false,
+                                    },
+                                    TabEntrySpec {
+                                        id: WindowId(99),
+                                        active: self.active_tab == 1,
+                                        urgent: false,
+                                    },
+                                ],
+                            }),
+                            ..WindowPose::default()
+                        },
+                    );
+                }
+                Ok(out)
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(800, 600));
+        let mut engine = TabUpdateLayout {
+            active_tab: 0,
+            z_index: 1,
+        };
+        let w1 = state.allocate_window_id();
+        let _ = crate::reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        settle(&mut reconciler, &state);
+        let settled_rev = reconciler.geometry_revision();
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), settled_rev);
+
+        // Update only `tab_strip` without moving rect: geometry_revision must bump once!
+        engine.active_tab = 1;
+        let _ = crate::reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), settled_rev + 1);
+        assert!(
+            reconciler
+                .visual_pose_ref(w1)
+                .expect("w1")
+                .0
+                .tab_strip
+                .as_ref()
+                .expect("tab strip")
+                .tabs[1]
+                .active
+        );
+        // Subsequent idle call does not bump.
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), settled_rev + 1);
+
+        // Update only `z_index` without moving rect: geometry_revision must bump once!
+        engine.z_index = 10;
+        let _ = crate::reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), settled_rev + 2);
+        assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
+        assert_eq!(reconciler.geometry_revision(), settled_rev + 2);
     }
 }
