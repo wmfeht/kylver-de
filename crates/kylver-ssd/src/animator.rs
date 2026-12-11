@@ -156,10 +156,14 @@ impl DecorationAnimator {
     pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) -> bool {
         let before = self.windows.len();
         self.windows.retain(|&id, _| is_live(id));
-        if self.windows.is_empty() {
-            self.any_continuous = false;
+        let removed = self.windows.len() != before;
+        if removed && self.any_continuous {
+            self.any_continuous = self
+                .windows
+                .values()
+                .any(|w| w.last_resolved.has_continuous_animation());
         }
-        self.windows.len() != before
+        removed
     }
 
     /// Removes animation state for closed windows. Returns `true` if at least one window was

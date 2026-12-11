@@ -1964,6 +1964,24 @@ mod tests {
             .is_some()
         );
 
+        // Same cache_key with different dimensions in the same 64px bucket must re-render in
+        // place with updated content_width/content_height and unchanged target_generation.
+        let alt_dim = if last_dim == 96 { 128 } else { 96 };
+        let alt_inst = make_border_instance(alt_dim as f32, alt_dim as f32, 1.0);
+        let resized_same_key = host
+            .render_window_nine_slice(&ctx, win1, 0, last_key, alt_dim, alt_dim, &alt_inst, &[])
+            .expect("same cache_key with different dimensions inside bucket");
+        assert!(resized_same_key.rendered);
+        assert_eq!(resized_same_key.content_width, alt_dim);
+        assert_eq!(resized_same_key.content_height, alt_dim);
+        assert_eq!(resized_same_key.target_width, 128);
+        assert_eq!(resized_same_key.target_height, 128);
+        assert_eq!(
+            resized_same_key.target_generation,
+            underlay_gen.expect("underlay gen")
+        );
+        assert_eq!(host.render_count(), count_before_hit + 1);
+
         // 4. Add a transient 9-slice surface for win2 and verify prune_windows cleans it up
         //    while keeping win1's surfaces intact.
         let win2_out = host

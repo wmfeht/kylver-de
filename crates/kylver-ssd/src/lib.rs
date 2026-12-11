@@ -52,7 +52,7 @@ pub struct SsdEngine {
     revision: u64,
     animator: DecorationAnimator,
     label_compiler: label::LabelCompiler,
-    resolved_fingerprints: HashMap<WindowId, (u64, u64)>,
+    resolved_fingerprints: HashMap<WindowId, (u64, u64, bool)>,
 }
 
 impl Default for SsdEngine {
@@ -125,8 +125,10 @@ impl SsdEngine {
         theme_revision: u64,
     ) {
         self.sync_theme(tokens, theme_revision);
+        let animations_enabled = tokens.motion.animations_enabled;
         let fp = ctx.state_fingerprint();
-        if self.resolved_fingerprints.get(&ctx.window_id) == Some(&(fp, theme_revision))
+        if self.resolved_fingerprints.get(&ctx.window_id)
+            == Some(&(fp, theme_revision, animations_enabled))
             && self.animator.current(ctx.window_id).is_some()
         {
             return;
@@ -135,12 +137,12 @@ impl SsdEngine {
         let resolved = resolve_spec(&spec, tokens, &self.look);
         if self
             .animator
-            .set_target(ctx.window_id, resolved, tokens.motion.animations_enabled)
+            .set_target(ctx.window_id, resolved, animations_enabled)
         {
             self.bump_revision();
         }
         self.resolved_fingerprints
-            .insert(ctx.window_id, (fp, theme_revision));
+            .insert(ctx.window_id, (fp, theme_revision, animations_enabled));
     }
 
     /// Advances all active window decoration springs and continuous animation timers by `dt_secs`.
@@ -1584,18 +1586,86 @@ mod tests {
         assert!(!engine.tick(1.0 / 60.0, false));
         assert_eq!(engine.revision(), disabled_rev);
 
-        // Pruning live windows is a no-op (revision unchanged); pruning a closed window bumps.
+        // Re-enable continuous ticks so `any_continuous` is active, then prune win_c while
+        // static windows win_a/win_b remain live: is_animating() must drop to false immediately
+        // and subsequent idle ticks must keep revision strictly constant.
+        assert!(engine.tick(1.0 / 60.0, true));
+        assert!(engine.is_animating());
+
+        // Pruning live windows is a no-op (revision unchanged); pruning closed win_c bumps.
         let before_prune = engine.revision();
         engine.prune_closed_with(|_| true);
         assert_eq!(engine.revision(), before_prune);
 
         engine.prune_closed_with(|id| id != win_c);
-        assert_eq!(engine.revision(), before_prune + 1);
+        let after_prune_rev = engine.revision();
+        assert_eq!(after_prune_rev, before_prune + 1);
         assert!(!engine.is_window_transitioning(win_c, true));
+        assert!(
+            !engine.is_animating(),
+            "pruning the last continuous window must clear any_continuous immediately"
+        );
+        for _ in 0..5 {
+            assert!(!engine.tick(1.0 / 60.0, true));
+            assert_eq!(
+                engine.revision(),
+                after_prune_rev,
+                "subsequent idle ticks after pruning continuous window must not bump revision"
+            );
+        }
 
         // Second prune with same predicate removes nothing -> revision stays unchanged.
         engine.prune_closed_with(|id| id != win_c);
-        assert_eq!(engine.revision(), before_prune + 1);
+        assert_eq!(engine.revision(), after_prune_rev);
+    }
+
+    #[test]
+    fn update_window_snaps_in_flight_transition_when_animations_disabled_at_same_theme_revision() {
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.motion.animations_enabled = true;
+        let mut set = CompiledDecorationSet::builtin_default();
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        let win = WindowId(42);
+        let mut ctx = WindowDecorationContext {
+            window_id: win,
+            focused: false,
+            ..WindowDecorationContext::default()
+        };
+        engine.update_window(&mut set, &ctx, &tokens, 1);
+        assert!(!engine.is_window_transitioning(win, true));
+
+        // Trigger a spring transition on focus change.
+        ctx.focused = true;
+        engine.update_window(&mut set, &ctx, &tokens, 1);
+        assert!(engine.is_window_transitioning(win, true));
+        assert!(engine.tick(1.0 / 60.0, true));
+        assert!(engine.is_window_transitioning(win, true));
+
+        // Flip animations_enabled from true -> false without changing ctx or theme_revision:
+        // update_window must not short-circuit on the fingerprint cache, must snap the window
+        // out of transitioning, and must bump revision().
+        let rev_before_snap = engine.revision();
+        tokens.motion.animations_enabled = false;
+        engine.update_window(&mut set, &ctx, &tokens, 1);
+        assert!(
+            !engine.is_window_transitioning(win, false),
+            "disabling animations mid-transition must snap window out of transitioning"
+        );
+        assert!(
+            !engine.is_window_transitioning(win, true),
+            "snapped window must be settled"
+        );
+        assert_eq!(
+            engine.revision(),
+            rev_before_snap + 1,
+            "snapping mid-transition must bump revision"
+        );
+
+        // Repeated update_window with animations still disabled is a cache hit (no revision bump).
+        let rev_after_snap = engine.revision();
+        engine.update_window(&mut set, &ctx, &tokens, 1);
+        assert_eq!(engine.revision(), rev_after_snap);
     }
 
     #[test]
