@@ -6,6 +6,7 @@ pub mod device;
 pub mod direct_scanout;
 pub mod dmabuf_bridge;
 pub mod error;
+pub mod explicit_sync;
 pub mod panel_host;
 
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
@@ -23,6 +24,10 @@ pub use dmabuf_bridge::{
     wgpu_format_to_vk_and_drm,
 };
 pub use error::GpuError;
+pub use explicit_sync::{
+    AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, ReleaseSyncHandle, SyncMode,
+    SyncPoolStats,
+};
 pub use panel_host::{MemfdPanelHost, MemfdPanelSurface, PanelId};
 
 #[cfg(test)]
