@@ -135,11 +135,12 @@ pub fn compute_titlebar_layout(
     };
     let inner_w = (safe_w - bw * 2.0).max(0.0);
     let bar_h = metrics.titlebar_height;
-    let bar_rect = Rect::new(bw, bw, inner_w, bar_h);
+    let bar_x = bw.min(safe_w);
+    let bar_rect = Rect::new(bar_x, bw, inner_w, bar_h);
 
     let pad_x = metrics.header_padding_x;
-    let left_bound = bw + pad_x;
-    let right_bound = (safe_w - bw - pad_x).max(left_bound);
+    let left_bound = (bw + pad_x).min(safe_w);
+    let right_bound = (safe_w - bw - pad_x).clamp(left_bound, safe_w);
     let btn = metrics.button_size.min((bar_h - 2.0).max(1.0)).max(1.0);
     let btn_y = bw + (bar_h - btn) * 0.5;
     let gap = metrics.button_gap;
@@ -201,9 +202,22 @@ pub fn compute_tab_strip_layout(
     };
     let pad_x = metrics.header_padding_x;
     let pad_y = 2.0_f32.min((metrics.tab_strip_height * 0.2).max(0.0));
-    let avail_w = (safe_w - bw * 2.0 - pad_x * 2.0).max(0.0);
-    let gap = metrics.tab_gap;
-    let total_gaps = gap * (tab_count.saturating_sub(1) as f32);
+    let origin_x = (bw + pad_x).min(safe_w);
+    let max_right = (safe_w - bw - pad_x).clamp(origin_x, safe_w);
+    let avail_w = (max_right - origin_x).max(0.0);
+
+    let gap_count = tab_count.saturating_sub(1) as f32;
+    let effective_gap = if gap_count > 0.0 && avail_w > 0.0 {
+        let raw_total_gaps = metrics.tab_gap * gap_count;
+        if raw_total_gaps > avail_w * 0.25 {
+            (avail_w * 0.25 / gap_count).min(metrics.tab_gap)
+        } else {
+            metrics.tab_gap
+        }
+    } else {
+        0.0
+    };
+    let total_gaps = effective_gap * gap_count;
     let tab_w = ((avail_w - total_gaps) / (tab_count as f32)).max(0.0);
     let tab_h = (metrics.tab_strip_height - pad_y * 2.0).max(1.0);
     let tab_y = bw + pad_y;
@@ -212,11 +226,12 @@ pub fn compute_tab_strip_layout(
 
     let mut slots = Vec::with_capacity(tab_count);
     for index in 0..tab_count {
-        let x = bw + pad_x + (index as f32) * (tab_w + gap);
-        let rect = Rect::new(x, tab_y, tab_w, tab_h);
-        let close_button = if tab_w >= close_sz + close_pad * 2.0 + 8.0 {
+        let x = (origin_x + (index as f32) * (tab_w + effective_gap)).min(max_right);
+        let slot_w = tab_w.min((max_right - x).max(0.0));
+        let rect = Rect::new(x, tab_y, slot_w, tab_h);
+        let close_button = if slot_w >= close_sz + close_pad * 2.0 + 8.0 {
             Some(Rect::new(
-                x + tab_w - close_pad - close_sz,
+                x + slot_w - close_pad - close_sz,
                 tab_y + (tab_h - close_sz) * 0.5,
                 close_sz,
                 close_sz,
@@ -802,5 +817,140 @@ mod tests {
         assert!(narrow.close_button.is_some());
         assert!(narrow.maximize_button.is_none());
         assert!(narrow.float_button.is_none());
+    }
+
+    #[test]
+    fn narrow_zero_nan_and_many_tab_layouts_stay_finite_non_overlapping_and_in_bounds() {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+
+        // Extreme narrow, zero, negative, and non-finite widths for titlebar layout.
+        for raw_w in [
+            0.0_f32,
+            1.0,
+            5.0,
+            10.0,
+            30.0,
+            42.0,
+            48.0,
+            -25.0,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            let safe_w = if raw_w.is_finite() {
+                raw_w.max(0.0)
+            } else {
+                0.0
+            };
+            let layout = compute_titlebar_layout(raw_w, SsdWindowState::Focused, &metrics);
+            for rect in [
+                Some(layout.bar_rect),
+                Some(layout.title_rect),
+                layout.float_button,
+                layout.maximize_button,
+                layout.close_button,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(rect.x.is_finite() && rect.y.is_finite());
+                assert!(rect.width.is_finite() && rect.height.is_finite());
+                assert!(rect.x >= 0.0 && rect.width >= 0.0);
+                assert!(
+                    rect.x + rect.width <= safe_w + 1e-4,
+                    "rect {rect:?} overflowed width {safe_w} (raw={raw_w})"
+                );
+            }
+            if let Some(close) = layout.close_button {
+                assert!(layout.title_rect.x + layout.title_rect.width <= close.x + 1e-4);
+            }
+        }
+
+        // Extreme narrow, zero, negative, non-finite, and crowded many-tab layouts.
+        for raw_w in [
+            0.0_f32,
+            1.0,
+            10.0,
+            40.0,
+            100.0,
+            300.0,
+            -10.0,
+            f32::NAN,
+            f32::NEG_INFINITY,
+        ] {
+            let safe_w = if raw_w.is_finite() {
+                raw_w.max(0.0)
+            } else {
+                0.0
+            };
+            for tab_count in [1usize, 3, 20, 50, 100] {
+                let slots =
+                    compute_tab_strip_layout(raw_w, SsdWindowState::Focused, tab_count, &metrics);
+                assert_eq!(slots.len(), tab_count);
+                for (i, slot) in slots.iter().enumerate() {
+                    assert_eq!(slot.index, i);
+                    assert!(slot.rect.x.is_finite() && slot.rect.y.is_finite());
+                    assert!(slot.rect.width.is_finite() && slot.rect.height.is_finite());
+                    assert!(slot.rect.x >= 0.0 && slot.rect.width >= 0.0);
+                    assert!(
+                        slot.rect.x + slot.rect.width <= safe_w + 1e-4,
+                        "tab {i}/{tab_count} rect {:?} overflowed width {safe_w} (raw={raw_w})",
+                        slot.rect
+                    );
+                    if let Some(next) = slots.get(i + 1) {
+                        assert!(
+                            slot.rect.x + slot.rect.width <= next.rect.x + 1e-4,
+                            "tab {i} ({:?}) overlapped tab {} ({:?}) at width {safe_w}",
+                            slot.rect,
+                            i + 1,
+                            next.rect
+                        );
+                    }
+                    if let Some(close) = slot.close_button {
+                        assert!(close.x >= slot.rect.x - 1e-4);
+                        assert!(close.x + close.width <= slot.rect.x + slot.rect.width + 1e-4);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_transform_point_rejects_negative_scale_negative_rect_and_non_finite_pose() {
+        let neg_scale = WindowPose {
+            rect: Rect::new(0.0, 0.0, 400.0, 300.0),
+            scale: -1.0,
+            ..WindowPose::default()
+        };
+        assert_eq!(inverse_transform_point(&neg_scale, 200.0, 150.0), None);
+
+        let neg_width = WindowPose {
+            rect: Rect::new(0.0, 0.0, -400.0, 300.0),
+            ..WindowPose::default()
+        };
+        assert_eq!(inverse_transform_point(&neg_width, -100.0, 150.0), None);
+
+        let neg_height = WindowPose {
+            rect: Rect::new(0.0, 0.0, 400.0, -300.0),
+            ..WindowPose::default()
+        };
+        assert_eq!(inverse_transform_point(&neg_height, 100.0, -150.0), None);
+
+        let nan_rotation = WindowPose {
+            rect: Rect::new(0.0, 0.0, 400.0, 300.0),
+            rotation: f32::NAN,
+            ..WindowPose::default()
+        };
+        assert_eq!(inverse_transform_point(&nan_rotation, 100.0, 100.0), None);
+
+        let inf_anchor = WindowPose {
+            rect: Rect::new(0.0, 0.0, 400.0, 300.0),
+            anchor: Anchor {
+                x: f32::INFINITY,
+                y: 0.5,
+            },
+            ..WindowPose::default()
+        };
+        assert_eq!(inverse_transform_point(&inf_anchor, 100.0, 100.0), None);
     }
 }

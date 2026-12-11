@@ -8,9 +8,7 @@
 //! direct submission inside `kylver-gpu`'s single-pass `rune::render::Renderer`.
 
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
 use std::fmt;
-use std::hash::{Hash, Hasher};
 
 use kylver_core::{DecorationStyle, WindowId};
 use kylver_kit::panel_ui::scale_text_style;
@@ -59,12 +57,36 @@ struct SsdCacheKey {
     is_floating: bool,
     is_maximized: bool,
     hovered_zone: Option<SsdHitZone>,
-    tabs_hash: u64,
+    tabs: Vec<SsdTabItem>,
     theme_revision: u64,
     scale_bits: u32,
 }
 
 impl SsdCacheKey {
+    /// Zero-allocation dirty check against a live [`SsdWindowSpec`] so cache hits perform zero
+    /// `String` or `Vec` clones.
+    fn matches(
+        &self,
+        spec: &SsdWindowSpec,
+        width_px: u32,
+        height_px: u32,
+        theme_revision: u64,
+        scale: f32,
+    ) -> bool {
+        self.style == spec.style
+            && self.state == spec.state
+            && self.width_px == width_px
+            && self.height_px == height_px
+            && self.is_floating == spec.is_floating
+            && self.is_maximized == spec.is_maximized
+            && self.hovered_zone == spec.hovered_zone
+            && self.theme_revision == theme_revision
+            && self.scale_bits == scale.to_bits()
+            && self.title == spec.title
+            && self.app_id == spec.app_id
+            && self.tabs == spec.tabs
+    }
+
     fn from_spec(
         spec: &SsdWindowSpec,
         width_px: u32,
@@ -82,7 +104,7 @@ impl SsdCacheKey {
             is_floating: spec.is_floating,
             is_maximized: spec.is_maximized,
             hovered_zone: spec.hovered_zone,
-            tabs_hash: hash_tabs(&spec.tabs),
+            tabs: spec.tabs.clone(),
             theme_revision,
             scale_bits: scale.to_bits(),
         }
@@ -284,22 +306,32 @@ impl SsdSceneBuilder {
     /// - Returns `&[]` immediately for [`DecorationStyle::None`] or zero-sized rects without
     ///   running Rune layout.
     /// - When the window's dirty signature `(style, state, width_px, height_px, title, app_id,
-    ///   is_floating, is_maximized, hovered_zone, tabs_hash, theme_revision, scale)` is unchanged,
-    ///   returns the cached slice with **zero** Rune layout or text-shaping work.
+    ///   is_floating, is_maximized, hovered_zone, tabs, theme_revision, scale)` is unchanged and
+    ///   the shared glyph atlas has not been reset, returns the cached slice with **zero**
+    ///   allocations and **zero** Rune layout or text-shaping work.
     pub fn sync_window(
         &mut self,
         spec: &SsdWindowSpec,
         tokens: &SemanticTokens,
         theme_revision: u64,
     ) -> &[Instance] {
+        // Evict all cached windows immediately if the shared atlas reset since the last sync so
+        // no window can ever serve stale glyph UVs pointing into a wiped atlas.
+        let current_resets = self.runtime.text.atlas.resets();
+        if current_resets != self.last_atlas_resets {
+            self.last_atlas_resets = current_resets;
+            self.max_seen_atlas_row = 0;
+            self.cache.clear();
+        }
+
         let width_px = quantize_px(spec.pose.rect.width);
         let height_px = quantize_px(spec.pose.rect.height);
-        let key = SsdCacheKey::from_spec(spec, width_px, height_px, theme_revision, self.scale);
 
-        let is_hit = self
-            .cache
-            .get(&spec.window_id)
-            .is_some_and(|entry| entry.key == key);
+        let is_hit = self.cache.get(&spec.window_id).is_some_and(|entry| {
+            entry
+                .key
+                .matches(spec, width_px, height_px, theme_revision, self.scale)
+        });
 
         if is_hit {
             self.cache_hits = self.cache_hits.saturating_add(1);
@@ -311,6 +343,7 @@ impl SsdSceneBuilder {
                 } else {
                     self.render_window_instances(spec, tokens, width_px as f32, height_px as f32)
                 };
+            let key = SsdCacheKey::from_spec(spec, width_px, height_px, theme_revision, self.scale);
             self.cache
                 .insert(spec.window_id, CachedWindowSsd { key, instances });
         }
@@ -391,16 +424,19 @@ impl SsdSceneBuilder {
     }
 
     fn sync_atlas_dirty_bounds(&mut self) {
-        let atlas = &mut self.runtime.text.atlas;
-        let atlas_height = current_atlas_height(atlas);
-        let current_resets = atlas.resets();
+        let current_resets = self.runtime.text.atlas.resets();
         let mut force_full = false;
 
         if current_resets != self.last_atlas_resets {
             self.last_atlas_resets = current_resets;
             self.max_seen_atlas_row = 0;
+            // Clear all other cached windows so none retain stale glyph UVs from the wiped atlas.
+            self.cache.clear();
             force_full = true;
         }
+
+        let atlas = &mut self.runtime.text.atlas;
+        let atlas_height = current_atlas_height(atlas);
 
         if let Some((_, y1)) = atlas.dirty {
             self.max_seen_atlas_row = self.max_seen_atlas_row.max(y1).min(atlas_height);
@@ -486,35 +522,66 @@ fn build_floating_titlebar_view(state: &SsdViewState) -> El {
         look.font_scale(),
     );
 
+    let header_row_h = (metrics.titlebar_height - 1.0).max(1.0);
+    let left_bound = (bw + metrics.header_padding_x).min(state.width);
+    let first_btn_x = layout
+        .float_button
+        .or(layout.maximize_button)
+        .or(layout.close_button)
+        .map(|r| r.x);
+
     let mut header_row = row()
         .w_full()
-        .h((metrics.titlebar_height - 1.0).max(1.0))
+        .h(header_row_h)
         .px(metrics.header_padding_x)
-        .gap(metrics.button_gap)
-        .items_center()
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(6.0)
-                .items_center()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(accent_dot_color))
-                .child(icon_el(
-                    app_icon.name,
-                    13.0,
-                    if state.state.is_active() {
-                        look.text_accent
-                    } else {
-                        look.text_muted
-                    },
-                ))
-                .child(
-                    text(display_title)
-                        .font(title_font)
-                        .color(title_color)
-                        .truncate(),
-                ),
-        );
+        .items_center();
+
+    if layout.title_rect.width > 0.0 {
+        let title_w = layout.title_rect.width;
+        let mut title_row = row()
+            .w(title_w)
+            .h(header_row_h)
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .clip_rounded(0.0);
+
+        if title_w >= 10.0 {
+            title_row = title_row.child(el().size(6.0, 6.0).radius(3.0).fill(accent_dot_color));
+        }
+        if title_w >= 28.0 {
+            title_row = title_row.child(icon_el(
+                app_icon.name,
+                13.0,
+                if state.state.is_active() {
+                    look.text_accent
+                } else {
+                    look.text_muted
+                },
+            ));
+        }
+        if title_w >= 16.0 {
+            title_row = title_row.child(
+                text(display_title)
+                    .font(title_font)
+                    .color(title_color)
+                    .truncate(),
+            );
+        }
+        header_row = header_row.child(title_row);
+
+        if let Some(btn_x) = first_btn_x {
+            let gap_w = (btn_x - (left_bound + title_w)).max(0.0);
+            if gap_w > 0.0 {
+                header_row = header_row.child(el().w(gap_w).h(1.0));
+            }
+        }
+    } else if let Some(btn_x) = first_btn_x {
+        let lead_w = (btn_x - left_bound).max(0.0);
+        if lead_w > 0.0 {
+            header_row = header_row.child(el().w(lead_w).h(1.0));
+        }
+    }
 
     let mut buttons_row = row().gap(metrics.button_gap).items_center();
     let mut has_any_button = false;
@@ -582,7 +649,9 @@ fn build_floating_titlebar_view(state: &SsdViewState) -> El {
     col()
         .w(state.width)
         .h(state.height)
+        .padding(bw)
         .radius(metrics.outer_radius)
+        .clip_rounded(metrics.outer_radius)
         .fill(Color::TRANSPARENT)
         .border(bw, border_color)
         .child(header_block)
@@ -633,8 +702,11 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
     let bw = metrics.border_width(state.state);
     let border_color = border_color_for_state(state.state, look);
 
+    let has_explicit_tabs = !state.tabs.is_empty();
     let fallback_tab;
-    let tabs: &[SsdTabItem] = if state.tabs.is_empty() {
+    let tabs: &[SsdTabItem] = if has_explicit_tabs {
+        &state.tabs
+    } else {
         fallback_tab = [SsdTabItem {
             window_id: WindowId(0),
             title: resolve_window_title(&state.title, &state.app_id).to_owned(),
@@ -643,11 +715,14 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
             focused: state.state.is_active(),
         }];
         &fallback_tab
-    } else {
-        &state.tabs
     };
 
     let slots = compute_tab_strip_layout(state.width, state.state, tabs.len(), metrics);
+    let effective_gap = if slots.len() >= 2 {
+        (slots[1].rect.x - (slots[0].rect.x + slots[0].rect.width)).max(0.0)
+    } else {
+        0.0
+    };
     let tab_font_active = scale_text_style(
         TextStyle {
             size: 11.5,
@@ -671,12 +746,18 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
         .w_full()
         .h((metrics.tab_strip_height - 1.0).max(1.0))
         .px(metrics.header_padding_x)
-        .gap(metrics.tab_gap)
+        .gap(effective_gap)
         .items_center();
 
     for (tab, slot) in tabs.iter().zip(slots.iter()) {
-        let hovered_tab = state.hovered_zone == Some(SsdHitZone::TabSelect(slot.index));
-        let hovered_close = state.hovered_zone == Some(SsdHitZone::TabClose(slot.index));
+        if slot.rect.width <= 0.0 {
+            continue;
+        }
+
+        let hovered_tab =
+            has_explicit_tabs && state.hovered_zone == Some(SsdHitZone::TabSelect(slot.index));
+        let hovered_close =
+            has_explicit_tabs && state.hovered_zone == Some(SsdHitZone::TabClose(slot.index));
 
         let pill_bg = if tab.active {
             look.bg_elevated
@@ -703,42 +784,43 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
         let tab_label = resolve_window_title(&tab.title, &tab.app_id);
         let tab_icon = resolve_app_icon("", &tab.app_id, tab_label, false, false, false);
 
-        let pill_px = if tab.active { 3.0 } else { 4.0 };
+        let mut label_group = row().grow(1.0).min_w(0.0).gap(5.0).items_center();
+        if slot.rect.width >= 28.0 {
+            label_group = label_group.child(icon_el(
+                tab_icon.name,
+                12.0,
+                if tab.active {
+                    look.text_accent
+                } else {
+                    look.text_muted
+                },
+            ));
+        }
+        if slot.rect.width >= 16.0 {
+            label_group = label_group.child(
+                text(tab_label)
+                    .font(if tab.active {
+                        tab_font_active
+                    } else {
+                        tab_font_inactive
+                    })
+                    .color(label_color)
+                    .truncate(),
+            );
+        }
+
         let mut pill_content = row()
             .w_full()
             .grow(1.0)
             .min_w(0.0)
-            .px(pill_px)
+            .px(4.0)
             .gap(4.0)
             .items_center()
-            .child(
-                row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(5.0)
-                    .items_center()
-                    .child(icon_el(
-                        tab_icon.name,
-                        12.0,
-                        if tab.active {
-                            look.text_accent
-                        } else {
-                            look.text_muted
-                        },
-                    ))
-                    .child(
-                        text(tab_label)
-                            .font(if tab.active {
-                                tab_font_active
-                            } else {
-                                tab_font_inactive
-                            })
-                            .color(label_color)
-                            .truncate(),
-                    ),
-            );
+            .child(label_group);
 
-        if let Some(close_rect) = slot.close_button {
+        // Only render tab close buttons for explicit tabs, matching `hit_test_window_local` which
+        // maps empty-tab strips exclusively to `TitlebarDrag`.
+        if has_explicit_tabs && let Some(close_rect) = slot.close_button {
             let (close_bg, close_fg) = if hovered_close {
                 (look.kit.alpha(look.border_danger, 0.25), look.text_danger)
             } else {
@@ -754,9 +836,10 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
         }
 
         let mut pill = col()
-            .w(slot.rect.width.max(1.0))
-            .h(slot.rect.height.max(1.0))
+            .w(slot.rect.width)
+            .h(slot.rect.height)
             .radius(metrics.button_radius)
+            .clip_rounded(metrics.button_radius)
             .fill(pill_bg)
             .child(el().w_full().h(2.0).fill(indicator_color))
             .child(pill_content);
@@ -778,7 +861,9 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
     col()
         .w(state.width)
         .h(state.height)
+        .padding(bw)
         .radius(metrics.outer_radius)
+        .clip_rounded(metrics.outer_radius)
         .fill(Color::TRANSPARENT)
         .border(bw, border_color)
         .child(strip_block)
@@ -795,12 +880,6 @@ fn resolve_window_title<'a>(title: &'a str, app_id: &'a str) -> &'a str {
         return trimmed_app;
     }
     "Window"
-}
-
-fn hash_tabs(tabs: &[SsdTabItem]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    tabs.hash(&mut hasher);
-    hasher.finish()
 }
 
 fn quantize_px(val: f32) -> u32 {
@@ -1097,5 +1176,247 @@ mod tests {
         let rebuilt = builder.sync_window(&s2, &tokens, 1);
         assert!(!rebuilt.is_empty());
         assert_eq!(builder.cache_misses(), misses_before + 1);
+    }
+
+    #[test]
+    fn emitted_instances_align_with_ssd_insets_and_titlebar_layout_including_narrow_windows() {
+        let mut builder = SsdSceneBuilder::new();
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+
+        for (win_id, width) in [(101u64, 480.0_f32), (102, 48.0), (103, 42.0), (104, 30.0)] {
+            let mut spec = floating_spec(win_id, "Long Window Title That Should Clip Cleanly");
+            spec.pose.rect = Rect::new(0.0, 0.0, width, 200.0);
+            let insets = metrics.insets(spec.style, spec.state);
+            let bw = metrics.border_width(spec.state);
+            let layout = compute_titlebar_layout(width, spec.state, &metrics);
+
+            // Inspect unhovered instances: non-border chrome stays strictly above `insets.top`.
+            let instances = builder.sync_window(&spec, &tokens, 1);
+            assert!(!instances.is_empty());
+            for inst in instances {
+                let [x, y, w, h] = inst.rect;
+                assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
+                let is_outer_border = x < bw - 0.5
+                    || x + w > width - bw + 0.5
+                    || y < bw - 0.5
+                    || y + h > 200.0 - bw + 0.5;
+                if !is_outer_border && w > 0.0 && h > 0.0 {
+                    assert!(
+                        y + h <= insets.top + 0.5,
+                        "chrome instance rect {:?} overlapped content area (insets.top={}) at width={width}",
+                        inst.rect,
+                        insets.top
+                    );
+                    assert!(
+                        x >= bw - 0.5 && x + w <= width - bw + 0.5,
+                        "chrome instance rect {:?} overflowed horizontal frame at width={width}",
+                        inst.rect
+                    );
+                    // Outer clip_rounded constrains descendants to the frame rect.
+                    assert!(inst.clip[0] >= -0.5 && inst.clip[2] <= width + 0.5);
+                    assert!(inst.clip[1] >= -0.5 && inst.clip[3] <= 200.0 + 0.5);
+                }
+            }
+
+            // Hovering each visible button must emit a background rect matching TitlebarLayout.
+            for (zone, expected_rect) in [
+                (SsdHitZone::ButtonClose, layout.close_button),
+                (SsdHitZone::ButtonMaximize, layout.maximize_button),
+                (SsdHitZone::ButtonFloat, layout.float_button),
+            ] {
+                let Some(expected) = expected_rect else {
+                    continue;
+                };
+                spec.hovered_zone = Some(zone);
+                let hovered_instances = builder.sync_window(&spec, &tokens, 1);
+                let matched = hovered_instances.iter().any(|inst| {
+                    let [x, y, w, h] = inst.rect;
+                    (x - expected.x).abs() <= 1.0
+                        && (y - expected.y).abs() <= 1.0
+                        && (w - expected.width).abs() <= 1.0
+                        && (h - expected.height).abs() <= 1.0
+                });
+                assert!(
+                    matched,
+                    "expected hovered {zone:?} instance matching {expected:?} at width={width}; emitted rects: {:?}",
+                    hovered_instances.iter().map(|i| i.rect).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn emitted_tab_strip_instances_align_with_layout_and_suppress_empty_tab_close() {
+        let mut builder = SsdSceneBuilder::new();
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+
+        // Standard 3-tab strip + crowded 20-tab strip + extreme narrow 12px strip.
+        for (win_id, width, tab_count) in [
+            (201u64, 500.0_f32, 3usize),
+            (202, 100.0, 20),
+            (203, 12.0, 3),
+        ] {
+            let mut spec = floating_spec(win_id, "Tabbed Container");
+            spec.style = DecorationStyle::TabStrip;
+            spec.is_floating = false;
+            spec.pose.rect = Rect::new(0.0, 0.0, width, 200.0);
+            spec.tabs = (0..tab_count)
+                .map(|i| SsdTabItem {
+                    window_id: WindowId(1000 + i as u64),
+                    title: format!("Tab {i}"),
+                    app_id: "foot".to_owned(),
+                    active: i == 0,
+                    focused: i == 0,
+                })
+                .collect();
+
+            let insets = metrics.insets(spec.style, spec.state);
+            let bw = metrics.border_width(spec.state);
+            let instances = builder.sync_window(&spec, &tokens, 1);
+            assert!(!instances.is_empty());
+
+            for inst in instances {
+                let [x, y, w, h] = inst.rect;
+                assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
+                let is_outer_border = x < bw - 0.5
+                    || x + w > width - bw + 0.5
+                    || y < bw - 0.5
+                    || y + h > 200.0 - bw + 0.5;
+                if !is_outer_border && w > 0.0 && h > 0.0 {
+                    assert!(
+                        y + h <= insets.top + 0.5,
+                        "tab-strip chrome {:?} overlapped content (insets.top={}) at width={width}",
+                        inst.rect,
+                        insets.top
+                    );
+                    assert!(
+                        x >= bw - 0.5 && x + w <= width - bw + 0.5,
+                        "tab-strip chrome {:?} overflowed horizontal bounds at width={width}",
+                        inst.rect
+                    );
+                }
+            }
+
+            // On the 3-tab wide strip, hovering TabClose(1) emits a highlight aligned with
+            // `compute_tab_strip_layout()[1].close_button`.
+            if tab_count == 3 && width >= 400.0 {
+                let slots = compute_tab_strip_layout(width, spec.state, spec.tabs.len(), &metrics);
+                let expected_close = slots[1]
+                    .close_button
+                    .expect("wide tab must include close button");
+                spec.hovered_zone = Some(SsdHitZone::TabClose(1));
+                let hovered_instances = builder.sync_window(&spec, &tokens, 1);
+                let matched = hovered_instances.iter().any(|inst| {
+                    let [x, y, w, h] = inst.rect;
+                    (x - expected_close.x).abs() <= 1.5
+                        && (y - expected_close.y).abs() <= 1.5
+                        && (w - expected_close.width).abs() <= 1.0
+                        && (h - expected_close.height).abs() <= 1.0
+                });
+                assert!(
+                    matched,
+                    "expected hovered TabClose(1) matching {expected_close:?}; emitted rects: {:?}",
+                    hovered_instances.iter().map(|i| i.rect).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        // Empty-tab fallback suppresses the dead close button (hovering TabClose(0) has no effect).
+        let mut empty_tabs = floating_spec(204, "Lone Fallback");
+        empty_tabs.style = DecorationStyle::TabStrip;
+        empty_tabs.is_floating = false;
+        empty_tabs.tabs.clear();
+        empty_tabs.hovered_zone = None;
+        let base_count = builder.sync_window(&empty_tabs, &tokens, 1).len();
+
+        empty_tabs.hovered_zone = Some(SsdHitZone::TabClose(0));
+        let hover_close_count = builder.sync_window(&empty_tabs, &tokens, 1).len();
+        assert_eq!(
+            hover_close_count, base_count,
+            "empty-tab fallback must not render a close button"
+        );
+    }
+
+    #[test]
+    fn tab_field_mutations_and_atlas_reset_invalidate_cached_windows() {
+        let mut builder = SsdSceneBuilder::new();
+        let tokens = SemanticTokens::dark_default();
+
+        let mut tabbed = floating_spec(300, "Tabs");
+        tabbed.style = DecorationStyle::TabStrip;
+        tabbed.tabs = vec![SsdTabItem {
+            window_id: WindowId(1),
+            title: "One".to_owned(),
+            app_id: "foot".to_owned(),
+            active: true,
+            focused: true,
+        }];
+
+        let _ = builder.sync_window(&tabbed, &tokens, 1);
+        let mut expected_misses = 1;
+        assert_eq!(builder.cache_misses(), expected_misses);
+
+        // Repeated identical spec hits cache with zero relayout.
+        let _ = builder.sync_window(&tabbed, &tokens, 1);
+        assert_eq!(builder.cache_misses(), expected_misses);
+        assert_eq!(builder.cache_hits(), 1);
+
+        // Mutating each SsdTabItem field invalidates the exact Vec<SsdTabItem> cache key.
+        tabbed.tabs[0].window_id = WindowId(99);
+        let _ = builder.sync_window(&tabbed, &tokens, 1);
+        expected_misses += 1;
+        assert_eq!(builder.cache_misses(), expected_misses);
+
+        tabbed.tabs[0].app_id = "firefox".to_owned();
+        let _ = builder.sync_window(&tabbed, &tokens, 1);
+        expected_misses += 1;
+        assert_eq!(builder.cache_misses(), expected_misses);
+
+        tabbed.tabs[0].active = false;
+        let _ = builder.sync_window(&tabbed, &tokens, 1);
+        expected_misses += 1;
+        assert_eq!(builder.cache_misses(), expected_misses);
+
+        tabbed.tabs[0].focused = false;
+        let _ = builder.sync_window(&tabbed, &tokens, 1);
+        expected_misses += 1;
+        assert_eq!(builder.cache_misses(), expected_misses);
+
+        tabbed.tabs.push(SsdTabItem {
+            window_id: WindowId(2),
+            title: "Two".to_owned(),
+            app_id: "nvim".to_owned(),
+            active: true,
+            focused: true,
+        });
+        let _ = builder.sync_window(&tabbed, &tokens, 1);
+        expected_misses += 1;
+        assert_eq!(builder.cache_misses(), expected_misses);
+
+        // Populate a second window and simulate an atlas reset transition.
+        let other = floating_spec(301, "Other Window");
+        let _ = builder.sync_window(&other, &tokens, 1);
+        expected_misses += 1;
+        assert_eq!(builder.cached_window_count(), 2);
+
+        // Simulate atlas reset detected on next sync_window: evicts ALL stale cached windows.
+        builder.last_atlas_resets = builder.atlas().resets().wrapping_add(1);
+        let _ = builder.sync_window(&other, &tokens, 1);
+        expected_misses += 1;
+        assert_eq!(builder.cache_misses(), expected_misses);
+        assert!(
+            builder.cached_instances(WindowId(300)).is_none(),
+            "atlas reset must evict other windows holding stale glyph UVs"
+        );
+        assert_eq!(builder.cached_window_count(), 1);
+
+        // Also verify mid-render reset detection inside `sync_atlas_dirty_bounds` clears cache.
+        let _ = builder.sync_window(&tabbed, &tokens, 1);
+        assert_eq!(builder.cached_window_count(), 2);
+        builder.last_atlas_resets = builder.atlas().resets().wrapping_add(1);
+        builder.sync_atlas_dirty_bounds();
+        assert_eq!(builder.cached_window_count(), 0);
     }
 }
