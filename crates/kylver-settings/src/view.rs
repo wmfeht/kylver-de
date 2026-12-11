@@ -1,0 +1,324 @@
+//! Root two-pane Strata-modeled Settings window view (`250px` left rail + scrollable page body +
+//! top-level `menu_layer` for dropdown & font picker popovers).
+
+use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text};
+
+use crate::controls::{
+    BadgeTone, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, badge_pill, body_font, page_title_font,
+    panel_border, row_desc_font, row_title_font, search_field, section_heading_font,
+    settings_bar_look,
+};
+use crate::pages;
+use crate::state::{NAV_ENTRIES, NavEntry, SettingsPage, SettingsState};
+
+const RAIL_WIDTH: f32 = 250.0;
+
+/// Renders the complete Kylver Desktop Settings window view.
+#[must_use]
+pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
+    let look = &state.look;
+    let kit = &look.kit;
+    let mut menu_layer = Vec::new();
+
+    let rail = build_rail(state, look);
+    let main_col = build_main_column(state, look, &mut menu_layer);
+
+    // Compositor owns frosted backdrop blur behind this surface via `PanelGlassSpec` on
+    // `commit_frame`; avoid in-surface `El::backdrop_blur` on the root canvas.
+    let root = row()
+        .key("kylver-settings-root")
+        .role("dialog")
+        .label("Kylver Settings")
+        .w_full()
+        .h_full()
+        .fill(kit.c.bg_base)
+        .on_window_focus(|s: &mut SettingsState, active: bool, _tx: &mut Tx| {
+            s.set_window_active(active);
+        })
+        .child(rail)
+        .child(main_col);
+
+    if menu_layer.is_empty() {
+        root
+    } else {
+        el().w_full().h_full().child(root).children(menu_layer)
+    }
+}
+
+fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
+    let searching = !state.search_query.text.trim().is_empty();
+    let mut nav_items = col()
+        .w_full()
+        .min_w(0.0)
+        .px(look.space.lg)
+        .pb(look.space.xl)
+        .gap(look.space.xs);
+
+    for entry in &NAV_ENTRIES {
+        let matched = state.page_matches_search(entry.page);
+        nav_items = nav_items.child(nav_button(state, look, entry, searching, matched));
+    }
+
+    let search = col().w_full().px(look.space.lg).pb(2.0).child(search_field(
+        state,
+        look,
+        "settings-search",
+        "Search all settings",
+        |s| &s.search_query,
+        |s| &mut s.search_query,
+        None,
+    ));
+
+    col()
+        .key("settings-rail")
+        .w(RAIL_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .pt(look.space.xl)
+        .gap(look.space.lg)
+        .fill(look.kit.c.layer_01)
+        .border_sides([0.0, 1.0, 0.0, 0.0], panel_border(look))
+        .child(
+            text("KYLVER SETTINGS")
+                .font(section_heading_font(look))
+                .color(look.kit.c.text_muted)
+                .px(look.space.lg + 10.0)
+                .pt(2.0),
+        )
+        .child(search)
+        .child(nav_items)
+}
+
+fn nav_button(
+    state: &SettingsState,
+    look: &KylverLook,
+    entry: &NavEntry,
+    searching: bool,
+    matched: bool,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let active = state.page == entry.page;
+    let (fill, hover, icon_color, title_color, sub_color) = if active {
+        (
+            kit.alpha(c.bg_accent, 0.14),
+            kit.alpha(c.bg_accent, 0.18),
+            c.icon_accent,
+            c.text_base,
+            kit.alpha(c.text_base, 0.78),
+        )
+    } else {
+        (
+            Color::TRANSPARENT,
+            c.hover,
+            kit.alpha(c.icon_accent, 0.65),
+            c.text_muted,
+            c.text_muted,
+        )
+    };
+    let page = entry.page;
+
+    let mut btn = row()
+        .key(format!("settings-nav-{}", entry.page.key()))
+        .role("button")
+        .label(entry.label.to_owned())
+        .w_full()
+        .min_h(46.0)
+        .px(11.0)
+        .py(7.0)
+        .gap(10.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(fill)
+        .hover(hover)
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press_tx(move |s: &mut SettingsState, _| {
+            s.navigate_to(page);
+        })
+        .child(look.icon_el(entry.icon, 18.0, icon_color))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(entry.label.to_owned())
+                        .font(row_title_font(look))
+                        .color(title_color)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(entry.subtitle.to_owned())
+                        .font(row_desc_font(look))
+                        .color(sub_color)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
+        );
+
+    if searching && matched {
+        btn = btn.child(badge_pill(look, "Match", BadgeTone::Accent));
+    } else if searching && !matched {
+        btn = btn.layer_opacity(0.45);
+    }
+
+    btn
+}
+
+fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+
+    let close_btn = el()
+        .key("settings-close")
+        .role("button")
+        .label("Close settings")
+        .size(28.0, 28.0)
+        .center()
+        .radius(kit.radius.sm)
+        .fill(Color::TRANSPARENT)
+        .hover(c.hover)
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press_tx(|s: &mut SettingsState, tx: &mut Tx| s.close(tx))
+        .child(look.icon_el(IconName::Close, 18.0, kit.alpha(c.icon_accent, 0.65)));
+
+    let topbar = row()
+        .w_full()
+        .pl(24.0)
+        .pr(12.0)
+        .py(12.0)
+        .gap(look.space.md)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look))
+        .child(
+            text(state.page.title().to_owned())
+                .font(page_title_font(look))
+                .color(c.text_base)
+                .grow(1.0),
+        )
+        .child(close_btn);
+
+    let mut content = match state.page {
+        SettingsPage::Appearance => pages::appearance::build(state, menu_layer),
+        SettingsPage::Bar => pages::bar::build(state, menu_layer),
+        SettingsPage::Launcher => pages::launcher::build(state),
+        SettingsPage::Notifications => pages::notifications::build(state, menu_layer),
+        SettingsPage::Keybinds => pages::keybinds::build(state),
+        SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
+        SettingsPage::System => pages::system::build(state),
+        SettingsPage::About => pages::about::build(state),
+    };
+
+    if let Some(banner) = &state.status_banner {
+        content.insert(
+            0,
+            row()
+                .key("settings-status-banner")
+                .w_full()
+                .mb(12.0)
+                .px(14.0)
+                .py(10.0)
+                .radius(look.round(8.0))
+                .fill(kit.alpha(c.bg_accent, 0.14))
+                .border(1.0, kit.alpha(c.bg_accent, 0.45))
+                .child(
+                    text(banner.clone())
+                        .font(row_desc_font(look))
+                        .color(c.text_accent),
+                ),
+        );
+    }
+
+    if let Some(err) = &state.save_error {
+        content.insert(
+            0,
+            row()
+                .key("settings-error-banner")
+                .w_full()
+                .mb(16.0)
+                .px(14.0)
+                .py(10.0)
+                .radius(look.round(8.0))
+                .fill(c.danger.bg)
+                .border(1.0, c.danger.border)
+                .child(
+                    text(err.clone())
+                        .font(row_desc_font(look))
+                        .color(c.danger.fg),
+                ),
+        );
+    }
+
+    let body_inner = if content.is_empty() {
+        let other_matches: Vec<SettingsPage> = state
+            .matching_pages()
+            .into_iter()
+            .filter(|&p| p != state.page)
+            .collect();
+        let hint = if other_matches.is_empty() {
+            "No settings match your search.".to_owned()
+        } else {
+            let names: Vec<&str> = other_matches.into_iter().map(SettingsPage::title).collect();
+            format!(
+                "No matches on this page. Matching sections found in: {}",
+                names.join(", ")
+            )
+        };
+        col()
+            .key("settings-empty-search")
+            .w_full()
+            .py(48.0)
+            .px(24.0)
+            .items_center()
+            .child(text(hint).font(body_font(look)).color(c.text_muted).wrap())
+    } else {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .px(32.0)
+            .pt(24.0)
+            .pb(40.0)
+            .children(content)
+    };
+
+    let viewport = col()
+        .key("settings-page-scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(state.page_bar.watch())
+        .child(body_inner);
+
+    let scroller = bounded_scroll_with_bar::<SettingsState>(
+        viewport,
+        &state.page_bar,
+        "settings-page-scrollbar",
+        "settings-page-scroll",
+        settings_bar_look(look, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET),
+    )
+    .grow(1.0);
+
+    col()
+        .key("settings-main")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .child(topbar)
+        .child(scroller)
+}
