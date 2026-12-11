@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod capture;
+pub mod ctm;
 pub mod dbus;
 pub mod focus;
 pub mod ipc;
