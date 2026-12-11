@@ -197,10 +197,14 @@ impl ShellComponent for LuauPanelSurface {
         let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
         let panel_style = PanelStyle::from_look(&look);
         let output_size = ctx.output_size();
+        let outer_width = card_rect.width.max(220.0);
+        // `panel_card_frame_with_effects` applies 14px horizontal padding + 1px border on each
+        // side (30px total); pass the exact inner content width so Luau panel rows never clip.
+        let inner_content_width = (outer_width - 30.0).max(190.0);
         let panel_ctx = PanelCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
             panel_id: Some(owner_id.clone()),
-            width: card_rect.width.max(220.0),
+            width: inner_content_width,
             max_height: (output_size.1 - 64.0).max(240.0),
             font_scale: panel_style.font_scale,
             reduce_motion: !look.animations,
@@ -230,7 +234,7 @@ impl ShellComponent for LuauPanelSurface {
         let card = panel_card_frame_with_effects(
             &format!("luau-panel-card:{owner_id}"),
             &owner_id,
-            card_rect.width.max(220.0),
+            outer_width,
             panel_style.corner_radius,
             1.0,
             &look,

@@ -119,6 +119,271 @@ local function collapse_whitespace(text: string): string
 	return trim(collapsed)
 end
 
+local function estimate_codepoint_width(cp: number, font_size: number, bold: boolean): number
+	local factor = 0.56
+	if cp == 32 then
+		factor = 0.29
+	elseif
+		cp == 33
+		or cp == 39
+		or cp == 44
+		or cp == 46
+		or cp == 58
+		or cp == 59
+		or cp == 73
+		or cp == 105
+		or cp == 106
+		or cp == 108
+		or cp == 124
+		or cp == 183
+		or cp == 8226
+	then
+		factor = 0.32
+	elseif
+		cp == 40
+		or cp == 41
+		or cp == 45
+		or cp == 47
+		or cp == 49
+		or cp == 102
+		or cp == 114
+		or cp == 116
+	then
+		factor = 0.40
+	elseif
+		cp == 77
+		or cp == 87
+		or cp == 109
+		or cp == 119
+		or cp == 64
+		or cp == 37
+		or cp == 8212
+		or cp == 8230
+	then
+		factor = 0.86
+	elseif cp >= 65 and cp <= 90 then
+		factor = 0.68
+	elseif cp >= 48 and cp <= 57 then
+		factor = 0.58
+	elseif cp > 127 then
+		factor = 0.65
+	end
+	if bold then
+		factor *= 1.08
+	end
+	return font_size * factor
+end
+
+local function estimate_text_width(text: string, font_size: number, bold: boolean): number
+	local total = 0
+	for _, cp in utf8.codes(text) do
+		total += estimate_codepoint_width(cp, font_size, bold)
+	end
+	return total
+end
+
+local function fit_prefix_with_ellipsis(text: string, max_width: number, font_size: number, bold: boolean): string
+	local ellipsis_w = estimate_codepoint_width(8230, font_size, bold)
+	local budget = math.max(font_size, max_width - ellipsis_w)
+	local acc = 0
+	local last_end = 0
+	for pos, cp in utf8.codes(text) do
+		local cw = estimate_codepoint_width(cp, font_size, bold)
+		if acc + cw > budget and last_end > 0 then
+			break
+		end
+		acc += cw
+		last_end = pos + #utf8.char(cp) - 1
+	end
+	if last_end <= 0 then
+		return "…"
+	end
+	return trim(string.sub(text, 1, last_end)) .. "…"
+end
+
+local function split_long_word(word: string, max_width: number, font_size: number, bold: boolean): { string }
+	local chunks: { string } = {}
+	local acc = 0
+	local chunk_start = 1
+	local last_pos = 0
+	for pos, cp in utf8.codes(word) do
+		local cw = estimate_codepoint_width(cp, font_size, bold)
+		if acc + cw > max_width and last_pos >= chunk_start then
+			table.insert(chunks, string.sub(word, chunk_start, pos - 1))
+			chunk_start = pos
+			acc = cw
+		else
+			acc += cw
+		end
+		last_pos = pos
+	end
+	if chunk_start <= #word then
+		table.insert(chunks, string.sub(word, chunk_start))
+	end
+	return chunks
+end
+
+local function wrap_text_lines(
+	text: string,
+	max_width: number,
+	font_size: number,
+	bold: boolean,
+	max_lines: number
+): { string }
+	local cleaned = collapse_whitespace(text)
+	if cleaned == "" then
+		return {}
+	end
+	local safe_w = math.max(font_size * 4, max_width - 8)
+	if estimate_text_width(cleaned, font_size, bold) <= safe_w then
+		return { cleaned }
+	end
+
+	local words: { string } = {}
+	for word in string.gmatch(cleaned, "%S+") do
+		table.insert(words, word)
+	end
+
+	local lines: { string } = {}
+	local current = ""
+	local current_w = 0
+	local space_w = estimate_codepoint_width(32, font_size, bold)
+	local truncated = false
+
+	local function push_line(line: string): boolean
+		if #lines >= max_lines then
+			truncated = true
+			return false
+		end
+		table.insert(lines, line)
+		return true
+	end
+
+	for _, word in ipairs(words) do
+		local word_w = estimate_text_width(word, font_size, bold)
+		if current == "" then
+			if word_w <= safe_w then
+				current = word
+				current_w = word_w
+			else
+				local parts = split_long_word(word, safe_w, font_size, bold)
+				for idx, part in ipairs(parts) do
+					if idx < #parts then
+						if not push_line(part) then
+							break
+						end
+					else
+						current = part
+						current_w = estimate_text_width(part, font_size, bold)
+					end
+				end
+				if truncated then
+					break
+				end
+			end
+		elseif current_w + space_w + word_w <= safe_w then
+			current = current .. " " .. word
+			current_w += space_w + word_w
+		else
+			if not push_line(current) then
+				break
+			end
+			if #lines >= max_lines then
+				truncated = true
+				current = ""
+				break
+			end
+			if word_w <= safe_w then
+				current = word
+				current_w = word_w
+			else
+				local parts = split_long_word(word, safe_w, font_size, bold)
+				current = ""
+				current_w = 0
+				for idx, part in ipairs(parts) do
+					if idx < #parts then
+						if not push_line(part) then
+							break
+						end
+					else
+						current = part
+						current_w = estimate_text_width(part, font_size, bold)
+					end
+				end
+				if truncated then
+					break
+				end
+			end
+		end
+	end
+
+	if current ~= "" and not truncated then
+		if not push_line(current) then
+			truncated = true
+		end
+	end
+
+	if truncated and #lines > 0 then
+		lines[#lines] = fit_prefix_with_ellipsis(lines[#lines], safe_w, font_size, bold)
+	end
+
+	return lines
+end
+
+local function build_wrapped_text(
+	key: string,
+	text: string,
+	max_width: number,
+	font_size: number,
+	font_weight: string?,
+	color: string,
+	font_scale: number,
+	max_lines: number,
+	align: string?
+): ViewNode
+	local bold = (font_weight == "bold" or font_weight == "semibold")
+	local lines = wrap_text_lines(text, max_width, font_size * font_scale, bold, max_lines)
+	if #lines <= 1 then
+		return ui.col({
+			width = max_width,
+			min_width = 0,
+			clip = true,
+			align = if align == "center" then "center" else nil,
+		}, {
+			ui.text(lines[1] or "", {
+				key = key,
+				font_size = font_size,
+				font_weight = font_weight,
+				color = color,
+				ellipsize = true,
+				align = align,
+			}),
+		})
+	end
+
+	local nodes: { ViewNode } = {}
+	for idx, line in ipairs(lines) do
+		table.insert(
+			nodes,
+			ui.text(line, {
+				key = if idx == 1 then key else (key .. ":l" .. tostring(idx)),
+				font_size = font_size,
+				font_weight = font_weight,
+				color = color,
+				ellipsize = true,
+				align = align,
+			})
+		)
+	end
+	return ui.col({
+		width = max_width,
+		min_width = 0,
+		clip = true,
+		gap = 1,
+		align = if align == "center" then "center" else nil,
+	}, nodes)
+end
+
 function Panel.display_source(item: NotificationEntry): string
 	if type(item.source_origin) == "string" and item.source_origin ~= "" then
 		local s = trim(item.source_origin)
@@ -242,6 +507,7 @@ end
 function Panel.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): ViewNode
 	local monitor_name = monitor_ctx.monitor_name
 	local active_on_monitor = monitor_ctx.panel_open == true
+	local vertical = monitor_ctx.vertical == true
 	local glyph = if state.dnd then "󰂛" else "󰂚"
 	local label = Panel.format_unread_badge(state.unread_count, state.show_unread_count)
 
@@ -250,6 +516,48 @@ function Panel.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): V
 		color = "urgent"
 	elseif state.unread_count > 0 then
 		color = "accent"
+	end
+
+	if vertical and label ~= nil and label ~= "" then
+		local bar_thickness = if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
+			then monitor_ctx.bar_thickness
+			else 32
+		local fg_color = color or (if active_on_monitor then "accent" else "bar.fg")
+		local bg_color: string? = nil
+		if state.dnd then
+			bg_color = "urgent.bg"
+		elseif active_on_monitor then
+			bg_color = "accent.bg"
+		end
+
+		return ui.col({
+			key = "notif_bar_btn",
+			width = bar_thickness,
+			align = "center",
+			justify = "center",
+			gap = 1,
+			padding = { v = 4, h = 2 },
+			radius = 6,
+			clip = true,
+			bg = bg_color,
+			hover_bg = "hover",
+			tooltip = Panel.bar_tooltip(state),
+			on_press = ui.action("toggle_panel", { monitor = monitor_name }),
+			on_secondary_press = "toggle_dnd",
+			on_middle_press = "toggle_dnd",
+		}, {
+			ui.icon({
+				glyph = glyph,
+				size = 13,
+				color = fg_color,
+			}),
+			ui.text(label, {
+				font_size = 10,
+				font_weight = "medium",
+				color = fg_color,
+				tabular_nums = true,
+			}),
+		})
 	end
 
 	return ui.bar_icon_button({
@@ -291,7 +599,8 @@ local function build_notification_card(
 	state: NotificationsState,
 	item: NotificationEntry,
 	row_w: number,
-	now_ms: number
+	now_ms: number,
+	font_scale: number
 ): ViewNode
 	local source = Panel.display_source(item)
 	local mute_app = Panel.mute_target_app(item)
@@ -324,7 +633,7 @@ local function build_notification_card(
 
 	local meta_children: { ViewNode } = {
 		icon_node,
-		ui.col({ flex = 1, min_width = 0 }, {
+		ui.col({ flex = 1, min_width = 0, clip = true }, {
 			ui.text(string.upper(source), {
 				key = "notif_source:" .. tostring(item.id),
 				font_size = 10,
@@ -355,6 +664,8 @@ local function build_notification_card(
 			variant = if muted then "danger" else "ghost",
 			width = 24,
 			height = 24,
+			align = "center",
+			justify = "center",
 			padding = 0,
 			gap = 0,
 			tooltip = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app),
@@ -374,6 +685,8 @@ local function build_notification_card(
 			variant = "ghost",
 			width = 24,
 			height = 24,
+			align = "center",
+			justify = "center",
 			padding = 0,
 			gap = 0,
 			tooltip = "Remove notification",
@@ -393,29 +706,34 @@ local function build_notification_card(
 			align = "center",
 			gap = 6,
 		}, meta_children),
-		ui.col({ width = inner_card_w, min_width = 0, gap = 2 }, {
-			ui.text(summary_text, {
-				key = "notif_summary:" .. tostring(item.id),
-				font_size = 12.5,
-				font_weight = "bold",
-				color = "text.strong",
-				wrap = true,
-			}),
-		}),
+		build_wrapped_text(
+			"notif_summary:" .. tostring(item.id),
+			summary_text,
+			inner_card_w,
+			12.5,
+			"bold",
+			"text.strong",
+			font_scale,
+			2,
+			nil
+		),
 	}
 
 	local body_preview = truncate_utf8_chars(collapse_whitespace(item.body_plain), MAX_BODY_PREVIEW_CHARS)
 	if body_preview ~= "" then
 		table.insert(
 			card_children,
-			ui.col({ width = inner_card_w, min_width = 0 }, {
-				ui.text(body_preview, {
-					key = "notif_body:" .. tostring(item.id),
-					font_size = 11.5,
-					color = "text.muted",
-					wrap = true,
-				}),
-			})
+			build_wrapped_text(
+				"notif_body:" .. tostring(item.id),
+				body_preview,
+				inner_card_w,
+				11.5,
+				nil,
+				"text.muted",
+				font_scale,
+				3,
+				nil
+			)
 		)
 	end
 
@@ -469,6 +787,7 @@ local function build_notification_card(
 	return ui.col({
 		key = "notif_card:" .. tostring(item.id),
 		width = row_w,
+		clip = true,
 		padding = { v = 8, h = 10 },
 		gap = 4,
 		bg = bg,
@@ -539,7 +858,7 @@ local function build_group_header(state: NotificationsState, group: AppGroup, ro
 			size = 14,
 			color = if group.unread_count > 0 then "accent.fg" else "text.muted",
 		}),
-		ui.col({ flex = 1, min_width = 0 }, {
+		ui.col({ flex = 1, min_width = 0, clip = true }, {
 			ui.text(group.label, {
 				key = "notif_group_title:" .. group.key,
 				font_size = 12,
@@ -569,6 +888,8 @@ local function build_group_header(state: NotificationsState, group: AppGroup, ro
 			variant = "ghost",
 			width = 24,
 			height = 24,
+			align = "center",
+			justify = "center",
 			padding = 0,
 			gap = 0,
 			tooltip = "Dismiss " .. group.label .. " notifications",
@@ -583,12 +904,15 @@ end
 function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_override: number?): ViewNode
 	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
 	local inner_width = math.max(240, raw_width)
+	local font_scale = if type(panel_ctx.font_scale) == "number" and panel_ctx.font_scale > 0
+		then math.clamp(panel_ctx.font_scale, 0.75, 2.0)
+		else 1.0
 	local raw_max_h = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
 		then panel_ctx.max_height
 		else 560
-	local chrome_h = if state.owned_dbus then 164 else 216
+	local chrome_h = if state.owned_dbus then 164 else 232
 	local scroll_max_h = math.max(120, raw_max_h - chrome_h)
-	local row_width = math.max(180, inner_width - 16)
+	local row_width = inner_width
 	local now_ms = if type(now_ms_override) == "number" then now_ms_override else os.time() * 1000
 
 	local history_count = #state.history
@@ -620,8 +944,8 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 		ui.toggle({
 			key = "notif_dnd_toggle",
 			label = "DND",
-			width = 76,
-			padding = { h = 4 },
+			width = 90,
+			padding = { h = 6 },
 			gap = 4,
 			tooltip = "Toggle Do Not Disturb",
 			checked = state.dnd,
@@ -652,7 +976,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				color = if state.dnd then "urgent" elseif state.unread_count > 0 then "accent.fg" else "text.muted",
 			}),
 		}),
-		ui.col({ flex = 1, min_width = 0, gap = 2 }, {
+		ui.col({ flex = 1, min_width = 0, clip = true, gap = 2 }, {
 			ui.text("Notifications", {
 				key = "notif_hero_title",
 				font_size = 14,
@@ -676,11 +1000,13 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 	}
 
 	if history_count == 0 then
+		local empty_inner_w = math.max(120, inner_width - 34)
 		table.insert(
 			root_children,
 			ui.col({
 				key = "notif_empty_state",
 				width = inner_width,
+				clip = true,
 				align = "center",
 				justify = "center",
 				padding = { v = 24, h = 16 },
@@ -702,16 +1028,18 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 					color = "text.strong",
 					align = "center",
 				}),
-				ui.text(
+				build_wrapped_text(
+					"notif_empty_body",
 					if state.dnd
 						then "Incoming notifications are silenced and saved here."
 						else "New notifications will appear here.",
-					{
-						font_size = 11,
-						color = "text.muted",
-						wrap = true,
-						align = "center",
-					}
+					empty_inner_w,
+					11,
+					nil,
+					"text.muted",
+					font_scale,
+					2,
+					"center"
 				),
 				ui.button({
 					key = "notif_send_test_btn",
@@ -749,7 +1077,10 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				}
 				if state.collapsed_groups[group.key] ~= true then
 					for _, item in ipairs(group.items) do
-						table.insert(group_nodes, build_notification_card(state, item, row_width, now_ms))
+						table.insert(
+							group_nodes,
+							build_notification_card(state, item, row_width, now_ms, font_scale)
+						)
 					end
 				end
 				table.insert(
@@ -794,7 +1125,10 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				)
 			else
 				for _, item in ipairs(filtered) do
-					table.insert(list_children, build_notification_card(state, item, row_width, now_ms))
+					table.insert(
+						list_children,
+						build_notification_card(state, item, row_width, now_ms, font_scale)
+					)
 				end
 			end
 		end
@@ -807,7 +1141,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				axis = "vertical",
 				max_height = scroll_max_h,
 				clip = true,
-				padding = { right = 16, bottom = 4 },
+				padding = { bottom = 4 },
 				gap = 8,
 			}, list_children)
 		)
@@ -817,11 +1151,13 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 		local standby_msg = if type(state.owner_name) == "string" and trim(state.owner_name) ~= ""
 			then string.format("Standby · %s owns org.freedesktop.Notifications", trim(state.owner_name))
 			else "Standby · Another daemon owns org.freedesktop.Notifications"
+		local standby_text_w = math.max(120, inner_width - 42)
 		table.insert(
 			root_children,
 			ui.row({
 				key = "notif_standby_banner",
 				width = inner_width,
+				clip = true,
 				align = "center",
 				gap = 6,
 				padding = { v = 6, h = 10 },
@@ -831,14 +1167,17 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				radius = 6,
 			}, {
 				ui.icon({ glyph = "󰀦", size = 14, color = "urgent" }),
-				ui.col({ flex = 1, min_width = 0 }, {
-					ui.text(standby_msg, {
-						key = "notif_standby_text",
-						font_size = 11,
-						color = "urgent",
-						wrap = true,
-					}),
-				}),
+				build_wrapped_text(
+					"notif_standby_text",
+					standby_msg,
+					standby_text_w,
+					11,
+					nil,
+					"urgent",
+					font_scale,
+					2,
+					nil
+				),
 			})
 		)
 	end

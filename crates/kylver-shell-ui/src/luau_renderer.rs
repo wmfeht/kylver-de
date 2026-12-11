@@ -1313,6 +1313,7 @@ fn render_button_node<S: LuauHostTarget>(
                 .px(10.0)
                 .gap(6.0)
                 .items_center()
+                .justify_center()
                 .radius(resolve_pill_radius(13.0, ctx.panel_style.corner_radius))
                 .fill(bg)
                 .hover_fill(look.kit.c.hover)
@@ -1470,6 +1471,7 @@ fn render_slider_node<S: LuauHostTarget>(
     let span = hi - lo;
     let clamped_val = value.clamp(lo, hi);
     let norm = ((clamped_val - lo) / span).clamp(0.0, 1.0) as f32;
+    let show_header = label.is_some_and(|l| !l.is_empty()) || unit.is_some_and(|u| !u.is_empty());
     let val_label = format_slider_value(clamped_val, unit);
     let track_width = props.style.width.unwrap_or(220.0).max(80.0);
 
@@ -1483,7 +1485,7 @@ fn render_slider_node<S: LuauHostTarget>(
             key: &key,
             label: label.unwrap_or(""),
             value: norm,
-            value_label: Some(&val_label),
+            value_label: show_header.then_some(val_label.as_str()),
             track_width,
             ticks: ticks.len(),
         },
@@ -2974,8 +2976,15 @@ pub fn resolve_color(token: &str, look: &KylverLook) -> Color {
         "white" => Color::WHITE,
         "black" => Color::BLACK,
         "bg" | "bg.base" | "surface.base" => look.bg_base,
+        "surface.deep" | "bg.deep" => Color {
+            r: (look.bg_base.r * 0.72).clamp(0.0, 1.0),
+            g: (look.bg_base.g * 0.72).clamp(0.0, 1.0),
+            b: (look.bg_base.b * 0.72).clamp(0.0, 1.0),
+            a: 1.0,
+        },
         "bg.raised" | "surface.raised" => look.bg_raised,
         "bar.bg" | "surface.bar" => look.bg_bar,
+        "bar.fg" => look.text_strong,
         "bg.elevated" | "surface.elevated" | "card.bg" => look.bg_elevated,
         "popup.bg" | "panel.bg" | "surface.overlay" | "overlay.bg" => look.bg_overlay,
         "scrim" | "surface.scrim" => look.bg_scrim,
@@ -2984,20 +2993,27 @@ pub fn resolve_color(token: &str, look: &KylverLook) -> Color {
         "hover" | "bg.hover" => c.hover,
         "pressed" | "bg.pressed" => c.pressed,
         "accent" | "surface.accent" | "bg.accent" => look.accent,
-        "border" | "border.base" => look.border_base,
-        "border.subtle" => look.border_subtle,
+        "accent.bg" | "accent.subtle" | "accent.muted" => look.kit.alpha(look.accent, 0.16),
+        "accent.fg" | "text.accent" => look.text_accent,
+        "border" | "border.base" | "popup.border" => look.border_base,
+        "border.subtle" | "border.muted" => look.border_subtle,
         "border.strong" => c.border_strong,
         "border.accent" => look.border_accent,
         "border.danger" => look.border_danger,
         "text" | "text.base" | "fg" | "foreground" => look.text_base,
         "text.strong" | "text.primary" => look.text_strong,
         "text.muted" | "text.secondary" | "muted" => look.text_muted,
+        "text.weak" | "text.subtle" => c.text_weak,
         "text.faint" | "text.disabled" => c.text_faint,
-        "text.accent" => look.text_accent,
         "text.inverse" => c.text_inverse,
-        "danger" | "error" | "text.danger" | "red" => look.text_danger,
-        "warning" | "warn" | "text.warning" | "yellow" => look.text_warning,
-        "success" | "ok" | "text.success" | "green" => look.text_success,
+        "danger" | "error" | "text.danger" | "status.danger" | "red" => look.text_danger,
+        "danger.bg" | "status.danger.bg" => look.kit.alpha(look.text_danger, 0.18),
+        "warning" | "warn" | "text.warning" | "status.warning" | "urgent" | "yellow" => {
+            look.text_warning
+        }
+        "warning.bg" | "status.warning.bg" | "urgent.bg" => look.kit.alpha(look.text_warning, 0.18),
+        "success" | "ok" | "text.success" | "status.success" | "green" => look.text_success,
+        "success.bg" | "status.success.bg" => look.kit.alpha(look.text_success, 0.18),
         _ => look.text_base,
     }
 }

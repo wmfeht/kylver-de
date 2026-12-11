@@ -975,11 +975,30 @@ fn render_status_bar<S: StatusBarActionSink>(
 ) -> El {
     let floating = ctx.snapshot.config.bar.floating;
     let bar_cfg = &ctx.snapshot.config.bar;
+    let bar_width = if ctx.logical_size.0.is_finite() && ctx.logical_size.0 > 0.0 {
+        ctx.logical_size.0
+    } else {
+        ctx.output_size().0
+    };
+    let compact_horizontal = params.edge.is_horizontal()
+        && bar_width > 0.0
+        && bar_width < 1180.0 * params.metrics.font_scale;
+    let workspace_slots = build_workspace_slots(&ctx.snapshot.compositor, params.min_workspaces);
+    let focused_floating = ctx
+        .snapshot
+        .compositor
+        .focused_window()
+        .is_some_and(|w| w.floating);
+    let hide_window_title_for_space = compact_horizontal
+        && bar_width < 1120.0 * params.metrics.font_scale
+        && params.right_indicators.is_some()
+        && (workspace_slots.len() > 5 || ctx.snapshot.capture.status.recording || focused_floating);
 
     let mut center_begin = Vec::new();
     if params.edge.is_horizontal()
         && bar_cfg.show_window_title
-        && let Some(chip) = active_window_chip::<S>(ctx, look, params.metrics)
+        && !hide_window_title_for_space
+        && let Some(chip) = active_window_chip::<S>(ctx, look, params.metrics, compact_horizontal)
     {
         center_begin.push(chip);
     }
@@ -990,8 +1009,8 @@ fn render_status_bar<S: StatusBarActionSink>(
     }
 
     let mut right = vec![
-        layout_chip::<S>(ctx, look, params.edge, params.metrics),
-        window_count_pill::<S>(ctx, look, params.edge, params.metrics),
+        layout_chip::<S>(ctx, look, params.edge, params.metrics, compact_horizontal),
+        window_count_pill::<S>(ctx, look, params.edge, params.metrics, compact_horizontal),
     ];
     if let Some(float_badge) = floating_indicator_badge::<S>(ctx, look, params.edge, params.metrics)
     {
@@ -1212,15 +1231,23 @@ fn active_window_chip<S: StatusBarActionSink>(
     ctx: &SurfaceContext,
     look: &KylverLook,
     metrics: BarMetrics,
+    compact: bool,
 ) -> Option<El> {
     let title = focused_window_title(&ctx.snapshot.compositor)?;
     let font_title = TextStyle::new(11.0 * metrics.font_scale, 400.0);
+    let max_width = if compact {
+        140.0 * metrics.font_scale
+    } else {
+        240.0 * metrics.font_scale
+    };
 
     Some(
         row()
             .key("bar-active-window")
             .h(metrics.size_horizontal)
-            .max_w(240.0 * metrics.font_scale)
+            .max_w(max_width)
+            .shrink()
+            .min_w(0.0)
             .px(6.0 * metrics.font_scale)
             .items_center()
             .on_layout(|sink: &mut S, rect: [f32; 4]| {
@@ -1230,6 +1257,8 @@ fn active_window_chip<S: StatusBarActionSink>(
                 text(title)
                     .font(font_title)
                     .color(look.text_muted)
+                    .shrink()
+                    .min_w(0.0)
                     .truncate(),
             ),
     )
@@ -1311,6 +1340,7 @@ fn layout_chip<S: StatusBarActionSink>(
     look: &KylverLook,
     edge: BarEdge,
     metrics: BarMetrics,
+    compact: bool,
 ) -> El {
     let kit = &look.kit;
     let raw_layout = ctx.snapshot.compositor.active_layout();
@@ -1319,12 +1349,16 @@ fn layout_chip<S: StatusBarActionSink>(
     let font_label = TextStyle::new(11.0 * metrics.font_scale, 500.0);
 
     let chip = if edge.is_horizontal() {
-        row()
+        let mut pill = row()
             .key("bar-layout-chip")
             .role("button")
             .label(format!("Active layout: {label_text} — click to cycle"))
             .h((metrics.size_horizontal - 6.0).max(18.0))
-            .px(7.0 * metrics.font_scale)
+            .px(if compact {
+                6.0 * metrics.font_scale
+            } else {
+                7.0 * metrics.font_scale
+            })
             .gap(5.0 * metrics.font_scale)
             .items_center()
             .radius(metrics.corner_radius)
@@ -1337,8 +1371,11 @@ fn layout_chip<S: StatusBarActionSink>(
                 layout_icon,
                 12.5 * metrics.font_scale,
                 look.text_accent,
-            ))
-            .child(text(label_text).font(font_label).color(look.text_strong))
+            ));
+        if !compact {
+            pill = pill.child(text(label_text).font(font_label).color(look.text_strong));
+        }
+        pill
     } else {
         el().key("bar-layout-chip")
             .role("button")
@@ -1429,14 +1466,19 @@ fn window_count_pill<S: StatusBarActionSink>(
     look: &KylverLook,
     edge: BarEdge,
     metrics: BarMetrics,
+    compact: bool,
 ) -> El {
     let kit = &look.kit;
     let count = active_workspace_window_count(&ctx.snapshot.compositor);
     let font_count = TextStyle::new(11.0 * metrics.font_scale, 500.0);
-    let count_label = match count {
-        0 => "0".to_owned(),
-        1 => "1 win".to_owned(),
-        n => format!("{n} wins"),
+    let count_label = if compact {
+        count.to_string()
+    } else {
+        match count {
+            0 => "0".to_owned(),
+            1 => "1 win".to_owned(),
+            n => format!("{n} wins"),
+        }
     };
 
     if edge.is_horizontal() {
@@ -1445,7 +1487,11 @@ fn window_count_pill<S: StatusBarActionSink>(
             .role("status")
             .label(format!("{count} windows on active workspace"))
             .h((metrics.size_horizontal - 6.0).max(18.0))
-            .px(7.0 * metrics.font_scale)
+            .px(if compact {
+                6.0 * metrics.font_scale
+            } else {
+                7.0 * metrics.font_scale
+            })
             .gap(4.0 * metrics.font_scale)
             .items_center()
             .radius(metrics.corner_radius)

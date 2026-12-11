@@ -204,6 +204,20 @@ function Panel.ordered_access_points(state: NetworkState): ({ AccessPoint }, { A
 	return known, other
 end
 
+local function format_band_label(band: string): string
+	local b = string.lower(band)
+	if b == "2.4ghz" then
+		return "2.4 GHz"
+	elseif b == "5ghz" then
+		return "5 GHz"
+	elseif b == "6ghz" then
+		return "6 GHz"
+	elseif b ~= "" then
+		return band
+	end
+	return "Wi-Fi"
+end
+
 local function stat_card(
 	key_suffix: string,
 	title: string,
@@ -228,6 +242,7 @@ local function stat_card(
 		key = "stat:" .. key_suffix,
 		width = card_w,
 		min_height = 54,
+		clip = true,
 		padding = { v = 8, h = 10 },
 		gap = 2,
 		bg = "surface.raised",
@@ -247,12 +262,12 @@ local function build_ap_row(
 	local focused = (state.focused_ap_index == flat_idx)
 	local glyph = Panel.wifi_glyph(ap.strength, false)
 	local lock_suffix = if ap.secured then " 󰌾" else ""
-	local band_label = if ap.band ~= "" then ap.band else "wifi"
+	local band_label = format_band_label(ap.band)
 	local meta = string.format("%d%% · %s%s", math.floor(ap.strength), band_label, lock_suffix)
 
 	local row_children: { ViewNode } = {
 		ui.icon({ glyph = glyph, size = 14, color = if ap.active then "accent.fg" else nil }),
-		ui.col({ flex = 1, min_width = 0, gap = 1 }, {
+		ui.col({ flex = 1, min_width = 0, clip = true, gap = 1 }, {
 			ui.text(ap.ssid, {
 				font_size = 12,
 				font_weight = if ap.active then "semibold" else "normal",
@@ -303,6 +318,10 @@ local function build_ap_row(
 				variant = "ghost",
 				width = 28,
 				height = 28,
+				align = "center",
+				justify = "center",
+				padding = 0,
+				gap = 0,
 				tooltip = "Forget " .. ap.ssid,
 				on_press = ui.action("forget_wifi", { ssid = ap.ssid }),
 			})
@@ -312,6 +331,7 @@ local function build_ap_row(
 	return ui.row({
 		key = "ap:" .. ap.ssid,
 		width = row_w,
+		clip = true,
 		align = "center",
 		gap = 8,
 		padding = { v = 7, h = 10 },
@@ -331,13 +351,17 @@ end
 
 local function build_passphrase_prompt(state: NetworkState, inner_w: number): ViewNode
 	local ssid = state.prompt_ssid or ""
+	local prompt_inner_w = math.max(120, inner_w - 22)
 	local children: { ViewNode } = {
-		ui.row({ align = "center", justify = "space-between" }, {
-			ui.text("Connect to " .. ssid, { font_size = 12, font_weight = "semibold" }),
+		ui.row({ width = prompt_inner_w, align = "center", justify = "space-between", gap = 6 }, {
+			ui.col({ flex = 1, min_width = 0, clip = true }, {
+				ui.text("Connect to " .. ssid, { font_size = 12, font_weight = "semibold", ellipsize = true }),
+			}),
 			ui.button({
 				key = "prompt_eap_toggle",
 				label = if state.prompt_eap then "WPA" else "EAP",
 				variant = "ghost",
+				padding = { h = 8 },
 				on_press = "toggle_prompt_eap",
 			}),
 		}),
@@ -348,6 +372,7 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 			children,
 			ui.text_field({
 				key = "wifi_eap_identity",
+				width = prompt_inner_w,
 				value = state.prompt_identity,
 				placeholder = "Username / Identity",
 				on_change = "identity_change",
@@ -357,10 +382,11 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 
 	table.insert(
 		children,
-		ui.row({ align = "center", gap = 6 }, {
+		ui.row({ width = prompt_inner_w, align = "center", gap = 6 }, {
 			ui.text_field({
 				key = "wifi_passphrase",
 				flex = 1,
+				min_width = 0,
 				value = state.prompt_password,
 				placeholder = "Passphrase",
 				secret = not state.show_password,
@@ -375,6 +401,10 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 				variant = "ghost",
 				width = 28,
 				height = 28,
+				align = "center",
+				justify = "center",
+				padding = 0,
+				gap = 0,
 				tooltip = if state.show_password then "Hide passphrase" else "Show passphrase",
 				on_press = "toggle_password_visibility",
 			}),
@@ -383,7 +413,7 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 
 	table.insert(
 		children,
-		ui.row({ justify = "end", gap = 6 }, {
+		ui.row({ width = prompt_inner_w, justify = "end", gap = 6 }, {
 			ui.button({
 				key = "prompt_cancel",
 				label = "Cancel",
@@ -402,6 +432,7 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 	return ui.col({
 		key = "passphrase_prompt",
 		width = inner_w,
+		clip = true,
 		padding = 10,
 		gap = 8,
 		bg = "surface.raised",
@@ -414,6 +445,9 @@ end
 function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
 	local inner_width = math.max(220, raw_width)
+	local raw_max_h = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
+		then panel_ctx.max_height
+		else 560
 	local glyph, glyph_color = Panel.status_glyph(state)
 
 	local root_children: { ViewNode } = {
@@ -441,7 +475,7 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 					color = glyph_color or "accent.fg",
 				}),
 			}),
-			ui.col({ flex = 1, min_width = 0, gap = 2 }, {
+			ui.col({ flex = 1, min_width = 0, clip = true, gap = 2 }, {
 				ui.text(Panel.hero_title(state), {
 					key = "network_hero_title",
 					font_size = 14,
@@ -474,6 +508,7 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 			ui.row({
 				key = "captive_portal_banner",
 				width = inner_width,
+				clip = true,
 				align = "center",
 				justify = "space-between",
 				gap = 8,
@@ -483,17 +518,18 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 				border_width = 1,
 				radius = 6,
 			}, {
-				ui.text("Captive portal detected — sign in required", {
-					flex = 1,
-					min_width = 0,
-					font_size = 11,
-					font_weight = "semibold",
-					ellipsize = true,
+				ui.col({ flex = 1, min_width = 0, clip = true }, {
+					ui.text("Captive portal — sign in required", {
+						font_size = 11,
+						font_weight = "semibold",
+						ellipsize = true,
+					}),
 				}),
 				ui.button({
 					key = "open_captive_portal_btn",
 					label = "Sign in",
 					variant = "primary",
+					padding = { h = 10 },
 					on_press = "open_captive_portal",
 				}),
 			})
@@ -555,6 +591,7 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 					variant = "pill",
 					width = addr_w,
 					font_size = 11,
+					ellipsize = true,
 					padding = { h = 8 },
 					tooltip = entry.tooltip,
 					on_press = ui.action("copy_text", { field = entry.field, text = entry.text }),
@@ -608,7 +645,7 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 	local known, other = Panel.ordered_access_points(state)
 	local list_children: { ViewNode } = {}
 	local flat_idx = 0
-	local ap_row_width = math.max(120, inner_width - 10)
+	local ap_row_width = inner_width
 
 	if #known > 0 then
 		table.insert(list_children, ui.text("KNOWN", { font_size = 10, font_weight = "semibold", color = "text.muted" }))
@@ -636,8 +673,41 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 
 	if #list_children == 0 then
 		local empty_msg = if state.wireless_enabled then "No Wi-Fi networks found" else "Wi-Fi radio is turned off"
-		table.insert(list_children, ui.text(empty_msg, { font_size = 11, color = "text.muted" }))
+		table.insert(
+			list_children,
+			ui.col({
+				key = "wifi_empty_state",
+				width = ap_row_width,
+				align = "center",
+				justify = "center",
+				padding = { v = 16, h = 12 },
+				gap = 6,
+				bg = "surface.raised",
+				border_color = "border.muted",
+				border_width = 1,
+				radius = 6,
+			}, {
+				ui.icon({
+					glyph = if state.wireless_enabled then "󰤮" else "󰤭",
+					size = 18,
+					color = "text.muted",
+				}),
+				ui.text(empty_msg, { font_size = 11, color = "text.muted", align = "center" }),
+			})
+		)
 	end
+
+	local chrome_h = 240
+	if #addr_entries > 0 then
+		chrome_h += 36
+	end
+	if state.connectivity == "portal" then
+		chrome_h += 56
+	end
+	if state.prompt_ssid ~= nil then
+		chrome_h += if state.prompt_eap then 180 else 140
+	end
+	local scroll_max_h = math.min(360, math.max(140, raw_max_h - chrome_h))
 
 	table.insert(
 		root_children,
@@ -645,9 +715,9 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 			key = "wifi_list_scroll",
 			width = inner_width,
 			axis = "vertical",
-			max_height = 220,
+			max_height = scroll_max_h,
 			clip = true,
-			padding = { right = 10, bottom = 4 },
+			padding = { bottom = 4 },
 			gap = 4,
 		}, list_children)
 	)

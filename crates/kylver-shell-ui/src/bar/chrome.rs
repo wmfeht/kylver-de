@@ -640,6 +640,8 @@ pub fn compose_five_zone_bar(
         let center_begin_group = row()
             .key(format!("{}-zone-center-begin", options.key))
             .h_full()
+            .shrink()
+            .min_w(0.0)
             .gap(gap)
             .items_center()
             .children(zones.center_begin);
@@ -652,6 +654,8 @@ pub fn compose_five_zone_bar(
         let center_end_group = row()
             .key(format!("{}-zone-center-end", options.key))
             .h_full()
+            .shrink()
+            .min_w(0.0)
             .gap(gap)
             .items_center()
             .children(zones.center_end);
@@ -688,6 +692,11 @@ pub fn compose_five_zone_bar(
                 )
                 .child(right_group)
         } else {
+            // Keep `left_half` and `right_half` at `flex: 1 1 0`. Giving `left_half` `.min_w(0.0)`
+            // while leaving `right_half` at automatic min-content width keeps `center_group`
+            // dead-centered whenever both sides fit in half the bar, while allowing `right_half`
+            // to preserve its intrinsic width on narrow displays as `left_half` and
+            // `center_begin_group` yield space so right-zone widgets never clip off the right edge.
             let left_half = row()
                 .key(format!("{}-half-left", options.key))
                 .grow(1.0)
@@ -701,7 +710,6 @@ pub fn compose_five_zone_bar(
             let right_half = row()
                 .key(format!("{}-half-right", options.key))
                 .grow(1.0)
-                .min_w(0.0)
                 .h_full()
                 .items_center()
                 .child(center_end_group)
@@ -723,6 +731,8 @@ pub fn compose_five_zone_bar(
         let center_begin_group = col()
             .key(format!("{}-zone-center-begin", options.key))
             .w_full()
+            .shrink()
+            .min_h(0.0)
             .gap(gap)
             .items_center()
             .children(zones.center_begin);
@@ -735,6 +745,8 @@ pub fn compose_five_zone_bar(
         let center_end_group = col()
             .key(format!("{}-zone-center-end", options.key))
             .w_full()
+            .shrink()
+            .min_h(0.0)
             .gap(gap)
             .items_center()
             .children(zones.center_end);
@@ -784,7 +796,6 @@ pub fn compose_five_zone_bar(
             let bottom_half = col()
                 .key(format!("{}-half-bottom", options.key))
                 .grow(1.0)
-                .min_h(0.0)
                 .w_full()
                 .items_center()
                 .child(center_end_group)
@@ -1398,6 +1409,94 @@ mod tests {
         assert!(
             (vert_mid - 400.0).abs() <= 1.5,
             "expected vertical centered mid ~400, got {vert_mid}"
+        );
+    }
+
+    #[test]
+    fn compose_five_zone_bar_preserves_right_zone_inside_narrow_bar() {
+        use std::collections::HashMap;
+
+        struct NarrowState {
+            rects: HashMap<String, [f32; 4]>,
+        }
+
+        fn view(_state: &NarrowState, _cx: &mut Cx<NarrowState>) -> El {
+            let look = KylverLook::default();
+            let opts = FiveZoneBarOptions {
+                key: "narrow-bar",
+                edge: BarEdge::Top,
+                ..FiveZoneBarOptions::default()
+            };
+            let slots = FiveZoneSlots {
+                left: vec![el().key("left").w(200.0).h(20.0).on_layout(
+                    |s: &mut NarrowState, r| {
+                        s.rects.insert("left".to_owned(), r);
+                    },
+                )],
+                center_begin: vec![
+                    el().key("cb")
+                        .w(240.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h(20.0)
+                        .on_layout(|s: &mut NarrowState, r| {
+                            s.rects.insert("cb".to_owned(), r);
+                        }),
+                ],
+                center: vec![el().key("center").w(140.0).h(20.0).on_layout(
+                    |s: &mut NarrowState, r| {
+                        s.rects.insert("center".to_owned(), r);
+                    },
+                )],
+                center_end: Vec::new(),
+                right: vec![el().key("right").w(600.0).h(20.0).on_layout(
+                    |s: &mut NarrowState, r| {
+                        s.rects.insert("right".to_owned(), r);
+                    },
+                )],
+            };
+            compose_five_zone_bar(opts, slots, &look)
+        }
+
+        let mut rt = Runtime::new(
+            NarrowState {
+                rects: HashMap::new(),
+            },
+            view,
+            (1024.0, 30.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let left = *rt.state.rects.get("left").expect("left laid out");
+        let cb = *rt.state.rects.get("cb").expect("center_begin laid out");
+        let center = *rt.state.rects.get("center").expect("center laid out");
+        let right = *rt.state.rects.get("right").expect("right laid out");
+
+        assert!(
+            right[0] + right[2] <= 1024.0 - 8.0 + 0.5,
+            "right zone {:?} must stay within bar right margin (1016px)",
+            right
+        );
+        assert!(
+            center[0] + center[2] <= right[0] + 0.5,
+            "center {:?} must not overlap right {:?}",
+            center,
+            right
+        );
+        assert!(
+            cb[0] + cb[2] <= center[0] + 0.5,
+            "shrunk center_begin {:?} must not overlap center {:?}",
+            cb,
+            center
+        );
+        assert!(
+            left[0] + left[2] <= cb[0] + 0.5,
+            "left {:?} must not overlap center_begin {:?}",
+            left,
+            cb
         );
     }
 

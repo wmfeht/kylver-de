@@ -361,18 +361,7 @@ function LayoutMap.render(
 	canvas_h: number,
 	mirror: boolean
 ): any
-	local ops: { any } = {
-		ui.draw.rect({
-			x = 0,
-			y = 0,
-			width = canvas_w,
-			height = canvas_h,
-			fill = "surface.deep",
-			stroke = "border.muted",
-			stroke_width = 1,
-			radius = 6,
-		}),
-	}
+	local ops: { any } = {}
 
 	local step = 32
 	local gx = step
@@ -406,6 +395,17 @@ function LayoutMap.render(
 		gy += step
 	end
 
+	local stack_children: { any } = {
+		ui.canvas({
+			key = "monitor_layout_grid",
+			x = 0,
+			y = 0,
+			width = canvas_w,
+			height = canvas_h,
+			ops = ops,
+		}),
+	}
+
 	local proj = LayoutMap.compute_projection(monitors, canvas_w, canvas_h)
 	for _, r in ipairs(proj.rects) do
 		local mon = monitors[r.index]
@@ -414,60 +414,58 @@ function LayoutMap.render(
 		local stroke = if is_selected then "accent" else "border"
 		local stroke_w = if is_selected then 1.5 else 1
 
+		local deg = LayoutMap.rotation_degrees(mon.transform)
+		local rot_tag = if deg ~= 0 then string.format(" %d°", deg) else ""
+		local label = string.format("%d · %s%s", r.index, mon.name, rot_tag)
+		local sub = if mirror then "Mirrored" else string.format("%d×%d", mon.width, mon.height)
+
 		table.insert(
-			ops,
-			ui.draw.rect({
+			stack_children,
+			ui.box({
+				key = "monitor_layout_box_" .. tostring(r.index),
 				x = r.x,
 				y = r.y,
 				width = r.w,
 				height = r.h,
-				fill = fill,
-				stroke = stroke,
-				stroke_width = stroke_w,
+				align = "center",
+				justify = "center",
+				padding = { v = 2, h = 4 },
+				gap = 2,
+				bg = fill,
+				border_color = stroke,
+				border_width = stroke_w,
 				radius = 4,
-			})
-		)
-
-		local deg = LayoutMap.rotation_degrees(mon.transform)
-		local rot_tag = if deg ~= 0 then string.format(" %d°", deg) else ""
-		local label = string.format("%d · %s%s", r.index, mon.name, rot_tag)
-		table.insert(
-			ops,
-			ui.draw.text({
-				x = r.x + r.w / 2,
-				y = r.y + r.h / 2 - 4,
-				text = label,
-				color = if is_selected then "accent.fg" else "bar.fg",
-				font_size = 10,
-				align = "center",
-			})
-		)
-
-		local sub = if mirror then "Mirrored" else string.format("%dx%d", mon.width, mon.height)
-		table.insert(
-			ops,
-			ui.draw.text({
-				x = r.x + r.w / 2,
-				y = r.y + r.h / 2 + 8,
-				text = sub,
-				color = if is_selected then "bar.fg" else "text.muted",
-				font_size = 9,
-				align = "center",
+				clip = true,
+			}, {
+				ui.text(label, {
+					font_size = 10,
+					font_weight = if is_selected then "semibold" else "medium",
+					color = if is_selected then "accent.fg" else "bar.fg",
+					ellipsize = true,
+				}),
+				ui.text(sub, {
+					font_size = 9,
+					color = if is_selected then "bar.fg" else "text.muted",
+					ellipsize = true,
+				}),
 			})
 		)
 	end
 
-	return ui.canvas({
+	return ui.stack({
 		key = "monitor_layout_canvas",
 		width = canvas_w,
 		height = canvas_h,
+		bg = "surface.deep",
+		border_color = "border.muted",
+		border_width = 1,
 		radius = 6,
-		ops = ops,
+		clip = true,
 		tooltip = "Drag to arrange · Right-click or 'r' to rotate · Ctrl+h/j/k/l to snap",
 		on_press = "layout_press",
 		on_secondary_press = "toggle_rotate_menu",
 		on_drag = "layout_drag",
-	})
+	}, stack_children)
 end
 
 return LayoutMap

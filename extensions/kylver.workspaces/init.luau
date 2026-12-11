@@ -39,9 +39,16 @@ local DEFAULT_LAYOUT = "master"
 
 local LAYOUT_GLYPHS: { [string]: string } = {
 	master = "󰯌",
-	dwindle = "󱓻",
+	dwindle = "󰕮",
 	scroll = "󰝥",
 	floating = "󰔶",
+}
+
+local LAYOUT_SVGS: { [string]: string } = {
+	master = "layout-master",
+	dwindle = "layout-dwindle",
+	scroll = "layout-scroll",
+	floating = "layout-floating",
 }
 
 local LAYOUT_LABELS: { [string]: string } = {
@@ -65,14 +72,35 @@ local function normalize_config(raw: any): WorkspacesConfig
 	}
 end
 
+local function normalize_layout_slug(layout_id: string): string
+	local trimmed = string.match(layout_id, "^%s*(.-)%s*$") or ""
+	if trimmed == "" then
+		return ""
+	end
+	local short = string.match(trimmed, "([^%.]+)$") or trimmed
+	local lower = string.lower(short)
+	if string.sub(lower, 1, 7) == "layout-" then
+		return string.sub(lower, 8)
+	end
+	return lower
+end
+
 local function layout_glyph(layout_id: string): string
-	local key = string.lower(layout_id)
+	local key = normalize_layout_slug(layout_id)
 	return LAYOUT_GLYPHS[key] or "󰕮"
 end
 
+local function layout_svg(layout_id: string): string
+	local key = normalize_layout_slug(layout_id)
+	return LAYOUT_SVGS[key] or "layout-grid"
+end
+
 local function layout_label(layout_id: string): string
-	local key = string.lower(layout_id)
-	return LAYOUT_LABELS[key] or (if layout_id ~= "" then layout_id else "Master")
+	local key = normalize_layout_slug(layout_id)
+	if key == "" then
+		return "Master"
+	end
+	return LAYOUT_LABELS[key] or key
 end
 
 local function apply_workspaces_list(state: WorkspacesState, raw_list: any)
@@ -225,7 +253,7 @@ local function next_layout_id(state: WorkspacesState): string
 		return DEFAULT_LAYOUT
 	end
 	for idx, name in ipairs(list) do
-		if name == state.active_layout then
+		if name == state.active_layout or normalize_layout_slug(name) == normalize_layout_slug(state.active_layout) then
 			return list[(idx % #list) + 1]
 		end
 	end
@@ -289,18 +317,21 @@ function M.init(ctx: InitCtx): WorkspacesState
 end
 
 local function render_slot(slot: DisplaySlot, vertical: boolean, bar_thickness: number): ViewNode
-	local width = if vertical then bar_thickness else 22
-	local height = if vertical then 22 else bar_thickness
+	local width = if vertical then bar_thickness else 24
+	local height = if vertical then 24 else bar_thickness
 
 	if slot.active then
 		local glyph = layout_glyph(slot.layout_id)
 		return ui.bar_icon_button({
 			key = "ws-" .. tostring(slot.id),
 			glyph = glyph,
+			svg = layout_svg(slot.layout_id),
 			slot = "status",
 			active = true,
 			opacity = 1.0,
 			color = "accent",
+			bg = "accent.bg",
+			radius = 4,
 			width = width,
 			height = height,
 			tooltip = string.format("Workspace %s (%s) — click to cycle layout", slot.label, layout_label(slot.layout_id)),
@@ -315,6 +346,10 @@ local function render_slot(slot: DisplaySlot, vertical: boolean, bar_thickness: 
 		active = false,
 		opacity = if slot.occupied or slot.urgent then 1.0 else 0.55,
 		color = if slot.urgent then "urgent" else nil,
+		bg = if slot.urgent then "urgent.bg" else nil,
+		justify = "center",
+		padding = 0,
+		radius = 4,
 		width = width,
 		height = height,
 		tooltip = "Switch to workspace " .. slot.label,
@@ -345,10 +380,14 @@ function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
 			ui.bar_icon_button({
 				key = "ws-layout-badge",
 				glyph = layout_glyph(active_layout),
+				svg = layout_svg(active_layout),
 				label = if vertical then nil else layout_label(active_layout),
 				slot = "status",
 				active = false,
 				opacity = 0.85,
+				radius = 4,
+				width = if vertical then bar_thickness else nil,
+				height = if vertical then 24 else bar_thickness,
 				tooltip = "Active layout: " .. layout_label(active_layout) .. " (click to cycle)",
 				on_press = ui.action("cycle_layout"),
 			})

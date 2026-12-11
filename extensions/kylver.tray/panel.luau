@@ -369,10 +369,25 @@ function Panel.render_manage(
 	if #items == 0 then
 		table.insert(
 			rows,
-			ui.text("No tray applications running", {
-				key = "tray-manage-empty",
-				opacity = 0.6,
-				padding = { v = 10, h = 4 },
+			ui.col({
+				key = "tray-manage-empty-box",
+				width = inner_width,
+				align = "center",
+				justify = "center",
+				padding = { v = 16, h = 8 },
+				gap = 6,
+			}, {
+				ui.icon({
+					glyph = "\u{f01c}",
+					size = 18,
+					color = "text.muted",
+					opacity = 0.6,
+				}),
+				ui.text("No tray applications running", {
+					key = "tray-manage-empty",
+					font_size = 12,
+					color = "text.muted",
+				}),
 			})
 		)
 	else
@@ -388,7 +403,9 @@ function Panel.render_manage(
 					width = inner_width,
 					align = "center",
 					gap = 8,
-					padding = { v = 4, h = 2 },
+					padding = { v = 4, h = 6 },
+					radius = 6,
+					hover_bg = "bg.hover",
 					opacity = if is_hidden then 0.5 else 1.0,
 				}, {
 					render_item_icon(item, 18),
@@ -396,12 +413,13 @@ function Panel.render_manage(
 						key = "tray-manage-label:" .. item.id,
 						flex = 1,
 						min_width = 0,
+						font_size = 12,
 						ellipsize = true,
 					}),
 					ui.button({
 						key = "tray-manage-hide:" .. item.id,
 						label = "",
-						icon = "\u{f06e}",
+						icon = if is_hidden then "\u{f070}" else "\u{f06e}",
 						width = 28,
 						height = 28,
 						padding = { h = 2, v = 2 },
@@ -409,7 +427,7 @@ function Panel.render_manage(
 						justify = "center",
 						align = "center",
 						variant = if is_hidden then "ghost" else "default",
-						active = not is_hidden,
+						active = false,
 						opacity = if is_hidden then 0.45 else 1.0,
 						tooltip = if is_hidden then "Show in tray" else "Hide from tray",
 						on_press = ui.action("manage_toggle_hide", { id = item.id }),
@@ -442,9 +460,16 @@ function Panel.render_manage(
 	}, {
 		ui.section_header({
 			key = "tray-manage-header",
+			width = inner_width,
 			title = "System Tray",
+			trailing = if #items > 0
+				then ui.text(tostring(#items), {
+					font_size = 11,
+					color = "text.muted",
+				})
+				else nil,
 		}),
-		ui.separator({ key = "tray-manage-sep" }),
+		ui.separator({ key = "tray-manage-sep", width = inner_width }),
 		ui.scroll({
 			key = "tray-manage-scroll",
 			width = inner_width,

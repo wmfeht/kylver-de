@@ -199,6 +199,43 @@ function Panel.render_bar(state: AudioState, monitor_ctx: MonitorCtx): ViewNode
 	local monitor_name = monitor_ctx.monitor_name
 	local active_on_monitor = monitor_ctx.panel_open == true
 
+	if monitor_ctx.vertical == true and label ~= nil then
+		local fg_color: string? = if (not muted) and pct > 100
+			then "accent"
+			elseif active_on_monitor then "accent"
+			else nil
+		local bar_w = if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
+			then monitor_ctx.bar_thickness
+			else 32
+		return ui.col({
+			key = "audio_bar_btn",
+			width = bar_w,
+			align = "center",
+			justify = "center",
+			gap = 1,
+			padding = { v = 4, h = 2 },
+			radius = 6,
+			bg = if active_on_monitor then "accent.bg" else nil,
+			opacity = if muted then 0.6 else 1.0,
+			hover_bg = "hover",
+			tooltip = Panel.bar_tooltip(state),
+			on_press = ui.action("toggle_panel", { monitor = monitor_name }),
+			on_middle_press = "toggle_output_mute",
+			on_wheel = "wheel_volume",
+		}, {
+			ui.icon({
+				glyph = glyph,
+				size = 13,
+				color = fg_color,
+			}),
+			ui.text(label, {
+				font_size = 9.5,
+				font_weight = "medium",
+				color = fg_color or "bar.fg",
+			}),
+		})
+	end
+
 	return ui.bar_icon_button({
 		key = "audio_bar_btn",
 		glyph = glyph,
@@ -283,10 +320,17 @@ local function build_device_row(
 		hover_bg = "hover",
 		on_press = ui.action(action_name, { id = dev.id }),
 	}, {
-		ui.icon({
-			glyph = icon,
-			size = 15,
-			color = if is_active then "accent.fg" else nil,
+		ui.box({
+			width = 18,
+			height = 18,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.icon({
+				glyph = icon,
+				size = 15,
+				color = if is_active then "accent.fg" else nil,
+			}),
 		}),
 		ui.col({ flex = 1, min_width = 0, gap = 1 }, text_col),
 		badge,
@@ -307,6 +351,8 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 			variant = if st.muted then "danger" else "ghost",
 			width = 26,
 			height = 26,
+			padding = 0,
+			justify = "center",
 			tooltip = if st.muted then "Unmute stream" else "Mute stream",
 			on_press = ui.action("toggle_stream_mute", { id = st.id }),
 		}),
@@ -352,7 +398,7 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 		key = "stream:" .. tostring(st.id),
 		width = row_w,
 		padding = { v = 8, h = 10 },
-		gap = 6,
+		gap = 4,
 		bg = "surface.raised",
 		border_color = "border.muted",
 		border_width = 1,
@@ -362,6 +408,7 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 		ui.slider({
 			key = "stream_volume:" .. tostring(st.id),
 			width = slider_w,
+			margin = { top = -16 },
 			min = 0,
 			max = 150,
 			step = 1,
@@ -375,13 +422,13 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 end
 
 function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
-	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 340
+	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 330
 	local inner_width = math.max(220, raw_width)
 	local raw_max_h = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
 		then panel_ctx.max_height
 		else 520
 	local scroll_max_h = math.max(200, raw_max_h - 92)
-	local row_width = math.max(160, inner_width - 16)
+	local row_width = inner_width
 
 	local sink = Panel.default_sink(state)
 	local src = Panel.default_source(state)
@@ -432,15 +479,32 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 				ellipsize = true,
 			}),
 		}),
-		ui.button({
+		ui.row({
 			key = "audio_hero_mute_btn",
-			label = if out_muted then "Unmute" else "Mute",
-			icon = if out_muted then "󰖁" else "󰕾",
-			variant = if out_muted then "danger" else "ghost",
-			padding = { h = 8 },
-			disabled = sink == nil,
+			height = 30,
+			align = "center",
+			justify = "center",
+			gap = 6,
+			padding = { h = 10 },
+			radius = 6,
+			bg = if out_muted then "danger.bg" else nil,
+			border_color = if out_muted then "border.danger" else nil,
+			border_width = if out_muted then 1 else nil,
+			hover_bg = "hover",
+			opacity = if sink == nil then 0.5 else 1.0,
 			tooltip = if out_muted then "Unmute default output" else "Mute default output",
-			on_press = "toggle_output_mute",
+			on_press = if sink ~= nil then "toggle_output_mute" else nil,
+		}, {
+			ui.icon({
+				glyph = if out_muted then "󰖁" else "󰕾",
+				size = 14,
+				color = if out_muted then "danger" else nil,
+			}),
+			ui.text(if out_muted then "Unmute" else "Mute", {
+				font_size = 12,
+				font_weight = "medium",
+				color = if out_muted then "danger" else nil,
+			}),
 		}),
 	})
 
@@ -520,6 +584,8 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 				variant = if out_muted then "danger" else "ghost",
 				width = 28,
 				height = 28,
+				padding = 0,
+				justify = "center",
 				disabled = sink == nil,
 				tooltip = if out_muted then "Unmute output" else "Mute output",
 				on_press = "toggle_output_mute",
@@ -527,6 +593,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			ui.slider({
 				key = "output_volume_slider",
 				width = out_slider_w,
+				margin = { top = -16 },
 				min = 0,
 				max = 150,
 				step = 1,
@@ -594,6 +661,8 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 				variant = if in_muted then "danger" else "ghost",
 				width = 28,
 				height = 28,
+				padding = 0,
+				justify = "center",
 				disabled = src == nil,
 				tooltip = if in_muted then "Unmute microphone" else "Mute microphone",
 				on_press = "toggle_input_mute",
@@ -601,6 +670,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			ui.slider({
 				key = "input_volume_slider",
 				width = out_slider_w,
+				margin = { top = -16 },
 				min = 0,
 				max = 100,
 				step = 1,
@@ -669,7 +739,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			axis = "vertical",
 			max_height = scroll_max_h,
 			clip = true,
-			padding = { right = 16, bottom = 4 },
+			padding = { bottom = 4 },
 			gap = 10,
 		}, body_children)
 	)
