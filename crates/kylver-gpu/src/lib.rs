@@ -13,6 +13,7 @@ pub mod error;
 pub mod explicit_sync;
 pub mod format_table;
 pub mod panel_host;
+pub mod scanout_target;
 
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
 pub use backdrop_blur::{
@@ -60,6 +61,12 @@ pub use format_table::{
     vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
 pub use panel_host::{MemfdPanelHost, MemfdPanelSurface, PanelId, PanelTargetMode};
+pub use scanout_target::{
+    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot, ScanoutSwapchain,
+    copy_packed_pixels_to_strided, encode_scanout_acquire, encode_scanout_release,
+    record_scanout_acquire, record_scanout_release, scanout_acquire_barrier,
+    scanout_release_barrier, validate_scanout_modifier_props,
+};
 
 #[cfg(test)]
 mod tests {
