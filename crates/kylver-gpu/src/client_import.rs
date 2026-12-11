@@ -200,7 +200,8 @@ impl DmabufImportCache {
         match self.entries.entry(id) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(slot) => {
-                let format_info = validate_dmabuf_desc(desc)?;
+                let max_dim = ctx.device().limits().max_texture_dimension_2d;
+                let format_info = validate_dmabuf_desc(desc, max_dim)?;
                 let imported = import_dmabuf_texture(ctx, desc, format_info, self.next_generation)?;
                 self.next_generation = self.next_generation.wrapping_add(1).max(1);
                 Ok(slot.insert(imported))
@@ -579,21 +580,7 @@ pub fn foreign_queue_acquire_barrier(
     image: vk::Image,
     queue_family_index: u32,
 ) -> vk::ImageMemoryBarrier<'static> {
-    vk::ImageMemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::empty())
-        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)
-        .old_layout(vk::ImageLayout::GENERAL)
-        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-        .dst_queue_family_index(queue_family_index)
-        .image(image)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        })
+    build_external_queue_acquire_barrier(image, vk::QUEUE_FAMILY_FOREIGN_EXT, queue_family_index)
 }
 
 /// Builds a `VkImageMemoryBarrier` releasing queue-family ownership of an imported DMA-BUF image
@@ -603,13 +590,33 @@ pub fn foreign_queue_release_barrier(
     image: vk::Image,
     queue_family_index: u32,
 ) -> vk::ImageMemoryBarrier<'static> {
+    build_external_queue_release_barrier(image, vk::QUEUE_FAMILY_FOREIGN_EXT, queue_family_index)
+}
+
+/// Builds an acquire `VkImageMemoryBarrier` using the chosen external queue family
+/// (`VK_QUEUE_FAMILY_FOREIGN_EXT`, `VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_IGNORED`).
+///
+/// Honors Vulkan `VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-04070`: when
+/// `external_queue_family == vk::QUEUE_FAMILY_IGNORED`, both `src_queue_family_index` and
+/// `dst_queue_family_index` are set to `VK_QUEUE_FAMILY_IGNORED` for a pure same-queue layout
+/// transition.
+fn build_external_queue_acquire_barrier(
+    image: vk::Image,
+    external_queue_family: u32,
+    local_queue_family: u32,
+) -> vk::ImageMemoryBarrier<'static> {
+    let (src_qf, dst_qf) = if external_queue_family == vk::QUEUE_FAMILY_IGNORED {
+        (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+    } else {
+        (external_queue_family, local_queue_family)
+    };
     vk::ImageMemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)
-        .dst_access_mask(vk::AccessFlags::empty())
-        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .src_queue_family_index(queue_family_index)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(src_qf)
+        .dst_queue_family_index(dst_qf)
         .image(image)
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -620,39 +627,115 @@ pub fn foreign_queue_release_barrier(
         })
 }
 
-/// Records a batched `VK_QUEUE_FAMILY_FOREIGN_EXT` acquire barrier into `encoder` for all DMA-BUF
-/// textures in `textures` when `ctx.capabilities().supports_queue_family_foreign` is enabled.
+/// Builds a release `VkImageMemoryBarrier` using the chosen external queue family
+/// (`VK_QUEUE_FAMILY_FOREIGN_EXT`, `VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_IGNORED`).
+fn build_external_queue_release_barrier(
+    image: vk::Image,
+    external_queue_family: u32,
+    local_queue_family: u32,
+) -> vk::ImageMemoryBarrier<'static> {
+    let (src_qf, dst_qf) = if external_queue_family == vk::QUEUE_FAMILY_IGNORED {
+        (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+    } else {
+        (local_queue_family, external_queue_family)
+    };
+    vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::SHADER_READ)
+        .dst_access_mask(vk::AccessFlags::empty())
+        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(src_qf)
+        .dst_queue_family_index(dst_qf)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+}
+
+/// Selects the appropriate external queue family sentinel for `ctx`:
+/// - `VK_QUEUE_FAMILY_FOREIGN_EXT` when both external DMA-BUF support and
+///   `VK_EXT_queue_family_foreign` are active,
+/// - `VK_QUEUE_FAMILY_EXTERNAL` when external DMA-BUF support is active without
+///   `VK_EXT_queue_family_foreign`,
+/// - `VK_QUEUE_FAMILY_IGNORED` otherwise (pure `GENERAL <-> SHADER_READ_ONLY_OPTIMAL` layout
+///   transition).
+fn select_external_queue_family(ctx: &VulkanHostContext) -> u32 {
+    if ctx.supports_dmabuf_export() {
+        if ctx.capabilities().supports_queue_family_foreign {
+            vk::QUEUE_FAMILY_FOREIGN_EXT
+        } else {
+            vk::QUEUE_FAMILY_EXTERNAL
+        }
+    } else {
+        vk::QUEUE_FAMILY_IGNORED
+    }
+}
+
+/// Collects unique non-null DMA-BUF `vk::Image` handles from `textures` in first-seen order so a
+/// single `vkCmdPipelineBarrier` never emits duplicate barriers for the same cached texture.
+fn collect_unique_dmabuf_images(textures: &[&ImportedClientTexture]) -> Vec<vk::Image> {
+    let mut unique = Vec::with_capacity(textures.len());
+    for tex in textures {
+        if !tex.is_dmabuf() {
+            continue;
+        }
+        let Some(image) = tex.raw_image() else {
+            continue;
+        };
+        if image != vk::Image::null() && !unique.contains(&image) {
+            unique.push(image);
+        }
+    }
+    unique
+}
+
+/// Records a batched acquire barrier into a dedicated raw `wgpu::CommandEncoder` for all unique
+/// DMA-BUF textures in `textures`.
 ///
-/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if foreign-queue ownership
-/// transfer is unsupported, no DMA-BUF images were provided, or the encoder is not backed by
-/// Vulkan.
+/// Uses `VK_QUEUE_FAMILY_FOREIGN_EXT` when `supports_queue_family_foreign` is enabled on a
+/// DMA-BUF-capable context, falling back to `VK_QUEUE_FAMILY_EXTERNAL` (Vulkan 1.1+) or
+/// `VK_QUEUE_FAMILY_IGNORED` so imported images always transition cleanly from `GENERAL` to
+/// `SHADER_READ_ONLY_OPTIMAL`.
+///
+/// # `wgpu` Encoding Constraint
+/// `wgpu` 30 forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
+/// render/compute passes on the **same** `CommandEncoder`. Pass a dedicated `CommandEncoder` (or
+/// use [`encode_foreign_queue_acquire`]) and submit `[acquire_cmd, scene_cmd, release_cmd]`
+/// together in a single `wgpu::Queue::submit` call (`1` `vkQueueSubmit`).
+///
+/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`, no
+/// DMA-BUF images were provided, or the encoder is not backed by Vulkan.
 #[expect(
     unsafe_code,
-    reason = "recording a VK_QUEUE_FAMILY_FOREIGN_EXT acquire barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
+    reason = "recording a DMA-BUF acquire barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
 )]
 pub fn record_foreign_queue_acquire(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
     textures: &[&ImportedClientTexture],
 ) -> bool {
-    if !ctx.capabilities().supports_queue_family_foreign {
+    if ctx.gpu_lost() {
         return false;
     }
     let Some(interop) = ctx.interop() else {
         return false;
     };
 
-    let queue_family = interop.queue_family_index();
-    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = textures
-        .iter()
-        .filter(|tex| tex.is_dmabuf())
-        .filter_map(|tex| tex.raw_image())
-        .map(|image| foreign_queue_acquire_barrier(image, queue_family))
-        .collect();
-
-    if barriers.is_empty() {
+    let unique_images = collect_unique_dmabuf_images(textures);
+    if unique_images.is_empty() {
         return false;
     }
+
+    let external_qf = select_external_queue_family(ctx);
+    let local_qf = interop.queue_family_index();
+    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = unique_images
+        .into_iter()
+        .map(|image| build_external_queue_acquire_barrier(image, external_qf, local_qf))
+        .collect();
 
     let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
         let Some(hal_enc) = hal_enc else {
@@ -665,13 +748,13 @@ pub fn record_foreign_queue_acquire(
             return false;
         }
         // SAFETY: `cmd_buf` is a live recording command buffer on `interop.device()`,
-        // `VK_EXT_queue_family_foreign` is enabled, and every `VkImage` in `barriers` is alive for
-        // the duration of this borrow.
+        // `external_qf` was selected against `ctx.capabilities()`, and every unique `VkImage` in
+        // `barriers` is alive for the duration of this borrow.
         unsafe {
             interop.device().cmd_pipeline_barrier(
                 cmd_buf,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -686,39 +769,49 @@ pub fn record_foreign_queue_acquire(
     unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
 }
 
-/// Records a batched `VK_QUEUE_FAMILY_FOREIGN_EXT` release barrier into `encoder` for all DMA-BUF
-/// textures in `textures` when `ctx.capabilities().supports_queue_family_foreign` is enabled.
+/// Records a batched release barrier into a dedicated raw `wgpu::CommandEncoder` for all unique
+/// DMA-BUF textures in `textures`.
 ///
-/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if foreign-queue ownership
-/// transfer is unsupported, no DMA-BUF images were provided, or the encoder is not backed by
-/// Vulkan.
+/// Uses `VK_QUEUE_FAMILY_FOREIGN_EXT` when `supports_queue_family_foreign` is enabled on a
+/// DMA-BUF-capable context, falling back to `VK_QUEUE_FAMILY_EXTERNAL` (Vulkan 1.1+) or
+/// `VK_QUEUE_FAMILY_IGNORED` so imported images transition cleanly from `SHADER_READ_ONLY_OPTIMAL`
+/// back to `GENERAL`.
+///
+/// # `wgpu` Encoding Constraint
+/// `wgpu` 30 forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
+/// render/compute passes on the **same** `CommandEncoder`. Pass a dedicated `CommandEncoder` (or
+/// use [`encode_foreign_queue_release`]) and submit `[acquire_cmd, scene_cmd, release_cmd]`
+/// together in a single `wgpu::Queue::submit` call (`1` `vkQueueSubmit`).
+///
+/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`, no
+/// DMA-BUF images were provided, or the encoder is not backed by Vulkan.
 #[expect(
     unsafe_code,
-    reason = "recording a VK_QUEUE_FAMILY_FOREIGN_EXT release barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
+    reason = "recording a DMA-BUF release barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
 )]
 pub fn record_foreign_queue_release(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
     textures: &[&ImportedClientTexture],
 ) -> bool {
-    if !ctx.capabilities().supports_queue_family_foreign {
+    if ctx.gpu_lost() {
         return false;
     }
     let Some(interop) = ctx.interop() else {
         return false;
     };
 
-    let queue_family = interop.queue_family_index();
-    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = textures
-        .iter()
-        .filter(|tex| tex.is_dmabuf())
-        .filter_map(|tex| tex.raw_image())
-        .map(|image| foreign_queue_release_barrier(image, queue_family))
-        .collect();
-
-    if barriers.is_empty() {
+    let unique_images = collect_unique_dmabuf_images(textures);
+    if unique_images.is_empty() {
         return false;
     }
+
+    let external_qf = select_external_queue_family(ctx);
+    let local_qf = interop.queue_family_index();
+    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = unique_images
+        .into_iter()
+        .map(|image| build_external_queue_release_barrier(image, external_qf, local_qf))
+        .collect();
 
     let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
         let Some(hal_enc) = hal_enc else {
@@ -731,12 +824,12 @@ pub fn record_foreign_queue_release(
             return false;
         }
         // SAFETY: `cmd_buf` is a live recording command buffer on `interop.device()`,
-        // `VK_EXT_queue_family_foreign` is enabled, and every `VkImage` in `barriers` is alive for
-        // the duration of this borrow.
+        // `external_qf` was selected against `ctx.capabilities()`, and every unique `VkImage` in
+        // `barriers` is alive for the duration of this borrow.
         unsafe {
             interop.device().cmd_pipeline_barrier(
                 cmd_buf,
-                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -752,9 +845,74 @@ pub fn record_foreign_queue_release(
     unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
 }
 
+/// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the batched DMA-BUF
+/// acquire barriers for `textures`, ready to prepend to a single `wgpu::Queue::submit` batch
+/// alongside the scene's `CommandBuffer`.
+///
+/// Returns `None` without allocating an encoder if `ctx.gpu_lost()`, `ctx.interop().is_none()`, or
+/// `textures` contains no DMA-BUF images.
+#[must_use]
+pub fn encode_foreign_queue_acquire(
+    ctx: &VulkanHostContext,
+    textures: &[&ImportedClientTexture],
+) -> Option<wgpu::CommandBuffer> {
+    if ctx.gpu_lost()
+        || ctx.interop().is_none()
+        || collect_unique_dmabuf_images(textures).is_empty()
+    {
+        return None;
+    }
+    let mut encoder = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-dmabuf-acquire-barriers"),
+        });
+    if record_foreign_queue_acquire(ctx, &mut encoder, textures) {
+        Some(encoder.finish())
+    } else {
+        None
+    }
+}
+
+/// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the batched DMA-BUF
+/// release barriers for `textures`, ready to append to a single `wgpu::Queue::submit` batch
+/// alongside the scene's `CommandBuffer`.
+///
+/// Returns `None` without allocating an encoder if `ctx.gpu_lost()`, `ctx.interop().is_none()`, or
+/// `textures` contains no DMA-BUF images.
+#[must_use]
+pub fn encode_foreign_queue_release(
+    ctx: &VulkanHostContext,
+    textures: &[&ImportedClientTexture],
+) -> Option<wgpu::CommandBuffer> {
+    if ctx.gpu_lost()
+        || ctx.interop().is_none()
+        || collect_unique_dmabuf_images(textures).is_empty()
+    {
+        return None;
+    }
+    let mut encoder = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-dmabuf-release-barriers"),
+        });
+    if record_foreign_queue_release(ctx, &mut encoder, textures) {
+        Some(encoder.finish())
+    } else {
+        None
+    }
+}
+
 /// Validates a [`ClientDmabufDesc`] purely on the CPU before touching Vulkan.
-fn validate_dmabuf_desc(desc: &ClientDmabufDesc<'_>) -> Result<ClientFormatInfo, GpuError> {
-    if desc.width == 0 || desc.height == 0 {
+fn validate_dmabuf_desc(
+    desc: &ClientDmabufDesc<'_>,
+    max_texture_dimension_2d: u32,
+) -> Result<ClientFormatInfo, GpuError> {
+    if desc.width == 0
+        || desc.height == 0
+        || desc.width > max_texture_dimension_2d
+        || desc.height > max_texture_dimension_2d
+    {
         return Err(GpuError::InvalidDimensions {
             width: desc.width,
             height: desc.height,
@@ -812,7 +970,8 @@ fn validate_shm_upload(
     if ctx.gpu_lost() {
         return Err(GpuError::DeviceLost);
     }
-    if width == 0 || height == 0 {
+    let max_dim = ctx.device().limits().max_texture_dimension_2d;
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
         return Err(GpuError::InvalidDimensions { width, height });
     }
 
@@ -1028,6 +1187,108 @@ fn memory_plane_aspect(plane_idx: usize) -> Result<vk::ImageAspectFlags, GpuErro
     }
 }
 
+/// Validates a requested `(modifier, plane_count, is_disjoint)` tuple against driver-reported
+/// `VkDrmFormatModifierPropertiesEXT` entries for a Vulkan format.
+fn validate_drm_modifier_props(
+    modifier: u64,
+    plane_count: usize,
+    is_disjoint: bool,
+    props: &[vk::DrmFormatModifierPropertiesEXT],
+) -> Result<(), GpuError> {
+    let entry = props
+        .iter()
+        .find(|prop| prop.drm_format_modifier == modifier)
+        .ok_or_else(|| {
+            GpuError::DmabufImport(format!(
+                "DRM format modifier {modifier:#x} is not supported by the active Vulkan driver"
+            ))
+        })?;
+
+    let features = entry.drm_format_modifier_tiling_features;
+    if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+        return Err(GpuError::DmabufImport(format!(
+            "DRM format modifier {modifier:#x} does not support VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT"
+        )));
+    }
+
+    let expected_planes = usize::try_from(entry.drm_format_modifier_plane_count).unwrap_or(0);
+    if plane_count != expected_planes {
+        return Err(GpuError::DmabufImport(format!(
+            "DMA-BUF plane count {plane_count} does not match driver drmFormatModifierPlaneCount {expected_planes} for modifier {modifier:#x}"
+        )));
+    }
+
+    if is_disjoint && !features.contains(vk::FormatFeatureFlags::DISJOINT) {
+        return Err(GpuError::DmabufImport(format!(
+            "disjoint DMA-BUF planes requested for modifier {modifier:#x}, but driver lacks VK_FORMAT_FEATURE_DISJOINT_BIT"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Queries `vkGetPhysicalDeviceFormatProperties2` + `VkDrmFormatModifierPropertiesListEXT` for
+/// `vk_format` and verifies that `modifier`, `plane_count`, and `is_disjoint` are supported by the
+/// active Vulkan physical device before calling `vkCreateImage`.
+#[expect(
+    unsafe_code,
+    reason = "querying VkDrmFormatModifierPropertiesListEXT requires unsafe vkGetPhysicalDeviceFormatProperties2"
+)]
+fn query_and_validate_drm_modifier(
+    interop: &VulkanInteropHandles,
+    vk_format: vk::Format,
+    modifier: u64,
+    plane_count: usize,
+    is_disjoint: bool,
+) -> Result<(), GpuError> {
+    let count = {
+        let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut format_props = vk::FormatProperties2::default().push_next(&mut mod_list);
+        // SAFETY: `VK_EXT_image_drm_format_modifier` is enabled (which guarantees Vulkan >= 1.1 on
+        // this context) and `mod_list` outlives `format_props`.
+        unsafe {
+            interop.instance().get_physical_device_format_properties2(
+                interop.physical_device(),
+                vk_format,
+                &mut format_props,
+            );
+        }
+        usize::try_from(mod_list.drm_format_modifier_count).unwrap_or(0)
+    };
+
+    if count == 0 {
+        return Err(GpuError::DmabufImport(format!(
+            "driver reports zero supported DRM format modifiers for {vk_format:?}"
+        )));
+    }
+
+    let mut raw_props = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+    let actual_count = {
+        let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut raw_props);
+        let mut format_props = vk::FormatProperties2::default().push_next(&mut mod_list);
+        // SAFETY: `raw_props` has initialized length `count` and stays live and unmoved while
+        // mutably borrowed by `mod_list` across the call; `mod_list` outlives `format_props`.
+        unsafe {
+            interop.instance().get_physical_device_format_properties2(
+                interop.physical_device(),
+                vk_format,
+                &mut format_props,
+            );
+        }
+        usize::try_from(mod_list.drm_format_modifier_count)
+            .unwrap_or(0)
+            .min(raw_props.len())
+    };
+
+    validate_drm_modifier_props(
+        modifier,
+        plane_count,
+        is_disjoint,
+        &raw_props[..actual_count],
+    )
+}
+
 /// Imports a client Linux DMA-BUF into `ctx` via `VK_EXT_external_memory_dma_buf` +
 /// `VK_KHR_external_memory_fd` (and `VK_EXT_image_drm_format_modifier` when supported and
 /// `modifier != DRM_FORMAT_MOD_INVALID`) and wraps it as a `wgpu::Texture`.
@@ -1060,11 +1321,22 @@ fn import_dmabuf_texture(
 
     let use_drm_modifier =
         ctx.capabilities().supports_drm_format_modifier && desc.modifier != DRM_FORMAT_MOD_INVALID;
-    if !use_drm_modifier && desc.planes.len() > 1 {
-        return Err(GpuError::DmabufImport(format!(
-            "multi-plane DMA-BUF ({} planes) requires VK_EXT_image_drm_format_modifier and a valid modifier",
-            desc.planes.len()
-        )));
+    if !use_drm_modifier {
+        if desc.planes.len() > 1 {
+            return Err(GpuError::DmabufImport(format!(
+                "multi-plane DMA-BUF ({} planes) requires VK_EXT_image_drm_format_modifier and a valid modifier",
+                desc.planes.len()
+            )));
+        }
+        // Per Vulkan spec `VUID-vkBindImageMemory-memory-01509`, dedicated external-memory binds
+        // require `memoryOffset == 0`. Non-zero plane offsets require explicit DRM modifier plane
+        // layouts via `VK_EXT_image_drm_format_modifier`.
+        if desc.planes[0].offset != 0 {
+            return Err(GpuError::DmabufImport(format!(
+                "non-zero DMA-BUF plane 0 offset ({}) requires VK_EXT_image_drm_format_modifier",
+                desc.planes[0].offset
+            )));
+        }
     }
 
     let is_disjoint = if use_drm_modifier {
@@ -1073,7 +1345,17 @@ fn import_dmabuf_texture(
         false
     };
 
-    let (vk_image, supports_copy_src) =
+    if use_drm_modifier {
+        query_and_validate_drm_modifier(
+            interop,
+            format_info.vk_format,
+            desc.modifier,
+            desc.planes.len(),
+            is_disjoint,
+        )?;
+    }
+
+    let vk_image =
         create_imported_vk_image(interop, desc, format_info, use_drm_modifier, is_disjoint)?;
 
     // Declare `memory_guard` BEFORE `image_guard` so on any error unwind `image_guard` destroys
@@ -1155,19 +1437,11 @@ fn import_dmabuf_texture(
         )?;
         memory_guard.push(vk_memory);
 
-        let bind_offset = if use_drm_modifier {
-            0
-        } else {
-            u64::from(desc.planes[0].offset)
-        };
         // SAFETY: `vk_image` and `vk_memory` are valid handles on `interop.device()`, allocated
-        // for `mem_reqs` with a compatible memory type index.
-        unsafe {
-            interop
-                .device()
-                .bind_image_memory(vk_image, vk_memory, bind_offset)
-        }
-        .map_err(|err| GpuError::DmabufImport(format!("vkBindImageMemory failed: {err}")))?;
+        // for `mem_reqs` with a compatible memory type index and `memoryOffset == 0` (matching
+        // `MemoryDedicatedAllocateInfo` and `VUID-vkBindImageMemory-memory-01509`).
+        unsafe { interop.device().bind_image_memory(vk_image, vk_memory, 0) }
+            .map_err(|err| GpuError::DmabufImport(format!("vkBindImageMemory failed: {err}")))?;
     }
 
     let extent = wgpu::Extent3d {
@@ -1175,17 +1449,9 @@ fn import_dmabuf_texture(
         height: desc.height,
         depth_or_array_layers: 1,
     };
-    let (hal_usage, wgpu_usage) = if supports_copy_src {
-        (
-            wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        )
-    } else {
-        (
-            wgpu::TextureUses::RESOURCE,
-            wgpu::TextureUsages::TEXTURE_BINDING,
-        )
-    };
+    // Keep imported client textures strictly sampled (`RESOURCE` / `TEXTURE_BINDING`) so `wgpu`
+    // never transitions them out of `SHADER_READ_ONLY_OPTIMAL` (e.g. to `TRANSFER_SRC_OPTIMAL`),
+    // keeping `record_foreign_queue_release`'s `old_layout = SHADER_READ_ONLY_OPTIMAL` exact.
     let hal_desc = wgpu_hal::TextureDescriptor {
         label: Some("kylver-client-dmabuf"),
         size: extent,
@@ -1193,7 +1459,7 @@ fn import_dmabuf_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: format_info.wgpu_format,
-        usage: hal_usage,
+        usage: wgpu::TextureUses::RESOURCE,
         memory_flags: wgpu_hal::MemoryFlags::empty(),
         view_formats: Vec::new(),
     };
@@ -1204,7 +1470,7 @@ fn import_dmabuf_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: format_info.wgpu_format,
-        usage: wgpu_usage,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     };
 
@@ -1257,7 +1523,7 @@ fn import_dmabuf_texture(
     // SAFETY: `hal_texture` was constructed on `ctx.device()` with `hal_desc` matching
     // `wgpu_desc`. Passing `TextureUses::RESOURCE` preserves the client's existing DMA-BUF image
     // contents (avoiding a destructive `UNDEFINED` layout transition); callers record
-    // `record_foreign_queue_acquire` before sampling when `supports_queue_family_foreign` is active.
+    // `record_foreign_queue_acquire` before sampling and `record_foreign_queue_release` afterward.
     let texture = unsafe {
         ctx.device()
             .create_texture_from_hal::<wgpu_hal::api::Vulkan>(
@@ -1291,12 +1557,14 @@ fn import_dmabuf_texture(
     })
 }
 
-/// Creates a `VkImage` configured for external DMA-BUF memory import.
+/// Creates a sampled-only `VkImage` configured for external DMA-BUF memory import.
 ///
-/// Returns `(vk_image, supports_copy_src)`.
+/// On the `VK_IMAGE_TILING_LINEAR` fallback path, also verifies via `vkGetImageSubresourceLayout`
+/// that the driver's linear `row_pitch` matches `desc.planes[0].stride` and `offset == 0` so
+/// stride-mismatched linear buffers are rejected cleanly instead of rendering skewed pixels.
 #[expect(
     unsafe_code,
-    reason = "creating a DMA-BUF importable VkImage requires unsafe ash::Device::create_image"
+    reason = "creating a DMA-BUF importable VkImage and querying linear subresource layout require unsafe ash calls"
 )]
 fn create_imported_vk_image(
     interop: &VulkanInteropHandles,
@@ -1304,7 +1572,7 @@ fn create_imported_vk_image(
     format_info: ClientFormatInfo,
     use_drm_modifier: bool,
     is_disjoint: bool,
-) -> Result<(vk::Image, bool), GpuError> {
+) -> Result<vk::Image, GpuError> {
     let mut base_flags = vk::ImageCreateFlags::empty();
     if is_disjoint {
         base_flags |= vk::ImageCreateFlags::DISJOINT;
@@ -1319,14 +1587,6 @@ fn create_imported_vk_image(
         depth: 1,
     };
 
-    let usage_attempts = [
-        (
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC,
-            true,
-        ),
-        (vk::ImageUsageFlags::SAMPLED, false),
-    ];
-
     if use_drm_modifier {
         let mut plane_layouts = [vk::SubresourceLayout::default(); MAX_DMABUF_PLANES];
         for (slot, plane) in plane_layouts.iter_mut().zip(desc.planes.iter()) {
@@ -1339,48 +1599,40 @@ fn create_imported_vk_image(
         let active_layouts = &plane_layouts[..desc.planes.len()];
         let view_formats = [format_info.vk_format, vk::Format::A2B10G10R10_UNORM_PACK32];
 
-        let mut last_err = None;
-        for (usage, supports_copy_src) in usage_attempts {
-            let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-            let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-                .drm_format_modifier(desc.modifier)
-                .plane_layouts(active_layouts);
-            let mut format_list =
-                vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(desc.modifier)
+            .plane_layouts(active_layouts);
+        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
 
-            let mut create_info = vk::ImageCreateInfo::default()
-                .flags(base_flags)
-                .image_type(vk::ImageType::TYPE_2D)
-                .format(format_info.vk_format)
-                .extent(extent)
-                .mip_levels(1)
-                .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-                .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
-                .push_next(&mut ext_mem_info)
-                .push_next(&mut drm_mod_info);
-            if format_info.swaps_red_blue() {
-                create_info = create_info.push_next(&mut format_list);
-            }
-
-            // SAFETY: `VK_EXT_image_drm_format_modifier` and `VK_EXT_external_memory_dma_buf` are
-            // enabled on `interop.device()`, and all `pNext` structs live on the stack across the
-            // call.
-            match unsafe { interop.device().create_image(&create_info, None) } {
-                Ok(image) => return Ok((image, supports_copy_src)),
-                Err(err) => last_err = Some(err),
-            }
+        let mut create_info = vk::ImageCreateInfo::default()
+            .flags(base_flags)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format_info.vk_format)
+            .extent(extent)
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_mem_info)
+            .push_next(&mut drm_mod_info);
+        if format_info.swaps_red_blue() {
+            create_info = create_info.push_next(&mut format_list);
         }
 
-        return Err(GpuError::DmabufImport(format!(
-            "vkCreateImage (DRM_FORMAT_MODIFIER_EXT {:#x}) failed: {}",
-            desc.modifier,
-            last_err.unwrap_or(vk::Result::ERROR_UNKNOWN)
-        )));
+        // SAFETY: `VK_EXT_image_drm_format_modifier` and `VK_EXT_external_memory_dma_buf` are
+        // enabled on `interop.device()`, and all `pNext` structs live on the stack across the
+        // call.
+        return unsafe { interop.device().create_image(&create_info, None) }.map_err(|err| {
+            GpuError::DmabufImport(format!(
+                "vkCreateImage (DRM_FORMAT_MODIFIER_EXT {:#x}) failed: {err}",
+                desc.modifier
+            ))
+        });
     }
 
     let tilings: &[vk::ImageTiling] = if desc.modifier == DRM_FORMAT_MOD_LINEAR {
@@ -1391,29 +1643,54 @@ fn create_imported_vk_image(
 
     let mut last_err = None;
     for &tiling in tilings {
-        for (usage, supports_copy_src) in usage_attempts {
-            let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-            let create_info = vk::ImageCreateInfo::default()
-                .flags(base_flags)
-                .image_type(vk::ImageType::TYPE_2D)
-                .format(format_info.vk_format)
-                .extent(extent)
-                .mip_levels(1)
-                .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .tiling(tiling)
-                .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
-                .push_next(&mut ext_mem_info);
+        let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let create_info = vk::ImageCreateInfo::default()
+            .flags(base_flags)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format_info.vk_format)
+            .extent(extent)
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(tiling)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_mem_info);
 
-            // SAFETY: `VK_EXT_external_memory_dma_buf` is enabled on `interop.device()` and
-            // `ext_mem_info` lives on the stack across the call.
-            match unsafe { interop.device().create_image(&create_info, None) } {
-                Ok(image) => return Ok((image, supports_copy_src)),
-                Err(err) => last_err = Some(err),
+        // SAFETY: `VK_EXT_external_memory_dma_buf` is enabled on `interop.device()` and
+        // `ext_mem_info` lives on the stack across the call.
+        match unsafe { interop.device().create_image(&create_info, None) } {
+            Ok(image) => {
+                if tiling == vk::ImageTiling::LINEAR {
+                    let mut guard = VkImageGuard::new(interop.device(), image);
+                    let subresource = vk::ImageSubresource {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        array_layer: 0,
+                    };
+                    // SAFETY: `image` is a valid `VK_IMAGE_TILING_LINEAR` color image on
+                    // `interop.device()`.
+                    let layout = unsafe {
+                        interop
+                            .device()
+                            .get_image_subresource_layout(image, subresource)
+                    };
+                    if layout.offset != 0 || layout.row_pitch != u64::from(desc.planes[0].stride) {
+                        return Err(GpuError::DmabufImport(format!(
+                            "linear fallback layout mismatch: driver expects offset={}, row_pitch={}, client supplied offset={}, stride={}",
+                            layout.offset,
+                            layout.row_pitch,
+                            desc.planes[0].offset,
+                            desc.planes[0].stride
+                        )));
+                    }
+                    return Ok(guard.disarm());
+                }
+                return Ok(image);
             }
+            Err(err) => last_err = Some(err),
         }
     }
 
@@ -1587,9 +1864,11 @@ mod tests {
 
     use super::{
         ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
-        DmabufPlaneDesc, ShmTextureCache, SinglePixelTextureCache, foreign_queue_acquire_barrier,
-        foreign_queue_release_barrier, planes_are_disjoint, record_foreign_queue_acquire,
-        record_foreign_queue_release,
+        DmabufPlaneDesc, ImportedClientTexture, ShmTextureCache, SinglePixelTextureCache,
+        build_external_queue_acquire_barrier, build_external_queue_release_barrier,
+        collect_unique_dmabuf_images, encode_foreign_queue_acquire, encode_foreign_queue_release,
+        foreign_queue_acquire_barrier, foreign_queue_release_barrier, planes_are_disjoint,
+        record_foreign_queue_acquire, record_foreign_queue_release, validate_drm_modifier_props,
     };
     use crate::device::VulkanHostContext;
     use crate::dmabuf_bridge::{
@@ -1597,7 +1876,7 @@ mod tests {
         DmabufPanelTarget,
     };
     use crate::error::GpuError;
-    use crate::format_table::ShmPixelFormat;
+    use crate::format_table::{ShmPixelFormat, fourcc_to_client_format};
 
     /// Reads tightly packed 4-bpp pixels back from a `wgpu::Texture` created with `COPY_SRC`.
     fn readback_texture_bytes(
@@ -2061,6 +2340,197 @@ mod tests {
         ));
     }
 
+    /// Samples an [`ImportedClientTexture`] through a minimal WGSL fullscreen-triangle shader into
+    /// an offscreen `Rgba8Unorm` target, bracketed by `record_foreign_queue_acquire` and
+    /// `record_foreign_queue_release` (with duplicate texture entries to exercise deduplication),
+    /// and returns the tightly packed RGBA8 pixels.
+    fn sample_imported_texture_via_shader(
+        ctx: &VulkanHostContext,
+        imported: &ImportedClientTexture,
+    ) -> (Vec<u8>, bool, bool) {
+        let width = imported.width();
+        let height = imported.height();
+        let device = ctx.device();
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kylver-test-sample-imported"),
+            source: wgpu::ShaderSource::Wgsl(
+                r"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = positions[idx];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_sampler, in.uv);
+}
+"
+                .into(),
+            ),
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kylver-test-sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kylver-test-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kylver-test-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(imported.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kylver-test-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kylver-test-pipe"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let dst = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-dst"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let acquire_cmd = encode_foreign_queue_acquire(ctx, &[imported, imported]);
+        let acquired = acquire_cmd.is_some();
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-test-sample-enc"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kylver-test-sample-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let scene_cmd = encoder.finish();
+
+        let release_cmd = encode_foreign_queue_release(ctx, &[imported, imported]);
+        let released = release_cmd.is_some();
+
+        let mut batch = Vec::with_capacity(3);
+        if let Some(cmd) = acquire_cmd {
+            batch.push(cmd);
+        }
+        batch.push(scene_cmd);
+        if let Some(cmd) = release_cmd {
+            batch.push(cmd);
+        }
+        let sub = ctx.queue().submit(batch);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: None,
+            })
+            .expect("poll shader sample submission");
+
+        let pixels = readback_texture_bytes(ctx, &dst, width, height);
+        (pixels, acquired, released)
+    }
+
     #[test]
     fn foreign_queue_barrier_descriptors_and_noop_behavior() {
         let fake_image = vk::Image::null();
@@ -2075,11 +2545,7 @@ mod tests {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         );
         assert_eq!(acquire.src_access_mask, vk::AccessFlags::empty());
-        assert!(
-            acquire
-                .dst_access_mask
-                .contains(vk::AccessFlags::SHADER_READ)
-        );
+        assert_eq!(acquire.dst_access_mask, vk::AccessFlags::SHADER_READ);
 
         let release = foreign_queue_release_barrier(fake_image, qf);
         assert_eq!(release.src_queue_family_index, qf);
@@ -2089,12 +2555,28 @@ mod tests {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         );
         assert_eq!(release.new_layout, vk::ImageLayout::GENERAL);
-        assert!(
-            release
-                .src_access_mask
-                .contains(vk::AccessFlags::SHADER_READ)
-        );
+        assert_eq!(release.src_access_mask, vk::AccessFlags::SHADER_READ);
         assert_eq!(release.dst_access_mask, vk::AccessFlags::empty());
+
+        // Fallback to VK_QUEUE_FAMILY_EXTERNAL (Vulkan 1.1+ without VK_EXT_queue_family_foreign).
+        let ext_acq =
+            build_external_queue_acquire_barrier(fake_image, vk::QUEUE_FAMILY_EXTERNAL, qf);
+        assert_eq!(ext_acq.src_queue_family_index, vk::QUEUE_FAMILY_EXTERNAL);
+        assert_eq!(ext_acq.dst_queue_family_index, qf);
+        let ext_rel =
+            build_external_queue_release_barrier(fake_image, vk::QUEUE_FAMILY_EXTERNAL, qf);
+        assert_eq!(ext_rel.src_queue_family_index, qf);
+        assert_eq!(ext_rel.dst_queue_family_index, vk::QUEUE_FAMILY_EXTERNAL);
+
+        // Fallback to VK_QUEUE_FAMILY_IGNORED must set BOTH src and dst to QUEUE_FAMILY_IGNORED.
+        let ign_acq =
+            build_external_queue_acquire_barrier(fake_image, vk::QUEUE_FAMILY_IGNORED, qf);
+        assert_eq!(ign_acq.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(ign_acq.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        let ign_rel =
+            build_external_queue_release_barrier(fake_image, vk::QUEUE_FAMILY_IGNORED, qf);
+        assert_eq!(ign_rel.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(ign_rel.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
 
         // On headless fallback (or for non-DMA-BUF textures), recording helpers must be clean no-ops.
         let fallback_ctx =
@@ -2130,6 +2612,347 @@ mod tests {
         let _ = fallback_ctx.queue().submit(Some(encoder.finish()));
     }
 
+    /// Creates a synthetic test `ImportedClientTexture` wrapping a real Vulkan `wgpu::Texture` and
+    /// exposing its live `vk::Image` handle so `llvmpipe` CI can exercise `CommandEncoder::as_hal_mut`
+    /// and batched barrier recording/deduplication end-to-end.
+    #[expect(
+        unsafe_code,
+        reason = "extracting a real non-owning vk::Image handle from a wgpu::Texture for live Vulkan barrier testing requires unsafe as_hal and raw_handle"
+    )]
+    fn make_live_vulkan_test_dmabuf_tex(
+        ctx: &VulkanHostContext,
+        generation: u64,
+    ) -> ImportedClientTexture {
+        let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-vk-barrier-tex"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // Initialize texture contents so its layout starts in a valid Vulkan state on llvmpipe.
+        ctx.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0x80_u8; 4 * 4 * 4],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // SAFETY: `texture` was created on `ctx.device()` and stays alive inside the returned
+        // `ImportedClientTexture`; we never manually destroy the HAL texture.
+        let hal_tex_guard = unsafe { texture.as_hal::<wgpu_hal::api::Vulkan>() };
+        let raw_image = hal_tex_guard.as_ref().map(|hal_tex| {
+            // SAFETY: `hal_tex` belongs to the live `texture`; we never manually destroy the
+            // returned `vk::Image`.
+            unsafe { hal_tex.raw_handle() }
+        });
+        drop(hal_tex_guard);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        ImportedClientTexture {
+            view,
+            texture,
+            width: 4,
+            height: 4,
+            format: fourcc_to_client_format(DRM_FORMAT_ABGR8888).expect("ABGR8888 format"),
+            is_dmabuf: true,
+            raw_image,
+            generation,
+        }
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "verifying wgpu CommandEncoder::as_hal_mut opens a non-null vk::CommandBuffer on a fresh encoder requires unsafe as_hal_mut and raw_handle"
+    )]
+    fn foreign_queue_barriers_record_on_fresh_vulkan_encoder_and_deduplicate() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        if ctx.interop().is_none() {
+            return;
+        }
+
+        // Verify a brand-new wgpu::CommandEncoder yields a live non-null vk::CommandBuffer via
+        // `as_hal_mut` without needing any prior wgpu commands.
+        let mut fresh_encoder =
+            ctx.device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("fresh-encoder-check"),
+                });
+        let check_non_null = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
+            let Some(hal_enc) = hal_enc else {
+                return false;
+            };
+            // SAFETY: `hal_enc` is open in recording state via `wgpu-core`'s `as_hal_mut`.
+            let cmd_buf = unsafe { hal_enc.raw_handle() };
+            cmd_buf != vk::CommandBuffer::null()
+        };
+        // SAFETY: `fresh_encoder` is open for recording on `ctx.device()`.
+        let opened_non_null =
+            unsafe { fresh_encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(check_non_null) };
+        assert!(
+            opened_non_null,
+            "CommandEncoder::as_hal_mut must open a valid non-null vk::CommandBuffer on a fresh encoder"
+        );
+        let _ = ctx.queue().submit(Some(fresh_encoder.finish()));
+
+        // Create two real Vulkan textures, verify duplicate deduplication, and record live
+        // acquire + release barriers on a fresh Vulkan CommandEncoder.
+        let tex_a = make_live_vulkan_test_dmabuf_tex(&ctx, 1);
+        let tex_b = make_live_vulkan_test_dmabuf_tex(&ctx, 2);
+        let img_a = tex_a.raw_image().expect("real vk::Image A");
+        let img_b = tex_b.raw_image().expect("real vk::Image B");
+        assert_ne!(img_a, vk::Image::null());
+        assert_ne!(img_b, vk::Image::null());
+        assert_ne!(img_a, img_b);
+
+        let deduped = collect_unique_dmabuf_images(&[&tex_a, &tex_a, &tex_b, &tex_a]);
+        assert_eq!(
+            deduped,
+            vec![img_a, img_b],
+            "collect_unique_dmabuf_images must deduplicate repeated textures while preserving order"
+        );
+
+        // On non-external test textures when hardware supports DMA-BUF export, skip submitting
+        // foreign-queue barriers on non-external images (the loopback test covers real external
+        // DMA-BUF images); on software Vulkan (`llvmpipe`), `QUEUE_FAMILY_IGNORED` barriers are
+        // valid on regular images and execute live!
+        if !ctx.supports_dmabuf_export() {
+            let (sampled, acquired, released) = sample_imported_texture_via_shader(&ctx, &tex_a);
+            assert!(acquired, "acquire barrier must record on live Vulkan");
+            assert!(released, "release barrier must record on live Vulkan");
+            assert_eq!(
+                sampled,
+                vec![0x80_u8; 4 * 4 * 4],
+                "WGSL pass bracketed by acquire/release barriers must sample exact pixels"
+            );
+
+            let mut encoder =
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("live-barrier-dedup"),
+                    });
+            assert!(record_foreign_queue_acquire(
+                &ctx,
+                &mut encoder,
+                &[&tex_a, &tex_a, &tex_b]
+            ));
+            assert!(record_foreign_queue_release(
+                &ctx,
+                &mut encoder,
+                &[&tex_a, &tex_a, &tex_b]
+            ));
+            let sub = ctx.queue().submit(Some(encoder.finish()));
+            ctx.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(sub),
+                    timeout: None,
+                })
+                .expect("poll live barrier submission");
+        }
+
+        // GPU_LOST must immediately short-circuit both acquire and release barriers.
+        ctx.mark_lost();
+        let mut lost_encoder =
+            ctx.device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("lost-barrier-noop"),
+                });
+        assert!(!record_foreign_queue_acquire(
+            &ctx,
+            &mut lost_encoder,
+            &[&tex_a]
+        ));
+        assert!(!record_foreign_queue_release(
+            &ctx,
+            &mut lost_encoder,
+            &[&tex_a]
+        ));
+    }
+
+    #[test]
+    fn validate_drm_modifier_props_checks_support_sampleable_plane_count_and_disjoint() {
+        let tiled_mod = 0x0100_0000_0000_0001_u64;
+        let non_sampleable_mod = 0x0100_0000_0000_0002_u64;
+        let disjoint_mod = 0x0100_0000_0000_0003_u64;
+
+        let props = [
+            vk::DrmFormatModifierPropertiesEXT::default()
+                .drm_format_modifier(DRM_FORMAT_MOD_LINEAR)
+                .drm_format_modifier_plane_count(1)
+                .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            vk::DrmFormatModifierPropertiesEXT::default()
+                .drm_format_modifier(tiled_mod)
+                .drm_format_modifier_plane_count(2)
+                .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            vk::DrmFormatModifierPropertiesEXT::default()
+                .drm_format_modifier(non_sampleable_mod)
+                .drm_format_modifier_plane_count(1)
+                .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::COLOR_ATTACHMENT),
+            vk::DrmFormatModifierPropertiesEXT::default()
+                .drm_format_modifier(disjoint_mod)
+                .drm_format_modifier_plane_count(2)
+                .drm_format_modifier_tiling_features(
+                    vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::DISJOINT,
+                ),
+        ];
+
+        // Valid linear single-plane.
+        assert!(validate_drm_modifier_props(DRM_FORMAT_MOD_LINEAR, 1, false, &props).is_ok());
+
+        // Unsupported modifier rejected.
+        assert!(matches!(
+            validate_drm_modifier_props(0xDEAD_BEEF, 1, false, &props),
+            Err(GpuError::DmabufImport(_))
+        ));
+
+        // Non-sampleable modifier rejected.
+        assert!(matches!(
+            validate_drm_modifier_props(non_sampleable_mod, 1, false, &props),
+            Err(GpuError::DmabufImport(_))
+        ));
+
+        // Plane count mismatch rejected (driver expects 2, client passes 1 or 3).
+        assert!(matches!(
+            validate_drm_modifier_props(tiled_mod, 1, false, &props),
+            Err(GpuError::DmabufImport(_))
+        ));
+        assert!(matches!(
+            validate_drm_modifier_props(tiled_mod, 3, false, &props),
+            Err(GpuError::DmabufImport(_))
+        ));
+
+        // Non-disjoint 2-plane tiled succeeds, while disjoint without DISJOINT bit fails.
+        assert!(validate_drm_modifier_props(tiled_mod, 2, false, &props).is_ok());
+        assert!(matches!(
+            validate_drm_modifier_props(tiled_mod, 2, true, &props),
+            Err(GpuError::DmabufImport(_))
+        ));
+
+        // Disjoint 2-plane with DISJOINT feature bit succeeds.
+        assert!(validate_drm_modifier_props(disjoint_mod, 2, true, &props).is_ok());
+    }
+
+    #[test]
+    fn shm_and_dmabuf_reject_overflow_and_max_texture_dimension_exceeded() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let max_dim = ctx.device().limits().max_texture_dimension_2d;
+
+        let mut shm = ShmTextureCache::new();
+        let buf_id = ClientBufferId(500);
+
+        // Dimensions exceeding `max_texture_dimension_2d` must return `InvalidDimensions`, never
+        // panic inside `wgpu::Device::create_texture`.
+        assert!(matches!(
+            shm.upload_full(
+                &ctx,
+                buf_id,
+                max_dim + 1,
+                1,
+                (max_dim + 1).saturating_mul(4),
+                ShmPixelFormat::Abgr8888,
+                &[],
+            ),
+            Err(GpuError::InvalidDimensions { width, height: 1 }) if width == max_dim + 1
+        ));
+        assert!(matches!(
+            shm.upload_full(
+                &ctx,
+                buf_id,
+                1,
+                max_dim + 1,
+                4,
+                ShmPixelFormat::Abgr8888,
+                &[],
+            ),
+            Err(GpuError::InvalidDimensions { width: 1, height }) if height == max_dim + 1
+        ));
+        assert!(matches!(
+            shm.upload_full(
+                &ctx,
+                buf_id,
+                u32::MAX,
+                1,
+                u32::MAX,
+                ShmPixelFormat::Abgr8888,
+                &[],
+            ),
+            Err(GpuError::InvalidDimensions {
+                width: u32::MAX,
+                height: 1
+            })
+        ));
+
+        // Integer overflow / huge stride with valid dimensions must return `Err(DmabufImport)`
+        // cleanly without panicking.
+        assert!(matches!(
+            shm.upload_full(
+                &ctx,
+                buf_id,
+                1,
+                max_dim,
+                u32::MAX,
+                ShmPixelFormat::Abgr8888,
+                &[0; 16],
+            ),
+            Err(GpuError::DmabufImport(_))
+        ));
+        assert!(matches!(
+            shm.upload_damage(
+                &ctx,
+                buf_id,
+                2,
+                2,
+                u32::MAX,
+                ShmPixelFormat::Abgr8888,
+                &[0; 16],
+                &[(0, 0, u32::MAX, u32::MAX)],
+            ),
+            Err(GpuError::DmabufImport(_))
+        ));
+
+        // DmabufImportCache must also enforce `max_texture_dimension_2d`.
+        let memfd =
+            rustix::fs::memfd_create(c"kylver-maxdim-dmabuf", rustix::fs::MemfdFlags::CLOEXEC)
+                .expect("create memfd");
+        let plane = DmabufPlaneDesc {
+            fd: memfd.as_fd(),
+            offset: 0,
+            stride: (max_dim + 1).saturating_mul(4),
+        };
+        let oversized = ClientDmabufDesc {
+            width: max_dim + 1,
+            height: 16,
+            fourcc: DRM_FORMAT_ARGB8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            planes: &[plane],
+        };
+        let mut dmabuf_cache = DmabufImportCache::new();
+        assert!(matches!(
+            dmabuf_cache.get_or_import(&ctx, ClientBufferId(501), &oversized),
+            Err(GpuError::InvalidDimensions { width, height: 16 }) if width == max_dim + 1
+        ));
+    }
+
     #[test]
     fn dmabuf_loopback_export_and_import_preserves_pixels_when_supported() {
         let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
@@ -2139,6 +2962,31 @@ mod tests {
 
         let width = 32_u32;
         let height = 16_u32;
+
+        // Verify a non-DMA-BUF FD (regular memfd) is rejected cleanly by Vulkan without leaking
+        // the FD or panicking when hardware DMA-BUF import is active.
+        let mut cache = DmabufImportCache::new();
+        let non_dmabuf_fd =
+            rustix::fs::memfd_create(c"kylver-not-a-dmabuf", rustix::fs::MemfdFlags::CLOEXEC)
+                .expect("create memfd");
+        let bogus_plane = DmabufPlaneDesc {
+            fd: non_dmabuf_fd.as_fd(),
+            offset: 0,
+            stride: width * 4,
+        };
+        let bogus_desc = ClientDmabufDesc {
+            width,
+            height,
+            fourcc: DRM_FORMAT_ABGR8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            planes: &[bogus_plane],
+        };
+        assert!(matches!(
+            cache.get_or_import(&ctx, ClientBufferId(76), &bogus_desc),
+            Err(GpuError::DmabufImport(_))
+        ));
+        assert!(cache.is_empty());
+
         let target = DmabufPanelTarget::new(&ctx, width, height).expect("create DmabufPanelTarget");
 
         // Render a deterministic solid color into the exported DMA-BUF target.
@@ -2192,7 +3040,6 @@ mod tests {
             planes: &[plane],
         };
 
-        let mut cache = DmabufImportCache::new();
         let buf_id = ClientBufferId(77);
         let gen_1 = {
             let imported = cache
@@ -2203,21 +3050,23 @@ mod tests {
             assert!(imported.is_dmabuf());
             assert!(imported.raw_image().is_some());
             assert_eq!(imported.format().fourcc, exported.fourcc);
+            assert_eq!(
+                imported.texture().usage(),
+                wgpu::TextureUsages::TEXTURE_BINDING
+            );
 
-            if imported
-                .texture()
-                .usage()
-                .contains(wgpu::TextureUsages::COPY_SRC)
-            {
-                let pixels = readback_texture_bytes(&ctx, imported.texture(), width, height);
-                assert_eq!(pixels.len(), (width * height * 4) as usize);
-                // Allow ±1 LSB tolerance for 8-bit UNORM rounding of (0.25, 0.50, 0.75, 1.0).
-                for px in pixels.as_chunks::<4>().0 {
-                    assert!(px[0].abs_diff(64) <= 1, "unexpected R={}", px[0]);
-                    assert!(px[1].abs_diff(128) <= 1, "unexpected G={}", px[1]);
-                    assert!(px[2].abs_diff(191) <= 1, "unexpected B={}", px[2]);
-                    assert_eq!(px[3], 255, "unexpected A={}", px[3]);
-                }
+            // Sample the imported DMA-BUF texture through a WGSL shader pass bracketed by live
+            // acquire/release queue ownership barriers and verify exact sampled pixels.
+            let (pixels, acquired, released) = sample_imported_texture_via_shader(&ctx, imported);
+            assert!(acquired, "acquire barrier must record on hardware Vulkan");
+            assert!(released, "release barrier must record on hardware Vulkan");
+            assert_eq!(pixels.len(), (width * height * 4) as usize);
+            // Allow ±1 LSB tolerance for 8-bit UNORM rounding of (0.25, 0.50, 0.75, 1.0).
+            for px in pixels.as_chunks::<4>().0 {
+                assert!(px[0].abs_diff(64) <= 1, "unexpected R={}", px[0]);
+                assert!(px[1].abs_diff(128) <= 1, "unexpected G={}", px[1]);
+                assert!(px[2].abs_diff(191) <= 1, "unexpected B={}", px[2]);
+                assert_eq!(px[3], 255, "unexpected A={}", px[3]);
             }
             imported.generation()
         };

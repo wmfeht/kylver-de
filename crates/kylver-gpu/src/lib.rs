@@ -13,8 +13,9 @@ pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS
 pub use client_import::{
     ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
     DmabufPlaneDesc, ImportedClientTexture, MAX_DMABUF_PLANES, ShmTextureCache,
-    SinglePixelTextureCache, foreign_queue_acquire_barrier, foreign_queue_release_barrier,
-    record_foreign_queue_acquire, record_foreign_queue_release,
+    SinglePixelTextureCache, encode_foreign_queue_acquire, encode_foreign_queue_release,
+    foreign_queue_acquire_barrier, foreign_queue_release_barrier, record_foreign_queue_acquire,
+    record_foreign_queue_release,
 };
 pub use device::{
     DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
