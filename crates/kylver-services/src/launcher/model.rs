@@ -148,6 +148,13 @@ pub enum LauncherActionKind {
         /// Modal extension ID or command alias.
         modal_id: String,
     },
+    /// Open or focus the standalone Kylver Desktop Settings window, optionally navigating to
+    /// `page`.
+    OpenSettings {
+        /// Optional settings page slug (e.g. `"appearance"`, `"notifications"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<String>,
+    },
     /// Execute a session/power operation.
     PowerAction {
         /// Specific power action to invoke.

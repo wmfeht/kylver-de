@@ -364,7 +364,7 @@ impl ShellComponent for NotificationToastSurface {
             return el().key("notifications-toast-empty").w_full().h_full();
         }
 
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
         let cfg = &notif.config;
         let width = (cfg.width as f32).clamp(300.0, 440.0);

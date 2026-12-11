@@ -21,7 +21,9 @@ use kylver_kit::fonts::{
 use kylver_kit::icons::{IconName, icon_el, resolve_layout_icon};
 use kylver_kit::look::KylverLook;
 use kylver_protocol::shm_ring::PanelGlassSpec;
-use kylver_services::{KylverCompositorSnapshot, ServiceHub, ServiceSlice, ShellSnapshot};
+use kylver_services::{
+    KylverCompositorSnapshot, ScrollbarsConfig, ServiceHub, ServiceSlice, ShellSnapshot,
+};
 use kylver_shell_core::{
     BarEdge, ComponentHost, DEFAULT_LAUNCHER_PANEL_ID, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
     DisplayCutouts, KeyboardMode, LogicalRect, NotchSpec, OutputInfo, PanelDriver, PanelRole,
@@ -273,9 +275,10 @@ pub struct StatusBarState {
     pub panel_id: String,
     /// Latest reactive surface context pushed by `ShellHost`.
     pub ctx: SurfaceContext,
-    /// Cached [`KylverLook`] rebuilt whenever `theme.revision` advances.
+    /// Cached [`KylverLook`] rebuilt whenever `theme.revision` or `[scrollbars]` config changes.
     pub look: KylverLook,
     last_theme_revision: u64,
+    last_scrollbars: ScrollbarsConfig,
     edge_override: Option<BarEdge>,
     background_override: Option<BarBackgroundMode>,
     metrics_override: Option<BarMetrics>,
@@ -308,14 +311,16 @@ impl StatusBarState {
     #[must_use]
     pub fn new(initial_ctx: SurfaceContext) -> Self {
         let panel_id = initial_ctx.panel_id.clone();
-        let look = KylverLook::from_tokens(&initial_ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&initial_ctx.snapshot);
         let last_theme_revision = initial_ctx.snapshot.theme.revision;
+        let last_scrollbars = initial_ctx.snapshot.config.scrollbars.clone();
         let visible = initial_ctx.visible;
         Self {
             panel_id,
             ctx: initial_ctx,
             look,
             last_theme_revision,
+            last_scrollbars,
             edge_override: None,
             background_override: None,
             metrics_override: None,
@@ -380,12 +385,63 @@ impl StatusBarState {
     pub fn sync_context(&mut self, ctx: &SurfaceContext) -> bool {
         self.panel_id.clone_from(&ctx.panel_id);
         self.visible = ctx.visible;
-        if ctx.snapshot.theme.revision != self.last_theme_revision {
-            self.look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        if ctx.snapshot.theme.revision != self.last_theme_revision
+            || ctx.snapshot.config.scrollbars != self.last_scrollbars
+        {
+            self.look = crate::look_from_snapshot(&ctx.snapshot);
             self.last_theme_revision = ctx.snapshot.theme.revision;
+            self.last_scrollbars = ctx.snapshot.config.scrollbars.clone();
         }
         self.ctx = ctx.clone();
         true
+    }
+
+    /// Computes live output-local bar geometry from the active bar edge, metrics, notch floor,
+    /// and configured `floating_margin_x` / `floating_margin_y`.
+    #[must_use]
+    pub fn desired_geometry(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
+        let edge = self.effective_edge();
+        let metrics = self.effective_metrics();
+        let base_thickness = metrics.bar_thickness(edge);
+        let thickness = if self.ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let placement = SurfacePlacement::Bar {
+            edge,
+            thickness: thickness.max(1.0),
+            floating_margin_x: self.ctx.snapshot.config.bar.floating_margin_x,
+            floating_margin_y: self.ctx.snapshot.config.bar.floating_margin_y,
+        };
+        placement.resolve_rect(output_size, floating)
+    }
+
+    /// Computes the live exclusive zone reservation `(edge, thickness_px)`, returning `None` when
+    /// hidden or floating.
+    #[must_use]
+    pub fn desired_exclusive_zone(&self, visible: bool, floating: bool) -> Option<(BarEdge, u32)> {
+        if !visible || floating {
+            return None;
+        }
+        let edge = self.effective_edge();
+        let metrics = self.effective_metrics();
+        let base_thickness = metrics.bar_thickness(edge);
+        let thickness = if self.ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let zone_px = if thickness.is_finite() && thickness > 0.0 {
+            thickness.ceil() as u32
+        } else {
+            30
+        };
+        Some((edge, zone_px))
     }
 
     /// Returns the active [`BarEdge`] (explicit override or `config.bar.position`).
@@ -678,7 +734,7 @@ impl StatusBar {
         self,
         initial_ctx: SurfaceContext,
     ) -> Result<RunePanelComponent<StatusBarState>, PanelRuntimeError> {
-        let look = KylverLook::from_tokens(&initial_ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&initial_ctx.snapshot);
         let effective_edge = if self.edge_overridden {
             self.edge
         } else {
@@ -696,9 +752,13 @@ impl StatusBar {
                 .with_height_scale(initial_ctx.snapshot.config.bar.bar_height_scale)
         };
         let base_thickness = metrics.bar_thickness(effective_edge);
-        let thickness = self.notch.as_ref().map_or(base_thickness, |n| {
-            n.effective_bar_size(effective_edge, base_thickness)
-        });
+        let thickness = if initial_ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(effective_edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
         let glass = bar_glass_spec(effective_bg, &look);
         let mut spec = SurfaceSpec::bar(self.panel_id.clone(), effective_edge, thickness);
         spec.role = PanelRole::Bar;
@@ -710,8 +770,8 @@ impl StatusBar {
         spec.placement = SurfacePlacement::Bar {
             edge: effective_edge,
             thickness: thickness.max(1.0),
-            floating_margin_x: 10.0,
-            floating_margin_y: 6.0,
+            floating_margin_x: initial_ctx.snapshot.config.bar.floating_margin_x,
+            floating_margin_y: initial_ctx.snapshot.config.bar.floating_margin_y,
         };
 
         let logical_size = initial_ctx.logical_size;
@@ -730,6 +790,12 @@ impl StatusBar {
             .with_interested_slices(&STATUS_BAR_SLICES)
             .with_on_snapshot(|s, ctx| s.sync_context(ctx))
             .with_glass_fn(|s, _spec| s.glass_spec())
+            .with_geometry_fn(|s, _spec, output_size, floating| {
+                s.desired_geometry(output_size, floating)
+            })
+            .with_exclusive_zone_fn(|s, _spec, visible, floating| {
+                s.desired_exclusive_zone(visible, floating)
+            })
             .with_on_show(|s| {
                 s.visible = true;
                 s.ctx.visible = true;
@@ -784,7 +850,7 @@ impl ShellComponent for StatusBar {
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&ctx.snapshot);
         let edge = if self.edge_overridden {
             self.edge
         } else {
@@ -894,7 +960,7 @@ pub fn status_bar_driver_with_indicators(
 ) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
     let snapshot = initial_snapshot.unwrap_or_else(|| Arc::new(ServiceHub::offline().snapshot()));
     let notch = cutouts.and_then(|c| c.get(&output.connector_name)).cloned();
-    let look = KylverLook::from_tokens(&snapshot.theme.tokens);
+    let look = crate::look_from_snapshot(&snapshot);
     let edge = snapshot.config.bar.position;
     let metrics =
         BarMetrics::from_look(&look).with_height_scale(snapshot.config.bar.bar_height_scale);
@@ -1034,7 +1100,7 @@ fn render_status_bar<S: StatusBarActionSink>(
             output_size.0.max(DEFAULT_OUTPUT_WIDTH.min(output_size.0)),
             output_size.1.max(DEFAULT_OUTPUT_HEIGHT.min(output_size.1)),
         ),
-        floating.then_some((10.0, 6.0)),
+        floating.then_some((bar_cfg.floating_margin_x, bar_cfg.floating_margin_y)),
         shadow_bleed,
     );
 
@@ -2248,5 +2314,44 @@ mod tests {
                 "status bar must return to idle immediately after clock tick `{time_seconds}`"
             );
         }
+    }
+
+    #[test]
+    fn status_bar_honors_floating_margins_and_scrollbar_hover_width_config() {
+        let mut snap = (*demo_snapshot(1, true, BarBackgroundMode::Opaque)).clone();
+        snap.config.bar.floating = true;
+        snap.config.bar.floating_margin_x = 24.0;
+        snap.config.bar.floating_margin_y = 14.0;
+        snap.config.scrollbars.expand_on_hover = true;
+        snap.config.scrollbars.hover_width = 16;
+
+        let output = OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap.clone()),
+            Some(output.clone()),
+            (1872.0, 30.0),
+            1.0,
+            true,
+        );
+        let mut state = StatusBarState::new(ctx);
+        assert_eq!(state.look.scrollbar_hover_width, Some(16.0));
+        let rect = state.desired_geometry((1920.0, 1080.0), true);
+        assert!((rect.x - 24.0).abs() < 0.01);
+        assert!((rect.y - 14.0).abs() < 0.01);
+        assert!((rect.width - (1920.0 - 48.0)).abs() < 0.01);
+
+        // Disabling expand_on_hover clears scrollbar_hover_width on sync_context.
+        snap.config.scrollbars.expand_on_hover = false;
+        let next_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap),
+            Some(output),
+            (1872.0, 30.0),
+            1.0,
+            true,
+        );
+        let _ = state.sync_context(&next_ctx);
+        assert_eq!(state.look.scrollbar_hover_width, None);
     }
 }

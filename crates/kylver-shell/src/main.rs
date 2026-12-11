@@ -18,7 +18,7 @@ use kylver_shell_core::{
     DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
     LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge,
     ShellComponent, ShellDispatcher, ShellHost, SurfaceContext, discover_bundled_extensions_dir,
-    discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge,
+    discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge, sync_extensions_config,
     wire_service_events_to_extensions,
 };
 use kylver_shell_ui::{
@@ -281,9 +281,12 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 for err in load_errors {
                     warn!(error = %err, "isolated Luau extension load error");
                 }
+                let _ = sync_extensions_config(&mut mgr, &hub.snapshot().config.extensions);
                 loaded_extension_count = mgr.list_extensions().len();
                 bridge.refresh_modal_cache_from(&mgr);
             }
+
+            host.set_extensions(Arc::clone(&ext_mgr));
 
             ext_event_guard = Some(wire_service_events_to_extensions(
                 &hub,

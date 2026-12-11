@@ -13,7 +13,8 @@ use kylver_services::launcher::{
     RowSection,
 };
 use kylver_services::{
-    LauncherConfig, LauncherLayout, ServiceSlice, ShellSnapshot, SliceRevisions,
+    BarPosition, LauncherConfig, LauncherLayout, PinnedLayout, ServiceSlice, ShellSnapshot,
+    SliceRevisions,
 };
 use kylver_shell_core::{
     DEFAULT_LAUNCHER_PANEL_ID, KeyboardMode, ShellAction, ShellDispatcher, SurfaceContext,
@@ -283,6 +284,8 @@ pub struct StartMenuState {
     pub launcher: LauncherSnapshot,
     /// Launcher layout and provider preferences (`StartMenu` vs `Omacast`, `max_recent`, etc.).
     pub config: LauncherConfig,
+    /// Automatically computed top inset derived from a top-docked status bar (`0.0` otherwise).
+    pub bar_top_inset: f32,
     /// Whether the Start Menu panel is currently visible.
     pub visible: bool,
 
@@ -364,6 +367,7 @@ impl StartMenuState {
             active_theme_name,
             launcher,
             config: config.normalized(),
+            bar_top_inset: 0.0,
             visible: false,
             mode: ViewMode::Home,
             home_focus: HomeFocus::Menu,
@@ -400,12 +404,13 @@ impl StartMenuState {
     /// Creates a [`StartMenuState`] initialized directly from a reactive [`ShellSnapshot`].
     #[must_use]
     pub fn from_snapshot(snapshot: &ShellSnapshot) -> Self {
-        let look = KylverLook::from_tokens(&snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(snapshot);
         let mut state = Self::new(
             look,
             snapshot.launcher.clone(),
             snapshot.config.launcher.clone(),
         );
+        state.bar_top_inset = compute_bar_top_inset(snapshot);
         state.last_slices = Some(snapshot.slices);
         state
     }
@@ -434,10 +439,17 @@ impl StartMenuState {
 
         self.last_slices = Some(snap.slices);
 
-        if theme_changed {
-            self.look = KylverLook::from_tokens(&snap.theme.tokens);
+        if theme_changed || config_changed {
+            self.look = crate::look_from_snapshot(snap);
             self.active_theme_name = snap.theme.tokens.name.clone();
-            changed = true;
+            let next_top_inset = compute_bar_top_inset(snap);
+            if (self.bar_top_inset - next_top_inset).abs() > f32::EPSILON {
+                self.bar_top_inset = next_top_inset;
+                changed = true;
+            }
+            if theme_changed {
+                changed = true;
+            }
         }
 
         if config_changed {
@@ -519,13 +531,28 @@ impl StartMenuState {
         !self.query.text.trim().is_empty()
     }
 
-    /// Returns the number of columns in the right-column pinned grid (`3` for StartMenu, `4` for
-    /// Omacast).
+    /// Returns the number of columns in the right-column pinned area (`1` in
+    /// [`PinnedLayout::List`], `3` for [`LauncherLayout::StartMenu`] tiles, `4` for
+    /// [`LauncherLayout::Omacast`] tiles).
     #[must_use]
     pub const fn pinned_cols(&self) -> usize {
+        if matches!(self.config.pinned_layout, PinnedLayout::List) {
+            return 1;
+        }
         match self.config.layout {
             LauncherLayout::StartMenu => PIN_GRID_COLS,
             LauncherLayout::Omacast => OMACAST_PIN_GRID_COLS,
+        }
+    }
+
+    /// Returns the effective top padding inset in logical pixels applied above the launcher panel,
+    /// honoring `config.top_inset_auto` vs `config.top_inset_px`.
+    #[must_use]
+    pub const fn effective_top_inset(&self) -> f32 {
+        if self.config.top_inset_auto {
+            self.bar_top_inset
+        } else {
+            self.config.top_inset_px
         }
     }
 
@@ -1805,6 +1832,10 @@ impl StartMenuState {
                 self.queue_action(ShellAction::OpenModal(modal_id.clone()));
                 self.dismiss(tx);
             }
+            LauncherActionKind::OpenSettings { page } => {
+                self.queue_action(ShellAction::OpenSettings(page.clone()));
+                self.dismiss(tx);
+            }
             LauncherActionKind::PowerAction { action } => {
                 self.trigger_power_action(*action, tx);
             }
@@ -1882,6 +1913,22 @@ impl StartMenuState {
                 Key::Text(ch) if ch.eq_ignore_ascii_case("r") => {
                     if !tx.key_repeat() {
                         self.trigger_reload_theme();
+                    }
+                    return true;
+                }
+                Key::Text(ch) if ch == "," => {
+                    if !tx.key_repeat() {
+                        self.queue_action(ShellAction::OpenSettings(None));
+                        self.dismiss(Some(tx));
+                    }
+                    return true;
+                }
+                _ if tx.key_base() == Some(',')
+                    || tx.physical_key() == Some(PhysicalKeyCode::Comma) =>
+                {
+                    if !tx.key_repeat() {
+                        self.queue_action(ShellAction::OpenSettings(None));
+                        self.dismiss(Some(tx));
                     }
                     return true;
                 }
@@ -2041,6 +2088,22 @@ impl StartMenuState {
             ViewMode::Browse { .. } => self.navigate_back(tx),
         }
     }
+}
+
+/// Computes the automatic top inset for the launcher from a top-docked status bar (`0.0` when
+/// the bar is positioned on any other edge).
+fn compute_bar_top_inset(snapshot: &ShellSnapshot) -> f32 {
+    if snapshot.config.bar.position != BarPosition::Top {
+        return 0.0;
+    }
+    let thickness = (snapshot.theme.tokens.space.bar_height * snapshot.config.bar.bar_height_scale)
+        .clamp(24.0, 96.0);
+    let floating_y = if snapshot.config.bar.floating {
+        snapshot.config.bar.floating_margin_y.max(0.0)
+    } else {
+        0.0
+    };
+    thickness + floating_y
 }
 
 /// Ensures the built-in `"appearance.reload-theme"` action is present under `"appearance"`.

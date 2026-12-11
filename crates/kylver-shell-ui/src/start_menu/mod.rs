@@ -1199,4 +1199,81 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ctrl_comma_and_settings_menu_item_emit_open_settings_and_hide_launcher() {
+        let (mut panel, dispatcher, rx) = fixture_panel(LauncherLayout::StartMenu);
+        panel.on_keyboard_enter();
+
+        // 1. Ctrl+, emits OpenSettings(None) followed by HideLauncher.
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        send_key(&mut panel, key_text(",", ctrl), &dispatcher);
+        assert_eq!(
+            drain_rx(&rx),
+            vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+        );
+
+        // 2. Top-level "Settings" entry exists in the built-in menu tree and activating it emits
+        //    OpenSettings(None) + HideLauncher.
+        let mut state = StartMenuState::new(
+            KylverLook::default(),
+            fixture_launcher(),
+            LauncherConfig::default(),
+        );
+        let settings_idx = state
+            .tree_rows
+            .iter()
+            .position(|row| row.item_id == "settings")
+            .expect("top-level settings entry present");
+        assert_eq!(state.tree_rows[settings_idx].label, "Settings");
+        state.activate_tree_row(settings_idx, None);
+        assert_eq!(
+            state.take_actions(),
+            vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+        );
+    }
+
+    #[test]
+    fn start_menu_respects_pinned_layout_top_inset_backdrop_dim_and_scrollbars() {
+        use kylver_services::{BarPosition, PinnedLayout};
+
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.launcher = fixture_launcher();
+        snap.config.launcher.pinned_layout = PinnedLayout::List;
+        snap.config.launcher.top_inset_auto = true;
+        snap.config.launcher.top_inset_px = 72.0;
+        snap.config.launcher.backdrop_dim = 55;
+        snap.config.bar.position = BarPosition::Top;
+        snap.config.bar.floating = true;
+        snap.config.bar.floating_margin_y = 12.0;
+        snap.config.scrollbars.expand_on_hover = true;
+        snap.config.scrollbars.hover_width = 14;
+
+        let mut state = StartMenuState::from_snapshot(&snap);
+        assert_eq!(state.pinned_cols(), 1);
+        assert!(state.effective_top_inset() >= 36.0);
+        assert_eq!(state.look.scrollbar_hover_width, Some(14.0));
+
+        // Switching to explicit top_inset_px & disabled scrollbar hover expansion updates live.
+        snap.config.launcher.top_inset_auto = false;
+        snap.config.launcher.pinned_layout = PinnedLayout::Tiles;
+        snap.config.scrollbars.expand_on_hover = false;
+        snap.slices.bump(ServiceSlice::Config);
+        let ctx = SurfaceContext::new(
+            START_MENU_ID,
+            Arc::new(snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        assert!(state.apply_context(&ctx));
+        assert_eq!(state.pinned_cols(), PIN_GRID_COLS);
+        assert!((state.effective_top_inset() - 72.0).abs() < 0.01);
+        assert_eq!(state.look.scrollbar_hover_width, None);
+    }
 }

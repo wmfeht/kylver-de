@@ -27,7 +27,10 @@ use kylver_tokens::WallpaperFit;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::{shell_protocol::ShellCommandReply, state::KylverState};
+use crate::{
+    shell_protocol::ShellCommandReply,
+    state::{KylverState, SettingsLaunchOutcome},
+};
 
 /// Maximum JSON-line request frame size (4 MiB, matching `kylver-protocol::ipc`).
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -677,6 +680,53 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
             args,
         } => relay_shell_command(state, &target, &action, &args),
         ControlRequest::ShellReload => relay_shell_command(state, "shell", "reload", &[]),
+        ControlRequest::Settings { page } => {
+            let clean_page = page
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            match state.open_settings(clean_page.clone()) {
+                SettingsLaunchOutcome::Focused { window_id } => {
+                    DispatchOutcome::Immediate(ControlResponse::ok_data(
+                        "Focused Kylver Settings",
+                        json!({
+                            "focused": true,
+                            "window_id": window_id.0,
+                            "page": clean_page,
+                        }),
+                    ))
+                }
+                SettingsLaunchOutcome::Spawned { program, args } => {
+                    DispatchOutcome::Immediate(ControlResponse::ok_data(
+                        "Launched Kylver Settings",
+                        json!({
+                            "focused": false,
+                            "program": program,
+                            "args": args,
+                            "page": clean_page,
+                        }),
+                    ))
+                }
+            }
+        }
+        ControlRequest::WorkflowReload => {
+            state.reload_workflows();
+            let workflows: Vec<String> = state
+                .workflow_registry
+                .loaded_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let override_count = state.workflow_registry.overrides().bindings.len();
+            DispatchOutcome::Immediate(ControlResponse::ok_data(
+                "Workflows reloaded",
+                json!({
+                    "workflows": workflows,
+                    "override_count": override_count,
+                }),
+            ))
+        }
         ControlRequest::Capture { action } => match action {
             CaptureAction::Status => {
                 let status = state.capture.status_snapshot();
@@ -1574,5 +1624,206 @@ mod tests {
             panic!("expected immediate Err response for empty LayoutCommand");
         };
         assert!(matches!(err_resp, ControlResponse::Err { .. }));
+    }
+
+    #[test]
+    fn workflow_reload_ipc_applies_keybinds_toml_overrides() {
+        use kylver_core::{KeyChord, Size};
+        use kylver_luau::{KeybindOverrides, WorkflowContext, WorkflowRegistry};
+        use smithay::reexports::wayland_server::Display;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let keybinds_path = tmp.path().join("keybinds.toml");
+        let workflows_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-workflow-reload-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            Some(&workflows_root),
+            None,
+        )
+        .expect("init KylverState");
+
+        state.workflow_registry = WorkflowRegistry::discover_with_keybinds_path(
+            vec![workflows_root],
+            Some(keybinds_path.clone()),
+        );
+
+        let ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 1,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: "kylver.master".to_owned(),
+            overview_active: false,
+        };
+
+        // Initially Mod+Space triggers ToggleLauncher and Mod+D is unbound.
+        assert_eq!(
+            state
+                .workflow_registry
+                .dispatch_key(&KeyChord::parse("Mod+Space").expect("parse"), &ctx),
+            Some(vec![Action::ToggleLauncher])
+        );
+        assert_eq!(
+            state
+                .workflow_registry
+                .dispatch_key(&KeyChord::parse("Mod+D").expect("parse"), &ctx),
+            None
+        );
+
+        // Write a keybinds.toml override rebinding launcher_toggle -> Mod+D and reload via IPC.
+        let mut overrides = KeybindOverrides::default();
+        overrides
+            .bindings
+            .insert("launcher_toggle".to_owned(), "Mod+D".to_owned());
+        overrides
+            .save_atomic(&keybinds_path)
+            .expect("save keybinds.toml");
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) =
+            handle_request(&mut state, ControlRequest::WorkflowReload)
+        else {
+            panic!("expected immediate Ok response for WorkflowReload");
+        };
+        assert_eq!(message.as_deref(), Some("Workflows reloaded"));
+        let payload = data.expect("workflow reload payload");
+        assert_eq!(payload["override_count"], json!(1));
+
+        // After reload, Mod+D triggers ToggleLauncher and old default Mod+Space is unbound.
+        assert_eq!(
+            state
+                .workflow_registry
+                .dispatch_key(&KeyChord::parse("Mod+D").expect("parse"), &ctx),
+            Some(vec![Action::ToggleLauncher])
+        );
+        assert_eq!(
+            state
+                .workflow_registry
+                .dispatch_key(&KeyChord::parse("Mod+Space").expect("parse"), &ctx),
+            None
+        );
+    }
+
+    #[test]
+    fn settings_ipc_spawns_when_closed_and_focuses_with_socket_ping_when_open() {
+        use std::io::{BufRead, BufReader, Write as _};
+
+        use kylver_core::Size;
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::state::{
+            SETTINGS_APP_ID, resolve_settings_binary_with, settings_socket_path_with,
+        };
+
+        // Pure path/binary resolver checks.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_exe = tmp.path().join("kylver");
+        let sibling_settings = tmp.path().join("kylver-settings");
+        fs::write(&sibling_settings, b"").expect("create sibling marker");
+        assert_eq!(
+            resolve_settings_binary_with(Some("/opt/custom/kylver-settings"), Some(&fake_exe)),
+            "/opt/custom/kylver-settings"
+        );
+        assert_eq!(
+            resolve_settings_binary_with(Some("   "), Some(&fake_exe)),
+            sibling_settings.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_settings_binary_with(None, Some(Path::new("/nonexistent/bin/kylver"))),
+            "kylver-settings"
+        );
+        assert_eq!(
+            settings_socket_path_with(Some(tmp.path())),
+            tmp.path().join("kylver-settings.sock")
+        );
+        assert_eq!(
+            settings_socket_path_with(None),
+            PathBuf::from("/tmp/kylver-settings.sock")
+        );
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-settings-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // 1. When no settings window is open, ControlRequest::Settings spawns the resolved binary.
+        state.settings_bin_override = Some("/bin/true".to_owned());
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Settings {
+                page: Some("bar".to_owned()),
+            },
+        ) else {
+            panic!("expected immediate Ok response for Settings spawn");
+        };
+        assert_eq!(message.as_deref(), Some("Launched Kylver Settings"));
+        let spawn_data = data.expect("settings spawn payload");
+        assert_eq!(spawn_data["focused"], json!(false));
+        assert_eq!(spawn_data["program"], json!("/bin/true"));
+        assert_eq!(spawn_data["args"], json!(["bar"]));
+        assert_eq!(
+            state.spawned_commands,
+            vec![("/bin/true".to_owned(), vec!["bar".to_owned()])]
+        );
+
+        // 2. When org.kylver.Settings is open on workspace 2, ControlRequest::Settings switches
+        //    workspace, focuses it, and sends `{"op":"focus","page":"notifications"}\n` over the
+        //    single-instance Unix socket without blocking.
+        state.dispatch(Action::SwitchWorkspace(2));
+        let settings_win = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: settings_win });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: settings_win,
+            app_id: SETTINGS_APP_ID.to_owned(),
+            title: "Kylver Settings".to_owned(),
+        });
+        state.dispatch(Action::SwitchWorkspace(1));
+        assert_eq!(state.core.active_workspace(), 1);
+
+        let sock_path = tmp.path().join("kylver-settings.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock settings socket");
+        let receiver = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept focus ping");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read focus line");
+            let _ = stream.write_all(b"{\"ok\":true}\n");
+            line
+        });
+
+        state.settings_socket_override = Some(sock_path);
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
+            &mut state,
+            ControlRequest::Settings {
+                page: Some("notifications".to_owned()),
+            },
+        ) else {
+            panic!("expected immediate Ok response for Settings focus");
+        };
+        assert_eq!(message.as_deref(), Some("Focused Kylver Settings"));
+        let focus_data = data.expect("settings focus payload");
+        assert_eq!(focus_data["focused"], json!(true));
+        assert_eq!(focus_data["window_id"], json!(settings_win.0));
+        assert_eq!(focus_data["page"], json!("notifications"));
+        assert_eq!(state.core.active_workspace(), 2);
+        assert_eq!(state.core.focused_window(), Some(settings_win));
+
+        let received = receiver.join().expect("receiver thread");
+        let decoded: serde_json::Value =
+            serde_json::from_str(received.trim()).expect("valid focus JSON");
+        assert_eq!(decoded, json!({ "op": "focus", "page": "notifications" }));
     }
 }

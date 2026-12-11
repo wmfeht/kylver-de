@@ -12,6 +12,20 @@ pub mod luau_renderer;
 pub mod notifications_overlay;
 pub mod start_menu;
 
+/// Builds a [`kylver_kit::look::KylverLook`] from a reactive [`kylver_services::ShellSnapshot`],
+/// applying both active semantic theme tokens and `[scrollbars]` hover expansion settings.
+pub(crate) fn look_from_snapshot(
+    snapshot: &kylver_services::ShellSnapshot,
+) -> kylver_kit::look::KylverLook {
+    let hover_width = snapshot
+        .config
+        .scrollbars
+        .expand_on_hover
+        .then_some(snapshot.config.scrollbars.hover_width as f32);
+    kylver_kit::look::KylverLook::from_tokens(&snapshot.theme.tokens)
+        .with_scrollbar_hover_width(hover_width)
+}
+
 pub use bar::{
     BAR_HEIGHT, BarBackgroundMode, BarChromePalette, BarGlyph, BarIconButtonSpec, BarMetrics,
     BarSlotKind, DEFAULT_MIN_WORKSPACES, FiveZoneBarOptions, FiveZoneGeometry, FiveZoneSizes,

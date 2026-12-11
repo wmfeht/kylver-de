@@ -145,6 +145,20 @@ pub enum Command {
         command: ShellSubcommand,
     },
 
+    /// Open or focus the Kylver Desktop Settings window, optionally navigating to a page.
+    Settings {
+        /// Optional settings page slug (`appearance`, `bar`, `launcher`, `notifications`, `keybinds`, `extensions`, `system`, `about`).
+        #[arg(value_name = "PAGE", value_parser = parse_non_empty)]
+        page: Option<String>,
+    },
+
+    /// Manage and reload compositor `.luau` keybind & workflow plugins.
+    Workflow {
+        /// Workflow action to run.
+        #[command(subcommand)]
+        command: WorkflowSubcommand,
+    },
+
     /// Capture screenshots, record hardware-accelerated videos, or open the capture overlay.
     Capture {
         /// Capture action to run.
@@ -174,6 +188,8 @@ impl Command {
             Self::Wallpaper { command } => command.to_request(),
             Self::Monitor { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
+            Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
+            Self::Workflow { command } => command.to_request(),
             Self::Capture { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
         }
@@ -821,6 +837,23 @@ impl ShellSubcommand {
                 args: args.clone(),
             },
             Self::Reload => ControlRequest::ShellReload,
+        }
+    }
+}
+
+/// Subcommands under `kylverctl workflow`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum WorkflowSubcommand {
+    /// Reload `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
+    Reload,
+}
+
+impl WorkflowSubcommand {
+    /// Converts this workflow subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub const fn to_request(&self) -> ControlRequest {
+        match self {
+            Self::Reload => ControlRequest::WorkflowReload,
         }
     }
 }
@@ -1823,6 +1856,24 @@ mod tests {
                 action: CaptureAction::Status,
             }
         );
+        assert_eq!(
+            parse(&["settings"]).expect("settings bare").to_request(),
+            ControlRequest::Settings { page: None }
+        );
+        assert_eq!(
+            parse(&["settings", "notifications"])
+                .expect("settings notifications")
+                .to_request(),
+            ControlRequest::Settings {
+                page: Some("notifications".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse(&["workflow", "reload"])
+                .expect("workflow reload")
+                .to_request(),
+            ControlRequest::WorkflowReload
+        );
     }
 
     #[test]
@@ -1866,6 +1917,9 @@ mod tests {
             &["shell", "dispatch", "launcher"],
             &["shell", "dispatch", "", "toggle"],
             &["shell", "dispatch", "launcher", "  "],
+            &["settings", "   "],
+            &["workflow"],
+            &["workflow", "bogus"],
             &["--socket", "", "ping"],
             &["--socket", "   ", "ping"],
         ];
