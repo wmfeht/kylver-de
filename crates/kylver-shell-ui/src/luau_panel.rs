@@ -4,7 +4,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
 use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, OverlayCtx, PanelCtx};
 use kylver_services::ServiceSlice;
@@ -194,7 +193,7 @@ impl ShellComponent for LuauPanelSurface {
             return el().w_full().h_full();
         };
 
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
         let output_size = ctx.output_size();
         let panel_ctx = PanelCtx {
@@ -313,7 +312,7 @@ impl ShellComponent for LuauHudSurface {
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        let look = crate::look_from_snapshot(&ctx.snapshot);
         let output_size = ctx.output_size();
         let overlay_ctx = OverlayCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),

@@ -17,10 +17,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kylver_luau::{
-    ExtensionManager, ExtensionWatcher, HostBridge, HostError, HostResult, HttpRequest,
-    HttpResponse, LuauError, MAX_TIMERS_PER_EXT, ModalCtx, ModalSpec, OverlayInputMode,
-    ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand,
-    XdgPaths,
+    ExtensionManager, ExtensionStatus, ExtensionWatcher, HostBridge, HostError, HostResult,
+    HttpRequest, HttpResponse, LuauError, MAX_TIMERS_PER_EXT, ModalCtx, ModalSpec,
+    OverlayInputMode, ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain,
+    TimerSpec, UiCommand, XdgPaths,
 };
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureTarget, ControlRequest, ControlResponse,
@@ -31,7 +31,8 @@ use kylver_services::io_host::{
 };
 use kylver_services::notifications::{IncomingNotification, InvokeTarget, NotificationUrgency};
 use kylver_services::{
-    ServiceError, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions, ThemeService, tz,
+    ExtensionsConfig, ServiceError, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions,
+    ThemeService, tz,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle as TokioJoinHandle;
@@ -565,7 +566,10 @@ impl RealHostBridge {
                 bar_thickness,
             )
         } else {
-            let floating_margins = snap.config.bar.floating.then_some((8.0, 6.0));
+            let floating_margins = snap.config.bar.floating.then_some((
+                snap.config.bar.floating_margin_x,
+                snap.config.bar.floating_margin_y,
+            ));
             let fallback = fallback_anchor_for_section(
                 BarSection::Right,
                 bar_edge,
@@ -1060,8 +1064,11 @@ impl RealHostBridge {
                 Ok(json!({ "ok": true }))
             }
             "settings" => {
-                self.dispatcher
-                    .dispatch(ShellAction::ShowLauncher(Some("settings".to_owned())));
+                let page = extract_str(&params, &["page"])
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned);
+                self.dispatcher.dispatch(ShellAction::OpenSettings(page));
                 Ok(json!({ "ok": true }))
             }
             "is_visible" => {
@@ -1822,8 +1829,14 @@ impl RealHostBridge {
 impl HostBridge for RealHostBridge {
     fn config_get(&self, ext_id: &str) -> HostResult<Value> {
         let mut merged = serde_json::Map::new();
-        if let Ok(Value::Object(shell_cfg)) = serde_json::to_value(&self.hub.snapshot().config) {
+        let cfg = self.hub.snapshot().config;
+        if let Ok(Value::Object(shell_cfg)) = serde_json::to_value(&cfg) {
             merged.insert("shell".to_owned(), Value::Object(shell_cfg));
+        }
+        if let Value::Object(persisted) = cfg.extensions.extension_settings_json(ext_id) {
+            for (k, v) in persisted {
+                merged.insert(k, v);
+            }
         }
         if let Some(ext_map) = self
             .ext_configs
@@ -1940,6 +1953,14 @@ impl HostBridge for RealHostBridge {
                 Ok(json!({ "ok": true }))
             }
             UiCommand::Custom { name, payload } => match name.as_str() {
+                "open_settings" => {
+                    let page = extract_str(&payload, &["page"])
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned);
+                    self.dispatcher.dispatch(ShellAction::OpenSettings(page));
+                    Ok(json!({ "ok": true }))
+                }
                 "request_redraw" => {
                     self.dispatcher.dispatch(ShellAction::RequestRedraw);
                     Ok(json!({ "ok": true }))
@@ -2601,13 +2622,122 @@ impl Drop for ExtensionEventGuard {
     }
 }
 
-/// Subscribes to [`ServiceHub`] slice updates and forwards changed domains asynchronously in FIFO
+/// Applies persisted `shell.toml` `[extensions]` enable/disable state and per-extension setting
+/// overrides to `mgr` (used on startup and full shell reload).
+///
+/// Returns `true` if any extension state or config changed.
+pub fn sync_extensions_config(mgr: &mut ExtensionManager, ext_cfg: &ExtensionsConfig) -> bool {
+    let mut changed = false;
+    let summaries = mgr.list_extensions();
+    for ext in &summaries {
+        let should_be_enabled = !ext_cfg.is_disabled(&ext.id);
+        let is_disabled = matches!(ext.status, ExtensionStatus::Disabled);
+        if should_be_enabled && is_disabled {
+            if let Err(err) = mgr.set_enabled(&ext.id, true) {
+                tracing::warn!(
+                    ext_id = %ext.id,
+                    error = %err,
+                    "failed to re-enable extension from shell.toml"
+                );
+            } else {
+                changed = true;
+            }
+        } else if !should_be_enabled && !is_disabled {
+            if let Err(err) = mgr.set_enabled(&ext.id, false) {
+                tracing::warn!(
+                    ext_id = %ext.id,
+                    error = %err,
+                    "failed to disable extension from shell.toml"
+                );
+            } else {
+                changed = true;
+            }
+        }
+    }
+
+    for ext in mgr.list_extensions() {
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            continue;
+        }
+        let settings_json = ext_cfg.extension_settings_json(&ext.id);
+        if settings_json.as_object().is_some_and(|map| !map.is_empty()) {
+            if let Err(err) = mgr.on_config_changed(&ext.id, settings_json) {
+                tracing::warn!(
+                    ext_id = %ext.id,
+                    error = %err,
+                    "failed to apply persisted extension settings"
+                );
+            } else {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn sync_extensions_config_diff(
+    mgr: &mut ExtensionManager,
+    prev: &ExtensionsConfig,
+    next: &ExtensionsConfig,
+) -> bool {
+    if prev == next {
+        return false;
+    }
+    let mut changed = false;
+    let summaries = mgr.list_extensions();
+    for ext in &summaries {
+        let should_be_enabled = !next.is_disabled(&ext.id);
+        let is_disabled = matches!(ext.status, ExtensionStatus::Disabled);
+        if should_be_enabled && is_disabled {
+            if let Err(err) = mgr.set_enabled(&ext.id, true) {
+                tracing::warn!(
+                    ext_id = %ext.id,
+                    error = %err,
+                    "failed to enable extension on shell.toml reload"
+                );
+            } else {
+                changed = true;
+            }
+        } else if !should_be_enabled && !is_disabled {
+            if let Err(err) = mgr.set_enabled(&ext.id, false) {
+                tracing::warn!(
+                    ext_id = %ext.id,
+                    error = %err,
+                    "failed to disable extension on shell.toml reload"
+                );
+            } else {
+                changed = true;
+            }
+        }
+    }
+
+    for ext in mgr.list_extensions() {
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            continue;
+        }
+        let prev_val = prev.extension_settings_json(&ext.id);
+        let next_val = next.extension_settings_json(&ext.id);
+        if prev_val != next_val {
+            if let Err(err) = mgr.on_config_changed(&ext.id, next_val) {
+                tracing::warn!(
+                    ext_id = %ext.id,
+                    error = %err,
+                    "failed to notify extension of shell.toml setting update"
+                );
+            } else {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Subscribes to [`ServiceHub`] reactive slices and forwards change events in deterministic
 /// order to `extensions` via [`ExtensionManager::deliver_event`], requesting a shell redraw
 /// whenever any extension handles an event.
 ///
-/// Forwarding through an unbounded channel to a dedicated worker thread ensures a Luau extension
-/// action that mutates a `ServiceHub` slice (e.g. notifications or clipboard) while holding
-/// `Mutex<ExtensionManager>` can never self-deadlock inside the `ServiceHub` subscriber callback.
+/// Also reconciles `shell.toml` `[extensions]` enable/disable flags and per-extension setting
+/// overrides whenever [`ServiceSlice::Config`] changes.
 #[must_use]
 pub fn wire_service_events_to_extensions(
     hub: &ServiceHub,
@@ -2620,6 +2750,7 @@ pub fn wire_service_events_to_extensions(
     let initial_snap = hub.snapshot();
     let initial_slices = initial_snap.slices;
     let initial_wallpaper = initial_snap.theme.tokens.wallpaper;
+    let initial_ext_cfg = initial_snap.config.extensions;
     let weak_ext = Arc::downgrade(&extensions);
     let (tx, rx) = mpsc::channel::<Option<ShellSnapshot>>();
     let sub_tx = tx.clone();
@@ -2629,6 +2760,7 @@ pub fn wire_service_events_to_extensions(
         .spawn(move || {
             let mut prev_slices = initial_slices;
             let mut prev_wallpaper = initial_wallpaper;
+            let mut prev_ext_cfg = initial_ext_cfg;
             while let Ok(Some(snap)) = rx.recv() {
                 if !active_worker.load(Ordering::Relaxed) {
                     break;
@@ -2647,6 +2779,16 @@ pub fn wire_service_events_to_extensions(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for slice in changed {
+                    if slice == ServiceSlice::Config && snap.config.extensions != prev_ext_cfg {
+                        if sync_extensions_config_diff(
+                            &mut mgr,
+                            &prev_ext_cfg,
+                            &snap.config.extensions,
+                        ) {
+                            any_delivered = true;
+                        }
+                        prev_ext_cfg = snap.config.extensions.clone();
+                    }
                     let domain = slice_to_domain(slice);
                     let topic = service_event_topic(slice);
                     if let Ok(payload) = snapshot_domain_to_json(&snap, domain) {
@@ -3935,5 +4077,148 @@ return ext
             )
             .expect("schedule after prune");
         assert!(bridge.timer_cancel("timer.ext", &next_id).expect("cancel"));
+    }
+
+    #[test]
+    fn open_settings_ui_and_launcher_calls_dispatch_open_settings_action() {
+        let (tx, rx) = mpsc::channel();
+        let hub = ServiceHub::offline();
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = RealHostBridge::new(hub, ShellDispatcher::from_mpsc(tx), popups)
+            .with_offline_io_sandbox(true);
+
+        let res1 = bridge
+            .ui_command(
+                "kylver.notifications",
+                UiCommand::Custom {
+                    name: "open_settings".to_owned(),
+                    payload: json!({ "page": "notifications" }),
+                },
+            )
+            .expect("ui open_settings");
+        assert_eq!(res1["ok"], true);
+
+        let res2 = bridge
+            .service_call(
+                "kylver.launcher",
+                ServiceDomain::Launcher,
+                "settings",
+                json!({ "page": "appearance" }),
+            )
+            .expect("launcher settings");
+        assert_eq!(res2["ok"], true);
+
+        let res3 = bridge
+            .service_call(
+                "kylver.launcher",
+                ServiceDomain::Launcher,
+                "settings",
+                json!({}),
+            )
+            .expect("launcher settings bare");
+        assert_eq!(res3["ok"], true);
+
+        assert_eq!(
+            rx.try_recv().expect("action 1"),
+            ShellAction::OpenSettings(Some("notifications".to_owned()))
+        );
+        assert_eq!(
+            rx.try_recv().expect("action 2"),
+            ShellAction::OpenSettings(Some("appearance".to_owned()))
+        );
+        assert_eq!(
+            rx.try_recv().expect("action 3"),
+            ShellAction::OpenSettings(None)
+        );
+    }
+
+    #[test]
+    fn sync_extensions_config_applies_disabled_list_and_setting_overrides_on_startup_and_reload() {
+        use kylver_luau::NoopHostBridge;
+        use kylver_services::ServicePaths;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_root = tmp.path().join("extensions");
+        let ext_dir = ext_root.join("sample");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.sample"
+name = "Sample"
+version = "0.1.0"
+kinds = ["bar"]
+[defaults]
+label = "default"
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    return { label = "default" }
+end
+function M.on_config_changed(state, cfg)
+    state.label = cfg.label or state.label
+end
+function M.render_bar(state, _ctx)
+    return ui.text(state.label)
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(Arc::new(NoopHostBridge), Some(ext_root), None);
+        assert!(mgr.discover_and_load().is_empty());
+
+        // 1. Startup sync disables extensions listed in `[extensions] disabled`.
+        let mut ext_cfg = ExtensionsConfig::default();
+        ext_cfg.set_disabled("test.sample", true);
+        assert!(sync_extensions_config(&mut mgr, &ext_cfg));
+        assert!(matches!(
+            mgr.extension_status("test.sample"),
+            Some(ExtensionStatus::Disabled)
+        ));
+
+        // 2. Live ServiceHub config update re-enables and pushes setting overrides via
+        //    `wire_service_events_to_extensions`.
+        let hub = ServiceHub::with_paths(ServicePaths::in_dir(tmp.path()));
+        let ext_mgr = Arc::new(Mutex::new(mgr));
+        let _guard =
+            wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
+        hub.update_config(|cfg| {
+            cfg.extensions.set_disabled("test.sample", false);
+            let _ =
+                cfg.extensions
+                    .set_extension_setting("test.sample", "label", json!("persisted"));
+        })
+        .expect("update config");
+
+        let mut active_with_override = false;
+        for _ in 0..40 {
+            let mut locked = ext_mgr.lock().expect("lock");
+            if matches!(
+                locked.extension_status("test.sample"),
+                Some(ExtensionStatus::Active)
+            ) && let Some(node) =
+                locked.render_bar("test.sample", &kylver_luau::MonitorCtx::default())
+            {
+                let rendered = serde_json::to_string(&node).unwrap_or_default();
+                if rendered.contains("persisted") {
+                    active_with_override = true;
+                    break;
+                }
+            }
+            drop(locked);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            active_with_override,
+            "config reload must re-enable extension and deliver persisted settings"
+        );
     }
 }

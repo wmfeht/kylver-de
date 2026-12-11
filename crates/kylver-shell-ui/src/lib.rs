@@ -12,14 +12,29 @@ pub mod luau_renderer;
 pub mod notifications_overlay;
 pub mod start_menu;
 
+/// Builds a [`kylver_kit::look::KylverLook`] from a reactive [`kylver_services::ShellSnapshot`],
+/// applying both active semantic theme tokens and `[scrollbars]` hover expansion settings.
+pub(crate) fn look_from_snapshot(
+    snapshot: &kylver_services::ShellSnapshot,
+) -> kylver_kit::look::KylverLook {
+    let hover_width = snapshot
+        .config
+        .scrollbars
+        .expand_on_hover
+        .then_some(snapshot.config.scrollbars.hover_width as f32);
+    kylver_kit::look::KylverLook::from_tokens(&snapshot.theme.tokens)
+        .with_scrollbar_hover_width(hover_width)
+}
+
 pub use bar::{
     BAR_HEIGHT, BarBackgroundMode, BarChromePalette, BarGlyph, BarIconButtonSpec, BarMetrics,
     BarSlotKind, DEFAULT_MIN_WORKSPACES, FiveZoneBarOptions, FiveZoneGeometry, FiveZoneSizes,
     FiveZoneSlots, RightIndicatorsHook, STATUS_BAR_ID, STATUS_BAR_SLICES, StatusBar,
-    StatusBarActionSink, StatusBarState, WorkspacePillItem, ZoneSpan, bar_icon_button,
-    bar_icon_button_el, bar_panel_id, compose_five_zone_bar, compute_five_zone_geometry,
-    compute_five_zone_geometry_with_notch, status_bar_driver, status_bar_driver_with_indicators,
-    status_bar_factory, status_bar_factory_with_indicators, status_bar_view,
+    StatusBarActionSink, StatusBarState, WorkspacePillItem, ZoneIndicatorsHook, ZoneSpan,
+    bar_icon_button, bar_icon_button_el, bar_panel_id, compose_five_zone_bar,
+    compute_five_zone_geometry, compute_five_zone_geometry_with_notch, status_bar_driver,
+    status_bar_driver_with_indicators, status_bar_driver_with_zone_indicators, status_bar_factory,
+    status_bar_factory_with_indicators, status_bar_factory_with_zone_indicators, status_bar_view,
 };
 pub use capture_hud::{CAPTURE_HUD_SLICES, CaptureHudSurface};
 pub use capture_overlay::{

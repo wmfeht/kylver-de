@@ -768,6 +768,9 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             format!("Dispatched {target}.{action}")
         }
         ControlRequest::ShellReload => "Shell reloaded".to_owned(),
+        ControlRequest::Settings { page: Some(page) } => format!("Opened settings ({page})"),
+        ControlRequest::Settings { page: None } => "Opened settings".to_owned(),
+        ControlRequest::WorkflowReload => "Workflows reloaded".to_owned(),
         ControlRequest::Capture { action } => match action {
             CaptureAction::Overlay { .. } => "Capture overlay opened".to_owned(),
             CaptureAction::Screenshot { .. } => "Screenshot queued".to_owned(),
@@ -1444,6 +1447,27 @@ mod tests {
             )
             .expect("layout command"),
             "Dispatched layout command center_column"
+        );
+        assert_eq!(
+            format_response(&ControlRequest::Settings { page: None }, &empty_ok, false)
+                .expect("settings bare"),
+            "Opened settings"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Settings {
+                    page: Some("notifications".to_owned()),
+                },
+                &empty_ok,
+                false
+            )
+            .expect("settings notifications"),
+            "Opened settings (notifications)"
+        );
+        assert_eq!(
+            format_response(&ControlRequest::WorkflowReload, &empty_ok, false)
+                .expect("workflow reload"),
+            "Workflows reloaded"
         );
     }
 }

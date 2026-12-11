@@ -682,6 +682,9 @@ pub enum ShellAction {
     /// Open a standalone Luau modal extension by ID or command alias (e.g.
     /// `"kylver.wallpaper-picker"`).
     OpenModal(String),
+    /// Open or focus the standalone Kylver Desktop Settings window, optionally navigating to a
+    /// specific page slug (e.g. `"appearance"`, `"notifications"`).
+    OpenSettings(Option<String>),
     /// Dismiss the currently active anchored popup/panel and clear its bar owner highlight.
     DismissPopout,
     /// Display a shell tooltip for `owner`.

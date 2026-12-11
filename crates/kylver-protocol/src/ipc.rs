@@ -629,6 +629,14 @@ pub enum ControlRequest {
     },
     /// Ask `kylver-shell` to reload its configuration and extensions.
     ShellReload,
+    /// Open or focus the Kylver Desktop Settings window, optionally navigating to `page`.
+    Settings {
+        /// Optional settings page slug (e.g. `"appearance"`, `"bar"`, `"notifications"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<String>,
+    },
+    /// Reload `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
+    WorkflowReload,
     /// Execute a screen/video capture command or open the capture overlay.
     Capture {
         /// Capture operation to execute.
@@ -1206,6 +1214,11 @@ mod tests {
                 args: vec!["apps".to_owned()],
             },
             ControlRequest::ShellReload,
+            ControlRequest::Settings { page: None },
+            ControlRequest::Settings {
+                page: Some("notifications".to_owned()),
+            },
+            ControlRequest::WorkflowReload,
             ControlRequest::Quit,
         ];
 
@@ -1390,6 +1403,35 @@ mod tests {
         assert!(
             !unfiltered_json.contains("\"filter_query\""),
             "empty filter_query must be omitted from JSON"
+        );
+    }
+
+    #[test]
+    fn settings_and_workflow_reload_serde_wire_format() {
+        let bare = ControlRequest::Settings { page: None };
+        let bare_json = serde_json::to_string(&bare).expect("serialize bare settings");
+        assert_eq!(bare_json, r#"{"cmd":"settings"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&bare_json).expect("decode bare settings"),
+            bare
+        );
+
+        let paged = ControlRequest::Settings {
+            page: Some("keybinds".to_owned()),
+        };
+        let paged_json = serde_json::to_string(&paged).expect("serialize paged settings");
+        assert_eq!(paged_json, r#"{"cmd":"settings","page":"keybinds"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&paged_json).expect("decode paged settings"),
+            paged
+        );
+
+        let reload = ControlRequest::WorkflowReload;
+        let reload_json = serde_json::to_string(&reload).expect("serialize workflow reload");
+        assert_eq!(reload_json, r#"{"cmd":"workflow-reload"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&reload_json).expect("decode workflow reload"),
+            reload
         );
     }
 

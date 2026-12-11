@@ -1495,6 +1495,76 @@ impl ServiceHub {
         self.inner.reload_config()
     }
 
+    /// Mutates the active [`ShellConfig`], persists it atomically to `shell.toml` when a config
+    /// path is configured, updates dependent services, and wakes [`ServiceSlice::Config`]
+    /// subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `shell.toml` fails.
+    pub fn update_config<F>(&self, mutate: F) -> Result<ShellConfig, ServiceError>
+    where
+        F: FnOnce(&mut ShellConfig),
+    {
+        let mut next = self.snapshot().config;
+        mutate(&mut next);
+        let next = next.normalized();
+        if let Some(path) = self.inner.paths.shell_config.as_deref() {
+            next.save_atomic(path)?;
+        }
+        let mut max_recent_changed = false;
+        let mut notifications_changed = false;
+        self.inner.mutate_slice(ServiceSlice::Config, |snap| {
+            if snap.config != next {
+                max_recent_changed = snap.config.launcher.max_recent != next.launcher.max_recent;
+                notifications_changed = snap.config.notifications != next.notifications;
+                snap.config = next.clone();
+                true
+            } else {
+                false
+            }
+        });
+        if notifications_changed {
+            self.inner
+                .notifications
+                .update_config(next.notifications.clone());
+        }
+        if max_recent_changed {
+            self.inner.refresh_launcher();
+        }
+        Ok(next)
+    }
+
+    /// Enables or disables idle inhibition (`stay_awake`), persisting the stay-awake indicator
+    /// flag file when configured and immediately waking [`ServiceSlice::Idle`] subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if updating the stay-awake flag file fails.
+    pub fn set_stay_awake(&self, enabled: bool) -> Result<IdleSnapshot, ServiceError> {
+        let handle = self.inner.runtime_handle.clone();
+        let idle = self.inner.idle.clone();
+        let next = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || handle.block_on(idle.set_inhibited(enabled)))
+                    .join()
+                    .unwrap_or_else(|_| {
+                        Err(ServiceError::Config("idle worker panicked".to_owned()))
+                    })
+            })?
+        } else {
+            handle.block_on(idle.set_inhibited(enabled))?
+        };
+        self.inner.mutate_slice(ServiceSlice::Idle, |snap| {
+            if snap.idle != next {
+                snap.idle = next.clone();
+                true
+            } else {
+                false
+            }
+        });
+        Ok(next)
+    }
+
     /// Refreshes the wall-clock snapshot immediately and wakes [`ServiceSlice::Clock`]
     /// subscribers if the formatted time changed.
     pub fn refresh_clock(&self) {
