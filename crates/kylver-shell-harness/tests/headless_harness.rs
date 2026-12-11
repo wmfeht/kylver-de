@@ -320,3 +320,218 @@ fn overlays_scenes_and_only_ext_filter_work_cleanly() {
         json!(["kylver.audio"])
     );
 }
+
+#[test]
+fn audio_wheel_and_slider_move_volume_in_expected_direction() {
+    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Rich))
+        .expect("initialize headless harness");
+
+    let initial_vol = harness
+        .hub()
+        .snapshot()
+        .pipewire
+        .default_sink()
+        .expect("rich fixture default sink")
+        .volume;
+
+    // Single Wayland wheel UP click (`dy = +15.0`) on the audio bar icon MUST increase volume.
+    assert!(
+        harness.scroll_extension("kylver.audio", 0.0, 15.0),
+        "audio bar anchor must exist"
+    );
+    let after_up = harness
+        .hub()
+        .snapshot()
+        .pipewire
+        .default_sink()
+        .expect("default sink")
+        .volume;
+    assert!(
+        after_up > initial_vol + 0.01,
+        "scrolling wheel UP must increase volume: initial={initial_vol}, after_up={after_up}"
+    );
+
+    // Two wheel DOWN clicks (`dy = -15.0` twice) MUST decrease volume below initial.
+    assert!(harness.scroll_extension("kylver.audio", 0.0, -15.0));
+    assert!(harness.scroll_extension("kylver.audio", 0.0, -15.0));
+    let after_down = harness
+        .hub()
+        .snapshot()
+        .pipewire
+        .default_sink()
+        .expect("default sink")
+        .volume;
+    assert!(
+        after_down < initial_vol - 0.01,
+        "scrolling wheel DOWN must decrease volume: initial={initial_vol}, after_down={after_down}"
+    );
+
+    // Open the audio panel and drag the output volume slider left (~20%) then right (~80%).
+    assert!(harness.click_extension("kylver.audio"));
+    let track_rect = harness
+        .element_rect("luau:kylver.audio:output_volume_slider-track")
+        .expect("output volume slider track must be laid out");
+    let mid_y = track_rect[1] + track_rect[3] * 0.5;
+    let left_x = track_rect[0] + track_rect[2] * 0.20;
+    let right_x = track_rect[0] + track_rect[2] * 0.80;
+
+    // Drag to 20% of 150% max = ~30% (must NOT clamp to 150%!).
+    harness.drag_points(right_x, mid_y, left_x, mid_y);
+    let vol_low = harness
+        .hub()
+        .snapshot()
+        .pipewire
+        .default_sink()
+        .expect("default sink")
+        .volume;
+    assert!(
+        (0.15..=0.45).contains(&vol_low),
+        "dragging slider left must set low volume (never 150%), got {vol_low}"
+    );
+
+    // Drag to 80% of 150% max = ~120%.
+    harness.drag_points(left_x, mid_y, right_x, mid_y);
+    let vol_high = harness
+        .hub()
+        .snapshot()
+        .pipewire
+        .default_sink()
+        .expect("default sink")
+        .volume;
+    assert!(
+        vol_high > vol_low + 0.5,
+        "dragging slider right must increase volume: low={vol_low}, high={vol_high}"
+    );
+    assert!(
+        (1.05..=1.35).contains(&vol_high),
+        "dragging slider to 80% of 0..150% range should land near 1.20, got {vol_high}"
+    );
+}
+
+#[test]
+fn faulty_and_nan_luau_widgets_cannot_crash_the_shell() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+
+    // 1. Healthy sibling bar widget.
+    let good_dir = tmp.path().join("good");
+    std::fs::create_dir_all(&good_dir).expect("mkdir good");
+    std::fs::write(
+        good_dir.join("manifest.toml"),
+        r#"
+id = "test.healthy"
+name = "Healthy"
+version = "0.1.0"
+kinds = ["bar"]
+[defaults]
+section = "right"
+priority = 10
+"#,
+    )
+    .expect("write good manifest");
+    std::fs::write(
+        good_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.render_bar()
+    return ui.text("HEALTHY_WIDGET_OK")
+end
+return M
+"#,
+    )
+    .expect("write good script");
+
+    // 2. Hostile widget returning NaN/Infinity floats and throwing on action.
+    let bad_dir = tmp.path().join("hostile");
+    std::fs::create_dir_all(&bad_dir).expect("mkdir hostile");
+    std::fs::write(
+        bad_dir.join("manifest.toml"),
+        r#"
+id = "test.hostile"
+name = "Hostile"
+version = "0.1.0"
+kinds = ["bar", "panel"]
+[defaults]
+section = "right"
+priority = 20
+"#,
+    )
+    .expect("write hostile manifest");
+    std::fs::write(
+        bad_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.render_bar()
+    local nan = 0 / 0
+    local inf = 1 / 0
+    return ui.row({
+        gap = nan,
+        padding = { top = nan, right = inf, bottom = -inf, left = -5 },
+        margin = { top = nan, right = inf, bottom = nan, left = -inf },
+        opacity = nan,
+        translate_x = nan,
+        translate_y = inf,
+        on_press = "crash_me",
+    }, {
+        ui.text("HOSTILE", { font_size = nan }),
+    })
+end
+function M.on_action()
+    error("intentional widget runtime crash")
+end
+return M
+"#,
+    )
+    .expect("write hostile script");
+
+    // 3. Widget that throws immediately during render_bar.
+    let throw_dir = tmp.path().join("thrower");
+    std::fs::create_dir_all(&throw_dir).expect("mkdir thrower");
+    std::fs::write(
+        throw_dir.join("manifest.toml"),
+        r#"
+id = "test.thrower"
+name = "Thrower"
+version = "0.1.0"
+kinds = ["bar"]
+[defaults]
+section = "right"
+priority = 30
+"#,
+    )
+    .expect("write thrower manifest");
+    std::fs::write(
+        throw_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.render_bar()
+    error("render_bar exploded")
+end
+return M
+"#,
+    )
+    .expect("write thrower script");
+
+    let cfg = HarnessConfig {
+        mode: HarnessMode::Offline(FixtureProfile::Minimal),
+        extensions_dir: Some(tmp.path().to_path_buf()),
+        embedded_fonts: true,
+        install_tree_hook: false,
+        ..HarnessConfig::default()
+    };
+    let mut harness = HeadlessHarness::new(cfg).expect("shell harness must survive faulty widgets");
+
+    // Triggering the crashing action on `test.hostile` must NOT crash the shell.
+    let _ = harness.click_extension("test.hostile");
+    harness.settle();
+
+    // Healthy sibling widget must remain visible and rendered cleanly.
+    let texts: Vec<String> = harness
+        .elements()
+        .into_iter()
+        .filter_map(|el| el.text)
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "HEALTHY_WIDGET_OK"),
+        "healthy sibling widget must stay rendered alongside broken widgets, got: {texts:?}"
+    );
+}

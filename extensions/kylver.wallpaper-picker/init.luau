@@ -325,12 +325,20 @@ function M.on_action(state: WallpaperPickerState, action_id: string, payload: an
 			return
 		end
 		local delta = 0
-		if type(payload.step_x) == "number" and payload.step_x ~= 0 then
+		if type(payload.steps_x) == "number" and payload.steps_x ~= 0 then
+			delta = payload.steps_x
+		elseif type(payload.step_x) == "number" and payload.step_x ~= 0 then
 			delta = payload.step_x
+		elseif type(payload.steps_y) == "number" and payload.steps_y ~= 0 then
+			delta = payload.steps_y
 		elseif type(payload.step_y) == "number" and payload.step_y ~= 0 then
 			delta = payload.step_y
 		elseif type(payload.steps) == "number" and payload.steps ~= 0 then
 			delta = payload.steps
+		elseif type(payload.dx) == "number" and payload.dx ~= 0 then
+			delta = payload.dx
+		elseif type(payload.dy) == "number" and payload.dy ~= 0 then
+			delta = payload.dy
 		end
 		if delta > 0 then
 			step_selection(state, 1)

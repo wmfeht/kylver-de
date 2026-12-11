@@ -210,7 +210,18 @@ impl LuauBarExtensions {
                     .extensions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                mgr.render_bar(&ext_id, &monitor_ctx)
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mgr.render_bar(&ext_id, &monitor_ctx)
+                })) {
+                    Ok(node) => node,
+                    Err(_) => {
+                        tracing::error!(
+                            extension = %ext_id,
+                            "isolated panic inside Luau extension render_bar; skipping widget"
+                        );
+                        None
+                    }
+                }
             };
 
             let Some(view_node) = maybe_node else {

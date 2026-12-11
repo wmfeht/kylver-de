@@ -231,17 +231,23 @@ local function extract_wheel_delta(payload: any): number
 		return payload
 	end
 	if type(payload) == "table" then
-		if type(payload.delta_y) == "number" then
-			return payload.delta_y
+		if type(payload.steps_y) == "number" and payload.steps_y ~= 0 then
+			return payload.steps_y
 		end
-		if type(payload.delta) == "number" then
-			return payload.delta
-		end
-		if type(payload.step_y) == "number" then
+		if type(payload.step_y) == "number" and payload.step_y ~= 0 then
 			return payload.step_y
 		end
-		if type(payload.steps) == "number" then
+		if type(payload.steps) == "number" and payload.steps ~= 0 then
 			return payload.steps
+		end
+		if type(payload.dy) == "number" and payload.dy ~= 0 then
+			return payload.dy
+		end
+		if type(payload.delta_y) == "number" and payload.delta_y ~= 0 then
+			return payload.delta_y
+		end
+		if type(payload.delta) == "number" and payload.delta ~= 0 then
+			return payload.delta
 		end
 	end
 	return 0

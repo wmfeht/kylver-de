@@ -18,8 +18,9 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{
     ActionTone, MenuRowSpec, PanelGlyph, PanelSliderSpec, PanelStyle, SegmentOption,
     clamp_font_scale, menu_row_styled, panel_action_button_styled, panel_hero_styled,
-    panel_section_header_styled, panel_separator, panel_slider_styled, resolve_panel_radius,
-    resolve_pill_radius, scale_text_style, segmented_control_styled, toggle_switch_styled,
+    panel_section_header_styled, panel_separator, panel_slider_styled_with_phase,
+    resolve_panel_radius, resolve_pill_radius, scale_text_style, segmented_control_styled,
+    toggle_switch_styled,
 };
 use kylver_luau::{
     ActionBinding, ActionRef, Align, BarSlotKind as LuauBarSlotKind, ButtonVariant, CanvasOp,
@@ -31,7 +32,7 @@ use kylver_luau::{
 use kylver_shell_core::{BarEdge, ComponentHost, ShellAction, ShellDispatcher};
 use rune::el::{PointerPress, ScrollSpec};
 use rune::{
-    Beat, Color, Cursor, Drag, Easing, Effect, El, Family, Key, KeyEvent, LineCap, LoopSpec,
+    Beat, Color, Cursor, Drag, Easing, Effect, El, Family, Key, KeyEvent, LineCap, LoopSpec, Phase,
     Pixels, Sequence, Shadow, Shape, Spring, SpringPair, SurfaceFit, TextStyle, Transition, Tx,
     Vec2, WheelEvent, canvas, col, el, row, spacer, text,
 };
@@ -53,7 +54,11 @@ const MAX_DECODE_SOURCE_DIMENSION: u32 = 4096;
 /// Upper bound on memory allocated during a single image decode (64 MiB).
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 /// Default pixel threshold per discrete wheel step in [`WheelAccumulator`].
-pub const DEFAULT_WHEEL_STEP_PX: f32 = 16.0;
+///
+/// A single standard Wayland mouse wheel detent delivers `15.0` logical pixels (`v120 = 120`),
+/// so `12.0` ensures every single click emits one immediate step while keeping high-resolution
+/// touchpads responsive without over-stepping.
+pub const DEFAULT_WHEEL_STEP_PX: f32 = 12.0;
 
 /// Host runtime state target capable of receiving [`ShellAction`]s from rendered [`ViewNode`]
 /// callbacks.
@@ -125,9 +130,11 @@ impl LuauActionSink for ExtensionActionSink {
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match mgr.dispatch_action(ext_id, action_id, payload) {
-                Ok(()) => true,
-                Err(err) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mgr.dispatch_action(ext_id, action_id, payload)
+            })) {
+                Ok(Ok(())) => true,
+                Ok(Err(err)) => {
                     tracing::warn!(
                         extension = ext_id,
                         action = action_id,
@@ -136,11 +143,68 @@ impl LuauActionSink for ExtensionActionSink {
                     );
                     false
                 }
+                Err(panic_payload) => {
+                    let msg = panic_payload_message(panic_payload.as_ref());
+                    tracing::error!(
+                        extension = ext_id,
+                        action = action_id,
+                        panic = %msg,
+                        "isolated panic inside Luau extension action handler"
+                    );
+                    false
+                }
             }
         };
         if dispatched {
             self.dispatcher.dispatch(ShellAction::RequestRedraw);
         }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+#[inline]
+const fn finite_or(val: f32, fallback: f32) -> f32 {
+    if val.is_finite() { val } else { fallback }
+}
+
+#[inline]
+fn finite_non_neg(val: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.max(0.0)
+    } else {
+        fallback.max(0.0)
+    }
+}
+
+#[inline]
+fn finite_clamped(val: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else {
+        fallback.clamp(lo, hi)
+    }
+}
+
+#[inline]
+const fn finite_f64_or(val: f64, fallback: f64) -> f64 {
+    if val.is_finite() { val } else { fallback }
+}
+
+#[inline]
+fn finite_f64_clamped(val: f64, fallback: f64, lo: f64, hi: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else {
+        fallback.clamp(lo, hi)
     }
 }
 
@@ -547,9 +611,34 @@ pub fn render_view_node(node: &ViewNode, ctx: &RenderViewCtx<'_>) -> El {
 
 /// Lowers a declarative [`ViewNode`] tree into a [`rune::El`] targeting any [`LuauHostTarget`]
 /// runtime state `S` (such as [`ComponentHost`] or [`StatusBarState`]).
+///
+/// Any unexpected panic while lowering a malformed [`ViewNode`] tree is isolated so an extension
+/// cannot crash the host shell process.
 #[must_use]
 pub fn render_view_node_for<S: LuauHostTarget>(node: &ViewNode, ctx: &RenderViewCtx<'_>) -> El {
-    render_node_inner::<S>(node, ctx, "root")
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        render_node_inner::<S>(node, ctx, "root")
+    })) {
+        Ok(rendered) => rendered,
+        Err(panic_payload) => {
+            let msg = panic_payload_message(panic_payload.as_ref());
+            tracing::error!(
+                extension = %ctx.ext_id,
+                panic = %msg,
+                "isolated panic while lowering Luau ViewNode tree"
+            );
+            el().key(format!("{}:render-panic", ctx.key_prefix))
+                .px(6.0)
+                .py(2.0)
+                .radius(ctx.look.round(4.0))
+                .fill(ctx.look.kit.c.danger.bg)
+                .child(
+                    text("!")
+                        .font(ctx.look.kit.ty.small_medium)
+                        .color(ctx.look.text_danger),
+                )
+        }
+    }
 }
 
 fn render_node_inner<S: LuauHostTarget>(
@@ -584,7 +673,9 @@ fn render_node_inner<S: LuauHostTarget>(
                 let mut child_el = render_node_inner::<S>(child, ctx, &child_path);
                 let style = &node_props(child).style;
                 if style.x.is_some() || style.y.is_some() {
-                    child_el = child_el.absolute(style.x.unwrap_or(0.0), style.y.unwrap_or(0.0));
+                    let x = style.x.map_or(0.0, |v| finite_or(v, 0.0));
+                    let y = style.y.map_or(0.0, |v| finite_or(v, 0.0));
+                    child_el = child_el.absolute(x, y);
                 }
                 container = container.child(child_el);
             }
@@ -612,7 +703,7 @@ fn render_node_inner<S: LuauHostTarget>(
             .min_h(0.0)
             .min_w(0.0);
             if let Some(gap) = props.style.gap {
-                inner = inner.gap(gap.max(0.0));
+                inner = inner.gap(finite_non_neg(gap, 0.0));
             }
             for (idx, child) in children.iter().enumerate() {
                 let child_path = format!("{path}.sc{idx}");
@@ -628,8 +719,8 @@ fn render_node_inner<S: LuauHostTarget>(
             children,
         } => {
             let cols = (*columns).max(1) as usize;
-            let r_gap = row_gap.or(props.style.gap).unwrap_or(6.0).max(0.0);
-            let c_gap = col_gap.or(props.style.gap).unwrap_or(6.0).max(0.0);
+            let r_gap = finite_non_neg(row_gap.or(props.style.gap).unwrap_or(6.0), 6.0);
+            let c_gap = finite_non_neg(col_gap.or(props.style.gap).unwrap_or(6.0), 6.0);
             let mut grid_col = col().gap(r_gap);
             for (row_idx, chunk) in children.chunks(cols).enumerate() {
                 let mut grid_row = row().w_full().gap(c_gap);
@@ -699,10 +790,12 @@ fn render_node_inner<S: LuauHostTarget>(
             font_family,
             color,
         } => {
-            let icon_size = size
-                .or(props.style.font_size)
-                .unwrap_or(16.0)
-                .clamp(6.0, 256.0);
+            let icon_size = finite_clamped(
+                size.or(props.style.font_size).unwrap_or(16.0),
+                16.0,
+                6.0,
+                256.0,
+            );
             let tint = color
                 .as_deref()
                 .or(props.style.color.as_deref())
@@ -728,7 +821,8 @@ fn render_node_inner<S: LuauHostTarget>(
                 let speed = speed_px_per_sec
                     .filter(|v| v.is_finite() && *v > 1.0)
                     .unwrap_or(32.0);
-                let dist = (content.chars().count() as f32 * 7.0) + gap.unwrap_or(24.0);
+                let safe_gap = finite_non_neg(gap.unwrap_or(24.0), 24.0);
+                let dist = (content.chars().count() as f32 * 7.0) + safe_gap;
                 let loop_spec = build_marquee_loop_spec(dist, speed);
                 container = container.child(text_el.looping(loop_spec));
             } else {
@@ -779,7 +873,7 @@ fn render_node_inner<S: LuauHostTarget>(
             let mut dot = el().size(d, d).radius(d * 0.5).fill(fill_color);
             if let Some(bc) = border_color.as_deref() {
                 dot = dot.border(
-                    border_width.unwrap_or(1.0).max(0.5),
+                    finite_clamped(border_width.unwrap_or(1.0), 1.0, 0.5, 64.0),
                     resolve_color(bc, look),
                 );
             }
@@ -1155,8 +1249,13 @@ fn render_image_node<S: LuauHostTarget>(
     path: &str,
 ) -> El {
     let look = ctx.look;
-    let w = width.or(props.style.width).unwrap_or(32.0).max(1.0);
-    let h = height.or(props.style.height).unwrap_or(w).max(1.0);
+    let w = finite_clamped(
+        width.or(props.style.width).unwrap_or(32.0),
+        32.0,
+        1.0,
+        4096.0,
+    );
+    let h = finite_clamped(height.or(props.style.height).unwrap_or(w), w, 1.0, 4096.0);
     let surface_fit = match fit {
         ImageFit::Cover | ImageFit::Fill => SurfaceFit::Fill,
         ImageFit::Contain | ImageFit::None => SurfaceFit::Fit,
@@ -1469,18 +1568,18 @@ fn render_slider_node<S: LuauHostTarget>(
         lo + 1.0
     };
     let span = hi - lo;
-    let clamped_val = value.clamp(lo, hi);
-    let norm = ((clamped_val - lo) / span).clamp(0.0, 1.0) as f32;
+    let clamped_val = finite_f64_clamped(value, lo, lo, hi);
+    let norm = finite_clamped(((clamped_val - lo) / span) as f32, 0.0, 0.0, 1.0);
     let show_header = label.is_some_and(|l| !l.is_empty()) || unit.is_some_and(|u| !u.is_empty());
     let val_label = format_slider_value(clamped_val, unit);
-    let track_width = props.style.width.unwrap_or(220.0).max(80.0);
+    let track_width = finite_clamped(props.style.width.unwrap_or(220.0), 220.0, 80.0, 2000.0);
 
     let change_ref = on_change.cloned();
     let commit_ref = on_commit.cloned();
     let sink = Arc::clone(&ctx.action_sink);
     let ext_id = ctx.ext_id.clone();
 
-    let mut slider_el = panel_slider_styled::<S>(
+    let mut slider_el = panel_slider_styled_with_phase::<S>(
         PanelSliderSpec {
             key: &key,
             label: label.unwrap_or(""),
@@ -1491,17 +1590,29 @@ fn render_slider_node<S: LuauHostTarget>(
         },
         look,
         ctx.panel_style,
-        move |_s: &mut S, frac: f32, _tx: &mut Tx| {
+        move |_s: &mut S, frac: f32, phase: Phase, _tx: &mut Tx| {
             if disabled {
                 return;
             }
-            let raw = lo + (frac as f64) * span;
+            let safe_frac = finite_clamped(frac, 0.0, 0.0, 1.0);
+            let raw = lo + f64::from(safe_frac) * span;
             let snapped = snap_slider_value(raw, lo, hi, step);
-            let event_val = json!({ "value": snapped, "fraction": frac });
+            let event_val = json!({
+                "value": snapped,
+                "fraction": safe_frac,
+                "phase": match phase {
+                    Phase::Down => "down",
+                    Phase::Move => "move",
+                    Phase::Up => "up",
+                },
+            });
             if let Some(action) = &change_ref {
                 let payload = merge_event_payload(action.payload.as_ref(), event_val.clone());
                 sink.dispatch_action(&ext_id, &action.handler, payload);
-            } else if let Some(action) = &commit_ref {
+            }
+            if phase == Phase::Up
+                && let Some(action) = &commit_ref
+            {
                 let payload = merge_event_payload(action.payload.as_ref(), event_val);
                 sink.dispatch_action(&ext_id, &action.handler, payload);
             }
@@ -1694,7 +1805,7 @@ fn render_text_field_node<S: LuauHostTarget>(
     let display = if value.is_empty() {
         placeholder.unwrap_or("").to_owned()
     } else if secret {
-        "•".repeat(value.chars().count())
+        "•".repeat(value.chars().count().min(256))
     } else {
         value.to_owned()
     };
@@ -1792,12 +1903,16 @@ fn render_number_field_node<S: LuauHostTarget>(
     let look = ctx.look;
     let key = make_key(ctx, props.events.key.as_deref(), path);
     let delta = step.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+    let safe_min = min.filter(|v| v.is_finite());
+    let safe_max = max.filter(|v| v.is_finite());
+    let safe_value = finite_f64_or(value, safe_min.unwrap_or(0.0));
     let clamp_bound = |v: f64| -> f64 {
-        let v = min.map_or(v, |lo| v.max(lo));
-        max.map_or(v, |hi| v.min(hi))
+        let v = safe_min.map_or(v, |lo| v.max(lo));
+        safe_max.map_or(v, |hi| v.min(hi))
     };
-    let dec_val = clamp_bound(value - delta);
-    let inc_val = clamp_bound(value + delta);
+    let clamped_value = clamp_bound(safe_value);
+    let dec_val = clamp_bound(clamped_value - delta);
+    let inc_val = clamp_bound(clamped_value + delta);
     let action_ref = on_change.or(on_commit).cloned();
     let sink_dec = Arc::clone(&ctx.action_sink);
     let sink_inc = Arc::clone(&ctx.action_sink);
@@ -1806,7 +1921,7 @@ fn render_number_field_node<S: LuauHostTarget>(
     let action_dec = action_ref.clone();
     let action_inc = action_ref;
 
-    let display = format_slider_value(value, unit);
+    let display = format_slider_value(clamped_value, unit);
     let mut dec_btn = el()
         .key(format!("{key}-dec"))
         .size(26.0, 26.0)
@@ -1900,10 +2015,7 @@ fn render_progress_node<S: LuauHostTarget>(
     } else {
         0.0
     };
-    let h = height
-        .or(props.style.height)
-        .unwrap_or(6.0)
-        .clamp(2.0, 32.0);
+    let h = finite_clamped(height.or(props.style.height).unwrap_or(6.0), 6.0, 2.0, 32.0);
     let radius = resolve_pill_radius(h * 0.5, ctx.panel_style.corner_radius);
     let fill = color
         .map(|tok| resolve_color(tok, look))
@@ -2166,10 +2278,16 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Kylv
                 stroke_width,
                 radius,
             } => {
-                if !rw.is_finite() || !rh.is_finite() || *rw <= 0.0 || *rh <= 0.0 {
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || !rw.is_finite()
+                    || !rh.is_finite()
+                    || *rw <= 0.0
+                    || *rh <= 0.0
+                {
                     continue;
                 }
-                let r = radius.unwrap_or(0.0).max(0.0);
+                let r = finite_non_neg(radius.unwrap_or(0.0), 0.0);
                 if let Some(fill_tok) = fill {
                     let c = resolve_color(fill_tok, look);
                     shape = if r > 0.0 {
@@ -2180,7 +2298,7 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Kylv
                 }
                 if let Some(stroke_tok) = stroke {
                     let c = resolve_color(stroke_tok, look);
-                    let sw = stroke_width.unwrap_or(1.0).max(0.5);
+                    let sw = finite_clamped(stroke_width.unwrap_or(1.0), 1.0, 0.5, 64.0);
                     let pts = vec![
                         [*x, *y],
                         [*x + *rw, *y],
@@ -2206,7 +2324,7 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Kylv
                     shape = shape.fill(pts.clone(), resolve_color(fill_tok, look));
                 }
                 if let Some(stroke_tok) = stroke {
-                    let sw = stroke_width.unwrap_or(1.0).max(0.5);
+                    let sw = finite_clamped(stroke_width.unwrap_or(1.0), 1.0, 0.5, 64.0);
                     shape = shape.stroke_with(
                         pts,
                         true,
@@ -2237,7 +2355,7 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Kylv
                     shape = shape.fill(wedge, resolve_color(fill_tok, look));
                 }
                 if let Some(stroke_tok) = stroke {
-                    let sw = stroke_width.unwrap_or(1.0).max(0.5);
+                    let sw = finite_clamped(stroke_width.unwrap_or(1.0), 1.0, 0.5, 64.0);
                     shape = shape.stroke_with(
                         pts,
                         false,
@@ -2255,7 +2373,10 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Kylv
                 stroke,
                 stroke_width,
             } => {
-                let sw = stroke_width.unwrap_or(1.5).max(0.5);
+                if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+                    continue;
+                }
+                let sw = finite_clamped(stroke_width.unwrap_or(1.5), 1.5, 0.5, 64.0);
                 shape = shape.line(
                     [*x1, *y1],
                     [*x2, *y2],
@@ -2272,7 +2393,7 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Kylv
             } => {
                 let pts = canvas_points_to_arr(points);
                 if pts.len() >= 2 {
-                    let sw = stroke_width.unwrap_or(1.5).max(0.5);
+                    let sw = finite_clamped(stroke_width.unwrap_or(1.5), 1.5, 0.5, 64.0);
                     shape = shape.stroke_with(
                         pts,
                         *closed,
@@ -2294,7 +2415,7 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Kylv
                         shape = shape.fill(pts.clone(), resolve_color(fill_tok, look));
                     }
                     if let Some(stroke_tok) = stroke {
-                        let sw = stroke_width.unwrap_or(1.5).max(0.5);
+                        let sw = finite_clamped(stroke_width.unwrap_or(1.5), 1.5, 0.5, 64.0);
                         shape = shape.stroke_with(
                             pts,
                             true,
@@ -2349,8 +2470,8 @@ fn render_canvas_node<S: LuauHostTarget>(
     path: &str,
 ) -> El {
     let look = ctx.look;
-    let w = width.max(1.0);
-    let h = height.max(1.0);
+    let w = finite_clamped(width, 1.0, 1.0, 4096.0);
+    let h = finite_clamped(height, 1.0, 1.0, 4096.0);
     let mut root = el().size(w, h).clip_rounded(0.0);
 
     for layer in partition_canvas_layers(ops) {
@@ -2368,10 +2489,13 @@ fn render_canvas_node<S: LuauHostTarget>(
                 font_family,
                 align: _,
             }) => {
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
                 let fg = color
                     .as_deref()
                     .map_or(look.text_base, |tok| resolve_color(tok, look));
-                let size = font_size.unwrap_or(12.0).clamp(6.0, 128.0);
+                let size = finite_clamped(font_size.unwrap_or(12.0), 12.0, 6.0, 128.0);
                 let mut style = TextStyle::new(size, 400.0);
                 if let Some(fam) = font_family.as_deref() {
                     style = style.family(Family::Named(resolve_font_family(Some(fam), look)));
@@ -2390,14 +2514,19 @@ fn render_canvas_node<S: LuauHostTarget>(
                 draw_height,
                 rgba,
             }) => {
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
                 let expected = (*pw as usize)
                     .saturating_mul(*ph as usize)
                     .saturating_mul(4);
                 if *pw > 0 && *ph > 0 && rgba.len() == expected {
                     let pixels = Pixels::new();
                     pixels.set(*pw, *ph, rgba.clone());
-                    let dw = draw_width.unwrap_or(*pw as f32).max(1.0);
-                    let dh = draw_height.unwrap_or(*ph as f32).max(1.0);
+                    let dw =
+                        finite_clamped(draw_width.unwrap_or(*pw as f32), *pw as f32, 1.0, 4096.0);
+                    let dh =
+                        finite_clamped(draw_height.unwrap_or(*ph as f32), *ph as f32, 1.0, 4096.0);
                     root = root.child(
                         el().absolute(*x, *y)
                             .size(dw, dh)
@@ -2457,10 +2586,10 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
     }) = style.padding
     {
         node_el = node_el
-            .pt(top.max(0.0))
-            .pr(right.max(0.0))
-            .pb(bottom.max(0.0))
-            .pl(left.max(0.0));
+            .pt(finite_non_neg(top, 0.0))
+            .pr(finite_non_neg(right, 0.0))
+            .pb(finite_non_neg(bottom, 0.0))
+            .pl(finite_non_neg(left, 0.0));
     }
     if let Some(EdgeInsets {
         top,
@@ -2469,7 +2598,11 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
         left,
     }) = style.margin
     {
-        node_el = node_el.mt(top).mr(right).mb(bottom).ml(left);
+        node_el = node_el
+            .mt(finite_or(top, 0.0))
+            .mr(finite_or(right, 0.0))
+            .mb(finite_or(bottom, 0.0))
+            .ml(finite_or(left, 0.0));
     }
     if let Some(gap) = style.gap.filter(|v| v.is_finite() && *v >= 0.0) {
         node_el = node_el.gap(gap);
@@ -2510,7 +2643,7 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
         node_el = apply_gradient(node_el, grad, look);
     }
     if let Some(bc) = style.border_color.as_deref() {
-        let bw = style.border_width.unwrap_or(1.0).max(0.5);
+        let bw = finite_clamped(style.border_width.unwrap_or(1.0), 1.0, 0.5, 64.0);
         node_el = node_el.border(bw, resolve_color(bc, look));
     }
     if let Some(hbg) = style.hover_bg.as_deref() {
@@ -2525,8 +2658,8 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
     }
     if style.translate_x.is_some() || style.translate_y.is_some() {
         node_el = node_el.offset(
-            style.translate_x.unwrap_or(0.0),
-            style.translate_y.unwrap_or(0.0),
+            finite_or(style.translate_x.unwrap_or(0.0), 0.0),
+            finite_or(style.translate_y.unwrap_or(0.0), 0.0),
         );
     }
     if let Some(sc) = style.scale.filter(|v| v.is_finite() && *v > 0.0) {
@@ -2536,7 +2669,7 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
         node_el = node_el.rotate(deg.to_radians());
     }
     if let Some([ox, oy]) = style.origin {
-        node_el = node_el.origin(ox, oy);
+        node_el = node_el.origin(finite_or(ox, 0.5), finite_or(oy, 0.5));
     }
     if let Some(ps) = style.press_scale.filter(|v| v.is_finite() && *v > 0.0) {
         node_el = node_el.press_scale(ps);
@@ -2547,10 +2680,10 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
     if let Some(shadows) = style.shadow.as_ref() {
         for s in shadows {
             node_el = node_el.box_shadow(Shadow {
-                x: s.x,
-                y: s.y,
-                blur: s.blur.max(0.0),
-                spread: s.spread,
+                x: finite_or(s.x, 0.0),
+                y: finite_or(s.y, 0.0),
+                blur: finite_non_neg(s.blur, 0.0),
+                spread: finite_or(s.spread, 0.0),
                 color: resolve_color(&s.color, look),
                 inset: s.inset,
             });
@@ -2569,16 +2702,16 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
             node_el = apply_transition(node_el, tr);
         }
         if let Some(lo) = style.loop_opacity {
-            let period = lo.period.clamp(0.1, 3600.0);
+            let period = finite_clamped(lo.period, 1.0, 0.1, 3600.0);
             node_el = node_el.looping(LoopSpec::opacity(
                 f64::from(period),
                 0.0,
-                lo.low.clamp(0.0, 1.0),
-                lo.high.clamp(0.0, 1.0),
+                finite_clamped(lo.low, 0.4, 0.0, 1.0),
+                finite_clamped(lo.high, 1.0, 0.0, 1.0),
             ));
         }
         if let Some(lr) = style.loop_rotate {
-            let period = lr.period.clamp(0.1, 3600.0);
+            let period = finite_clamped(lr.period, 1.0, 0.1, 3600.0);
             node_el = node_el.looping(LoopSpec::rotation(f64::from(period)));
         }
         if let Some(seq) = style.effect_sequence {
@@ -2592,26 +2725,34 @@ fn apply_gradient(node_el: El, spec: &LinearGradientSpec, look: &KylverLook) -> 
     let stops: Vec<(f32, Color)> = spec
         .stops
         .iter()
-        .map(|s| (s.pos.clamp(0.0, 1.0), resolve_color(&s.color, look)))
+        .map(|s| {
+            (
+                finite_clamped(s.pos, 0.0, 0.0, 1.0),
+                resolve_color(&s.color, look),
+            )
+        })
         .collect();
     if stops.len() < 2 {
         return node_el;
     }
-    node_el.linear_gradient(spec.angle_deg.to_radians(), &stops)
+    node_el.linear_gradient(finite_or(spec.angle_deg, 0.0).to_radians(), &stops)
 }
 
 fn apply_transition(node_el: El, spec: &TransitionSpec) -> El {
     let mut eff = Effect::IDENTITY;
-    if let Some(op) = spec.opacity {
+    if let Some(op) = spec.opacity.filter(|v| v.is_finite()) {
         eff.opacity = op.clamp(0.0, 1.0);
     }
-    if let Some(sc) = spec.scale {
-        eff.scale = sc.max(0.01);
+    if let Some(sc) = spec.scale.filter(|v| v.is_finite()) {
+        eff.scale = sc.clamp(0.01, 10.0);
     }
     if spec.offset_x.is_some() || spec.offset_y.is_some() {
-        eff.offset = Vec2::new(spec.offset_x.unwrap_or(0.0), spec.offset_y.unwrap_or(0.0));
+        eff.offset = Vec2::new(
+            finite_or(spec.offset_x.unwrap_or(0.0), 0.0),
+            finite_or(spec.offset_y.unwrap_or(0.0), 0.0),
+        );
     }
-    if let Some(blur) = spec.blur {
+    if let Some(blur) = spec.blur.filter(|v| v.is_finite()) {
         eff.blur = blur.max(0.0);
     }
     let enter = spec
@@ -2731,14 +2872,35 @@ fn apply_events<S: LuauHostTarget>(
         let ext_id = ctx.ext_id.clone();
         let acc = Arc::new(Mutex::new(WheelAccumulator::default()));
         node_el = node_el.on_wheel(move |_s: &mut S, ev: WheelEvent, _tx: &mut Tx| -> bool {
+            let dx = finite_or(ev.dx, 0.0);
+            let dy = finite_or(ev.dy, 0.0);
             let (sx, sy) = acc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .accumulate(ev.dx, ev.dy);
+                .accumulate(dx, dy);
             if sx != 0 || sy != 0 {
+                let direction = if sy > 0 {
+                    "up"
+                } else if sy < 0 {
+                    "down"
+                } else if sx > 0 {
+                    "right"
+                } else {
+                    "left"
+                };
                 let payload = merge_event_payload(
                     action.payload.as_ref(),
-                    json!({ "dx": ev.dx, "dy": ev.dy, "steps_x": sx, "steps_y": sy }),
+                    json!({
+                        "dx": dx,
+                        "dy": dy,
+                        "delta_x": dx,
+                        "delta_y": dy,
+                        "steps_x": sx,
+                        "steps_y": sy,
+                        "step_x": sx,
+                        "step_y": sy,
+                        "direction": direction,
+                    }),
                 );
                 sink.dispatch_action(&ext_id, &action.handler, payload);
             }
@@ -2783,15 +2945,22 @@ fn apply_events<S: LuauHostTarget>(
         let sink = Arc::clone(&ctx.action_sink);
         let ext_id = ctx.ext_id.clone();
         node_el = node_el.on_drag(move |_s: &mut S, drag: &mut Drag, _tx: &mut Tx| {
+            let phase = match drag.phase {
+                Phase::Down => "down",
+                Phase::Move => "move",
+                Phase::Up => "up",
+            };
             let payload = merge_event_payload(
                 action.payload.as_ref(),
                 json!({
-                    "x": drag.x,
-                    "y": drag.y,
-                    "w": drag.w,
-                    "h": drag.h,
-                    "dx": drag.dx,
-                    "dy": drag.dy,
+                    "x": finite_or(drag.x, 0.0),
+                    "y": finite_or(drag.y, 0.0),
+                    "w": finite_or(drag.w, 0.0),
+                    "h": finite_or(drag.h, 0.0),
+                    "dx": finite_or(drag.dx, 0.0),
+                    "dy": finite_or(drag.dy, 0.0),
+                    "phase": phase,
+                    "cancelled": drag.cancelled(),
                 }),
             );
             sink.dispatch_action(&ext_id, &action.handler, payload);
@@ -3138,7 +3307,12 @@ pub fn resolve_spring_spec(spec: &SpringSpec, reduce_motion: bool) -> Spring {
             if !duration.is_finite() || *duration <= 0.0 {
                 return Spring::NONE;
             }
-            Spring::new(duration.clamp(0.01, 5.0), bounce.clamp(-0.999, 0.999))
+            let safe_bounce = if bounce.is_finite() {
+                bounce.clamp(-0.999, 0.999)
+            } else {
+                0.0
+            };
+            Spring::new(duration.clamp(0.01, 5.0), safe_bounce)
         }
     }
 }
@@ -3146,8 +3320,8 @@ pub fn resolve_spring_spec(spec: &SpringSpec, reduce_motion: bool) -> Spring {
 /// Builds a marquee horizontal scroll [`LoopSpec`] for `distance_px` at `speed_px_per_sec`.
 #[must_use]
 pub fn build_marquee_loop_spec(distance_px: f32, speed_px_per_sec: f32) -> LoopSpec {
-    let dist = distance_px.max(16.0);
-    let speed = speed_px_per_sec.max(4.0);
+    let dist = finite_non_neg(distance_px, 16.0).max(16.0);
+    let speed = finite_non_neg(speed_px_per_sec, 32.0).max(4.0);
     let period = f64::from((dist / speed).clamp(1.0, 60.0));
     LoopSpec::slide(period, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR)
 }
@@ -3155,10 +3329,16 @@ pub fn build_marquee_loop_spec(distance_px: f32, speed_px_per_sec: f32) -> LoopS
 /// Snaps `value` to `[min, max]` and optional `step` increment.
 #[must_use]
 pub fn snap_slider_value(value: f64, min: f64, max: f64, step: Option<f64>) -> f64 {
-    let clamped = value.clamp(min, max);
+    let lo = finite_f64_or(min, 0.0);
+    let hi = if max.is_finite() && max >= lo {
+        max
+    } else {
+        lo
+    };
+    let clamped = finite_f64_clamped(value, lo, lo, hi);
     if let Some(st) = step.filter(|s| s.is_finite() && *s > 0.0) {
-        let steps = ((clamped - min) / st).round();
-        (min + steps * st).clamp(min, max)
+        let steps = ((clamped - lo) / st).round();
+        (lo + steps * st).clamp(lo, hi)
     } else {
         clamped
     }
@@ -3637,5 +3817,354 @@ mod tests {
             matches!(huge_status, ScaledImageStatus::Failed),
             "decoder limits must reject oversized source dimensions"
         );
+    }
+
+    #[test]
+    fn wheel_event_emits_single_detent_steps_and_slider_commits_on_release() {
+        // 1. Single Wayland mouse wheel click (`dy = +15.0` up, `dy = -15.0` down) must emit 1 step.
+        let wheel_sink = Arc::new(RecordingSink::default());
+        let wheel_state = TestRuntimeState {
+            tree: Some(ViewNode::Box {
+                props: NodeProps {
+                    style: NodeStyle {
+                        width: Some(120.0),
+                        height: Some(40.0),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("wheel-target".to_owned()),
+                        on_wheel: Some(ActionRef::new("wheel_volume")),
+                        ..ActionBinding::default()
+                    },
+                },
+                children: Vec::new(),
+            }),
+            sink: Arc::clone(&wheel_sink),
+            actions: Vec::new(),
+        };
+        let mut wheel_rt = CpuPanelRuntime::new(
+            "test-wheel",
+            wheel_state,
+            |s: &TestRuntimeState, _cx| {
+                let look = KylverLook::default();
+                let ctx = RenderViewCtx::panel(
+                    &look,
+                    "audio",
+                    Arc::clone(&s.sink) as Arc<dyn LuauActionSink>,
+                );
+                s.tree.as_ref().map_or_else(el, |node| {
+                    render_view_node_for::<TestRuntimeState>(node, &ctx)
+                })
+            },
+            (160.0, 60.0),
+            1.0,
+        )
+        .expect("wheel runtime");
+        let _ = wheel_rt
+            .step_frame(0.0, Default::default())
+            .expect("layout");
+        wheel_rt.pointer_move(40.0, 20.0);
+        wheel_rt.pointer_scroll(40.0, 20.0, 0.0, 15.0);
+        let _ = wheel_rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("after up wheel");
+        wheel_rt.pointer_scroll(40.0, 20.0, 0.0, -15.0);
+        let _ = wheel_rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("after down wheel");
+
+        let events = wheel_sink.events.lock().expect("wheel events");
+        assert_eq!(events.len(), 2, "expected 2 wheel actions, got {events:?}");
+        assert_eq!(events[0].2["steps_y"], json!(1));
+        assert_eq!(events[0].2["step_y"], json!(1));
+        assert_eq!(events[0].2["direction"], json!("up"));
+        assert_eq!(events[1].2["steps_y"], json!(-1));
+        assert_eq!(events[1].2["step_y"], json!(-1));
+        assert_eq!(events[1].2["direction"], json!("down"));
+
+        // 2. Slider dragging left -> right increases values and emits `on_commit` on release.
+        let slider_sink = Arc::new(RecordingSink::default());
+        let slider_state = TestRuntimeState {
+            tree: Some(ViewNode::Slider {
+                props: NodeProps {
+                    style: NodeStyle {
+                        width: Some(200.0),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("vol-slider".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                },
+                label: None,
+                min: 0.0,
+                max: 100.0,
+                step: Some(1.0),
+                value: 50.0,
+                unit: None,
+                ticks: Vec::new(),
+                disabled: false,
+                on_change: Some(ActionRef::new("change")),
+                on_commit: Some(ActionRef::new("commit")),
+            }),
+            sink: Arc::clone(&slider_sink),
+            actions: Vec::new(),
+        };
+        let mut slider_rt = CpuPanelRuntime::new(
+            "test-slider",
+            slider_state,
+            |s: &TestRuntimeState, _cx| {
+                let look = KylverLook::default();
+                let ctx = RenderViewCtx::panel(
+                    &look,
+                    "audio",
+                    Arc::clone(&s.sink) as Arc<dyn LuauActionSink>,
+                );
+                s.tree.as_ref().map_or_else(el, |node| {
+                    render_view_node_for::<TestRuntimeState>(node, &ctx)
+                })
+            },
+            (220.0, 60.0),
+            1.0,
+        )
+        .expect("slider runtime");
+        let _ = slider_rt
+            .step_frame(0.0, Default::default())
+            .expect("slider layout");
+
+        // Click at left (x=40 -> ~20%), drag right to (x=160 -> ~80%), release.
+        // Track sits below the slider header row (~14px) + 4px gap, centered near y=28.
+        slider_rt.pointer_move(40.0, 28.0);
+        slider_rt.pointer_button(40.0, 28.0, PointerButton::Primary, true);
+        let _ = slider_rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("slider down");
+        slider_rt.pointer_move(160.0, 28.0);
+        let _ = slider_rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("slider move");
+        slider_rt.pointer_button(160.0, 28.0, PointerButton::Primary, false);
+        let _ = slider_rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("slider up");
+
+        let s_events = slider_sink.events.lock().expect("slider events");
+        let changes: Vec<f64> = s_events
+            .iter()
+            .filter(|(_, act, _)| act == "change")
+            .filter_map(|(_, _, p)| p["value"].as_f64())
+            .collect();
+        let commits: Vec<f64> = s_events
+            .iter()
+            .filter(|(_, act, _)| act == "commit")
+            .filter_map(|(_, _, p)| p["value"].as_f64())
+            .collect();
+        assert!(
+            changes.len() >= 2,
+            "expected multiple on_change events, got {s_events:?}"
+        );
+        assert!(
+            changes.first().expect("first") < changes.last().expect("last"),
+            "dragging slider left->right must increase value, got {changes:?}"
+        );
+        assert_eq!(
+            commits.len(),
+            1,
+            "expected exactly one on_commit on release, got {s_events:?}"
+        );
+        assert!(
+            (commits[0] - 80.0).abs() <= 2.0,
+            "expected commit value near 80, got {}",
+            commits[0]
+        );
+    }
+
+    #[test]
+    fn non_finite_floats_in_view_node_render_without_panicking() {
+        use kylver_luau::{
+            BoxShadowSpec, LinearGradientSpec, LinearGradientStop, LoopOpacitySpec, LoopRotateSpec,
+            SpringSpec, TransitionSpec,
+        };
+
+        let sink = Arc::new(RecordingSink::default());
+        let hostile_tree = ViewNode::Col {
+            props: NodeProps {
+                style: NodeStyle {
+                    width: Some(f32::NAN),
+                    height: Some(f32::INFINITY),
+                    padding: Some(EdgeInsets {
+                        top: f32::NAN,
+                        right: f32::INFINITY,
+                        bottom: f32::NEG_INFINITY,
+                        left: -10.0,
+                    }),
+                    margin: Some(EdgeInsets {
+                        top: f32::NAN,
+                        right: f32::INFINITY,
+                        bottom: f32::NEG_INFINITY,
+                        left: f32::NAN,
+                    }),
+                    gap: Some(f32::NAN),
+                    border_color: Some("border".to_owned()),
+                    border_width: Some(f32::NAN),
+                    translate_x: Some(f32::NAN),
+                    translate_y: Some(f32::INFINITY),
+                    origin: Some([f32::NAN, f32::NEG_INFINITY]),
+                    gradient: Some(LinearGradientSpec {
+                        angle_deg: f32::NAN,
+                        stops: vec![
+                            LinearGradientStop {
+                                pos: f32::NAN,
+                                color: "accent".to_owned(),
+                            },
+                            LinearGradientStop {
+                                pos: f32::INFINITY,
+                                color: "bg.base".to_owned(),
+                            },
+                        ],
+                    }),
+                    shadow: Some(vec![BoxShadowSpec {
+                        x: f32::NAN,
+                        y: f32::INFINITY,
+                        blur: f32::NAN,
+                        spread: f32::NEG_INFINITY,
+                        color: "black".to_owned(),
+                        inset: false,
+                    }]),
+                    motion: Some(SpringSpec::Custom {
+                        duration: f32::NAN,
+                        bounce: f32::INFINITY,
+                    }),
+                    transition: Some(TransitionSpec {
+                        opacity: Some(f32::NAN),
+                        scale: Some(f32::INFINITY),
+                        offset_x: Some(f32::NAN),
+                        offset_y: Some(f32::NEG_INFINITY),
+                        blur: Some(f32::NAN),
+                        enter_spring: None,
+                        exit_spring: None,
+                        enter_in_instant: false,
+                    }),
+                    loop_opacity: Some(LoopOpacitySpec {
+                        period: f32::NAN,
+                        low: f32::NAN,
+                        high: f32::INFINITY,
+                        fps: None,
+                    }),
+                    loop_rotate: Some(LoopRotateSpec {
+                        period: f32::NAN,
+                        fps: None,
+                    }),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding::default(),
+            },
+            children: vec![
+                ViewNode::Slider {
+                    props: NodeProps {
+                        style: NodeStyle {
+                            width: Some(f32::NAN),
+                            ..NodeStyle::default()
+                        },
+                        events: ActionBinding::default(),
+                    },
+                    label: Some("NaN Slider".to_owned()),
+                    min: f64::NAN,
+                    max: f64::INFINITY,
+                    step: Some(f64::NAN),
+                    value: f64::NAN,
+                    unit: Some("%".to_owned()),
+                    ticks: Vec::new(),
+                    disabled: false,
+                    on_change: None,
+                    on_commit: None,
+                },
+                ViewNode::Progress {
+                    props: NodeProps::default(),
+                    fraction: f32::NAN,
+                    tick: Some(f32::INFINITY),
+                    pulsing: true,
+                    height: Some(f32::NAN),
+                    color: None,
+                    track_color: None,
+                },
+                ViewNode::NumberField {
+                    props: NodeProps::default(),
+                    label: Some("NaN Number".to_owned()),
+                    value: f64::NAN,
+                    min: Some(f64::NAN),
+                    max: Some(f64::INFINITY),
+                    step: Some(f64::NAN),
+                    unit: None,
+                    disabled: false,
+                    on_change: None,
+                    on_commit: None,
+                },
+                ViewNode::Canvas {
+                    props: NodeProps::default(),
+                    width: f32::NAN,
+                    height: f32::INFINITY,
+                    ops: vec![
+                        CanvasOp::Rect {
+                            x: f32::NAN,
+                            y: 0.0,
+                            width: 10.0,
+                            height: 10.0,
+                            fill: Some("accent".to_owned()),
+                            stroke: Some("border".to_owned()),
+                            stroke_width: Some(f32::NAN),
+                            radius: Some(f32::NAN),
+                        },
+                        CanvasOp::Line {
+                            x1: f32::NAN,
+                            y1: 0.0,
+                            x2: 10.0,
+                            y2: f32::INFINITY,
+                            stroke: "accent".to_owned(),
+                            stroke_width: Some(f32::NAN),
+                        },
+                        CanvasOp::Text {
+                            x: f32::NAN,
+                            y: f32::INFINITY,
+                            text: "bad".to_owned(),
+                            color: None,
+                            font_size: Some(f32::NAN),
+                            font_family: None,
+                            align: TextAlign::Left,
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let state = TestRuntimeState {
+            tree: Some(hostile_tree),
+            sink: Arc::clone(&sink),
+            actions: Vec::new(),
+        };
+        let mut rt = CpuPanelRuntime::new(
+            "test-nan-safety",
+            state,
+            |s: &TestRuntimeState, _cx| {
+                let look = KylverLook::default();
+                let ctx = RenderViewCtx::panel(
+                    &look,
+                    "hostile",
+                    Arc::clone(&s.sink) as Arc<dyn LuauActionSink>,
+                );
+                s.tree.as_ref().map_or_else(el, |node| {
+                    render_view_node_for::<TestRuntimeState>(node, &ctx)
+                })
+            },
+            (320.0, 240.0),
+            1.0,
+        )
+        .expect("create nan safety runtime");
+        let _ = rt
+            .step_frame(0.0, Default::default())
+            .expect("hostile NaN/Inf ViewNode tree must step without panicking");
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("second frame must also step without panicking");
     }
 }

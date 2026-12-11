@@ -1123,6 +1123,46 @@ impl HeadlessHarness {
         false
     }
 
+    /// Sends a mouse wheel event at logical viewport point `(x, y)` with Rune-signed deltas
+    /// `(dx, dy)` (`dy > 0` = scroll up, `dy < 0` = scroll down) and settles.
+    pub fn scroll_point(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.runtime.pointer_move(x, y);
+        self.step(0.016);
+        self.runtime.wheel_xy(x, y, dx, dy);
+        self.settle();
+    }
+
+    /// Sends a mouse wheel event over a Luau bar extension's recorded anchor and settles.
+    pub fn scroll_extension(&mut self, ext_id: &str, dx: f32, dy: f32) -> bool {
+        let key = format!("luau-bar-anchor:{ext_id}");
+        if let Some([x, y, w, h]) = self.element_rect(&key) {
+            self.scroll_point(x + w * 0.5, y + h * 0.5, dx, dy);
+            return true;
+        }
+        if let Some(rect) = self.anchor_rect(ext_id) {
+            self.scroll_point(
+                rect.x + rect.width * 0.5,
+                rect.y + rect.height * 0.5,
+                dx,
+                dy,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Drags the primary pointer button from `(x0, y0)` to `(x1, y1)` and settles.
+    pub fn drag_points(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.runtime.pointer_move(x0, y0);
+        self.step(0.016);
+        self.runtime.pointer_down(x0, y0);
+        self.step(0.016);
+        self.runtime.pointer_move(x1, y1);
+        self.step(0.016);
+        self.runtime.pointer_up(x1, y1);
+        self.settle();
+    }
+
     /// Sends a single keyboard key press + release and settles.
     pub fn press_key(&mut self, key: Key) {
         let event = KeyEvent {
