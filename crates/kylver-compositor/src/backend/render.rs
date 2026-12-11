@@ -3451,6 +3451,66 @@ mod tests {
             "theme roundness reload must invalidate sync_window_decorations skip cache"
         );
 
+        // 4b. Toggling floating state while overview is active bumps `metadata_revision`,
+        //     invalidates the fast-path skip even after `decorations_dirty` clears, and re-syncs
+        //     the overview window label with the `"Float"` badge.
+        state.dispatch(Action::OpenOverview);
+        for _ in 0..240 {
+            if !step_16ms(&mut state) {
+                break;
+            }
+        }
+        assert!(state.core.is_overview_active());
+        assert!(!state.decorations_dirty);
+        let _ = sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        );
+        assert!(
+            scene.has_decoration_backing(DecorationSurfaceId::WindowLabel { window_id: w1 }),
+            "overview mode must render WindowLabel backing for w1"
+        );
+        assert_eq!(state.overview_badge_for_window(w1), None);
+
+        let meta_rev_before_float = state.metadata_revision();
+        let runs_before_float = scene.deco_sync_full_runs;
+        let renders_before_float = deco_host.render_count();
+        state.dispatch(Action::ToggleFloating { id: w1 });
+        assert_ne!(
+            state.metadata_revision(),
+            meta_rev_before_float,
+            "ToggleFloating must bump metadata_revision"
+        );
+        assert_eq!(
+            state.overview_badge_for_window(w1).as_deref(),
+            Some("Float")
+        );
+        let _ = step_16ms(&mut state);
+        assert!(!state.decorations_dirty);
+        let updated = sync_window_decorations_with_renderer(
+            &mut state,
+            &panel_host,
+            &mut deco_host,
+            &mut scene,
+            None,
+        );
+        assert!(
+            updated,
+            "toggling floating state in overview must re-render the WindowLabel with Float badge"
+        );
+        assert_eq!(
+            scene.deco_sync_full_runs,
+            runs_before_float + 1,
+            "ToggleFloating in overview must invalidate sync_window_decorations skip cache"
+        );
+        assert!(
+            deco_host.render_count() > renders_before_float,
+            "overview label with newly added Float badge must execute a fresh GPU render"
+        );
+
         // 5. Closing `w1` prunes its `WindowNineSlice` backings via both `prune_closed` and
         //    `sync_window_decorations`.
         let only_w2: HashSet<WindowId> = [w2].into_iter().collect();

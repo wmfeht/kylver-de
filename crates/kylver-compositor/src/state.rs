@@ -234,8 +234,8 @@ pub struct KylverState {
     pub ssd_engine: SsdEngine,
     /// Set to `true` whenever decoration-relevant window, layout, theme, or plugin state changes.
     pub(crate) decorations_dirty: bool,
-    /// Monotonic revision bumped whenever managed window membership or metadata (`app_id`/`title`)
-    /// changes (used by the O(1) `sync_window_decorations` fast-path skip key).
+    /// Monotonic revision bumped whenever managed window membership, metadata (`app_id`/`title`),
+    /// or floating state changes (used by the O(1) `sync_window_decorations` fast-path skip key).
     metadata_revision: u64,
     /// Counts `sync_window_decorations_state` invocations in unit tests.
     #[cfg(test)]
@@ -683,8 +683,8 @@ impl KylverState {
         std::mem::take(&mut self.pending_syncobj_sources)
     }
 
-    /// Returns a monotonic revision counter bumped whenever managed window membership or
-    /// `app_id`/`title` metadata changes.
+    /// Returns a monotonic revision counter bumped whenever managed window membership,
+    /// `app_id`/`title` metadata, or floating state changes.
     #[must_use]
     pub(crate) const fn metadata_revision(&self) -> u64 {
         self.metadata_revision
@@ -724,6 +724,9 @@ impl KylverState {
             Action::WindowMetadataChanged { .. }
                 | Action::WindowAdded { .. }
                 | Action::WindowRemoved { .. }
+                | Action::ToggleFloating { .. }
+                | Action::ToggleFocusedFloating
+                | Action::SetFloatingRect { .. }
         ) {
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
         }
