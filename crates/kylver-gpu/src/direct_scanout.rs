@@ -325,6 +325,7 @@ pub struct DirectScanoutStats {
     pub composite_frames: u64,
     /// Most recently recorded [`DirectScanoutDecision`], if any.
     pub last_decision: Option<DirectScanoutDecision>,
+    last_was_multi_plane: bool,
 }
 
 impl DirectScanoutStats {
@@ -337,6 +338,7 @@ impl DirectScanoutStats {
             multi_plane_overlay_frames: 0,
             composite_frames: 0,
             last_decision: None,
+            last_was_multi_plane: false,
         }
     }
 
@@ -349,6 +351,7 @@ impl DirectScanoutStats {
             self.composite_frames = self.composite_frames.saturating_add(1);
         }
         self.last_decision = Some(decision);
+        self.last_was_multi_plane = false;
     }
 
     /// Records a frame's [`MultiPlaneScanoutDecision`], advancing counters with saturating
@@ -364,7 +367,8 @@ impl DirectScanoutStats {
                 overlays,
             } => {
                 self.scanout_frames = self.scanout_frames.saturating_add(1);
-                if !overlays.is_empty() {
+                let is_multi_plane = !overlays.is_empty();
+                if is_multi_plane {
                     self.multi_plane_overlay_frames =
                         self.multi_plane_overlay_frames.saturating_add(1);
                 }
@@ -373,11 +377,34 @@ impl DirectScanoutStats {
                     buffer_id: *buffer_id,
                     format: *format,
                 });
+                self.last_was_multi_plane = is_multi_plane;
             }
             MultiPlaneScanoutDecision::Composite { reason } => {
                 self.composite_frames = self.composite_frames.saturating_add(1);
                 self.last_decision = Some(DirectScanoutDecision::Composite { reason: *reason });
+                self.last_was_multi_plane = false;
             }
+        }
+    }
+
+    /// Records a runtime Direct Scanout fallback (e.g. framebuffer export failure, explicit sync
+    /// error, or atomic KMS commit rejection).
+    ///
+    /// If the most recently recorded frame was a Direct Scanout frame, reclassifies it in-place
+    /// without double-counting [`Self::total_frames`] (and decrements
+    /// [`Self::multi_plane_overlay_frames`] when that frame had promoted overlay planes);
+    /// otherwise appends a new `Composite { reason }` entry.
+    pub fn record_fallback(&mut self, reason: DirectScanoutFallbackReason) {
+        if self.is_currently_scanning_out() {
+            self.scanout_frames = self.scanout_frames.saturating_sub(1);
+            if self.last_was_multi_plane {
+                self.multi_plane_overlay_frames = self.multi_plane_overlay_frames.saturating_sub(1);
+            }
+            self.composite_frames = self.composite_frames.saturating_add(1);
+            self.last_decision = Some(DirectScanoutDecision::Composite { reason });
+            self.last_was_multi_plane = false;
+        } else {
+            self.record(DirectScanoutDecision::Composite { reason });
         }
     }
 
@@ -388,6 +415,7 @@ impl DirectScanoutStats {
         self.multi_plane_overlay_frames = 0;
         self.composite_frames = 0;
         self.last_decision = None;
+        self.last_was_multi_plane = false;
     }
 
     /// Returns the fraction of evaluated frames that engaged Direct Scanout in `[0.0, 1.0]`.
@@ -652,9 +680,12 @@ pub fn evaluate_direct_scanout(
 /// An overlay is eligible for KMS hardware plane promotion only when all of the following hold:
 /// - Its kind is [`OverlayBlockerKind::HudOrOsd`] or [`OverlayBlockerKind::NotificationToast`].
 /// - `blur_px == 0` (frosted-glass blur always requires GPU compositing).
-/// - `opacity_u8 > 0`.
+/// - `opacity_u8 == u8::MAX` (per-pixel ARGB8888 alpha blends directly at plane alpha `1.0`,
+///   whereas whole-panel global opacity modulation `< 255` fails closed to GPU compositing for
+///   portability across KMS drivers without plane-level alpha properties).
 /// - `has_dmabuf == true`.
 /// - `rect` is finite, non-empty, and strictly within the output bounds `[0..width, 0..height]`.
+/// - Each promoted overlay has a distinct `panel_id` (duplicate `panel_id` entries fail closed).
 /// - A distinct unused [`OverlayPlaneCaps`] exists with `supports_alpha == true` and
 ///   `formats.contains(&candidate.format)`.
 ///
@@ -714,7 +745,9 @@ pub fn evaluate_multi_plane_scanout(
                 {
                     continue;
                 }
-                if blocker.blur_px > 0 || !rect_in_bounds_non_empty(blocker.rect, caps.output_size)
+                if blocker.blur_px > 0
+                    || blocker.opacity_u8 < u8::MAX
+                    || !rect_in_bounds_non_empty(blocker.rect, caps.output_size)
                 {
                     return MultiPlaneScanoutDecision::Composite {
                         reason: DirectScanoutFallbackReason::ObstructedByOverlay(kind),
@@ -760,6 +793,18 @@ pub fn evaluate_multi_plane_scanout(
             };
         }
         to_promote.push(*cand);
+    }
+
+    // Reject duplicate `panel_id` entries so two hardware overlay planes can never alias one panel.
+    for (idx, cand) in to_promote.iter().enumerate() {
+        if to_promote[..idx]
+            .iter()
+            .any(|prev| prev.panel_id == cand.panel_id)
+        {
+            return MultiPlaneScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::ObstructedByOverlay(cand.kind),
+            };
+        }
     }
 
     // Match every promotable overlay to a distinct compatible hardware overlay plane.
@@ -883,7 +928,7 @@ fn is_candidate_overlay_promotable(
 ) -> bool {
     is_promotable_overlay_kind(candidate.kind)
         && candidate.blur_px == 0
-        && candidate.opacity_u8 > 0
+        && candidate.opacity_u8 == u8::MAX
         && candidate.has_dmabuf
         && rect_in_bounds_non_empty(candidate.rect, output_size)
 }
@@ -2023,7 +2068,7 @@ mod tests {
             kind: OverlayBlockerKind::NotificationToast,
             rect: toast_rect,
             blur_px: 0,
-            opacity_u8: 240,
+            opacity_u8: u8::MAX,
             format: ScanoutFormatModifier::new(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
             has_dmabuf: true,
         };
@@ -2323,5 +2368,163 @@ mod tests {
         stats.reset();
         assert_eq!(stats.multi_plane_overlay_frames, 0);
         assert_eq!(stats, DirectScanoutStats::default());
+    }
+
+    #[test]
+    fn multi_plane_scanout_rejects_duplicate_panel_id_unmatched_blockers_translucent_and_invalid_rects()
+     {
+        let caps = sample_caps();
+        let game = fullscreen_game_candidate();
+        let planes = [overlay_plane(0), overlay_plane(1)];
+        let hud1_rect = Rect::new(24.0, 24.0, 180.0, 42.0);
+        let hud2_rect = Rect::new(24.0, 96.0, 200.0, 42.0);
+
+        // 1. Duplicate panel_id across two overlays must fail closed to Composite.
+        assert_eq!(
+            evaluate_multi_plane_scanout(
+                &caps,
+                &planes,
+                std::slice::from_ref(&game),
+                &[
+                    overlay(OverlayBlockerKind::HudOrOsd, hud1_rect),
+                    overlay(OverlayBlockerKind::HudOrOsd, hud2_rect),
+                ],
+                &[hud_promotion(77, hud1_rect), hud_promotion(77, hud2_rect)],
+            )
+            .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd
+            ))
+        );
+
+        // 2. Unmatched visible HUD blocker (missing candidate) fails closed.
+        assert_eq!(
+            evaluate_multi_plane_scanout(
+                &caps,
+                &planes,
+                std::slice::from_ref(&game),
+                &[overlay(OverlayBlockerKind::HudOrOsd, hud1_rect)],
+                &[],
+            )
+            .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd
+            ))
+        );
+
+        // 3. Mismatched-rect candidate fails closed.
+        assert_eq!(
+            evaluate_multi_plane_scanout(
+                &caps,
+                &planes,
+                std::slice::from_ref(&game),
+                &[overlay(OverlayBlockerKind::HudOrOsd, hud1_rect)],
+                &[hud_promotion(11, hud2_rect)],
+            )
+            .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd
+            ))
+        );
+
+        // 4. Whole-panel translucent opacity (`opacity_u8 < 255`) fails closed.
+        let translucent_blocker = OverlayBlocker {
+            kind: OverlayBlockerKind::HudOrOsd,
+            rect: hud1_rect,
+            visible: true,
+            blur_px: 0,
+            opacity_u8: 220,
+        };
+        let translucent_cand = OverlayPromotionCandidate {
+            opacity_u8: 220,
+            ..hud_promotion(11, hud1_rect)
+        };
+        assert_eq!(
+            evaluate_multi_plane_scanout(
+                &caps,
+                &planes,
+                std::slice::from_ref(&game),
+                &[translucent_blocker],
+                &[translucent_cand],
+            )
+            .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd
+            ))
+        );
+
+        // 5. Negative-origin and non-finite `dst_rect` fail closed.
+        for bad_rect in [
+            Rect::new(-10.0, 24.0, 180.0, 42.0),
+            Rect::new(24.0, -4.0, 180.0, 42.0),
+            Rect::new(f32::NAN, 24.0, 180.0, 42.0),
+            Rect::new(24.0, f32::INFINITY, 180.0, 42.0),
+        ] {
+            let bad_blocker = overlay(OverlayBlockerKind::HudOrOsd, bad_rect);
+            let bad_cand = hud_promotion(11, bad_rect);
+            assert_eq!(
+                evaluate_multi_plane_scanout(
+                    &caps,
+                    &planes,
+                    std::slice::from_ref(&game),
+                    &[bad_blocker],
+                    &[bad_cand],
+                )
+                .fallback_reason(),
+                Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::HudOrOsd
+                )),
+                "invalid dst_rect {bad_rect:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_scanout_stats_record_fallback_reclassifies_single_and_multi_plane_frames() {
+        let caps = sample_caps();
+        let game = fullscreen_game_candidate();
+        let planes = [overlay_plane(0)];
+        let hud_rect = Rect::new(24.0, 24.0, 180.0, 42.0);
+        let mut stats = DirectScanoutStats::new();
+
+        // Multi-plane Direct Scanout frame followed by runtime fallback must decrement both
+        // `scanout_frames` and `multi_plane_overlay_frames` without double-counting `total_frames`.
+        let multi = evaluate_multi_plane_scanout(
+            &caps,
+            &planes,
+            std::slice::from_ref(&game),
+            &[overlay(OverlayBlockerKind::HudOrOsd, hud_rect)],
+            &[hud_promotion(11, hud_rect)],
+        );
+        stats.record_multi_plane(&multi);
+        assert_eq!(stats.total_frames, 1);
+        assert_eq!(stats.scanout_frames, 1);
+        assert_eq!(stats.multi_plane_overlay_frames, 1);
+        assert_eq!(stats.composite_frames, 0);
+
+        stats.record_fallback(DirectScanoutFallbackReason::ObstructedByOverlay(
+            OverlayBlockerKind::HudOrOsd,
+        ));
+        assert_eq!(stats.total_frames, 1);
+        assert_eq!(stats.scanout_frames, 0);
+        assert_eq!(stats.multi_plane_overlay_frames, 0);
+        assert_eq!(stats.composite_frames, 1);
+        assert!(!stats.is_currently_scanning_out());
+
+        // Single-plane Direct Scanout frame followed by runtime fallback must leave a prior
+        // successful multi-plane count untouched.
+        stats.record_multi_plane(&multi);
+        let single =
+            evaluate_multi_plane_scanout(&caps, &planes, std::slice::from_ref(&game), &[], &[]);
+        stats.record_multi_plane(&single);
+        assert_eq!(stats.total_frames, 3);
+        assert_eq!(stats.scanout_frames, 2);
+        assert_eq!(stats.multi_plane_overlay_frames, 1);
+
+        stats.record_fallback(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
+        assert_eq!(stats.total_frames, 3);
+        assert_eq!(stats.scanout_frames, 1);
+        assert_eq!(stats.multi_plane_overlay_frames, 1);
+        assert_eq!(stats.composite_frames, 2);
     }
 }

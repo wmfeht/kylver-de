@@ -29,12 +29,13 @@ use kylver_gpu::{
     DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DirectScanoutFallbackReason, DmabufPlaneDesc,
     DrmFormatModifier, DrmNodeId, ExplicitSyncPool, ExportedDmabuf, GpuError,
     HardwareCursorCandidate, HardwareCursorCaps, MAX_DMABUF_PLANES, MemfdPanelHost,
-    MultiPlaneScanoutDecision, OutputScanoutCaps, OutputTransform, OverlayBlocker,
-    OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps, OverlayPromotionCandidate,
-    PanelId, PanelRenderOutput, ScanoutCandidateSurface, ScanoutCpuFallback, ScanoutDmabufDesc,
-    ScanoutFormatModifier, ScanoutSwapchain, VulkanHostContext, copy_packed_pixels_to_strided,
-    encode_scanout_acquire, encode_scanout_release, evaluate_hardware_cursor,
-    evaluate_multi_plane_scanout, fourcc_to_client_format,
+    MemfdPanelSurface, MultiPlaneScanoutDecision, OutputScanoutCaps, OutputTransform,
+    OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
+    OverlayPromotionCandidate, PanelId, PanelTargetMode, ScanoutCandidateSurface,
+    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier, ScanoutSwapchain,
+    SceneTextureKey, VulkanHostContext, copy_packed_pixels_to_strided, encode_scanout_acquire,
+    encode_scanout_release, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
+    fourcc_to_client_format,
 };
 use kylver_protocol::{
     ipc::{OutputModeSummary, OutputSummary},
@@ -411,6 +412,100 @@ enum HardwareCursorPlan {
     FallbackSoftware,
 }
 
+/// Pure state machine tracking KMS cursor plane availability, activation, and hardware
+/// attachment so atomic error fallbacks always emit a disable `PlaneState` until KMS confirms it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct AtomicCursorPlaneTracker {
+    available: bool,
+    active: bool,
+    plane_attached: bool,
+}
+
+impl AtomicCursorPlaneTracker {
+    const fn is_active(self) -> bool {
+        self.available && self.active
+    }
+
+    fn mark_ready(&mut self) {
+        self.available = true;
+        self.active = false;
+    }
+
+    fn set_active(&mut self, active: bool) {
+        self.active = self.available && active;
+    }
+
+    fn disable_after_atomic_error(&mut self) {
+        // Keep `plane_attached` intact so the next atomic commit emits `PlaneState { config: None }`
+        // and clears the hardware cursor plane cleanly, preventing double cursors.
+        self.available = false;
+        self.active = false;
+    }
+
+    fn mark_atomic_commit_applied(&mut self) {
+        self.plane_attached = self.is_active();
+    }
+
+    fn reset_after_pause(&mut self) {
+        self.active = false;
+        self.plane_attached = false;
+    }
+}
+
+/// Builds the atomic KMS cursor [`PlaneState`] for `tracker` + `handle`.
+///
+/// Emits `Some(PlaneState { handle, config: Some(...) })` when active,
+/// `Some(PlaneState { handle, config: None })` when inactive/disabled while still attached on the
+/// CRTC, and `None` once confirmed detached.
+fn build_atomic_cursor_plane_state(
+    tracker: AtomicCursorPlaneTracker,
+    handle: plane::Handle,
+    fb_and_size: Option<(framebuffer::Handle, u32, u32)>,
+    target_pos: (i32, i32),
+    target_hotspot: (i32, i32),
+) -> Option<PlaneState<'static>> {
+    if tracker.is_active() {
+        let (fb, width, height) = fb_and_size?;
+        let w_i32 = i32::try_from(width).unwrap_or(64);
+        let h_i32 = i32::try_from(height).unwrap_or(64);
+        Some(PlaneState {
+            handle,
+            config: Some(PlaneConfig {
+                src: Rectangle::from_size((f64::from(width), f64::from(height)).into()),
+                dst: Rectangle::new(
+                    (
+                        target_pos.0.saturating_sub(target_hotspot.0),
+                        target_pos.1.saturating_sub(target_hotspot.1),
+                    )
+                        .into(),
+                    (w_i32, h_i32).into(),
+                ),
+                transform: Transform::Normal,
+                alpha: 1.0,
+                damage_clips: None,
+                fb,
+                fence: None,
+            }),
+        })
+    } else if tracker.plane_attached {
+        Some(PlaneState {
+            handle,
+            config: None,
+        })
+    } else {
+        None
+    }
+}
+
+/// Computes the cursor plane origin `(x - hotspot_x, y - hotspot_y)` shared by atomic and legacy
+/// KMS cursor moves.
+const fn cursor_plane_origin(pos: (i32, i32), hotspot: (i32, i32)) -> (i32, i32) {
+    (
+        pos.0.saturating_sub(hotspot.0),
+        pos.1.saturating_sub(hotspot.1),
+    )
+}
+
 /// KMS hardware cursor plane (`DRM_PLANE_TYPE_CURSOR`) controller with 100% safe `DumbBuffer`
 /// uploads and transparent software-cursor fallback.
 struct DrmHardwareCursor {
@@ -422,9 +517,8 @@ struct DrmHardwareCursor {
     storage: Option<CursorDumbBuffer>,
     cached_default_rgba: Vec<u8>,
     sprite_uploaded: bool,
-    available: bool,
-    active: bool,
-    plane_attached: bool,
+    tracker: AtomicCursorPlaneTracker,
+    applied_legacy_hotspot: Option<(i32, i32)>,
     target_pos: (i32, i32),
     target_hotspot: (i32, i32),
 }
@@ -458,9 +552,8 @@ impl DrmHardwareCursor {
             storage: None,
             cached_default_rgba: default_cursor_rgba(),
             sprite_uploaded: false,
-            available: false,
-            active: false,
-            plane_attached: false,
+            tracker: AtomicCursorPlaneTracker::default(),
+            applied_legacy_hotspot: None,
             target_pos: (0, 0),
             target_hotspot: (0, 0),
         };
@@ -469,7 +562,9 @@ impl DrmHardwareCursor {
     }
 
     fn reinitialize(&mut self) {
+        let prev_atomic_attached = !self.is_legacy && self.tracker.plane_attached;
         self.release();
+        self.tracker.plane_attached = prev_atomic_attached;
 
         let default_w = u32::try_from(CURSOR_WIDTH.max(1)).unwrap_or(16);
         let default_h = u32::try_from(CURSOR_HEIGHT.max(1)).unwrap_or(22);
@@ -488,14 +583,14 @@ impl DrmHardwareCursor {
                 caps = ?self.caps,
                 "DRM hardware cursor plane unavailable or incompatible with default sprite; using software cursor"
             );
-            self.available = false;
+            self.tracker.available = false;
             return;
         }
         if !self.is_legacy && self.cursor_plane.is_none() {
             debug!(
                 "atomic DRM surface exposes no DRM_PLANE_TYPE_CURSOR plane; using software cursor"
             );
-            self.available = false;
+            self.tracker.available = false;
             return;
         }
 
@@ -513,7 +608,7 @@ impl DrmHardwareCursor {
                     error = %err,
                     "failed to create DRM hardware cursor dumb buffer; falling back to software cursor"
                 );
-                self.available = false;
+                self.tracker.available = false;
                 return;
             }
         };
@@ -537,7 +632,7 @@ impl DrmHardwareCursor {
                 "failed to upload default cursor sprite into ARGB8888 dumb buffer; falling back to software cursor"
             );
             let _ = self.drm_fd.destroy_dumb_buffer(buffer);
-            self.available = false;
+            self.tracker.available = false;
             return;
         }
 
@@ -549,7 +644,7 @@ impl DrmHardwareCursor {
                     "failed to register ARGB8888 DRM framebuffer for hardware cursor; falling back to software cursor"
                 );
                 let _ = self.drm_fd.destroy_dumb_buffer(buffer);
-                self.available = false;
+                self.tracker.available = false;
                 return;
             }
         };
@@ -562,29 +657,28 @@ impl DrmHardwareCursor {
             drm_fd: self.drm_fd.clone(),
         });
         self.sprite_uploaded = true;
-        self.available = true;
-        self.active = false;
-        self.plane_attached = false;
+        self.tracker.mark_ready();
+        self.applied_legacy_hotspot = None;
     }
 
     fn release(&mut self) {
-        if self.is_legacy && self.plane_attached {
+        if self.is_legacy && self.tracker.plane_attached {
             let _ = legacy_clear_cursor(&self.drm_fd, self.crtc);
         }
         self.storage = None;
         self.sprite_uploaded = false;
-        self.active = false;
-        self.plane_attached = false;
+        self.applied_legacy_hotspot = None;
+        self.tracker.reset_after_pause();
     }
 
     const fn is_available(&self) -> bool {
-        self.available && self.storage.is_some() && self.sprite_uploaded
+        self.tracker.available && self.storage.is_some() && self.sprite_uploaded
     }
 
     /// Returns `true` when the KMS hardware cursor plane is actively presenting the pointer so
     /// Direct Scanout remains engaged and software cursor compositing is skipped.
     const fn is_active(&self) -> bool {
-        self.is_available() && self.active
+        self.is_available() && self.tracker.is_active()
     }
 
     fn sync_for_state(&mut self, state: &KylverState) {
@@ -617,21 +711,20 @@ impl DrmHardwareCursor {
             } => {
                 self.target_pos = (x, y);
                 self.target_hotspot = (hotspot_x, hotspot_y);
-                self.active = true;
+                self.tracker.set_active(true);
                 if self.is_legacy {
                     if let Some(ref storage) = self.storage {
-                        let set_res = if !self.plane_attached {
-                            legacy_set_cursor2(
-                                &self.drm_fd,
-                                self.crtc,
-                                &storage.buffer,
-                                (hotspot_x, hotspot_y),
-                            )
+                        let hotspot = (hotspot_x, hotspot_y);
+                        let needs_set_cursor = !self.tracker.plane_attached
+                            || self.applied_legacy_hotspot != Some(hotspot);
+                        let set_res = if needs_set_cursor {
+                            legacy_set_cursor2(&self.drm_fd, self.crtc, &storage.buffer, hotspot)
                         } else {
                             Ok(())
                         };
+                        let move_pos = cursor_plane_origin((x, y), hotspot);
                         let move_res = set_res
-                            .and_then(|()| legacy_move_cursor(&self.drm_fd, self.crtc, (x, y)));
+                            .and_then(|()| legacy_move_cursor(&self.drm_fd, self.crtc, move_pos));
                         if let Err(err) = move_res {
                             warn!(
                                 error = %err,
@@ -639,20 +732,22 @@ impl DrmHardwareCursor {
                             );
                             self.disable_after_error();
                         } else {
-                            self.plane_attached = true;
+                            self.tracker.plane_attached = true;
+                            self.applied_legacy_hotspot = Some(hotspot);
                         }
                     } else {
-                        self.active = false;
+                        self.tracker.set_active(false);
                     }
                 }
             }
             HardwareCursorPlan::HideHardware | HardwareCursorPlan::FallbackSoftware => {
-                self.active = false;
-                if self.is_legacy && self.plane_attached {
+                self.tracker.set_active(false);
+                if self.is_legacy && self.tracker.plane_attached {
                     if let Err(err) = legacy_clear_cursor(&self.drm_fd, self.crtc) {
                         debug!(error = %err, "failed to clear legacy DRM hardware cursor");
                     }
-                    self.plane_attached = false;
+                    self.tracker.plane_attached = false;
+                    self.applied_legacy_hotspot = None;
                 }
             }
         }
@@ -663,65 +758,36 @@ impl DrmHardwareCursor {
             return None;
         }
         let handle = self.cursor_plane?;
-        if self.is_active() {
-            let storage = self.storage.as_ref()?;
-            let w_i32 = i32::try_from(storage.width).unwrap_or(64);
-            let h_i32 = i32::try_from(storage.height).unwrap_or(64);
-            Some(PlaneState {
-                handle,
-                config: Some(PlaneConfig {
-                    src: Rectangle::from_size(
-                        (f64::from(storage.width), f64::from(storage.height)).into(),
-                    ),
-                    dst: Rectangle::new(
-                        (
-                            self.target_pos.0.saturating_sub(self.target_hotspot.0),
-                            self.target_pos.1.saturating_sub(self.target_hotspot.1),
-                        )
-                            .into(),
-                        (w_i32, h_i32).into(),
-                    ),
-                    transform: Transform::Normal,
-                    alpha: 1.0,
-                    damage_clips: None,
-                    fb: storage.fb,
-                    fence: None,
-                }),
-            })
-        } else if self.plane_attached {
-            Some(PlaneState {
-                handle,
-                config: None,
-            })
-        } else {
-            None
-        }
-    }
-
-    fn atomic_disable_plane_state(&self) -> Option<PlaneState<'static>> {
-        if self.is_legacy {
-            return None;
-        }
-        let handle = self.cursor_plane?;
-        self.plane_attached.then_some(PlaneState {
+        let fb_and_size = self.storage.as_ref().map(|s| (s.fb, s.width, s.height));
+        build_atomic_cursor_plane_state(
+            self.tracker,
             handle,
-            config: None,
-        })
+            fb_and_size,
+            self.target_pos,
+            self.target_hotspot,
+        )
     }
 
     fn mark_atomic_commit_applied(&mut self) {
         if !self.is_legacy {
-            self.plane_attached = self.is_active();
+            self.tracker.mark_atomic_commit_applied();
         }
     }
 
     fn disable_after_error(&mut self) {
-        if self.is_legacy && self.plane_attached {
-            let _ = legacy_clear_cursor(&self.drm_fd, self.crtc);
+        if self.is_legacy {
+            if self.tracker.plane_attached {
+                let _ = legacy_clear_cursor(&self.drm_fd, self.crtc);
+            }
+            self.tracker.available = false;
+            self.tracker.active = false;
+            self.tracker.plane_attached = false;
+            self.applied_legacy_hotspot = None;
+        } else {
+            // Preserve `plane_attached` so the next atomic commit explicitly disables the cursor
+            // plane on the CRTC before `mark_atomic_commit_applied()` clears it.
+            self.tracker.disable_after_atomic_error();
         }
-        self.available = false;
-        self.active = false;
-        self.plane_attached = false;
     }
 }
 
@@ -933,7 +999,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         "initialized Stage B VulkanHostContext for bare-metal DRM backend"
     );
 
-    let panel_host = MemfdPanelHost::new_internal_texture(vulkan_ctx);
+    // Prefer zero-copy Vulkan DMA-BUF panel targets on hardware Vulkan DRM so panels can both be
+    // sampled directly in `SceneCompositor` (`texture_view()`) and promoted onto KMS hardware
+    // overlay planes (`exported_dmabuf()`), falling back to `InternalTexture` on software Vulkan.
+    let panel_target_mode = if vulkan_ctx.supports_dmabuf_export() {
+        PanelTargetMode::DmabufOrPixels
+    } else {
+        PanelTargetMode::InternalTexture
+    };
+    let panel_host = MemfdPanelHost::with_target_mode(vulkan_ctx, panel_target_mode);
     let scene = StageBSceneHost::new(panel_host.context())
         .context("failed to initialize StageBSceneHost for DRM backend")?;
     let scanout_swapchain = ScanoutSwapchain::new();
@@ -1407,8 +1481,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             } else if rt.state.capture.has_work_due()
                 || rt.scene.capture_readback.in_flight_count() > 0
             {
-                rt.state
-                    .process_wgpu_captures(&mut rt.scene, &mut rt.panel_host, None, true);
+                rt.state.process_wgpu_captures(
+                    &mut rt.scene,
+                    &mut rt.panel_host,
+                    None,
+                    !rt.hw_cursor.is_active(),
+                );
             }
 
             // If no DRM pageflip was queued (e.g. empty damage or render error), release any
@@ -1560,9 +1638,23 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
     let dead_ids = rt.client_fb_cache.prune_dead();
     rt.scene.evict_client_buffers(&dead_ids);
 
-    // 2. Sync hardware cursor plane policy before evaluating Direct Scanout so moving a hardware
-    //    cursor over a fullscreen client never breaks Direct Scanout, and prune any removed panel
-    //    overlay framebuffers.
+    // 2. Drain removed shell/rune panels even during Direct Scanout so destroyed overlay panels
+    //    release their Vulkan targets, bind groups, and cached DRM framebuffers immediately, then
+    //    sync hardware cursor plane policy before evaluating Direct Scanout.
+    for removed_id in rt
+        .state
+        .shell
+        .take_removed_panel_ids()
+        .into_iter()
+        .chain(rt.state.rune_surfaces.take_removed_panel_ids())
+    {
+        let _ = rt.panel_host.unregister_panel(removed_id);
+        let _ = rt
+            .scene
+            .compositor
+            .evict_texture(SceneTextureKey::ShellPanel(removed_id));
+        rt.overlay_fb_cache.remove(&removed_id);
+    }
     rt.hw_cursor.sync_for_state(&rt.state);
     rt.overlay_fb_cache
         .retain(|panel_id, _| rt.panel_host.panel(*panel_id).is_some());
@@ -1601,14 +1693,7 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
                 return;
             }
             Err(fallback_reason) => {
-                if !overlays.is_empty() {
-                    rt.scene.scanout_stats.multi_plane_overlay_frames = rt
-                        .scene
-                        .scanout_stats
-                        .multi_plane_overlay_frames
-                        .saturating_sub(1);
-                }
-                rt.scene.record_direct_scanout_fallback(fallback_reason);
+                rt.scene.scanout_stats.record_fallback(fallback_reason);
             }
         }
     }
@@ -1756,12 +1841,80 @@ fn try_direct_scanout_frame(
             ));
         };
 
-        // Ingest any dirty commit on the promoted overlay panel so its exported DMA-BUF is current.
-        let pending_commit = rt
-            .state
-            .shell
-            .panel_mut(panel_id)
-            .and_then(|rec| rec.pending_commit.take());
+        // Synchronize panel registration/resize/ring attachment and ingest any pending commit on
+        // the promoted overlay panel without losing `pending_commit` if ingest fails before
+        // same-frame composited fallback.
+        let panel_sync = rt.state.shell.panel_mut(panel_id).map(|rec| {
+            (
+                rec.panel_key.clone(),
+                rec.geometry.width.max(1),
+                rec.geometry.height.max(1),
+                rec.pending_ring.take(),
+                rec.pending_commit,
+            )
+        });
+        let Some((panel_key, width, height, pending_ring, pending_commit)) = panel_sync else {
+            return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd,
+            ));
+        };
+
+        if rt.panel_host.panel(panel_id).is_none()
+            && let Err(err) = rt
+                .panel_host
+                .register_panel(panel_id, panel_key, width, height)
+        {
+            debug!(
+                ?panel_id,
+                error = %err,
+                "promoted overlay panel registration failed; falling back to compositing"
+            );
+            if let Some(ring) = pending_ring
+                && let Some(rec) = rt.state.shell.panel_mut(panel_id)
+            {
+                rec.pending_ring = Some(ring);
+            }
+            return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd,
+            ));
+        }
+
+        if let Some(surface) = rt.panel_host.panel(panel_id)
+            && (surface.width() != width || surface.height() != height)
+        {
+            if let Err(err) = rt.panel_host.resize(panel_id, width, height) {
+                debug!(
+                    ?panel_id,
+                    width,
+                    height,
+                    error = %err,
+                    "promoted overlay panel resize failed; falling back to compositing"
+                );
+                if let Some(ring) = pending_ring
+                    && let Some(rec) = rt.state.shell.panel_mut(panel_id)
+                {
+                    rec.pending_ring = Some(ring);
+                }
+                return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::HudOrOsd,
+                ));
+            }
+            rt.overlay_fb_cache.remove(&panel_id);
+        }
+
+        if let Some(ring) = pending_ring
+            && let Err(err) = rt.panel_host.attach_ring(panel_id, ring)
+        {
+            debug!(
+                ?panel_id,
+                error = %err,
+                "promoted overlay panel ring attach failed; falling back to compositing"
+            );
+            return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd,
+            ));
+        }
+
         if let Some(commit) = pending_commit {
             if let Err(err) = rt.panel_host.ingest_commit(panel_id, &commit) {
                 debug!(
@@ -1772,6 +1925,10 @@ fn try_direct_scanout_frame(
                 return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
                     OverlayBlockerKind::HudOrOsd,
                 ));
+            }
+            if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
+                rec.pending_commit = None;
+                rec.last_frame_seq = Some(commit.frame_seq);
             }
             rt.state
                 .shell
@@ -1968,8 +2125,12 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
         let rendered_target = scanout_slot
             .supports_copy_src()
             .then(|| (scanout_slot.texture(), scanout_slot.format(), output_u32));
-        rt.state
-            .process_wgpu_captures(&mut rt.scene, &mut rt.panel_host, rendered_target, true);
+        rt.state.process_wgpu_captures(
+            &mut rt.scene,
+            &mut rt.panel_host,
+            rendered_target,
+            !rt.hw_cursor.is_active(),
+        );
         if rendered_target.is_some() {
             // Ensure wgpu's layout tracker returns the slot to COLOR_ATTACHMENT_OPTIMAL if a
             // COPY_SRC capture readback transitioned it to TRANSFER_SRC_OPTIMAL.
@@ -2125,7 +2286,7 @@ fn render_composited_cpu_fallback_frame(rt: &mut DrmRuntime) -> Result<(), GpuEr
             &mut rt.scene,
             &mut rt.panel_host,
             Some((target_tex, format, (out_w, out_h))),
-            true,
+            !rt.hw_cursor.is_active(),
         );
     }
 
@@ -2192,7 +2353,8 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.cpu_fallback.clear();
     rt.client_fb_cache.clear();
     rt.overlay_fb_cache.clear();
-    rt.active_overlay_planes.clear();
+    // Preserve `rt.active_overlay_planes` so the next atomic commit disables any overlay planes
+    // still active on the CRTC before clearing the tracked list.
     rt.gbm_swapchain.reset_buffers();
     rt.last_frame_direct_scanout = false;
 
@@ -2700,8 +2862,8 @@ fn queue_composited_planes(
                 error = %err,
                 "DRM atomic commit with hardware cursor plane failed; falling back to software cursor"
             );
-            let disable_cursor = hw_cursor.atomic_disable_plane_state();
             hw_cursor.disable_after_error();
+            let disable_cursor = hw_cursor.atomic_plane_state();
             queue_direct_scanout_planes(
                 drm_surface,
                 output_size,
@@ -2713,6 +2875,7 @@ fn queue_composited_planes(
                 disable_cursor,
                 first_frame,
             )?;
+            hw_cursor.mark_atomic_commit_applied();
             Ok(true)
         }
         Err(err) => Err(err),
@@ -3019,8 +3182,7 @@ fn evaluate_drm_multi_plane_scanout(
         {
             let exported = panel_host
                 .panel(panel.id)
-                .and_then(|surface| surface.output())
-                .and_then(PanelRenderOutput::as_dmabuf);
+                .and_then(MemfdPanelSurface::exported_dmabuf);
             let (has_dmabuf, format) = match exported {
                 Some(dmabuf) => (
                     true,
@@ -3311,7 +3473,7 @@ fn ensure_panel_overlay_framebuffer(
         return Some((Arc::clone(&cached.fb), cached.width, cached.height));
     }
 
-    let exported = panel.output()?.as_dmabuf()?;
+    let exported = panel.exported_dmabuf()?;
     let dmabuf = smithay_dmabuf_from_exported(exported, render_node)?;
     let gbm_fb = framebuffer_from_dmabuf(drm_fd, gbm, &dmabuf, false, true).ok()?;
     let fb_arc = Arc::new(gbm_fb);
@@ -3805,8 +3967,8 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         rt.scanout_swapchain.clear();
         rt.cpu_dumb_ring.clear();
         rt.overlay_fb_cache.clear();
-        rt.active_overlay_planes.clear();
-        rt.hw_cursor.release();
+        // Preserve `rt.active_overlay_planes` so the upcoming modeset atomic commit explicitly
+        // disables any previously active overlay planes on the CRTC.
         rt.hw_cursor.reinitialize();
         rt.current_frame = None;
         rt.pending_frame = None;
@@ -3830,7 +3992,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{num::NonZeroU32, time::Duration};
 
     use kylver_gpu::{
         ClientBufferId, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
@@ -3840,14 +4002,18 @@ mod tests {
     use smithay::{
         backend::allocator::{Fourcc, Modifier},
         input::pointer::{CursorIcon, CursorImageStatus},
-        reexports::rustix::fs::makedev,
+        reexports::{
+            drm::control::{framebuffer, plane},
+            rustix::fs::makedev,
+        },
     };
 
     use super::{
-        ClientFramebufferCache, HardwareCursorPlan, HardwareCursorSource, ScanoutFormatSelection,
-        build_overlay_plane_caps, classify_cursor_status, drm_frame_interval,
-        drm_node_id_from_rdev, negotiate_scanout_format, pack_rgba_to_argb8888_cursor,
-        plan_hardware_cursor, select_free_dumb_slot_index,
+        AtomicCursorPlaneTracker, ClientFramebufferCache, HardwareCursorPlan, HardwareCursorSource,
+        ScanoutFormatSelection, build_atomic_cursor_plane_state, build_overlay_plane_caps,
+        classify_cursor_status, cursor_plane_origin, drm_frame_interval, drm_node_id_from_rdev,
+        negotiate_scanout_format, pack_rgba_to_argb8888_cursor, plan_hardware_cursor,
+        select_free_dumb_slot_index,
     };
     use crate::backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, default_cursor_rgba};
 
@@ -4211,6 +4377,62 @@ mod tests {
                 formats: opaque_formats,
                 supports_alpha: false,
             }
+        );
+    }
+
+    #[test]
+    fn atomic_cursor_error_fallback_emits_disable_plane_state_until_commit_applied() {
+        let cursor_handle = plane::Handle::from(NonZeroU32::new(41).expect("non-zero plane"));
+        let cursor_fb = framebuffer::Handle::from(NonZeroU32::new(77).expect("non-zero fb"));
+        let mut tracker = AtomicCursorPlaneTracker::default();
+        tracker.mark_ready();
+        tracker.set_active(true);
+
+        // Initial active commit attaches the cursor plane at `(pos - hotspot)`.
+        let active_state = build_atomic_cursor_plane_state(
+            tracker,
+            cursor_handle,
+            Some((cursor_fb, 64, 64)),
+            (200, 150),
+            (4, 6),
+        )
+        .expect("active cursor must produce PlaneState");
+        let cfg = active_state.config.expect("active cursor config");
+        assert_eq!(cfg.dst.loc.x, 196);
+        assert_eq!(cfg.dst.loc.y, 144);
+        assert_eq!(cursor_plane_origin((200, 150), (4, 6)), (196, 144));
+        tracker.mark_atomic_commit_applied();
+        assert!(tracker.plane_attached);
+
+        // On atomic cursor error, `disable_after_atomic_error` disables HW cursor availability
+        // while keeping `plane_attached == true` so the next atomic commit emits `config: None`.
+        tracker.disable_after_atomic_error();
+        assert!(!tracker.is_active());
+        assert!(tracker.plane_attached);
+
+        let disable_state = build_atomic_cursor_plane_state(
+            tracker,
+            cursor_handle,
+            Some((cursor_fb, 64, 64)),
+            (200, 150),
+            (4, 6),
+        )
+        .expect("error fallback must still emit a disable PlaneState to prevent double cursors");
+        assert_eq!(disable_state.handle, cursor_handle);
+        assert!(disable_state.config.is_none());
+
+        // Only after KMS accepts the disable commit does `plane_attached` clear.
+        tracker.mark_atomic_commit_applied();
+        assert!(!tracker.plane_attached);
+        assert!(
+            build_atomic_cursor_plane_state(
+                tracker,
+                cursor_handle,
+                Some((cursor_fb, 64, 64)),
+                (200, 150),
+                (4, 6),
+            )
+            .is_none()
         );
     }
 }
