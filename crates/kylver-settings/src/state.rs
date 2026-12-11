@@ -234,8 +234,11 @@ pub struct SettingsState {
     /// Action ID currently recording a new keybind chord (used by Page 5).
     pub recording_keybind: Option<String>,
     /// Monotonic counter incremented whenever a keybind capture button is pressed so pointer
-    /// presses outside any capture button can cancel recording cleanly.
+    /// releases outside any capture button can cancel recording cleanly.
     pub(crate) recording_generation: u64,
+    /// Armed on pointer release while recording; cleared if a capture button handles the click
+    /// during Rune's frame step, otherwise cancels recording immediately afterward.
+    pub(crate) pending_recording_cancel: Option<u64>,
     /// Selected extension ID on the Extensions page (used by Page 6 & Bar gear jump).
     pub selected_extension_id: Option<String>,
     /// Expanded Luau traceback panels keyed by extension ID.
@@ -421,6 +424,7 @@ impl SettingsState {
             open_choice: None,
             recording_keybind: None,
             recording_generation: 0,
+            pending_recording_cancel: None,
             selected_extension_id,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
@@ -1151,6 +1155,7 @@ impl SettingsState {
         self.close_font_pickers();
         self.save_error = None;
         self.recording_generation = self.recording_generation.wrapping_add(1);
+        self.pending_recording_cancel = None;
         if self.recording_keybind.as_deref() == Some(id) {
             self.recording_keybind = None;
         } else {
@@ -1161,6 +1166,7 @@ impl SettingsState {
     /// Cancels any active keybind chord capture without mutating `keybinds.toml`.
     pub fn cancel_recording_keybind(&mut self) {
         self.recording_keybind = None;
+        self.pending_recording_cancel = None;
     }
 
     /// Validates and persists a chord override for action `id`, refreshing conflicts immediately.

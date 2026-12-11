@@ -41,7 +41,10 @@ pub use state::{
 };
 pub use view::view;
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};
-pub use wayland_app::{MISSING_COMPOSITOR_ERROR, run_wayland_settings};
+pub use wayland_app::{
+    MISSING_COMPOSITOR_ERROR, dispatch_pointer_button, reconcile_post_frame_recording,
+    run_wayland_settings,
+};
 
 /// Launches the standalone GPU-free Kylver Settings window, optionally targeting `initial_page`.
 ///

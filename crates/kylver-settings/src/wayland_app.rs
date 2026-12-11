@@ -379,28 +379,7 @@ impl LoopData {
                     button,
                     pressed,
                 } => {
-                    let prev_recording = if pressed {
-                        self.runtime.inspect_state(|s| {
-                            s.recording_keybind
-                                .is_some()
-                                .then_some(s.recording_generation)
-                        })
-                    } else {
-                        None
-                    };
-                    self.runtime.pointer_button(x, y, button, pressed);
-                    if let Some(gen_before) = prev_recording {
-                        let _ = self.runtime.update_state(|state, _| {
-                            if state.recording_keybind.is_some()
-                                && state.recording_generation == gen_before
-                            {
-                                state.cancel_recording_keybind();
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
+                    dispatch_pointer_button(&mut self.runtime, x, y, button, pressed);
                 }
                 WindowEvent::PointerScroll { x, y, dx, dy } => {
                     self.runtime.pointer_scroll(x, y, dx, dy);
@@ -518,6 +497,7 @@ impl LoopData {
         let glass = self.runtime.inspect_state(|s| s.glass_spec());
         match self.runtime.step_frame(dt, glass) {
             Ok(Some(meta)) => {
+                let _ = reconcile_post_frame_recording(&mut self.runtime);
                 if self.runtime.take_ring_reattach() {
                     self.rune_surface
                         .attach_ring(self.runtime.ring_fd(), self.runtime.ring_byte_size());
@@ -583,6 +563,58 @@ impl LoopData {
 
 fn on_settings_key(state: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     state.handle_key(ev, tx)
+}
+
+/// Dispatches a pointer button event to `runtime`, arming post-frame outside-click cancellation
+/// on pointer release (so Rune's `on_press_tx` handlers run first during `step_frame`) and
+/// cancelling immediately on press if a text input already holds focus.
+pub fn dispatch_pointer_button(
+    runtime: &mut CpuPanelRuntime<SettingsState>,
+    x: f32,
+    y: f32,
+    button: PointerButton,
+    pressed: bool,
+) {
+    runtime.pointer_button(x, y, button, pressed);
+    if pressed {
+        let _ = runtime.update_state(|state, _| {
+            if state.recording_keybind.is_some() && state.has_focused_text_input() {
+                state.cancel_recording_keybind();
+                true
+            } else {
+                false
+            }
+        });
+    } else {
+        let _ = runtime.update_state(|state, _| {
+            if state.recording_keybind.is_some() {
+                state.pending_recording_cancel = Some(state.recording_generation);
+            }
+            false
+        });
+    }
+}
+
+/// Reconciles keybind recording state immediately after `CpuPanelRuntime::step_frame` drains
+/// queued pointer events: cancels recording if a text input gained focus or if a pointer release
+/// completed without hitting any keybind capture button.
+pub fn reconcile_post_frame_recording(runtime: &mut CpuPanelRuntime<SettingsState>) -> bool {
+    runtime.update_state(|state, _| {
+        let cancel_for_focus = state.recording_keybind.is_some() && state.has_focused_text_input();
+        let cancel_for_outside_click =
+            state
+                .pending_recording_cancel
+                .take()
+                .is_some_and(|armed_gen| {
+                    state.recording_keybind.is_some() && state.recording_generation == armed_gen
+                });
+        if cancel_for_focus || cancel_for_outside_click {
+            state.cancel_recording_keybind();
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Runs the standalone GPU-free Wayland `kylver-settings` application on `calloop`.

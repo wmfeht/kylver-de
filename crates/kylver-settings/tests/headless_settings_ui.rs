@@ -15,11 +15,12 @@ use kylver_services::{
 use kylver_settings::{
     ExtensionHealth, ExtensionSettingsDescriptor, InMemorySettingsHost, KylverSettingsHost,
     SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsPage, SettingsState, SingleInstanceServer,
-    key_event_to_chord, pages, try_focus_existing_at, view,
+    dispatch_pointer_button, key_event_to_chord, pages, reconcile_post_frame_recording,
+    try_focus_existing_at, view,
 };
 use kylver_shell_core::CpuPanelRuntime;
 use kylver_tokens::{ThemeOverride, TypeOverride, WallpaperFit};
-use rune::{FontSmoothing, Key, KeyEvent, Mods};
+use rune::{FontSmoothing, Key, KeyEvent, Mods, PointerButton};
 use serde_json::json;
 
 fn make_runtime(
@@ -1217,4 +1218,119 @@ fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
         "searching a non-selected extension's schema field must render its settings section, got {} elements",
         built.len()
     );
+}
+
+#[test]
+fn pointer_click_toggles_switches_and_cancels_keybind_recording() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Keybinds);
+
+    let step = |rt: &mut CpuPanelRuntime<SettingsState>| {
+        if let Some(commit) = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("step_frame")
+        {
+            rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+            let _ = reconcile_post_frame_recording(rt);
+        }
+    };
+    let click = |rt: &mut CpuPanelRuntime<SettingsState>, x: f32, y: f32| {
+        rt.pointer_move(x, y);
+        dispatch_pointer_button(rt, x, y, PointerButton::Primary, true);
+        dispatch_pointer_button(rt, x, y, PointerButton::Primary, false);
+        step(rt);
+    };
+
+    step(&mut rt);
+
+    // Discover the exact hit y-coordinates for the first two keybind capture buttons along the
+    // right-hand capture column (x = 815.0 in the 960x720 viewport).
+    let capture_x = 815.0_f32;
+    let mut first_btn: Option<(String, f32)> = None;
+    let mut second_btn: Option<(String, f32)> = None;
+    for y_step in (90..360).step_by(12) {
+        let y = y_step as f32;
+        let _ = rt.update_state(|s, _| {
+            s.cancel_recording_keybind();
+            true
+        });
+        step(&mut rt);
+        click(&mut rt, capture_x, y);
+        if let Some(hit_id) = rt.inspect_state(|s| s.recording_keybind.clone()) {
+            match (&first_btn, &second_btn) {
+                (None, _) => first_btn = Some((hit_id, y)),
+                (Some((first_id, _)), None) if *first_id != hit_id => {
+                    second_btn = Some((hit_id, y));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (first_id, first_y) = first_btn.expect("must hit first keybind capture button");
+    let (second_id, second_y) = second_btn.expect("must hit second keybind capture button");
+    assert_ne!(first_id, second_id);
+
+    // Reset recording state cleanly before exercising all 3 pointer interaction cases.
+    let _ = rt.update_state(|s, _| {
+        s.cancel_recording_keybind();
+        true
+    });
+    step(&mut rt);
+
+    // Click first capture button -> starts recording `first_id`.
+    click(&mut rt, capture_x, first_y);
+    assert_eq!(
+        rt.inspect_state(|s| s.recording_keybind.clone()),
+        Some(first_id.clone())
+    );
+
+    // (a) Clicking the active capture button again toggles recording OFF (must NOT restart on mouse-up).
+    click(&mut rt, capture_x, first_y);
+    assert_eq!(
+        rt.inspect_state(|s| s.recording_keybind.clone()),
+        None,
+        "clicking active capture button must toggle recording off"
+    );
+
+    // (b) Re-arm on `first_id`, then click `second_id` -> switches recording directly to `second_id`.
+    click(&mut rt, capture_x, first_y);
+    assert_eq!(
+        rt.inspect_state(|s| s.recording_keybind.clone()),
+        Some(first_id)
+    );
+    click(&mut rt, capture_x, second_y);
+    assert_eq!(
+        rt.inspect_state(|s| s.recording_keybind.clone()),
+        Some(second_id),
+        "clicking a different capture button must switch recording to the new action"
+    );
+
+    // (c) Clicking outside any capture button (topbar empty area) cancels recording.
+    click(&mut rt, 320.0, 20.0);
+    assert_eq!(
+        rt.inspect_state(|s| s.recording_keybind.clone()),
+        None,
+        "clicking outside any capture button must cancel recording"
+    );
+
+    // (d) Clicking into the left-rail search text input cancels recording on press/frame and
+    //     focuses `search_query`.
+    click(&mut rt, capture_x, first_y);
+    assert!(rt.inspect_state(|s| s.recording_keybind.is_some()));
+    rt.pointer_move(125.0, 68.0);
+    dispatch_pointer_button(&mut rt, 125.0, 68.0, PointerButton::Primary, true);
+    step(&mut rt);
+    assert!(
+        rt.inspect_state(|s| s.search_query.focused),
+        "clicking left-rail search box must focus search_query"
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.recording_keybind.clone()),
+        None,
+        "clicking into Search input must cancel active keybind recording"
+    );
+    dispatch_pointer_button(&mut rt, 125.0, 68.0, PointerButton::Primary, false);
+    step(&mut rt);
 }
