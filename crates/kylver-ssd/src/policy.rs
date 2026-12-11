@@ -281,27 +281,32 @@ impl SsdMetrics {
     /// and concentric inner corner radius math.
     #[must_use]
     pub fn from_tokens(tokens: &SemanticTokens) -> Self {
-        let norm = tokens.clone().normalized();
-        let titlebar_height = norm.space.bar_height.clamp(24.0, 44.0);
-        let tab_strip_height = (norm.space.bar_height - 2.0).clamp(22.0, 40.0);
+        let space = tokens.space.normalized();
+        let base_radius = if tokens.base_radius.is_finite() {
+            tokens.base_radius.clamp(0.0, 32.0)
+        } else {
+            4.0
+        };
+        let titlebar_height = space.bar_height.clamp(24.0, 44.0);
+        let tab_strip_height = (space.bar_height - 2.0).clamp(22.0, 40.0);
         let border_width_unfocused = DEFAULT_UNFOCUSED_BORDER_PX;
         let border_width_focused = DEFAULT_FOCUSED_BORDER_PX;
         let resize_handle_thickness = DEFAULT_RESIZE_HANDLE_PX;
 
-        let button_gap = norm.space.xs.clamp(2.0, 8.0);
-        let header_padding_x = norm.space.sm.clamp(4.0, 16.0);
-        let button_size = (titlebar_height - norm.space.xs * 2.0).clamp(18.0, 28.0);
-        let tab_gap = norm.space.xs.clamp(2.0, 8.0);
-        let tab_close_size = (tab_strip_height - norm.space.xs * 2.5).clamp(14.0, 22.0);
+        let button_gap = space.xs.clamp(2.0, 8.0);
+        let header_padding_x = space.sm.clamp(4.0, 16.0);
+        let button_size = (titlebar_height - space.xs * 2.0).clamp(18.0, 28.0);
+        let tab_gap = space.xs.clamp(2.0, 8.0);
+        let tab_close_size = (tab_strip_height - space.xs * 2.5).clamp(14.0, 22.0);
 
         // Window frame outer radius uses `2 × base_radius` (8px at default 4px / 100% roundness,
         // 0px at 0% roundness, 16px at 200% roundness).
-        let outer_base = norm.base_radius * 2.0;
-        let outer_radius = norm.scaled_radius(outer_base);
+        let outer_base = base_radius * 2.0;
+        let outer_radius = tokens.scaled_radius(outer_base);
         let inner_radius_unfocused =
-            norm.concentric_inner_radius(outer_base, border_width_unfocused);
-        let inner_radius_focused = norm.concentric_inner_radius(outer_base, border_width_focused);
-        let button_radius = norm.scaled_radius(norm.base_radius);
+            tokens.concentric_inner_radius(outer_base, border_width_unfocused);
+        let inner_radius_focused = tokens.concentric_inner_radius(outer_base, border_width_focused);
+        let button_radius = tokens.scaled_radius(base_radius);
 
         Self {
             titlebar_height,
@@ -608,5 +613,98 @@ mod tests {
         assert_eq!(m200.inner_radius_unfocused, 15.0);
         assert_eq!(m200.inner_radius_focused, 14.0);
         assert_eq!(m200.button_radius, 8.0);
+    }
+
+    #[test]
+    fn from_tokens_matches_normalized_bit_for_bit_for_edge_and_non_finite_values() {
+        let mut cases = Vec::new();
+        cases.push(SemanticTokens::dark_default());
+
+        let mut non_finite = SemanticTokens::dark_default();
+        non_finite.base_radius = f32::NAN;
+        non_finite.roundness = f32::INFINITY;
+        non_finite.space.bar_height = f32::NAN;
+        non_finite.space.xs = f32::NEG_INFINITY;
+        non_finite.space.sm = f32::INFINITY;
+        cases.push(non_finite);
+
+        let mut negative = SemanticTokens::dark_default();
+        negative.base_radius = -12.5;
+        negative.roundness = -0.5;
+        negative.space.bar_height = -10.0;
+        negative.space.xs = -4.0;
+        negative.space.sm = -2.0;
+        cases.push(negative);
+
+        let mut huge = SemanticTokens::dark_default();
+        huge.base_radius = 999.0;
+        huge.roundness = 42.0;
+        huge.space.bar_height = 500.0;
+        huge.space.xs = 250.0;
+        huge.space.sm = 300.0;
+        cases.push(huge);
+
+        let mut fractional = SemanticTokens::dark_default();
+        fractional.base_radius = 7.25;
+        fractional.roundness = 1.37;
+        fractional.space.bar_height = 31.5;
+        fractional.space.xs = 3.25;
+        fractional.space.sm = 9.75;
+        cases.push(fractional);
+
+        for raw in &cases {
+            let direct = SsdMetrics::from_tokens(raw);
+            let normalized = SsdMetrics::from_tokens(&raw.clone().normalized());
+            assert_eq!(
+                direct.titlebar_height.to_bits(),
+                normalized.titlebar_height.to_bits()
+            );
+            assert_eq!(
+                direct.tab_strip_height.to_bits(),
+                normalized.tab_strip_height.to_bits()
+            );
+            assert_eq!(
+                direct.border_width_unfocused.to_bits(),
+                normalized.border_width_unfocused.to_bits()
+            );
+            assert_eq!(
+                direct.border_width_focused.to_bits(),
+                normalized.border_width_focused.to_bits()
+            );
+            assert_eq!(
+                direct.resize_handle_thickness.to_bits(),
+                normalized.resize_handle_thickness.to_bits()
+            );
+            assert_eq!(
+                direct.button_size.to_bits(),
+                normalized.button_size.to_bits()
+            );
+            assert_eq!(direct.button_gap.to_bits(), normalized.button_gap.to_bits());
+            assert_eq!(
+                direct.header_padding_x.to_bits(),
+                normalized.header_padding_x.to_bits()
+            );
+            assert_eq!(direct.tab_gap.to_bits(), normalized.tab_gap.to_bits());
+            assert_eq!(
+                direct.tab_close_size.to_bits(),
+                normalized.tab_close_size.to_bits()
+            );
+            assert_eq!(
+                direct.outer_radius.to_bits(),
+                normalized.outer_radius.to_bits()
+            );
+            assert_eq!(
+                direct.inner_radius_unfocused.to_bits(),
+                normalized.inner_radius_unfocused.to_bits()
+            );
+            assert_eq!(
+                direct.inner_radius_focused.to_bits(),
+                normalized.inner_radius_focused.to_bits()
+            );
+            assert_eq!(
+                direct.button_radius.to_bits(),
+                normalized.button_radius.to_bits()
+            );
+        }
     }
 }

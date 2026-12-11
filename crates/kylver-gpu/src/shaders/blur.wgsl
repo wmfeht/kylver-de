@@ -4,9 +4,9 @@
 struct BlurUniforms {
     // `[rect.x, rect.y, rect.width, rect.height]` in output pixels.
     rect: vec4<f32>,
-    // `[output_width, output_height, corner_radius_px, opacity]` (`opacity` in `0.0..=1.0`).
+    // `[target_width, target_height, corner_radius_px, opacity]` (`opacity` in `0.0..=1.0`).
     output_and_style: vec4<f32>,
-    // `[dir_x, dir_y, blur_radius_px, blur_sigma]` for separable Gaussian blur passes.
+    // `[step_uv_x, step_uv_y, tap_count, center_weight]` for separable Gaussian blur passes.
     blur_params: vec4<f32>,
     // `[uv_min_x, uv_min_y, uv_max_x, uv_max_y]` clamped texture sampling bounds.
     uv_bounds: vec4<f32>,
@@ -16,6 +16,9 @@ struct BlurUniforms {
     shadow_params: vec4<f32>,
     // Straight RGBA drop-shadow color `[r, g, b, a]` (linearized on sRGB targets).
     shadow_color: vec4<f32>,
+    // Up to 16 CPU-precomputed normalized linear-filter taps packed 2 per vec4:
+    // `[offset_a, weight_a, offset_b, weight_b]`.
+    taps: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0)
@@ -55,47 +58,41 @@ fn approx_erf(x: f32) -> f32 {
     return s * (1.0 - poly * exp(-ax * ax));
 }
 
-// Separable 1D Gaussian blur using hardware linear-filter tap pairing.
-// Scissor-clipped on the host to each region's padded bounding box.
+// Separable 1D Gaussian blur using CPU-precomputed normalized linear-filter tap offsets/weights
+// (zero `exp()` or division inside the fragment loop). Scissor-clipped on the host to each
+// region's half-resolution padded bounding box.
 @fragment
 fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let inv_size = vec2<f32>(1.0, 1.0) / max(u.output_and_style.xy, vec2<f32>(1.0, 1.0));
     let base_uv = pos.xy * inv_size;
     let uv_min = u.uv_bounds.xy;
     let uv_max = u.uv_bounds.zw;
-    let step_uv = u.blur_params.xy * inv_size;
-    let radius = i32(clamp(u.blur_params.z, 1.0, 64.0));
-    let sigma = max(u.blur_params.w, 0.5);
-    let inv_two_sigma_sq = 0.5 / (sigma * sigma);
+    let step_uv = u.blur_params.xy;
+    let tap_count = i32(clamp(u.blur_params.z, 0.0, 16.0));
+    let center_weight = u.blur_params.w;
 
-    var acc = textureSampleLevel(src_tex, src_sampler, clamp(base_uv, uv_min, uv_max), 0.0);
-    var weight_sum = 1.0;
+    var acc = textureSampleLevel(src_tex, src_sampler, clamp(base_uv, uv_min, uv_max), 0.0) * center_weight;
 
-    for (var i: i32 = 1; i <= radius; i = i + 2) {
-        let fi = f32(i);
-        let w1 = exp(-(fi * fi) * inv_two_sigma_sq);
-        if (i + 1 <= radius) {
-            let fi2 = f32(i + 1);
-            let w2 = exp(-(fi2 * fi2) * inv_two_sigma_sq);
-            let w_pair = w1 + w2;
-            let offset = (fi * w1 + fi2 * w2) / max(w_pair, 1e-6);
-            let uv_pos = clamp(base_uv + step_uv * offset, uv_min, uv_max);
-            let uv_neg = clamp(base_uv - step_uv * offset, uv_min, uv_max);
-            let s_pos = textureSampleLevel(src_tex, src_sampler, uv_pos, 0.0);
-            let s_neg = textureSampleLevel(src_tex, src_sampler, uv_neg, 0.0);
-            acc = acc + (s_pos + s_neg) * w_pair;
-            weight_sum = weight_sum + 2.0 * w_pair;
-        } else {
-            let uv_pos = clamp(base_uv + step_uv * fi, uv_min, uv_max);
-            let uv_neg = clamp(base_uv - step_uv * fi, uv_min, uv_max);
-            let s_pos = textureSampleLevel(src_tex, src_sampler, uv_pos, 0.0);
-            let s_neg = textureSampleLevel(src_tex, src_sampler, uv_neg, 0.0);
-            acc = acc + (s_pos + s_neg) * w1;
-            weight_sum = weight_sum + 2.0 * w1;
+    for (var k: i32 = 0; k < 8; k = k + 1) {
+        let base_idx = k * 2;
+        if (base_idx >= tap_count) {
+            break;
+        }
+        let pack = u.taps[k];
+        let delta_a = step_uv * pack.x;
+        let s_pos_a = textureSampleLevel(src_tex, src_sampler, clamp(base_uv + delta_a, uv_min, uv_max), 0.0);
+        let s_neg_a = textureSampleLevel(src_tex, src_sampler, clamp(base_uv - delta_a, uv_min, uv_max), 0.0);
+        acc = acc + (s_pos_a + s_neg_a) * pack.y;
+
+        if (base_idx + 1 < tap_count) {
+            let delta_b = step_uv * pack.z;
+            let s_pos_b = textureSampleLevel(src_tex, src_sampler, clamp(base_uv + delta_b, uv_min, uv_max), 0.0);
+            let s_neg_b = textureSampleLevel(src_tex, src_sampler, clamp(base_uv - delta_b, uv_min, uv_max), 0.0);
+            acc = acc + (s_pos_b + s_neg_b) * pack.w;
         }
     }
 
-    return acc / max(weight_sum, 1e-6);
+    return acc;
 }
 
 // Rounded-SDF frosted-glass backdrop composite (premultiplied alpha output).

@@ -1919,6 +1919,7 @@ fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
         include_cursor: false,
         exclude_capture_ui: false,
         only_window: None,
+        target_source_key: None,
     };
 
     // 1. Legal Wayland sequence: `attach(buf1) -> commit() -> buf1.destroy()` while keeping the

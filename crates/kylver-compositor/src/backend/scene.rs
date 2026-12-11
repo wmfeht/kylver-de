@@ -122,6 +122,11 @@ pub struct StageBRenderOptions {
     /// When `Some(id)`, isolates rendering to the specified window (and its popups) without shell
     /// panels or other overlapping windows.
     pub only_window: Option<WindowId>,
+    /// Optional stable `(source_id, generation)` key identifying the caller's `target_view` when
+    /// it supports `TEXTURE_BINDING` (e.g. a DRM [`kylver_gpu::ScanoutSlot`]), enabling
+    /// [`BackdropBlurPipeline::encode_region_backdrop_cached`] to reuse its source `BindGroup`
+    /// across steady-state frames with zero allocations.
+    pub target_source_key: Option<(u64, u64)>,
 }
 
 impl StageBRenderOptions {
@@ -132,6 +137,7 @@ impl StageBRenderOptions {
             include_cursor: true,
             exclude_capture_ui: false,
             only_window: None,
+            target_source_key: None,
         }
     }
 }
@@ -299,6 +305,7 @@ struct PendingSsdDraw {
     pose: WindowPose,
     start: usize,
     end: usize,
+    content_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -385,7 +392,21 @@ pub struct StageBSceneHost {
     intermediate_target: Option<PooledRenderTarget>,
     capture_target: Option<PooledRenderTarget>,
     next_target_generation: u64,
+    cached_theme: Option<(u64, SemanticTokens, SsdMetrics)>,
     ssd_instance_scratch: Vec<Instance>,
+    live_ids_scratch: HashSet<WindowId>,
+    active_dmabuf_set_scratch: HashSet<ClientBufferId>,
+    visited_surfaces_scratch: HashSet<ObjectId>,
+    root_surfaces_scratch: Vec<WlSurface>,
+    all_surfaces_scratch: Vec<WlSurface>,
+    pruned_retired_scratch: Vec<ClientBufferId>,
+    scanout_candidates_scratch: Vec<ScanoutCandidateSurface>,
+    scanout_blockers_scratch: Vec<OverlayBlocker>,
+    scanout_ordered_scratch: Vec<(WindowId, WindowPose)>,
+    ordered_windows_scratch: Vec<OrderedVisibleWindow>,
+    seen_windows_scratch: HashSet<WindowId>,
+    window_ssd_specs_scratch: HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
+    active_fades_scratch: HashMap<WindowId, ActiveCrossfadeDraw>,
 }
 
 impl StageBSceneHost {
@@ -432,7 +453,21 @@ impl StageBSceneHost {
             intermediate_target: None,
             capture_target: None,
             next_target_generation: 1,
+            cached_theme: None,
             ssd_instance_scratch: Vec::new(),
+            live_ids_scratch: HashSet::new(),
+            active_dmabuf_set_scratch: HashSet::new(),
+            visited_surfaces_scratch: HashSet::new(),
+            root_surfaces_scratch: Vec::new(),
+            all_surfaces_scratch: Vec::new(),
+            pruned_retired_scratch: Vec::new(),
+            scanout_candidates_scratch: Vec::new(),
+            scanout_blockers_scratch: Vec::new(),
+            scanout_ordered_scratch: Vec::new(),
+            ordered_windows_scratch: Vec::new(),
+            seen_windows_scratch: HashSet::new(),
+            window_ssd_specs_scratch: HashMap::new(),
+            active_fades_scratch: HashMap::new(),
         })
     }
 
@@ -1229,10 +1264,17 @@ impl StageBSceneHost {
         state: &mut KylverState,
     ) -> SyncedSurfaceBuffers {
         let mut synced = SyncedSurfaceBuffers::default();
-        let mut active_dmabuf_set: HashSet<ClientBufferId> = HashSet::new();
-        let mut visited_surfaces: HashSet<ObjectId> = HashSet::new();
+        let mut active_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
+        let mut visited_surfaces = std::mem::take(&mut self.visited_surfaces_scratch);
+        let mut root_surfaces = std::mem::take(&mut self.root_surfaces_scratch);
+        let mut all_surfaces = std::mem::take(&mut self.all_surfaces_scratch);
+        let mut pruned_retired_ids = std::mem::take(&mut self.pruned_retired_scratch);
 
-        let mut root_surfaces: Vec<WlSurface> = Vec::new();
+        active_dmabuf_set.clear();
+        visited_surfaces.clear();
+        root_surfaces.clear();
+        all_surfaces.clear();
+        pruned_retired_ids.clear();
 
         for win in state.core.windows_back_to_front() {
             if let Some(managed) = state.windows.get(&win.id) {
@@ -1268,8 +1310,7 @@ impl StageBSceneHost {
         }
 
         // Expand every root surface into its full subsurface tree and sync each unique surface.
-        let mut all_surfaces: Vec<WlSurface> = Vec::new();
-        for root in root_surfaces {
+        for root in root_surfaces.drain(..) {
             with_surface_tree_downward(
                 &root,
                 (),
@@ -1294,10 +1335,10 @@ impl StageBSceneHost {
                 synced.surfaces.insert(surface.id(), resolved);
             }
         }
+        all_surfaces.clear();
 
         // Prune retired commit-then-destroy buffers, SHM commits, and fallback tracking for
         // surfaces that are no longer live, evicting their GPU textures cleanly.
-        let mut pruned_retired_ids: Vec<ClientBufferId> = Vec::new();
         self.retired_surface_buffers.retain(|surf_id, (_, cid)| {
             if visited_surfaces.contains(surf_id) {
                 true
@@ -1306,11 +1347,22 @@ impl StageBSceneHost {
                 false
             }
         });
-        self.evict_client_buffers(&pruned_retired_ids);
+        if !pruned_retired_ids.is_empty() {
+            self.evict_client_buffers(&pruned_retired_ids);
+            pruned_retired_ids.clear();
+        }
         self.shm_commits
             .retain(|(surf_id, _), _| visited_surfaces.contains(surf_id));
         self.fallback_surfaces
             .retain(|surf_id, _| visited_surfaces.contains(surf_id));
+
+        visited_surfaces.clear();
+        active_dmabuf_set.clear();
+        self.active_dmabuf_set_scratch = active_dmabuf_set;
+        self.visited_surfaces_scratch = visited_surfaces;
+        self.root_surfaces_scratch = root_surfaces;
+        self.all_surfaces_scratch = all_surfaces;
+        self.pruned_retired_scratch = pruned_retired_ids;
 
         synced
     }
@@ -1322,15 +1374,16 @@ impl StageBSceneHost {
         state: &KylverState,
         caps: &OutputScanoutCaps,
     ) -> DirectScanoutDecision {
-        let mut candidates = Vec::new();
-        let mut blockers = Vec::new();
+        self.scanout_candidates_scratch.clear();
+        self.scanout_blockers_scratch.clear();
+        self.scanout_ordered_scratch.clear();
 
         let has_fullscreen = state.core.has_active_fullscreen();
         let phys_scale = caps.scale.max(0.05);
 
         // 1. Capture & global interactive drag/crossfade blockers.
         if state.capture.has_work_due() || state.capture.is_recording() {
-            blockers.push(OverlayBlocker {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind: OverlayBlockerKind::CaptureInProgress,
                 rect: caps.output_rect(),
                 visible: true,
@@ -1344,7 +1397,7 @@ impl StageBSceneHost {
             || state.core.is_overview_active()
             || state.reconciler.is_workspace_sliding()
         {
-            blockers.push(OverlayBlocker {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind: OverlayBlockerKind::ActiveDragOrCrossfade,
                 rect: Rect::default(),
                 visible: true,
@@ -1373,7 +1426,7 @@ impl StageBSceneHost {
                     _ => OverlayBlockerKind::ShellPanel,
                 },
             };
-            blockers.push(OverlayBlocker {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind,
                 rect: scale_rect(panel_geometry_rect(panel), phys_scale),
                 visible: panel.visible,
@@ -1389,7 +1442,7 @@ impl StageBSceneHost {
             }
             let geo = or_win.geometry();
             if geo.size.w > 0 && geo.size.h > 0 {
-                blockers.push(OverlayBlocker {
+                self.scanout_blockers_scratch.push(OverlayBlocker {
                     kind: OverlayBlockerKind::ShellPanel,
                     rect: scale_rect(
                         Rect::new(
@@ -1413,7 +1466,7 @@ impl StageBSceneHost {
             && (state.is_pointer_locked()
                 || matches!(state.cursor_status, CursorImageStatus::Hidden));
         if !cursor_hidden {
-            blockers.push(OverlayBlocker {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind: OverlayBlockerKind::SoftwareCursor,
                 rect: scale_rect(
                     Rect::new(
@@ -1431,20 +1484,17 @@ impl StageBSceneHost {
         }
 
         // 5. Managed client window candidates in back-to-front stacking order.
-        let mut ordered: Vec<(WindowId, WindowPose)> = state
-            .core
-            .windows_back_to_front()
-            .into_iter()
-            .map(|win| {
+        self.scanout_ordered_scratch
+            .extend(state.core.windows_back_to_front().into_iter().map(|win| {
                 let pose = state
                     .visual_pose(win.id)
                     .unwrap_or_else(|| win.desired_pose.clone());
                 (win.id, pose)
-            })
-            .collect();
-        ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
+            }));
+        self.scanout_ordered_scratch
+            .sort_by_key(|(id, pose)| (pose.z_index, *id));
 
-        for (win_id, pose) in ordered {
+        for &(win_id, ref pose) in &self.scanout_ordered_scratch {
             let Some(managed) = state.windows.get(&win_id) else {
                 continue;
             };
@@ -1492,25 +1542,30 @@ impl StageBSceneHost {
                 .acquire_point
                 .is_some();
 
-            candidates.push(ScanoutCandidateSurface {
-                window_id: win_id,
-                buffer_id: buffer_id.0,
-                rect: phys_rect,
-                scale: pose.scale,
-                rotation: pose.rotation,
-                opacity: pose.opacity,
-                is_opaque: info.is_opaque,
-                fourcc: info.fourcc,
-                modifier: info.modifier,
-                buffer_transform: info.buffer_transform,
-                has_ssd,
-                has_subsurfaces_or_popups: has_popups || has_subsurfaces,
-                has_active_animation_or_crossfade: has_animation,
-                requires_explicit_sync,
-            });
+            self.scanout_candidates_scratch
+                .push(ScanoutCandidateSurface {
+                    window_id: win_id,
+                    buffer_id: buffer_id.0,
+                    rect: phys_rect,
+                    scale: pose.scale,
+                    rotation: pose.rotation,
+                    opacity: pose.opacity,
+                    is_opaque: info.is_opaque,
+                    fourcc: info.fourcc,
+                    modifier: info.modifier,
+                    buffer_transform: info.buffer_transform,
+                    has_ssd,
+                    has_subsurfaces_or_popups: has_popups || has_subsurfaces,
+                    has_active_animation_or_crossfade: has_animation,
+                    requires_explicit_sync,
+                });
         }
 
-        let decision = evaluate_direct_scanout(caps, &candidates, &blockers);
+        let decision = evaluate_direct_scanout(
+            caps,
+            &self.scanout_candidates_scratch,
+            &self.scanout_blockers_scratch,
+        );
         self.scanout_stats.record(decision);
         decision
     }
@@ -1548,6 +1603,44 @@ impl StageBSceneHost {
         output_size: (u32, u32),
         options: StageBRenderOptions,
     ) -> Result<StageBFrameReport, GpuError> {
+        self.render_frame_into_view_with_cmds(
+            state,
+            panel_host,
+            target_view,
+            target_texture,
+            target_format,
+            output_size,
+            options,
+            None,
+            None,
+        )
+    }
+
+    /// Encodes and submits a complete Stage B compositor frame into `target_view` along with
+    /// optional caller-provided `pre_submit_cmd` / `post_submit_cmd` command buffers (e.g. DRM
+    /// scanout foreign-queue acquire and release barriers) in **one** `wgpu::Queue::submit` call:
+    /// `[pre_submit_cmd?, dmabuf_acquire?, scene_and_blur, dmabuf_release?, post_submit_cmd?]`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or any encoding/renderer
+    /// initialization error from [`MemfdPanelHost`], [`SceneCompositor`], or
+    /// [`BackdropBlurPipeline`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the Stage B single-submit presentation contract threading state, panel host, target, options, and optional pre/post barrier commands"
+    )]
+    pub fn render_frame_into_view_with_cmds(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        output_size: (u32, u32),
+        options: StageBRenderOptions,
+        pre_submit_cmd: Option<wgpu::CommandBuffer>,
+        post_submit_cmd: Option<wgpu::CommandBuffer>,
+    ) -> Result<StageBFrameReport, GpuError> {
         if panel_host.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -1561,8 +1654,16 @@ impl StageBSceneHost {
 
         let now = Instant::now();
         let theme_snapshot = state.theme_store.snapshot();
-        let tokens = theme_snapshot.tokens.clone().normalized();
         let theme_revision = theme_snapshot.revision;
+        let needs_theme_refresh = self
+            .cached_theme
+            .as_ref()
+            .is_none_or(|(rev, _, _)| *rev != theme_revision);
+        if needs_theme_refresh {
+            let normalized = theme_snapshot.tokens.clone().normalized();
+            let metrics = SsdMetrics::from_tokens(&normalized);
+            self.cached_theme = Some((theme_revision, normalized, metrics));
+        }
 
         self.compositor.begin_frame();
         self.backdrop_blur.begin_frame();
@@ -1573,14 +1674,19 @@ impl StageBSceneHost {
         }
 
         // Prune closed windows from snapshots, crossfades, SSD builder, decoration host, and
-        // compositor SSD cache.
-        let live_ids: HashSet<WindowId> = state
-            .windows
-            .keys()
-            .copied()
-            .chain(state.core.window_order().iter().copied())
-            .collect();
+        // compositor SSD cache using reusable scratch set (0 steady-state heap allocations).
+        let mut live_ids = std::mem::take(&mut self.live_ids_scratch);
+        live_ids.clear();
+        live_ids.extend(
+            state
+                .windows
+                .keys()
+                .copied()
+                .chain(state.core.window_order().iter().copied()),
+        );
         self.prune_closed_windows(&live_ids);
+        live_ids.clear();
+        self.live_ids_scratch = live_ids;
 
         // 1. Sync pending `kylver-shell` panels and unprivileged `kylver_rune_surface_v1` windows
         //    (registrations, resizes, rings, and commits) and encode each dirty Rune surface
@@ -1619,80 +1725,127 @@ impl StageBSceneHost {
         self.update_window_snapshots(state, &synced, now);
 
         // Keep any DMA-BUF texture referenced by an active crossfade in the barrier list.
-        let mut active_dmabuf_set: HashSet<ClientBufferId> =
-            synced.active_dmabuf_ids.iter().copied().collect();
-        for fade in self.crossfades.values() {
-            if let SceneTextureKey::ClientBuffer(id) = fade.old_texture_key
-                && active_dmabuf_set.insert(id)
-            {
-                synced.active_dmabuf_ids.push(id);
+        if !self.crossfades.is_empty() {
+            self.active_dmabuf_set_scratch.clear();
+            self.active_dmabuf_set_scratch
+                .extend(synced.active_dmabuf_ids.iter().copied());
+            for fade in self.crossfades.values() {
+                if let SceneTextureKey::ClientBuffer(id) = fade.old_texture_key
+                    && self.active_dmabuf_set_scratch.insert(id)
+                {
+                    synced.active_dmabuf_ids.push(id);
+                }
             }
+            self.active_dmabuf_set_scratch.clear();
         }
 
         // 3. Collect ordered visible windows back-to-front (including overview cards and outgoing
         //    workspace-slide windows) and pre-sync Stage B `SsdSceneBuilder` chrome for floating
         //    titlebars / tab strips (or fallback borders when Luau decoration overlay is absent).
-        let ordered_windows = collect_visible_windows(state, options.only_window);
+        collect_visible_windows_into(
+            state,
+            options.only_window,
+            &mut self.ordered_windows_scratch,
+            &mut self.seen_windows_scratch,
+        );
+        let ordered_windows = std::mem::take(&mut self.ordered_windows_scratch);
 
         self.ssd_instance_scratch.clear();
-        let mut window_ssd_specs: HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)> =
-            HashMap::with_capacity(ordered_windows.len());
-        for item in &ordered_windows {
-            let win_id = item.id;
-            let hovered = self.ssd_hover.hovered_zone_for(win_id);
-            let Some(spec) =
-                build_ssd_window_spec_with_policy(state, win_id, hovered, self.ssd_negotiation)
-            else {
-                continue;
-            };
-            let has_luau_overlay = self
-                .window_decorations
-                .get(&win_id)
-                .and_then(|p| p.overlay)
-                .is_some();
-            // FloatingTitlebar and TabStrip always render interactive Stage B `SsdSceneBuilder`
-            // chrome; TilingBorder defers to Luau `DecorationRenderHost` when active so windows
-            // never draw double borders.
-            let use_ssd_builder = match spec.style {
-                DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => !item.in_overview,
-                DecorationStyle::TilingBorder => !has_luau_overlay && !item.in_overview,
-                DecorationStyle::None => false,
-            };
-            let pending_draw = if use_ssd_builder {
-                let instances = self.ssd_builder.sync_window(&spec, &tokens, theme_revision);
-                if instances.is_empty() {
-                    None
-                } else {
-                    let start = self.ssd_instance_scratch.len();
-                    self.ssd_instance_scratch.extend_from_slice(instances);
-                    let end = self.ssd_instance_scratch.len();
-                    Some(PendingSsdDraw {
-                        window_id: win_id,
-                        pose: item.pose.clone(),
-                        start,
-                        end,
-                    })
-                }
-            } else {
-                None
-            };
-            window_ssd_specs.insert(win_id, (spec, pending_draw));
-        }
+        let mut window_ssd_specs = std::mem::take(&mut self.window_ssd_specs_scratch);
+        window_ssd_specs.clear();
 
-        // 4. Inspect visible shell panels per layer (back-to-front) and check if any panel needs
-        //    frosted-glass backdrop blur.
+        let (clear_color, drop_preview_color, pad_color, ssd_metrics, panel_specs) = {
+            let Some((_, ref tokens, ssd_metrics)) = self.cached_theme else {
+                unreachable!("cached_theme was populated immediately above");
+            };
+            for item in &ordered_windows {
+                let win_id = item.id;
+                let hovered = self.ssd_hover.hovered_zone_for(win_id);
+                let Some(spec) =
+                    build_ssd_window_spec_with_policy(state, win_id, hovered, self.ssd_negotiation)
+                else {
+                    continue;
+                };
+                let has_luau_overlay = self
+                    .window_decorations
+                    .get(&win_id)
+                    .and_then(|p| p.overlay)
+                    .is_some();
+                // FloatingTitlebar and TabStrip always render interactive Stage B `SsdSceneBuilder`
+                // chrome; TilingBorder defers to Luau `DecorationRenderHost` when active so windows
+                // never draw double borders.
+                let use_ssd_builder = match spec.style {
+                    DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => {
+                        !item.in_overview
+                    }
+                    DecorationStyle::TilingBorder => !has_luau_overlay && !item.in_overview,
+                    DecorationStyle::None => false,
+                };
+                let pending_draw = if use_ssd_builder {
+                    let (instances, content_revision) =
+                        self.ssd_builder
+                            .sync_window_with_revision(&spec, tokens, theme_revision);
+                    if instances.is_empty() {
+                        None
+                    } else {
+                        let start = self.ssd_instance_scratch.len();
+                        self.ssd_instance_scratch.extend_from_slice(instances);
+                        let end = self.ssd_instance_scratch.len();
+                        Some(PendingSsdDraw {
+                            window_id: win_id,
+                            pose: item.pose.clone(),
+                            start,
+                            end,
+                            content_revision,
+                        })
+                    }
+                } else {
+                    None
+                };
+                window_ssd_specs.insert(win_id, (spec, pending_draw));
+            }
+
+            // 4. Inspect visible shell panels per layer (back-to-front) and check if any panel needs
+            //    frosted-glass backdrop blur.
+            let has_fullscreen = state.core.has_active_fullscreen();
+            let panel_specs = collect_visible_panel_draws(
+                state,
+                panel_host_ref,
+                tokens,
+                output_size,
+                isolating_window,
+                has_fullscreen,
+                options.exclude_capture_ui,
+            );
+            let clear_color = [
+                tokens.surface.base.r,
+                tokens.surface.base.g,
+                tokens.surface.base.b,
+                1.0,
+            ];
+            let drop_preview_color = [
+                tokens.border.accent.r,
+                tokens.border.accent.g,
+                tokens.border.accent.b,
+                DROP_PREVIEW_ALPHA,
+            ];
+            let pad_color = [
+                tokens.surface.base.r,
+                tokens.surface.base.g,
+                tokens.surface.base.b,
+                tokens.surface.base.a,
+            ];
+            (
+                clear_color,
+                drop_preview_color,
+                pad_color,
+                ssd_metrics,
+                panel_specs,
+            )
+        };
+
         let has_fullscreen = state.core.has_active_fullscreen();
         let overview_active = state.core.is_overview_active();
-        let panel_specs = collect_visible_panel_draws(
-            state,
-            panel_host_ref,
-            &tokens,
-            output_size,
-            isolating_window,
-            has_fullscreen,
-            options.exclude_capture_ui,
-        );
-
         let any_panel_wants_blur = panel_specs.iter().any(|p| p.blur_region.blur_px > 0);
         let target_supports_sampling = target_texture
             .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
@@ -1706,15 +1859,12 @@ impl StageBSceneHost {
             None
         };
 
-        let clear_color = [
-            tokens.surface.base.r,
-            tokens.surface.base.g,
-            tokens.surface.base.b,
-            1.0,
-        ];
-        let ssd_metrics = SsdMetrics::from_tokens(&tokens);
-
         let active_view = taken_intermediate.as_ref().map_or(target_view, |t| &t.view);
+        let blur_source_key = taken_intermediate
+            .as_ref()
+            .map_or(options.target_source_key, |inter| {
+                Some((INTERMEDIATE_SCENE_VIEW_ID, inter.generation))
+            });
 
         let mut scene_passes_encoded = 0_usize;
         let mut total_blur_stats = BlurPassStats {
@@ -1728,10 +1878,13 @@ impl StageBSceneHost {
 
         // Pre-resolve active crossfades so we don't need `&mut self` while `pending_items`
         // borrows `&self.ssd_instance_scratch` and `&self.decoration_host`.
-        let mut active_fades: HashMap<WindowId, ActiveCrossfadeDraw> = HashMap::new();
-        for item in &ordered_windows {
-            if let Some(fade) = self.active_crossfade(item.id, now) {
-                active_fades.insert(item.id, fade);
+        let mut active_fades = std::mem::take(&mut self.active_fades_scratch);
+        active_fades.clear();
+        if !self.crossfades.is_empty() {
+            for item in &ordered_windows {
+                if let Some(fade) = self.active_crossfade(item.id, now) {
+                    active_fades.insert(item.id, fade);
+                }
             }
         }
 
@@ -1784,6 +1937,9 @@ impl StageBSceneHost {
                         if let Some(inter) = taken_intermediate {
                             self.intermediate_target = Some(inter);
                         }
+                        self.ordered_windows_scratch = ordered_windows;
+                        self.window_ssd_specs_scratch = window_ssd_specs;
+                        self.active_fades_scratch = active_fades;
                         return Err(err);
                     }
                     scene_passes_encoded += 1;
@@ -1801,10 +1957,11 @@ impl StageBSceneHost {
                             && panel.blur_region.shadow_color[3] > 0.0);
                     if needs_backdrop {
                         flush_scene_items!(true);
-                        match self.backdrop_blur.encode_region_backdrop(
+                        match self.backdrop_blur.encode_region_backdrop_cached(
                             ctx,
                             &mut encoder,
                             active_view,
+                            blur_source_key,
                             active_view,
                             target_format,
                             output_size,
@@ -1815,6 +1972,9 @@ impl StageBSceneHost {
                                 if let Some(inter) = taken_intermediate {
                                     self.intermediate_target = Some(inter);
                                 }
+                                self.ordered_windows_scratch = ordered_windows;
+                                self.window_ssd_specs_scratch = window_ssd_specs;
+                                self.active_fades_scratch = active_fades;
                                 return Err(err);
                             }
                         }
@@ -1866,12 +2026,6 @@ impl StageBSceneHost {
         } else {
             None
         };
-        let drop_preview_color = [
-            tokens.border.accent.r,
-            tokens.border.accent.g,
-            tokens.border.accent.b,
-            DROP_PREVIEW_ALPHA,
-        ];
         let grabbed_id = state.core.grabbed_window();
         let mut drop_preview_emitted = false;
 
@@ -1891,12 +2045,6 @@ impl StageBSceneHost {
             };
 
         // Layer 3: Managed windows back-to-front (outgoing workspace slots behind active slots).
-        let pad_color = [
-            tokens.surface.base.r,
-            tokens.surface.base.g,
-            tokens.surface.base.b,
-            tokens.surface.base.a,
-        ];
         for item in &ordered_windows {
             let win_id = item.id;
             let pose = &item.pose;
@@ -2132,6 +2280,7 @@ impl StageBSceneHost {
                     window_id: ssd.window_id,
                     pose: ssd.pose.clone(),
                     instances: &self.ssd_instance_scratch[ssd.start..ssd.end],
+                    content_revision: Some(ssd.content_revision),
                 }));
             } else if let Some(plan) = deco_plan
                 && let Some((surf_id, mode, tw, th)) = plan.overlay
@@ -2421,8 +2570,13 @@ impl StageBSceneHost {
             scene_passes_encoded += 1;
         }
 
-        // 6. Bracket with DMA-BUF foreign-queue acquire/release barriers and submit ALL command
-        //    buffers in ONE `ctx.queue().submit(...)` call!
+        // Return reusable scratch buffers to `self` before finishing.
+        self.ordered_windows_scratch = ordered_windows;
+        self.window_ssd_specs_scratch = window_ssd_specs;
+        self.active_fades_scratch = active_fades;
+
+        // 6. Bracket with DMA-BUF foreign-queue acquire/release barriers and any caller-provided
+        //    pre/post scanout barriers, submitting ALL command buffers in ONE `ctx.queue().submit`.
         let active_dmabuf_textures: Vec<&ImportedClientTexture> = synced
             .active_dmabuf_ids
             .iter()
@@ -2434,15 +2588,14 @@ impl StageBSceneHost {
         let scene_cmd = encoder.finish();
         let release_cmd = encode_foreign_queue_release(ctx, &active_dmabuf_textures);
 
-        let mut submit_batch: Vec<wgpu::CommandBuffer> = Vec::with_capacity(3);
-        if let Some(cmd) = acquire_cmd {
-            submit_batch.push(cmd);
-        }
-        submit_batch.push(scene_cmd);
-        if let Some(cmd) = release_cmd {
-            submit_batch.push(cmd);
-        }
-        let _submission = ctx.queue().submit(submit_batch);
+        let submit_cmds = [
+            pre_submit_cmd,
+            acquire_cmd,
+            Some(scene_cmd),
+            release_cmd,
+            post_submit_cmd,
+        ];
+        let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
 
         Ok(StageBFrameReport {
             dirty_panels_encoded,
@@ -3544,12 +3697,14 @@ struct OrderedVisibleWindow {
     in_overview: bool,
 }
 
-fn collect_visible_windows(
+fn collect_visible_windows_into(
     state: &KylverState,
     only_window: Option<WindowId>,
-) -> Vec<OrderedVisibleWindow> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    out: &mut Vec<OrderedVisibleWindow>,
+    seen: &mut HashSet<WindowId>,
+) {
+    out.clear();
+    seen.clear();
     for entry in state.reconciler.visible_windows(&state.core) {
         if only_window.is_some_and(|target| entry.id != target) {
             continue;
@@ -3595,8 +3750,6 @@ fn collect_visible_windows(
         }
         out.sort_by_key(|w| (!w.outgoing, w.pose.z_index, w.id));
     }
-
-    out
 }
 
 fn screen_pose(rect: Rect, opacity: f32) -> WindowPose {
@@ -4922,6 +5075,7 @@ mod tests {
                     include_cursor: false,
                     exclude_capture_ui: true,
                     only_window: None,
+                    target_source_key: None,
                 },
             )
             .expect("render capture-filtered frame");

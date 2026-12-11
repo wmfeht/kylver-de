@@ -728,11 +728,11 @@ fn bench_suite_3_scene_compositor(rows: &mut Vec<BenchRow>) {
     // 4 SsdOverlay windows (the 4 floating windows).
     let tokens = SemanticTokens::dark_default().normalized();
     let mut ssd_builder = SsdSceneBuilder::new();
-    let mut ssd_instances: Vec<(WindowId, WindowPose, Vec<rune::render::Instance>)> =
+    let mut ssd_instances: Vec<(WindowId, WindowPose, Vec<rune::render::Instance>, u64)> =
         Vec::with_capacity(4);
     for spec in specs.iter().skip(4) {
-        let inst = ssd_builder.sync_window(spec, &tokens, 1).to_vec();
-        ssd_instances.push((spec.window_id, spec.pose.clone(), inst));
+        let (inst, rev) = ssd_builder.sync_window_with_revision(spec, &tokens, 1);
+        ssd_instances.push((spec.window_id, spec.pose.clone(), inst.to_vec(), rev));
     }
 
     // 2 InternalTexture MemfdPanelHost panels: top-bar (1920×34) + quick-settings (360×456).
@@ -819,11 +819,12 @@ fn bench_suite_3_scene_compositor(rows: &mut Vec<BenchRow>) {
             quad,
         });
     }
-    for (win_id, pose, inst) in &ssd_instances {
+    for (win_id, pose, inst, rev) in &ssd_instances {
         items.push(SceneItem::SsdOverlay(SsdDrawItem {
             window_id: *win_id,
             pose: pose.clone(),
             instances: inst.as_slice(),
+            content_revision: Some(*rev),
         }));
     }
     items.push(SceneItem::TexturedQuad {
@@ -967,7 +968,8 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
         shadow_color: [0.0, 0.0, 0.0, 0.35],
     };
 
-    // Prime pipelines and ping-pong scratch textures with one submitted frame.
+    // Prime pipelines, half-res ping-pong scratch textures, and cached source bind group.
+    let src_key = Some((1_u64, 1_u64));
     {
         blur.begin_frame();
         let mut enc = ctx
@@ -976,10 +978,11 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
                 label: Some("bench-blur-prime"),
             });
         let _ = blur
-            .encode_region_backdrop(
+            .encode_region_backdrop_cached(
                 &ctx,
                 &mut enc,
                 &src_view,
+                src_key,
                 &dst_view,
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
@@ -987,10 +990,11 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
             )
             .expect("prime top-bar blur");
         let _ = blur
-            .encode_region_backdrop(
+            .encode_region_backdrop_cached(
                 &ctx,
                 &mut enc,
                 &src_view,
+                src_key,
                 &dst_view,
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
@@ -1012,10 +1016,11 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
             });
         let mut frame_stats = BlurPassStats::default();
         let s1 = blur
-            .encode_region_backdrop(
+            .encode_region_backdrop_cached(
                 &ctx,
                 &mut enc,
                 &src_view,
+                src_key,
                 &dst_view,
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
@@ -1023,10 +1028,11 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
             )
             .expect("encode top-bar blur");
         let s2 = blur
-            .encode_region_backdrop(
+            .encode_region_backdrop_cached(
                 &ctx,
                 &mut enc,
                 &src_view,
+                src_key,
                 &dst_view,
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
@@ -1039,16 +1045,22 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
         black_box(cmd);
         last_stats_4a = frame_stats;
     });
+    assert_eq!(
+        blur.source_bind_group_allocation_count(),
+        1,
+        "cached source bind group must allocate exactly once across steady-state CPU encode"
+    );
     rows.push(BenchRow::from_samples(
         "4a",
         "BackdropBlurPipeline CPU encode (1080p: top-bar + quick-settings)",
         format!("{WARMUP_ITERS}w + {MEASURED_ITERS}"),
         samples_4a,
         format!(
-            "no submit/poll, blur_passes={}, shadow_passes={}, ubuf_allocs={}",
+            "no submit/poll, blur_passes={}, shadow_passes={}, ubuf_allocs={}, src_bg_allocs={}",
             last_stats_4a.blur_passes_executed,
             last_stats_4a.shadow_passes_executed,
-            blur.uniform_buffer_allocation_count()
+            blur.uniform_buffer_allocation_count(),
+            blur.source_bind_group_allocation_count()
         ),
     ));
 
@@ -1063,10 +1075,11 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
             });
         let mut frame_stats = BlurPassStats::default();
         let s1 = blur
-            .encode_region_backdrop(
+            .encode_region_backdrop_cached(
                 &ctx,
                 &mut enc,
                 &src_view,
+                src_key,
                 &dst_view,
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
@@ -1074,10 +1087,11 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
             )
             .expect("encode top-bar blur gpu");
         let s2 = blur
-            .encode_region_backdrop(
+            .encode_region_backdrop_cached(
                 &ctx,
                 &mut enc,
                 &src_view,
+                src_key,
                 &dst_view,
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
@@ -1095,15 +1109,21 @@ fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
             .expect("poll blur submit");
         last_stats_4b = frame_stats;
     });
+    assert_eq!(
+        blur.source_bind_group_allocation_count(),
+        1,
+        "cached source bind group must allocate exactly once across full Suite 4 benchmark"
+    );
     rows.push(BenchRow::from_samples(
         "4b",
         "BackdropBlurPipeline submit + poll(Wait) (1080p llvmpipe)",
         format!("{WARMUP_ITERS}w + {HEAVY_GPU_ITERS}"),
         samples_4b,
         format!(
-            "coverage={:.2}%, scratch_allocs={}, blur_passes={}, shadow_passes={}",
+            "coverage={:.2}%, scratch_allocs={}, src_bg_allocs={}, blur_passes={}, shadow_passes={}",
             last_stats_4b.blur_coverage_ratio() * 100.0,
             blur.scratch_allocation_count(),
+            blur.source_bind_group_allocation_count(),
             last_stats_4b.blur_passes_executed,
             last_stats_4b.shadow_passes_executed
         ),
@@ -1838,6 +1858,12 @@ return Layout
     let (out_tex, out_view) =
         create_target_texture(panel_host.context(), "bench-stage-b-output", out_w, out_h);
 
+    // Use a stable target_source_key matching production DRM scanout slot caching.
+    let display_opts = StageBRenderOptions {
+        target_source_key: Some((1, 1)),
+        ..StageBRenderOptions::display()
+    };
+
     // Prime all caches with an initial end-to-end frame.
     let prime_report = scene_host
         .render_frame_into_view(
@@ -1847,7 +1873,7 @@ return Layout
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            display_opts,
         )
         .expect("prime StageBSceneHost frame");
     assert_eq!(prime_report.dirty_panels_encoded, 2);
@@ -1912,7 +1938,7 @@ return Layout
                 Some(&out_tex),
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
-                StageBRenderOptions::display(),
+                display_opts,
             )
             .expect("5c render_frame_into_view");
         let elapsed_ns = t0.elapsed().as_nanos() as f64;
@@ -1929,10 +1955,13 @@ return Layout
         format!("{WARMUP_ITERS}w + {MEASURED_ITERS}"),
         samples_5c,
         format!(
-            "scene_passes={}, blur_passes={}, bg_created={}, dirty_panels={}",
+            "scene_passes={}, blur_passes={}, bg_created={}, src_bg_allocs={}, dirty_panels={}",
             last_5c.scene_passes_encoded,
             last_5c.blur_stats.blur_passes_executed,
             max_bg_5c,
+            scene_host
+                .backdrop_blur
+                .source_bind_group_allocation_count(),
             last_5c.dirty_panels_encoded
         ),
     ));
@@ -1956,7 +1985,7 @@ return Layout
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            display_opts,
         )
         .expect("settle blur_px=0 frame");
     drain_gpu(panel_host.context());
@@ -1974,7 +2003,7 @@ return Layout
                 Some(&out_tex),
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
-                StageBRenderOptions::display(),
+                display_opts,
             )
             .expect("5d render_frame_into_view zero-blur");
         let elapsed_ns = t0.elapsed().as_nanos() as f64;
@@ -2021,7 +2050,7 @@ return Layout
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            display_opts,
         )
         .expect("restore blur_px=12/16 frame");
     drain_gpu(panel_host.context());
@@ -2050,7 +2079,7 @@ return Layout
                 Some(&out_tex),
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
-                StageBRenderOptions::display(),
+                display_opts,
             )
             .expect("5e render_frame_into_view active animation");
         let elapsed_ns = t0.elapsed().as_nanos() as f64;
@@ -2096,7 +2125,7 @@ return Layout
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            display_opts,
         )
         .expect("settle panel before 5f");
     drain_gpu(panel_host.context());
@@ -2114,7 +2143,7 @@ return Layout
                 Some(&out_tex),
                 wgpu::TextureFormat::Rgba8Unorm,
                 (out_w, out_h),
-                StageBRenderOptions::display(),
+                display_opts,
             )
             .expect("5f render_frame_into_view");
         drain_gpu(panel_host.context());
@@ -2124,6 +2153,13 @@ return Layout
             samples_5f.push(elapsed_ns);
         }
     }
+    assert_eq!(
+        scene_host
+            .backdrop_blur
+            .source_bind_group_allocation_count(),
+        1,
+        "StageBSceneHost must allocate cached blur source bind group exactly once"
+    );
     rows.push(BenchRow::from_samples(
         "5f",
         format!("StageB render_frame + poll(Wait) ({res_tag}, llvmpipe E2E)"),

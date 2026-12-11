@@ -36,6 +36,9 @@ pub const MAX_SHADOW_RADIUS_PX: f32 = 128.0;
 /// buffer grows automatically without wrapping or clobbering earlier passes.
 const UNIFORM_RING_SLOTS: u32 = 512;
 
+/// Maximum number of cached scene-source `wgpu::BindGroup`s retained by [`BackdropBlurPipeline`].
+const MAX_CACHED_SOURCE_BIND_GROUPS: usize = 16;
+
 /// WGSL source for separable Gaussian blur, rounded-SDF composite, and analytical drop shadow.
 const BLUR_SHADER_WGSL: &str = include_str!("shaders/blur.wgsl");
 
@@ -241,16 +244,74 @@ struct BlurUniforms {
     tint_rgba: [f32; 4],
     shadow_params: [f32; 4],
     shadow_color: [f32; 4],
+    taps: [[f32; 4]; 8],
 }
 
 const _: () = {
-    assert!(size_of::<BlurUniforms>() == 112);
+    assert!(size_of::<BlurUniforms>() == 240);
+    assert!(size_of::<BlurUniforms>() <= 256);
 };
+
+/// Precomputes normalized linear-filter paired Gaussian tap offsets and weights on CPU so
+/// `fs_blur` executes zero `exp()` or division instructions per fragment.
+///
+/// Supports `radius` in `1..=32` (up to `16` paired taps packed 2 per `vec4<f32>`).
+/// Returns `(center_weight, tap_count, packed_taps)`.
+fn compute_gaussian_taps(radius: u32, sigma: f32) -> (f32, u32, [[f32; 4]; 8]) {
+    let clamped_radius = radius.clamp(1, 32);
+    let safe_sigma = f64::from(sigma.max(0.5));
+    let inv_two_sigma_sq = 0.5 / (safe_sigma * safe_sigma);
+
+    let mut raw_taps = [(0.0_f64, 0.0_f64); 16];
+    let mut tap_count = 0_usize;
+    let mut weight_sum = 1.0_f64;
+
+    let mut i = 1_u32;
+    while i <= clamped_radius && tap_count < 16 {
+        let fi = f64::from(i);
+        let w1 = (-(fi * fi) * inv_two_sigma_sq).exp();
+        if i < clamped_radius {
+            let fi2 = f64::from(i + 1);
+            let w2 = (-(fi2 * fi2) * inv_two_sigma_sq).exp();
+            let w_pair = w1 + w2;
+            let offset = (fi * w1 + fi2 * w2) / w_pair.max(1e-12);
+            raw_taps[tap_count] = (offset, w_pair);
+            weight_sum += 2.0 * w_pair;
+        } else {
+            raw_taps[tap_count] = (fi, w1);
+            weight_sum += 2.0 * w1;
+        }
+        tap_count += 1;
+        i += 2;
+    }
+
+    let inv_sum = 1.0 / weight_sum.max(1e-12);
+    let center_weight = inv_sum as f32;
+    let mut packed = [[0.0_f32; 4]; 8];
+    for (idx, &(offset, weight)) in raw_taps[..tap_count].iter().enumerate() {
+        let slot = idx / 2;
+        if idx % 2 == 0 {
+            packed[slot][0] = offset as f32;
+            packed[slot][1] = (weight * inv_sum) as f32;
+        } else {
+            packed[slot][2] = offset as f32;
+            packed[slot][3] = (weight * inv_sum) as f32;
+        }
+    }
+
+    (center_weight, tap_count as u32, packed)
+}
 
 struct FormatPipelines {
     blur_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+}
+
+struct CachedSourceBindGroup {
+    source_id: u64,
+    generation: u64,
+    bind_group: wgpu::BindGroup,
 }
 
 struct SharedResources {
@@ -267,6 +328,9 @@ struct SharedResources {
     uniform_slot_count: u32,
     next_uniform_slot: u32,
     uniform_buffer_allocations: u64,
+    uniform_staging: Vec<u8>,
+    source_bind_groups: Vec<CachedSourceBindGroup>,
+    source_bind_group_allocations: u64,
     pipelines: HashMap<wgpu::TextureFormat, FormatPipelines>,
 }
 
@@ -382,6 +446,9 @@ impl SharedResources {
             uniform_slot_count: UNIFORM_RING_SLOTS,
             next_uniform_slot: 0,
             uniform_buffer_allocations: 1,
+            uniform_staging: Vec::with_capacity((uniform_stride as usize) * 4),
+            source_bind_groups: Vec::new(),
+            source_bind_group_allocations: 0,
             pipelines: HashMap::new(),
         }
     }
@@ -483,10 +550,11 @@ impl SharedResources {
         self.next_uniform_slot = 0;
     }
 
-    fn grow_uniform_buffer(&mut self, device: &wgpu::Device) {
+    fn grow_uniform_buffer(&mut self, device: &wgpu::Device, min_slots: u32) {
         let new_slot_count = self
             .uniform_slot_count
             .saturating_mul(2)
+            .max(min_slots)
             .max(UNIFORM_RING_SLOTS);
         let buffer_bytes = u64::from(self.uniform_stride) * u64::from(new_slot_count);
 
@@ -517,24 +585,38 @@ impl SharedResources {
         self.uniform_buffer_allocations = self.uniform_buffer_allocations.saturating_add(1);
     }
 
-    fn write_uniform(
+    /// Writes `uniforms` into contiguous dynamic uniform slots in **one** `queue.write_buffer`
+    /// call, growing the uniform ring buffer cleanly if needed without clobbering earlier passes.
+    /// Returns the byte offset of `uniforms[0]`; slot `k` lives at `base_offset + k * stride`.
+    fn write_uniform_batch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        uniforms: &BlurUniforms,
+        uniforms: &[BlurUniforms],
     ) -> u32 {
-        if self.next_uniform_slot >= self.uniform_slot_count {
-            self.grow_uniform_buffer(device);
+        let count = u32::try_from(uniforms.len()).expect("uniform batch fits u32");
+        if self.next_uniform_slot.saturating_add(count) > self.uniform_slot_count {
+            self.grow_uniform_buffer(device, count);
         }
-        let slot = self.next_uniform_slot;
-        self.next_uniform_slot = self.next_uniform_slot.saturating_add(1);
-        let offset = slot * self.uniform_stride;
+        let base_slot = self.next_uniform_slot;
+        self.next_uniform_slot = base_slot.saturating_add(count);
+
+        let stride = self.uniform_stride as usize;
+        self.uniform_staging.clear();
+        for u in uniforms {
+            let start = self.uniform_staging.len();
+            self.uniform_staging
+                .extend_from_slice(bytemuck::bytes_of(u));
+            self.uniform_staging.resize(start + stride, 0);
+        }
+
+        let base_offset = base_slot * self.uniform_stride;
         queue.write_buffer(
             &self.uniform_buffer,
-            u64::from(offset),
-            bytemuck::bytes_of(uniforms),
+            u64::from(base_offset),
+            &self.uniform_staging,
         );
-        offset
+        base_offset
     }
 
     fn create_texture_bind_group(
@@ -557,6 +639,45 @@ impl SharedResources {
                 },
             ],
         })
+    }
+
+    /// Returns the index into [`Self::source_bind_groups`] for `(source_id, generation)`,
+    /// creating or refreshing the cached `wgpu::BindGroup` only on miss or generation change.
+    fn get_or_create_cached_source_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        source_id: u64,
+        generation: u64,
+        view: &wgpu::TextureView,
+    ) -> usize {
+        if let Some(idx) = self
+            .source_bind_groups
+            .iter()
+            .position(|entry| entry.source_id == source_id)
+        {
+            if self.source_bind_groups[idx].generation != generation {
+                let bg =
+                    self.create_texture_bind_group(device, view, "kylver-backdrop-blur-scene-bg");
+                self.source_bind_groups[idx].generation = generation;
+                self.source_bind_groups[idx].bind_group = bg;
+                self.source_bind_group_allocations =
+                    self.source_bind_group_allocations.saturating_add(1);
+            }
+            return idx;
+        }
+
+        if self.source_bind_groups.len() >= MAX_CACHED_SOURCE_BIND_GROUPS {
+            self.source_bind_groups.remove(0);
+        }
+        let bg = self.create_texture_bind_group(device, view, "kylver-backdrop-blur-scene-bg");
+        self.source_bind_group_allocations = self.source_bind_group_allocations.saturating_add(1);
+        let idx = self.source_bind_groups.len();
+        self.source_bind_groups.push(CachedSourceBindGroup {
+            source_id,
+            generation,
+            bind_group: bg,
+        });
+        idx
     }
 }
 
@@ -693,6 +814,15 @@ impl BackdropBlurPipeline {
             .map_or(0, |s| s.uniform_buffer_allocations)
     }
 
+    /// Returns the total number of scene-source `wgpu::BindGroup` allocations performed since
+    /// creation or the last [`Self::invalidate`].
+    #[must_use]
+    pub fn source_bind_group_allocation_count(&self) -> u64 {
+        self.shared
+            .as_ref()
+            .map_or(0, |s| s.source_bind_group_allocations)
+    }
+
     /// Resets the dynamic uniform slot cursor at the start of a new frame (after the previous
     /// frame's `CommandEncoder` has been submitted) so steady-state frames reuse slot `0..N` with
     /// zero GPU buffer allocations.
@@ -712,22 +842,12 @@ impl BackdropBlurPipeline {
     /// Encodes scissor-clipped frosted-glass backdrop blur and/or soft drop shadow for `region`
     /// directly into the caller's `encoder` (zero extra `queue.submit` calls).
     ///
-    /// - Executes `0` blur passes and allocates `0` scratch textures whenever `region.blur_px == 0`
-    ///   or `region.rect` does not intersect the output.
-    /// - When `region.blur_px > 0`, encodes:
-    ///   1. Horizontal separable Gaussian blur (`scene_source_view` → `scratch_a`), scissor-clipped
-    ///      to `region.rect + halo_px`.
-    ///   2. Vertical separable Gaussian blur (`scratch_a` → `scratch_b`), scissor-clipped to
-    ///      `region.rect + 1px`.
-    ///   3. Analytical rounded-rect soft drop shadow onto `target_view` (if `shadow_radius_px > 0`
-    ///      and `shadow_color[3] > 0`), masked strictly outside `region.rect` and scissor-clipped
-    ///      to `rect + shadow_offset + 3 * shadow_radius_px` (for clear frosted glass with
-    ///      `blur_px > 0 && opacity_u8 == 0`, the shadow remains active at full `shadow_color[3]`
-    ///      strength around the visible glass silhouette; when `blur_px == 0`, shadow strength is
-    ///      scaled by `opacity_u8 / 255` and skipped at `opacity_u8 == 0`).
-    ///   4. Rounded-SDF frosted-glass composite (`scratch_b` → `target_view`) at full SDF coverage
-    ///      (zero sharp-behind-blur ghosting) with 1px analytical AA and `tint_rgba` strength
-    ///      scaled by `opacity_u8 / 255`.
+    /// Allocates ping-pong scratch textures lazily at half output resolution
+    /// (`out_w.div_ceil(2) × out_h.div_ceil(2)`) and executes `0` blur passes with `0` scratch
+    /// allocations whenever `region.blur_px == 0` or `region.rect` does not intersect the output.
+    ///
+    /// For zero steady-state source `BindGroup` allocations when reusing a stable scene source
+    /// texture across frames, prefer [`Self::encode_region_backdrop_cached`].
     ///
     /// # Errors
     /// - Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
@@ -741,6 +861,43 @@ impl BackdropBlurPipeline {
         ctx: &VulkanHostContext,
         encoder: &mut wgpu::CommandEncoder,
         scene_source_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        output_size: (u32, u32),
+        region: &BackdropBlurRegion,
+    ) -> Result<BlurPassStats, GpuError> {
+        self.encode_region_backdrop_cached(
+            ctx,
+            encoder,
+            scene_source_view,
+            None,
+            target_view,
+            target_format,
+            output_size,
+            region,
+        )
+    }
+
+    /// Encodes scissor-clipped frosted-glass backdrop blur and/or soft drop shadow for `region`
+    /// directly into `encoder`, caching the `scene_source_view` `wgpu::BindGroup` when
+    /// `scene_source_key` is `Some((source_id, generation))`.
+    ///
+    /// Callers must bump `generation` whenever the underlying `wgpu::TextureView` for `source_id`
+    /// is recreated. Passing `None` falls back to creating a transient per-call `BindGroup`.
+    ///
+    /// # Errors
+    /// - Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
+    /// - Returns [`GpuError::InvalidDimensions`] if `output_size.0 == 0 || output_size.1 == 0`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches single-pass CommandEncoder backdrop blur contract with optional cached source key"
+    )]
+    pub fn encode_region_backdrop_cached(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_source_view: &wgpu::TextureView,
+        scene_source_key: Option<(u64, u64)>,
         target_view: &wgpu::TextureView,
         target_format: wgpu::TextureFormat,
         output_size: (u32, u32),
@@ -822,7 +979,7 @@ impl BackdropBlurPipeline {
                 region.rect.height,
             ],
             output_and_style: [out_w as f32, out_h as f32, corner_radius, opacity],
-            blur_params: [0.0, 0.0, 1.0, 1.0],
+            blur_params: [0.0, 0.0, 0.0, 1.0],
             uv_bounds: scissor_to_uv_bounds([0, 0, out_w, out_h], out_w, out_h),
             tint_rgba: sanitized_tint,
             shadow_params: [
@@ -832,144 +989,224 @@ impl BackdropBlurPipeline {
                 shadow_opacity,
             ],
             shadow_color: sanitized_shadow,
+            taps: [[0.0; 4]; 8],
         };
 
-        // 1. Separable 2-pass Gaussian blur into lazily allocated ping-pong scratch textures.
-        //    Each pass encodes immediately after `write_uniform` so a mid-frame uniform buffer
-        //    growth can never mismatch an offset with a newly replaced bind group.
-        let mut composite_scissor: Option<[u32; 4]> = None;
+        // Plan all passes and assemble 1..=4 uniforms into a single stack batch so the entire
+        // region uploads with ONE `queue.write_buffer` call and never swaps uniform buffers mid-region.
+        struct BlurPlan {
+            scissor_h_half: [u32; 4],
+            scissor_v_half: [u32; 4],
+            scissor_c_full: [u32; 4],
+            h_slot: u32,
+            v_slot: u32,
+            c_slot: u32,
+            cached_source_idx: Option<usize>,
+            transient_source_bg: Option<wgpu::BindGroup>,
+        }
+
+        let mut batch = [BlurUniforms::zeroed(); 4];
+        let mut batch_len = 0_usize;
+        let mut blur_plan: Option<BlurPlan> = None;
+
         if wants_blur {
             let blur_radius = region.blur_px.min(MAX_BLUR_RADIUS_PX);
             let blur_sigma = (blur_radius as f32 * 0.5).max(0.75);
+            let scratch_w = out_w.div_ceil(2).max(1);
+            let scratch_h = out_h.div_ceil(2).max(1);
+            let half_radius = blur_radius.div_ceil(2).clamp(1, 32);
+            let half_sigma = (blur_sigma * 0.5).max(0.5);
 
-            if let (Some(scissor_h), Some(scissor_v)) = (
-                compute_scissor_rect(region.rect, blur_radius, out_w, out_h),
+            // Map full-res rect into half-res scratch coordinates using exact `scratch / out`
+            // ratio (exact 0.5 for even dims, edge-aligned for odd dims like 255×191).
+            let scale_x = (scratch_w as f32) / (out_w as f32);
+            let scale_y = (scratch_h as f32) / (out_h as f32);
+            let half_rect = Rect::new(
+                region.rect.x * scale_x,
+                region.rect.y * scale_y,
+                region.rect.width * scale_x,
+                region.rect.height * scale_y,
+            );
+
+            if let (Some(scissor_h_half), Some(scissor_v_half), Some(scissor_c_full)) = (
+                compute_scissor_rect(
+                    half_rect,
+                    half_radius.saturating_add(1),
+                    scratch_w,
+                    scratch_h,
+                ),
+                compute_scissor_rect(half_rect, 1, scratch_w, scratch_h),
                 compute_scissor_rect(region.rect, 1, out_w, out_h),
             ) {
                 let need_scratch = self
                     .scratch
                     .as_ref()
-                    .is_none_or(|s| !s.matches(out_w, out_h, target_format));
+                    .is_none_or(|s| !s.matches(scratch_w, scratch_h, target_format));
                 if need_scratch {
                     self.scratch = Some(ScratchTargets::new(
                         ctx.device(),
                         shared,
-                        out_w,
-                        out_h,
+                        scratch_w,
+                        scratch_h,
                         target_format,
                     ));
                     self.scratch_allocation_count = self.scratch_allocation_count.saturating_add(1);
                 }
 
-                let scene_bg = shared.create_texture_bind_group(
-                    ctx.device(),
-                    scene_source_view,
-                    "kylver-backdrop-blur-scene-bg",
-                );
+                let (cached_source_idx, transient_source_bg) =
+                    if let Some((source_id, generation)) = scene_source_key {
+                        let idx = shared.get_or_create_cached_source_bind_group(
+                            ctx.device(),
+                            source_id,
+                            generation,
+                            scene_source_view,
+                        );
+                        (Some(idx), None)
+                    } else {
+                        let bg = shared.create_texture_bind_group(
+                            ctx.device(),
+                            scene_source_view,
+                            "kylver-backdrop-blur-scene-bg",
+                        );
+                        shared.source_bind_group_allocations =
+                            shared.source_bind_group_allocations.saturating_add(1);
+                        (None, Some(bg))
+                    };
 
-                // Horizontal pass: scene_source_view -> scratch_a
-                let u_horiz = BlurUniforms {
-                    blur_params: [1.0, 0.0, blur_radius as f32, blur_sigma],
+                let (center_weight, tap_count, packed_taps) =
+                    compute_gaussian_taps(half_radius, half_sigma);
+                let step_uv_x = 1.0 / (scratch_w as f32);
+                let step_uv_y = 1.0 / (scratch_h as f32);
+
+                // Horizontal pass: scene_source_view -> scratch_a (half-res).
+                let h_slot = batch_len as u32;
+                batch[batch_len] = BlurUniforms {
+                    output_and_style: [scratch_w as f32, scratch_h as f32, corner_radius, opacity],
+                    blur_params: [step_uv_x, 0.0, tap_count as f32, center_weight],
                     uv_bounds: scissor_to_uv_bounds([0, 0, out_w, out_h], out_w, out_h),
+                    taps: packed_taps,
                     ..base_uniforms
                 };
-                let offset_h = shared.write_uniform(ctx.device(), ctx.queue(), &u_horiz);
-                {
-                    let Some(scratch) = self.scratch.as_ref() else {
-                        return Err(GpuError::ShaderCompile(
-                            "backdrop blur scratch targets missing after allocation".to_owned(),
-                        ));
-                    };
-                    let Some(pipes) = shared.pipelines.get(&target_format) else {
-                        return Err(GpuError::ShaderCompile(format!(
-                            "backdrop blur pipelines missing for format {target_format:?}"
-                        )));
-                    };
-                    encode_fullscreen_pass(
-                        encoder,
-                        "kylver-backdrop-blur-h",
-                        &scratch.view_a,
-                        &pipes.blur_pipeline,
-                        &shared.uniform_bind_group,
-                        offset_h,
-                        Some(&scene_bg),
-                        scissor_h,
-                    );
-                }
+                batch_len += 1;
 
-                // Vertical pass: scratch_a -> scratch_b (clamped strictly to Pass 1's written scissor!)
-                let u_vert = BlurUniforms {
-                    blur_params: [0.0, 1.0, blur_radius as f32, blur_sigma],
-                    uv_bounds: scissor_to_uv_bounds(scissor_h, out_w, out_h),
+                // Vertical pass: scratch_a -> scratch_b (clamped strictly to Pass 1's half-res scissor).
+                let v_slot = batch_len as u32;
+                batch[batch_len] = BlurUniforms {
+                    output_and_style: [scratch_w as f32, scratch_h as f32, corner_radius, opacity],
+                    blur_params: [0.0, step_uv_y, tap_count as f32, center_weight],
+                    uv_bounds: scissor_to_uv_bounds(scissor_h_half, scratch_w, scratch_h),
+                    taps: packed_taps,
                     ..base_uniforms
                 };
-                let offset_v = shared.write_uniform(ctx.device(), ctx.queue(), &u_vert);
-                {
-                    let Some(scratch) = self.scratch.as_ref() else {
-                        return Err(GpuError::ShaderCompile(
-                            "backdrop blur scratch targets missing during vertical pass".to_owned(),
-                        ));
-                    };
-                    let Some(pipes) = shared.pipelines.get(&target_format) else {
-                        return Err(GpuError::ShaderCompile(format!(
-                            "backdrop blur pipelines missing for format {target_format:?}"
-                        )));
-                    };
-                    encode_fullscreen_pass(
-                        encoder,
-                        "kylver-backdrop-blur-v",
-                        &scratch.view_b,
-                        &pipes.blur_pipeline,
-                        &shared.uniform_bind_group,
-                        offset_v,
-                        Some(&scratch.bind_group_a),
-                        scissor_v,
-                    );
-                }
+                batch_len += 1;
+
+                // Composite pass: scratch_b -> target_view (full-res SDF clip, clamped to Pass 2's
+                // written half-res scissor).
+                let c_slot = batch_len as u32;
+                batch[batch_len] = BlurUniforms {
+                    uv_bounds: scissor_to_uv_bounds(scissor_v_half, scratch_w, scratch_h),
+                    ..base_uniforms
+                };
+                batch_len += 1;
 
                 stats.blur_passes_executed = 2;
-                stats.total_blur_pixels = u64::from(scissor_h[2]) * u64::from(scissor_h[3]);
-                composite_scissor = Some(scissor_v);
+                stats.total_blur_pixels =
+                    u64::from(scissor_h_half[2]) * u64::from(scissor_h_half[3]);
+                blur_plan = Some(BlurPlan {
+                    scissor_h_half,
+                    scissor_v_half,
+                    scissor_c_full,
+                    h_slot,
+                    v_slot,
+                    c_slot,
+                    cached_source_idx,
+                    transient_source_bg,
+                });
             }
         }
 
-        // 2. Analytical soft drop shadow pass onto `target_view` (masked strictly outside panel).
-        if let Some(scissor_s) = shadow_scissor {
-            let offset_s = shared.write_uniform(ctx.device(), ctx.queue(), &base_uniforms);
-            let Some(pipes) = shared.pipelines.get(&target_format) else {
-                return Err(GpuError::ShaderCompile(format!(
-                    "backdrop shadow pipeline missing for format {target_format:?}"
-                )));
+        let shadow_slot = if shadow_scissor.is_some() {
+            let s_slot = batch_len as u32;
+            batch[batch_len] = base_uniforms;
+            batch_len += 1;
+            Some(s_slot)
+        } else {
+            None
+        };
+
+        if batch_len == 0 {
+            return Ok(stats);
+        }
+
+        // Single batched `queue.write_buffer` upload for all passes in this region.
+        let base_offset =
+            shared.write_uniform_batch(ctx.device(), ctx.queue(), &batch[..batch_len]);
+        let stride = shared.uniform_stride;
+        let Some(pipes) = shared.pipelines.get(&target_format) else {
+            return Err(GpuError::ShaderCompile(format!(
+                "backdrop blur pipelines missing for format {target_format:?}"
+            )));
+        };
+
+        // 1. Separable 2-pass half-res Gaussian blur (`scene_source` -> `scratch_a` -> `scratch_b`).
+        if let Some(ref plan) = blur_plan {
+            let Some(scratch) = self.scratch.as_ref() else {
+                return Err(GpuError::ShaderCompile(
+                    "backdrop blur scratch targets missing after allocation".to_owned(),
+                ));
             };
+            let scene_bg = match (plan.cached_source_idx, plan.transient_source_bg.as_ref()) {
+                (Some(idx), _) => &shared.source_bind_groups[idx].bind_group,
+                (None, Some(bg)) => bg,
+                (None, None) => {
+                    return Err(GpuError::ShaderCompile(
+                        "backdrop blur scene source bind group missing".to_owned(),
+                    ));
+                }
+            };
+            encode_fullscreen_pass(
+                encoder,
+                "kylver-backdrop-blur-h",
+                &scratch.view_a,
+                &pipes.blur_pipeline,
+                &shared.uniform_bind_group,
+                base_offset + plan.h_slot * stride,
+                Some(scene_bg),
+                plan.scissor_h_half,
+            );
+            encode_fullscreen_pass(
+                encoder,
+                "kylver-backdrop-blur-v",
+                &scratch.view_b,
+                &pipes.blur_pipeline,
+                &shared.uniform_bind_group,
+                base_offset + plan.v_slot * stride,
+                Some(&scratch.bind_group_a),
+                plan.scissor_v_half,
+            );
+        }
+
+        // 2. Analytical full-res soft drop shadow pass onto `target_view`.
+        if let (Some(scissor_s), Some(s_slot)) = (shadow_scissor, shadow_slot) {
             encode_fullscreen_pass(
                 encoder,
                 "kylver-backdrop-drop-shadow",
                 target_view,
                 &pipes.shadow_pipeline,
                 &shared.uniform_bind_group,
-                offset_s,
+                base_offset + s_slot * stride,
                 None,
                 scissor_s,
             );
             stats.shadow_passes_executed = 1;
         }
 
-        // 3. Rounded-SDF frosted-glass composite pass (`scratch_b` -> `target_view`).
-        if let Some(scissor_c) = composite_scissor {
-            let u_comp = BlurUniforms {
-                uv_bounds: scissor_to_uv_bounds(scissor_c, out_w, out_h),
-                ..base_uniforms
-            };
-            let offset_c = shared.write_uniform(ctx.device(), ctx.queue(), &u_comp);
+        // 3. Full-res rounded-SDF frosted-glass composite pass (`scratch_b` -> `target_view`).
+        if let Some(ref plan) = blur_plan {
             let Some(scratch) = self.scratch.as_ref() else {
                 return Err(GpuError::ShaderCompile(
                     "backdrop blur scratch targets missing during composite".to_owned(),
                 ));
-            };
-            let Some(pipes) = shared.pipelines.get(&target_format) else {
-                return Err(GpuError::ShaderCompile(format!(
-                    "backdrop composite pipeline missing for format {target_format:?}"
-                )));
             };
             encode_fullscreen_pass(
                 encoder,
@@ -977,9 +1214,9 @@ impl BackdropBlurPipeline {
                 target_view,
                 &pipes.composite_pipeline,
                 &shared.uniform_bind_group,
-                offset_c,
+                base_offset + plan.c_slot * stride,
                 Some(&scratch.bind_group_b),
-                scissor_c,
+                plan.scissor_c_full,
             );
         }
 
@@ -1006,6 +1243,40 @@ impl BackdropBlurPipeline {
         output_size: (u32, u32),
         regions: &[BackdropBlurRegion],
     ) -> Result<BlurPassStats, GpuError> {
+        self.encode_regions_backdrop_cached(
+            ctx,
+            encoder,
+            scene_source_view,
+            None,
+            target_view,
+            target_format,
+            output_size,
+            regions,
+        )
+    }
+
+    /// Encodes backdrop blur and/or drop shadows for all `regions` in order into `encoder`,
+    /// caching the `scene_source_view` `wgpu::BindGroup` when `scene_source_key` is
+    /// `Some((source_id, generation))`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] or [`GpuError::InvalidDimensions`] under the same
+    /// conditions as [`Self::encode_region_backdrop_cached`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors encode_region_backdrop_cached signature for batched multi-region encoding"
+    )]
+    pub fn encode_regions_backdrop_cached(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_source_view: &wgpu::TextureView,
+        scene_source_key: Option<(u64, u64)>,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        output_size: (u32, u32),
+        regions: &[BackdropBlurRegion],
+    ) -> Result<BlurPassStats, GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -1024,10 +1295,11 @@ impl BackdropBlurPipeline {
             output_pixels: u64::from(out_w) * u64::from(out_h),
         };
         for region in regions {
-            let region_stats = self.encode_region_backdrop(
+            let region_stats = self.encode_region_backdrop_cached(
                 ctx,
                 encoder,
                 scene_source_view,
+                scene_source_key,
                 target_view,
                 target_format,
                 output_size,
@@ -1444,9 +1716,13 @@ mod tests {
         assert_eq!(stats.blur_passes_executed, 2);
         assert_eq!(stats.shadow_passes_executed, 0);
         assert_eq!(stats.output_pixels, 256 * 256);
-        assert_eq!(stats.total_blur_pixels, 152 * 152);
+        // Half-res scratch (128×128): half_rect=(32,32,64,64), half_radius=6, pad=7 -> 78×78 (~3.8× fewer pixels than 152×152).
+        assert_eq!(stats.total_blur_pixels, 78 * 78);
         assert!(pipeline.has_scratch_textures());
-        assert_eq!(pipeline.scratch_dimensions(), Some((w, h)));
+        assert_eq!(
+            pipeline.scratch_dimensions(),
+            Some((w.div_ceil(2), h.div_ceil(2)))
+        );
         assert_eq!(pipeline.scratch_allocation_count(), 1);
 
         let mut readback = AsyncCaptureReadback::new();
@@ -2195,5 +2471,162 @@ mod tests {
             [0, 0, 0, 255],
             "non-finite tint channels must sanitize cleanly to 0.0"
         );
+    }
+
+    #[test]
+    fn cached_source_bind_group_reuses_in_steady_state_rebuilds_on_generation_and_resets_on_invalidate()
+     {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut pipeline = BackdropBlurPipeline::new();
+
+        let w = 128_u32;
+        let h = 128_u32;
+        let original = make_vertical_stripe_rgba(w, h, 4);
+        let (_scene_a, view_a) = create_scene_texture(&ctx, w, h, &original);
+        let (_scene_b, view_b) = create_scene_texture(&ctx, w, h, &original);
+        let (_target_tex, target_view) = create_scene_texture(&ctx, w, h, &original);
+
+        let region = BackdropBlurRegion {
+            rect: Rect::new(16.0, 16.0, 96.0, 96.0),
+            corner_radius_px: 8.0,
+            blur_px: 12,
+            opacity_u8: 220,
+            tint_rgba: [0.1, 0.1, 0.15, 0.25],
+            shadow_radius_px: 0.0,
+            shadow_offset: [0.0, 0.0],
+            shadow_color: [0.0, 0.0, 0.0, 0.0],
+        };
+
+        // 5 steady-state frames with the same (source_id=7, gen=1) allocate exactly 1 bind group.
+        for _ in 0..5 {
+            pipeline.begin_frame();
+            let mut enc = ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-test-cached-src-bg"),
+                });
+            let _ = pipeline
+                .encode_region_backdrop_cached(
+                    &ctx,
+                    &mut enc,
+                    &view_a,
+                    Some((7, 1)),
+                    &target_view,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    (w, h),
+                    &region,
+                )
+                .expect("encode cached blur");
+            ctx.queue().submit(Some(enc.finish()));
+        }
+        assert_eq!(pipeline.source_bind_group_allocation_count(), 1);
+
+        // Bumping generation to (7, 2) with a new view rebuilds the cached bind group once.
+        pipeline.begin_frame();
+        let mut enc_bump = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-cached-src-bump"),
+            });
+        let _ = pipeline
+            .encode_region_backdrop_cached(
+                &ctx,
+                &mut enc_bump,
+                &view_b,
+                Some((7, 2)),
+                &target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (w, h),
+                &region,
+            )
+            .expect("encode bumped gen blur");
+        ctx.queue().submit(Some(enc_bump.finish()));
+        assert_eq!(pipeline.source_bind_group_allocation_count(), 2);
+
+        // invalidate() drops cached source bind groups and resets allocation counter to 0.
+        pipeline.invalidate();
+        assert_eq!(pipeline.source_bind_group_allocation_count(), 0);
+    }
+
+    #[test]
+    fn half_res_backdrop_blur_handles_odd_output_dimensions_cleanly() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut pipeline = BackdropBlurPipeline::new();
+
+        let w = 255_u32;
+        let h = 191_u32;
+        let original = make_vertical_stripe_rgba(w, h, 4);
+        let (_scene_tex, scene_view) = create_scene_texture(&ctx, w, h, &original);
+        let (target_tex, target_view) = create_scene_texture(&ctx, w, h, &original);
+
+        let region = BackdropBlurRegion {
+            rect: Rect::new(47.0, 35.0, 161.0, 121.0),
+            corner_radius_px: 12.0,
+            blur_px: 12,
+            opacity_u8: 255,
+            tint_rgba: [0.0, 0.0, 0.0, 0.0],
+            shadow_radius_px: 0.0,
+            shadow_offset: [0.0, 0.0],
+            shadow_color: [0.0, 0.0, 0.0, 0.0],
+        };
+
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-odd-dims-blur"),
+            });
+        let stats = pipeline
+            .encode_region_backdrop_cached(
+                &ctx,
+                &mut enc,
+                &scene_view,
+                Some((1, 1)),
+                &target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (w, h),
+                &region,
+            )
+            .expect("encode odd-dimension blur");
+        ctx.queue().submit(Some(enc.finish()));
+
+        assert_eq!(stats.blur_passes_executed, 2);
+        assert_eq!(
+            pipeline.scratch_dimensions(),
+            Some((w.div_ceil(2), h.div_ceil(2)))
+        );
+
+        let mut readback = AsyncCaptureReadback::new();
+        let captured = readback
+            .read_region_sync(
+                &ctx,
+                &target_tex,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (w, h),
+                CaptureCropRect::full(w, h),
+            )
+            .expect("readback odd-dims target");
+
+        // Outside the rect must remain crisp and untouched.
+        assert_eq!(
+            pixel_at(&captured.rgba, w, 10, 10),
+            pixel_at(&original, w, 10, 10)
+        );
+        assert_eq!(
+            pixel_at(&captured.rgba, w, 250, 185),
+            pixel_at(&original, w, 250, 185)
+        );
+
+        // Interior of blurred rect must be smoothly blurred mid-gray.
+        for y in 65..125 {
+            for x in 75..180 {
+                let px = pixel_at(&captured.rgba, w, x, y);
+                assert!(
+                    (85..=170).contains(&px[0])
+                        && (85..=170).contains(&px[1])
+                        && (85..=170).contains(&px[2]),
+                    "expected mid-gray blurred pixel at odd-dim ({x}, {y}), got {px:?}"
+                );
+            }
+        }
     }
 }
