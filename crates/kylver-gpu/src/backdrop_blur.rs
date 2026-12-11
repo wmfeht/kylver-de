@@ -2629,4 +2629,175 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn compute_gaussian_taps_normalizes_and_is_monotonic_for_all_supported_radii() {
+        for radius in 1..=32_u32 {
+            let sigma = ((radius as f32) * 0.5).max(0.5);
+            let (center_weight, tap_count, packed) = super::compute_gaussian_taps(radius, sigma);
+            assert!(
+                (1..=16).contains(&tap_count),
+                "radius={radius} produced invalid tap_count={tap_count}"
+            );
+            assert!(
+                center_weight.is_finite() && center_weight > 0.0,
+                "radius={radius} produced invalid center_weight={center_weight}"
+            );
+
+            let mut weight_sum = f64::from(center_weight);
+            let mut prev_offset = 0.0_f32;
+            for t in 0..(tap_count as usize) {
+                let slot = t / 2;
+                let (offset, weight) = if t % 2 == 0 {
+                    (packed[slot][0], packed[slot][1])
+                } else {
+                    (packed[slot][2], packed[slot][3])
+                };
+                assert!(
+                    offset.is_finite() && offset > prev_offset && offset <= (radius as f32) + 1e-4,
+                    "radius={radius} tap={t} non-monotonic or out-of-range offset={offset} (prev={prev_offset})"
+                );
+                assert!(
+                    weight.is_finite() && weight >= 0.0,
+                    "radius={radius} tap={t} invalid weight={weight}"
+                );
+                prev_offset = offset;
+                weight_sum += 2.0 * f64::from(weight);
+            }
+
+            assert!(
+                (weight_sum - 1.0).abs() < 1e-5,
+                "radius={radius} total normalized weight sum drifted from 1.0: {weight_sum}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_source_bind_group_evicts_cleanly_beyond_capacity_without_stale_entries() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut pipeline = BackdropBlurPipeline::new();
+
+        let w = 64_u32;
+        let h = 64_u32;
+        let total_sources = super::MAX_CACHED_SOURCE_BIND_GROUPS + 4;
+        let mut sources = Vec::with_capacity(total_sources);
+        for idx in 0..total_sources {
+            let color = [
+                if idx == 0 { 240 } else { 20 },
+                if idx + 1 == total_sources { 240 } else { 20 },
+                120,
+                255,
+            ];
+            let pixels = make_solid_rgba(w, h, color);
+            sources.push(create_scene_texture(&ctx, w, h, &pixels));
+        }
+
+        let target_pixels = make_solid_rgba(w, h, [0, 0, 0, 255]);
+        let (target_tex, target_view) = create_scene_texture(&ctx, w, h, &target_pixels);
+        let region = BackdropBlurRegion {
+            rect: Rect::new(8.0, 8.0, 48.0, 48.0),
+            corner_radius_px: 4.0,
+            blur_px: 8,
+            opacity_u8: 255,
+            tint_rgba: [0.0, 0.0, 0.0, 0.0],
+            shadow_radius_px: 0.0,
+            shadow_offset: [0.0, 0.0],
+            shadow_color: [0.0, 0.0, 0.0, 0.0],
+        };
+
+        // Insert `MAX_CACHED_SOURCE_BIND_GROUPS + 4` distinct sources, triggering FIFO eviction of
+        // the oldest 4 entries cleanly.
+        for (idx, (_tex, view)) in sources.iter().enumerate() {
+            pipeline.begin_frame();
+            let mut enc = ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-test-source-bg-evict"),
+                });
+            let _ = pipeline
+                .encode_region_backdrop_cached(
+                    &ctx,
+                    &mut enc,
+                    view,
+                    Some(((idx as u64) + 1, 1)),
+                    &target_view,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    (w, h),
+                    &region,
+                )
+                .expect("encode cached source");
+            ctx.queue().submit(Some(enc.finish()));
+        }
+        assert_eq!(
+            pipeline.source_bind_group_allocation_count(),
+            total_sources as u64
+        );
+
+        // Most recently inserted source is still resident in cache (0 new allocations).
+        pipeline.begin_frame();
+        let mut enc_hit = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-source-bg-hit"),
+            });
+        let _ = pipeline
+            .encode_region_backdrop_cached(
+                &ctx,
+                &mut enc_hit,
+                &sources[total_sources - 1].1,
+                Some((total_sources as u64, 1)),
+                &target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (w, h),
+                &region,
+            )
+            .expect("encode resident source hit");
+        ctx.queue().submit(Some(enc_hit.finish()));
+        assert_eq!(
+            pipeline.source_bind_group_allocation_count(),
+            total_sources as u64
+        );
+
+        // Oldest source (id=1, bright red) was evicted and must re-allocate cleanly (+1) and
+        // render bright red pixels into target_tex.
+        pipeline.begin_frame();
+        let mut enc_reinsert =
+            ctx.device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-test-source-bg-reinsert"),
+                });
+        let _ = pipeline
+            .encode_region_backdrop_cached(
+                &ctx,
+                &mut enc_reinsert,
+                &sources[0].1,
+                Some((1, 1)),
+                &target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (w, h),
+                &region,
+            )
+            .expect("re-encode evicted source 1");
+        ctx.queue().submit(Some(enc_reinsert.finish()));
+        assert_eq!(
+            pipeline.source_bind_group_allocation_count(),
+            (total_sources as u64) + 1
+        );
+
+        let mut readback = AsyncCaptureReadback::new();
+        let captured = readback
+            .read_region_sync(
+                &ctx,
+                &target_tex,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (w, h),
+                CaptureCropRect::full(w, h),
+            )
+            .expect("readback re-inserted source 1");
+        let center = pixel_at(&captured.rgba, w, 32, 32);
+        assert!(
+            center[0] > 200 && center[1] < 60,
+            "re-inserted source 1 must render bright red backdrop, got {center:?}"
+        );
+    }
 }

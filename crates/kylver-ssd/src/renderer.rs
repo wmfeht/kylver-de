@@ -1489,5 +1489,19 @@ mod tests {
         let (_, rev4) = builder.sync_window_with_revision(&spec, &tokens, 1);
         assert!(rev4 > rev3);
         assert_eq!(builder.window_revision(WindowId(400)), Some(rev4));
+
+        // Removing and re-inserting the same WindowId advances revision monotonically.
+        builder.remove_window(WindowId(400));
+        assert_eq!(builder.window_revision(WindowId(400)), None);
+        let (_, rev5) = builder.sync_window_with_revision(&spec, &tokens, 1);
+        assert!(rev5 > rev4);
+        assert_eq!(builder.window_revision(WindowId(400)), Some(rev5));
+
+        // Invalidating all cached windows and rebuilding advances revision monotonically.
+        builder.invalidate_all();
+        assert_eq!(builder.window_revision(WindowId(400)), None);
+        let (_, rev6) = builder.sync_window_with_revision(&spec, &tokens, 1);
+        assert!(rev6 > rev5);
+        assert_eq!(builder.window_revision(WindowId(400)), Some(rev6));
     }
 }

@@ -98,6 +98,12 @@ const WALLPAPER_BUFFER_IDS: [ClientBufferId; 2] =
 /// target texture lacks [`wgpu::TextureUsages::TEXTURE_BINDING`].
 const INTERMEDIATE_SCENE_VIEW_ID: u64 = 1;
 
+/// Reserved [`BackdropBlurPipeline`] source ID for `StageBSceneHost`'s internal pooled
+/// intermediate blur target. Caller-supplied [`StageBRenderOptions::target_source_key`] values
+/// with `source_id == BLUR_INTERMEDIATE_SOURCE_ID` (`u64::MAX`) are filtered out to prevent any
+/// bind-group namespace collision.
+const BLUR_INTERMEDIATE_SOURCE_ID: u64 = u64::MAX;
+
 /// Semi-transparent backdrop scrim rendered behind managed windows while overview mode is active.
 const OVERVIEW_SCRIM_COLOR: [f32; 4] = [0.03, 0.04, 0.06, 0.38];
 
@@ -126,6 +132,9 @@ pub struct StageBRenderOptions {
     /// it supports `TEXTURE_BINDING` (e.g. a DRM [`kylver_gpu::ScanoutSlot`]), enabling
     /// [`BackdropBlurPipeline::encode_region_backdrop_cached`] to reuse its source `BindGroup`
     /// across steady-state frames with zero allocations.
+    ///
+    /// Note: `source_id == u64::MAX` is reserved for `StageBSceneHost`'s internal intermediate
+    /// blur target and falls back cleanly to an uncached bind group if supplied by a caller.
     pub target_source_key: Option<(u64, u64)>,
 }
 
@@ -1860,11 +1869,14 @@ impl StageBSceneHost {
         };
 
         let active_view = taken_intermediate.as_ref().map_or(target_view, |t| &t.view);
-        let blur_source_key = taken_intermediate
-            .as_ref()
-            .map_or(options.target_source_key, |inter| {
-                Some((INTERMEDIATE_SCENE_VIEW_ID, inter.generation))
-            });
+        let blur_source_key = taken_intermediate.as_ref().map_or_else(
+            || {
+                options
+                    .target_source_key
+                    .filter(|&(source_id, _)| source_id != BLUR_INTERMEDIATE_SOURCE_ID)
+            },
+            |inter| Some((BLUR_INTERMEDIATE_SOURCE_ID, inter.generation)),
+        );
 
         let mut scene_passes_encoded = 0_usize;
         let mut total_blur_stats = BlurPassStats {
@@ -2529,6 +2541,12 @@ impl StageBSceneHost {
         flush_scene_items!(true);
         let _ = has_cleared_target;
 
+        // Return reusable scratch buffers to `self` before the optional intermediate blit so
+        // every error exit path (`blit_res?`) leaves scratch buffers restored consistently.
+        self.ordered_windows_scratch = ordered_windows;
+        self.window_ssd_specs_scratch = window_ssd_specs;
+        self.active_fades_scratch = active_fades;
+
         // If we rendered into an intermediate blur-capable texture, blit it cleanly onto
         // `target_view` inside the exact same `CommandEncoder` (still 1 queue submit!).
         if let Some(inter) = taken_intermediate {
@@ -2569,11 +2587,6 @@ impl StageBSceneHost {
             blit_res?;
             scene_passes_encoded += 1;
         }
-
-        // Return reusable scratch buffers to `self` before finishing.
-        self.ordered_windows_scratch = ordered_windows;
-        self.window_ssd_specs_scratch = window_ssd_specs;
-        self.active_fades_scratch = active_fades;
 
         // 6. Bracket with DMA-BUF foreign-queue acquire/release barriers and any caller-provided
         //    pre/post scanout barriers, submitting ALL command buffers in ONE `ctx.queue().submit`.
@@ -7052,6 +7065,164 @@ mod tests {
         assert!(
             (screen_bottom - 160.0).abs() < 1e-3,
             "scaled clipped bottom edge must remain at visual bottom=160, got {screen_bottom}"
+        );
+    }
+
+    #[test]
+    fn target_source_key_never_aliases_internal_intermediate_blur_target() {
+        let out_w = 200_u32;
+        let out_h = 160_u32;
+
+        let mut red_tokens = SemanticTokens::dark_default();
+        red_tokens.surface.base = Rgba::from_rgb8(242, 12, 12);
+        red_tokens.transparency.frosted_glass = true;
+        red_tokens.transparency.raised_opacity = 0.0;
+        red_tokens.effects.shadow_blur = 0.0;
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-blur-key-isolation-test".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(red_tokens.clone()),
+        )
+        .expect("init isolated KylverState");
+
+        let (conn, queue, client) = connect_mock_shell(&mut display, &mut state);
+        let qh = queue.handle();
+        let _frosted = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &conn,
+            &qh,
+            &client,
+            MockPanelSpec {
+                panel_key: "clear-glass",
+                layer: PanelLayer::Overlay,
+                role: PanelRole::Panel,
+                geom: (40, 40, 120, 80),
+                bg: Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
+                label: "",
+                glass: PanelGlassSpec {
+                    blur_px: 12,
+                    opacity_u8: 0,
+                },
+            },
+        );
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        // Frame 1: non-sampleable target forces `intermediate_target` path (caches internal key
+        // with bright RED backdrop).
+        let (non_sampleable_tex, non_sampleable_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let rep_1 = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &non_sampleable_view,
+                Some(&non_sampleable_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render Frame 1 via intermediate blur target");
+        assert!(rep_1.used_intermediate_blur_target);
+        assert!(rep_1.blur_stats.blur_passes_executed >= 2);
+        let rgba_1 = readback_texture_rgba(panel_host.context(), &non_sampleable_tex, out_w, out_h)
+            .expect("readback Frame 1");
+        let px_1 = pixel_at(&rgba_1, out_w, 100, 80);
+        assert!(
+            px_1[0] > 180 && px_1[2] < 60,
+            "Frame 1 frosted panel over red backdrop must be red, got {px_1:?}"
+        );
+
+        // Frame 2: switch backdrop to bright BLUE and render into a sampleable target with
+        // `target_source_key: Some((1, 1))` (the old colliding ID). Must sample the BLUE target
+        // rather than the stale RED intermediate target!
+        let mut blue_tokens = red_tokens.clone();
+        blue_tokens.surface.base = Rgba::from_rgb8(12, 12, 242);
+        let _ = state.theme_store.replace(blue_tokens);
+
+        let (sampleable_tex, sampleable_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let rep_2 = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &sampleable_view,
+                Some(&sampleable_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    target_source_key: Some((1, 1)),
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render Frame 2 into sampleable target with key (1, 1)");
+        assert!(!rep_2.used_intermediate_blur_target);
+        let rgba_2 = readback_texture_rgba(panel_host.context(), &sampleable_tex, out_w, out_h)
+            .expect("readback Frame 2");
+        let px_2 = pixel_at(&rgba_2, out_w, 100, 80);
+        assert!(
+            px_2[2] > 180 && px_2[0] < 60,
+            "Frame 2 frosted panel with target_source_key=(1, 1) must blur BLUE target instead of aliasing stale RED intermediate, got {px_2:?}"
+        );
+
+        // Frame 3: even if a caller passes the reserved `u64::MAX` source ID, the guard filters
+        // it to uncached instead of aliasing the internal intermediate target.
+        let mut green_tokens = red_tokens;
+        green_tokens.surface.base = Rgba::from_rgb8(12, 242, 12);
+        let _ = state.theme_store.replace(green_tokens);
+
+        let rep_3 = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &sampleable_view,
+                Some(&sampleable_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    target_source_key: Some((u64::MAX, 1)),
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render Frame 3 with reserved u64::MAX key");
+        assert!(!rep_3.used_intermediate_blur_target);
+        let rgba_3 = readback_texture_rgba(panel_host.context(), &sampleable_tex, out_w, out_h)
+            .expect("readback Frame 3");
+        let px_3 = pixel_at(&rgba_3, out_w, 100, 80);
+        assert!(
+            px_3[1] > 180 && px_3[0] < 60 && px_3[2] < 60,
+            "Frame 3 frosted panel with reserved u64::MAX key must fall back cleanly and blur GREEN target, got {px_3:?}"
         );
     }
 }

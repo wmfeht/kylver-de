@@ -2112,12 +2112,9 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
         None
     };
 
-    // Reserve high bit space `(1 << 32) + slot_key` so scanout slot IDs never collide with
-    // `StageBSceneHost`'s `INTERMEDIATE_SCENE_VIEW_ID` (`1`).
-    let scanout_source_key = Some((
-        slot_key.wrapping_add(1_u64 << 32),
-        scanout_slot.generation(),
-    ));
+    // `slot_key` is a widened `u32` DRM framebuffer handle (`<= u32::MAX < u64::MAX`), so it
+    // never collides with `StageBSceneHost`'s reserved `u64::MAX` intermediate blur source ID.
+    let scanout_source_key = Some((slot_key, scanout_slot.generation()));
 
     // Single-pass Stage B scene composite (dirty Rune panels + Rune SSD + client surfaces +
     // scissor-clipped frosted-glass blur + optional software cursor when HW cursor is inactive).
