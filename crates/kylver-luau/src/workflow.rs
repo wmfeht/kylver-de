@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use crate::{
     error::LuauError,
+    keybinds::{KeybindOverrides, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX},
     layout::lua_to_layout_value,
     manifest::{Capability, DefaultValue, PluginKind, PluginManifest},
     sandbox::{DEFAULT_LAYOUT_BUDGET, create_sandboxed_vm, run_with_budget},
@@ -48,6 +49,7 @@ pub struct WorkflowContext {
 /// A loaded, sandboxed `.luau` keybind/workflow plugin.
 pub struct LuauWorkflowPlugin {
     manifest: PluginManifest,
+    effective_defaults: BTreeMap<String, DefaultValue>,
     plugin_dir: PathBuf,
     lua: Lua,
     budget: Duration,
@@ -56,12 +58,28 @@ pub struct LuauWorkflowPlugin {
 
 impl LuauWorkflowPlugin {
     /// Loads and initializes a workflow plugin from a directory containing `manifest.toml` and
-    /// its entry `.luau` script.
+    /// its entry `.luau` script using default keybind settings (no `keybinds.toml` overrides).
     ///
     /// # Errors
     /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
     pub fn load_dir(plugin_dir: &Path) -> Result<Self, LuauError> {
-        Self::load_dir_with_budget(plugin_dir, DEFAULT_LAYOUT_BUDGET)
+        Self::load_dir_with_budget_and_overrides(
+            plugin_dir,
+            DEFAULT_LAYOUT_BUDGET,
+            &KeybindOverrides::default(),
+        )
+    }
+
+    /// Loads and initializes a workflow plugin applying declarative [`KeybindOverrides`] (exposed
+    /// via `kylver.chord(action_id, default_chord)` and `kylver.defaults.resize_step_px`).
+    ///
+    /// # Errors
+    /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
+    pub fn load_dir_with_overrides(
+        plugin_dir: &Path,
+        overrides: &KeybindOverrides,
+    ) -> Result<Self, LuauError> {
+        Self::load_dir_with_budget_and_overrides(plugin_dir, DEFAULT_LAYOUT_BUDGET, overrides)
     }
 
     /// Loads a workflow plugin with a custom per-invocation execution budget.
@@ -69,6 +87,19 @@ impl LuauWorkflowPlugin {
     /// # Errors
     /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
     pub fn load_dir_with_budget(plugin_dir: &Path, budget: Duration) -> Result<Self, LuauError> {
+        Self::load_dir_with_budget_and_overrides(plugin_dir, budget, &KeybindOverrides::default())
+    }
+
+    /// Loads a workflow plugin with a custom per-invocation execution budget and declarative
+    /// [`KeybindOverrides`].
+    ///
+    /// # Errors
+    /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
+    pub fn load_dir_with_budget_and_overrides(
+        plugin_dir: &Path,
+        budget: Duration,
+        overrides: &KeybindOverrides,
+    ) -> Result<Self, LuauError> {
         let manifest_path = plugin_dir.join("manifest.toml");
         let manifest = PluginManifest::from_file(&manifest_path)?;
         if manifest.kind != PluginKind::Workflow {
@@ -84,15 +115,21 @@ impl LuauWorkflowPlugin {
             source,
         })?;
 
+        let effective_defaults = merge_workflow_defaults(&manifest.defaults, overrides);
         let lua = create_sandboxed_vm(&manifest.id)?;
         let pending_bindings: Arc<Mutex<Vec<(KeyChord, RegistryKey)>>> =
             Arc::new(Mutex::new(Vec::new()));
 
-        let api = build_kylver_api(&lua, &manifest.defaults, Arc::clone(&pending_bindings))
-            .map_err(|source| LuauError::Runtime {
-                plugin_id: manifest.id.clone(),
-                source,
-            })?;
+        let api = build_kylver_api(
+            &lua,
+            &effective_defaults,
+            overrides,
+            Arc::clone(&pending_bindings),
+        )
+        .map_err(|source| LuauError::Runtime {
+            plugin_id: manifest.id.clone(),
+            source,
+        })?;
 
         run_with_budget(&lua, &manifest.id, budget, || {
             let chunk_name = format!("@{}/{}", manifest.id, manifest.entry);
@@ -117,6 +154,7 @@ impl LuauWorkflowPlugin {
 
         Ok(Self {
             manifest,
+            effective_defaults,
             plugin_dir: plugin_dir.to_path_buf(),
             lua,
             budget,
@@ -164,7 +202,7 @@ impl LuauWorkflowPlugin {
 
         let Some(raw_actions) = run_with_budget(&self.lua, &self.manifest.id, self.budget, || {
             let handler: Function = self.lua.registry_value(reg_key)?;
-            let lua_ctx = build_workflow_ctx(&self.lua, ctx, &self.manifest.defaults)?;
+            let lua_ctx = build_workflow_ctx(&self.lua, ctx, &self.effective_defaults)?;
             let ret: Value = handler.call(lua_ctx)?;
             parse_returned_actions(&self.manifest.id, ret)
         })?
@@ -192,16 +230,45 @@ impl LuauWorkflowPlugin {
 /// immutable-defaults + user-override precedence and safe built-in fallback bindings.
 pub struct WorkflowRegistry {
     roots: Vec<PathBuf>,
+    keybinds_path: Option<PathBuf>,
+    overrides: KeybindOverrides,
     plugins: Vec<LuauWorkflowPlugin>,
 }
 
 impl WorkflowRegistry {
     /// Discovers and loads all workflow plugins across `roots` in lowest-to-highest precedence
-    /// order (later roots override earlier roots by `manifest.id`).
+    /// order (later roots override earlier roots by `manifest.id`) with default keybind settings.
     #[must_use]
     pub fn discover(roots: Vec<PathBuf>) -> Self {
+        Self::discover_with_overrides(roots, KeybindOverrides::default())
+    }
+
+    /// Discovers and loads all workflow plugins across `roots`, applying declarative
+    /// [`KeybindOverrides`] to `kylver.chord()` and `kylver.defaults.resize_step_px`.
+    #[must_use]
+    pub fn discover_with_overrides(roots: Vec<PathBuf>, overrides: KeybindOverrides) -> Self {
         let mut registry = Self {
             roots,
+            keybinds_path: None,
+            overrides: overrides.normalized(),
+            plugins: Vec::new(),
+        };
+        registry.rescan_and_reload();
+        registry
+    }
+
+    /// Discovers and loads all workflow plugins across `roots`, automatically loading declarative
+    /// [`KeybindOverrides`] from `keybinds_path` (when provided) on initial discovery and every
+    /// subsequent [`Self::rescan_and_reload`].
+    #[must_use]
+    pub fn discover_with_keybinds_path(
+        roots: Vec<PathBuf>,
+        keybinds_path: Option<PathBuf>,
+    ) -> Self {
+        let mut registry = Self {
+            roots,
+            keybinds_path,
+            overrides: KeybindOverrides::default(),
             plugins: Vec::new(),
         };
         registry.rescan_and_reload();
@@ -254,8 +321,36 @@ impl WorkflowRegistry {
         !self.plugins.is_empty()
     }
 
-    /// Rescans all search roots and reloads workflow plugins from disk.
+    /// Returns the active declarative [`KeybindOverrides`] applied when loading plugins.
+    #[must_use]
+    pub const fn overrides(&self) -> &KeybindOverrides {
+        &self.overrides
+    }
+
+    /// Replaces the active [`KeybindOverrides`] (clearing any attached `keybinds_path`) and
+    /// immediately reloads all workflow plugins so new chords take effect.
+    pub fn set_overrides(&mut self, overrides: KeybindOverrides) {
+        self.keybinds_path = None;
+        self.overrides = overrides.normalized();
+        self.rescan_and_reload();
+    }
+
+    /// Rescans all search roots (and reloads `keybinds.toml` when path-backed) and reloads
+    /// workflow plugins from disk.
     pub fn rescan_and_reload(&mut self) {
+        if let Some(path) = self.keybinds_path.as_deref() {
+            match KeybindOverrides::load_from_path(path) {
+                Ok(loaded) => self.overrides = loaded,
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to reload keybinds.toml; keeping previous overrides"
+                    );
+                }
+            }
+        }
+
         let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
         for root in &self.roots {
             let Ok(entries) = std::fs::read_dir(root) else {
@@ -288,7 +383,7 @@ impl WorkflowRegistry {
 
         self.plugins.clear();
         for (id, dir) in discovered {
-            match LuauWorkflowPlugin::load_dir(&dir) {
+            match LuauWorkflowPlugin::load_dir_with_overrides(&dir, &self.overrides) {
                 Ok(plugin) => {
                     info!(
                         plugin_id = %id,
@@ -405,12 +500,51 @@ fn required_capability(action: &Action) -> Capability {
     }
 }
 
+fn merge_workflow_defaults(
+    manifest_defaults: &BTreeMap<String, DefaultValue>,
+    overrides: &KeybindOverrides,
+) -> BTreeMap<String, DefaultValue> {
+    let mut merged = manifest_defaults.clone();
+    if let Some(step) = overrides.resize_step_px {
+        let clamped = step.clamp(MIN_RESIZE_STEP_PX, MAX_RESIZE_STEP_PX);
+        merged.insert(
+            "resize_step_px".to_owned(),
+            DefaultValue::Int(i64::from(clamped)),
+        );
+    }
+    merged
+}
+
 fn build_kylver_api(
     lua: &Lua,
     defaults: &BTreeMap<String, DefaultValue>,
+    overrides: &KeybindOverrides,
     pending_bindings: Arc<Mutex<Vec<(KeyChord, RegistryKey)>>>,
 ) -> mlua::Result<Table> {
     let api = lua.create_table()?;
+
+    // `kylver.chord(action_id, default_chord) -> string`
+    let chord_overrides = overrides.clone();
+    let chord_fn =
+        lua.create_function(move |_, (action_id, default_chord): (String, String)| {
+            let trimmed_id = action_id.trim();
+            if let Some(raw_override) = chord_overrides.bindings.get(trimmed_id) {
+                let candidate = raw_override.trim();
+                if !candidate.is_empty() {
+                    if KeyChord::parse(candidate).is_ok() {
+                        return Ok(candidate.to_owned());
+                    }
+                    warn!(
+                        action_id = trimmed_id,
+                        override_chord = candidate,
+                        fallback = %default_chord,
+                        "ignoring invalid keybind override chord; falling back to default"
+                    );
+                }
+            }
+            Ok(default_chord)
+        })?;
+    api.set("chord", chord_fn)?;
 
     // `kylver.bind(chord_str, callback)`
     let bind_fn = lua.create_function(move |lua_ctx, (spec, handler): (String, Function)| {

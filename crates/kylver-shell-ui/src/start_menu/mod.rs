@@ -327,6 +327,7 @@ mod tests {
                 layout,
                 max_recent: 8,
                 show_open_windows: true,
+                ..LauncherConfig::default()
             },
         );
         let mut panel = StartMenu::from_state(state)

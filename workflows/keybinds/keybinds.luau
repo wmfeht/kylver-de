@@ -48,6 +48,7 @@ type KylverActions = {
 }
 
 type KylverApi = {
+	chord: (action_id: string, default_chord: string) -> string,
 	bind: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
 	action: KylverActions,
 	defaults: { [string]: any },
@@ -80,40 +81,43 @@ function Keybinds.setup(kylver: KylverApi)
 	end
 
 	-- Window lifecycle & global overview
-	kylver.bind("Mod+W", function(_ctx)
+	kylver.bind(kylver.chord("window_close", "Mod+W"), function(_ctx)
 		return { kylver.action.close_focused() }
 	end)
-	kylver.bind("Mod+O", function(_ctx)
+	kylver.bind(kylver.chord("overview_toggle", "Mod+O"), function(_ctx)
 		return { kylver.action.toggle_overview() }
 	end)
 
 	-- Application launcher (Rune Start Menu)
-	kylver.bind("Mod+Space", function(_ctx)
+	kylver.bind(kylver.chord("launcher_toggle", "Mod+Space"), function(_ctx)
 		return { kylver.action.toggle_launcher() }
 	end)
 
 	-- Wallpaper switcher modal and quick cycle
-	kylver.bind("Mod+Shift+W", function(_ctx)
+	kylver.bind(kylver.chord("wallpaper_picker", "Mod+Shift+W"), function(_ctx)
 		return { kylver.action.open_wallpaper_picker() }
 	end)
-	kylver.bind("Mod+Ctrl+Space", function(_ctx)
+	kylver.bind(kylver.chord("wallpaper_next", "Mod+Ctrl+Space"), function(_ctx)
 		return { kylver.action.next_wallpaper() }
 	end)
 
 	-- Screen & video capture overlay and quick recording toggle
-	kylver.bind("Print", function(_ctx)
+	kylver.bind(kylver.chord("capture_screenshot", "Print"), function(_ctx)
 		return { kylver.action.open_capture_overlay("screenshot") }
 	end)
-	kylver.bind("Mod+Shift+S", function(_ctx)
+	kylver.bind(kylver.chord("capture_screenshot_alt", "Mod+Shift+S"), function(_ctx)
 		return { kylver.action.open_capture_overlay("screenshot") }
 	end)
-	kylver.bind("Mod+Shift+R", function(_ctx)
+	kylver.bind(kylver.chord("capture_record_toggle", "Mod+Shift+R"), function(_ctx)
 		return { kylver.action.toggle_recording() }
 	end)
 
-	-- Terminal launcher (emits Effect::SpawnProcess)
-	kylver.bind("Mod+Return", function(ctx)
+	-- Terminal & settings launchers (emit Effect::SpawnProcess)
+	kylver.bind(kylver.chord("terminal_open", "Mod+Return"), function(ctx)
 		return { kylver.action.spawn(ctx.terminal) }
+	end)
+	kylver.bind(kylver.chord("settings_open", "Mod+Comma"), function(_ctx)
+		return { kylver.action.spawn("kylver-settings") }
 	end)
 
 	-- Arrow keys: spatial focus on `kylver.scroll`, incremental resize on other layouts
@@ -212,28 +216,28 @@ function Keybinds.setup(kylver: KylverApi)
 	bind_scroll_cmd("Mod+T", "toggle_column_tabbed_display")
 
 	-- Focus, master promotion, fullscreen, floating, and session exit
-	kylver.bind("Mod+Tab", function(_ctx)
+	kylver.bind(kylver.chord("window_focus_next", "Mod+Tab"), function(_ctx)
 		return { kylver.action.focus_next() }
 	end)
-	kylver.bind("Mod+Shift+Tab", function(_ctx)
+	kylver.bind(kylver.chord("window_focus_prev", "Mod+Shift+Tab"), function(_ctx)
 		return { kylver.action.focus_prev() }
 	end)
-	kylver.bind("Mod+Shift+Return", function(_ctx)
+	kylver.bind(kylver.chord("window_swap_master", "Mod+Shift+Return"), function(_ctx)
 		return { kylver.action.swap_master() }
 	end)
-	kylver.bind("Mod+F", function(ctx)
+	kylver.bind(kylver.chord("window_toggle_float", "Mod+F"), function(ctx)
 		if is_scroll(ctx) then
 			return { kylver.action.layout_command("maximize_column") }
 		end
 		return { kylver.action.toggle_floating() }
 	end)
-	kylver.bind("Mod+Shift+F", function(_ctx)
+	kylver.bind(kylver.chord("window_toggle_fullscreen", "Mod+Shift+F"), function(_ctx)
 		return { kylver.action.toggle_fullscreen() }
 	end)
 	kylver.bind("Mod+V", function(_ctx)
 		return { kylver.action.toggle_floating() }
 	end)
-	kylver.bind("Mod+Shift+V", function(_ctx)
+	kylver.bind(kylver.chord("window_switch_float_tile", "Mod+Shift+V"), function(_ctx)
 		return { kylver.action.switch_focus_floating_tiling() }
 	end)
 
@@ -244,10 +248,13 @@ function Keybinds.setup(kylver: KylverApi)
 	local function focus_ws_next(_ctx: WorkflowContext)
 		return { kylver.action.focus_workspace_delta(1) }
 	end
-	kylver.bind("Mod+Prior", focus_ws_prev)
+	kylver.bind(kylver.chord("workspace_prev", "Mod+Grave"), function(_ctx)
+		return { kylver.action.focus_workspace_previous() }
+	end)
+	kylver.bind(kylver.chord("workspace_up", "Mod+Prior"), focus_ws_prev)
 	kylver.bind("Mod+Page_Up", focus_ws_prev)
 	kylver.bind("Mod+U", focus_ws_prev)
-	kylver.bind("Mod+Next", focus_ws_next)
+	kylver.bind(kylver.chord("workspace_down", "Mod+Next"), focus_ws_next)
 	kylver.bind("Mod+Page_Down", focus_ws_next)
 	kylver.bind("Mod+I", focus_ws_next)
 
@@ -265,7 +272,7 @@ function Keybinds.setup(kylver: KylverApi)
 			return { kylver.action.move_to_workspace(ws) }
 		end)
 	end
-	kylver.bind("Mod+Shift+E", function(_ctx)
+	kylver.bind(kylver.chord("session_quit", "Mod+Shift+E"), function(_ctx)
 		return { kylver.action.quit() }
 	end)
 end

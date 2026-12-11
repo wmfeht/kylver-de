@@ -15,6 +15,7 @@ pub mod clipboard_history;
 pub mod clock;
 pub mod compositor;
 pub mod config;
+pub mod editor;
 pub mod fcitx5;
 pub mod fs_watch;
 pub mod icon_lookup;
@@ -52,9 +53,18 @@ pub use clock::{
 };
 pub use compositor::{KylverCompositorSnapshot, layout_icon_for};
 pub use config::{
-    BarBackgroundMode, BarConfig, BarEdge, BarPosition, DEFAULT_MAX_RECENT, LauncherConfig,
-    LauncherLayout, MAX_BAR_HEIGHT_SCALE, MAX_RECENT_LIMIT, MIN_BAR_HEIGHT_SCALE, ShellConfig,
+    BarBackgroundMode, BarConfig, BarEdge, BarLayoutConfig, BarPosition, BarZone,
+    DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, DEFAULT_LAUNCHER_BACKDROP_DIM,
+    DEFAULT_LAUNCHER_TOP_INSET_PX, DEFAULT_MAX_RECENT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
+    ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig, LauncherLayout,
+    MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM,
+    MAX_LAUNCHER_TOP_INSET_PX, MAX_RECENT_LIMIT, MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE,
+    MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, ScrollbarsConfig, ShellConfig,
     default_shell_config_path, kylver_cache_dir, kylver_config_dir, kylver_state_dir,
+};
+pub use editor::{
+    EditorTarget, OpenEditorOutcome, ResolvedEditor, detect_editor_display_name, open_in_editor,
+    prepare_editor_target, resolve_editor_command, resolve_editor_command_with_env,
 };
 pub use fcitx5::{Fcitx5Group, Fcitx5InputMethod, Fcitx5Profile, Fcitx5Service, Fcitx5Snapshot};
 pub use fs_watch::{
@@ -713,15 +723,20 @@ impl ServiceHubInner {
             }
         };
         let mut max_recent_changed = false;
+        let mut notifications_changed = false;
         self.mutate_slice(ServiceSlice::Config, |snap| {
             if snap.config != next {
                 max_recent_changed = snap.config.launcher.max_recent != next.launcher.max_recent;
+                notifications_changed = snap.config.notifications != next.notifications;
                 snap.config = next.clone();
                 true
             } else {
                 false
             }
         });
+        if notifications_changed {
+            self.notifications.update_config(next.notifications.clone());
+        }
         if max_recent_changed {
             self.refresh_launcher();
         }
@@ -946,13 +961,13 @@ impl ServiceHub {
                 notifications::sound::SoundPlayer::disabled()
             };
             NotificationService::offline_with_deps(
-                NotificationsConfig::default(),
+                config.notifications.clone(),
                 NotificationPaths::from_dir(state_dir),
                 resolver,
                 sound,
             )
         } else {
-            NotificationService::in_memory(NotificationsConfig::default())
+            NotificationService::in_memory(config.notifications.clone())
         };
         let thumbnails = ThumbnailManager::new(
             paths
@@ -2107,12 +2122,15 @@ mod tests {
                 show_clock: true,
                 show_window_title: false,
                 bar_height_scale: 1.2,
+                ..BarConfig::default()
             },
             launcher: LauncherConfig {
                 layout: LauncherLayout::Omacast,
                 max_recent: 12,
                 show_open_windows: true,
+                ..LauncherConfig::default()
             },
+            ..ShellConfig::default()
         };
         next_cfg
             .save_atomic(&config_path)

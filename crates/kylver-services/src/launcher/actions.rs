@@ -30,6 +30,28 @@ fn track_spawned_child(child: Child) {
     guard.push(child);
 }
 
+/// Spawns `cmd` detached from the shell process (redirecting stdio to `/dev/null` and stripping
+/// the compositor's private `WAYLAND_SOCKET` FD) and tracks the child in [`SPAWNED_CHILDREN`] so
+/// exited processes are reaped non-blockingly.
+///
+/// # Errors
+/// Returns [`ServiceError::Spawn`] if spawning the command fails.
+pub(crate) fn spawn_detached_tracked(
+    mut cmd: Command,
+    display_command: impl Into<String>,
+) -> Result<(), ServiceError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("WAYLAND_SOCKET");
+    let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
+        command: display_command.into(),
+        source,
+    })?;
+    track_spawned_child(child);
+    Ok(())
+}
+
 const FALLBACK_TERMINALS: &[(&str, &[&str])] = &[
     ("foot", &[]),
     ("ghostty", &["-e"]),

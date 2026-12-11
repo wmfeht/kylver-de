@@ -134,6 +134,29 @@ pub enum LuauError {
     #[error("host error: {0}")]
     Host(#[from] HostError),
 
+    /// Parsing `keybinds.toml` failed.
+    #[error("invalid keybinds file at {path}: {source}")]
+    KeybindsParse {
+        /// Path to the malformed `keybinds.toml`.
+        path: PathBuf,
+        /// Underlying TOML parse error.
+        #[source]
+        source: toml::de::Error,
+    },
+
+    /// Serializing `keybinds.toml` failed.
+    #[error("failed to serialize keybinds.toml: {0}")]
+    KeybindsSerialize(#[from] toml::ser::Error),
+
+    /// A declarative keybind override contained an invalid chord syntax.
+    #[error("invalid key chord `{chord}`: {message}")]
+    InvalidKeyChord {
+        /// Raw chord string that failed validation.
+        chord: String,
+        /// Human-readable parse failure reason.
+        message: String,
+    },
+
     /// Filesystem watcher setup failed.
     #[error("plugin watcher error: {0}")]
     Watcher(String),
