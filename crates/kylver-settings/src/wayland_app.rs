@@ -4,12 +4,13 @@
 //! Renders 100% CPU-side (`FontSmoothing::Off` + double-buffered `memfd` ring) with zero Vulkan,
 //! `wgpu`, `ash`, `smithay`, or `winit` dependencies.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -25,6 +26,7 @@ use kylver_services::kylver_config_dir;
 use kylver_shell_core::CpuPanelRuntime;
 use kylver_shell_core::wayland::{KeyRepeatInfo, translate_linux_button, translate_xkb_key};
 use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
+use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{
     wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
     wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
@@ -50,6 +52,16 @@ use crate::{APP_ID, MIN_HEIGHT, MIN_WIDTH, SETTINGS_HEIGHT, SETTINGS_WIDTH};
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum clipboard paste payload read from a `wl_data_offer` pipe (256 KiB).
 const MAX_CLIPBOARD_BYTES: u64 = 256 * 1024;
+/// Upper bound waiting for a clipboard owner to stream paste bytes before giving up cleanly.
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum logical width or height accepted from compositor configures (matches server cap).
+const MAX_SURFACE_DIMENSION: u32 = 8192;
+/// Preferred UTF-8 clipboard MIME type.
+const MIME_UTF8: &str = "text/plain;charset=utf-8";
+/// Fallback legacy UTF-8 clipboard MIME type.
+const MIME_UTF8_LEGACY: &str = "UTF8_STRING";
+/// Safety cap on tracked unconsumed `wl_data_offer` MIME entries.
+const MAX_TRACKED_OFFERS: usize = 64;
 /// Active frame/poll pacing interval (~60 Hz while animating or polling async inputs).
 const ACTIVE_TICK: Duration = Duration::from_millis(16);
 /// Idle poll interval when checking background font discovery / focus blur commits.
@@ -210,8 +222,9 @@ struct WaylandAppState {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     data_device: Option<wl_data_device::WlDataDevice>,
     clipboard_offer: Option<wl_data_offer::WlDataOffer>,
-    clipboard_offer_utf8: bool,
-    pending_offer_utf8: bool,
+    clipboard_offer_mime: Option<String>,
+    dnd_offer: Option<wl_data_offer::WlDataOffer>,
+    offer_mimes: HashMap<ObjectId, String>,
 
     xkb: XkbState,
     pointer_pos: (f32, f32),
@@ -241,8 +254,9 @@ impl WaylandAppState {
             keyboard: None,
             data_device: None,
             clipboard_offer: None,
-            clipboard_offer_utf8: false,
-            pending_offer_utf8: false,
+            clipboard_offer_mime: None,
+            dnd_offer: None,
+            offer_mimes: HashMap::new(),
             xkb: XkbState::new(),
             pointer_pos: (0.0, 0.0),
             pending_axis_dx: 0.0,
@@ -261,23 +275,27 @@ impl WaylandAppState {
     }
 
     fn read_clipboard_utf8(&self, conn: &Connection) -> Option<String> {
-        if !self.clipboard_offer_utf8 {
-            return None;
-        }
+        let mime = self.clipboard_offer_mime.as_deref()?;
         let offer = self.clipboard_offer.as_ref()?;
         let (read_fd, write_fd) = std::io::pipe().ok()?;
         let owned_write: OwnedFd = write_fd.into();
-        offer.receive("text/plain;charset=utf-8".to_owned(), owned_write.as_fd());
+        offer.receive(mime.to_owned(), owned_write.as_fd());
         drop(owned_write);
         let _ = conn.flush();
 
-        let mut buf = Vec::new();
-        let _ = read_fd.take(MAX_CLIPBOARD_BYTES).read_to_end(&mut buf);
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("kylver-settings-clipboard".to_owned())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = read_fd.take(MAX_CLIPBOARD_BYTES).read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+
+        let buf = rx.recv_timeout(CLIPBOARD_READ_TIMEOUT).ok()?;
         String::from_utf8(buf).ok()
     }
 }
-
-use std::os::fd::AsFd;
 
 struct HeldKey {
     raw_keycode: u32,
@@ -312,8 +330,8 @@ impl LoopData {
                     activated,
                 } => {
                     if width > 0 && height > 0 {
-                        self.logical_width = width.max(MIN_WIDTH as u32);
-                        self.logical_height = height.max(MIN_HEIGHT as u32);
+                        self.logical_width = width.clamp(1, MAX_SURFACE_DIMENSION);
+                        self.logical_height = height.clamp(1, MAX_SURFACE_DIMENSION);
                         self.runtime.set_viewport(
                             (self.logical_width as f32, self.logical_height as f32),
                             self.scale,
@@ -344,6 +362,9 @@ impl LoopData {
                     self.runtime.on_frame_done(slot_idx, frame_seq);
                 }
                 WindowEvent::GpuReset => {
+                    // Clear any in-flight frame wait so a dropped `frame_done` during compositor
+                    // GPU recovery cannot permanently stall rendering.
+                    self.runtime.on_frame_done(0, self.runtime.frame_seq());
                     self.runtime.force_full_atlas_resync();
                 }
                 WindowEvent::PointerMove { x, y } => {
@@ -418,6 +439,9 @@ impl LoopData {
                 }
             }
         }
+        // Flush pending protocol replies (such as `xdg_wm_base.pong` and
+        // `xdg_surface.ack_configure`) promptly even when no frame is committed this tick.
+        let _ = self.conn.flush();
     }
 
     fn tick_key_repeat(&mut self) {
@@ -441,6 +465,10 @@ impl LoopData {
         let should_close = self.runtime.inspect_state(|s| s.should_close);
         if should_close {
             self.loop_signal.stop();
+            return;
+        }
+
+        if !self.wayland.configured {
             return;
         }
 
@@ -586,8 +614,8 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
         .roundtrip(&mut wayland)
         .context("initial xdg_surface configure roundtrip failed")?;
 
-    let initial_w = wayland.pending_width.max(MIN_WIDTH as u32);
-    let initial_h = wayland.pending_height.max(MIN_HEIGHT as u32);
+    let initial_w = wayland.pending_width.clamp(1, MAX_SURFACE_DIMENSION);
+    let initial_h = wayland.pending_height.clamp(1, MAX_SURFACE_DIMENSION);
 
     // Initialize fonts, live host, SettingsState, and GPU-free CpuPanelRuntime.
     let fonts = shell_fonts();
@@ -1201,13 +1229,34 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandAppState {
     ) {
         match event {
             wl_data_device::Event::DataOffer { .. } => {
-                state.pending_offer_utf8 = false;
+                if state.offer_mimes.len() >= MAX_TRACKED_OFFERS {
+                    state.offer_mimes.clear();
+                }
+            }
+            wl_data_device::Event::Enter { id, .. } => {
+                if let Some(old) = state.dnd_offer.take() {
+                    state.offer_mimes.remove(&old.id());
+                    old.destroy();
+                }
+                if let Some(offer) = &id {
+                    state.offer_mimes.remove(&offer.id());
+                }
+                state.dnd_offer = id;
+            }
+            wl_data_device::Event::Leave | wl_data_device::Event::Drop => {
+                if let Some(old) = state.dnd_offer.take() {
+                    state.offer_mimes.remove(&old.id());
+                    old.destroy();
+                }
             }
             wl_data_device::Event::Selection { id } => {
                 if let Some(old) = state.clipboard_offer.take() {
+                    state.offer_mimes.remove(&old.id());
                     old.destroy();
                 }
-                state.clipboard_offer_utf8 = id.is_some() && state.pending_offer_utf8;
+                state.clipboard_offer_mime = id
+                    .as_ref()
+                    .and_then(|offer| state.offer_mimes.remove(&offer.id()));
                 state.clipboard_offer = id;
             }
             _ => {}
@@ -1222,16 +1271,22 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandAppState {
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandAppState {
     fn event(
         state: &mut Self,
-        _offer: &wl_data_offer::WlDataOffer,
+        offer: &wl_data_offer::WlDataOffer,
         event: wl_data_offer::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event
-            && (mime_type == "text/plain;charset=utf-8" || mime_type == "UTF8_STRING")
-        {
-            state.pending_offer_utf8 = true;
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            if mime_type == MIME_UTF8 {
+                // Always prefer `text/plain;charset=utf-8` over legacy `UTF8_STRING`.
+                state.offer_mimes.insert(offer.id(), MIME_UTF8.to_owned());
+            } else if mime_type == MIME_UTF8_LEGACY {
+                state
+                    .offer_mimes
+                    .entry(offer.id())
+                    .or_insert_with(|| MIME_UTF8_LEGACY.to_owned());
+            }
         }
     }
 }

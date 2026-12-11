@@ -3,9 +3,11 @@
 //! unit tests ([`InMemorySettingsHost`]).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kylver_kit::ShellFonts;
 use kylver_luau::{
@@ -469,6 +471,14 @@ pub trait KylverSettingsHost: Send + Sync {
     /// Returns a human-readable error string if opening the editor fails.
     fn open_in_editor(&self, target: &EditorTarget) -> Result<String, String>;
 
+    /// Opens a theme `.toml` file in the resolved native text editor, performing non-destructive
+    /// copy-on-edit into the user's `themes/` directory whenever `source_path` resides outside it
+    /// (for example under `/usr/share/kylver/themes/`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if copy-on-edit or opening the editor fails.
+    fn open_theme_in_editor(&self, source_path: &Path) -> Result<String, String>;
+
     /// Returns aggregate runtime & filesystem path diagnostics.
     fn diagnostics(&self) -> SettingsDiagnostics;
 
@@ -503,6 +513,166 @@ pub trait KylverSettingsHost: Send + Sync {
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers shared between LiveSettingsHost and InMemorySettingsHost
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Performs non-destructive copy-on-edit for a theme `.toml` file.
+///
+/// - If `source_path` is already located inside `user_themes_dir`, returns `(source_path, false)`
+///   without touching disk.
+/// - Otherwise (for example a system theme under `/usr/share/kylver/themes/<name>.toml`), ensures
+///   `user_themes_dir` exists and copies `source_path` to `user_themes_dir/<filename>` **only** if
+///   the user copy does not already exist, returning `(dest, true)` when a new copy was created or
+///   `(dest, false)` when an existing user file was preserved untouched.
+///
+/// # Errors
+/// Returns a human-readable error if `source_path` is not a regular `.toml` file, `user_themes_dir`
+/// is invalid or a symlink, or filesystem I/O fails.
+pub fn copy_theme_file_on_edit(
+    source_path: &Path,
+    user_themes_dir: &Path,
+) -> Result<(PathBuf, bool), String> {
+    static COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if user_themes_dir.as_os_str().is_empty() {
+        return Err("User themes directory path is empty".to_owned());
+    }
+
+    let file_name = source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| {
+            !name.is_empty()
+                && *name != "."
+                && *name != ".."
+                && !name.contains('/')
+                && !name.contains('\\')
+                && name.to_ascii_lowercase().ends_with(".toml")
+        })
+        .ok_or_else(|| {
+            format!(
+                "Theme path must refer to a `.toml` file: {}",
+                source_path.display()
+            )
+        })?;
+
+    match fs::symlink_metadata(user_themes_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "User themes path is not a regular directory: {}",
+                    user_themes_dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "Could not inspect user themes directory {}: {err}",
+                user_themes_dir.display()
+            ));
+        }
+    }
+
+    let already_in_user_dir = source_path.parent().is_some_and(|parent| {
+        parent == user_themes_dir
+            || matches!(
+                (fs::canonicalize(parent), fs::canonicalize(user_themes_dir)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    });
+    if already_in_user_dir {
+        return Ok((source_path.to_path_buf(), false));
+    }
+
+    let src_meta = fs::symlink_metadata(source_path).map_err(|err| {
+        format!(
+            "Could not inspect source theme {}: {err}",
+            source_path.display()
+        )
+    })?;
+    if !src_meta.file_type().is_file() {
+        return Err(format!(
+            "Source theme is not a regular file: {}",
+            source_path.display()
+        ));
+    }
+
+    fs::create_dir_all(user_themes_dir).map_err(|err| {
+        format!(
+            "Could not create user themes directory {}: {err}",
+            user_themes_dir.display()
+        )
+    })?;
+
+    let dest = user_themes_dir.join(file_name);
+    match fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.file_type().is_file() => return Ok((dest, false)),
+        Ok(_) => {
+            return Err(format!(
+                "Refusing to overwrite non-regular path at {}",
+                dest.display()
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "Could not inspect destination theme {}: {err}",
+                dest.display()
+            ));
+        }
+    }
+
+    let bytes = fs::read(source_path).map_err(|err| {
+        format!(
+            "Could not read source theme {}: {err}",
+            source_path.display()
+        )
+    })?;
+
+    let seq = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = user_themes_dir.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        });
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Could not write temporary theme copy {}: {err}",
+            tmp.display()
+        ));
+    }
+
+    match fs::hard_link(&tmp, &dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok((dest, true))
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            match fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.file_type().is_file() => Ok((dest, false)),
+                _ => Err(format!(
+                    "Refusing to use non-regular path at {}",
+                    dest.display()
+                )),
+            }
+        }
+        Err(_) => match fs::rename(&tmp, &dest) {
+            Ok(()) => Ok((dest, true)),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                Err(format!(
+                    "Could not install user theme copy {}: {err}",
+                    dest.display()
+                ))
+            }
+        },
+    }
+}
 
 /// Builds resolved [`KeybindEntry`] rows with active conflict annotations from `overrides`.
 #[must_use]
@@ -1154,6 +1324,27 @@ impl KylverSettingsHost for LiveSettingsHost {
         if outcome.created_user_copy {
             Ok(format!(
                 "Created user override at {} (opened in {})",
+                outcome.path.display(),
+                outcome.editor.display_name
+            ))
+        } else {
+            Ok(format!(
+                "Opened {} in {}",
+                outcome.path.display(),
+                outcome.editor.display_name
+            ))
+        }
+    }
+
+    fn open_theme_in_editor(&self, source_path: &Path) -> Result<String, String> {
+        let user_dir = user_themes_dir().unwrap_or_else(|| self.config_root().join("themes"));
+        let (dest, created) = copy_theme_file_on_edit(source_path, &user_dir)?;
+        let configured = self.shell_config().general.editor;
+        let outcome = services_open_in_editor(&EditorTarget::File(dest), configured.as_deref())
+            .map_err(|err| format!("Could not open editor: {err}"))?;
+        if created {
+            Ok(format!(
+                "Created user theme override at {} (opened in {})",
                 outcome.path.display(),
                 outcome.editor.display_name
             ))
@@ -1888,6 +2079,36 @@ impl KylverSettingsHost for InMemorySettingsHost {
         Ok("Opened in test editor".to_owned())
     }
 
+    fn open_theme_in_editor(&self, source_path: &Path) -> Result<String, String> {
+        let virtual_user_dir = PathBuf::from("/virtual/config/kylver/themes");
+        let file_name = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.to_ascii_lowercase().ends_with(".toml"))
+            .ok_or_else(|| format!("Invalid theme path: {}", source_path.display()))?;
+        let already_in_user = source_path
+            .parent()
+            .is_some_and(|parent| parent == virtual_user_dir);
+        let (dest, created) = if already_in_user {
+            (source_path.to_path_buf(), false)
+        } else {
+            (virtual_user_dir.join(file_name), true)
+        };
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.editor_opens.push(EditorTarget::File(dest.clone()));
+        if created {
+            Ok(format!(
+                "Created user theme override at {} (opened in test editor)",
+                dest.display()
+            ))
+        } else {
+            Ok(format!("Opened {} in test editor", dest.display()))
+        }
+    }
+
     fn diagnostics(&self) -> SettingsDiagnostics {
         let g = self
             .inner
@@ -1992,5 +2213,76 @@ impl KylverSettingsHost for InMemorySettingsHost {
             mono.unwrap_or(kylver_kit::DEFAULT_MONO_FONT_FAMILY)
                 .to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_theme_file_on_edit_copies_system_theme_without_clobbering_user_override() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sys_themes = tmp.path().join("usr/share/kylver/themes");
+        let user_themes = tmp.path().join("config/kylver/themes");
+        fs::create_dir_all(&sys_themes).expect("create sys themes dir");
+
+        let sys_theme = sys_themes.join("everforest.toml");
+        let original = "preset = \"kylver-dark\"\n[surface]\naccent = \"#a7c080\"\n";
+        fs::write(&sys_theme, original).expect("write system theme");
+
+        // First edit of a system theme creates a user override copy in user_themes.
+        let (dest, created) =
+            copy_theme_file_on_edit(&sys_theme, &user_themes).expect("copy system theme");
+        let expected_dest = user_themes.join("everforest.toml");
+        assert_eq!(dest, expected_dest);
+        assert!(created, "first edit must report created=true");
+        assert_eq!(
+            fs::read_to_string(&expected_dest).expect("read copied theme"),
+            original
+        );
+        assert_eq!(
+            fs::read_to_string(&sys_theme).expect("system theme remains untouched"),
+            original
+        );
+
+        // User customizes their override; clicking edit on the system theme again must NEVER
+        // overwrite their edits.
+        let customized = "preset = \"kylver-dark\"\n[surface]\naccent = \"#83c092\"\n";
+        fs::write(&expected_dest, customized).expect("customize user override");
+
+        let (dest_again, created_again) =
+            copy_theme_file_on_edit(&sys_theme, &user_themes).expect("re-edit system theme");
+        assert_eq!(dest_again, expected_dest);
+        assert!(
+            !created_again,
+            "existing user override must report created=false"
+        );
+        assert_eq!(
+            fs::read_to_string(&expected_dest).expect("read preserved user override"),
+            customized
+        );
+        assert_eq!(
+            fs::read_to_string(&sys_theme).expect("system theme still untouched"),
+            original
+        );
+
+        // Editing a file already inside user_themes returns it directly without copying.
+        let (user_dest, user_created) =
+            copy_theme_file_on_edit(&expected_dest, &user_themes).expect("edit user theme");
+        assert_eq!(user_dest, expected_dest);
+        assert!(!user_created);
+    }
+
+    #[test]
+    fn copy_theme_file_on_edit_rejects_non_toml_paths() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bad_file = tmp.path().join("README.md");
+        fs::write(&bad_file, "hello").expect("write bad file");
+        let user_themes = tmp.path().join("themes");
+
+        let err = copy_theme_file_on_edit(&bad_file, &user_themes)
+            .expect_err("non-.toml paths must be rejected");
+        assert!(err.contains(".toml"));
     }
 }

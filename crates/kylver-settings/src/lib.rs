@@ -29,7 +29,8 @@ pub use host::{
     BASE_FONT_SIZE_STOPS, DecorationPackSummary, ExtensionHealth, ExtensionSettingsDescriptor,
     InMemorySettingsHost, KeybindEntry, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry,
     NotificationsRuntimeStatus, PinnedItemSummary, SettingsDiagnostics, ThemeCatalogEntry,
-    default_bar_layout, format_theme_display_name, resolve_keybind_entries,
+    copy_theme_file_on_edit, default_bar_layout, format_theme_display_name,
+    resolve_keybind_entries,
 };
 pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,

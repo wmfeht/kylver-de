@@ -593,7 +593,7 @@ fn theme_card(look: &KylverLook, entry: &ThemeCatalogEntry, selected: bool) -> E
                 IconName::ExternalLink,
                 false,
                 move |s, _| {
-                    s.open_in_editor(&EditorTarget::File(custom_path.clone()));
+                    s.open_theme_in_editor(&custom_path);
                 },
             ));
         }

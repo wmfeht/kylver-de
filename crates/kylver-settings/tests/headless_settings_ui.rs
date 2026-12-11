@@ -375,3 +375,54 @@ fn single_instance_socket_round_trip_in_tempdir() {
     drop(server);
     assert!(!try_focus_existing_at(&sock, Some("appearance")));
 }
+
+#[test]
+fn system_theme_edit_copies_into_user_themes_dir_without_overwriting() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(host.clone(), SettingsPage::Appearance);
+
+    state.open_theme_in_editor(std::path::Path::new(
+        "/usr/share/kylver/themes/everforest.toml",
+    ));
+    assert!(state.save_error.is_none());
+    assert!(
+        state
+            .status_banner
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Created user theme override"))
+    );
+    assert_eq!(
+        host.recorded_editor_opens(),
+        vec![kylver_services::EditorTarget::File(
+            std::path::PathBuf::from("/virtual/config/kylver/themes/everforest.toml")
+        )]
+    );
+
+    // Also exercise the real filesystem copy-on-edit helper in an isolated TempDir.
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sys_dir = dir.path().join("sys/themes");
+    let user_dir = dir.path().join("user/themes");
+    std::fs::create_dir_all(&sys_dir).expect("create sys dir");
+    let sys_file = sys_dir.join("nord.toml");
+    std::fs::write(&sys_file, "preset = \"kylver-dark\"\n").expect("write sys theme");
+
+    let (copied, created) =
+        kylver_settings::copy_theme_file_on_edit(&sys_file, &user_dir).expect("copy");
+    assert!(created);
+    assert_eq!(copied, user_dir.join("nord.toml"));
+
+    std::fs::write(
+        &copied,
+        "preset = \"kylver-dark\"\n[surface]\naccent = \"#88c0d0\"\n",
+    )
+    .expect("modify user copy");
+    let (reused, created_again) =
+        kylver_settings::copy_theme_file_on_edit(&sys_file, &user_dir).expect("reuse");
+    assert!(!created_again);
+    assert_eq!(reused, copied);
+    assert!(
+        std::fs::read_to_string(&reused)
+            .expect("read preserved override")
+            .contains("#88c0d0")
+    );
+}

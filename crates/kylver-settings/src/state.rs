@@ -2,6 +2,7 @@
 //! synchronization, and mutation helpers for Kylver Desktop Settings.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use kylver_kit::{IconName, KylverLook, ScrollBar};
@@ -1073,6 +1074,22 @@ impl SettingsState {
             Ok(msg) => {
                 self.save_error = None;
                 self.status_banner = Some(msg);
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+    }
+
+    /// Opens a theme `.toml` file in the resolved text editor, performing non-destructive
+    /// copy-on-edit into the user's `themes/` directory whenever `source_path` resides outside it.
+    pub fn open_theme_in_editor(&mut self, source_path: &Path) {
+        match self.host.open_theme_in_editor(source_path) {
+            Ok(msg) => {
+                self.save_error = None;
+                self.status_banner = Some(msg);
+                self.refresh_from_host();
             }
             Err(err) => {
                 self.save_error = Some(err);
