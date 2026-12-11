@@ -2117,17 +2117,12 @@ mod tests {
                 multiview_mask: None,
             });
         }
-        let rel_cmd = encode_scanout_release(&ctx, slot);
-
-        let mut cmds = Vec::with_capacity(3);
+        let mut render_cmds = Vec::with_capacity(2);
         if let Some(cmd) = acq_cmd {
-            cmds.push(cmd);
+            render_cmds.push(cmd);
         }
-        cmds.push(encoder.finish());
-        if let Some(cmd) = rel_cmd {
-            cmds.push(cmd);
-        }
-        let _sub = ctx.queue().submit(cmds);
+        render_cmds.push(encoder.finish());
+        let _sub = ctx.queue().submit(render_cmds);
 
         if slot.supports_copy_src() {
             let pixels = readback_texture_rgba(&ctx, slot.texture(), width, height)
@@ -2137,6 +2132,44 @@ mod tests {
             assert!((i16::from(pixels[1]) - 51).abs() <= 2);
             assert!((i16::from(pixels[2]) - 102).abs() <= 2);
             assert_eq!(pixels[3], 255);
+
+            // Restore wgpu's tracked image layout from TRANSFER_SRC_OPTIMAL back to
+            // COLOR_ATTACHMENT_OPTIMAL before encoding the foreign-queue release barrier.
+            let mut restore_encoder =
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("kylver-test-scanout-restore-color-layout"),
+                    });
+            {
+                let _restore_pass =
+                    restore_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("kylver-test-scanout-restore-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: slot.view(),
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+            }
+            let _restore_sub = ctx.queue().submit([restore_encoder.finish()]);
+        }
+
+        if let Some(rel_cmd) = encode_scanout_release(&ctx, slot) {
+            let rel_sub = ctx.queue().submit([rel_cmd]);
+            ctx.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(rel_sub),
+                    timeout: None,
+                })
+                .expect("wait for scanout release barrier");
         }
 
         swapchain.clear();

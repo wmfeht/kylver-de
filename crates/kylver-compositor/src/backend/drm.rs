@@ -21,15 +21,17 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use kylver_core::{Size, WindowId};
+use kylver_core::{Action, Size, WindowId, WindowPose};
 use kylver_gpu::{
-    ClientBufferId, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
-    DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DirectScanoutDecision,
-    DmabufPlaneDesc, DrmFormatModifier, DrmNodeId, ExplicitSyncPool, GpuError, MAX_DMABUF_PLANES,
-    MemfdPanelHost, OutputScanoutCaps, OutputTransform, ScanoutCpuFallback, ScanoutDmabufDesc,
-    ScanoutFormatModifier, ScanoutSwapchain, VulkanHostContext, copy_packed_pixels_to_strided,
-    encode_scanout_acquire, encode_scanout_release,
+    AcquireSyncHandle, ClientBufferId, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    DirectScanoutDecision, DmabufPlaneDesc, DrmFormatModifier, DrmNodeId, ExplicitSyncPool,
+    GpuError, MAX_DMABUF_PLANES, MemfdPanelHost, OutputScanoutCaps, OutputTransform,
+    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier, ScanoutSwapchain,
+    VulkanHostContext, copy_packed_pixels_to_strided, encode_scanout_acquire,
+    encode_scanout_release,
 };
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use smithay::{
     backend::{
         allocator::{
@@ -43,12 +45,14 @@ use smithay::{
             exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter},
             gbm::GbmFramebuffer,
         },
-        input::InputEvent,
+        input::{ButtonState, InputEvent, PointerButtonEvent},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::utils::{Buffer as RendererBuffer, with_renderer_surface_state},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev,
     },
+    desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
+    input::pointer::CursorImageStatus,
     reexports::{
         calloop::{EventLoop, Interest, Mode as TriggerMode, PostAction, generic::Generic, ping},
         drm::{
@@ -60,15 +64,22 @@ use smithay::{
             },
         },
         input::Libinput,
-        rustix::fs::{OFlags, major as dev_major, minor as dev_minor},
+        rustix::{
+            fs::{OFlags, major as dev_major, minor as dev_minor},
+            io::fcntl_dupfd_cloexec,
+        },
         wayland_server::{
             Display, ListeningSocket, Resource,
+            backend::ObjectId,
             protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
         },
     },
-    utils::{DeviceFd, Rectangle, Transform},
+    utils::{DeviceFd, IsAlive, Logical, Point, Rectangle, Transform},
     wayland::{
-        compositor::{BufferAssignment, SurfaceAttributes, with_states},
+        compositor::{
+            BufferAssignment, SurfaceAttributes, TraversalAction, with_states,
+            with_surface_tree_downward,
+        },
         dmabuf::get_dmabuf,
     },
 };
@@ -80,9 +91,13 @@ use crate::{
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
     shell_protocol::spawn_trusted_shell,
+    ssd_input::{SsdPointerOutcome, route_ssd_button_press_with_policy},
     state::{ClientState, KylverState},
-    syncobj::{PendingReleaseSyncQueue, surface_sync_points},
-    xwayland::XWaylandHost,
+    syncobj::{
+        PendingReleaseSyncQueue, ReleaseSyncOutcome, SurfaceSyncPoints, surface_sync_points,
+        take_surface_sync_points,
+    },
+    xwayland::{ManagedWindow, XWaylandHost},
 };
 
 /// Maximum number of client DMA-BUF framebuffers cached for zero-copy Direct Scanout.
@@ -201,26 +216,45 @@ impl<T> ClientFramebufferCache<T> {
         });
     }
 
-    fn evict(&mut self, ids: &[ClientBufferId]) -> usize {
-        if ids.is_empty() || self.entries.is_empty() {
-            return 0;
+    /// Evicts entries whose `KylverState`-namespace `state_buffer_id` appears in `state_ids`,
+    /// returning the `ObjectId`s of any tracked `wl_buffer`s removed so the caller can evict them
+    /// from `StageBSceneHost` without mixing `KylverState` and `StageBSceneHost` ID namespaces.
+    fn evict(&mut self, state_ids: &[ClientBufferId]) -> Vec<ObjectId> {
+        if state_ids.is_empty() || self.entries.is_empty() {
+            return Vec::new();
         }
-        let id_set: HashSet<ClientBufferId> = ids.iter().copied().collect();
-        let before = self.entries.len();
+        let id_set: HashSet<ClientBufferId> = state_ids.iter().copied().collect();
+        let mut evicted_objects = Vec::new();
         self.entries.retain(|entry| {
-            !id_set.contains(&entry.scene_buffer_id)
-                && entry
-                    .state_buffer_id
-                    .is_none_or(|state_id| !id_set.contains(&state_id))
+            let should_evict = entry
+                .state_buffer_id
+                .is_some_and(|state_id| id_set.contains(&state_id));
+            if should_evict {
+                if let Some(ref buf) = entry.wl_buffer {
+                    evicted_objects.push(buf.id());
+                }
+                false
+            } else {
+                true
+            }
         });
-        before - self.entries.len()
+        evicted_objects
     }
 
-    fn prune_dead(&mut self) -> usize {
-        let before = self.entries.len();
-        self.entries
-            .retain(|entry| entry.wl_buffer.as_ref().is_none_or(Resource::is_alive));
-        before - self.entries.len()
+    /// Prunes entries whose tracked `wl_buffer` is no longer alive, returning their `ObjectId`s so
+    /// `StageBSceneHost` can also evict them cleanly.
+    fn prune_dead(&mut self) -> Vec<ObjectId> {
+        let mut dead_objects = Vec::new();
+        self.entries.retain(|entry| {
+            if let Some(ref buf) = entry.wl_buffer
+                && !buf.is_alive()
+            {
+                dead_objects.push(buf.id());
+                return false;
+            }
+            true
+        });
+        dead_objects
     }
 
     fn clear(&mut self) {
@@ -377,6 +411,8 @@ struct DrmRuntime {
 
     ipc_server: Option<IpcServer>,
     dbus_bridge: DbusBridge,
+    consumed_ssd_buttons: HashSet<u32>,
+    last_frame_direct_scanout: bool,
     session_active: bool,
     vblank_pending: bool,
     needs_redraw: bool,
@@ -571,7 +607,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.drm.pause();
                 rt.session_active = false;
                 rt.vblank_pending = false;
+                rt.last_frame_direct_scanout = false;
+                rt.consumed_ssd_buttons.clear();
                 rt.pending_frame = None;
+                rt.current_frame = None;
                 rt.state.shell.flush_frame_dones();
             }
             SessionEvent::ActivateSession => {
@@ -587,6 +626,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 }
                 rt.pending_frame = None;
                 rt.current_frame = None;
+                rt.last_frame_direct_scanout = false;
+                rt.consumed_ssd_buttons.clear();
                 rt.scanout_swapchain.clear();
                 rt.gbm_swapchain.reset_buffers();
                 rt.client_fb_cache.clear();
@@ -742,6 +783,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         panel_host,
         ipc_server,
         dbus_bridge,
+        consumed_ssd_buttons: HashSet::new(),
+        last_frame_direct_scanout: false,
         session_active: true,
         vblank_pending: false,
         needs_redraw: true,
@@ -752,8 +795,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut animating = false;
 
     while !rt.state.should_quit {
-        let pending_panel_work = rt.state.shell.has_pending_commits()
-            && !rt.scene.scanout_stats.is_currently_scanning_out();
+        let pending_panel_work =
+            rt.state.shell.has_pending_commits() && !rt.last_frame_direct_scanout;
         let has_render_work = rt.needs_redraw
             || animating
             || rt.scene.has_active_crossfades()
@@ -833,8 +876,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.needs_redraw = true;
             }
 
-            let pending_panel_render = rt.state.shell.has_pending_commits()
-                && !rt.scene.scanout_stats.is_currently_scanning_out();
+            let pending_panel_render =
+                rt.state.shell.has_pending_commits() && !rt.last_frame_direct_scanout;
             let should_render = rt.needs_redraw
                 || animating
                 || pending_panel_render
@@ -873,6 +916,60 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 }
 
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
+    const BTN_LEFT: u32 = 0x110;
+
+    if let InputEvent::PointerButton { ref event } = event {
+        let button = event.button_code();
+        let btn_state = event.state();
+
+        if btn_state == ButtonState::Released && rt.consumed_ssd_buttons.remove(&button) {
+            if rt.state.core.active_grab().is_some() {
+                rt.state.dispatch(Action::EndGrab);
+            }
+            let _ = rt.scene.ssd_hover.update_from_pointer(
+                &rt.state,
+                rt.state.pointer_location.x as f32,
+                rt.state.pointer_location.y as f32,
+            );
+            rt.needs_redraw = true;
+            return;
+        }
+
+        let mod_held = rt.state.modifiers.alt || rt.state.modifiers.logo;
+        if btn_state == ButtonState::Pressed
+            && !mod_held
+            && rt.state.core.active_grab().is_none()
+            && !rt.state.pointer.is_grabbed()
+            && !pointer_obstructed_above_windows(&rt.state)
+        {
+            let px = rt.state.pointer_location.x as f32;
+            let py = rt.state.pointer_location.y as f32;
+            let is_left = button == BTN_LEFT;
+            if let SsdPointerOutcome::HandledAction {
+                window_id,
+                action,
+                close_window,
+                ..
+            } = route_ssd_button_press_with_policy(
+                &rt.state,
+                px,
+                py,
+                is_left,
+                rt.scene.ssd_negotiation(),
+            ) {
+                rt.consumed_ssd_buttons.insert(button);
+                if close_window {
+                    let _ = rt.state.close_window(window_id);
+                } else if let Some(act) = action {
+                    rt.state.dispatch(act);
+                }
+                let _ = rt.scene.ssd_hover.update_from_pointer(&rt.state, px, py);
+                rt.needs_redraw = true;
+                return;
+            }
+        }
+    }
+
     rt.state.handle_input_event::<LibinputInputBackend>(event);
     let _ = rt.scene.ssd_hover.update_from_pointer(
         &rt.state,
@@ -895,15 +992,21 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
 
     // 1. Reclaim completed explicit sync handles, poll pending release sync watchers, and drain
     //    evicted client buffer IDs before planning the frame.
+    //
+    //    Note: `KylverState` and `StageBSceneHost` currently maintain separate `ClientBufferId`
+    //    namespaces (to be unified in Wave B5 `WP-B11`). Never pass `KylverState`-namespace
+    //    `evicted` IDs directly to `rt.scene.evict_client_buffers`; instead match `state_buffer_id`
+    //    in `client_fb_cache`, prune dead `WlBuffer`s, and forward their Wayland `ObjectId`s to
+    //    `rt.scene.evict_wayland_buffer`.
     let _ = rt.explicit_sync.reclaim_completed(rt.panel_host.context());
     let _ = rt.pending_release_syncs.poll_completed();
 
     let evicted = rt.state.take_evicted_client_buffers();
-    if !evicted.is_empty() {
-        rt.scene.evict_client_buffers(&evicted);
-        let _ = rt.client_fb_cache.evict(&evicted);
+    let mut evicted_wl_objects = rt.client_fb_cache.evict(&evicted);
+    evicted_wl_objects.extend(rt.client_fb_cache.prune_dead());
+    for object_id in evicted_wl_objects {
+        let _ = rt.scene.evict_wayland_buffer(&object_id);
     }
-    let _ = rt.client_fb_cache.prune_dead();
 
     // 2. Evaluate zero-copy Direct Scanout eligibility.
     let caps = OutputScanoutCaps {
@@ -925,8 +1028,13 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
     } = decision
         && try_direct_scanout_frame(rt, window_id, ClientBufferId(buffer_id), format)
     {
+        rt.last_frame_direct_scanout = true;
         return;
     }
+
+    // Either Direct Scanout was not eligible or the fast path fell back at runtime; ensure shell
+    // panel updates are never suppressed on composited frames.
+    rt.last_frame_direct_scanout = false;
 
     // 4. Composited Path: single-pass Vulkan/wgpu render into pre-imported GBM ScanoutSlot (with
     //    transparent CPU dumb-buffer fallback on software Vulkan).
@@ -1067,6 +1175,10 @@ fn try_direct_scanout_frame(
         return false;
     }
 
+    // Consume the snapshotted sync points now that Direct Scanout succeeded so they are never
+    // re-waited on a future composited frame.
+    let _ = take_surface_sync_points(&wl_surface);
+
     rt.pending_frame = Some(PresentedFrame::DirectScanout {
         _fb: fb,
         _held_buffer: held_buffer,
@@ -1120,6 +1232,24 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
         }
     };
 
+    // Collect committed client explicit-sync timeline points and submit Vulkan acquire waits on
+    // the shared queue before sampling client DMA-BUFs in the scene pass.
+    let client_syncs = collect_composited_explicit_sync_points(&rt.state);
+    if let Err(err) = submit_composited_acquire_waits(
+        rt.panel_host.context(),
+        &mut rt.explicit_sync,
+        &client_syncs,
+    ) {
+        if matches!(err, GpuError::DeviceLost) {
+            signal_all_client_releases(&client_syncs);
+            return Err(CompositedFrameError::DeviceLost);
+        }
+        warn!(
+            error = %err,
+            "failed to submit composited explicit-sync acquire waits; continuing frame"
+        );
+    }
+
     // Transition scanout image from foreign/KMS ownership to COLOR_ATTACHMENT_OPTIMAL before
     // rendering.
     if let Some(acquire_cmd) = encode_scanout_acquire(rt.panel_host.context(), scanout_slot) {
@@ -1142,6 +1272,7 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
         },
     );
     if let Err(err) = render_res {
+        signal_all_client_releases(&client_syncs);
         return Err(match err {
             GpuError::DeviceLost => CompositedFrameError::DeviceLost,
             other => {
@@ -1171,6 +1302,17 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
     // for DRM/KMS scanout.
     if let Some(release_cmd) = encode_scanout_release(rt.panel_host.context(), scanout_slot) {
         let _ = rt.panel_host.context().queue().submit([release_cmd]);
+    }
+
+    // Bridge compositor release `SYNC_FD` back into each composited client's explicit release
+    // timeline point via `PendingReleaseSyncQueue` (non-blocking) before handing off to KMS.
+    if let Err(GpuError::DeviceLost) = attach_composited_release_syncs(
+        rt.panel_host.context(),
+        &mut rt.explicit_sync,
+        &mut rt.pending_release_syncs,
+        client_syncs,
+    ) {
+        return Err(CompositedFrameError::DeviceLost);
     }
 
     // Synchronize GPU writes with KMS scanout: prefer non-blocking explicit `IN_FENCE_FD` export,
@@ -1261,7 +1403,23 @@ fn render_composited_cpu_fallback_frame(rt: &mut DrmRuntime) -> Result<(), GpuEr
         }
     };
 
-    let _report = rt.scene.render_frame_into_view(
+    let client_syncs = collect_composited_explicit_sync_points(&rt.state);
+    if let Err(err) = submit_composited_acquire_waits(
+        rt.panel_host.context(),
+        &mut rt.explicit_sync,
+        &client_syncs,
+    ) {
+        if matches!(err, GpuError::DeviceLost) {
+            signal_all_client_releases(&client_syncs);
+            return Err(GpuError::DeviceLost);
+        }
+        warn!(
+            error = %err,
+            "failed to submit CPU-fallback explicit-sync acquire waits; continuing frame"
+        );
+    }
+
+    let render_res = rt.scene.render_frame_into_view(
         &mut rt.state,
         &mut rt.panel_host,
         target_view,
@@ -1273,7 +1431,11 @@ fn render_composited_cpu_fallback_frame(rt: &mut DrmRuntime) -> Result<(), GpuEr
             exclude_capture_ui: false,
             only_window: None,
         },
-    )?;
+    );
+    if let Err(err) = render_res {
+        signal_all_client_releases(&client_syncs);
+        return Err(err);
+    }
 
     if rt.state.capture.has_work_due() || rt.scene.capture_readback.in_flight_count() > 0 {
         rt.state.process_wgpu_captures(
@@ -1284,9 +1446,25 @@ fn render_composited_cpu_fallback_frame(rt: &mut DrmRuntime) -> Result<(), GpuEr
         );
     }
 
-    let xrgb_pixels = rt
+    let xrgb_pixels = match rt
         .cpu_fallback
-        .readback_for_fourcc(rt.panel_host.context(), DRM_FORMAT_XRGB8888)?;
+        .readback_for_fourcc(rt.panel_host.context(), DRM_FORMAT_XRGB8888)
+    {
+        Ok(pixels) => pixels,
+        Err(err) => {
+            signal_all_client_releases(&client_syncs);
+            return Err(err);
+        }
+    };
+
+    // Readback waited for GPU completion; bridge or signal client release timeline points cleanly.
+    attach_composited_release_syncs(
+        rt.panel_host.context(),
+        &mut rt.explicit_sync,
+        &mut rt.pending_release_syncs,
+        client_syncs,
+    )?;
+
     let pitch = dumb_slot.buffer.pitch();
     let fb_handle = dumb_slot.fb;
     {
@@ -1328,6 +1506,7 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.cpu_fallback.clear();
     rt.client_fb_cache.clear();
     rt.gbm_swapchain.reset_buffers();
+    rt.last_frame_direct_scanout = false;
 
     if let Err(err) = rt.scene.reset_for_gpu_lost(&mut rt.panel_host) {
         warn!(error = %err, "failed to recreate VulkanHostContext / StageBSceneHost after GPU_LOST");
@@ -1344,6 +1523,307 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.state.shell.send_gpu_reset();
     rt.needs_redraw = true;
     info!("Stage B DRM GPU_LOST recovery completed");
+}
+
+/// Collects and consumes committed [`SurfaceSyncPoints`] across all live client surfaces sampled
+/// during a composited DRM frame (windows, subsurfaces, `xdg_popup`s, override-redirect windows,
+/// DnD icon, and cursor surface).
+fn collect_composited_explicit_sync_points(state: &KylverState) -> Vec<SurfaceSyncPoints> {
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut root_surfaces: Vec<WlSurface> = Vec::new();
+
+    for win in state.core.windows_back_to_front() {
+        if let Some(managed) = state.windows.get(&win.id) {
+            if let Some(surface) = managed.wl_surface() {
+                root_surfaces.push(surface);
+            }
+            if let ManagedWindow::Wayland(toplevel) = managed {
+                for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                    root_surfaces.push(popup.wl_surface().clone());
+                }
+            }
+        }
+    }
+
+    for or_win in &state.override_redirect_windows {
+        if or_win.alive()
+            && let Some(surface) = or_win.wl_surface()
+        {
+            root_surfaces.push(surface);
+        }
+    }
+
+    if let Some(ref dnd_icon) = state.dnd_icon
+        && dnd_icon.surface.alive()
+    {
+        root_surfaces.push(dnd_icon.surface.clone());
+    }
+
+    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+        && cursor_surface.alive()
+    {
+        root_surfaces.push(cursor_surface.clone());
+    }
+
+    let mut sync_points = Vec::new();
+    for root in root_surfaces {
+        with_surface_tree_downward(
+            &root,
+            (),
+            |_, _, ()| TraversalAction::DoChildren(()),
+            |surf, _, ()| {
+                if visited.insert(surf.id()) {
+                    let points = take_surface_sync_points(surf);
+                    if !points.is_empty() {
+                        sync_points.push(points);
+                    }
+                }
+            },
+            |_, _, ()| true,
+        );
+    }
+
+    sync_points
+}
+
+/// Imports every client acquire timeline point's `SYNC_FD` into `explicit_sync` and submits a
+/// batched wait on `ctx`'s Vulkan queue before compositing samples those buffers.
+fn submit_composited_acquire_waits(
+    ctx: &VulkanHostContext,
+    explicit_sync: &mut ExplicitSyncPool,
+    client_syncs: &[SurfaceSyncPoints],
+) -> Result<(), GpuError> {
+    if client_syncs.is_empty() || !explicit_sync.is_explicit() {
+        return Ok(());
+    }
+
+    let mut waits: Vec<AcquireSyncHandle> = Vec::new();
+    for points in client_syncs {
+        if points.acquire_point.is_none() {
+            continue;
+        }
+        match points.export_acquire_sync_file() {
+            Ok(Some(acquire_fd)) => match explicit_sync.import_acquire_sync_fd(acquire_fd) {
+                Ok(handle) => {
+                    if !handle.is_noop() {
+                        waits.push(handle);
+                    }
+                }
+                Err(err) => {
+                    for handle in waits {
+                        explicit_sync.cancel_acquire(handle);
+                    }
+                    return Err(err);
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    "failed to export client acquire sync_file for composited DRM frame"
+                );
+            }
+        }
+    }
+
+    if waits.is_empty() {
+        return Ok(());
+    }
+
+    if let Err(err) = explicit_sync.submit_wait_and_signal_batch(ctx, &waits, None) {
+        for handle in waits {
+            explicit_sync.cancel_acquire(handle);
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Signals a compositor release semaphore after compositing and attaches the resulting `SYNC_FD` to
+/// every client surface's release timeline point via `PendingReleaseSyncQueue` (never blocking).
+fn attach_composited_release_syncs(
+    ctx: &VulkanHostContext,
+    explicit_sync: &mut ExplicitSyncPool,
+    pending_release_syncs: &mut PendingReleaseSyncQueue,
+    client_syncs: Vec<SurfaceSyncPoints>,
+) -> Result<(), GpuError> {
+    let release_targets: Vec<SurfaceSyncPoints> = client_syncs
+        .into_iter()
+        .filter(|pts| pts.release_point.is_some())
+        .collect();
+    if release_targets.is_empty() {
+        return Ok(());
+    }
+
+    if !explicit_sync.is_explicit() {
+        let _ = ctx.device().poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        signal_all_client_releases(&release_targets);
+        return Ok(());
+    }
+
+    let release_handle = match explicit_sync.prepare_release_sync() {
+        Ok(handle) => handle,
+        Err(err) => {
+            if matches!(err, GpuError::DeviceLost) {
+                signal_all_client_releases(&release_targets);
+                return Err(GpuError::DeviceLost);
+            }
+            warn!(
+                error = %err,
+                "prepare_release_sync failed; falling back to device poll before signaling client releases"
+            );
+            let _ = ctx.device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            signal_all_client_releases(&release_targets);
+            return Ok(());
+        }
+    };
+
+    let exported_fd = match explicit_sync.submit_wait_and_signal_batch(
+        ctx,
+        &[],
+        Some(&release_handle),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            explicit_sync.cancel_release(release_handle);
+            if matches!(err, GpuError::DeviceLost) {
+                signal_all_client_releases(&release_targets);
+                return Err(GpuError::DeviceLost);
+            }
+            warn!(
+                error = %err,
+                "submit_wait_and_signal_batch (release) failed; falling back to device poll before signaling client releases"
+            );
+            let _ = ctx.device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            signal_all_client_releases(&release_targets);
+            return Ok(());
+        }
+    };
+
+    let Some(master_fd) = exported_fd else {
+        // Already signaled (`fd == -1`); signal all client release points immediately.
+        signal_all_client_releases(&release_targets);
+        return Ok(());
+    };
+
+    for points in release_targets {
+        let dup_fd = match fcntl_dupfd_cloexec(&master_fd, 0) {
+            Ok(fd) => fd,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to dup release SYNC_FD; signaling client release point directly"
+                );
+                let _ = points.signal_release();
+                continue;
+            }
+        };
+        match points.import_release_sync_file(dup_fd) {
+            Ok(ReleaseSyncOutcome::Pending(pending)) => pending_release_syncs.push(pending),
+            Ok(ReleaseSyncOutcome::SignaledImmediately | ReleaseSyncOutcome::NoReleasePoint) => {}
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to attach release SYNC_FD to client timeline point; signaling directly"
+                );
+                let _ = points.signal_release();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn signal_all_client_releases(client_syncs: &[SurfaceSyncPoints]) {
+    for points in client_syncs {
+        if let Err(err) = points.signal_release() {
+            warn!(
+                error = %err,
+                "failed to signal client explicit-sync release point"
+            );
+        }
+    }
+}
+
+/// Returns `true` if an interactive above-window shell panel (`Overlay` / `Top` / `Bar`), X11
+/// override-redirect window, or native `xdg_popup` lies beneath the current logical pointer
+/// position (in which case pointer clicks must target that overlay rather than window SSD chrome).
+fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
+    let px = state.pointer_location.x;
+    let py = state.pointer_location.y;
+    let has_fullscreen = state.core.has_active_fullscreen();
+
+    // 1. Above-window visible shell panels (excluding click-through HUDs).
+    for panel in state.shell.visible_panels_front_to_back() {
+        if panel.role == PanelRole::Hud {
+            continue;
+        }
+        if matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom) {
+            continue;
+        }
+        if has_fullscreen && panel.layer != PanelLayer::Overlay {
+            continue;
+        }
+        if panel.geometry.contains(px, py) {
+            return true;
+        }
+    }
+
+    // 2. X11 override-redirect windows (menus, tooltips, dropdowns).
+    for or_win in state.override_redirect_windows.iter().rev() {
+        if !or_win.alive() || or_win.wl_surface().is_none() {
+            continue;
+        }
+        let geo = or_win.geometry();
+        if px >= f64::from(geo.loc.x)
+            && py >= f64::from(geo.loc.y)
+            && px < f64::from(geo.loc.x + geo.size.w.max(1))
+            && py < f64::from(geo.loc.y + geo.size.h.max(1))
+        {
+            return true;
+        }
+    }
+
+    // 3. Native Wayland `xdg_popup` trees.
+    let mut ordered: Vec<(WindowId, WindowPose)> = state
+        .core
+        .windows_back_to_front()
+        .into_iter()
+        .map(|w| (w.id, state.visual_pose(w.id).unwrap_or(w.desired_pose)))
+        .collect();
+    ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
+    ordered.reverse();
+
+    for (win_id, pose) in ordered {
+        let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
+            continue;
+        };
+        let win_origin_x = pose.rect.x.round() as i32;
+        let win_origin_y = pose.rect.y.round() as i32;
+        for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+            let popup_geo_loc = popup.geometry().loc;
+            let popup_origin_x = f64::from(win_origin_x + popup_loc.x - popup_geo_loc.x);
+            let popup_origin_y = f64::from(win_origin_y + popup_loc.y - popup_geo_loc.y);
+            let rel: Point<f64, Logical> = (px - popup_origin_x, py - popup_origin_y).into();
+            if under_from_surface_tree(popup.wl_surface(), rel, (0, 0), WindowSurfaceType::ALL)
+                .is_some()
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn ensure_slot_framebuffer(
@@ -1901,7 +2381,7 @@ mod tests {
     }
 
     #[test]
-    fn client_framebuffer_cache_evicts_by_scene_or_state_id_and_enforces_lru_cap() {
+    fn client_framebuffer_cache_evicts_only_by_state_id_and_enforces_lru_cap() {
         let mut cache: ClientFramebufferCache<u32> = ClientFramebufferCache::new(3);
         assert!(cache.is_empty());
 
@@ -1921,10 +2401,19 @@ mod tests {
         assert_eq!(cache.get(ClientBufferId(30)), Some(&1003));
         assert_eq!(cache.get(ClientBufferId(40)), Some(&1004));
 
-        // Evict by scene_buffer_id (10) AND by state_buffer_id (300 -> scene_buffer_id 30).
-        let removed = cache.evict(&[ClientBufferId(10), ClientBufferId(300)]);
-        assert_eq!(removed, 2);
+        // Evicting a destroyed KylverState ID (`10`) that happens to numerically collide with a
+        // live entry's `scene_buffer_id` (`10`, whose `state_buffer_id` is `100`) MUST NOT evict
+        // that live entry; only matching `state_buffer_id` (`300`) is evicted.
+        let _ = cache.evict(&[ClientBufferId(10), ClientBufferId(300)]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(ClientBufferId(10)), Some(&1001));
+        assert_eq!(cache.get(ClientBufferId(30)), None);
+        assert_eq!(cache.get(ClientBufferId(40)), Some(&1004));
+
+        // Evicting by matching `state_buffer_id` (`100`) removes entry 10 cleanly.
+        let _ = cache.evict(&[ClientBufferId(100)]);
         assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(ClientBufferId(10)), None);
         assert_eq!(cache.get(ClientBufferId(40)), Some(&1004));
 
         cache.clear();
