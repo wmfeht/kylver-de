@@ -362,10 +362,7 @@ return {
             .expect("Mod+Comma bound");
         assert_eq!(
             settings_actions,
-            vec![kylver_core::Action::Spawn {
-                program: "kylver-settings".to_owned(),
-                args: Vec::new(),
-            }]
+            vec![kylver_core::Action::OpenSettings { page: None }]
         );
 
         let prev_ws_actions = plugin

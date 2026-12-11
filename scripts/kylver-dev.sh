@@ -40,14 +40,16 @@ for arg in "$@"; do
   fi
 done
 
-echo "==> Building kylver, kylver-shell, and kylverctl (${profile})"
-cargo build --manifest-path "${repo_root}/Cargo.toml" "${cargo_profile_args[@]}" -p kylver -p kylver-shell -p kylverctl
+echo "==> Building kylver, kylver-shell, kylver-settings, and kylverctl (${profile})"
+cargo build --manifest-path "${repo_root}/Cargo.toml" "${cargo_profile_args[@]}" -p kylver -p kylver-shell -p kylver-settings -p kylverctl
 
 kylver_bin="${bin_dir}/kylver"
 shell_bin="${bin_dir}/kylver-shell"
+settings_bin="${bin_dir}/kylver-settings"
 ctl_bin="${bin_dir}/kylverctl"
 
 export KYLVER_SHELL_BIN="${shell_bin}"
+export KYLVER_SETTINGS_BIN="${settings_bin}"
 export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-${repo_root}/extensions}"
 
 declare -a term_cmd=()
@@ -77,13 +79,14 @@ fi
 if [[ "$has_control_socket_arg" == false ]]; then
   echo "    Control CLI: ${ctl_bin} --socket ${control_sock} status"
   echo "                 ${ctl_bin} --socket ${control_sock} launcher toggle"
+  echo "                 ${ctl_bin} --socket ${control_sock} settings [page]"
   echo "                 ${ctl_bin} --socket ${control_sock} bar toggle"
   echo "                 ${ctl_bin} --socket ${control_sock} layout cycle"
 else
   echo "    Control CLI: ${ctl_bin} --socket <your-socket> status"
 fi
 echo "    Plugins: layouts/master/layout.luau & workflows/keybinds/keybinds.luau (live hot-reload!)"
-echo "    Shortcuts (Mod = Alt): Mod+Space (launcher) | Mod+Return (terminal) | Mod+W (close) | Mod+1..5 (workspaces) | Mod+Arrows / Mod+Shift+HJKL (resize) | Mod+LeftDrag (move/swap) | Mod+RightDrag (resize) | Mod+F (float) | Mod+Shift+E (quit)"
+echo "    Shortcuts (Mod = Alt): Mod+Space (launcher) | Mod+, (settings) | Mod+Return (terminal) | Mod+W (close) | Mod+1..5 (workspaces) | Mod+Arrows / Mod+Shift+HJKL (resize) | Mod+LeftDrag (move/swap) | Mod+RightDrag (resize) | Mod+F (float) | Mod+Shift+E (quit)"
 
 if [[ ${#term_cmd[@]} -gt 0 ]]; then
   exec "${kylver_bin}" \

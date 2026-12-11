@@ -123,53 +123,57 @@ description = "Build release binaries for kylver, kylver-shell, kylver-settings,
 run = "cargo build --release -p kylver -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."run:debug"]
-description = "Build and run debug kylver + kylver-shell (auto-detects DRM on VT or nested in a desktop session)"
+description = "Build and run debug kylver + kylver-shell + kylver-settings (auto-detects DRM on VT or nested in a desktop session)"
 raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build -p kylver -p kylver-shell -p kylverctl
+cargo build -p kylver -p kylver-shell -p kylver-settings -p kylverctl
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
 export KYLVER_SHELL_BIN="${target_dir}/debug/kylver-shell"
+export KYLVER_SETTINGS_BIN="${target_dir}/debug/kylver-settings"
 export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
 exec "${target_dir}/debug/kylver" "$@"
 '''
 
 [tasks."run:release"]
-description = "Build and run release kylver + kylver-shell (auto-detects DRM on VT or nested in a desktop session)"
+description = "Build and run release kylver + kylver-shell + kylver-settings (auto-detects DRM on VT or nested in a desktop session)"
 raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --release -p kylver -p kylver-shell -p kylverctl
+cargo build --release -p kylver -p kylver-shell -p kylver-settings -p kylverctl
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
 export KYLVER_SHELL_BIN="${target_dir}/release/kylver-shell"
+export KYLVER_SETTINGS_BIN="${target_dir}/release/kylver-settings"
 export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
 exec "${target_dir}/release/kylver" "$@"
 '''
 
 [tasks."vt:debug"]
-description = "Build and run bare-metal TTY/DRM debug kylver + kylver-shell"
+description = "Build and run bare-metal TTY/DRM debug kylver + kylver-shell + kylver-settings"
 raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build -p kylver -p kylver-shell -p kylverctl
+cargo build -p kylver -p kylver-shell -p kylver-settings -p kylverctl
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
 export KYLVER_SHELL_BIN="${target_dir}/debug/kylver-shell"
+export KYLVER_SETTINGS_BIN="${target_dir}/debug/kylver-settings"
 export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
 exec "${target_dir}/debug/kylver" --backend drm "$@"
 '''
 
 [tasks."vt:release"]
-description = "Build and run bare-metal TTY/DRM release kylver + kylver-shell"
+description = "Build and run bare-metal TTY/DRM release kylver + kylver-shell + kylver-settings"
 raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --release -p kylver -p kylver-shell -p kylverctl
+cargo build --release -p kylver -p kylver-shell -p kylver-settings -p kylverctl
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
 export KYLVER_SHELL_BIN="${target_dir}/release/kylver-shell"
+export KYLVER_SETTINGS_BIN="${target_dir}/release/kylver-settings"
 export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
 exec "${target_dir}/release/kylver" --backend drm "$@"
 '''

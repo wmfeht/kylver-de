@@ -2361,6 +2361,9 @@ impl KylverState {
                     debug!("ignoring ToggleLauncher effect while kylver-shell is not connected");
                 }
             }
+            Effect::OpenSettings { page } => {
+                let _ = self.open_settings(page);
+            }
             Effect::OpenWallpaperPicker => {
                 let _ = self.open_wallpaper_picker();
             }
