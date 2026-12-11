@@ -43,9 +43,11 @@ pub use device::{
     DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
 };
 pub use direct_scanout::{
-    DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats, OutputScanoutCaps,
-    OutputTransform, OverlayBlocker, OverlayBlockerKind, ScanoutCandidateSurface,
-    ScanoutFormatModifier, evaluate_direct_scanout,
+    DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
+    HardwareCursorCandidate, HardwareCursorCaps, MultiPlaneScanoutDecision, OutputScanoutCaps,
+    OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
+    OverlayPromotionCandidate, ScanoutCandidateSurface, ScanoutFormatModifier,
+    evaluate_direct_scanout, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
 };
 pub use dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
