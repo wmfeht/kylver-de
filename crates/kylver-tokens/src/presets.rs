@@ -105,6 +105,7 @@ pub fn tokyo_night() -> SemanticTokens {
             shadow_offset_y: 7.0,
             glow_blur: 20.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }
@@ -154,6 +155,7 @@ pub fn catppuccin_mocha() -> SemanticTokens {
             shadow_offset_y: 7.0,
             glow_blur: 18.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }
@@ -203,6 +205,7 @@ pub fn nord() -> SemanticTokens {
             shadow_offset_y: 7.0,
             glow_blur: 0.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }
@@ -252,6 +255,7 @@ pub fn gruvbox_dark() -> SemanticTokens {
             shadow_offset_y: 8.0,
             glow_blur: 0.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }
@@ -301,6 +305,7 @@ pub fn kylver_light() -> SemanticTokens {
             shadow_offset_y: 6.0,
             glow_blur: 0.0,
             glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
         },
     }
 }

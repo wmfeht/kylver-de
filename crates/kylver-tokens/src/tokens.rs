@@ -359,6 +359,26 @@ pub struct SurfaceEffectsTokens {
     pub glow_blur: f32,
     /// Accent glow spread radius in logical pixels (`-12.0..=24.0`).
     pub glow_spread: f32,
+    /// Explicit accent glow toggle (`None` derives `!is_light && glow_blur > 0.0`, while
+    /// `Some(bool)` toggles glow on/off without erasing [`Self::glow_blur`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow_enabled: Option<bool>,
+    /// Whether docked status bars also inherit ambient accent glow.
+    #[serde(default)]
+    pub bar_glow: bool,
+    /// Explicit drop-shadow toggle (`None` derives `shadow_blur > 0.0`, while `Some(bool)` toggles
+    /// drop shadows on/off without erasing [`Self::shadow_blur`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_enabled: Option<bool>,
+    /// Whether docked status bars also inherit drop shadows.
+    #[serde(default)]
+    pub bar_shadow: bool,
+    /// Whether floating panels and popovers render a structural border.
+    #[serde(default = "default_true")]
+    pub panel_border: bool,
+    /// Whether docked status bars render a structural border.
+    #[serde(default = "default_true")]
+    pub bar_border: bool,
 }
 
 impl Default for SurfaceEffectsTokens {
@@ -377,6 +397,12 @@ impl SurfaceEffectsTokens {
             shadow_offset_y: 6.0,
             glow_blur: 18.0,
             glow_spread: 0.0,
+            glow_enabled: None,
+            bar_glow: false,
+            shadow_enabled: None,
+            bar_shadow: false,
+            panel_border: true,
+            bar_border: true,
         }
     }
 
@@ -395,8 +421,18 @@ impl SurfaceEffectsTokens {
             ),
             glow_blur: clamp_finite(self.glow_blur, 0.0, 48.0, defaults.glow_blur),
             glow_spread: clamp_finite(self.glow_spread, -12.0, 24.0, defaults.glow_spread),
+            glow_enabled: self.glow_enabled,
+            bar_glow: self.bar_glow,
+            shadow_enabled: self.shadow_enabled,
+            bar_shadow: self.bar_shadow,
+            panel_border: self.panel_border,
+            bar_border: self.bar_border,
         }
     }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Dark-first semantic token set driving compositor chrome, `kylver-kit`, and the shell.

@@ -110,6 +110,21 @@ pub fn discover_themes_in_dirs(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     discovered.into_iter().collect()
 }
 
+/// Metadata and resolved tokens for a single theme entry in the Theme Library catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeCatalogInfo {
+    /// Canonical normalized theme slug (e.g. `"kylver-dark"`, `"tokyo-night"`, `"everforest"`).
+    pub slug: String,
+    /// Resolved semantic tokens for palette swatches and light/dark polarity inspection.
+    pub tokens: SemanticTokens,
+    /// `true` when backed by a discovered `.toml` theme file on disk (custom theme or custom
+    /// override of a built-in preset slug).
+    pub is_custom: bool,
+    /// Path to the backing `.toml` theme file when [`Self::is_custom`] is `true`, or `None` for
+    /// pure built-in presets.
+    pub path: Option<PathBuf>,
+}
+
 /// Returns all available theme slugs (built-in presets in canonical order followed by discovered
 /// custom `.toml` themes from `dirs`, deduplicated).
 #[must_use]
@@ -124,6 +139,33 @@ pub fn available_theme_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
         }
     }
     names
+}
+
+/// Returns catalog metadata and resolved tokens for every available theme (built-in presets in
+/// canonical order followed by discovered custom `.toml` themes from `dirs`, deduplicated).
+#[must_use]
+pub fn available_theme_catalog_in_dirs(dirs: &[PathBuf]) -> Vec<ThemeCatalogInfo> {
+    let discovered: BTreeMap<String, PathBuf> = discover_themes_in_dirs(dirs).into_iter().collect();
+    let mut catalog = Vec::new();
+
+    for slug in available_theme_names_in_dirs(dirs) {
+        let custom_path = discovered
+            .get(&slug)
+            .filter(|path| ThemeOverride::from_toml_file(path).is_ok())
+            .cloned();
+        let Some((resolved_slug, tokens)) = resolve_theme_in_dirs(&slug, dirs) else {
+            continue;
+        };
+        let is_custom = custom_path.is_some();
+        catalog.push(ThemeCatalogInfo {
+            slug: resolved_slug,
+            tokens,
+            is_custom,
+            path: custom_path,
+        });
+    }
+
+    catalog
 }
 
 /// Resolves a theme by slug against custom `.toml` files in `dirs` (highest precedence wins)
@@ -339,6 +381,24 @@ pub struct SurfaceEffectsOverride {
     /// Override for `effects.glow_spread`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glow_spread: Option<f32>,
+    /// Override for `effects.glow_enabled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glow_enabled: Option<bool>,
+    /// Override for `effects.bar_glow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_glow: Option<bool>,
+    /// Override for `effects.shadow_enabled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_enabled: Option<bool>,
+    /// Override for `effects.bar_shadow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_shadow: Option<bool>,
+    /// Override for `effects.panel_border`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_border: Option<bool>,
+    /// Override for `effects.bar_border`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_border: Option<bool>,
 }
 
 /// Sparse TOML theme override document layered on top of a built-in preset or base theme.
@@ -638,6 +698,24 @@ impl ThemeOverride {
             if let Some(v) = effects.glow_spread {
                 tokens.effects.glow_spread = v;
             }
+            if let Some(v) = effects.glow_enabled {
+                tokens.effects.glow_enabled = Some(v);
+            }
+            if let Some(v) = effects.bar_glow {
+                tokens.effects.bar_glow = v;
+            }
+            if let Some(v) = effects.shadow_enabled {
+                tokens.effects.shadow_enabled = Some(v);
+            }
+            if let Some(v) = effects.bar_shadow {
+                tokens.effects.bar_shadow = v;
+            }
+            if let Some(v) = effects.panel_border {
+                tokens.effects.panel_border = v;
+            }
+            if let Some(v) = effects.bar_border {
+                tokens.effects.bar_border = v;
+            }
         }
 
         *tokens = tokens.clone().normalized();
@@ -901,6 +979,13 @@ impl ThemeStore {
         available_theme_names_in_dirs(&self.themes_dirs)
     }
 
+    /// Returns catalog metadata and resolved [`SemanticTokens`] for every available built-in
+    /// preset and discovered custom `.toml` theme in [`Self::themes_dirs`].
+    #[must_use]
+    pub fn available_theme_catalog(&self) -> Vec<ThemeCatalogInfo> {
+        available_theme_catalog_in_dirs(&self.themes_dirs)
+    }
+
     /// Resolves a named theme (checking [`Self::themes_dirs`] before built-in presets).
     #[must_use]
     pub fn resolve_theme(&self, name: &str) -> Option<(String, SemanticTokens)> {
@@ -1128,6 +1213,49 @@ impl ThemeStore {
         })
     }
 
+    /// Atomically merges all `Some(...)` fields from `patch` into the configured user `theme.toml`
+    /// while preserving all untouched keys and sub-tables.
+    ///
+    /// - `roundness: Some(v)` is clamped via [`clamp_roundness`] before writing.
+    /// - `wallpaper: Some("")` (or whitespace-only) removes the `wallpaper` key cleanly.
+    /// - Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
+    pub fn persist_user_override(&self, patch: &ThemeOverride) -> Result<(), TokenError> {
+        self.update_user_toml_table(|table| {
+            merge_override_into_toml_table(table, patch);
+        })
+    }
+
+    /// Clears all sparse override keys and sub-tables in the configured user `theme.toml` while
+    /// preserving `preset = "<active_preset>"` (or the currently active preset slug from
+    /// [`Self::snapshot`]), writing atomically.
+    ///
+    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
+    pub fn reset_user_overrides(&self) -> Result<(), TokenError> {
+        let fallback_preset = normalize_theme_slug(&self.snapshot().active_preset);
+        self.update_user_toml_table(|table| {
+            let preset = table
+                .get("preset")
+                .and_then(toml::Value::as_str)
+                .map(normalize_theme_slug)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if fallback_preset.is_empty() {
+                        DEFAULT_PRESET_NAME.to_owned()
+                    } else {
+                        fallback_preset
+                    }
+                });
+            table.clear();
+            table.insert("preset".to_owned(), toml::Value::String(preset));
+        })
+    }
+
     fn update_user_toml_table(
         &self,
         mutate: impl FnOnce(&mut toml::Table),
@@ -1170,6 +1298,169 @@ impl ThemeStore {
             message: err.to_string(),
         })?;
         Ok(())
+    }
+}
+
+fn insert_opt_rgba(table: &mut toml::Table, key: &str, value: Option<Rgba>) {
+    if let Some(color) = value {
+        table.insert(key.to_owned(), toml::Value::String(color.to_string()));
+    }
+}
+
+fn insert_opt_f32(table: &mut toml::Table, key: &str, value: Option<f32>) {
+    if let Some(v) = value
+        && v.is_finite()
+    {
+        table.insert(key.to_owned(), toml::Value::Float(f64::from(v)));
+    }
+}
+
+fn insert_opt_bool(table: &mut toml::Table, key: &str, value: Option<bool>) {
+    if let Some(v) = value {
+        table.insert(key.to_owned(), toml::Value::Boolean(v));
+    }
+}
+
+fn insert_opt_trimmed_or_remove(table: &mut toml::Table, key: &str, value: Option<&str>) {
+    if let Some(raw) = value {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            table.remove(key);
+        } else {
+            table.insert(key.to_owned(), toml::Value::String(trimmed.to_owned()));
+        }
+    }
+}
+
+fn merge_subtable(root: &mut toml::Table, key: &str, merge: impl FnOnce(&mut toml::Table)) {
+    if let Some(existing) = root.get_mut(key).and_then(toml::Value::as_table_mut) {
+        merge(existing);
+        if existing.is_empty() {
+            root.remove(key);
+        }
+        return;
+    }
+    let mut sub = toml::Table::new();
+    merge(&mut sub);
+    if !sub.is_empty() {
+        root.insert(key.to_owned(), toml::Value::Table(sub));
+    }
+}
+
+fn merge_override_into_toml_table(table: &mut toml::Table, patch: &ThemeOverride) {
+    if let Some(raw) = patch.preset.as_deref() {
+        let slug = normalize_theme_slug(raw);
+        if !slug.is_empty() {
+            table.insert("preset".to_owned(), toml::Value::String(slug));
+        }
+    }
+    insert_opt_trimmed_or_remove(table, "name", patch.name.as_deref());
+    insert_opt_bool(table, "is_light", patch.is_light);
+    insert_opt_f32(table, "base_radius", patch.base_radius);
+    if let Some(v) = patch.roundness {
+        table.insert(
+            "roundness".to_owned(),
+            toml::Value::Float(f64::from(clamp_roundness(v))),
+        );
+    }
+    insert_opt_trimmed_or_remove(table, "decoration", patch.decoration.as_deref());
+    insert_opt_trimmed_or_remove(table, "wallpaper", patch.wallpaper.as_deref());
+    if let Some(fit) = patch.wallpaper_fit {
+        table.insert(
+            "wallpaper_fit".to_owned(),
+            toml::Value::String(fit.as_str().to_owned()),
+        );
+    }
+
+    if let Some(surface) = &patch.surface {
+        merge_subtable(table, "surface", |sub| {
+            insert_opt_rgba(sub, "base", surface.base);
+            insert_opt_rgba(sub, "raised", surface.raised);
+            insert_opt_rgba(sub, "bar", surface.bar);
+            insert_opt_rgba(sub, "elevated", surface.elevated);
+            insert_opt_rgba(sub, "overlay", surface.overlay);
+            insert_opt_rgba(sub, "accent", surface.accent);
+            insert_opt_rgba(sub, "scrim", surface.scrim);
+        });
+    }
+
+    if let Some(border) = &patch.border {
+        merge_subtable(table, "border", |sub| {
+            insert_opt_rgba(sub, "subtle", border.subtle);
+            insert_opt_rgba(sub, "base", border.base);
+            insert_opt_rgba(sub, "accent", border.accent);
+            insert_opt_rgba(sub, "danger", border.danger);
+        });
+    }
+
+    if let Some(text) = &patch.text {
+        merge_subtable(table, "text", |sub| {
+            insert_opt_rgba(sub, "strong", text.strong);
+            insert_opt_rgba(sub, "base", text.base);
+            insert_opt_rgba(sub, "muted", text.muted);
+            insert_opt_rgba(sub, "accent", text.accent);
+            insert_opt_rgba(sub, "danger", text.danger);
+            insert_opt_rgba(sub, "warning", text.warning);
+            insert_opt_rgba(sub, "success", text.success);
+        });
+    }
+
+    if let Some(space) = &patch.space {
+        merge_subtable(table, "space", |sub| {
+            insert_opt_f32(sub, "xs", space.xs);
+            insert_opt_f32(sub, "sm", space.sm);
+            insert_opt_f32(sub, "md", space.md);
+            insert_opt_f32(sub, "lg", space.lg);
+            insert_opt_f32(sub, "xl", space.xl);
+            insert_opt_f32(sub, "bar_height", space.bar_height);
+        });
+    }
+
+    if let Some(typography) = &patch.typography {
+        merge_subtable(table, "typography", |sub| {
+            insert_opt_trimmed_or_remove(sub, "sans", typography.sans.as_deref());
+            insert_opt_trimmed_or_remove(sub, "mono", typography.mono.as_deref());
+            insert_opt_f32(sub, "base_size", typography.base_size);
+        });
+    }
+
+    if let Some(motion) = &patch.motion {
+        merge_subtable(table, "motion", |sub| {
+            insert_opt_f32(sub, "spring_stiffness", motion.spring_stiffness);
+            insert_opt_f32(sub, "spring_damping", motion.spring_damping);
+            insert_opt_bool(sub, "animations_enabled", motion.animations_enabled);
+            insert_opt_f32(sub, "workspace_slide_gap", motion.workspace_slide_gap);
+        });
+    }
+
+    if let Some(transparency) = &patch.transparency {
+        merge_subtable(table, "transparency", |sub| {
+            insert_opt_f32(sub, "surface_opacity", transparency.surface_opacity);
+            insert_opt_f32(sub, "raised_opacity", transparency.raised_opacity);
+            insert_opt_bool(sub, "frosted_glass", transparency.frosted_glass);
+            insert_opt_f32(sub, "backdrop_blur", transparency.backdrop_blur);
+            insert_opt_f32(
+                sub,
+                "unfocused_multiplier",
+                transparency.unfocused_multiplier,
+            );
+        });
+    }
+
+    if let Some(effects) = &patch.effects {
+        merge_subtable(table, "effects", |sub| {
+            insert_opt_f32(sub, "shadow_blur", effects.shadow_blur);
+            insert_opt_f32(sub, "shadow_spread", effects.shadow_spread);
+            insert_opt_f32(sub, "shadow_offset_y", effects.shadow_offset_y);
+            insert_opt_f32(sub, "glow_blur", effects.glow_blur);
+            insert_opt_f32(sub, "glow_spread", effects.glow_spread);
+            insert_opt_bool(sub, "glow_enabled", effects.glow_enabled);
+            insert_opt_bool(sub, "bar_glow", effects.bar_glow);
+            insert_opt_bool(sub, "shadow_enabled", effects.shadow_enabled);
+            insert_opt_bool(sub, "bar_shadow", effects.bar_shadow);
+            insert_opt_bool(sub, "panel_border", effects.panel_border);
+            insert_opt_bool(sub, "bar_border", effects.bar_border);
+        });
     }
 }
 
