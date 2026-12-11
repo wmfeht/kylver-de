@@ -141,16 +141,18 @@ impl LuauBarExtensions {
     /// right-section extensions are loaded).
     #[must_use]
     pub fn right_indicators_hook(&self) -> RightIndicatorsHook {
+        self.right_indicators_hook_for::<StatusBarState>()
+    }
+
+    /// Builds a [`RightIndicatorsHook`] targeting an arbitrary [`LuauHostTarget`] runtime state `S`
+    /// (for example [`ComponentHost`] when hosting [`crate::bar::StatusBar`] via
+    /// [`ShellComponent`]).
+    #[must_use]
+    pub fn right_indicators_hook_for<S: LuauHostTarget>(&self) -> RightIndicatorsHook {
         let composer = self.clone();
         Arc::new(
             move |ctx: &SurfaceContext, look: &KylverLook, edge: BarEdge, metrics: BarMetrics| {
-                composer.render_section_for::<StatusBarState>(
-                    ctx,
-                    look,
-                    edge,
-                    metrics,
-                    Some(BarSection::Right),
-                )
+                composer.render_section_for::<S>(ctx, look, edge, metrics, Some(BarSection::Right))
             },
         )
     }

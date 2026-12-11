@@ -1,0 +1,30 @@
+[package]
+name = "kylver-shell-harness"
+description = "Headless Rune test and visual development harness for the Kylver status bar, built-in shell overlays, and Luau widgets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+image.workspace = true
+kylver-kit.workspace = true
+kylver-luau.workspace = true
+kylver-protocol = { workspace = true, features = ["client"] }
+kylver-services.workspace = true
+kylver-shell-core.workspace = true
+kylver-shell-ui.workspace = true
+kylver-tokens.workspace = true
+rune.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

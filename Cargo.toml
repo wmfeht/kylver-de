@@ -21,9 +21,10 @@ members = [
     "crates/kylver-shell-core",
     "crates/kylver-shell-ui",
 
-    # Layer 4 — Thin binaries
+    # Layer 4 — Thin binaries & dev harnesses
     "crates/kylver",
     "crates/kylver-shell",
+    "crates/kylver-shell-harness",
     "crates/kylverctl",
 ]
 

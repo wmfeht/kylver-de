@@ -222,6 +222,13 @@ struct ActiveTimer {
     handle: TokioJoinHandle<()>,
 }
 
+struct VirtualTimer {
+    ext_id: String,
+    topic: String,
+    next_due_ms: u64,
+    interval_ms: Option<u64>,
+}
+
 /// Cached modal extension specs and command aliases allowing [`RealHostBridge`] to resolve modal
 /// commands without ever locking [`ExtensionManager`] synchronously during a re-entrant callback.
 #[derive(Clone, Debug, Default)]
@@ -273,6 +280,9 @@ pub struct RealHostBridge {
     ipc_owners: Mutex<HashMap<String, String>>,
     ext_configs: Mutex<HashMap<String, serde_json::Map<String, Value>>>,
     timers: Arc<Mutex<HashMap<String, ActiveTimer>>>,
+    virtual_timers_enabled: bool,
+    virtual_now_ms: AtomicU64,
+    virtual_timers: Mutex<HashMap<String, VirtualTimer>>,
     next_timer_id: AtomicU64,
     hud_input_mode: Mutex<OverlayInputMode>,
     tcp_pool: TcpSocketManager,
@@ -317,6 +327,9 @@ impl RealHostBridge {
             ipc_owners: Mutex::new(HashMap::new()),
             ext_configs: Mutex::new(HashMap::new()),
             timers: Arc::new(Mutex::new(HashMap::new())),
+            virtual_timers_enabled: false,
+            virtual_now_ms: AtomicU64::new(0),
+            virtual_timers: Mutex::new(HashMap::new()),
             next_timer_id: AtomicU64::new(1),
             hud_input_mode: Mutex::new(OverlayInputMode::None),
             tcp_pool: TcpSocketManager::new(rt_handle.clone()),
@@ -347,6 +360,76 @@ impl RealHostBridge {
     pub const fn with_offline_io_sandbox(mut self, offline: bool) -> Self {
         self.offline_io_sandbox = offline;
         self
+    }
+
+    /// Enables or disables deterministic virtual-clock timers for `shell.timer.*` (when `true`,
+    /// timers are queued in-memory rather than spawned on Tokio wall-clock tasks and fired via
+    /// [`Self::advance_virtual_timers`]).
+    #[must_use]
+    pub const fn with_virtual_timers(mut self, enabled: bool) -> Self {
+        self.virtual_timers_enabled = enabled;
+        self
+    }
+
+    /// Advances the deterministic virtual timer clock to `elapsed_ms`, firing every due timer
+    /// scheduled through `shell.timer.*` on the attached [`ExtensionManager`].
+    ///
+    /// Returns the number of timer firings delivered.
+    pub fn advance_virtual_timers(&self, elapsed_ms: u64) -> usize {
+        if !self.virtual_timers_enabled {
+            return 0;
+        }
+        let now_ms = self
+            .virtual_now_ms
+            .fetch_max(elapsed_ms, Ordering::SeqCst)
+            .max(elapsed_ms);
+
+        let Some(weak_mgr) = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return 0;
+        };
+
+        let mut fired_total = 0usize;
+        // Bounded loop prevents pathological zero-interval loops while allowing chained timers.
+        for _ in 0..32 {
+            let mut due: Vec<(String, String)> = Vec::new();
+            {
+                let mut vtimers = self
+                    .virtual_timers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut to_remove = Vec::new();
+                for (timer_id, entry) in vtimers.iter_mut() {
+                    if entry.next_due_ms <= now_ms {
+                        due.push((timer_id.clone(), entry.topic.clone()));
+                        if let Some(interval) = entry.interval_ms {
+                            let step = interval.max(1);
+                            entry.next_due_ms = now_ms.saturating_add(step);
+                        } else {
+                            to_remove.push(timer_id.clone());
+                        }
+                    }
+                }
+                for key in to_remove {
+                    vtimers.remove(&key);
+                }
+            }
+
+            if due.is_empty() {
+                break;
+            }
+            due.sort_by(|a, b| a.0.cmp(&b.0));
+            for (timer_id, topic) in due {
+                if deliver_timer_topic(&weak_mgr, &topic, &timer_id, &self.dispatcher) {
+                    fired_total += 1;
+                }
+            }
+        }
+        fired_total
     }
 
     /// Overrides the reported [`XdgPaths`] (ideal for isolated tests).
@@ -2020,6 +2103,45 @@ impl HostBridge for RealHostBridge {
     }
 
     fn timer_schedule(&self, ext_id: &str, spec: TimerSpec) -> HostResult<String> {
+        let clamped = spec.clamp_with_warn(ext_id);
+
+        if self.virtual_timers_enabled {
+            let mut vtimers = self
+                .virtual_timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let existing_for_ext = vtimers.values().filter(|t| t.ext_id == ext_id).count();
+            if existing_for_ext >= MAX_TIMERS_PER_EXT {
+                return Err(HostError::InvalidArgument(format!(
+                    "extension `{ext_id}` exceeded max timers ({MAX_TIMERS_PER_EXT})"
+                )));
+            }
+            let seq = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
+            let timer_id = format!("vtimer:{ext_id}:{seq}");
+            let now_ms = self.virtual_now_ms.load(Ordering::SeqCst);
+            let topic = clamped.topic().to_owned();
+            let (delay_ms, interval_ms) = match clamped {
+                TimerSpec::AfterMs { delay_ms, .. } => (delay_ms, None),
+                TimerSpec::EveryMs { interval_ms, .. } => (interval_ms, Some(interval_ms.max(1))),
+                TimerSpec::WallClock { step_ms, .. } => {
+                    let step = step_ms.max(1);
+                    let rem = now_ms % step;
+                    let wait = if rem == 0 { step } else { step - rem };
+                    (wait, Some(step))
+                }
+            };
+            vtimers.insert(
+                timer_id.clone(),
+                VirtualTimer {
+                    ext_id: ext_id.to_owned(),
+                    topic,
+                    next_due_ms: now_ms.saturating_add(delay_ms),
+                    interval_ms,
+                },
+            );
+            return Ok(timer_id);
+        }
+
         let Some(weak_mgr) = self
             .extensions
             .lock()
@@ -2030,7 +2152,6 @@ impl HostBridge for RealHostBridge {
             return Err(HostError::Unsupported("timer_schedule".to_owned()));
         };
 
-        let clamped = spec.clamp_with_warn(ext_id);
         let mut timers = self
             .timers
             .lock()
@@ -2108,6 +2229,19 @@ impl HostBridge for RealHostBridge {
     }
 
     fn timer_cancel(&self, ext_id: &str, timer_id: &str) -> HostResult<bool> {
+        if self.virtual_timers_enabled {
+            let mut vtimers = self
+                .virtual_timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = vtimers.get(timer_id)
+                && entry.ext_id != ext_id
+            {
+                return Ok(false);
+            }
+            return Ok(vtimers.remove(timer_id).is_some());
+        }
+
         let mut timers = self
             .timers
             .lock()
@@ -2126,6 +2260,16 @@ impl HostBridge for RealHostBridge {
     }
 
     fn timer_cancel_all(&self, ext_id: &str) -> HostResult<usize> {
+        if self.virtual_timers_enabled {
+            let mut vtimers = self
+                .virtual_timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = vtimers.len();
+            vtimers.retain(|_, t| t.ext_id != ext_id);
+            return Ok(before.saturating_sub(vtimers.len()));
+        }
+
         let mut timers = self
             .timers
             .lock()

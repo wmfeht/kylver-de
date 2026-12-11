@@ -199,6 +199,53 @@ description = "Run the debug kylver-shell daemon binary"
 raw_args = true
 run = "cargo run -p kylver-shell --"
 
+[tasks.harness]
+description = "Run the headless Rune shell/bar/widget development harness (isolated from desktop session by default; pass --live to attach to live services)"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+live=0
+for arg in "$@"; do
+  if [[ "$arg" == "--live" ]]; then
+    live=1
+    break
+  fi
+done
+if [[ "$live" -eq 1 ]]; then
+  exec cargo run -p kylver-shell-harness -- "$@"
+fi
+exec env -u DISPLAY -u WAYLAND_SOCKET -u WAYLAND_DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-harness-no-bus \
+  NO_AT_BRIDGE=1 \
+  cargo run -p kylver-shell-harness -- "$@"
+'''
+
+[tasks.test-harness]
+description = "Run headless shell/bar/widget integration tests isolated from the desktop session"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/runtime"
+chmod 700 "$tmp/runtime"
+env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
+  WAYLAND_DISPLAY=kylver-test-no-wayland \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-test-no-bus \
+  NO_AT_BRIDGE=1 \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+  RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$tmp" \
+  XDG_RUNTIME_DIR="$tmp/runtime" \
+  XDG_CONFIG_HOME="$tmp/config" \
+  XDG_DATA_HOME="$tmp/data" \
+  XDG_CACHE_HOME="$tmp/cache" \
+  XDG_STATE_HOME="$tmp/state" \
+  cargo test -p kylver-shell-harness "$@"
+'''
+
 [tasks.ctl]
 description = "Run the debug kylverctl CLI"
 raw_args = true

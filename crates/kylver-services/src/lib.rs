@@ -1480,16 +1480,116 @@ impl ServiceHub {
         self.inner.reload_config()
     }
 
+    /// Replaces the in-memory [`ShellConfig`] snapshot directly (without touching disk) and wakes
+    /// [`ServiceSlice::Config`] subscribers when values change.
+    pub fn set_config(&self, config: ShellConfig) {
+        self.inner.mutate_slice(ServiceSlice::Config, |snap| {
+            if snap.config != config {
+                snap.config = config;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// Refreshes the wall-clock snapshot immediately and wakes [`ServiceSlice::Clock`]
     /// subscribers if the formatted time changed.
     pub fn refresh_clock(&self) {
         self.inner.refresh_clock();
     }
 
+    /// Replaces the in-memory [`ClockSnapshot`] directly (ideal for deterministic headless runs
+    /// and tests) and wakes [`ServiceSlice::Clock`] subscribers when values change.
+    pub fn set_clock_snapshot(&self, clock: ClockSnapshot) {
+        self.inner.mutate_slice(ServiceSlice::Clock, |snap| {
+            if snap.clock != clock {
+                snap.clock = clock;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// Rescans desktop applications, `pins.toml`, and `recently-used.xbel`, waking
     /// [`ServiceSlice::Launcher`] subscribers if anything changed.
     pub fn refresh_launcher(&self) {
         self.inner.refresh_launcher();
+    }
+
+    /// Replaces the in-memory [`LauncherSnapshot`] directly (ideal for deterministic offline
+    /// previews and tests) and wakes [`ServiceSlice::Launcher`] subscribers.
+    pub fn set_launcher_snapshot(&self, launcher: LauncherSnapshot) {
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            if snap.launcher != launcher {
+                snap.launcher = launcher;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Synchronizes the aggregated [`ShellSnapshot`] from every underlying service's current
+    /// in-memory snapshot (useful in offline mode where background D-Bus loops are not started)
+    /// and notifies subscribers for any slices whose values changed.
+    pub fn sync_service_snapshots(&self) {
+        let tray = self.inner.tray.snapshot();
+        let media = self.inner.media.snapshot();
+        let network = self.inner.network.snapshot();
+        let power = self.inner.power.snapshot();
+        let pipewire = self.inner.pipewire.snapshot();
+        let idle = self.inner.idle.snapshot();
+        let fcitx5 = self.inner.fcitx5.snapshot();
+        let bluetooth = self.inner.bluetooth.snapshot();
+        let clipboard = self.inner.clipboard.list();
+        let notifications = self.inner.notifications.snapshot();
+
+        self.inner.mutate_slices(|snap| {
+            let mut changed = Vec::new();
+            if snap.tray != tray {
+                snap.tray = tray;
+                changed.push(ServiceSlice::Tray);
+            }
+            if snap.media != media {
+                snap.media = media;
+                changed.push(ServiceSlice::Media);
+            }
+            if snap.network != network {
+                snap.network = network;
+                changed.push(ServiceSlice::Network);
+            }
+            if snap.power != power {
+                snap.power = power;
+                changed.push(ServiceSlice::Power);
+            }
+            if snap.pipewire != pipewire {
+                snap.pipewire = pipewire;
+                changed.push(ServiceSlice::PipeWire);
+            }
+            if snap.idle != idle {
+                snap.idle = idle;
+                changed.push(ServiceSlice::Idle);
+            }
+            if snap.fcitx5 != fcitx5 {
+                snap.fcitx5 = fcitx5;
+                changed.push(ServiceSlice::Fcitx5);
+            }
+            if snap.bluetooth != bluetooth {
+                snap.bluetooth = bluetooth;
+                changed.push(ServiceSlice::Bluetooth);
+            }
+            if snap.clipboard != clipboard {
+                snap.clipboard = clipboard;
+                changed.push(ServiceSlice::Clipboard);
+            }
+            if snap.notifications != notifications {
+                snap.notifications = notifications;
+                changed.push(ServiceSlice::Notifications);
+            }
+            changed
+        });
     }
 
     /// Pins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
