@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -496,7 +497,7 @@ impl ShellHost {
         while !runtime.should_quit {
             let timeout = runtime.next_timeout(Instant::now());
             if let Err(err) = event_loop.dispatch(timeout, &mut runtime) {
-                tracing::info!(error = %err, "Wayland/calloop dispatch ended; shutting down shell");
+                tracing::warn!(error = %err, "Wayland/calloop dispatch ended; shutting down shell");
                 loop_result = Err(ShellHostError::EventLoop(err));
                 break;
             }
@@ -509,7 +510,7 @@ impl ShellHost {
             reap_host_children();
 
             if let Err(err) = connection.flush() {
-                tracing::info!(error = %err, "Wayland connection closed; shutting down shell");
+                tracing::warn!(error = %err, "Wayland connection closed; shutting down shell");
                 break;
             }
         }
@@ -2443,7 +2444,8 @@ fn build_detached_app_command(
         .env_remove("WAYLAND_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
         cmd.env("WAYLAND_DISPLAY", wd);
     }

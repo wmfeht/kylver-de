@@ -1,6 +1,7 @@
 //! Detached application and file launcher helpers inheriting `WAYLAND_DISPLAY` / `DISPLAY`
 //! cleanly in 100% safe Rust.
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -43,7 +44,8 @@ pub(crate) fn spawn_detached_tracked(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_remove("WAYLAND_SOCKET");
+        .env_remove("WAYLAND_SOCKET")
+        .process_group(0);
     let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
         command: display_command.into(),
         source,

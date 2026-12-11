@@ -155,8 +155,14 @@ mod tests {
             ManagerEvent::StateSnapshot { json_payload } => {
                 let _ = json_payload;
             }
+            ManagerEvent::StateSnapshotFd { memfd, byte_size } => {
+                let _ = (memfd, byte_size);
+            }
             ManagerEvent::ThemeChanged { toml_payload } => {
                 let _ = toml_payload;
+            }
+            ManagerEvent::ThemeChangedFd { memfd, byte_size } => {
+                let _ = (memfd, byte_size);
             }
             ManagerEvent::LauncherCommand { action, route } => {
                 let _ = (action, route);

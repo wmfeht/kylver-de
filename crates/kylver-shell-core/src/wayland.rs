@@ -35,10 +35,34 @@ use crate::surface::{
 
 /// Maximum XKB keymap payload size read safely from a compositor-provided keymap FD (16 MiB).
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum byte length accepted for a `memfd`-backed shell event (`state_snapshot_fd` /
+/// `theme_changed_fd`) sent by the compositor (4 MiB).
+const MAX_SHELL_EVENT_BYTES: usize = 4 * 1024 * 1024;
 /// Conservative byte ceiling for inline Wayland string `shell_reply` messages.
 /// Wayland's wire ring buffer caps single messages at 4096 bytes; larger replies automatically
 /// stream over a `memfd` via `shell_reply_fd` so `kylver-shell` never triggers `ECONNRESET`.
 const MAX_INLINE_SHELL_REPLY_BYTES: usize = 3072;
+
+fn read_shell_event_memfd(memfd: OwnedFd, byte_size: u32, label: &str) -> std::io::Result<String> {
+    let size = usize::try_from(byte_size).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} byte_size overflows usize"),
+        )
+    })?;
+    if size > MAX_SHELL_EVENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} payload size {size} exceeds cap {MAX_SHELL_EVENT_BYTES} bytes"),
+        ));
+    }
+    let file = File::from(memfd);
+    let mut buf = vec![0_u8; size];
+    if size > 0 {
+        file.read_exact_at(&mut buf, 0)?;
+    }
+    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
 
 fn write_shell_reply_memfd(bytes: &[u8]) -> std::io::Result<(File, u32)> {
     let byte_size = u32::try_from(bytes.len()).map_err(|_| {
@@ -1207,10 +1231,50 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                     }
                 }
             }
+            kylver_shell_manager_v1::Event::StateSnapshotFd { memfd, byte_size } => {
+                match read_shell_event_memfd(memfd, byte_size, "state_snapshot_fd") {
+                    Ok(json_payload) => {
+                        match serde_json::from_str::<CompositorSnapshot>(&json_payload) {
+                            Ok(snapshot) => state
+                                .events
+                                .push_back(WaylandEvent::StateSnapshot(Box::new(snapshot))),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "ignoring malformed state_snapshot_fd payload"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            byte_size,
+                            error = %err,
+                            "ignoring unreadable state_snapshot_fd memfd"
+                        );
+                    }
+                }
+            }
             kylver_shell_manager_v1::Event::ThemeChanged { toml_payload } => {
                 state
                     .events
                     .push_back(WaylandEvent::ThemeChanged(toml_payload));
+            }
+            kylver_shell_manager_v1::Event::ThemeChangedFd { memfd, byte_size } => {
+                match read_shell_event_memfd(memfd, byte_size, "theme_changed_fd") {
+                    Ok(toml_payload) => {
+                        state
+                            .events
+                            .push_back(WaylandEvent::ThemeChanged(toml_payload));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            byte_size,
+                            error = %err,
+                            "ignoring unreadable theme_changed_fd memfd"
+                        );
+                    }
+                }
             }
             kylver_shell_manager_v1::Event::LauncherCommand { action, route } => {
                 state.events.push_back(WaylandEvent::LauncherCommand {

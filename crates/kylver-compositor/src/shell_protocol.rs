@@ -3,9 +3,10 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::CStr,
     fs::File,
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::{fs::FileExt, net::UnixStream},
     },
     path::{Path, PathBuf},
@@ -29,6 +30,7 @@ use kylver_protocol::{
         unpack_u64,
     },
 };
+use rustix::fs::{MemfdFlags, memfd_create};
 use smithay::{
     output::Output,
     reexports::{
@@ -45,6 +47,65 @@ use crate::state::{ClientState, KylverState};
 
 /// Maximum byte length accepted for a `kylver_shell_manager_v1.shell_reply_fd` payload (4 MiB).
 const MAX_SHELL_REPLY_BYTES: usize = 4 * 1024 * 1024;
+/// Conservative byte ceiling for inline Wayland string events (`state_snapshot`, `theme_changed`).
+/// `wayland-backend`'s server socket uses a fixed 4096-byte outgoing buffer (`DEFAULT_MAX_BUFFER_SIZE`)
+/// and silently disconnects the client (`DisconnectReason::ConnectionClosed`) on any message that
+/// exceeds it. Larger payloads automatically stream over a `memfd` via `*_fd` events.
+const MAX_INLINE_SHELL_EVENT_BYTES: usize = 3072;
+
+fn write_shell_event_memfd(name: &CStr, bytes: &[u8]) -> std::io::Result<(File, u32)> {
+    let byte_size = u32::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "shell event payload exceeds u32 byte length",
+        )
+    })?;
+    let fd = memfd_create(name, MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+    let file = File::from(fd);
+    file.set_len(u64::from(byte_size))?;
+    file.write_all_at(bytes, 0)?;
+    Ok((file, byte_size))
+}
+
+fn send_state_snapshot(manager: &KylverShellManagerV1, json: &str) {
+    let bytes = json.as_bytes();
+    if bytes.len() <= MAX_INLINE_SHELL_EVENT_BYTES {
+        manager.state_snapshot(json.to_owned());
+        return;
+    }
+    match write_shell_event_memfd(c"kylver-state-snapshot", bytes) {
+        Ok((file, byte_size)) => {
+            manager.state_snapshot_fd(file.as_fd(), byte_size);
+        }
+        Err(err) => {
+            warn!(
+                bytes = bytes.len(),
+                error = %err,
+                "failed to allocate memfd for large state_snapshot; dropping update to protect shell connection"
+            );
+        }
+    }
+}
+
+fn send_theme_changed(manager: &KylverShellManagerV1, toml_payload: &str) {
+    let bytes = toml_payload.as_bytes();
+    if bytes.len() <= MAX_INLINE_SHELL_EVENT_BYTES {
+        manager.theme_changed(toml_payload.to_owned());
+        return;
+    }
+    match write_shell_event_memfd(c"kylver-theme-changed", bytes) {
+        Ok((file, byte_size)) => {
+            manager.theme_changed_fd(file.as_fd(), byte_size);
+        }
+        Err(err) => {
+            warn!(
+                bytes = bytes.len(),
+                error = %err,
+                "failed to allocate memfd for large theme_changed; dropping update to protect shell connection"
+            );
+        }
+    }
+}
 
 fn read_shell_reply_memfd(memfd: OwnedFd, byte_size: u32) -> anyhow::Result<String> {
     let size = usize::try_from(byte_size).context("shell_reply_fd byte_size overflows usize")?;
@@ -378,16 +439,17 @@ impl ShellProtocolState {
             return;
         }
         for (_, manager) in &self.managers {
-            manager.state_snapshot(json.clone());
+            send_state_snapshot(manager, &json);
         }
         self.last_snapshot_json = Some(json);
     }
 
-    /// Broadcasts `theme_changed(toml_payload)` to all live shell managers.
+    /// Broadcasts `theme_changed(toml_payload)` (or `theme_changed_fd` via `memfd` when large) to
+    /// all live shell managers.
     pub fn broadcast_theme_changed(&mut self, toml_payload: &str) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
-            manager.theme_changed(toml_payload.to_owned());
+            send_theme_changed(manager, toml_payload);
         }
     }
 
@@ -680,7 +742,7 @@ impl GlobalDispatch<KylverShellManagerV1, ()> for KylverState {
         }
         let theme_toml = state.theme_toml_payload();
         if !theme_toml.is_empty() {
-            manager.theme_changed(theme_toml);
+            send_theme_changed(&manager, &theme_toml);
         }
     }
 

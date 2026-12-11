@@ -156,11 +156,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         write_ready_file(path, &socket_name)?;
     }
 
-    let mut _shell_child = None;
+    let mut shell_child = None;
     if config.spawn_shell {
         match spawn_trusted_shell(&display.handle(), None, &socket_name) {
             Ok((_client, child)) => {
-                _shell_child = Some(child);
+                shell_child = Some(child);
             }
             Err(err) => {
                 warn!(
@@ -338,6 +338,23 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         if state.capture.has_work_due() {
             state.process_gpu_captures(backend.renderer(), &mut scene, None);
+        }
+
+        if let Some(child) = shell_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    warn!(
+                        ?status,
+                        "trusted kylver-shell process exited in nested mode"
+                    );
+                    shell_child = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to poll trusted kylver-shell exit status");
+                    shell_child = None;
+                }
+            }
         }
 
         display

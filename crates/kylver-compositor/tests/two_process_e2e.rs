@@ -255,6 +255,10 @@ struct ConnectedApp {
 
 impl ConnectedApp {
     fn connect(wayland_socket: &Path) -> Self {
+        Self::connect_with_metadata(wayland_socket, "org.kylver.e2e-app", "E2E Survival App")
+    }
+
+    fn connect_with_metadata(wayland_socket: &Path, app_id: &str, title: &str) -> Self {
         let stream = UnixStream::connect(wayland_socket).expect("connect untrusted Wayland client");
         let conn = Connection::from_socket(stream).expect("create Wayland Connection");
         let mut queue: EventQueue<UntrustedAppClient> = conn.new_event_queue();
@@ -275,8 +279,8 @@ impl ConnectedApp {
         let surface = compositor.create_surface(&qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
-        toplevel.set_app_id("org.kylver.e2e-app".to_owned());
-        toplevel.set_title("E2E Survival App".to_owned());
+        toplevel.set_app_id(app_id.to_owned());
+        toplevel.set_title(title.to_owned());
         surface.commit();
 
         poll_until("untrusted client receives xdg_surface configure", || {
@@ -510,5 +514,87 @@ fn two_process_kylver_shell_lifecycle_ipc_and_crash_recovery() {
     // Clean teardown.
     shell_2.kill_and_wait();
     drop(app);
+    handle.stop().expect("stop headless compositor cleanly");
+}
+
+#[test]
+fn kylver_shell_survives_oversized_state_snapshot_over_4kib() {
+    let shell_bin = resolve_or_build_shell_binary();
+
+    let tmp = TempDir::new().expect("create isolated TempDir");
+    let wayland_sock = tmp.path().join("kylver-large-snap-wayland.sock");
+    let control_sock = tmp.path().join("kylver-large-snap-control.sock");
+    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+
+    let config = CompositorConfig {
+        backend: BackendKind::Headless,
+        socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
+        initial_size: Size::new(2560, 1440),
+        layouts_dir: Some(layouts_dir),
+        control_socket: Some(control_sock.clone()),
+        spawn_shell: false,
+        ..CompositorConfig::default()
+    };
+
+    let handle = spawn_headless(config).expect("spawn headless compositor");
+    let child = handle
+        .spawn_trusted_shell(Some(shell_bin), vec!["--no-watchers".to_owned()])
+        .expect("spawn trusted kylver-shell");
+    let mut shell = ShellChildGuard::new(child);
+
+    let _initial_panels = wait_for_initial_shell_panels(&handle);
+
+    // Open enough windows with long titles that the serialized `CompositorSnapshot` JSON is well
+    // over Wayland's 4096-byte server wire buffer limit (just like a real DRM monitor with 17+
+    // EDID modes plus Steam / browser windows). Without `state_snapshot_fd`, `wayland-backend`
+    // silently disconnects `kylver-shell` with `DisconnectReason::ConnectionClosed`.
+    let mut apps = Vec::new();
+    for idx in 0..16 {
+        let long_title = format!(
+            "Steam Window #{idx} — {}",
+            "Very Long Realistic Application Window Title ".repeat(6)
+        );
+        apps.push(ConnectedApp::connect_with_metadata(
+            handle.socket_path(),
+            "steam",
+            &long_title,
+        ));
+    }
+
+    let snap = poll_until(
+        "compositor snapshot includes all 16 windows and >6 KiB JSON",
+        || {
+            let snap = fetch_status(&control_sock);
+            let json_len = serde_json::to_string(&snap).ok()?.len();
+            (snap.windows.len() == 16 && json_len > 6144).then_some(snap)
+        },
+    );
+    assert!(
+        snap.shell_connected,
+        "kylver-shell must stay connected after >6 KiB state_snapshot_fd broadcast"
+    );
+
+    // Verify `kylver-shell` is still alive and actively responding to launcher toggles.
+    let _ = ipc_ok(
+        &control_sock,
+        &ControlRequest::Launcher {
+            action: LauncherAction::Toggle,
+            route: None,
+            item_id: None,
+        },
+    );
+    poll_until(
+        "launcher still opens after oversized state_snapshot",
+        || {
+            let panels = handle.shell_panels().ok()?;
+            panels
+                .iter()
+                .find(|p| p.panel_id == "launcher")
+                .and_then(|p| p.visible.then_some(()))
+        },
+    );
+
+    shell.kill_and_wait();
+    drop(apps);
     handle.stop().expect("stop headless compositor cleanly");
 }

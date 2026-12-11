@@ -322,7 +322,15 @@ impl ClientData for ClientState {
     }
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
-        debug!(?client_id, ?reason, "wayland client disconnected");
+        if self.is_trusted_shell {
+            warn!(
+                ?client_id,
+                ?reason,
+                "trusted kylver-shell Wayland client disconnected"
+            );
+        } else {
+            debug!(?client_id, ?reason, "wayland client disconnected");
+        }
     }
 }
 
