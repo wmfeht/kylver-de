@@ -5,9 +5,10 @@
 //! `xkbcommon` keymap loading), `wl_output` (multi-monitor hotplug), and `kylver_shell_manager_v1`,
 //! and emits structured [`WaylandEvent`]s consumed by [`crate::ShellHost`].
 
+use rustix::io::{FdFlags, fcntl_setfd};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 
 use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot};
@@ -699,6 +700,11 @@ impl WaylandShellClient {
     /// fails.
     pub fn connect_to_env() -> Result<Self, WaylandClientError> {
         let connection = Connection::connect_to_env()?;
+        // `kylver` clears `FD_CLOEXEC` on the pre-authenticated `WAYLAND_SOCKET` descriptor so
+        // `kylver-shell` can inherit it across `exec`. Restore `FD_CLOEXEC` immediately after
+        // connecting so children spawned by `kylver-shell` (apps, `kylver-settings`, etc.) can
+        // never inherit and clobber `kylver-shell`'s own Wayland socket FD.
+        let _ = fcntl_setfd(connection.as_fd(), FdFlags::CLOEXEC);
         Self::from_connection(connection)
     }
 

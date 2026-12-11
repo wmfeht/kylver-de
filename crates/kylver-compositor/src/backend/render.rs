@@ -1131,6 +1131,7 @@ fn switch_panel_host_to_offscreen(
     };
 
     let mut offscreen_host = MemfdPanelHost::new_offscreen(ctx);
+    offscreen_host.advance_context_generation_past(panel_host.context_generation());
     for panel in state.shell.panels_mut() {
         if !panel.visible && panel.pending_commit.is_none() && panel_host.panel(panel.id).is_none()
         {

@@ -2382,7 +2382,11 @@ fn reap_host_children() {
     guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
 }
 
-fn spawn_detached_app(program: &str, args: &[String], terminal: bool) -> Result<(), String> {
+fn build_detached_app_command(
+    program: &str,
+    args: &[String],
+    terminal: bool,
+) -> Result<Command, String> {
     if program.trim().is_empty() {
         return Err("empty program name".to_owned());
     }
@@ -2397,9 +2401,18 @@ fn spawn_detached_app(program: &str, args: &[String], terminal: bool) -> Result<
         c.args(args);
         c
     };
-    cmd.stdin(Stdio::null())
+    // Strip `kylver-shell`'s private pre-authenticated `WAYLAND_SOCKET` env var so launched apps
+    // (including `kylver-settings`) always open a fresh client connection via `WAYLAND_DISPLAY`
+    // instead of attempting to reuse or clobber `kylver-shell`'s Wayland FD.
+    cmd.env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    Ok(cmd)
+}
+
+fn spawn_detached_app(program: &str, args: &[String], terminal: bool) -> Result<(), String> {
+    let mut cmd = build_detached_app_command(program, args, terminal)?;
     let child = cmd
         .spawn()
         .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
@@ -3384,6 +3397,17 @@ kinds = ["service"]
                 .iter()
                 .any(|(seq, ok, body)| *seq == 42 && !ok && body.contains("panicked")),
             "expected error shell_reply for panicking panel command, got {replies:?}"
+        );
+    }
+
+    #[test]
+    fn detached_app_command_strips_private_wayland_socket_env() {
+        let cmd = build_detached_app_command("kylver-settings", &["appearance".to_owned()], false)
+            .expect("build detached command");
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == std::ffi::OsStr::new("WAYLAND_SOCKET") && v.is_none()),
+            "spawned apps from kylver-shell must strip WAYLAND_SOCKET so they never clobber kylver-shell's Wayland FD"
         );
     }
 }
