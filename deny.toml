@@ -50,9 +50,9 @@ deny = [
   { crate = "kylver-gpu", wrappers = ["kylver-compositor"] },
   { crate = "kylver-ssd", wrappers = ["kylver-compositor"] },
   { crate = "kylver-compositor", wrappers = ["kylver"] },
-  { crate = "kylver-kit", wrappers = ["kylver-ssd", "kylver-shell-ui"] },
-  { crate = "kylver-services", wrappers = ["kylver-shell-core", "kylver-shell-ui", "kylver-shell"] },
-  { crate = "kylver-shell-core", wrappers = ["kylver-shell-ui", "kylver-shell"] },
+  { crate = "kylver-kit", wrappers = ["kylver-ssd", "kylver-shell-ui", "kylver-settings"] },
+  { crate = "kylver-services", wrappers = ["kylver-shell-core", "kylver-shell-ui", "kylver-shell", "kylver-settings"] },
+  { crate = "kylver-shell-core", wrappers = ["kylver-shell-ui", "kylver-shell", "kylver-settings"] },
   { crate = "kylver-shell-ui", wrappers = ["kylver-shell"] },
 ]
 

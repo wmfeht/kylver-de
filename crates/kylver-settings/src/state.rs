@@ -1,0 +1,1104 @@
+//! Core state model (`SettingsState`), navigation (`SettingsPage`), live [`KylverLook`]
+//! synchronization, and mutation helpers for Kylver Desktop Settings.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use kylver_kit::{IconName, KylverLook, ScrollBar};
+use kylver_protocol::shm_ring::PanelGlassSpec;
+use kylver_services::{
+    BarBackgroundMode, BarLayoutConfig, BarPosition, BarZone, EditorTarget, LauncherLayout,
+    NotificationsConfig, PinnedLayout, ShellConfig,
+};
+use kylver_tokens::{
+    MotionOverride, SurfaceEffectsOverride, ThemeOverride, ThemeSnapshot, TransparencyOverride,
+    TypeOverride, WallpaperFit,
+};
+use rune::{Key, KeyEvent, TextEdit, Tx};
+use serde_json::Value;
+
+use crate::controls::{NumberFieldState, Range, SliderFieldState, settings_bar};
+use crate::font_picker::{self, FontPickerState, FontSlot};
+use crate::host::{
+    DecorationPackSummary, ExtensionSettingsDescriptor, KeybindEntry, KylverSettingsHost,
+    LuauConfigEntry, PinnedItemSummary, SettingsDiagnostics, ThemeCatalogEntry, default_bar_layout,
+};
+use crate::pages;
+
+/// Active page inside the Kylver Settings window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsPage {
+    /// Theme library, swatches, wallpaper, decoration pack, fonts, shape, scrollbars, glass,
+    /// effects & motion.
+    #[default]
+    Appearance,
+    /// Bar edge, background, scale, floating margins, behavior toggles, and 5-zone builder.
+    Bar,
+    /// StartMenu vs Omacast, pinned layout, open windows, recents, top inset, and `pins.toml`.
+    Launcher,
+    /// Live D-Bus notification daemon status, DND, test toast, anchor, decks, timeouts, muted apps.
+    Notifications,
+    /// Declarative keybind chord rebinding (`keybinds.toml`) + `keybinds.luau` editor handoff.
+    Keybinds,
+    /// Programmatic Luau scripts (layouts, decorations) + installed shell extensions & settings.
+    Extensions,
+    /// Idle & power timeouts, stay-awake, preferred editor, IPC socket & portal diagnostics.
+    System,
+    /// Identity card, extension health summary, configuration paths, reload & reset maintenance.
+    About,
+}
+
+impl SettingsPage {
+    /// All eight settings pages in left-rail declaration order.
+    pub const ALL: [Self; 8] = [
+        Self::Appearance,
+        Self::Bar,
+        Self::Launcher,
+        Self::Notifications,
+        Self::Keybinds,
+        Self::Extensions,
+        Self::System,
+        Self::About,
+    ];
+
+    /// Parses a case-insensitive page slug or alias (used by CLI, single-instance socket, and
+    /// `kylverctl settings [page]`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "appearance" | "theme" | "style" | "themes" => Some(Self::Appearance),
+            "bar" | "panel" | "zones" => Some(Self::Bar),
+            "launcher" | "startmenu" | "menu" | "pins" => Some(Self::Launcher),
+            "notifications" | "notification" | "notif" | "toasts" | "dnd" => {
+                Some(Self::Notifications)
+            }
+            "keybinds" | "keybind" | "keys" | "shortcuts" | "hotkeys" => Some(Self::Keybinds),
+            "extensions" | "extension" | "widgets" | "plugins" | "scripts" | "luau" => {
+                Some(Self::Extensions)
+            }
+            "system" | "integrations" | "idle" | "power" | "editor" | "ipc" => Some(Self::System),
+            "about" | "diagnostics" | "info" => Some(Self::About),
+            _ => None,
+        }
+    }
+
+    /// Display title rendered in the main topbar.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Bar => "Bar",
+            Self::Launcher => "Launcher",
+            Self::Notifications => "Notifications",
+            Self::Keybinds => "Keybinds",
+            Self::Extensions => "Extensions & Scripts",
+            Self::System => "System & Integrations",
+            Self::About => "About & Diagnostics",
+        }
+    }
+
+    /// Stable canonical slug key used for UI element keys, navigation, and reset scopes.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Bar => "bar",
+            Self::Launcher => "launcher",
+            Self::Notifications => "notifications",
+            Self::Keybinds => "keybinds",
+            Self::Extensions => "extensions",
+            Self::System => "system",
+            Self::About => "about",
+        }
+    }
+}
+
+/// Left-rail navigation item descriptor.
+#[derive(Clone, Copy, Debug)]
+pub struct NavEntry {
+    /// Target settings page.
+    pub page: SettingsPage,
+    /// Primary rail label.
+    pub label: &'static str,
+    /// Short muted subtitle underneath the label.
+    pub subtitle: &'static str,
+    /// Lucide vector icon.
+    pub icon: IconName,
+}
+
+/// Canonical left-rail navigation entries for all 8 pages.
+pub const NAV_ENTRIES: [NavEntry; 8] = [
+    NavEntry {
+        page: SettingsPage::Appearance,
+        label: "Appearance",
+        subtitle: "Theme, font, roundness, glow",
+        icon: IconName::Palette,
+    },
+    NavEntry {
+        page: SettingsPage::Bar,
+        label: "Bar",
+        subtitle: "Edge, background, 5-zone layout",
+        icon: IconName::Monitor,
+    },
+    NavEntry {
+        page: SettingsPage::Launcher,
+        label: "Launcher",
+        subtitle: "StartMenu, Omacast, pins",
+        icon: IconName::Launcher,
+    },
+    NavEntry {
+        page: SettingsPage::Notifications,
+        label: "Notifications",
+        subtitle: "Anchor, decks, timeouts, rules",
+        icon: IconName::Bell,
+    },
+    NavEntry {
+        page: SettingsPage::Keybinds,
+        label: "Keybinds",
+        subtitle: "Shortcut chords & keybinds.luau",
+        icon: IconName::Keyboard,
+    },
+    NavEntry {
+        page: SettingsPage::Extensions,
+        label: "Extensions",
+        subtitle: "Luau plugins, layouts, chrome",
+        icon: IconName::Code,
+    },
+    NavEntry {
+        page: SettingsPage::System,
+        label: "System",
+        subtitle: "Idle, power, editor, IPC",
+        icon: IconName::Sliders,
+    },
+    NavEntry {
+        page: SettingsPage::About,
+        label: "About",
+        subtitle: "Versions, paths, diagnostics",
+        icon: IconName::Info,
+    },
+];
+
+/// Polarity filter for the Appearance Theme Library.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeFilter {
+    /// Show both light and dark themes.
+    #[default]
+    All,
+    /// Show only light themes.
+    Light,
+    /// Show only dark themes.
+    Dark,
+}
+
+/// Complete application state owned by `CpuPanelRuntime<SettingsState>`.
+pub struct SettingsState {
+    /// Decoupled host bridge (`LiveSettingsHost` in production, `InMemorySettingsHost` in tests).
+    pub host: Arc<dyn KylverSettingsHost>,
+    /// Live derived visual look bundle (`KylverLook::from_tokens_with_focus`).
+    pub look: KylverLook,
+    /// Cached active theme snapshot.
+    pub theme_snapshot: ThemeSnapshot,
+    /// Cached Theme Library entries (built-in + custom `.toml` themes).
+    pub theme_catalog: Vec<ThemeCatalogEntry>,
+    /// Cached `shell.toml` configuration.
+    pub shell_config: ShellConfig,
+    /// Cached `pins.toml` entries.
+    pub pinned_items: Vec<PinnedItemSummary>,
+    /// Cached window decoration packs.
+    pub decorations: Vec<DecorationPackSummary>,
+    /// Cached declarative keybind entries with conflict markers.
+    pub keybinds: Vec<KeybindEntry>,
+    /// Cached window resize step in logical pixels.
+    pub resize_step_px: i32,
+    /// Cached shell extension descriptors.
+    pub extensions: Vec<ExtensionSettingsDescriptor>,
+    /// Cached programmatic `.luau` config entries.
+    pub luau_configs: Vec<LuauConfigEntry>,
+    /// Cached runtime and filesystem diagnostics.
+    pub diagnostics: SettingsDiagnostics,
+
+    /// Whether the `xdg_toplevel` window currently has compositor activation.
+    pub window_active: bool,
+    /// Active left-rail settings page.
+    pub page: SettingsPage,
+    /// Global cross-page search query input.
+    pub search_query: TextEdit,
+    /// Theme Library search filter input.
+    pub theme_query: TextEdit,
+    /// Theme Library light/dark filter.
+    pub theme_filter: ThemeFilter,
+    /// Identifier of any currently open `choice_menu` popover.
+    pub open_choice: Option<String>,
+    /// Action ID currently recording a new keybind chord (used by Page 5).
+    pub recording_keybind: Option<String>,
+    /// Selected extension ID on the Extensions page (used by Page 6 & Bar gear jump).
+    pub selected_extension_id: Option<String>,
+    /// Expanded Luau traceback panels keyed by extension ID.
+    pub expanded_tracebacks: BTreeSet<String>,
+    /// Two-step reset-all confirmation state (used by Page 8).
+    pub confirm_reset_all: bool,
+
+    /// Searchable Interface (`sans`) font picker state.
+    pub font_picker_sans: FontPickerState,
+    /// Searchable Monospace (`mono`) font picker state.
+    pub font_picker_mono: FontPickerState,
+
+    /// Corner roundness (`0–200%`) numeric stepper.
+    pub roundness_field: NumberFieldState,
+    /// Base corner radius (`0–16 px`) numeric stepper.
+    pub base_radius_field: NumberFieldState,
+    /// Expanded scrollbar hover width (`6–24 px`) slider + field.
+    pub scrollbar_hover_width: SliderFieldState,
+    /// Background transparency (`0–100%`) slider + field.
+    pub bg_transparency: SliderFieldState,
+    /// Raised surface transparency (`0–100%`) slider + field.
+    pub raised_transparency: SliderFieldState,
+    /// Frosted backdrop blur (`0–64 px`) slider + field.
+    pub backdrop_blur: SliderFieldState,
+    /// Unfocused transparency multiplier (`0.00–2.00×`) slider + field.
+    pub unfocused_multiplier: SliderFieldState,
+    /// Accent glow blur (`0–48 px`) slider + field.
+    pub glow_blur: SliderFieldState,
+    /// Accent glow spread (`-12..24 px`) slider + field.
+    pub glow_spread: SliderFieldState,
+    /// Drop shadow blur (`0–48 px`) slider + field.
+    pub shadow_blur: SliderFieldState,
+    /// Drop shadow spread (`-12..24 px`) slider + field.
+    pub shadow_spread: SliderFieldState,
+    /// Drop shadow vertical offset (`-24..24 px`) slider + field.
+    pub shadow_offset_y: SliderFieldState,
+    /// Menu backdrop dimming (`0–100%`) slider + field.
+    pub menu_backdrop_dim: SliderFieldState,
+    /// Workspace slide gap (`0–128 px`) slider + field.
+    pub workspace_slide_gap: SliderFieldState,
+    /// Bar height scale (`0.50–2.00×`) slider + field.
+    pub bar_height_scale: SliderFieldState,
+
+    /// Main page viewport scrollbar.
+    pub page_bar: ScrollBar,
+    /// Theme Library inner viewport scrollbar.
+    pub theme_bar: ScrollBar,
+
+    /// Keyed text input state map for dynamic settings rows.
+    pub text_edits: HashMap<String, TextEdit>,
+    /// Keyed transient draft text inputs.
+    pub draft_edits: HashMap<String, TextEdit>,
+    /// Keyed dynamic slider states for schema controls.
+    pub slider_fields: HashMap<String, SliderFieldState>,
+
+    /// Error banner shown at the top of the page when persistence or IPC fails.
+    pub save_error: Option<String>,
+    /// Informational banner shown after editor launches, reloads, or resets.
+    pub status_banner: Option<String>,
+    /// Set to `true` when the user closes the window (`Esc` or close button) so the Wayland
+    /// `calloop` event loop exits cleanly.
+    pub should_close: bool,
+    /// Set to `true` when typography families changed externally and need `Tx::set_font_families`.
+    pub pending_font_sync: bool,
+}
+
+impl SettingsState {
+    /// Creates a new [`SettingsState`] populated from `host` and opened on `initial_page`.
+    #[must_use]
+    pub fn new(host: Arc<dyn KylverSettingsHost>, initial_page: SettingsPage) -> Self {
+        let theme_snapshot = host.theme_snapshot();
+        let theme_catalog = host.theme_catalog();
+        let shell_config = host.shell_config();
+        let pinned_items = host.pinned_items();
+        let decorations = host.list_decorations();
+        let keybinds = host.keybinds();
+        let resize_step_px = host.resize_step_px();
+        let extensions = host.list_extensions();
+        let luau_configs = host.luau_configs();
+        let diagnostics = host.diagnostics();
+        let selected_extension_id = extensions.first().map(|e| e.id.clone());
+
+        let look = build_look(&theme_snapshot, &shell_config, true);
+        let t = &theme_snapshot.tokens;
+
+        let roundness_pct = f64::from((t.roundness * 100.0).round());
+        let bg_trans_pct = f64::from(((1.0 - t.transparency.surface_opacity) * 100.0).round());
+        let raised_trans_pct = f64::from(((1.0 - t.transparency.raised_opacity) * 100.0).round());
+
+        Self {
+            host,
+            look,
+            roundness_field: NumberFieldState::new(
+                roundness_pct,
+                Range::new(0.0, 200.0, 10.0).page(20.0),
+            )
+            .suffix("%"),
+            base_radius_field: NumberFieldState::new(
+                f64::from(t.base_radius),
+                Range::new(0.0, 16.0, 1.0).page(4.0),
+            )
+            .suffix("px"),
+            scrollbar_hover_width: SliderFieldState::new(
+                f64::from(shell_config.scrollbars.hover_width),
+                Range::new(6.0, 24.0, 1.0).page(4.0),
+                "px",
+            ),
+            bg_transparency: SliderFieldState::new(
+                bg_trans_pct,
+                Range::new(0.0, 100.0, 1.0).page(10.0),
+                "%",
+            ),
+            raised_transparency: SliderFieldState::new(
+                raised_trans_pct,
+                Range::new(0.0, 100.0, 1.0).page(10.0),
+                "%",
+            ),
+            backdrop_blur: SliderFieldState::new(
+                f64::from(t.transparency.backdrop_blur),
+                Range::new(0.0, 64.0, 1.0).page(8.0),
+                "px",
+            ),
+            unfocused_multiplier: SliderFieldState::new(
+                f64::from(t.transparency.unfocused_multiplier),
+                Range::new(0.0, 2.0, 0.05).page(0.25),
+                "\u{00D7}",
+            ),
+            glow_blur: SliderFieldState::new(
+                f64::from(t.effects.glow_blur),
+                Range::new(0.0, 48.0, 1.0).page(8.0),
+                "px",
+            ),
+            glow_spread: SliderFieldState::new(
+                f64::from(t.effects.glow_spread),
+                Range::new(-12.0, 24.0, 1.0).page(4.0),
+                "px",
+            ),
+            shadow_blur: SliderFieldState::new(
+                f64::from(t.effects.shadow_blur),
+                Range::new(0.0, 48.0, 1.0).page(8.0),
+                "px",
+            ),
+            shadow_spread: SliderFieldState::new(
+                f64::from(t.effects.shadow_spread),
+                Range::new(-12.0, 24.0, 1.0).page(4.0),
+                "px",
+            ),
+            shadow_offset_y: SliderFieldState::new(
+                f64::from(t.effects.shadow_offset_y),
+                Range::new(-24.0, 24.0, 1.0).page(4.0),
+                "px",
+            ),
+            menu_backdrop_dim: SliderFieldState::new(
+                f64::from(shell_config.launcher.backdrop_dim),
+                Range::new(0.0, 100.0, 1.0).page(10.0),
+                "%",
+            ),
+            workspace_slide_gap: SliderFieldState::new(
+                f64::from(t.motion.workspace_slide_gap),
+                Range::new(0.0, 128.0, 4.0).page(16.0),
+                "px",
+            ),
+            bar_height_scale: SliderFieldState::new(
+                f64::from(shell_config.bar.bar_height_scale),
+                Range::new(0.5, 2.0, 0.05).page(0.25),
+                "\u{00D7}",
+            ),
+            theme_snapshot,
+            theme_catalog,
+            shell_config,
+            pinned_items,
+            decorations,
+            keybinds,
+            resize_step_px,
+            extensions,
+            luau_configs,
+            diagnostics,
+            window_active: true,
+            page: initial_page,
+            search_query: TextEdit::new(""),
+            theme_query: TextEdit::new(""),
+            theme_filter: ThemeFilter::All,
+            open_choice: None,
+            recording_keybind: None,
+            selected_extension_id,
+            expanded_tracebacks: BTreeSet::new(),
+            confirm_reset_all: false,
+            font_picker_sans: FontPickerState::new(FontSlot::Sans),
+            font_picker_mono: FontPickerState::new(FontSlot::Mono),
+            page_bar: settings_bar(),
+            theme_bar: settings_bar(),
+            text_edits: HashMap::new(),
+            draft_edits: HashMap::new(),
+            slider_fields: HashMap::new(),
+            save_error: None,
+            status_banner: None,
+            should_close: false,
+            pending_font_sync: false,
+        }
+    }
+
+    /// Computes the live [`PanelGlassSpec`] emitted on `kylver_rune_surface_v1.commit_frame` so
+    /// the compositor applies frosted-glass backdrop blur and opacity behind the settings window.
+    #[must_use]
+    pub fn glass_spec(&self) -> PanelGlassSpec {
+        let t = &self.look.transparency;
+        if !t.enabled {
+            return PanelGlassSpec::default();
+        }
+        let blur_px = if t.frosted_glass && t.backdrop_blur.is_finite() && t.backdrop_blur > 0.0 {
+            t.backdrop_blur.round().clamp(0.0, 64.0) as u32
+        } else {
+            0
+        };
+        let opacity_u8 = (t.surface_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        PanelGlassSpec {
+            blur_px,
+            opacity_u8,
+        }
+    }
+
+    /// Closes both Interface and Monospace font picker popovers.
+    pub fn close_font_pickers(&mut self) {
+        self.font_picker_sans.close();
+        self.font_picker_mono.close();
+    }
+
+    /// Switches active page and dismisses open popovers / keybind recording.
+    pub fn navigate_to(&mut self, page: SettingsPage) {
+        self.page = page;
+        self.open_choice = None;
+        self.recording_keybind = None;
+        self.confirm_reset_all = false;
+        self.close_font_pickers();
+        self.page_bar.release();
+        self.theme_bar.release();
+    }
+
+    /// Jumps directly to the Extensions page with `ext_id` selected (used by Bar zone gear icons).
+    pub fn open_extension_settings(&mut self, ext_id: &str) {
+        self.selected_extension_id = Some(ext_id.to_owned());
+        self.navigate_to(SettingsPage::Extensions);
+    }
+
+    /// Updates compositor window activation state so the unfocused transparency multiplier applies
+    /// live.
+    pub fn set_window_active(&mut self, active: bool) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        self.rebuild_look();
+    }
+
+    /// Applies the active typography families to Rune via `Tx::set_font_families`, preserving
+    /// registered Nerd Font fallbacks when supplied by the host.
+    pub fn sync_font_families(&self, tx: &mut Tx) {
+        let sans = self.theme_snapshot.tokens.typography.sans.as_str();
+        let mono = self.theme_snapshot.tokens.typography.mono.as_str();
+        if let Some((resolved_sans, resolved_mono)) =
+            self.host.resolve_font_families(Some(sans), Some(mono))
+        {
+            tx.set_font_families(resolved_sans, resolved_mono);
+        } else {
+            let (fallback_sans, fallback_mono) = self.look.font_families();
+            tx.set_font_families(fallback_sans, fallback_mono);
+        }
+    }
+
+    /// Refreshes all host snapshots, rebuilds [`Self::look`], and syncs numeric/slider controls.
+    pub fn refresh_from_host(&mut self) {
+        let prev_families = self.look.families.clone();
+        self.theme_snapshot = self.host.theme_snapshot();
+        self.theme_catalog = self.host.theme_catalog();
+        self.shell_config = self.host.shell_config();
+        self.pinned_items = self.host.pinned_items();
+        self.decorations = self.host.list_decorations();
+        self.keybinds = self.host.keybinds();
+        self.resize_step_px = self.host.resize_step_px();
+        self.extensions = self.host.list_extensions();
+        self.luau_configs = self.host.luau_configs();
+        self.diagnostics = self.host.diagnostics();
+
+        if self
+            .selected_extension_id
+            .as_deref()
+            .is_none_or(|id| !self.extensions.iter().any(|e| e.id == id))
+        {
+            self.selected_extension_id = self.extensions.first().map(|e| e.id.clone());
+        }
+
+        self.rebuild_look();
+        if self.look.families != prev_families {
+            self.pending_font_sync = true;
+        }
+        self.sync_controls();
+    }
+
+    /// Rebuilds [`Self::look`] from [`Self::theme_snapshot`], [`Self::shell_config`], and
+    /// [`Self::window_active`].
+    pub fn rebuild_look(&mut self) {
+        self.look = build_look(&self.theme_snapshot, &self.shell_config, self.window_active);
+    }
+
+    /// Syncs all slider and numeric field states from [`Self::theme_snapshot`] and
+    /// [`Self::shell_config`] without clobbering focused inputs or actively dragged sliders.
+    pub fn sync_controls(&mut self) {
+        let t = &self.theme_snapshot.tokens;
+        self.roundness_field
+            .sync(f64::from((t.roundness * 100.0).round()));
+        self.base_radius_field.sync(f64::from(t.base_radius));
+        self.scrollbar_hover_width
+            .sync(f64::from(self.shell_config.scrollbars.hover_width));
+        self.bg_transparency.sync(f64::from(
+            ((1.0 - t.transparency.surface_opacity) * 100.0).round(),
+        ));
+        self.raised_transparency.sync(f64::from(
+            ((1.0 - t.transparency.raised_opacity) * 100.0).round(),
+        ));
+        self.backdrop_blur
+            .sync(f64::from(t.transparency.backdrop_blur));
+        self.unfocused_multiplier
+            .sync(f64::from(t.transparency.unfocused_multiplier));
+        self.glow_blur.sync(f64::from(t.effects.glow_blur));
+        self.glow_spread.sync(f64::from(t.effects.glow_spread));
+        self.shadow_blur.sync(f64::from(t.effects.shadow_blur));
+        self.shadow_spread.sync(f64::from(t.effects.shadow_spread));
+        self.shadow_offset_y
+            .sync(f64::from(t.effects.shadow_offset_y));
+        self.menu_backdrop_dim
+            .sync(f64::from(self.shell_config.launcher.backdrop_dim));
+        self.workspace_slide_gap
+            .sync(f64::from(t.motion.workspace_slide_gap));
+        self.bar_height_scale
+            .sync(f64::from(self.shell_config.bar.bar_height_scale));
+    }
+
+    /// Clears unfocused dynamic text/draft/slider caches after resets or reloads.
+    pub fn clear_cached_editors(&mut self) {
+        self.text_edits.retain(|_, ed| ed.focused);
+        self.draft_edits.clear();
+        self.slider_fields.retain(|_, sf| sf.slider.dragging());
+    }
+
+    /// Returns `true` if `page` contains any setting matching [`Self::search_query`].
+    #[must_use]
+    pub fn page_matches_search(&self, page: SettingsPage) -> bool {
+        let needle = self.search_query.text.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        match page {
+            SettingsPage::Appearance => pages::appearance::matches_search(self, &needle),
+            SettingsPage::Bar => pages::bar::matches_search(self, &needle),
+            SettingsPage::Launcher => pages::launcher::matches_search(self, &needle),
+            SettingsPage::Notifications => pages::notifications::matches_search(self, &needle),
+            SettingsPage::Keybinds => pages::keybinds::matches_search(self, &needle),
+            SettingsPage::Extensions => pages::extensions::matches_search(self, &needle),
+            SettingsPage::System => pages::system::matches_search(self, &needle),
+            SettingsPage::About => pages::about::matches_search(self, &needle),
+        }
+    }
+
+    /// Lists all [`SettingsPage`]s matching the current [`Self::search_query`].
+    #[must_use]
+    pub fn matching_pages(&self) -> Vec<SettingsPage> {
+        SettingsPage::ALL
+            .into_iter()
+            .filter(|&p| self.page_matches_search(p))
+            .collect()
+    }
+
+    /// Returns the effective 5-zone [`BarLayoutConfig`] (configured override or default layout).
+    #[must_use]
+    pub fn effective_bar_layout(&self) -> BarLayoutConfig {
+        self.shell_config
+            .bar
+            .layout
+            .clone()
+            .unwrap_or_else(default_bar_layout)
+    }
+
+    /// Requests closing the Settings window.
+    pub fn close(&mut self, tx: &mut Tx) {
+        self.open_choice = None;
+        self.recording_keybind = None;
+        self.close_font_pickers();
+        self.should_close = true;
+        tx.quit();
+    }
+
+    /// Commits numeric inputs when they lose focus, drains async font discovery, and pushes
+    /// pending font-family updates.
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = font_picker::drain_loaded(self, tx);
+
+        if self.pending_font_sync {
+            self.pending_font_sync = false;
+            self.sync_font_families(tx);
+            changed = true;
+        }
+
+        if let Some(moved) = self.roundness_field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                pages::appearance::apply_roundness(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.base_radius_field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                pages::appearance::apply_base_radius(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.scrollbar_hover_width.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.scrollbar_hover_width.set_from_field(v);
+                pages::appearance::apply_scrollbar_hover_width(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.bg_transparency.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.bg_transparency.set_from_field(v);
+                pages::appearance::apply_background_transparency(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.raised_transparency.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.raised_transparency.set_from_field(v);
+                pages::appearance::apply_raised_transparency(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.backdrop_blur.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.backdrop_blur.set_from_field(v);
+                pages::appearance::apply_backdrop_blur(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.unfocused_multiplier.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.unfocused_multiplier.set_from_field(v);
+                pages::appearance::apply_unfocused_multiplier(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.glow_blur.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.glow_blur.set_from_field(v);
+                pages::appearance::apply_glow_blur(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.glow_spread.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.glow_spread.set_from_field(v);
+                pages::appearance::apply_glow_spread(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.shadow_blur.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.shadow_blur.set_from_field(v);
+                pages::appearance::apply_shadow_blur(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.shadow_spread.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.shadow_spread.set_from_field(v);
+                pages::appearance::apply_shadow_spread(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.shadow_offset_y.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.shadow_offset_y.set_from_field(v);
+                pages::appearance::apply_shadow_offset_y(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.menu_backdrop_dim.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.menu_backdrop_dim.set_from_field(v);
+                pages::appearance::apply_menu_backdrop_dim(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.workspace_slide_gap.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.workspace_slide_gap.set_from_field(v);
+                pages::appearance::apply_workspace_slide_gap(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.bar_height_scale.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.bar_height_scale.set_from_field(v);
+                pages::bar::apply_bar_height_scale(self, v, tx);
+            }
+        }
+
+        changed
+    }
+
+    /// Window-level fallback keyboard handler (`Esc` cancels recording, dismisses popovers, or
+    /// closes the Settings window).
+    pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.key == Key::Escape && !tx.key_repeat() {
+            if self.recording_keybind.take().is_some() {
+                return true;
+            }
+            if self.font_picker_sans.close_open_popover(true, tx) {
+                return true;
+            }
+            if self.font_picker_mono.close_open_popover(true, tx) {
+                return true;
+            }
+            if self.open_choice.is_some() {
+                self.open_choice = None;
+                return true;
+            }
+            self.close(tx);
+            return true;
+        }
+        false
+    }
+
+    // ── Host Mutation Helpers ─────────────────────────────────────────────────
+
+    fn record_host_result(&mut self, result: Result<(), String>, ok_banner: Option<String>) {
+        match result {
+            Ok(()) => {
+                self.save_error = None;
+                self.status_banner = ok_banner;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "kylver-settings host mutation failed");
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+    }
+
+    /// Switches active theme preset and rebuilds [`Self::look`] immediately.
+    pub fn set_theme_preset(&mut self, slug: &str, tx: &mut Tx) {
+        let prev_families = self.look.families.clone();
+        self.record_host_result(self.host.set_theme_preset(slug), None);
+        self.refresh_from_host();
+        if self.look.families != prev_families {
+            self.sync_font_families(tx);
+            self.pending_font_sync = false;
+        }
+    }
+
+    /// Applies a sparse [`ThemeOverride`] patch and rebuilds [`Self::look`] immediately.
+    pub fn patch_theme(&mut self, patch: ThemeOverride) {
+        self.record_host_result(self.host.patch_theme(&patch), None);
+        self.refresh_from_host();
+    }
+
+    /// Applies a sparse [`ThemeOverride`] patch and syncs Rune font families when changed.
+    pub fn patch_theme_tx(&mut self, patch: ThemeOverride, tx: &mut Tx) {
+        let prev_families = self.look.families.clone();
+        self.record_host_result(self.host.patch_theme(&patch), None);
+        self.refresh_from_host();
+        if self.look.families != prev_families {
+            self.sync_font_families(tx);
+            self.pending_font_sync = false;
+        }
+    }
+
+    /// Updates proportional UI font (`typography.sans`) and applies live to Rune.
+    pub fn set_sans_font(&mut self, family: String, tx: &mut Tx) {
+        self.patch_theme_tx(
+            ThemeOverride {
+                typography: Some(TypeOverride {
+                    sans: Some(family),
+                    ..TypeOverride::default()
+                }),
+                ..ThemeOverride::default()
+            },
+            tx,
+        );
+    }
+
+    /// Updates monospace font (`typography.mono`) and applies live to Rune.
+    pub fn set_mono_font(&mut self, family: String, tx: &mut Tx) {
+        self.patch_theme_tx(
+            ThemeOverride {
+                typography: Some(TypeOverride {
+                    mono: Some(family),
+                    ..TypeOverride::default()
+                }),
+                ..ThemeOverride::default()
+            },
+            tx,
+        );
+    }
+
+    /// Updates `typography.base_size` (`9..=20` px).
+    pub fn set_base_font_size(&mut self, px: f32) {
+        self.patch_theme(ThemeOverride {
+            typography: Some(TypeOverride {
+                base_size: Some(px.clamp(8.0, 28.0)),
+                ..TypeOverride::default()
+            }),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Toggles transparency effects on or off cleanly.
+    pub fn set_transparency_enabled(&mut self, enabled: bool) {
+        let patch = if enabled {
+            ThemeOverride {
+                transparency: Some(TransparencyOverride {
+                    surface_opacity: Some(0.92),
+                    raised_opacity: Some(0.95),
+                    frosted_glass: Some(true),
+                    ..TransparencyOverride::default()
+                }),
+                ..ThemeOverride::default()
+            }
+        } else {
+            ThemeOverride {
+                transparency: Some(TransparencyOverride {
+                    surface_opacity: Some(1.0),
+                    raised_opacity: Some(1.0),
+                    frosted_glass: Some(false),
+                    ..TransparencyOverride::default()
+                }),
+                ..ThemeOverride::default()
+            }
+        };
+        self.patch_theme(patch);
+    }
+
+    /// Updates `[effects]` overrides atomically.
+    pub fn patch_effects(&mut self, effects: SurfaceEffectsOverride) {
+        self.patch_theme(ThemeOverride {
+            effects: Some(effects),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Updates `[transparency]` overrides atomically.
+    pub fn patch_transparency(&mut self, transparency: TransparencyOverride) {
+        self.patch_theme(ThemeOverride {
+            transparency: Some(transparency),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Updates `[motion]` overrides atomically.
+    pub fn patch_motion(&mut self, motion: MotionOverride) {
+        self.patch_theme(ThemeOverride {
+            motion: Some(motion),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Clears sparse user theme overrides while keeping the active preset.
+    pub fn reset_theme_overrides(&mut self, tx: &mut Tx) {
+        let prev_families = self.look.families.clone();
+        self.record_host_result(
+            self.host.reset_theme_overrides(),
+            Some("Reset theme overrides to preset defaults".to_owned()),
+        );
+        self.refresh_from_host();
+        if self.look.families != prev_families {
+            self.sync_font_families(tx);
+            self.pending_font_sync = false;
+        }
+    }
+
+    /// Updates wallpaper scaling fit mode.
+    pub fn set_wallpaper_fit(&mut self, fit: WallpaperFit) {
+        self.record_host_result(self.host.set_wallpaper_fit(fit), None);
+        self.refresh_from_host();
+    }
+
+    /// Clears the active theme's wallpaper.
+    pub fn clear_wallpaper(&mut self) {
+        self.record_host_result(
+            self.host.clear_wallpaper(),
+            Some("Cleared desktop wallpaper".to_owned()),
+        );
+        self.refresh_from_host();
+    }
+
+    /// Opens the interactive shell wallpaper picker modal.
+    pub fn open_wallpaper_picker(&mut self) {
+        self.record_host_result(self.host.open_wallpaper_picker(), None);
+    }
+
+    /// Switches active window decoration pack.
+    pub fn set_decoration(&mut self, id: &str) {
+        self.record_host_result(self.host.set_decoration(id), None);
+        self.refresh_from_host();
+    }
+
+    /// Persists an updated [`ShellConfig`] and rebuilds [`Self::look`] + controls.
+    pub fn commit_shell_config(&mut self, next: ShellConfig) {
+        let normalized = next.normalized();
+        self.record_host_result(self.host.save_shell_config(&normalized), None);
+        self.refresh_from_host();
+    }
+
+    /// Mutates a cloned [`ShellConfig`] via `mutate` and commits it atomically.
+    pub fn update_shell_config(&mut self, mutate: impl FnOnce(&mut ShellConfig)) {
+        let mut next = self.shell_config.clone();
+        mutate(&mut next);
+        self.commit_shell_config(next);
+    }
+
+    /// Updates `[bar] position`.
+    pub fn set_bar_position(&mut self, pos: BarPosition) {
+        self.update_shell_config(|cfg| cfg.bar.position = pos);
+    }
+
+    /// Updates `[bar] background`.
+    pub fn set_bar_background(&mut self, bg: BarBackgroundMode) {
+        self.update_shell_config(|cfg| cfg.bar.background = bg);
+    }
+
+    /// Shows or hides the status bar via compositor IPC.
+    pub fn set_bar_visible(&mut self, visible: bool) {
+        self.record_host_result(self.host.set_bar_visible(visible), None);
+        self.refresh_from_host();
+    }
+
+    /// Appends `widget_id` to `zone` in `[bar.layout]`, rejecting blanks or duplicates across all
+    /// five zones. Returns `true` when added.
+    pub fn add_widget_to_zone(&mut self, zone: BarZone, widget_id: &str) -> bool {
+        let mut layout = self.effective_bar_layout();
+        if !layout.add_to_zone(zone, widget_id) {
+            return false;
+        }
+        self.update_shell_config(|cfg| cfg.bar.layout = Some(layout));
+        true
+    }
+
+    /// Removes `widget_id` from `zone` in `[bar.layout]`.
+    pub fn remove_widget_from_zone(&mut self, zone: BarZone, widget_id: &str) -> bool {
+        let mut layout = self.effective_bar_layout();
+        if !layout.remove_from_zone(zone, widget_id) {
+            return false;
+        }
+        self.update_shell_config(|cfg| cfg.bar.layout = Some(layout));
+        true
+    }
+
+    /// Reorders `widget_id` within `zone` by `delta` (`-1` up, `+1` down).
+    pub fn move_widget_in_zone(&mut self, zone: BarZone, widget_id: &str, delta: isize) -> bool {
+        let mut layout = self.effective_bar_layout();
+        if !layout.move_in_zone(zone, widget_id, delta) {
+            return false;
+        }
+        self.update_shell_config(|cfg| cfg.bar.layout = Some(layout));
+        true
+    }
+
+    /// Moves `widget_id` from its current zone to `target`.
+    pub fn move_widget_to_zone(&mut self, widget_id: &str, target: BarZone) -> bool {
+        let mut layout = self.effective_bar_layout();
+        if !layout.move_to_zone(widget_id, target) {
+            return false;
+        }
+        self.update_shell_config(|cfg| cfg.bar.layout = Some(layout));
+        true
+    }
+
+    /// Updates `[launcher] layout`.
+    pub fn set_launcher_layout(&mut self, layout: LauncherLayout) {
+        self.update_shell_config(|cfg| cfg.launcher.layout = layout);
+    }
+
+    /// Updates `[launcher] pinned_layout`.
+    pub fn set_pinned_layout(&mut self, layout: PinnedLayout) {
+        self.update_shell_config(|cfg| cfg.launcher.pinned_layout = layout);
+    }
+
+    /// Removes a pinned item from `pins.toml`.
+    pub fn unpin_launcher_item(&mut self, id: &str) {
+        self.record_host_result(self.host.unpin_item(id), None);
+        self.refresh_from_host();
+    }
+
+    /// Reloads launcher providers (`.desktop` apps, `pins.toml`, recents).
+    pub fn reload_launcher(&mut self) {
+        self.record_host_result(
+            self.host.reload_launcher(),
+            Some("Reloaded launcher providers".to_owned()),
+        );
+        self.refresh_from_host();
+    }
+
+    /// Updates `[notifications]` configuration in `shell.toml` with bounds clamping.
+    pub fn set_notifications_config(&mut self, cfg: NotificationsConfig) {
+        let clamped = cfg.clamped();
+        self.update_shell_config(|shell| shell.notifications = clamped);
+    }
+
+    /// Toggles Do Not Disturb mode on the live notification daemon.
+    pub fn set_dnd(&mut self, enabled: bool) {
+        self.record_host_result(self.host.set_dnd(enabled), None);
+        self.refresh_from_host();
+    }
+
+    /// Sends a test notification toast via `kylver-shell`.
+    pub fn send_test_notification(&mut self) {
+        self.record_host_result(
+            self.host.send_test_notification(),
+            Some("Sent test notification toast".to_owned()),
+        );
+    }
+
+    /// Removes `app_name` (case-insensitively) from `[notifications] muted_apps`.
+    pub fn remove_muted_notification_app(&mut self, app_name: &str) {
+        let needle = app_name.trim().to_ascii_lowercase();
+        let mut next = self.shell_config.notifications.clone();
+        next.muted_apps
+            .retain(|entry| entry.trim().to_ascii_lowercase() != needle);
+        self.set_notifications_config(next);
+    }
+
+    /// Updates a single extension setting value via the host.
+    pub fn update_extension_setting(&mut self, id: &str, key: &str, value: Value) {
+        self.record_host_result(self.host.update_extension_setting(id, key, value), None);
+        self.refresh_from_host();
+    }
+
+    /// Opens `target` in the resolved text editor and displays a status banner on success.
+    pub fn open_in_editor(&mut self, target: &EditorTarget) {
+        match self.host.open_in_editor(target) {
+            Ok(msg) => {
+                self.save_error = None;
+                self.status_banner = Some(msg);
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+    }
+
+    /// Resets defaults for `scope` (`Some("appearance" | "bar" | "launcher" | "notifications" |
+    /// "keybinds")` or `None` for all).
+    pub fn reset_defaults(&mut self, scope: Option<&str>) {
+        let label = scope.unwrap_or("all");
+        self.record_host_result(
+            self.host.reset_defaults(scope),
+            Some(format!("Reset {label} settings to defaults")),
+        );
+        self.clear_cached_editors();
+        self.refresh_from_host();
+    }
+}
+
+fn build_look(snapshot: &ThemeSnapshot, shell: &ShellConfig, window_active: bool) -> KylverLook {
+    let hover_width = shell
+        .scrollbars
+        .expand_on_hover
+        .then_some(shell.scrollbars.hover_width as f32);
+    KylverLook::from_tokens_with_focus(&snapshot.tokens, window_active)
+        .with_scrollbar_hover_width(hover_width)
+}

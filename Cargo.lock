@@ -1938,6 +1938,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "kylver-settings"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calloop 0.13.0",
+ "calloop-wayland-source",
+ "clap",
+ "kylver-kit",
+ "kylver-luau",
+ "kylver-protocol",
+ "kylver-services",
+ "kylver-shell-core",
+ "kylver-tokens",
+ "notify",
+ "rune",
+ "rune-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "wayland-client",
+ "wayland-protocols",
+ "xkbcommon",
+]
+
+[[package]]
 name = "kylver-shell"
 version = "0.1.0"
 dependencies = [

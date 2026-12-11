@@ -1,0 +1,53 @@
+//! Standalone GPU-free Kylver Desktop Settings application (`org.kylver.Settings`).
+//!
+//! Renders native Rune UI over the unprivileged `kylver_rune_surface_v1` `memfd` Wayland bridge
+//! using [`kylver_shell_core::CpuPanelRuntime`] (`FontSmoothing::Off`, zero Vulkan / `wgpu` /
+//! `ash` / `smithay` / `winit`), deriving live theme tokens directly from [`kylver_kit::KylverLook`].
+
+pub mod controls;
+pub mod font_picker;
+pub mod host;
+pub mod instance;
+pub mod pages;
+pub mod state;
+pub mod view;
+pub mod watcher;
+pub mod wayland_app;
+
+/// Wayland `xdg_toplevel` `app_id` and desktop `StartupWMClass`.
+pub const APP_ID: &str = "org.kylver.Settings";
+/// Default logical window width in pixels.
+pub const SETTINGS_WIDTH: f32 = 960.0;
+/// Default logical window height in pixels.
+pub const SETTINGS_HEIGHT: f32 = 720.0;
+/// Minimum logical window width in pixels.
+pub const MIN_WIDTH: f32 = 760.0;
+/// Minimum logical window height in pixels.
+pub const MIN_HEIGHT: f32 = 520.0;
+
+pub use host::{
+    BASE_FONT_SIZE_STOPS, DecorationPackSummary, ExtensionHealth, ExtensionSettingsDescriptor,
+    InMemorySettingsHost, KeybindEntry, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry,
+    NotificationsRuntimeStatus, PinnedItemSummary, SettingsDiagnostics, ThemeCatalogEntry,
+    default_bar_layout, format_theme_display_name, resolve_keybind_entries,
+};
+pub use instance::{
+    FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
+    try_focus_existing_at,
+};
+pub use state::{NAV_ENTRIES, NavEntry, SettingsPage, SettingsState, ThemeFilter};
+pub use view::view;
+pub use watcher::{ConfigChange, ConfigWatcher, classify_path};
+pub use wayland_app::{MISSING_COMPOSITOR_ERROR, run_wayland_settings};
+
+/// Launches the standalone GPU-free Kylver Settings window, optionally targeting `initial_page`.
+///
+/// # Errors
+/// Returns an error if connecting to the Kylver Wayland compositor fails or the event loop exits
+/// with an error.
+pub fn run_settings(initial_page: Option<&str>) -> anyhow::Result<()> {
+    let page = initial_page
+        .and_then(SettingsPage::parse)
+        .unwrap_or(SettingsPage::Appearance);
+    run_wayland_settings(page)
+}

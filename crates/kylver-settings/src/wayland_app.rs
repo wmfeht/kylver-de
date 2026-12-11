@@ -1,0 +1,1249 @@
+//! GPU-free Wayland `xdg_toplevel` host backed by `kylver_rune_surface_v1`,
+//! [`kylver_shell_core::CpuPanelRuntime`], `calloop`, and `xkbcommon`.
+//!
+//! Renders 100% CPU-side (`FontSmoothing::Off` + double-buffered `memfd` ring) with zero Vulkan,
+//! `wgpu`, `ash`, `smithay`, or `winit` dependencies.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopSignal, channel};
+use calloop_wayland_source::WaylandSource;
+use kylver_kit::{apply_shell_fonts_to_runtime, register_shell_fonts_on_runtime, shell_fonts};
+use kylver_protocol::wayland::client::{
+    kylver_rune_surface_manager_v1::{self, KylverRuneSurfaceManagerV1},
+    kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
+};
+use kylver_services::kylver_config_dir;
+use kylver_shell_core::CpuPanelRuntime;
+use kylver_shell_core::wayland::{KeyRepeatInfo, translate_linux_button, translate_xkb_key};
+use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
+use wayland_client::protocol::{
+    wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
+    wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use xkbcommon::xkb;
+
+use crate::host::{KylverSettingsHost, LiveSettingsHost};
+use crate::instance::{FocusRequest, SingleInstanceServer};
+use crate::state::{SettingsPage, SettingsState};
+use crate::view::view;
+use crate::watcher::{ConfigChange, ConfigWatcher};
+use crate::{APP_ID, MIN_HEIGHT, MIN_WIDTH, SETTINGS_HEIGHT, SETTINGS_WIDTH};
+
+/// Maximum XKB keymap payload accepted from the compositor FD (16 MiB).
+const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum clipboard paste payload read from a `wl_data_offer` pipe (256 KiB).
+const MAX_CLIPBOARD_BYTES: u64 = 256 * 1024;
+/// Active frame/poll pacing interval (~60 Hz while animating or polling async inputs).
+const ACTIVE_TICK: Duration = Duration::from_millis(16);
+/// Idle poll interval when checking background font discovery / focus blur commits.
+const IDLE_POLL_TICK: Duration = Duration::from_millis(120);
+
+/// Error message surfaced when launching `kylver-settings` outside the `kylver` compositor.
+pub const MISSING_COMPOSITOR_ERROR: &str =
+    "kylver-settings requires the kylver compositor (kylver_rune_surface_v1)";
+
+#[derive(Debug)]
+enum WindowEvent {
+    Configure {
+        width: u32,
+        height: u32,
+        activated: bool,
+    },
+    ScaleChanged(f32),
+    CloseRequested,
+    FrameDone {
+        slot_idx: u32,
+        frame_seq: u32,
+    },
+    GpuReset,
+    PointerMove {
+        x: f32,
+        y: f32,
+    },
+    PointerLeave,
+    PointerButton {
+        x: f32,
+        y: f32,
+        button: PointerButton,
+        pressed: bool,
+    },
+    PointerScroll {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    KeyboardEnter,
+    KeyboardLeave,
+    KeyboardKey {
+        raw_keycode: u32,
+        event: KeyEvent,
+        pressed: bool,
+        repeats: bool,
+    },
+    KeyboardModifiers {
+        mods: Mods,
+        mod_state: KeyModifierState,
+    },
+    KeyboardRepeatInfo(KeyRepeatInfo),
+}
+
+struct XkbState {
+    context: xkb::Context,
+    keymap: Option<xkb::Keymap>,
+    state: Option<xkb::State>,
+    mods: Mods,
+    mod_state: KeyModifierState,
+}
+
+impl XkbState {
+    fn new() -> Self {
+        Self {
+            context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+            keymap: None,
+            state: None,
+            mods: Mods::default(),
+            mod_state: KeyModifierState::default(),
+        }
+    }
+
+    fn load_keymap_fd(&mut self, fd: OwnedFd, size: u32) {
+        let size_usize = size as usize;
+        if size_usize == 0 || size_usize > MAX_KEYMAP_BYTES {
+            tracing::warn!(size, "ignoring out-of-range XKB keymap payload");
+            return;
+        }
+        let file = File::from(fd);
+        let mut buf = vec![0_u8; size_usize];
+        if let Err(err) = file.read_exact_at(&mut buf, 0) {
+            tracing::warn!(error = %err, "failed to read XKB keymap fd");
+            return;
+        }
+        if let Some(nul) = buf.iter().position(|&b| b == 0) {
+            buf.truncate(nul);
+        }
+        let Ok(keymap_str) = String::from_utf8(buf) else {
+            tracing::warn!("compositor XKB keymap is not valid UTF-8");
+            return;
+        };
+        if let Some(keymap) = xkb::Keymap::new_from_string(
+            &self.context,
+            keymap_str,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        ) {
+            let state = xkb::State::new(&keymap);
+            self.keymap = Some(keymap);
+            self.state = Some(state);
+        }
+    }
+
+    fn update_modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        state.update_mask(depressed, latched, locked, 0, 0, group);
+        let eff = xkb::STATE_MODS_EFFECTIVE;
+        let shift = state.mod_name_is_active(xkb::MOD_NAME_SHIFT, eff);
+        let ctrl = state.mod_name_is_active(xkb::MOD_NAME_CTRL, eff);
+        let alt = state.mod_name_is_active(xkb::MOD_NAME_ALT, eff);
+        let logo = state.mod_name_is_active(xkb::MOD_NAME_LOGO, eff);
+        let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, eff);
+        let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, eff);
+        let alt_graph = state.mod_name_is_active(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, eff);
+        let scroll_lock = state.led_name_is_active(xkb::LED_NAME_SCROLL);
+
+        self.mods = Mods {
+            shift,
+            cmd: ctrl,
+            alt,
+            ctrl,
+            logo,
+        };
+        self.mod_state = KeyModifierState::default()
+            .with_caps_lock(caps_lock)
+            .with_num_lock(num_lock)
+            .with_scroll_lock(scroll_lock)
+            .with_alt_graph(alt_graph);
+    }
+
+    fn translate_key(&self, raw_keycode: u32) -> Option<(KeyEvent, bool)> {
+        let state = self.state.as_ref()?;
+        let xkb_code = xkb::Keycode::new(raw_keycode.saturating_add(8));
+        let keysym = state.key_get_one_sym(xkb_code);
+        let utf8 = state.key_get_utf8(xkb_code);
+        let repeats = self
+            .keymap
+            .as_ref()
+            .is_some_and(|km| km.key_repeats(xkb_code));
+        let event = translate_xkb_key(keysym.raw(), &utf8, self.mods)?;
+        Some((event, repeats))
+    }
+}
+
+struct WaylandAppState {
+    compositor: Option<wl_compositor::WlCompositor>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    rune_manager: Option<KylverRuneSurfaceManagerV1>,
+    decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    clipboard_offer: Option<wl_data_offer::WlDataOffer>,
+    clipboard_offer_utf8: bool,
+    pending_offer_utf8: bool,
+
+    xkb: XkbState,
+    pointer_pos: (f32, f32),
+    pending_axis_dx: f32,
+    pending_axis_dy: f32,
+    has_pending_axis: bool,
+
+    pending_width: u32,
+    pending_height: u32,
+    pending_activated: bool,
+    configured: bool,
+
+    events: VecDeque<WindowEvent>,
+}
+
+impl WaylandAppState {
+    fn new() -> Self {
+        Self {
+            compositor: None,
+            wm_base: None,
+            rune_manager: None,
+            decoration_manager: None,
+            fractional_scale_manager: None,
+            data_device_manager: None,
+            seat: None,
+            pointer: None,
+            keyboard: None,
+            data_device: None,
+            clipboard_offer: None,
+            clipboard_offer_utf8: false,
+            pending_offer_utf8: false,
+            xkb: XkbState::new(),
+            pointer_pos: (0.0, 0.0),
+            pending_axis_dx: 0.0,
+            pending_axis_dy: 0.0,
+            has_pending_axis: false,
+            pending_width: SETTINGS_WIDTH as u32,
+            pending_height: SETTINGS_HEIGHT as u32,
+            pending_activated: true,
+            configured: false,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<WindowEvent> {
+        self.events.drain(..).collect()
+    }
+
+    fn read_clipboard_utf8(&self, conn: &Connection) -> Option<String> {
+        if !self.clipboard_offer_utf8 {
+            return None;
+        }
+        let offer = self.clipboard_offer.as_ref()?;
+        let (read_fd, write_fd) = std::io::pipe().ok()?;
+        let owned_write: OwnedFd = write_fd.into();
+        offer.receive("text/plain;charset=utf-8".to_owned(), owned_write.as_fd());
+        drop(owned_write);
+        let _ = conn.flush();
+
+        let mut buf = Vec::new();
+        let _ = read_fd.take(MAX_CLIPBOARD_BYTES).read_to_end(&mut buf);
+        String::from_utf8(buf).ok()
+    }
+}
+
+use std::os::fd::AsFd;
+
+struct HeldKey {
+    raw_keycode: u32,
+    event: KeyEvent,
+    next_repeat: Instant,
+}
+
+struct LoopData {
+    conn: Connection,
+    wayland: WaylandAppState,
+    wl_surface: wl_surface::WlSurface,
+    xdg_surface: xdg_surface::XdgSurface,
+    rune_surface: KylverRuneSurfaceV1,
+    runtime: CpuPanelRuntime<SettingsState>,
+    logical_width: u32,
+    logical_height: u32,
+    scale: f32,
+    repeat_info: KeyRepeatInfo,
+    held_key: Option<HeldKey>,
+    last_frame_at: Instant,
+    loop_signal: LoopSignal,
+}
+
+impl LoopData {
+    fn process_wayland_events(&mut self) {
+        let events = self.wayland.drain_events();
+        for ev in events {
+            match ev {
+                WindowEvent::Configure {
+                    width,
+                    height,
+                    activated,
+                } => {
+                    if width > 0 && height > 0 {
+                        self.logical_width = width.max(MIN_WIDTH as u32);
+                        self.logical_height = height.max(MIN_HEIGHT as u32);
+                        self.runtime.set_viewport(
+                            (self.logical_width as f32, self.logical_height as f32),
+                            self.scale,
+                        );
+                    }
+                    let _ = self.runtime.update_state(|state, _| {
+                        let prev = state.window_active;
+                        state.set_window_active(activated);
+                        prev != activated
+                    });
+                }
+                WindowEvent::ScaleChanged(scale) => {
+                    if (self.scale - scale).abs() > 0.001 {
+                        self.scale = scale;
+                        self.runtime.set_viewport(
+                            (self.logical_width as f32, self.logical_height as f32),
+                            self.scale,
+                        );
+                    }
+                }
+                WindowEvent::CloseRequested => {
+                    self.loop_signal.stop();
+                }
+                WindowEvent::FrameDone {
+                    slot_idx,
+                    frame_seq,
+                } => {
+                    self.runtime.on_frame_done(slot_idx, frame_seq);
+                }
+                WindowEvent::GpuReset => {
+                    self.runtime.force_full_atlas_resync();
+                }
+                WindowEvent::PointerMove { x, y } => {
+                    self.runtime.pointer_move(x, y);
+                }
+                WindowEvent::PointerLeave => {
+                    self.runtime.pointer_leave();
+                }
+                WindowEvent::PointerButton {
+                    x,
+                    y,
+                    button,
+                    pressed,
+                } => {
+                    self.runtime.pointer_button(x, y, button, pressed);
+                }
+                WindowEvent::PointerScroll { x, y, dx, dy } => {
+                    self.runtime.pointer_scroll(x, y, dx, dy);
+                }
+                WindowEvent::KeyboardEnter => {
+                    self.runtime.set_keyboard_focus(true);
+                }
+                WindowEvent::KeyboardLeave => {
+                    self.held_key = None;
+                    self.runtime.set_keyboard_focus(false);
+                }
+                WindowEvent::KeyboardKey {
+                    raw_keycode,
+                    event,
+                    pressed,
+                    repeats,
+                } => {
+                    if pressed
+                        && matches!(event.key, rune::Key::Command('v'))
+                        && let Some(pasted) = self.wayland.read_clipboard_utf8(&self.conn)
+                        && !pasted.is_empty()
+                    {
+                        self.runtime.key_event(
+                            KeyEvent {
+                                key: rune::Key::Text(pasted),
+                                mods: Mods::default(),
+                            },
+                            true,
+                            false,
+                        );
+                        continue;
+                    }
+
+                    let _ = self.runtime.key_event(event.clone(), pressed, false);
+                    if pressed && repeats && self.repeat_info.rate_hz > 0 {
+                        let delay =
+                            Duration::from_millis(self.repeat_info.delay_ms.max(100) as u64);
+                        self.held_key = Some(HeldKey {
+                            raw_keycode,
+                            event,
+                            next_repeat: Instant::now() + delay,
+                        });
+                    } else if !pressed
+                        && self
+                            .held_key
+                            .as_ref()
+                            .is_some_and(|h| h.raw_keycode == raw_keycode)
+                    {
+                        self.held_key = None;
+                    }
+                }
+                WindowEvent::KeyboardModifiers { mods, mod_state } => {
+                    self.runtime.set_modifiers(mods, mod_state);
+                }
+                WindowEvent::KeyboardRepeatInfo(info) => {
+                    self.repeat_info = info;
+                }
+            }
+        }
+    }
+
+    fn tick_key_repeat(&mut self) {
+        let now = Instant::now();
+        let Some(held) = self.held_key.as_mut() else {
+            return;
+        };
+        if now < held.next_repeat || self.repeat_info.rate_hz <= 0 {
+            return;
+        }
+        let interval =
+            Duration::from_millis((1000 / self.repeat_info.rate_hz.max(1)).max(15) as u64);
+        let ev = held.event.clone();
+        held.next_repeat = now + interval;
+        let _ = self.runtime.key_event(ev, true, true);
+    }
+
+    fn poll_and_render(&mut self) {
+        let _ = self.runtime.update_state(SettingsState::poll);
+
+        let should_close = self.runtime.inspect_state(|s| s.should_close);
+        if should_close {
+            self.loop_signal.stop();
+            return;
+        }
+
+        if self.runtime.has_frame_in_flight() || !self.runtime.needs_frame() {
+            return;
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame_at).as_secs_f64();
+        self.last_frame_at = now;
+
+        let glass = self.runtime.inspect_state(|s| s.glass_spec());
+        match self.runtime.step_frame(dt, glass) {
+            Ok(Some(meta)) => {
+                if self.runtime.take_ring_reattach() {
+                    self.rune_surface
+                        .attach_ring(self.runtime.ring_fd(), self.runtime.ring_byte_size());
+                }
+                let w = self.logical_width.max(1);
+                let h = self.logical_height.max(1);
+                self.rune_surface.commit_frame(
+                    meta.slot_idx,
+                    meta.frame_seq,
+                    meta.instance_count,
+                    meta.atlas_dirty_y_start,
+                    meta.atlas_dirty_y_end,
+                    meta.atlas_width,
+                    meta.atlas_height,
+                    w,
+                    h,
+                    meta.glass.blur_px,
+                    u32::from(meta.glass.opacity_u8),
+                    u32::from(meta.wants_next_frame),
+                );
+                self.xdg_surface
+                    .set_window_geometry(0, 0, w as i32, h as i32);
+                self.wl_surface.commit();
+                let _ = self.conn.flush();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(error = %err, "failed to step kylver-settings frame");
+            }
+        }
+    }
+
+    fn handle_focus_request(&mut self, req: FocusRequest) {
+        let target_page = req.page.as_deref().and_then(SettingsPage::parse);
+        let _ = self.runtime.update_state(|state, tx| {
+            state.refresh_from_host();
+            if let Some(page) = target_page {
+                state.navigate_to(page);
+            }
+            if state.pending_font_sync {
+                state.pending_font_sync = false;
+                state.sync_font_families(tx);
+            }
+            let _ = state.host.focus_settings_window();
+            true
+        });
+        self.poll_and_render();
+    }
+
+    fn handle_config_change(&mut self, _change: ConfigChange) {
+        let _ = self.runtime.update_state(|state, tx| {
+            state.refresh_from_host();
+            if state.pending_font_sync {
+                state.pending_font_sync = false;
+                state.sync_font_families(tx);
+            }
+            true
+        });
+        self.poll_and_render();
+    }
+}
+
+fn on_settings_key(state: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    state.handle_key(ev, tx)
+}
+
+/// Runs the standalone GPU-free Wayland `kylver-settings` application on `calloop`.
+///
+/// # Errors
+/// Returns an actionable error if connecting to Wayland fails or if the running compositor does
+/// not advertise `kylver_rune_surface_manager_v1`.
+pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
+    let conn = Connection::connect_to_env()
+        .context("failed to connect to Wayland display (is WAYLAND_DISPLAY set?)")?;
+    let mut event_queue: EventQueue<WaylandAppState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let mut wayland = WaylandAppState::new();
+
+    let display = conn.display();
+    let _registry = display.get_registry(&qh, ());
+
+    // Roundtrip 1 discovers globals; roundtrip 2 populates seat capabilities & data device.
+    event_queue
+        .roundtrip(&mut wayland)
+        .context("Wayland registry roundtrip failed")?;
+    if wayland.seat.is_some()
+        && let (Some(ddm), Some(seat)) = (&wayland.data_device_manager, &wayland.seat)
+    {
+        wayland.data_device = Some(ddm.get_data_device(seat, &qh, ()));
+    }
+    event_queue
+        .roundtrip(&mut wayland)
+        .context("Wayland seat capabilities roundtrip failed")?;
+
+    let compositor = wayland
+        .compositor
+        .clone()
+        .context("Wayland compositor did not advertise wl_compositor")?;
+    let wm_base = wayland
+        .wm_base
+        .clone()
+        .context("Wayland compositor did not advertise xdg_wm_base")?;
+    let Some(rune_manager) = wayland.rune_manager.clone() else {
+        bail!("{MISSING_COMPOSITOR_ERROR}");
+    };
+
+    let wl_surface = compositor.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&wl_surface, &qh, ());
+    let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+    xdg_toplevel.set_app_id(APP_ID.to_owned());
+    xdg_toplevel.set_title("Kylver Settings".to_owned());
+    xdg_toplevel.set_min_size(MIN_WIDTH as i32, MIN_HEIGHT as i32);
+
+    let _toplevel_decoration = wayland.decoration_manager.as_ref().map(|mgr| {
+        let deco = mgr.get_toplevel_decoration(&xdg_toplevel, &qh, ());
+        deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        deco
+    });
+    let _fractional_scale = wayland
+        .fractional_scale_manager
+        .as_ref()
+        .map(|mgr| mgr.get_fractional_scale(&wl_surface, &qh, ()));
+
+    let rune_surface = rune_manager.attach_surface(&wl_surface, &qh, ());
+
+    // Initial empty commit triggers initial xdg_toplevel + xdg_surface configure.
+    wl_surface.commit();
+    event_queue
+        .roundtrip(&mut wayland)
+        .context("initial xdg_surface configure roundtrip failed")?;
+
+    let initial_w = wayland.pending_width.max(MIN_WIDTH as u32);
+    let initial_h = wayland.pending_height.max(MIN_HEIGHT as u32);
+
+    // Initialize fonts, live host, SettingsState, and GPU-free CpuPanelRuntime.
+    let fonts = shell_fonts();
+    let host: Arc<dyn KylverSettingsHost> = Arc::new(LiveSettingsHost::new(Some(fonts)));
+    let state = SettingsState::new(host, initial_page);
+    let initial_families = state.look.families.clone();
+
+    let mut runtime = CpuPanelRuntime::new(
+        APP_ID,
+        state,
+        view,
+        (initial_w as f32, initial_h as f32),
+        1.0,
+    )
+    .context("failed to initialize GPU-free CpuPanelRuntime")?;
+    runtime.runtime_mut().on_key = Some(on_settings_key);
+    let _ = register_shell_fonts_on_runtime(runtime.runtime_mut(), Some(&initial_families));
+    apply_shell_fonts_to_runtime(runtime.runtime_mut(), fonts, Some(&initial_families));
+
+    // Attach initial memfd ring right away.
+    rune_surface.attach_ring(runtime.ring_fd(), runtime.ring_byte_size());
+    let _ = runtime.take_ring_reattach();
+
+    // Start single-instance Unix socket server and live config watcher.
+    let (_instance_guard, instance_rx) = match SingleInstanceServer::bind_default() {
+        Ok((srv, rx)) => (Some(srv), Some(rx)),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not bind single-instance socket; continuing");
+            (None, None)
+        }
+    };
+    let (_watcher_guard, watcher_rx) = match kylver_config_dir().map(ConfigWatcher::spawn) {
+        Some(Ok((guard, rx))) => (Some(guard), Some(rx)),
+        Some(Err(err)) => {
+            tracing::warn!(error = %err, "could not start config file watcher; continuing");
+            (None, None)
+        }
+        None => (None, None),
+    };
+
+    let mut event_loop: EventLoop<'static, LoopData> =
+        EventLoop::try_new().context("failed to create calloop event loop")?;
+    let loop_handle = event_loop.handle();
+    let loop_signal = event_loop.get_signal();
+
+    // Wayland dispatch source.
+    let wayland_source = WaylandSource::new(conn.clone(), event_queue);
+    loop_handle
+        .insert_source(wayland_source, |_, queue, data: &mut LoopData| {
+            let count = queue.dispatch_pending(&mut data.wayland)?;
+            data.process_wayland_events();
+            data.poll_and_render();
+            Ok(count)
+        })
+        .map_err(|err| anyhow::anyhow!("failed to insert WaylandSource into calloop: {err}"))?;
+
+    // Single-instance focus/navigate channel.
+    if let Some(rx) = instance_rx {
+        loop_handle
+            .insert_source(rx, |ev, _, data: &mut LoopData| {
+                if let channel::Event::Msg(req) = ev {
+                    data.handle_focus_request(req);
+                }
+            })
+            .map_err(|err| anyhow::anyhow!("failed to insert instance channel: {err}"))?;
+    }
+
+    // Live config watcher channel.
+    if let Some(rx) = watcher_rx {
+        loop_handle
+            .insert_source(rx, |ev, _, data: &mut LoopData| {
+                if let channel::Event::Msg(change) = ev {
+                    data.handle_config_change(change);
+                }
+            })
+            .map_err(|err| anyhow::anyhow!("failed to insert config watcher channel: {err}"))?;
+    }
+
+    // Periodic tick for animations, key repeat, blur commits, and async font discovery.
+    loop_handle
+        .insert_source(
+            Timer::from_duration(ACTIVE_TICK),
+            |_, _, data: &mut LoopData| {
+                data.tick_key_repeat();
+                data.poll_and_render();
+                let active = data.runtime.needs_frame() || data.held_key.is_some();
+                TimeoutAction::ToDuration(if active { ACTIVE_TICK } else { IDLE_POLL_TICK })
+            },
+        )
+        .map_err(|err| anyhow::anyhow!("failed to insert frame timer: {err}"))?;
+
+    let mut data = LoopData {
+        conn,
+        wayland,
+        wl_surface,
+        xdg_surface,
+        rune_surface,
+        runtime,
+        logical_width: initial_w,
+        logical_height: initial_h,
+        scale: 1.0,
+        repeat_info: KeyRepeatInfo::default(),
+        held_key: None,
+        last_frame_at: Instant::now(),
+        loop_signal,
+    };
+
+    // Process any events captured during initial roundtrip and render the opening frame.
+    data.process_wayland_events();
+    data.poll_and_render();
+
+    event_loop
+        .run(None, &mut data, |d| {
+            d.process_wayland_events();
+            d.poll_and_render();
+        })
+        .context("kylver-settings calloop event loop failed")?;
+
+    // Cleanly tear down protocol proxies in reverse dependency order.
+    data.rune_surface.destroy();
+    xdg_toplevel.destroy();
+    data.xdg_surface.destroy();
+    data.wl_surface.destroy();
+    let _ = data.conn.flush();
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// wayland-client Dispatch implementations
+// ─────────────────────────────────────────────────────────────────────────────
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" if state.compositor.is_none() => {
+                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(6),
+                        qh,
+                        (),
+                    ));
+                }
+                "xdg_wm_base" if state.wm_base.is_none() => {
+                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                        name,
+                        version.min(6),
+                        qh,
+                        (),
+                    ));
+                }
+                "kylver_rune_surface_manager_v1" if state.rune_manager.is_none() => {
+                    state.rune_manager = Some(registry.bind::<KylverRuneSurfaceManagerV1, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(9), qh, ()));
+                }
+                "zxdg_decoration_manager_v1" if state.decoration_manager.is_none() => {
+                    state.decoration_manager = Some(
+                        registry.bind::<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "wp_fractional_scale_manager_v1" if state.fractional_scale_manager.is_none() => {
+                    state.fractional_scale_manager = Some(registry.bind::<
+                        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+                        _,
+                        _,
+                    >(name, version.min(1), qh, ()));
+                }
+                "wl_data_device_manager" if state.data_device_manager.is_none() => {
+                    state.data_device_manager = Some(
+                        registry.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_compositor::WlCompositor, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_compositor::WlCompositor,
+        _event: wl_compositor::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_surface::WlSurface,
+        _event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            state.configured = true;
+            state.events.push_back(WindowEvent::Configure {
+                width: state.pending_width,
+                height: state.pending_height,
+                activated: state.pending_activated,
+            });
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _toplevel: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                if width > 0 {
+                    state.pending_width = width as u32;
+                }
+                if height > 0 {
+                    state.pending_height = height as u32;
+                }
+                let activated_code = xdg_toplevel::State::Activated as u32;
+                let activated = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|&chunk| u32::from_ne_bytes(chunk) == activated_code);
+                state.pending_activated = activated || !state.configured;
+            }
+            xdg_toplevel::Event::Close => {
+                state.events.push_back(WindowEvent::CloseRequested);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<KylverRuneSurfaceManagerV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _mgr: &KylverRuneSurfaceManagerV1,
+        event: kylver_rune_surface_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let kylver_rune_surface_manager_v1::Event::GpuReset = event {
+            state.events.push_back(WindowEvent::GpuReset);
+        }
+    }
+}
+
+impl Dispatch<KylverRuneSurfaceV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _surface: &KylverRuneSurfaceV1,
+        event: kylver_rune_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let kylver_rune_surface_v1::Event::FrameDone {
+            slot_idx,
+            frame_seq,
+        } = event
+        {
+            state.events.push_back(WindowEvent::FrameDone {
+                slot_idx,
+                frame_seq,
+            });
+        }
+    }
+}
+
+impl Dispatch<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+        _event: zxdg_decoration_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        _event: zxdg_toplevel_decoration_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        _event: wp_fractional_scale_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && scale > 0
+        {
+            state
+                .events
+                .push_back(WindowEvent::ScaleChanged(scale as f32 / 120.0));
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Pointer) {
+                if state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            } else if let Some(ptr) = state.pointer.take() {
+                if ptr.version() >= 3 {
+                    ptr.release();
+                }
+                state.events.push_back(WindowEvent::PointerLeave);
+            }
+
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                if state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            } else if let Some(kbd) = state.keyboard.take() {
+                if kbd.version() >= 3 {
+                    kbd.release();
+                }
+                state.events.push_back(WindowEvent::KeyboardLeave);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        pointer: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let x = surface_x as f32;
+                let y = surface_y as f32;
+                state.pointer_pos = (x, y);
+                state.events.push_back(WindowEvent::PointerMove { x, y });
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.has_pending_axis = false;
+                state.pending_axis_dx = 0.0;
+                state.pending_axis_dy = 0.0;
+                state.events.push_back(WindowEvent::PointerLeave);
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(btn_state),
+                ..
+            } => {
+                let (x, y) = state.pointer_pos;
+                let pressed = btn_state == wl_pointer::ButtonState::Pressed;
+                state.events.push_back(WindowEvent::PointerButton {
+                    x,
+                    y,
+                    button: translate_linux_button(button),
+                    pressed,
+                });
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                match axis {
+                    wl_pointer::Axis::VerticalScroll => {
+                        state.pending_axis_dy -= value as f32;
+                        state.has_pending_axis = true;
+                    }
+                    wl_pointer::Axis::HorizontalScroll => {
+                        state.pending_axis_dx -= value as f32;
+                        state.has_pending_axis = true;
+                    }
+                    _ => {}
+                }
+                if pointer.version() < 5 && state.has_pending_axis {
+                    let dx = state.pending_axis_dx;
+                    let dy = state.pending_axis_dy;
+                    state.pending_axis_dx = 0.0;
+                    state.pending_axis_dy = 0.0;
+                    state.has_pending_axis = false;
+                    let (x, y) = state.pointer_pos;
+                    state
+                        .events
+                        .push_back(WindowEvent::PointerScroll { x, y, dx, dy });
+                }
+            }
+            wl_pointer::Event::Frame if state.has_pending_axis => {
+                let dx = state.pending_axis_dx;
+                let dy = state.pending_axis_dy;
+                state.pending_axis_dx = 0.0;
+                state.pending_axis_dy = 0.0;
+                state.has_pending_axis = false;
+                let (x, y) = state.pointer_pos;
+                state
+                    .events
+                    .push_back(WindowEvent::PointerScroll { x, y, dx, dy });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                state.xkb.load_keymap_fd(fd, size);
+            }
+            wl_keyboard::Event::Enter { .. } => {
+                state.events.push_back(WindowEvent::KeyboardEnter);
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.events.push_back(WindowEvent::KeyboardLeave);
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
+                let pressed = key_state == wl_keyboard::KeyState::Pressed;
+                if let Some((ev, repeats)) = state.xkb.translate_key(key) {
+                    state.events.push_back(WindowEvent::KeyboardKey {
+                        raw_keycode: key,
+                        event: ev,
+                        pressed,
+                        repeats,
+                    });
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                state
+                    .xkb
+                    .update_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                state.events.push_back(WindowEvent::KeyboardModifiers {
+                    mods: state.xkb.mods,
+                    mod_state: state.xkb.mod_state,
+                });
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state
+                    .events
+                    .push_back(WindowEvent::KeyboardRepeatInfo(KeyRepeatInfo {
+                        rate_hz: rate,
+                        delay_ms: delay,
+                    }));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_data_device_manager::WlDataDeviceManager,
+        _event: wl_data_device_manager::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { .. } => {
+                state.pending_offer_utf8 = false;
+            }
+            wl_data_device::Event::Selection { id } => {
+                if let Some(old) = state.clipboard_offer.take() {
+                    old.destroy();
+                }
+                state.clipboard_offer_utf8 = id.is_some() && state.pending_offer_utf8;
+                state.clipboard_offer = id;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(WaylandAppState, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && (mime_type == "text/plain;charset=utf-8" || mime_type == "UTF8_STRING")
+        {
+            state.pending_offer_utf8 = true;
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_data_source::WlDataSource,
+        _event: wl_data_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
