@@ -15,7 +15,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="2">
+  <interface name="kylver_shell_manager_v1" version="3">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -172,6 +172,17 @@
         `Action::Quit` / `kylverctl quit`), tearing down the compositor, shell,
         and systemd session targets cleanly.
       </description>
+    </request>
+
+    <request name="set_night_light" since="3">
+      <description summary="update compositor Night Light state and color temperature">
+        Requests the compositor to enable or disable Night Light, adjust the target
+        night color temperature in Kelvin, or switch its scheduling mode (`off`,
+        `manual`, `schedule`, `auto-solar`).
+      </description>
+      <arg name="enabled" type="uint" summary="non-zero to enable Night Light, zero to disable"/>
+      <arg name="temperature_k" type="uint" summary="target night color temperature in Kelvin (1700..=6500), or 0 to keep current"/>
+      <arg name="mode" type="string" summary="scheduling mode name (off, manual, schedule, auto-solar), or empty to keep current"/>
     </request>
 
     <event name="state_snapshot">

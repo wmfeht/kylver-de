@@ -953,6 +953,7 @@ impl RealHostBridge {
                         x,
                         y,
                         mirror_of,
+                        enabled: None,
                     },
                 };
                 let sock = resolve_compositor_control_socket(&snap);

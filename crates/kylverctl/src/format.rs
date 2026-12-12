@@ -829,6 +829,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             MonitorCommand::Get { .. } => "No monitor found.".to_owned(),
             MonitorCommand::Set { name, .. } => format!("Updated monitor {name}"),
         },
+        ControlRequest::NightLight { .. } => "Night Light updated".to_owned(),
         ControlRequest::ShellList => "No shell panels registered.".to_owned(),
         ControlRequest::ShellShow { id } => format!("Shown panel {id}"),
         ControlRequest::ShellHide { id } => format!("Hidden panel {id}"),

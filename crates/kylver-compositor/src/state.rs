@@ -814,6 +814,7 @@ impl KylverState {
                 height: initial_h,
                 refresh_mhz: 60_000,
             }],
+            ..OutputSummary::default()
         };
 
         let now = Instant::now();
@@ -1321,6 +1322,7 @@ impl KylverState {
             panels: self.shell.panel_summaries(),
             capture: self.capture.status_snapshot(),
             overview,
+            night_light: None,
             compositor_fps: perf_snap.fps,
             compositor_cpu_tenths: perf_snap.cpu_tenths,
             shell_ownership_mode: Some(self.shell_ownership_mode.as_str().to_owned()),
@@ -2675,6 +2677,7 @@ impl KylverState {
                     fps: 60,
                 });
             }
+            Effect::OutputFocusChanged { .. } | Effect::WorkspacesMigrated { .. } => {}
         }
     }
 

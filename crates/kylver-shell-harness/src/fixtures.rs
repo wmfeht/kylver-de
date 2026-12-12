@@ -146,6 +146,7 @@ pub fn build_compositor_snapshot(
                 refresh_mhz: 60_000,
             },
         ],
+        ..OutputSummary::default()
     };
 
     let secondary_output = OutputSummary {
@@ -177,6 +178,7 @@ pub fn build_compositor_snapshot(
                 refresh_mhz: 60_000,
             },
         ],
+        ..OutputSummary::default()
     };
 
     let layouts = vec![

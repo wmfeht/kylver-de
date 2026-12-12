@@ -12,3 +12,4 @@ workspace = true
 
 [dependencies]
 kylver-tokens.workspace = true
+serde.workspace = true
