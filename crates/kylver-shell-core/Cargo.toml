@@ -29,6 +29,7 @@ tokio.workspace = true
 tracing.workspace = true
 wayland-client.workspace = true
 xkbcommon.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -19,12 +19,15 @@ use calloop::channel::{self, Channel, Event as ChannelEvent, Sender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
-use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource};
+use kylver_luau::{
+    ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource, ModalCtx, ModalSpec,
+};
 use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
 use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_services::launcher::actions::{
     detect_terminal_command, open_recent_file_with_env, reap_exited_children,
 };
+use kylver_services::polkit::PolkitPromptKind;
 use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions};
 use rune::KeyEvent;
 use thiserror::Error;
@@ -33,7 +36,8 @@ use wayland_client::backend::ObjectId;
 
 use crate::cutout::DisplayCutouts;
 use crate::luau_host::{
-    ActiveModalState, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, sync_extensions_config,
+    ActiveModal, ActiveModalState, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
+    sync_extensions_config,
 };
 use crate::overlay_host::{
     BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager, TooltipRequest,
@@ -52,6 +56,12 @@ use crate::wayland::{
 
 /// Canonical `panel_id` used for the built-in launcher panel (`StartMenu`).
 pub const DEFAULT_LAUNCHER_PANEL_ID: &str = "launcher";
+
+/// Canonical extension ID for Kylver's native PolicyKit1 and LUKS drive-unlock modal.
+pub const POLKIT_MODAL_EXTENSION_ID: &str = "kylver.polkit";
+
+/// Canonical extension ID for Kylver's XDG Desktop Portal ScreenCast source picker modal.
+pub const PORTAL_PICKER_MODAL_EXTENSION_ID: &str = "kylver.portal-picker";
 
 /// Canonical executable name for the standalone Kylver Desktop Settings application.
 const SETTINGS_BIN_NAME: &str = "kylver-settings";
@@ -380,6 +390,107 @@ impl ShellHost {
         self.extensions = Some(extensions);
     }
 
+    /// Subscribes to [`ServiceSlice::Polkit`] on [`ServiceHub`] so incoming PolicyKit1 and LUKS
+    /// encrypted drive-unlock prompts automatically open the `kylver.polkit` modal and close it
+    /// with reason `"polkit-cleared"` once the prompt queue empties.
+    ///
+    /// Uses `try_lock()` + `hub.spawn_blocking(...)` around [`ExtensionManager`] so re-entrant
+    /// cancellation or prompt transitions triggered from inside a Luau turn never self-deadlock.
+    pub fn attach_polkit_auto_modal(&self) {
+        let hub = self.hub.clone();
+        let active_modal = self.active_modal.clone();
+        let extensions = self.extensions.clone();
+        let dispatcher = self.dispatcher();
+
+        self.hub
+            .subscribe_slices(&[ServiceSlice::Polkit], move |snap| {
+                if let Some(active) = &snap.polkit.active {
+                    let args = match &active.kind {
+                        PolkitPromptKind::DriveUnlock { device, label } => serde_json::json!({
+                            "mode": "drive_unlock",
+                            "cookie": active.cookie,
+                            "action_id": active.action_id,
+                            "message": active.message,
+                            "device": device,
+                            "label": label,
+                        }),
+                        PolkitPromptKind::Polkit => serde_json::json!({
+                            "mode": "polkit",
+                            "cookie": active.cookie,
+                            "action_id": active.action_id,
+                            "message": active.message,
+                        }),
+                    };
+                    open_auto_modal_deadlock_free(
+                        POLKIT_MODAL_EXTENSION_ID,
+                        args,
+                        &hub,
+                        &active_modal,
+                        extensions.as_ref(),
+                        &dispatcher,
+                        |h| h.polkit().snapshot().active.is_some(),
+                    );
+                } else {
+                    close_auto_modal_deadlock_free(
+                        POLKIT_MODAL_EXTENSION_ID,
+                        "polkit-cleared",
+                        &hub,
+                        &active_modal,
+                        extensions.as_ref(),
+                        &dispatcher,
+                        |h| h.polkit().snapshot().active.is_none(),
+                    );
+                }
+            });
+    }
+
+    /// Subscribes to [`ServiceSlice::PortalPicker`] on [`ServiceHub`] so incoming XDG Desktop
+    /// Portal `PickSources` requests automatically open the `kylver.portal-picker` modal and
+    /// close it with reason `"portal-cancelled"` when `CancelPick` or completion clears the queue.
+    ///
+    /// Uses `try_lock()` + `hub.spawn_blocking(...)` around [`ExtensionManager`] so re-entrant
+    /// confirmation or cancellation triggered from inside a Luau turn never self-deadlock.
+    pub fn attach_portal_picker_auto_modal(&self) {
+        let hub = self.hub.clone();
+        let active_modal = self.active_modal.clone();
+        let extensions = self.extensions.clone();
+        let dispatcher = self.dispatcher();
+
+        self.hub
+            .subscribe_slices(&[ServiceSlice::PortalPicker], move |snap| {
+                if let Some(active) = &snap.portal_picker.active {
+                    let args = serde_json::json!({
+                        "request_id": active.request_id,
+                        "app_id": active.app_id,
+                        "allow_monitors": active.allow_monitors,
+                        "allow_windows": active.allow_windows,
+                        "multiple": active.multiple,
+                        "allow_persist": active.allow_persist,
+                        "cursor_mode": active.cursor_mode,
+                    });
+                    open_auto_modal_deadlock_free(
+                        PORTAL_PICKER_MODAL_EXTENSION_ID,
+                        args,
+                        &hub,
+                        &active_modal,
+                        extensions.as_ref(),
+                        &dispatcher,
+                        |h| h.portal_picker().snapshot().active.is_some(),
+                    );
+                } else {
+                    close_auto_modal_deadlock_free(
+                        PORTAL_PICKER_MODAL_EXTENSION_ID,
+                        "portal-cancelled",
+                        &hub,
+                        &active_modal,
+                        extensions.as_ref(),
+                        &dispatcher,
+                        |h| h.portal_picker().snapshot().active.is_none(),
+                    );
+                }
+            });
+    }
+
     /// Connects to the compositor via `WAYLAND_SOCKET` or `WAYLAND_DISPLAY` and runs the shell
     /// `calloop` event loop until [`ShellAction::Quit`], [`ShellAction::QuitSession`], a POSIX
     /// shutdown signal (`SIGTERM`, `SIGINT`, `SIGHUP`), or compositor disconnect.
@@ -531,6 +642,219 @@ impl ShellHost {
         register_signal_source(&loop_handle, signal_watcher)?;
 
         run_event_loop(&mut event_loop, &mut runtime, || connection.flush())
+    }
+}
+
+fn build_auto_modal_ctx(hub: &ServiceHub, args: serde_json::Value) -> ModalCtx {
+    let snap = hub.snapshot();
+    ModalCtx {
+        monitor_name: snap
+            .compositor
+            .focused_output()
+            .map(|o| o.name.clone())
+            .unwrap_or_default(),
+        monitor_width: DEFAULT_OUTPUT_WIDTH as u32,
+        monitor_height: DEFAULT_OUTPUT_HEIGHT as u32,
+        scale: 1.0,
+        font_scale: 1.0,
+        corner_radius: snap.theme.tokens.base_radius,
+        reduce_motion: false,
+        is_light: snap.theme.tokens.is_light,
+        args,
+        open_generation: 1,
+    }
+}
+
+fn open_auto_modal_with_mgr(
+    modal_id: &str,
+    args: serde_json::Value,
+    hub: &ServiceHub,
+    active_modal: &ActiveModalState,
+    mgr: &mut ExtensionManager,
+) {
+    let spec = mgr.modal_spec(modal_id).unwrap_or_default();
+    let previous = active_modal.set(ActiveModal {
+        ext_id: modal_id.to_owned(),
+        args: args.clone(),
+        monitor: None,
+        spec,
+    });
+    let modal_ctx = build_auto_modal_ctx(hub, args.clone());
+    if let Some(prev) = previous
+        && prev.ext_id != modal_id
+        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mgr.on_modal_close(&prev.ext_id, "replaced");
+        }))
+        .is_err()
+    {
+        tracing::error!(
+            extension = %prev.ext_id,
+            "isolated panic inside Luau extension on_modal_close(replaced)"
+        );
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = mgr.on_modal_open(modal_id, args, &modal_ctx);
+    }))
+    .is_err()
+    {
+        tracing::error!(
+            extension = %modal_id,
+            "isolated panic inside Luau extension on_modal_open"
+        );
+    }
+}
+
+fn open_auto_modal_deadlock_free(
+    modal_id: &'static str,
+    args: serde_json::Value,
+    hub: &ServiceHub,
+    active_modal: &ActiveModalState,
+    extensions: Option<&Arc<Mutex<ExtensionManager>>>,
+    dispatcher: &ShellDispatcher,
+    is_still_active: impl Fn(&ServiceHub) -> bool + Send + 'static,
+) {
+    if active_modal.is_active(modal_id) {
+        return;
+    }
+
+    if let Some(ext_arc) = extensions {
+        match ext_arc.try_lock() {
+            Ok(mut mgr) => {
+                open_auto_modal_with_mgr(modal_id, args, hub, active_modal, &mut mgr);
+                drop(mgr);
+                dispatcher.dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                dispatcher.dispatch(ShellAction::RequestRedraw);
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let mut mgr = poisoned.into_inner();
+                open_auto_modal_with_mgr(modal_id, args, hub, active_modal, &mut mgr);
+                drop(mgr);
+                dispatcher.dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                dispatcher.dispatch(ShellAction::RequestRedraw);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Re-entrant trigger while a Luau turn already holds `ExtensionManager`'s mutex:
+                // offload to the blocking pool so the outer turn releases the lock first.
+                let hub_bg = hub.clone();
+                let active_modal_bg = active_modal.clone();
+                let ext_bg = Arc::clone(ext_arc);
+                let dispatcher_bg = dispatcher.clone();
+                drop(hub.spawn_blocking(move || {
+                    if !is_still_active(&hub_bg) || active_modal_bg.is_active(modal_id) {
+                        return;
+                    }
+                    let mut mgr = ext_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !is_still_active(&hub_bg) || active_modal_bg.is_active(modal_id) {
+                        return;
+                    }
+                    open_auto_modal_with_mgr(modal_id, args, &hub_bg, &active_modal_bg, &mut mgr);
+                    drop(mgr);
+                    dispatcher_bg
+                        .dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                    dispatcher_bg.dispatch(ShellAction::RequestRedraw);
+                }));
+            }
+        }
+    } else {
+        let _ = active_modal.set(ActiveModal {
+            ext_id: modal_id.to_owned(),
+            args,
+            monitor: None,
+            spec: ModalSpec::default(),
+        });
+        dispatcher.dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+        dispatcher.dispatch(ShellAction::RequestRedraw);
+    }
+}
+
+fn close_auto_modal_with_mgr(
+    modal_id: &str,
+    reason: &str,
+    active_modal: &ActiveModalState,
+    mgr: &mut ExtensionManager,
+) -> bool {
+    if !active_modal.clear_if_ext(modal_id) {
+        return false;
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mgr.on_modal_close(modal_id, reason);
+    }))
+    .is_err()
+    {
+        tracing::error!(
+            extension = %modal_id,
+            reason = reason,
+            "isolated panic inside Luau extension on_modal_close"
+        );
+    }
+    true
+}
+
+fn close_auto_modal_deadlock_free(
+    modal_id: &'static str,
+    reason: &'static str,
+    hub: &ServiceHub,
+    active_modal: &ActiveModalState,
+    extensions: Option<&Arc<Mutex<ExtensionManager>>>,
+    dispatcher: &ShellDispatcher,
+    is_still_cleared: impl Fn(&ServiceHub) -> bool + Send + 'static,
+) {
+    if !active_modal.is_active(modal_id) {
+        return;
+    }
+
+    if let Some(ext_arc) = extensions {
+        match ext_arc.try_lock() {
+            Ok(mut mgr) => {
+                let closed = close_auto_modal_with_mgr(modal_id, reason, active_modal, &mut mgr);
+                drop(mgr);
+                if closed {
+                    dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                    dispatcher.dispatch(ShellAction::RequestRedraw);
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let mut mgr = poisoned.into_inner();
+                let closed = close_auto_modal_with_mgr(modal_id, reason, active_modal, &mut mgr);
+                drop(mgr);
+                if closed {
+                    dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                    dispatcher.dispatch(ShellAction::RequestRedraw);
+                }
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Re-entrant cancellation from inside a Luau turn: defer `on_modal_close` to the
+                // blocking pool so the current thread never self-deadlocks on `ExtensionManager`.
+                let hub_bg = hub.clone();
+                let active_modal_bg = active_modal.clone();
+                let ext_bg = Arc::clone(ext_arc);
+                let dispatcher_bg = dispatcher.clone();
+                drop(hub.spawn_blocking(move || {
+                    if !is_still_cleared(&hub_bg) {
+                        return;
+                    }
+                    let mut mgr = ext_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !is_still_cleared(&hub_bg) {
+                        return;
+                    }
+                    let closed =
+                        close_auto_modal_with_mgr(modal_id, reason, &active_modal_bg, &mut mgr);
+                    drop(mgr);
+                    if closed {
+                        dispatcher_bg
+                            .dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                        dispatcher_bg.dispatch(ShellAction::RequestRedraw);
+                    }
+                }));
+            }
+        }
+    } else if active_modal.clear_if_ext(modal_id) {
+        dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+        dispatcher.dispatch(ShellAction::RequestRedraw);
     }
 }
 
@@ -1933,6 +2257,10 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.handle_bar_command(action);
                 Ok(serde_json::json!({ "bar_hidden": self.bar_hidden }))
             }
+            "polkit" | POLKIT_MODAL_EXTENSION_ID => self.handle_polkit_command(action, &args),
+            "portal-picker" | PORTAL_PICKER_MODAL_EXTENSION_ID => {
+                self.handle_portal_picker_command(action, &args)
+            }
             t if t == self.launcher_panel_id => {
                 self.handle_launcher_command(action, args.first().map(String::as_str));
                 let visible = self
@@ -1968,6 +2296,225 @@ impl<T: HostTransport> HostRuntime<T> {
                 let payload = serde_json::json!({ "error": err_msg }).to_string();
                 self.wayland.shell_reply(seq, false, &payload);
             }
+        }
+    }
+
+    fn handle_polkit_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> Result<serde_json::Value, String> {
+        match action {
+            "unlockDrive" | "unlock_drive" | "unlock-drive" => {
+                let device = args
+                    .first()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "polkit unlockDrive requires <device> [label]".to_owned())?;
+                let label = args
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(device);
+                let cookie = self
+                    .hub
+                    .polkit()
+                    .unlock_drive(device, label)
+                    .map_err(|err| err.to_string())?;
+                if !self.active_modal.is_active(POLKIT_MODAL_EXTENSION_ID) {
+                    let modal_args = serde_json::json!({
+                        "mode": "drive_unlock",
+                        "cookie": cookie,
+                        "device": device,
+                        "label": label,
+                        "message": format!("Unlock {label}"),
+                    });
+                    open_auto_modal_deadlock_free(
+                        POLKIT_MODAL_EXTENSION_ID,
+                        modal_args,
+                        &self.hub,
+                        &self.active_modal,
+                        self.extensions.as_ref(),
+                        &self.dispatcher,
+                        |h| h.polkit().snapshot().active.is_some(),
+                    );
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "cookie": cookie,
+                    "device": device,
+                    "label": label,
+                }))
+            }
+            "status" | "state" | "snapshot" => {
+                serde_json::to_value(self.hub.polkit().snapshot()).map_err(|err| err.to_string())
+            }
+            "cancel" => {
+                let cookie = args
+                    .first()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie));
+                let cancelled = cookie
+                    .as_deref()
+                    .is_some_and(|c| self.hub.polkit().cancel(c));
+                Ok(serde_json::json!({
+                    "cancelled": cancelled,
+                    "cookie": cookie,
+                }))
+            }
+            "open" | "show" => {
+                let modal_args = self
+                    .hub
+                    .polkit()
+                    .snapshot()
+                    .active
+                    .map(|active| match active.kind {
+                        PolkitPromptKind::DriveUnlock { device, label } => serde_json::json!({
+                            "mode": "drive_unlock",
+                            "cookie": active.cookie,
+                            "action_id": active.action_id,
+                            "message": active.message,
+                            "device": device,
+                            "label": label,
+                        }),
+                        PolkitPromptKind::Polkit => serde_json::json!({
+                            "mode": "polkit",
+                            "cookie": active.cookie,
+                            "action_id": active.action_id,
+                            "message": active.message,
+                        }),
+                    })
+                    .unwrap_or_else(|| serde_json::json!({}));
+                open_auto_modal_deadlock_free(
+                    POLKIT_MODAL_EXTENSION_ID,
+                    modal_args,
+                    &self.hub,
+                    &self.active_modal,
+                    self.extensions.as_ref(),
+                    &self.dispatcher,
+                    |_| true,
+                );
+                Ok(serde_json::json!({
+                    "modal_id": POLKIT_MODAL_EXTENSION_ID,
+                    "visible": true,
+                }))
+            }
+            "close" | "hide" => {
+                close_auto_modal_deadlock_free(
+                    POLKIT_MODAL_EXTENSION_ID,
+                    "command",
+                    &self.hub,
+                    &self.active_modal,
+                    self.extensions.as_ref(),
+                    &self.dispatcher,
+                    |_| true,
+                );
+                Ok(serde_json::json!({
+                    "modal_id": POLKIT_MODAL_EXTENSION_ID,
+                    "visible": false,
+                }))
+            }
+            other => {
+                if let Some(ext_arc) = &self.extensions {
+                    let json_args: Vec<serde_json::Value> = args
+                        .iter()
+                        .map(|a| serde_json::Value::String(a.clone()))
+                        .collect();
+                    let mut mgr = ext_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if mgr.extension_manifest(POLKIT_MODAL_EXTENSION_ID).is_some() {
+                        return mgr
+                            .on_ipc(POLKIT_MODAL_EXTENSION_ID, other, json_args)
+                            .map_err(|err| err.to_string());
+                    }
+                }
+                Err(format!("unknown polkit command `{other}`"))
+            }
+        }
+    }
+
+    fn handle_portal_picker_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> Result<serde_json::Value, String> {
+        match action {
+            "status" | "state" | "snapshot" => {
+                serde_json::to_value(self.hub.portal_picker().snapshot())
+                    .map_err(|err| err.to_string())
+            }
+            "cancel" => {
+                let request_id = args
+                    .first()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.hub
+                            .portal_picker()
+                            .snapshot()
+                            .active
+                            .map(|r| r.request_id)
+                    });
+                let cancelled = request_id
+                    .as_deref()
+                    .is_some_and(|id| self.hub.portal_picker().cancel(id));
+                Ok(serde_json::json!({
+                    "cancelled": cancelled,
+                    "request_id": request_id,
+                }))
+            }
+            "open" | "show" => {
+                let modal_args = self
+                    .hub
+                    .portal_picker()
+                    .snapshot()
+                    .active
+                    .map(|active| {
+                        serde_json::json!({
+                            "request_id": active.request_id,
+                            "app_id": active.app_id,
+                            "allow_monitors": active.allow_monitors,
+                            "allow_windows": active.allow_windows,
+                            "multiple": active.multiple,
+                            "allow_persist": active.allow_persist,
+                            "cursor_mode": active.cursor_mode,
+                        })
+                    })
+                    .unwrap_or_else(|| serde_json::json!({}));
+                open_auto_modal_deadlock_free(
+                    PORTAL_PICKER_MODAL_EXTENSION_ID,
+                    modal_args,
+                    &self.hub,
+                    &self.active_modal,
+                    self.extensions.as_ref(),
+                    &self.dispatcher,
+                    |_| true,
+                );
+                Ok(serde_json::json!({
+                    "modal_id": PORTAL_PICKER_MODAL_EXTENSION_ID,
+                    "visible": true,
+                }))
+            }
+            "close" | "hide" => {
+                close_auto_modal_deadlock_free(
+                    PORTAL_PICKER_MODAL_EXTENSION_ID,
+                    "command",
+                    &self.hub,
+                    &self.active_modal,
+                    self.extensions.as_ref(),
+                    &self.dispatcher,
+                    |_| true,
+                );
+                Ok(serde_json::json!({
+                    "modal_id": PORTAL_PICKER_MODAL_EXTENSION_ID,
+                    "visible": false,
+                }))
+            }
+            other => Err(format!("unknown portal-picker command `{other}`")),
         }
     }
 
@@ -3958,5 +4505,287 @@ kinds = ["service"]
             "run_event_loop must continue after WouldBlock instead of breaking on first flush"
         );
         assert_eq!(records.lock().expect("records lock").quit_session_calls, 1);
+    }
+
+    #[test]
+    fn polkit_auto_modal_opens_and_reentrant_cancel_clears_without_deadlock() {
+        use kylver_luau::NoopHostBridge;
+        use kylver_services::polkit::PolkitIdentity;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("kylver.polkit");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "kylver.polkit"
+name = "Auth Prompt"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["ui", "ipc"]
+
+[modal]
+placement = "center"
+width = 420.0
+dismiss_on_escape = false
+dismiss_on_outside_click = false
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    return { opened = 0, closed = 0, last_reason = "" }
+end
+function M.on_open(state, _args, _ctx)
+    state.opened = state.opened + 1
+    return { cancel = false }
+end
+function M.on_close(state, reason)
+    state.closed = state.closed + 1
+    state.last_reason = tostring(reason)
+end
+function M.on_ipc(state, action, _args)
+    if action == "stats" then
+        return { opened = state.opened, closed = state.closed, last_reason = state.last_reason }
+    end
+    return "unknown"
+end
+return M
+"#,
+        )
+        .expect("write script");
+
+        let hub = ServiceHub::offline();
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        )));
+        {
+            let mut mgr = ext_mgr.lock().expect("lock ext_mgr");
+            assert!(mgr.discover_and_load().is_empty());
+        }
+
+        let mut host = ShellHost::new(hub.clone()).with_extensions(Arc::clone(&ext_mgr));
+        host.attach_polkit_auto_modal();
+        let active_modal = host.active_modal();
+        let action_rx = host.action_rx.take().expect("action_rx");
+
+        // 1. Enqueuing a Polkit prompt auto-opens kylver.polkit and dispatches ShowPanel("luau-modal").
+        let _reply_rx = hub.polkit().enqueue_test_prompt(
+            "cookie-auto-1",
+            "org.freedesktop.policykit.exec",
+            "Authenticate to install packages",
+            "dialog-password",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+
+        let modal = active_modal.get().expect("kylver.polkit must auto-open");
+        assert_eq!(modal.ext_id, POLKIT_MODAL_EXTENSION_ID);
+        assert_eq!(modal.args["cookie"], serde_json::json!("cookie-auto-1"));
+        assert_eq!(modal.args["mode"], serde_json::json!("polkit"));
+        assert!(!modal.spec.dismiss_on_escape);
+
+        let mut actions = Vec::new();
+        while let Ok(act) = action_rx.try_recv() {
+            actions.push(act);
+        }
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ShellAction::ShowPanel(id) if id == LUAU_MODAL_SURFACE_ID)),
+            "expected ShowPanel(luau-modal), got {actions:?}"
+        );
+
+        // 2. Simulate a re-entrant cancel while ExtensionManager's mutex is ALREADY held on this thread.
+        // Must offload to spawn_blocking and complete cleanly without deadlocking once the lock drops!
+        {
+            let _held_guard = ext_mgr.lock().expect("hold ext_mgr lock");
+            assert!(hub.polkit().cancel("cookie-auto-1"));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while active_modal.is_open() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !active_modal.is_open(),
+            "active_modal must clear cleanly after re-entrant cancel"
+        );
+
+        let mut close_actions = Vec::new();
+        while let Ok(act) = action_rx.try_recv() {
+            close_actions.push(act);
+        }
+        assert!(
+            close_actions
+                .iter()
+                .any(|a| matches!(a, ShellAction::HidePanel(id) if id == LUAU_MODAL_SURFACE_ID)),
+            "expected HidePanel(luau-modal), got {close_actions:?}"
+        );
+
+        let stats = ext_mgr
+            .lock()
+            .expect("lock ext_mgr")
+            .on_ipc(POLKIT_MODAL_EXTENSION_ID, "stats", Vec::new())
+            .expect("ipc stats");
+        assert_eq!(stats["opened"], serde_json::json!(1));
+        assert_eq!(stats["closed"], serde_json::json!(1));
+        assert_eq!(stats["last_reason"], serde_json::json!("polkit-cleared"));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn portal_picker_auto_modal_opens_and_closes_on_cancel() {
+        use kylver_services::portal_picker::{
+            PortalCandidate, PortalPickerRequest, PortalSourceKind,
+        };
+
+        let hub = ServiceHub::offline();
+        let mut host = ShellHost::new(hub.clone());
+        host.attach_portal_picker_auto_modal();
+        let active_modal = host.active_modal();
+        let action_rx = host.action_rx.take().expect("action_rx");
+
+        let req = PortalPickerRequest {
+            request_id: "req-auto-1".to_owned(),
+            app_id: "org.mozilla.firefox".to_owned(),
+            allow_monitors: true,
+            allow_windows: true,
+            multiple: false,
+            allow_persist: true,
+            cursor_mode: 2,
+            candidates: vec![PortalCandidate {
+                id: "mon:DP-1".to_owned(),
+                kind: PortalSourceKind::Monitor,
+                title: "DP-1".to_owned(),
+                subtitle: "2560×1440".to_owned(),
+                app_id: None,
+                width: 2560,
+                height: 1440,
+                thumbnail_path: None,
+            }],
+        };
+        let _reply_rx = hub.portal_picker().enqueue_test_request(req);
+
+        let modal = active_modal
+            .get()
+            .expect("kylver.portal-picker must auto-open");
+        assert_eq!(modal.ext_id, PORTAL_PICKER_MODAL_EXTENSION_ID);
+        assert_eq!(modal.args["request_id"], serde_json::json!("req-auto-1"));
+        assert_eq!(
+            modal.args["app_id"],
+            serde_json::json!("org.mozilla.firefox")
+        );
+
+        let mut open_actions = Vec::new();
+        while let Ok(act) = action_rx.try_recv() {
+            open_actions.push(act);
+        }
+        assert!(
+            open_actions
+                .iter()
+                .any(|a| matches!(a, ShellAction::ShowPanel(id) if id == LUAU_MODAL_SURFACE_ID)),
+            "expected ShowPanel(luau-modal), got {open_actions:?}"
+        );
+
+        assert!(hub.portal_picker().cancel("req-auto-1"));
+        assert!(!active_modal.is_open());
+
+        let mut close_actions = Vec::new();
+        while let Ok(act) = action_rx.try_recv() {
+            close_actions.push(act);
+        }
+        assert!(
+            close_actions
+                .iter()
+                .any(|a| matches!(a, ShellAction::HidePanel(id) if id == LUAU_MODAL_SURFACE_ID)),
+            "expected HidePanel(luau-modal), got {close_actions:?}"
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn handle_shell_command_routes_polkit_unlock_drive_and_portal_picker() {
+        use kylver_services::portal_picker::PortalPickerRequest;
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+
+        // 1. polkit unlockDrive <device> [label]
+        runtime.handle_shell_command(
+            1,
+            "polkit",
+            "unlockDrive",
+            r#"["/dev/nvme0n1p3", "Backup"]"#,
+        );
+        {
+            let rec = records.lock().expect("records");
+            let (seq, ok, payload) = rec.shell_replies.last().expect("unlockDrive reply");
+            assert_eq!(*seq, 1);
+            assert!(*ok, "unlockDrive should succeed: {payload}");
+            let parsed: serde_json::Value = serde_json::from_str(payload).expect("json");
+            assert_eq!(
+                parsed["cookie"],
+                serde_json::json!("drive-unlock:/dev/nvme0n1p3")
+            );
+            assert_eq!(parsed["label"], serde_json::json!("Backup"));
+        }
+        assert!(runtime.active_modal.is_active(POLKIT_MODAL_EXTENSION_ID));
+        assert!(runtime.hub.polkit().snapshot().active.is_some());
+
+        // 2. polkit cancel clears active drive unlock
+        runtime.handle_shell_command(2, "polkit", "cancel", "[]");
+        {
+            let rec = records.lock().expect("records");
+            let (seq, ok, payload) = rec.shell_replies.last().expect("polkit cancel reply");
+            assert_eq!(*seq, 2);
+            assert!(*ok);
+            let parsed: serde_json::Value = serde_json::from_str(payload).expect("json");
+            assert_eq!(parsed["cancelled"], serde_json::json!(true));
+        }
+        assert!(runtime.hub.polkit().snapshot().active.is_none());
+
+        // 3. portal-picker status & cancel
+        let _rx = runtime
+            .hub
+            .portal_picker()
+            .enqueue_test_request(PortalPickerRequest {
+                request_id: "cmd-pick-1".to_owned(),
+                app_id: "obs".to_owned(),
+                allow_monitors: true,
+                allow_windows: true,
+                multiple: false,
+                allow_persist: false,
+                cursor_mode: 1,
+                candidates: vec![],
+            });
+        runtime.handle_shell_command(3, "portal-picker", "status", "[]");
+        {
+            let rec = records.lock().expect("records");
+            let (seq, ok, payload) = rec.shell_replies.last().expect("portal status reply");
+            assert_eq!(*seq, 3);
+            assert!(*ok);
+            let parsed: serde_json::Value = serde_json::from_str(payload).expect("json");
+            assert_eq!(parsed["queue_len"], serde_json::json!(1));
+        }
+        runtime.handle_shell_command(4, "portal-picker", "cancel", "[]");
+        {
+            let rec = records.lock().expect("records");
+            let (seq, ok, payload) = rec.shell_replies.last().expect("portal cancel reply");
+            assert_eq!(*seq, 4);
+            assert!(*ok);
+            let parsed: serde_json::Value = serde_json::from_str(payload).expect("json");
+            assert_eq!(parsed["cancelled"], serde_json::json!(true));
+        }
+        assert!(runtime.hub.portal_picker().snapshot().active.is_none());
     }
 }
