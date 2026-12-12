@@ -9,7 +9,7 @@ use std::{
     process::Child,
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -27,14 +27,21 @@ use smithay::{
     },
     wayland::seat::WaylandFocus,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
-    CompositorConfig,
+    CompositorConfig, SdNotifyGuard, ShellOwnershipMode, ShellSupervisor,
+    autostart::AutostartRunner,
+    build_session_env,
     ipc::{IpcServer, resolve_control_socket_path},
+    poll_shell_supervisor,
+    session::SessionEnvSync,
     shell_protocol::{
-        panel_layer_name, panel_role_name, spawn_trusted_shell, spawn_trusted_shell_with_args,
+        ExternalShellTrustConfig, classify_accepted_client, panel_layer_name, panel_role_name,
+        spawn_trusted_shell_with_args,
     },
+    signals::ShutdownSignalWatcher,
+    spawn_initial_command,
     state::{ClientState, KylverState},
     write_ready_file,
 };
@@ -448,283 +455,397 @@ fn resolve_runtime_socket_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+struct HeadlessSetup {
+    event_loop: EventLoop<'static, LoopData>,
+    data: LoopData,
+    ready_info: HeadlessReadyInfo,
+    signal_watcher: Option<Arc<ShutdownSignalWatcher>>,
+    shell_supervisor: ShellSupervisor,
+    session_env_pairs: Vec<(String, String)>,
+    session_env_sync: SessionEnvSync,
+    session_env_published: bool,
+    sd_notify: Option<SdNotifyGuard>,
+}
+
 fn run_loop(
     config: CompositorConfig,
     ready_tx: Option<mpsc::Sender<anyhow::Result<HeadlessReadyInfo>>>,
     control_rx: Option<channel::Channel<HeadlessControl>>,
 ) -> anyhow::Result<()> {
     let is_foreground_cli = ready_tx.is_none();
-    let setup =
-        || -> anyhow::Result<(EventLoop<'static, LoopData>, LoopData, HeadlessReadyInfo)> {
-            let event_loop: EventLoop<'static, LoopData> =
-                EventLoop::try_new().context("failed to create calloop event loop")?;
-            let mut display: Display<KylverState> =
-                Display::new().context("failed to create Wayland display")?;
-            let display_handle = display.handle();
+    let setup = || -> anyhow::Result<HeadlessSetup> {
+        let event_loop: EventLoop<'static, LoopData> =
+            EventLoop::try_new().context("failed to create calloop event loop")?;
+        let mut display: Display<KylverState> =
+            Display::new().context("failed to create Wayland display")?;
+        let display_handle = display.handle();
 
-            let (socket, socket_name, socket_path) = bind_socket(config.socket_name.as_deref())?;
-            let theme_store = match config.user_theme_path.clone() {
-                Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
-                None => kylver_tokens::ThemeStore::load_default(),
-            };
-            let mut state = KylverState::new_with_config_paths(
-                display_handle,
-                socket_name.clone(),
-                config.initial_size,
-                false,
-                config.layouts_dir.as_deref(),
-                config.workflows_dir.as_deref(),
-                config.active_layout.as_deref(),
-                theme_store,
-                config.keybinds_path.clone(),
-                config.settings_socket_path.clone(),
-            )?;
-            state.headless_mode = true;
-
-            let control_socket_target = if let Some(explicit) = config.control_socket.as_deref() {
-                Some(explicit.to_path_buf())
-            } else if is_foreground_cli {
-                Some(resolve_control_socket_path(None, &socket_name))
-            } else {
-                None
-            };
-
-            let ipc = match control_socket_target {
-                Some(path) => Some(IpcServer::bind(path)?),
-                None => None,
-            };
-            let control_socket_path = ipc.as_ref().map(|srv| srv.socket_path().to_path_buf());
-
+        let signal_watcher = if is_foreground_cli {
+            let watcher = Arc::new(
+                ShutdownSignalWatcher::new()
+                    .context("failed to register POSIX shutdown signal watcher")?,
+            );
+            let signal_poll_fd = watcher.poll_fd()?;
+            let cb_watcher = Arc::clone(&watcher);
             event_loop
                 .handle()
                 .insert_source(
-                    Generic::new(socket, Interest::READ, Mode::Level),
-                    |_, listener, data: &mut LoopData| {
-                        while let Some(client_stream) = listener.accept()? {
-                            if let Err(err) = data
-                                .display
-                                .handle()
-                                .insert_client(client_stream, Arc::new(ClientState::default()))
-                            {
-                                warn!(error = %err, "failed to insert Wayland client");
-                            }
+                    Generic::new(signal_poll_fd, Interest::READ, Mode::Level),
+                    move |_, _, data: &mut LoopData| {
+                        if let Some(sig) = cb_watcher.drain_signal() {
+                            info!(
+                                signal = %sig,
+                                "received shutdown signal; stopping headless compositor"
+                            );
+                            data.state.should_quit = true;
                         }
                         Ok(PostAction::Continue)
                     },
                 )
-                .map_err(|err| anyhow::anyhow!("failed to register socket source: {err}"))?;
-
-            // Wake `calloop` immediately whenever any connected Wayland client sends requests
-            // instead of waiting for the 4 ms dispatch timeout. `dispatch_clients()` drains
-            // client readability right after `event_loop.dispatch(...)` returns, so `Mode::Level`
-            // does not busy-spin while clients are idle.
-            let wayland_poll_fd = display
-                .backend()
-                .poll_fd()
-                .try_clone_to_owned()
-                .context("failed to clone Wayland display poll fd")?;
-            event_loop
-                .handle()
-                .insert_source(
-                    Generic::new(wayland_poll_fd, Interest::READ, Mode::Level),
-                    |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
-                )
-                .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
-
-            if let Some(ref srv) = ipc {
-                let poll_fd = srv.poll_fd()?;
-                event_loop
-                    .handle()
-                    .insert_source(
-                        Generic::new(poll_fd, Interest::READ, Mode::Level),
-                        |_, _, data: &mut LoopData| {
-                            if let Some(ref mut server) = data.ipc {
-                                let _ = server.poll(&mut data.state);
-                            }
-                            Ok(PostAction::Continue)
-                        },
-                    )
-                    .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
-            }
-
-            event_loop
-                .handle()
-                .insert_source(
-                    Timer::from_duration(Duration::from_millis(8)),
-                    |_, _, data: &mut LoopData| {
-                        data.state.poll_plugin_reloads();
-                        let _ = data.state.tick_animations();
-                        data.state.send_frame_callbacks();
-                        TimeoutAction::ToDuration(Duration::from_millis(16))
-                    },
-                )
-                .map_err(|err| anyhow::anyhow!("failed to register frame timer: {err}"))?;
-
-            if let Some(rx) = control_rx {
-                event_loop
-                    .handle()
-                    .insert_source(rx, |event, _, data: &mut LoopData| match event {
-                        channel::Event::Msg(HeadlessControl::KeyChord(chord)) => {
-                            let _ = data.state.trigger_key_chord(&chord);
-                        }
-                        channel::Event::Msg(HeadlessControl::KeyEvent(evdev_code, key_state)) => {
-                            let time_ms =
-                                u32::try_from(data.state.start_time.elapsed().as_millis())
-                                    .unwrap_or(u32::MAX);
-                            data.state.handle_key_event(
-                                Keycode::new(evdev_code.saturating_add(8)),
-                                key_state,
-                                time_ms,
-                            );
-                        }
-                        channel::Event::Msg(HeadlessControl::QuerySnapshot { reply }) => {
-                            let _ = reply.send(data.state.compositor_snapshot());
-                        }
-                        channel::Event::Msg(HeadlessControl::QueryWindowPoses { reply }) => {
-                            let poses = data
-                                .state
-                                .core
-                                .windows_back_to_front()
-                                .into_iter()
-                                .map(|w| HeadlessWindowPose {
-                                    id: w.id,
-                                    desired: w.desired_pose.clone(),
-                                    visual: data
-                                        .state
-                                        .visual_pose(w.id)
-                                        .unwrap_or_else(|| w.desired_pose.clone()),
-                                })
-                                .collect();
-                            let _ = reply.send(poses);
-                        }
-                        channel::Event::Msg(HeadlessControl::QueryPointerTargetWindow {
-                            reply,
-                        }) => {
-                            let target = data
-                                .state
-                                .surface_under_pointer()
-                                .and_then(|(focus, _)| {
-                                    focus.wl_surface().map(std::borrow::Cow::into_owned)
-                                })
-                                .and_then(|wl| data.state.surface_to_window.get(&wl.id()).copied());
-                            let _ = reply.send(target);
-                        }
-                        channel::Event::Msg(HeadlessControl::PointerMotion(x, y)) => {
-                            let time_ms =
-                                u32::try_from(data.state.start_time.elapsed().as_millis())
-                                    .unwrap_or(u32::MAX);
-                            data.state.apply_pointer_motion((x, y).into(), time_ms);
-                        }
-                        channel::Event::Msg(HeadlessControl::PointerButton(button, state)) => {
-                            let time_ms =
-                                u32::try_from(data.state.start_time.elapsed().as_millis())
-                                    .unwrap_or(u32::MAX);
-                            data.state.apply_pointer_button(button, state, time_ms);
-                        }
-                        channel::Event::Msg(HeadlessControl::InsertTrustedShell {
-                            stream,
-                            reply,
-                        }) => {
-                            let res = data
-                                .display
-                                .handle()
-                                .insert_client(stream, Arc::new(ClientState::trusted_shell()))
-                                .map(|_| ())
-                                .map_err(|err| {
-                                    anyhow::anyhow!("failed to insert trusted shell client: {err}")
-                                });
-                            let _ = reply.send(res);
-                        }
-                        channel::Event::Msg(HeadlessControl::SpawnTrustedShell {
-                            binary_hint,
-                            args,
-                            reply,
-                        }) => {
-                            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                            let res = spawn_trusted_shell_with_args(
-                                &data.display.handle(),
-                                binary_hint.as_deref(),
-                                &arg_refs,
-                                &data.state.socket_name,
-                                &[],
-                            )
-                            .map(|(_client, child)| child);
-                            let _ = reply.send(res);
-                        }
-                        channel::Event::Msg(HeadlessControl::QueryShellPanels { reply }) => {
-                            let panels = data
-                                .state
-                                .shell
-                                .panels()
-                                .map(|panel| HeadlessPanelInfo {
-                                    panel_id: panel.panel_key.clone(),
-                                    role: panel_role_name(panel.role).to_owned(),
-                                    layer: panel_layer_name(panel.layer).to_owned(),
-                                    visible: panel.visible,
-                                    width: panel.geometry.width,
-                                    height: panel.geometry.height,
-                                    has_ring: panel.ring_layout.is_some(),
-                                    last_frame_seq: panel.last_frame_seq,
-                                })
-                                .collect();
-                            let _ = reply.send(panels);
-                        }
-                        channel::Event::Msg(HeadlessControl::QueryRuneSurfaces { reply }) => {
-                            let surfaces = data
-                                .state
-                                .rune_surfaces
-                                .surfaces()
-                                .map(|record| HeadlessRuneSurfaceInfo {
-                                    logical_width: record.logical_width,
-                                    logical_height: record.logical_height,
-                                    has_ring: record.ring_layout.is_some(),
-                                    last_frame_seq: record.last_frame_seq,
-                                    wants_next_frame: record.wants_next_frame,
-                                })
-                                .collect();
-                            let _ = reply.send(surfaces);
-                        }
-                        channel::Event::Msg(HeadlessControl::QueryWindowCommittedSize {
-                            id,
-                            reply,
-                        }) => {
-                            let size = data.state.core.window(id).map(|w| w.committed_size);
-                            let _ = reply.send(size);
-                        }
-                        channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
-                            data.state.should_quit = true;
-                        }
-                    })
-                    .map_err(|err| anyhow::anyhow!("failed to register control channel: {err}"))?;
-            }
-
-            if let Some(path) = config.ready_file.as_deref() {
-                write_ready_file(path, &socket_name)?;
-            }
-
-            let ready_info = HeadlessReadyInfo {
-                socket_name,
-                socket_path,
-                control_socket_path,
-            };
-            Ok((
-                event_loop,
-                LoopData {
-                    display,
-                    state,
-                    ipc,
-                },
-                ready_info,
-            ))
+                .map_err(|err| {
+                    anyhow::anyhow!("failed to register shutdown signal source: {err}")
+                })?;
+            Some(watcher)
+        } else {
+            None
         };
 
-    let (mut event_loop, mut data, ready) = match setup() {
+        let (socket, socket_name, socket_path) = bind_socket(config.socket_name.as_deref())?;
+        let theme_store = match config.user_theme_path.clone() {
+            Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
+            None => kylver_tokens::ThemeStore::load_default(),
+        };
+        let mut state = KylverState::new_with_config_paths(
+            display_handle,
+            socket_name.clone(),
+            config.initial_size,
+            false,
+            config.layouts_dir.as_deref(),
+            config.workflows_dir.as_deref(),
+            config.active_layout.as_deref(),
+            theme_store,
+            config.keybinds_path.clone(),
+            config.settings_socket_path.clone(),
+        )?;
+        state.headless_mode = true;
+
+        let control_socket_target = if let Some(explicit) = config.control_socket.as_deref() {
+            Some(explicit.to_path_buf())
+        } else if is_foreground_cli {
+            Some(resolve_control_socket_path(None, &socket_name))
+        } else {
+            None
+        };
+
+        let ipc = match control_socket_target {
+            Some(path) => Some(IpcServer::bind(path)?),
+            None => None,
+        };
+        let control_socket_path = ipc.as_ref().map(|srv| srv.socket_path().to_path_buf());
+
+        let shell_ownership = config.shell_ownership;
+        let external_trust = (shell_ownership == ShellOwnershipMode::ExternalSystemd)
+            .then(|| ExternalShellTrustConfig::for_current_user(config.shell_binary.as_deref()));
+        event_loop
+            .handle()
+            .insert_source(
+                Generic::new(socket, Interest::READ, Mode::Level),
+                move |_, listener, data: &mut LoopData| {
+                    while let Some(client_stream) = listener.accept()? {
+                        let client_state = classify_accepted_client(
+                            &client_stream,
+                            shell_ownership,
+                            external_trust.as_ref(),
+                        );
+                        if let Err(err) = data
+                            .display
+                            .handle()
+                            .insert_client(client_stream, Arc::new(client_state))
+                        {
+                            warn!(error = %err, "failed to insert Wayland client");
+                        }
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|err| anyhow::anyhow!("failed to register socket source: {err}"))?;
+
+        // Wake `calloop` immediately whenever any connected Wayland client sends requests
+        // instead of waiting for the 4 ms dispatch timeout. `dispatch_clients()` drains
+        // client readability right after `event_loop.dispatch(...)` returns, so `Mode::Level`
+        // does not busy-spin while clients are idle.
+        let wayland_poll_fd = display
+            .backend()
+            .poll_fd()
+            .try_clone_to_owned()
+            .context("failed to clone Wayland display poll fd")?;
+        event_loop
+            .handle()
+            .insert_source(
+                Generic::new(wayland_poll_fd, Interest::READ, Mode::Level),
+                |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
+            )
+            .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
+
+        if let Some(ref srv) = ipc {
+            let poll_fd = srv.poll_fd()?;
+            event_loop
+                .handle()
+                .insert_source(
+                    Generic::new(poll_fd, Interest::READ, Mode::Level),
+                    |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
+                )
+                .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
+        }
+
+        event_loop
+            .handle()
+            .insert_source(
+                Timer::from_duration(Duration::from_millis(8)),
+                |_, _, data: &mut LoopData| {
+                    data.state.poll_plugin_reloads();
+                    let _ = data.state.tick_animations();
+                    data.state.send_frame_callbacks();
+                    TimeoutAction::ToDuration(Duration::from_millis(16))
+                },
+            )
+            .map_err(|err| anyhow::anyhow!("failed to register frame timer: {err}"))?;
+
+        if let Some(rx) = control_rx {
+            event_loop
+                .handle()
+                .insert_source(rx, |event, _, data: &mut LoopData| match event {
+                    channel::Event::Msg(HeadlessControl::KeyChord(chord)) => {
+                        let _ = data.state.trigger_key_chord(&chord);
+                    }
+                    channel::Event::Msg(HeadlessControl::KeyEvent(evdev_code, key_state)) => {
+                        let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
+                            .unwrap_or(u32::MAX);
+                        data.state.handle_key_event(
+                            Keycode::new(evdev_code.saturating_add(8)),
+                            key_state,
+                            time_ms,
+                        );
+                    }
+                    channel::Event::Msg(HeadlessControl::QuerySnapshot { reply }) => {
+                        let _ = reply.send(data.state.compositor_snapshot());
+                    }
+                    channel::Event::Msg(HeadlessControl::QueryWindowPoses { reply }) => {
+                        let poses = data
+                            .state
+                            .core
+                            .windows_back_to_front()
+                            .into_iter()
+                            .map(|w| HeadlessWindowPose {
+                                id: w.id,
+                                desired: w.desired_pose.clone(),
+                                visual: data
+                                    .state
+                                    .visual_pose(w.id)
+                                    .unwrap_or_else(|| w.desired_pose.clone()),
+                            })
+                            .collect();
+                        let _ = reply.send(poses);
+                    }
+                    channel::Event::Msg(HeadlessControl::QueryPointerTargetWindow { reply }) => {
+                        let target = data
+                            .state
+                            .surface_under_pointer()
+                            .and_then(|(focus, _)| {
+                                focus.wl_surface().map(std::borrow::Cow::into_owned)
+                            })
+                            .and_then(|wl| data.state.surface_to_window.get(&wl.id()).copied());
+                        let _ = reply.send(target);
+                    }
+                    channel::Event::Msg(HeadlessControl::PointerMotion(x, y)) => {
+                        let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
+                            .unwrap_or(u32::MAX);
+                        data.state.apply_pointer_motion((x, y).into(), time_ms);
+                    }
+                    channel::Event::Msg(HeadlessControl::PointerButton(button, state)) => {
+                        let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
+                            .unwrap_or(u32::MAX);
+                        data.state.apply_pointer_button(button, state, time_ms);
+                    }
+                    channel::Event::Msg(HeadlessControl::InsertTrustedShell { stream, reply }) => {
+                        let res = data
+                            .display
+                            .handle()
+                            .insert_client(stream, Arc::new(ClientState::trusted_shell()))
+                            .map(|_| ())
+                            .map_err(|err| {
+                                anyhow::anyhow!("failed to insert trusted shell client: {err}")
+                            });
+                        let _ = reply.send(res);
+                    }
+                    channel::Event::Msg(HeadlessControl::SpawnTrustedShell {
+                        binary_hint,
+                        args,
+                        reply,
+                    }) => {
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        let res = spawn_trusted_shell_with_args(
+                            &data.display.handle(),
+                            binary_hint.as_deref(),
+                            &arg_refs,
+                            &data.state.socket_name,
+                            &[],
+                        )
+                        .map(|(_client, child)| child);
+                        let _ = reply.send(res);
+                    }
+                    channel::Event::Msg(HeadlessControl::QueryShellPanels { reply }) => {
+                        let panels = data
+                            .state
+                            .shell
+                            .panels()
+                            .map(|panel| HeadlessPanelInfo {
+                                panel_id: panel.panel_key.clone(),
+                                role: panel_role_name(panel.role).to_owned(),
+                                layer: panel_layer_name(panel.layer).to_owned(),
+                                visible: panel.visible,
+                                width: panel.geometry.width,
+                                height: panel.geometry.height,
+                                has_ring: panel.ring_layout.is_some(),
+                                last_frame_seq: panel.last_frame_seq,
+                            })
+                            .collect();
+                        let _ = reply.send(panels);
+                    }
+                    channel::Event::Msg(HeadlessControl::QueryRuneSurfaces { reply }) => {
+                        let surfaces = data
+                            .state
+                            .rune_surfaces
+                            .surfaces()
+                            .map(|record| HeadlessRuneSurfaceInfo {
+                                logical_width: record.logical_width,
+                                logical_height: record.logical_height,
+                                has_ring: record.ring_layout.is_some(),
+                                last_frame_seq: record.last_frame_seq,
+                                wants_next_frame: record.wants_next_frame,
+                            })
+                            .collect();
+                        let _ = reply.send(surfaces);
+                    }
+                    channel::Event::Msg(HeadlessControl::QueryWindowCommittedSize {
+                        id,
+                        reply,
+                    }) => {
+                        let size = data.state.core.window(id).map(|w| w.committed_size);
+                        let _ = reply.send(size);
+                    }
+                    channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
+                        data.state.should_quit = true;
+                    }
+                })
+                .map_err(|err| anyhow::anyhow!("failed to register control channel: {err}"))?;
+        }
+
+        let session_env = build_session_env(
+            &socket_name,
+            control_socket_path.as_deref(),
+            config.enable_keyring,
+        );
+        let session_env_pairs = session_env.as_pairs();
+        let session_env_sync = SessionEnvSync::new();
+        let session_env_published = if !state.headless_mode {
+            let report = session_env_sync.publish_startup(&session_env);
+            debug!(
+                systemd_updated = report.systemd_updated,
+                dbus_updated = report.dbus_updated,
+                "published compositor startup session environment"
+            );
+            report.systemd_updated
+        } else {
+            false
+        };
+
+        let mut shell_supervisor =
+            ShellSupervisor::with_defaults(config.shell_ownership, config.shell_binary.clone());
+        state.sync_shell_supervisor_telemetry(
+            shell_supervisor.mode(),
+            shell_supervisor.status(),
+            shell_supervisor.restart_count(),
+        );
+
+        if let Some(path) = config.ready_file.as_deref() {
+            write_ready_file(path, &socket_name)?;
+        }
+
+        let sd_notify = is_foreground_cli.then(|| {
+            SdNotifyGuard::notify_ready(&format!(
+                "kylver headless compositor listening on {socket_name}"
+            ))
+        });
+
+        shell_supervisor.start_initial(
+            &display.handle(),
+            &socket_name,
+            &session_env_pairs,
+            Instant::now(),
+        );
+        state.sync_shell_supervisor_telemetry(
+            shell_supervisor.mode(),
+            shell_supervisor.status(),
+            shell_supervisor.restart_count(),
+        );
+
+        spawn_initial_command(&config.spawn_command, &session_env);
+
+        if config.enable_autostart && !state.headless_mode {
+            let systemd_autostart_active = session_env_sync.is_systemd_autostart_active();
+            let report = AutostartRunner::launch_if_not_systemd_managed(
+                &session_env,
+                systemd_autostart_active,
+            );
+            debug!(
+                skipped_systemd = report.skipped_systemd,
+                launched = report.launched_immediate.len(),
+                delayed = report.scheduled_delayed.len(),
+                failed = report.failed.len(),
+                "completed XDG autostart evaluation"
+            );
+        }
+
+        let ready_info = HeadlessReadyInfo {
+            socket_name,
+            socket_path,
+            control_socket_path,
+        };
+        Ok(HeadlessSetup {
+            event_loop,
+            data: LoopData {
+                display,
+                state,
+                ipc,
+            },
+            ready_info,
+            signal_watcher,
+            shell_supervisor,
+            session_env_pairs,
+            session_env_sync,
+            session_env_published,
+            sd_notify,
+        })
+    };
+
+    let HeadlessSetup {
+        mut event_loop,
+        mut data,
+        ready_info: ready,
+        signal_watcher,
+        mut shell_supervisor,
+        session_env_pairs,
+        session_env_sync,
+        session_env_published,
+        sd_notify,
+    } = match setup() {
         Ok(res) => {
             if let Some(tx) = ready_tx {
                 let _ = tx.send(Ok(HeadlessReadyInfo {
-                    socket_name: res.2.socket_name.clone(),
-                    socket_path: res.2.socket_path.clone(),
-                    control_socket_path: res.2.control_socket_path.clone(),
+                    socket_name: res.ready_info.socket_name.clone(),
+                    socket_path: res.ready_info.socket_path.clone(),
+                    control_socket_path: res.ready_info.control_socket_path.clone(),
                 }));
             }
             res
@@ -737,44 +858,76 @@ fn run_loop(
         }
     };
 
-    let mut _shell_child = None;
-    if config.spawn_shell {
-        match spawn_trusted_shell(&data.display.handle(), None, &ready.socket_name) {
-            Ok((_client, child)) => {
-                _shell_child = Some(child);
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to spawn kylver-shell in headless mode");
-            }
-        }
-    }
-
     info!(
         wayland_display = %ready.socket_name,
         path = %ready.socket_path.display(),
         control_socket = ?ready.control_socket_path,
+        shell_ownership = shell_supervisor.mode().as_str(),
         "kylver headless compositor listening"
     );
-    crate::spawn_initial_command(&config.spawn_command, &ready.socket_name);
 
-    while !data.state.should_quit {
-        event_loop
-            .dispatch(Some(Duration::from_millis(4)), &mut data)
-            .context("calloop dispatch error")?;
-        data.display
-            .dispatch_clients(&mut data.state)
-            .context("Wayland client dispatch failed")?;
-        data.state.ack_headless_shell_frames();
-        data.state.capture.process_headless_captures();
-        let _ = data.state.poll_capture_completions();
-        if let Some(ref mut srv) = data.ipc {
-            let _ = srv.poll(&mut data.state);
-        }
-        data.display
-            .flush_clients()
-            .context("Wayland client flush failed")?;
+    if let Some(sig) = signal_watcher.as_ref().and_then(|w| w.drain_signal()) {
+        info!(
+            signal = %sig,
+            "received shutdown signal during startup; stopping headless compositor"
+        );
+        data.state.should_quit = true;
     }
 
+    let notify_systemd = sd_notify.is_some();
+    let loop_result: anyhow::Result<()> = (|| {
+        while !data.state.should_quit {
+            let mut wait_timeout = Duration::from_millis(4);
+            if let Some(shell_wait) = shell_supervisor.next_wakeup(Instant::now()) {
+                wait_timeout = wait_timeout.min(shell_wait);
+            }
+
+            event_loop
+                .dispatch(Some(wait_timeout), &mut data)
+                .context("calloop dispatch error")?;
+            if data.state.should_quit {
+                break;
+            }
+            data.display
+                .dispatch_clients(&mut data.state)
+                .context("Wayland client dispatch failed")?;
+            data.state.ack_headless_shell_frames();
+            data.state.capture.process_headless_captures();
+            let _ = data.state.poll_capture_completions();
+            if let Some(ref mut srv) = data.ipc {
+                let _ = srv.poll(&mut data.state);
+            }
+            let _ = poll_shell_supervisor(
+                &mut shell_supervisor,
+                &data.display.handle(),
+                &mut data.state,
+                &ready.socket_name,
+                &session_env_pairs,
+                notify_systemd,
+            );
+            data.display
+                .flush_clients()
+                .context("Wayland client flush failed")?;
+        }
+        Ok(())
+    })();
+
+    // Deterministic teardown sequence:
+    // 1. (XWayland is not hosted in the headless backend.)
+    // 2. Gracefully stop any compositor-owned kylver-shell child process.
+    shell_supervisor.shutdown(Duration::from_secs(2));
+    // 3. (DRM-only CTM and explicit-sync release cleanup is N/A in headless.)
+    // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.
+    drop(data.ipc.take());
+    drop(event_loop);
+    // 5. Unset session environment keys if published on startup.
+    if session_env_published {
+        let _ = session_env_sync.unset_session_env();
+    }
+    // 6. Emit STOPPING=1 via SdNotifyGuard drop.
+    drop(sd_notify);
+    drop(signal_watcher);
+
     info!(wayland_display = %ready.socket_name, "kylver headless compositor stopped");
-    Ok(())
+    loop_result
 }

@@ -44,16 +44,22 @@ use winit::{
 };
 
 use crate::{
-    CompositorConfig, SdNotifyGuard,
+    CompositorConfig, SdNotifyGuard, ShellOwnershipMode, ShellSupervisor,
+    autostart::AutostartRunner,
     backend::scene::{StageBRenderOptions, StageBSceneHost},
+    build_session_env,
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
-    shell_protocol::spawn_trusted_shell,
+    poll_shell_supervisor,
+    session::SessionEnvSync,
+    shell_protocol::{ExternalShellTrustConfig, classify_accepted_client},
+    signals::ShutdownSignalWatcher,
+    spawn_initial_command,
     ssd_input::{
         SsdCursorIcon, SsdHoverState, SsdPointerOutcome, hit_test_windows_ssd_with_policy,
         route_ssd_button_press_with_policy,
     },
-    state::{ClientState, KylverState},
+    state::KylverState,
     write_ready_file,
     xwayland::{ManagedWindow, XWaylandHost},
 };
@@ -1362,6 +1368,9 @@ fn recover_nested_gpu(
 /// Returns an error if the `winit` event loop/window, [`VulkanHostContext`], `wgpu::Surface`,
 /// [`StageBSceneHost`], Wayland display/socket, or `GPU_LOST` recovery fails.
 pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
+    let signal_watcher =
+        ShutdownSignalWatcher::new().context("failed to register POSIX shutdown signal watcher")?;
+
     let mut display: Display<KylverState> =
         Display::new().context("failed to create Wayland display")?;
     let display_handle = display.handle();
@@ -1461,29 +1470,72 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut dbus_bridge = DbusBridge::try_start(&state);
 
-    if let Some(path) = config.ready_file.as_deref() {
-        write_ready_file(path, &socket_name)?;
+    let external_trust = (config.shell_ownership == ShellOwnershipMode::ExternalSystemd)
+        .then(|| ExternalShellTrustConfig::for_current_user(config.shell_binary.as_deref()));
+
+    let session_env = build_session_env(
+        &socket_name,
+        ipc_server.as_ref().map(IpcServer::socket_path),
+        config.enable_keyring,
+    );
+    let session_env_pairs = session_env.as_pairs();
+    let session_env_sync = SessionEnvSync::new();
+    let session_env_published = if !state.headless_mode {
+        let report = session_env_sync.publish_startup(&session_env);
+        debug!(
+            systemd_updated = report.systemd_updated,
+            dbus_updated = report.dbus_updated,
+            "published compositor startup session environment"
+        );
+        report.systemd_updated
+    } else {
+        false
+    };
+
+    let mut shell_supervisor =
+        ShellSupervisor::with_defaults(config.shell_ownership, config.shell_binary.clone());
+    state.sync_shell_supervisor_telemetry(
+        shell_supervisor.mode(),
+        shell_supervisor.status(),
+        shell_supervisor.restart_count(),
+    );
+
+    if let Some(path) = config.ready_file.as_deref()
+        && let Err(err) = write_ready_file(path, &socket_name)
+    {
+        if let Some(ref mut xw) = xwayland {
+            xw.shutdown(&mut state);
+        }
+        drop(ipc_server.take());
+        drop(listener);
+        if session_env_published {
+            let _ = session_env_sync.unset_session_env();
+        }
+        drop(signal_watcher);
+        return Err(err);
     }
 
-    let mut shell_child = None;
-    if config.spawn_shell {
-        match spawn_trusted_shell(&display.handle(), None, &socket_name) {
-            Ok((_client, child)) => {
-                shell_child = Some(child);
-            }
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to spawn trusted kylver-shell; continuing without shell chrome"
-                );
-            }
-        }
-    }
+    let sd_notify = SdNotifyGuard::notify_ready(&format!(
+        "kylver nested compositor listening on {socket_name}"
+    ));
+
+    shell_supervisor.start_initial(
+        &display.handle(),
+        &socket_name,
+        &session_env_pairs,
+        Instant::now(),
+    );
+    state.sync_shell_supervisor_telemetry(
+        shell_supervisor.mode(),
+        shell_supervisor.status(),
+        shell_supervisor.restart_count(),
+    );
 
     let caps = panel_host.context().capabilities();
     info!(
         wayland_display = %socket_name,
         control_socket = ?ipc_server.as_ref().map(IpcServer::socket_path),
+        shell_ownership = shell_supervisor.mode().as_str(),
         adapter = %caps.adapter_name,
         software_vulkan = caps.is_software_rasterizer,
         surface_format = ?surface_host.format(),
@@ -1495,10 +1547,20 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         workflows = ?state.workflow_registry.loaded_ids(),
         "kylver Stage B nested dev compositor started (Mod+Return: terminal, Mod+W: close, Mod+Arrows/Mod+Shift+HJKL: resize, Mod+LeftDrag: move/swap, Mod+RightDrag: resize, Mod+F: float, Mod+Tab: focus, Mod+Shift+E: quit)"
     );
-    crate::spawn_initial_command(&config.spawn_command, &socket_name);
-    let _sd_notify = SdNotifyGuard::notify_ready(&format!(
-        "kylver nested compositor listening on {socket_name}"
-    ));
+    spawn_initial_command(&config.spawn_command, &session_env);
+
+    if config.enable_autostart && !state.headless_mode {
+        let systemd_autostart_active = session_env_sync.is_systemd_autostart_active();
+        let report =
+            AutostartRunner::launch_if_not_systemd_managed(&session_env, systemd_autostart_active);
+        debug!(
+            skipped_systemd = report.skipped_systemd,
+            launched = report.launched_immediate.len(),
+            delayed = report.scheduled_delayed.len(),
+            failed = report.failed.len(),
+            "completed XDG autostart evaluation"
+        );
+    }
 
     let mut clients = Vec::new();
     let mut input_adapter = NestedInputAdapter::new(initial_w, initial_h, is_x11);
@@ -1507,227 +1569,173 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut surface_recovery = SurfaceRecoveryState::new();
     let mut needs_redraw = true;
 
-    while !state.should_quit {
-        let loop_start = Instant::now();
+    if let Some(sig) = signal_watcher.drain_signal() {
+        info!(
+            signal = %sig,
+            "received shutdown signal during startup; stopping nested compositor"
+        );
+        state.should_quit = true;
+    }
 
-        pending_events.clear();
-        let status = {
-            let mut collector = FrameEventCollector {
-                adapter: &mut input_adapter,
-                start_time: state.start_time,
-                events: &mut pending_events,
+    let loop_result: anyhow::Result<()> = (|| {
+        while !state.should_quit {
+            if let Some(sig) = signal_watcher.drain_signal() {
+                info!(
+                    signal = %sig,
+                    "received shutdown signal; stopping nested compositor"
+                );
+                state.should_quit = true;
+                break;
+            }
+
+            let loop_start = Instant::now();
+
+            pending_events.clear();
+            let status = {
+                let mut collector = FrameEventCollector {
+                    adapter: &mut input_adapter,
+                    start_time: state.start_time,
+                    events: &mut pending_events,
+                };
+                event_loop.pump_app_events(Some(Duration::ZERO), &mut collector)
             };
-            event_loop.pump_app_events(Some(Duration::ZERO), &mut collector)
-        };
 
-        let ssd_policy = scene.ssd_negotiation();
-        for event in pending_events.drain(..) {
-            let outcome = apply_nested_event(
-                event,
-                &mut state,
-                &mut scene.ssd_hover,
-                &mut ssd_buttons,
-                ssd_policy,
-            );
-            if outcome.needs_redraw {
+            let ssd_policy = scene.ssd_negotiation();
+            for event in pending_events.drain(..) {
+                let outcome = apply_nested_event(
+                    event,
+                    &mut state,
+                    &mut scene.ssd_hover,
+                    &mut ssd_buttons,
+                    ssd_policy,
+                );
+                if outcome.needs_redraw {
+                    needs_redraw = true;
+                }
+                if let Some((w, h)) = outcome.resized {
+                    surface_host.resize(panel_host.context(), w, h);
+                }
+                if let Some(icon) = outcome.ssd_cursor_icon {
+                    window.set_cursor(map_ssd_cursor_icon(icon));
+                }
+            }
+
+            if matches!(status, PumpStatus::Exit(_)) || state.should_quit {
+                break;
+            }
+
+            state.poll_plugin_reloads();
+            let _ = state.poll_capture_completions();
+            if state.take_pending_output_change().is_some() {
                 needs_redraw = true;
             }
-            if let Some((w, h)) = outcome.resized {
-                surface_host.resize(panel_host.context(), w, h);
-            }
-            if let Some(icon) = outcome.ssd_cursor_icon {
-                window.set_cursor(map_ssd_cursor_icon(icon));
-            }
-        }
 
-        if matches!(status, PumpStatus::Exit(_)) || state.should_quit {
-            break;
-        }
-
-        state.poll_plugin_reloads();
-        let _ = state.poll_capture_completions();
-        if state.take_pending_output_change().is_some() {
-            needs_redraw = true;
-        }
-
-        // Accept any pending Wayland client connections.
-        while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
-            match display
-                .handle()
-                .insert_client(stream, Arc::new(ClientState::default()))
-            {
-                Ok(client) => clients.push(client),
-                Err(err) => warn!(error = %err, "failed to insert Wayland client"),
-            }
-        }
-
-        display
-            .dispatch_clients(&mut state)
-            .context("Wayland client dispatch failed")?;
-
-        if let Some(ref mut xw) = xwayland {
-            xw.dispatch(&mut state);
-        }
-
-        // Reclaim GPU textures immediately for destroyed client `wl_buffer` objects.
-        let evicted = state.take_evicted_client_buffers();
-        scene.evict_client_buffers(&evicted);
-
-        if let Some(ref mut srv) = ipc_server
-            && srv.poll(&mut state)
-        {
-            needs_redraw = true;
-        }
-
-        if dbus_bridge.poll(&mut state) {
-            needs_redraw = true;
-        }
-
-        if state.take_needs_redraw() {
-            needs_redraw = true;
-        }
-
-        let animating = state.tick_animations();
-        if state.take_needs_redraw() {
-            needs_redraw = true;
-        }
-
-        let deco_updated = scene.sync_window_decorations(
-            panel_host.context(),
-            panel_host.context_generation(),
-            &mut state,
-        );
-        let wallpaper_updated = scene.sync_wallpaper(&state);
-
-        let should_render = needs_redraw
-            || animating
-            || deco_updated
-            || wallpaper_updated
-            || state.shell.has_pending_commits()
-            || state.shell.any_wants_next_frame()
-            || state.rune_surfaces.has_pending_commits()
-            || state.rune_surfaces.any_wants_next_frame()
-            || scene.has_active_crossfades();
-
-        let mut trigger_gpu_lost = panel_host.gpu_lost();
-        let mut ran_captures = false;
-
-        if !trigger_gpu_lost && should_render {
-            let acquired = match surface_host.acquire_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame) => {
-                    surface_recovery.record_acquire_ok();
-                    Some((frame, false))
-                }
-                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                    let _ = surface_recovery.record_acquire_issue(
-                        SurfaceAcquireIssue::Suboptimal,
-                        panel_host.gpu_lost(),
-                    );
-                    Some((frame, true))
-                }
-                other => {
-                    let issue = match other {
-                        wgpu::CurrentSurfaceTexture::Outdated => SurfaceAcquireIssue::Outdated,
-                        wgpu::CurrentSurfaceTexture::Lost => SurfaceAcquireIssue::Lost,
-                        wgpu::CurrentSurfaceTexture::Timeout => SurfaceAcquireIssue::Timeout,
-                        wgpu::CurrentSurfaceTexture::Occluded => SurfaceAcquireIssue::Occluded,
-                        wgpu::CurrentSurfaceTexture::Validation => SurfaceAcquireIssue::Validation,
-                        wgpu::CurrentSurfaceTexture::Success(_)
-                        | wgpu::CurrentSurfaceTexture::Suboptimal(_) => unreachable!(),
-                    };
-                    match surface_recovery.record_acquire_issue(issue, panel_host.gpu_lost()) {
-                        SurfaceAcquireAction::Reconfigure => {
-                            debug!(?issue, "nested wgpu::Surface outdated; reconfiguring");
-                            let (w, h) = sync_nested_window_dimensions(
-                                &window,
-                                &mut state,
-                                &mut input_adapter,
-                            );
-                            surface_host.reconfigure_with_size(panel_host.context(), w, h);
-                            surface_recovery.record_reconfigured();
-                            needs_redraw = true;
-                        }
-                        SurfaceAcquireAction::RecreateSurface => {
-                            warn!(?issue, "nested wgpu::Surface lost; recreating surface");
-                            let (w, h) = sync_nested_window_dimensions(
-                                &window,
-                                &mut state,
-                                &mut input_adapter,
-                            );
-                            if let Err(err) =
-                                surface_host.recreate(panel_host.context(), &window, w, h)
-                            {
-                                warn!(
-                                    error = %err,
-                                    "recreating nested wgpu::Surface failed; escalating to GPU_LOST recovery"
-                                );
-                                trigger_gpu_lost = true;
-                            } else {
-                                surface_recovery.record_surface_recreated();
-                                needs_redraw = true;
-                            }
-                        }
-                        SurfaceAcquireAction::SkipFrame => {
-                            debug!(?issue, "nested wgpu::Surface skipped frame");
-                            needs_redraw = true;
-                        }
-                        SurfaceAcquireAction::TriggerGpuLost => {
-                            warn!(
-                                ?issue,
-                                "nested wgpu::Surface failure; triggering GPU_LOST recovery"
-                            );
-                            trigger_gpu_lost = true;
-                        }
-                    }
-                    None
-                }
-            };
-
-            if let Some((frame, suboptimal)) = acquired {
-                let frame_view = frame
-                    .texture
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-                let render_res = scene.render_frame_into_view(
-                    &mut state,
-                    &mut panel_host,
-                    &frame_view,
-                    Some(&frame.texture),
-                    surface_host.format(),
-                    surface_host.size(),
-                    StageBRenderOptions {
-                        include_cursor: false,
-                        exclude_capture_ui: false,
-                        only_window: None,
-                        target_source_key: None,
-                    },
+            // Accept any pending Wayland client connections.
+            while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
+                let client_state = classify_accepted_client(
+                    &stream,
+                    config.shell_ownership,
+                    external_trust.as_ref(),
                 );
-                drop(frame_view);
+                match display
+                    .handle()
+                    .insert_client(stream, Arc::new(client_state))
+                {
+                    Ok(client) => clients.push(client),
+                    Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+                }
+            }
 
-                match render_res {
-                    Ok(_report) => {
-                        // Reuse the rendered swapchain texture directly when `COPY_SRC` is
-                        // supported (before `present()` consumes `frame`).
-                        state.process_wgpu_captures(
-                            &mut scene,
-                            &mut panel_host,
-                            Some((&frame.texture, surface_host.format(), surface_host.size())),
-                            false,
+            display
+                .dispatch_clients(&mut state)
+                .context("Wayland client dispatch failed")?;
+
+            if let Some(ref mut xw) = xwayland {
+                xw.dispatch(&mut state);
+            }
+
+            // Reclaim GPU textures immediately for destroyed client `wl_buffer` objects.
+            let evicted = state.take_evicted_client_buffers();
+            scene.evict_client_buffers(&evicted);
+
+            if let Some(ref mut srv) = ipc_server
+                && srv.poll(&mut state)
+            {
+                needs_redraw = true;
+            }
+
+            if poll_shell_supervisor(
+                &mut shell_supervisor,
+                &display.handle(),
+                &mut state,
+                &socket_name,
+                &session_env_pairs,
+                true,
+            ) {
+                needs_redraw = true;
+            }
+
+            if dbus_bridge.poll(&mut state) {
+                needs_redraw = true;
+            }
+
+            if state.take_needs_redraw() {
+                needs_redraw = true;
+            }
+
+            let animating = state.tick_animations();
+            if state.take_needs_redraw() {
+                needs_redraw = true;
+            }
+
+            let deco_updated = scene.sync_window_decorations(
+                panel_host.context(),
+                panel_host.context_generation(),
+                &mut state,
+            );
+            let wallpaper_updated = scene.sync_wallpaper(&state);
+
+            let should_render = needs_redraw
+                || animating
+                || deco_updated
+                || wallpaper_updated
+                || state.shell.has_pending_commits()
+                || state.shell.any_wants_next_frame()
+                || state.rune_surfaces.has_pending_commits()
+                || state.rune_surfaces.any_wants_next_frame()
+                || scene.has_active_crossfades();
+
+            let mut trigger_gpu_lost = panel_host.gpu_lost();
+            let mut ran_captures = false;
+
+            if !trigger_gpu_lost && should_render {
+                let acquired = match surface_host.acquire_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(frame) => {
+                        surface_recovery.record_acquire_ok();
+                        Some((frame, false))
+                    }
+                    wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                        let _ = surface_recovery.record_acquire_issue(
+                            SurfaceAcquireIssue::Suboptimal,
+                            panel_host.gpu_lost(),
                         );
-                        ran_captures = true;
-
-                        if panel_host.gpu_lost() {
-                            drop(frame);
-                            trigger_gpu_lost = true;
-                        } else {
-                            window.pre_present_notify();
-                            panel_host.context().queue().present(frame);
-                            panel_host.advance_frame();
-                            let _ = panel_host.reclaim_idle_renderers(120);
-                            state.record_presented_frame();
-                            state.send_frame_callbacks();
-                            state.shell.flush_frame_dones();
-                            state.rune_surfaces.flush_frame_dones();
-                            if suboptimal {
+                        Some((frame, true))
+                    }
+                    other => {
+                        let issue = match other {
+                            wgpu::CurrentSurfaceTexture::Outdated => SurfaceAcquireIssue::Outdated,
+                            wgpu::CurrentSurfaceTexture::Lost => SurfaceAcquireIssue::Lost,
+                            wgpu::CurrentSurfaceTexture::Timeout => SurfaceAcquireIssue::Timeout,
+                            wgpu::CurrentSurfaceTexture::Occluded => SurfaceAcquireIssue::Occluded,
+                            wgpu::CurrentSurfaceTexture::Validation => {
+                                SurfaceAcquireIssue::Validation
+                            }
+                            wgpu::CurrentSurfaceTexture::Success(_)
+                            | wgpu::CurrentSurfaceTexture::Suboptimal(_) => unreachable!(),
+                        };
+                        match surface_recovery.record_acquire_issue(issue, panel_host.gpu_lost()) {
+                            SurfaceAcquireAction::Reconfigure => {
+                                debug!(?issue, "nested wgpu::Surface outdated; reconfiguring");
                                 let (w, h) = sync_nested_window_dimensions(
                                     &window,
                                     &mut state,
@@ -1736,44 +1744,121 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 surface_host.reconfigure_with_size(panel_host.context(), w, h);
                                 surface_recovery.record_reconfigured();
                                 needs_redraw = true;
+                            }
+                            SurfaceAcquireAction::RecreateSurface => {
+                                warn!(?issue, "nested wgpu::Surface lost; recreating surface");
+                                let (w, h) = sync_nested_window_dimensions(
+                                    &window,
+                                    &mut state,
+                                    &mut input_adapter,
+                                );
+                                if let Err(err) =
+                                    surface_host.recreate(panel_host.context(), &window, w, h)
+                                {
+                                    warn!(
+                                        error = %err,
+                                        "recreating nested wgpu::Surface failed; escalating to GPU_LOST recovery"
+                                    );
+                                    trigger_gpu_lost = true;
+                                } else {
+                                    surface_recovery.record_surface_recreated();
+                                    needs_redraw = true;
+                                }
+                            }
+                            SurfaceAcquireAction::SkipFrame => {
+                                debug!(?issue, "nested wgpu::Surface skipped frame");
+                                needs_redraw = true;
+                            }
+                            SurfaceAcquireAction::TriggerGpuLost => {
+                                warn!(
+                                    ?issue,
+                                    "nested wgpu::Surface failure; triggering GPU_LOST recovery"
+                                );
+                                trigger_gpu_lost = true;
+                            }
+                        }
+                        None
+                    }
+                };
+
+                if let Some((frame, suboptimal)) = acquired {
+                    let frame_view = frame
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    let render_res = scene.render_frame_into_view(
+                        &mut state,
+                        &mut panel_host,
+                        &frame_view,
+                        Some(&frame.texture),
+                        surface_host.format(),
+                        surface_host.size(),
+                        StageBRenderOptions {
+                            include_cursor: false,
+                            exclude_capture_ui: false,
+                            only_window: None,
+                            target_source_key: None,
+                        },
+                    );
+                    drop(frame_view);
+
+                    match render_res {
+                        Ok(_report) => {
+                            // Reuse the rendered swapchain texture directly when `COPY_SRC` is
+                            // supported (before `present()` consumes `frame`).
+                            state.process_wgpu_captures(
+                                &mut scene,
+                                &mut panel_host,
+                                Some((&frame.texture, surface_host.format(), surface_host.size())),
+                                false,
+                            );
+                            ran_captures = true;
+
+                            if panel_host.gpu_lost() {
+                                drop(frame);
+                                trigger_gpu_lost = true;
                             } else {
-                                needs_redraw = false;
+                                window.pre_present_notify();
+                                panel_host.context().queue().present(frame);
+                                panel_host.advance_frame();
+                                let _ = panel_host.reclaim_idle_renderers(120);
+                                state.record_presented_frame();
+                                state.send_frame_callbacks();
+                                state.shell.flush_frame_dones();
+                                state.rune_surfaces.flush_frame_dones();
+                                if suboptimal {
+                                    let (w, h) = sync_nested_window_dimensions(
+                                        &window,
+                                        &mut state,
+                                        &mut input_adapter,
+                                    );
+                                    surface_host.reconfigure_with_size(panel_host.context(), w, h);
+                                    surface_recovery.record_reconfigured();
+                                    needs_redraw = true;
+                                } else {
+                                    needs_redraw = false;
+                                }
+                            }
+                        }
+                        Err(GpuError::DeviceLost) => {
+                            drop(frame);
+                            warn!("Stage B nested render returned GpuError::DeviceLost");
+                            trigger_gpu_lost = true;
+                        }
+                        Err(err) => {
+                            drop(frame);
+                            warn!(error = %err, "Stage B nested frame render failed");
+                            if panel_host.gpu_lost() {
+                                trigger_gpu_lost = true;
                             }
                         }
                     }
-                    Err(GpuError::DeviceLost) => {
-                        drop(frame);
-                        warn!("Stage B nested render returned GpuError::DeviceLost");
-                        trigger_gpu_lost = true;
-                    }
-                    Err(err) => {
-                        drop(frame);
-                        warn!(error = %err, "Stage B nested frame render failed");
-                        if panel_host.gpu_lost() {
-                            trigger_gpu_lost = true;
-                        }
-                    }
                 }
+            } else {
+                state.shell.flush_frame_dones();
+                state.rune_surfaces.flush_frame_dones();
             }
-        } else {
-            state.shell.flush_frame_dones();
-            state.rune_surfaces.flush_frame_dones();
-        }
 
-        if trigger_gpu_lost || panel_host.gpu_lost() {
-            recover_nested_gpu(
-                &mut state,
-                &mut panel_host,
-                &mut scene,
-                &mut surface_host,
-                &mut input_adapter,
-                &window,
-                &mut surface_recovery,
-            )?;
-            needs_redraw = true;
-        } else if !ran_captures {
-            state.process_wgpu_captures(&mut scene, &mut panel_host, None, false);
-            if panel_host.gpu_lost() {
+            if trigger_gpu_lost || panel_host.gpu_lost() {
                 recover_nested_gpu(
                     &mut state,
                     &mut panel_host,
@@ -1784,52 +1869,76 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     &mut surface_recovery,
                 )?;
                 needs_redraw = true;
-            }
-        }
-
-        // Unconditionally flush any deferred shell and Rune surface `frame_done` acknowledgements
-        // (including from offscreen capture passes, skipped frames, or `GPU_LOST` recovery) before
-        // flushing the Wayland socket so out-of-process clients never stall.
-        state.shell.flush_frame_dones();
-        state.rune_surfaces.flush_frame_dones();
-
-        if let Some(child) = shell_child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    warn!(
-                        ?status,
-                        "trusted kylver-shell process exited in nested mode"
-                    );
-                    shell_child = None;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(error = %err, "failed to poll trusted kylver-shell exit status");
-                    shell_child = None;
+            } else if !ran_captures {
+                state.process_wgpu_captures(&mut scene, &mut panel_host, None, false);
+                if panel_host.gpu_lost() {
+                    recover_nested_gpu(
+                        &mut state,
+                        &mut panel_host,
+                        &mut scene,
+                        &mut surface_host,
+                        &mut input_adapter,
+                        &window,
+                        &mut surface_recovery,
+                    )?;
+                    needs_redraw = true;
                 }
             }
-        }
 
-        display
-            .flush_clients()
-            .context("Wayland client flush failed")?;
+            // Unconditionally flush any deferred shell and Rune surface `frame_done` acknowledgements
+            // (including from offscreen capture passes, skipped frames, or `GPU_LOST` recovery) before
+            // flushing the Wayland socket so out-of-process clients never stall.
+            state.shell.flush_frame_dones();
+            state.rune_surfaces.flush_frame_dones();
 
-        let base_interval = if ipc_server.as_ref().is_some_and(IpcServer::has_active_io) {
-            Duration::from_millis(4)
-        } else {
-            NESTED_FRAME_INTERVAL
-        };
-        let target_interval = match state.capture.next_recording_wait() {
-            Some(rec_wait) => base_interval.min(rec_wait),
-            None => base_interval,
-        };
-        if let Some(remaining) = target_interval.checked_sub(loop_start.elapsed()) {
-            std::thread::sleep(remaining);
+            display
+                .flush_clients()
+                .context("Wayland client flush failed")?;
+
+            let now = Instant::now();
+            let base_interval = if ipc_server.as_ref().is_some_and(IpcServer::has_active_io) {
+                Duration::from_millis(4)
+            } else {
+                NESTED_FRAME_INTERVAL
+            };
+            let mut target_interval = match state.capture.next_recording_wait() {
+                Some(rec_wait) => base_interval.min(rec_wait),
+                None => base_interval,
+            };
+            if let Some(shell_wait) = shell_supervisor.next_wakeup(now) {
+                target_interval = target_interval.min(shell_wait);
+            }
+            if let Some(xw_wait) = xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)) {
+                target_interval = target_interval.min(xw_wait);
+            }
+            if let Some(remaining) = target_interval.checked_sub(loop_start.elapsed()) {
+                std::thread::sleep(remaining);
+            }
         }
+        Ok(())
+    })();
+
+    // Deterministic teardown sequence:
+    // 1. Stop XWayland first (suppresses automatic restarts during shutdown).
+    if let Some(ref mut xw) = xwayland {
+        xw.shutdown(&mut state);
     }
+    // 2. Gracefully stop any compositor-owned kylver-shell child process.
+    shell_supervisor.shutdown(Duration::from_secs(2));
+    // 3. (DRM-only CTM and explicit-sync release cleanup is N/A in nested backend.)
+    // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.
+    drop(ipc_server.take());
+    drop(listener);
+    // 5. Unset exported systemd user session environment keys if published on startup.
+    if session_env_published {
+        let _ = session_env_sync.unset_session_env();
+    }
+    // 6. Emit STOPPING=1 via SdNotifyGuard drop.
+    drop(sd_notify);
+    drop(signal_watcher);
 
     info!(wayland_display = %socket_name, "kylver Stage B nested dev compositor exited");
-    Ok(())
+    loop_result
 }
 
 #[cfg(test)]
@@ -1845,6 +1954,8 @@ mod tests {
         event::{ElementState, MouseButton, MouseScrollDelta},
         keyboard::{KeyCode, NativeKeyCode, PhysicalKey},
     };
+
+    use crate::state::ClientState;
 
     use super::*;
 

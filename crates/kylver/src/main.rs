@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use kylver_compositor::{BackendKind, CompositorConfig};
+use kylver_compositor::{BackendKind, CompositorConfig, ShellOwnershipMode};
 use kylver_core::Size;
 use tracing_subscriber::EnvFilter;
 
@@ -73,9 +73,73 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_shell: bool,
 
+    /// Run as a full login session entrypoint (display manager / TTY bootstrap via systemd or
+    /// standalone in-process supervision).
+    #[arg(long, default_value_t = false)]
+    session: bool,
+
+    /// Delegate `kylver-shell` lifecycle to `systemd --user` (`kylver-shell.service`) and
+    /// authenticate external shell connections via `SO_PEERCRED` + `/proc/<pid>/exe`.
+    #[arg(long, default_value_t = false, conflicts_with = "no_shell")]
+    external_shell: bool,
+
+    /// Explicit `kylver-shell` binary path used for both spawning and `SO_PEERCRED` canonical
+    /// executable verification.
+    #[arg(long)]
+    shell_bin: Option<PathBuf>,
+
+    /// Force standalone in-process session mode even when `systemd --user` is active.
+    #[arg(long, default_value_t = false)]
+    no_systemd: bool,
+
+    /// Skip native Freedesktop XDG autostart execution during standalone `--session` startup.
+    #[arg(long, default_value_t = false)]
+    no_autostart: bool,
+
+    /// Skip optional `gnome-keyring-daemon` unlock and environment probing during `--session`
+    /// startup.
+    #[arg(long, default_value_t = false)]
+    no_keyring: bool,
+
     /// Optional command (and arguments) to spawn inside the compositor once ready.
     #[arg(last = true)]
     spawn: Vec<String>,
+}
+
+impl Cli {
+    fn shell_ownership(&self) -> ShellOwnershipMode {
+        if self.no_shell {
+            ShellOwnershipMode::Disabled
+        } else if self.external_shell {
+            ShellOwnershipMode::ExternalSystemd
+        } else {
+            ShellOwnershipMode::CompositorOwned
+        }
+    }
+
+    fn into_compositor_config(self) -> CompositorConfig {
+        let shell_ownership = self.shell_ownership();
+        CompositorConfig {
+            backend: self.backend.into(),
+            socket_name: self.socket,
+            initial_size: Size::new(self.width, self.height),
+            spawn_command: self.spawn,
+            ready_file: self.ready_file,
+            layouts_dir: self.layouts_dir,
+            workflows_dir: self.workflows_dir,
+            active_layout: self.layout,
+            control_socket: self.control_socket,
+            user_theme_path: None,
+            keybinds_path: None,
+            settings_socket_path: None,
+            shell_ownership,
+            shell_binary: self.shell_bin,
+            session_mode: self.session,
+            allow_systemd_session: !self.no_systemd,
+            enable_autostart: self.session && !self.no_autostart,
+            enable_keyring: self.session && !self.no_keyring,
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -86,21 +150,98 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let config = CompositorConfig {
-        backend: cli.backend.into(),
-        socket_name: cli.socket,
-        initial_size: Size::new(cli.width, cli.height),
-        spawn_command: cli.spawn,
-        ready_file: cli.ready_file,
-        layouts_dir: cli.layouts_dir,
-        workflows_dir: cli.workflows_dir,
-        active_layout: cli.layout,
-        control_socket: cli.control_socket,
-        user_theme_path: None,
-        keybinds_path: None,
-        settings_socket_path: None,
-        spawn_shell: !cli.no_shell,
-    };
+    kylver_compositor::run(cli.into_compositor_config())
+}
 
-    kylver_compositor::run(config)
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use clap::Parser;
+    use kylver_compositor::{BackendKind, ShellOwnershipMode};
+
+    use super::Cli;
+
+    #[test]
+    fn default_cli_uses_compositor_owned_shell_without_session_mode() {
+        let cli = Cli::try_parse_from(["kylver", "--backend", "headless"])
+            .expect("parse default CLI flags");
+        let cfg = cli.into_compositor_config();
+        assert_eq!(cfg.backend, BackendKind::Headless);
+        assert_eq!(cfg.shell_ownership, ShellOwnershipMode::CompositorOwned);
+        assert_eq!(cfg.shell_binary, None);
+        assert!(!cfg.session_mode);
+        assert!(cfg.allow_systemd_session);
+        assert!(!cfg.enable_autostart);
+        assert!(!cfg.enable_keyring);
+    }
+
+    #[test]
+    fn external_shell_conflicts_with_no_shell() {
+        let err = Cli::try_parse_from(["kylver", "--external-shell", "--no-shell"])
+            .expect_err("--external-shell must conflict with --no-shell");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn external_shell_and_shell_bin_configure_external_systemd_mode() {
+        let cli = Cli::try_parse_from([
+            "kylver",
+            "--backend",
+            "headless",
+            "--external-shell",
+            "--shell-bin",
+            "/usr/local/bin/kylver-shell",
+        ])
+        .expect("parse --external-shell and --shell-bin");
+        let cfg = cli.into_compositor_config();
+        assert_eq!(cfg.shell_ownership, ShellOwnershipMode::ExternalSystemd);
+        assert_eq!(
+            cfg.shell_binary,
+            Some(PathBuf::from("/usr/local/bin/kylver-shell"))
+        );
+        assert!(!cfg.session_mode);
+        assert!(!cfg.enable_autostart);
+        assert!(!cfg.enable_keyring);
+    }
+
+    #[test]
+    fn no_shell_sets_disabled_ownership() {
+        let cli = Cli::try_parse_from(["kylver", "--backend", "headless", "--no-shell"])
+            .expect("parse --no-shell");
+        let cfg = cli.into_compositor_config();
+        assert_eq!(cfg.shell_ownership, ShellOwnershipMode::Disabled);
+    }
+
+    #[test]
+    fn session_flag_enables_session_defaults_and_honors_opt_out_flags() {
+        let cli = Cli::try_parse_from(["kylver", "--session", "--backend", "headless"])
+            .expect("parse --session defaults");
+        let cfg = cli.into_compositor_config();
+        assert!(cfg.session_mode);
+        assert!(cfg.allow_systemd_session);
+        assert!(cfg.enable_autostart);
+        assert!(cfg.enable_keyring);
+        assert_eq!(cfg.shell_ownership, ShellOwnershipMode::CompositorOwned);
+
+        let standalone = Cli::try_parse_from([
+            "kylver",
+            "--session",
+            "--backend",
+            "headless",
+            "--no-systemd",
+            "--no-autostart",
+            "--no-keyring",
+        ])
+        .expect("parse --session opt-out flags");
+        let standalone_cfg = standalone.into_compositor_config();
+        assert!(standalone_cfg.session_mode);
+        assert!(!standalone_cfg.allow_systemd_session);
+        assert!(!standalone_cfg.enable_autostart);
+        assert!(!standalone_cfg.enable_keyring);
+        assert_eq!(
+            standalone_cfg.shell_ownership,
+            ShellOwnershipMode::CompositorOwned
+        );
+    }
 }

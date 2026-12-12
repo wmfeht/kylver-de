@@ -82,7 +82,7 @@ fn headless_capture_ipc_screenshot_recording_and_screencopy_work() {
         backend: BackendKind::Headless,
         initial_size: Size::new(1280, 720),
         control_socket: Some(control_sock.clone()),
-        spawn_shell: false,
+        shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
         ..CompositorConfig::default()
     })
     .expect("spawn headless compositor");

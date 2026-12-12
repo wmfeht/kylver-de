@@ -429,6 +429,9 @@ pub struct KylverState {
     pub shell_restart_count: u32,
     /// Cumulative number of compositor-initiated XWayland restarts in this session.
     pub xwayland_restart_count: u32,
+    /// Set to `true` when `ControlRequest::ShellRestart` requests an immediate supervised
+    /// `kylver-shell` restart in [`ShellOwnershipMode::CompositorOwned`] mode.
+    pub pending_shell_restart: bool,
     /// Unprivileged `kylver_rune_surface_v1` protocol server state for standalone GPU-free
     /// `xdg_toplevel` apps rendering via `memfd` Rune rings.
     pub rune_surfaces: RuneSurfaceState,
@@ -842,6 +845,7 @@ impl KylverState {
             shell_supervisor_status: SupervisorStatus::Disabled,
             shell_restart_count: 0,
             xwayland_restart_count: 0,
+            pending_shell_restart: false,
             rune_surfaces,
             capture,
             perf: PerfMonitor::new(),
@@ -1337,6 +1341,12 @@ impl KylverState {
         self.shell_ownership_mode = mode;
         self.shell_supervisor_status = status;
         self.shell_restart_count = restart_count;
+    }
+
+    /// Consumes and returns any queued `ControlRequest::ShellRestart` request.
+    #[must_use]
+    pub fn take_pending_shell_restart(&mut self) -> bool {
+        std::mem::take(&mut self.pending_shell_restart)
     }
 
     /// Returns structured summaries of all managed top-level windows across all workspaces.

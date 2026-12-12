@@ -99,8 +99,10 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    CompositorConfig, SdNotifyGuard,
+    CompositorConfig, SdNotifyGuard, ShellOwnershipMode, ShellSupervisor,
+    autostart::AutostartRunner,
     backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, StageBRenderOptions, StageBSceneHost},
+    build_session_env,
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     ctm::DrmCtmController,
     cursor_theme::{CursorThemeCache, ssd_cursor_to_cursor_icon},
@@ -109,7 +111,11 @@ use crate::{
     monitors::{
         MonitorConfigStore, PendingOutputChange, is_internal_connector, logical_output_size,
     },
-    shell_protocol::{ShellPanelRecord, spawn_trusted_shell},
+    poll_shell_supervisor,
+    session::SessionEnvSync,
+    shell_protocol::{ExternalShellTrustConfig, ShellPanelRecord, classify_accepted_client},
+    signals::ShutdownSignalWatcher,
+    spawn_initial_command,
     ssd_input::{
         SsdCursorIcon, SsdPointerOutcome, build_ssd_window_spec_with_policy,
         route_ssd_button_press_with_policy,
@@ -989,6 +995,10 @@ impl DrmRuntime {
 /// Returns an error if `libseat`, primary GPU DRM/GBM/Vulkan initialization, connector mode
 /// selection, `libinput`, or the Wayland listening socket fails.
 pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
+    let signal_watcher = Arc::new(
+        ShutdownSignalWatcher::new().context("failed to register POSIX shutdown signal watcher")?,
+    );
+
     let (mut session, session_notifier) = LibSeatSession::new().context(
         "failed to open libseat session (launch from a Linux VT with seatd or systemd-logind)",
     )?;
@@ -1369,6 +1379,24 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
     }
 
+    let signal_poll_fd = signal_watcher.poll_fd()?;
+    let cb_signal_watcher = Arc::clone(&signal_watcher);
+    handle
+        .insert_source(
+            Generic::new(signal_poll_fd, Interest::READ, TriggerMode::Level),
+            move |_, _, rt| {
+                if let Some(sig) = cb_signal_watcher.drain_signal() {
+                    info!(
+                        signal = %sig,
+                        "received shutdown signal; stopping DRM compositor"
+                    );
+                    rt.state.should_quit = true;
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| anyhow::anyhow!("failed to register shutdown signal source: {err}"))?;
+
     let (dbus_ping, dbus_ping_source) =
         ping::make_ping().context("failed to create D-Bus wakeup ping")?;
     handle
@@ -1381,30 +1409,73 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         })),
     );
 
-    if let Some(path) = config.ready_file.as_deref() {
-        crate::write_ready_file(path, &socket_name)?;
-    }
+    let external_trust = (config.shell_ownership == ShellOwnershipMode::ExternalSystemd)
+        .then(|| ExternalShellTrustConfig::for_current_user(config.shell_binary.as_deref()));
 
-    let mut shell_child = None;
-    if config.spawn_shell {
-        match spawn_trusted_shell(&display.handle(), None, &socket_name) {
-            Ok((_client, child)) => {
-                shell_child = Some(child);
-            }
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to spawn trusted kylver-shell on DRM; continuing without shell chrome"
-                );
-            }
+    let session_env = build_session_env(
+        &socket_name,
+        ipc_server.as_ref().map(IpcServer::socket_path),
+        config.enable_keyring,
+    );
+    let session_env_pairs = session_env.as_pairs();
+    let session_env_sync = SessionEnvSync::new();
+    let session_env_published = if !state.headless_mode {
+        let report = session_env_sync.publish_startup(&session_env);
+        debug!(
+            systemd_updated = report.systemd_updated,
+            dbus_updated = report.dbus_updated,
+            "published compositor startup session environment"
+        );
+        report.systemd_updated
+    } else {
+        false
+    };
+
+    let mut shell_supervisor =
+        ShellSupervisor::with_defaults(config.shell_ownership, config.shell_binary.clone());
+    state.sync_shell_supervisor_telemetry(
+        shell_supervisor.mode(),
+        shell_supervisor.status(),
+        shell_supervisor.restart_count(),
+    );
+
+    if let Some(path) = config.ready_file.as_deref()
+        && let Err(err) = crate::write_ready_file(path, &socket_name)
+    {
+        if let Some(ref mut xw) = xwayland {
+            xw.shutdown(&mut state);
         }
+        drop(ipc_server);
+        drop(listener);
+        drop(event_loop);
+        if session_env_published {
+            let _ = session_env_sync.unset_session_env();
+        }
+        drop(signal_watcher);
+        return Err(err);
     }
 
     let ctm = DrmCtmController::probe(&drm, selected.crtc);
 
+    let sd_notify =
+        SdNotifyGuard::notify_ready(&format!("kylver DRM compositor listening on {socket_name}"));
+
+    shell_supervisor.start_initial(
+        &display.handle(),
+        &socket_name,
+        &session_env_pairs,
+        Instant::now(),
+    );
+    state.sync_shell_supervisor_telemetry(
+        shell_supervisor.mode(),
+        shell_supervisor.status(),
+        shell_supervisor.restart_count(),
+    );
+
     info!(
         wayland_display = %socket_name,
         control_socket = ?ipc_server.as_ref().map(IpcServer::socket_path),
+        shell_ownership = shell_supervisor.mode().as_str(),
         connector = %selected.name,
         width = output_size.width,
         height = output_size.height,
@@ -1416,9 +1487,20 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         workflows = ?state.workflow_registry.loaded_ids(),
         "kylver Stage B Vulkan DRM compositor started (Ctrl+Alt+F1..F12: switch VT, Mod+Return: terminal, Mod+1..5: workspaces, Mod+W: close, Mod+Shift+E: quit)"
     );
-    crate::spawn_initial_command(&config.spawn_command, &socket_name);
-    let _sd_notify =
-        SdNotifyGuard::notify_ready(&format!("kylver DRM compositor listening on {socket_name}"));
+    spawn_initial_command(&config.spawn_command, &session_env);
+
+    if config.enable_autostart && !state.headless_mode {
+        let systemd_autostart_active = session_env_sync.is_systemd_autostart_active();
+        let report =
+            AutostartRunner::launch_if_not_systemd_managed(&session_env, systemd_autostart_active);
+        debug!(
+            skipped_systemd = report.skipped_systemd,
+            launched = report.launched_immediate.len(),
+            delayed = report.scheduled_delayed.len(),
+            failed = report.failed.len(),
+            "completed XDG autostart evaluation"
+        );
+    }
 
     let mut rt = DrmRuntime {
         state,
@@ -1473,201 +1555,242 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut clients = Vec::new();
     let mut animating = false;
 
-    while !rt.state.should_quit {
-        let pending_panel_work = rt.state.shell.has_pending_commits()
-            && (!rt.last_frame_direct_scanout || !rt.active_overlay_planes.is_empty());
-        let has_render_work = rt.needs_redraw
-            || animating
-            || rt.scene.has_active_crossfades()
-            || rt.scene.has_active_wallpaper_animation()
-            || pending_panel_work
-            || rt.state.rune_surfaces.has_pending_commits()
-            || rt.state.capture.has_work_due()
-            || rt.scene.capture_readback.in_flight_count() > 0
-            || rt.first_frame;
-        let has_async_wait = rt.state.shell.any_wants_next_frame()
-            || rt.state.rune_surfaces.any_wants_next_frame()
-            || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
-            || !rt.pending_release_syncs.is_empty();
-        let base_timeout = if !rt.session_active {
-            Duration::from_millis(500)
-        } else if has_render_work && !rt.vblank_pending {
-            Duration::ZERO
-        } else if has_async_wait {
-            Duration::from_millis(16)
-        } else if has_render_work || rt.vblank_pending {
-            Duration::from_millis(32)
-        } else {
-            Duration::from_millis(250)
-        };
-        let mut wait_timeout = if rt.session_active {
-            match rt.state.capture.next_recording_wait() {
-                Some(rec_wait) => base_timeout.min(rec_wait),
-                None => base_timeout,
+    if let Some(sig) = signal_watcher.drain_signal() {
+        info!(
+            signal = %sig,
+            "received shutdown signal during startup; stopping DRM compositor"
+        );
+        rt.state.should_quit = true;
+    }
+
+    let loop_result: anyhow::Result<()> = (|| {
+        while !rt.state.should_quit {
+            let pending_panel_work = rt.state.shell.has_pending_commits()
+                && (!rt.last_frame_direct_scanout || !rt.active_overlay_planes.is_empty());
+            let has_render_work = rt.needs_redraw
+                || animating
+                || rt.scene.has_active_crossfades()
+                || rt.scene.has_active_wallpaper_animation()
+                || pending_panel_work
+                || rt.state.rune_surfaces.has_pending_commits()
+                || rt.state.capture.has_work_due()
+                || rt.scene.capture_readback.in_flight_count() > 0
+                || rt.first_frame;
+            let has_async_wait = rt.state.shell.any_wants_next_frame()
+                || rt.state.rune_surfaces.any_wants_next_frame()
+                || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
+                || !rt.pending_release_syncs.is_empty();
+            let base_timeout = if !rt.session_active {
+                Duration::from_millis(500)
+            } else if has_render_work && !rt.vblank_pending {
+                Duration::ZERO
+            } else if has_async_wait {
+                Duration::from_millis(16)
+            } else if has_render_work || rt.vblank_pending {
+                Duration::from_millis(32)
+            } else {
+                Duration::from_millis(250)
+            };
+            let mut wait_timeout = if rt.session_active {
+                match rt.state.capture.next_recording_wait() {
+                    Some(rec_wait) => base_timeout.min(rec_wait),
+                    None => base_timeout,
+                }
+            } else {
+                base_timeout
+            };
+            if rt.session_active && !rt.vblank_pending {
+                if rt.state.has_visible_pending_frame_callbacks() {
+                    let interval = drm_frame_interval(rt.state.output_info.refresh_mhz);
+                    let remaining = interval.saturating_sub(rt.last_client_frame_cb.elapsed());
+                    wait_timeout = wait_timeout.min(remaining);
+                } else if rt.state.has_inactive_pending_frame_callbacks() {
+                    let remaining = INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
+                        .saturating_sub(rt.last_inactive_frame_cb.elapsed());
+                    wait_timeout = wait_timeout.min(remaining);
+                }
             }
-        } else {
-            base_timeout
-        };
-        if rt.session_active && !rt.vblank_pending {
-            if rt.state.has_visible_pending_frame_callbacks() {
-                let interval = drm_frame_interval(rt.state.output_info.refresh_mhz);
-                let remaining = interval.saturating_sub(rt.last_client_frame_cb.elapsed());
-                wait_timeout = wait_timeout.min(remaining);
-            } else if rt.state.has_inactive_pending_frame_callbacks() {
-                let remaining = INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
-                    .saturating_sub(rt.last_inactive_frame_cb.elapsed());
-                wait_timeout = wait_timeout.min(remaining);
+            let now = Instant::now();
+            if let Some(shell_wait) = shell_supervisor.next_wakeup(now) {
+                wait_timeout = wait_timeout.min(shell_wait);
             }
-        }
+            if let Some(xw_wait) = xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)) {
+                wait_timeout = wait_timeout.min(xw_wait);
+            }
 
-        event_loop
-            .dispatch(Some(wait_timeout), &mut rt)
-            .context("DRM calloop dispatch failed")?;
+            event_loop
+                .dispatch(Some(wait_timeout), &mut rt)
+                .context("DRM calloop dispatch failed")?;
 
-        if rt.state.should_quit {
-            break;
-        }
+            if rt.state.should_quit {
+                break;
+            }
 
-        while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
-            match display
-                .handle()
-                .insert_client(stream, Arc::new(ClientState::default()))
+            while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
+                let client_state = classify_accepted_client(
+                    &stream,
+                    config.shell_ownership,
+                    external_trust.as_ref(),
+                );
+                match display
+                    .handle()
+                    .insert_client(stream, Arc::new(client_state))
+                {
+                    Ok(client) => clients.push(client),
+                    Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+                }
+            }
+
+            display
+                .dispatch_clients(&mut rt.state)
+                .context("Wayland client dispatch failed")?;
+            register_pending_syncobj_sources(&mut rt);
+            if rt.state.take_inactive_sync_commit() {
+                signal_inactive_workspace_explicit_sync_points(&rt.state);
+            }
+
+            if let Some(ref mut xw) = xwayland {
+                xw.dispatch(&mut rt.state);
+            }
+
+            if let Some(ref mut srv) = rt.ipc_server
+                && srv.poll(&mut rt.state)
             {
-                Ok(client) => clients.push(client),
-                Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+                rt.needs_redraw = true;
             }
-        }
 
-        display
-            .dispatch_clients(&mut rt.state)
-            .context("Wayland client dispatch failed")?;
-        register_pending_syncobj_sources(&mut rt);
-        if rt.state.take_inactive_sync_commit() {
-            signal_inactive_workspace_explicit_sync_points(&rt.state);
-        }
+            if poll_shell_supervisor(
+                &mut shell_supervisor,
+                &display.handle(),
+                &mut rt.state,
+                &socket_name,
+                &session_env_pairs,
+                true,
+            ) {
+                rt.needs_redraw = true;
+            }
 
-        if let Some(ref mut xw) = xwayland {
-            xw.dispatch(&mut rt.state);
-        }
+            if rt.dbus_bridge.poll(&mut rt.state) {
+                rt.needs_redraw = true;
+            }
 
-        if let Some(ref mut srv) = rt.ipc_server
-            && srv.poll(&mut rt.state)
-        {
-            rt.needs_redraw = true;
-        }
+            rt.state.poll_plugin_reloads();
+            let _ = rt.state.poll_capture_completions();
+            if !rt.pending_release_syncs.is_empty() {
+                let _ = rt.pending_release_syncs.poll_completed();
+            }
 
-        if rt.dbus_bridge.poll(&mut rt.state) {
-            rt.needs_redraw = true;
-        }
+            if let Some(change) = rt.state.take_pending_output_change() {
+                apply_drm_output_change(&mut rt, &change);
+            }
 
-        rt.state.poll_plugin_reloads();
-        let _ = rt.state.poll_capture_completions();
-        if !rt.pending_release_syncs.is_empty() {
-            let _ = rt.pending_release_syncs.poll_completed();
-        }
-
-        if let Some(change) = rt.state.take_pending_output_change() {
-            apply_drm_output_change(&mut rt, &change);
-        }
-
-        if rt.state.take_needs_redraw() {
-            rt.needs_redraw = true;
-        }
-
-        if rt.session_active && !rt.vblank_pending {
-            animating = rt.state.tick_animations();
             if rt.state.take_needs_redraw() {
                 rt.needs_redraw = true;
             }
 
-            let pending_panel_render = rt.state.shell.has_pending_commits()
-                && (!rt.last_frame_direct_scanout || !rt.active_overlay_planes.is_empty());
-            let deco_updated = rt.scene.sync_window_decorations(
-                rt.panel_host.context(),
-                rt.panel_host.context_generation(),
-                &mut rt.state,
-            );
-            let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
-            let should_render = rt.needs_redraw
-                || animating
-                || pending_panel_render
-                || deco_updated
-                || wallpaper_updated
-                || rt.state.rune_surfaces.has_pending_commits()
-                || rt.scene.has_active_crossfades()
-                || rt.first_frame;
+            if rt.session_active && !rt.vblank_pending {
+                animating = rt.state.tick_animations();
+                if rt.state.take_needs_redraw() {
+                    rt.needs_redraw = true;
+                }
 
-            if should_render {
-                render_drm_frame(&mut rt);
-                rt.panel_host.advance_frame();
-                let _ = rt
-                    .panel_host
-                    .reclaim_idle_renderers(PANEL_RENDERER_IDLE_RECLAIM_FRAMES);
-            } else if rt.state.capture.has_work_due()
-                || rt.scene.capture_readback.in_flight_count() > 0
-            {
-                rt.state.process_wgpu_captures(
-                    &mut rt.scene,
-                    &mut rt.panel_host,
-                    None,
-                    !rt.hw_cursor.is_active(),
+                let pending_panel_render = rt.state.shell.has_pending_commits()
+                    && (!rt.last_frame_direct_scanout || !rt.active_overlay_planes.is_empty());
+                let deco_updated = rt.scene.sync_window_decorations(
+                    rt.panel_host.context(),
+                    rt.panel_host.context_generation(),
+                    &mut rt.state,
                 );
-            }
+                let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
+                let should_render = rt.needs_redraw
+                    || animating
+                    || pending_panel_render
+                    || deco_updated
+                    || wallpaper_updated
+                    || rt.state.rune_surfaces.has_pending_commits()
+                    || rt.scene.has_active_crossfades()
+                    || rt.first_frame;
 
-            // If no DRM pageflip was queued (e.g. empty damage or render error), release any
-            // deferred panel/rune-surface `frame_done` acknowledgements immediately and pace
-            // pending visible Wayland client `wl_surface.frame` callbacks to monitor refresh so
-            // empty-damage commits never stall client animations.
-            if !rt.vblank_pending {
+                if should_render {
+                    render_drm_frame(&mut rt);
+                    rt.panel_host.advance_frame();
+                    let _ = rt
+                        .panel_host
+                        .reclaim_idle_renderers(PANEL_RENDERER_IDLE_RECLAIM_FRAMES);
+                } else if rt.state.capture.has_work_due()
+                    || rt.scene.capture_readback.in_flight_count() > 0
+                {
+                    rt.state.process_wgpu_captures(
+                        &mut rt.scene,
+                        &mut rt.panel_host,
+                        None,
+                        !rt.hw_cursor.is_active(),
+                    );
+                }
+
+                // If no DRM pageflip was queued (e.g. empty damage or render error), release any
+                // deferred panel/rune-surface `frame_done` acknowledgements immediately and pace
+                // pending visible Wayland client `wl_surface.frame` callbacks to monitor refresh so
+                // empty-damage commits never stall client animations.
+                if !rt.vblank_pending {
+                    rt.state.shell.flush_frame_dones();
+                    rt.state.rune_surfaces.flush_frame_dones();
+                    if rt.state.has_visible_pending_frame_callbacks()
+                        && rt.last_client_frame_cb.elapsed()
+                            >= drm_frame_interval(rt.state.output_info.refresh_mhz)
+                    {
+                        rt.state.send_visible_frame_callbacks();
+                        rt.last_client_frame_cb = Instant::now();
+                    }
+                }
+                if rt.state.has_inactive_pending_frame_callbacks()
+                    && rt.last_inactive_frame_cb.elapsed()
+                        >= INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
+                {
+                    signal_inactive_workspace_explicit_sync_points(&rt.state);
+                    rt.state.send_inactive_frame_callbacks();
+                    rt.last_inactive_frame_cb = Instant::now();
+                }
+            } else if !rt.session_active {
+                // While switched away to another VT, never leave `kylver-shell` or explicit-sync
+                // Wayland clients blocked on pending commits or release timeline points.
+                signal_all_surface_explicit_sync_points(&rt.state);
+                rt.state.ack_headless_shell_frames();
                 rt.state.shell.flush_frame_dones();
                 rt.state.rune_surfaces.flush_frame_dones();
-                if rt.state.has_visible_pending_frame_callbacks()
-                    && rt.last_client_frame_cb.elapsed()
-                        >= drm_frame_interval(rt.state.output_info.refresh_mhz)
-                {
-                    rt.state.send_visible_frame_callbacks();
-                    rt.last_client_frame_cb = Instant::now();
-                }
             }
-            if rt.state.has_inactive_pending_frame_callbacks()
-                && rt.last_inactive_frame_cb.elapsed() >= INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
-            {
-                signal_inactive_workspace_explicit_sync_points(&rt.state);
-                rt.state.send_inactive_frame_callbacks();
-                rt.last_inactive_frame_cb = Instant::now();
-            }
-        } else if !rt.session_active {
-            // While switched away to another VT, never leave `kylver-shell` or explicit-sync
-            // Wayland clients blocked on pending commits or release timeline points.
-            signal_all_surface_explicit_sync_points(&rt.state);
-            rt.state.ack_headless_shell_frames();
-            rt.state.shell.flush_frame_dones();
-            rt.state.rune_surfaces.flush_frame_dones();
-        }
 
-        if let Some(child) = shell_child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    warn!(?status, "trusted kylver-shell process exited on DRM");
-                    shell_child = None;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(error = %err, "failed to poll trusted kylver-shell exit status");
-                    shell_child = None;
-                }
-            }
+            display
+                .flush_clients()
+                .context("Wayland client flush failed")?;
         }
+        Ok(())
+    })();
 
-        display
-            .flush_clients()
-            .context("Wayland client flush failed")?;
+    // Deterministic teardown sequence:
+    // 1. Stop XWayland first (suppresses automatic restarts during shutdown).
+    if let Some(ref mut xw) = xwayland {
+        xw.shutdown(&mut rt.state);
     }
-
+    // 2. Gracefully stop any compositor-owned kylver-shell child process.
+    shell_supervisor.shutdown(Duration::from_secs(2));
+    // 3. Reset hardware CTM and signal any pending explicit-sync release timelines.
     rt.ctm.reset(&rt.drm, rt.crtc);
     rt.pending_release_syncs.signal_all_and_clear();
+    // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.
+    drop(rt.ipc_server.take());
+    drop(listener);
+    // 5. Unset exported systemd user session environment keys if published on startup.
+    if session_env_published {
+        let _ = session_env_sync.unset_session_env();
+    }
+    // 6. Emit STOPPING=1 via SdNotifyGuard drop.
+    drop(sd_notify);
+    drop(event_loop);
+    drop(signal_watcher);
+
     info!(wayland_display = %socket_name, "kylver Stage B DRM compositor exited");
-    Ok(())
+    loop_result
 }
 
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
