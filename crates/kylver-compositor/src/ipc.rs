@@ -458,8 +458,7 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 | ControlRequest::Lock { .. }
                 | ControlRequest::Dpms { .. }
                 | ControlRequest::Input {
-                    command: InputCommand::Status
-                        | InputCommand::LayoutGet
+                    command: InputCommand::LayoutGet
                         | InputCommand::LayoutNext
                         | InputCommand::LayoutPrev
                         | InputCommand::LayoutSet { .. }
@@ -2194,6 +2193,34 @@ mod tests {
         );
         assert!(locked_snap.focused_window_id.is_none());
         assert!(locked_snap.overview.is_none());
+        assert!(
+            locked_snap.input.devices.is_empty(),
+            "locked Status must redact connected input devices"
+        );
+        assert!(
+            state.public_compositor_snapshot().input.devices.is_empty(),
+            "public_compositor_snapshot must redact connected input devices while locked"
+        );
+
+        // Safe keyboard layout query/switch commands remain allowed while locked so users can pick
+        // their XKB layout when entering their lock password.
+        for allowed_input_cmd in [
+            InputCommand::LayoutGet,
+            InputCommand::LayoutNext,
+            InputCommand::LayoutPrev,
+            InputCommand::LayoutSet {
+                target: "0".to_owned(),
+            },
+        ] {
+            let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+                &mut state,
+                ControlRequest::Input {
+                    command: allowed_input_cmd.clone(),
+                },
+            ) else {
+                panic!("{allowed_input_cmd:?} must remain allowed while locked");
+            };
+        }
 
         let DispatchOutcome::Immediate(ControlResponse::Ok {
             data: Some(lock_status_data),
@@ -2347,6 +2374,56 @@ mod tests {
                 },
                 ControlRequest::NightLight {
                     command: NightLightCommand::Get,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Status,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Devices,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Reload,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::KeyboardSet {
+                        layout: Some("us".to_owned()),
+                        variant: None,
+                        model: None,
+                        options: None,
+                        repeat_delay: None,
+                        repeat_rate: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::TouchpadSet {
+                        tap: Some(false),
+                        tap_button_map: None,
+                        natural_scroll: None,
+                        click_method: None,
+                        scroll_method: None,
+                        dwt: None,
+                        accel_speed: None,
+                        accel_profile: None,
+                        middle_emulation: None,
+                        left_handed: None,
+                        scroll_factor: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::PointerSet {
+                        accel_speed: Some(0.0),
+                        accel_profile: None,
+                        natural_scroll: None,
+                        left_handed: None,
+                        middle_emulation: None,
+                        scroll_factor: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::CursorSet {
+                        theme: Some("Adwaita".to_owned()),
+                        size: None,
+                    },
                 },
                 ControlRequest::Quit,
             ];

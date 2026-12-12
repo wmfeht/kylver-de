@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -903,6 +904,71 @@ impl InputConfigOverride {
         Self::from_toml_str(&raw)
     }
 
+    /// Returns a normalized copy with strings trimmed, numeric ranges clamped, non-finite floats
+    /// sanitized, and per-device overrides normalized.
+    ///
+    /// An explicit empty or whitespace-only `cursor.theme` is preserved as `Some(String::new())`
+    /// so user overrides can intentionally clear a lower-layer theme setting.
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        Self {
+            keyboard: self.keyboard.map(|kb| KeyboardConfigOverride {
+                rules: kb.rules.map(|v| v.trim().to_owned()),
+                model: kb.model.map(|v| v.trim().to_owned()),
+                layout: kb.layout.map(|v| v.trim().to_owned()),
+                variant: kb.variant.map(|v| v.trim().to_owned()),
+                options: kb.options.map(|v| v.trim().to_owned()),
+                repeat_delay: kb
+                    .repeat_delay
+                    .map(|v| v.clamp(MIN_REPEAT_DELAY_MS, MAX_REPEAT_DELAY_MS)),
+                repeat_rate: kb
+                    .repeat_rate
+                    .map(|v| v.clamp(MIN_REPEAT_RATE, MAX_REPEAT_RATE)),
+                numlock_by_default: kb.numlock_by_default,
+            }),
+            touchpad: self.touchpad.map(|tp| TouchpadConfigOverride {
+                accel_speed: tp.accel_speed.map(|v| {
+                    clamp_finite_f64(v, MIN_ACCEL_SPEED, MAX_ACCEL_SPEED, DEFAULT_ACCEL_SPEED)
+                }),
+                scroll_factor: tp.scroll_factor.map(|v| {
+                    clamp_finite_f64(
+                        v,
+                        MIN_SCROLL_FACTOR,
+                        MAX_SCROLL_FACTOR,
+                        DEFAULT_SCROLL_FACTOR,
+                    )
+                }),
+                ..tp
+            }),
+            pointer: self.pointer.map(|ptr| PointerConfigOverride {
+                accel_speed: ptr.accel_speed.map(|v| {
+                    clamp_finite_f64(v, MIN_ACCEL_SPEED, MAX_ACCEL_SPEED, DEFAULT_ACCEL_SPEED)
+                }),
+                scroll_factor: ptr.scroll_factor.map(|v| {
+                    clamp_finite_f64(
+                        v,
+                        MIN_SCROLL_FACTOR,
+                        MAX_SCROLL_FACTOR,
+                        DEFAULT_SCROLL_FACTOR,
+                    )
+                }),
+                ..ptr
+            }),
+            cursor: self.cursor.map(|cur| CursorConfigOverride {
+                theme: cur.theme.map(|v| v.trim().to_owned()),
+                size: cur.size.map(|s| s.clamp(MIN_CURSOR_SIZE, MAX_CURSOR_SIZE)),
+                hide_when_typing: cur.hide_when_typing,
+                inactive_timeout_ms: cur.inactive_timeout_ms,
+            }),
+            gestures: self.gestures,
+            devices: self
+                .devices
+                .into_iter()
+                .map(DeviceOverrideConfig::normalized)
+                .collect(),
+        }
+    }
+
     /// Serializes this sparse [`InputConfigOverride`] to a human-readable TOML document.
     ///
     /// # Errors
@@ -1230,12 +1296,9 @@ impl InputConfigStore {
             return Ok(guard.clone());
         };
 
-        let mut ov = if user_path.exists() {
-            InputConfigOverride::from_toml_file(user_path)?
-        } else {
-            InputConfigOverride::default()
-        };
+        let mut ov = read_override_if_exists(user_path)?.unwrap_or_default();
         mutate(&mut ov);
+        ov = ov.normalized();
 
         let serialized = ov.to_toml_string_pretty()?;
         atomic_write_string(user_path, &serialized)?;
@@ -1304,6 +1367,17 @@ fn trim_non_empty(value: Option<String>) -> Option<String> {
     })
 }
 
+fn read_override_if_exists(path: &Path) -> Result<Option<InputConfigOverride>, TokenError> {
+    match fs::read_to_string(path) {
+        Ok(raw) => InputConfigOverride::from_toml_str(&raw).map(Some),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(TokenError::Io {
+            path: path.display().to_string(),
+            message: err.to_string(),
+        }),
+    }
+}
+
 fn load_merged_input_config_graceful(
     system_paths: &[PathBuf],
     user_path: Option<&Path>,
@@ -1328,22 +1402,22 @@ fn load_merged_input_config_strict(
 ) -> Result<InputConfig, TokenError> {
     let mut config = InputConfig::default();
     for path in system_paths {
-        if path.exists() {
-            let ov = InputConfigOverride::from_toml_file(path)?;
+        if let Some(ov) = read_override_if_exists(path)? {
             ov.apply_to(&mut config);
         }
     }
     if let Some(path) = user_path
-        && path.exists()
+        && let Some(ov) = read_override_if_exists(path)?
     {
-        let ov = InputConfigOverride::from_toml_file(path)?;
         ov.apply_to(&mut config);
     }
     Ok(config.normalized())
 }
 
 fn atomic_write_string(path: &Path, content: &str) -> Result<(), TokenError> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|err| TokenError::Io {
             path: parent.display().to_string(),
             message: err.to_string(),
@@ -1355,10 +1429,33 @@ fn atomic_write_string(path: &Path, content: &str) -> Result<(), TokenError> {
         .unwrap_or("input.toml");
     let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp_path, content).map_err(|err| TokenError::Io {
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let mut file = open_opts.open(&tmp_path).map_err(|err| TokenError::Io {
         path: tmp_path.display().to_string(),
         message: err.to_string(),
     })?;
+
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(TokenError::Io {
+            path: tmp_path.display().to_string(),
+            message: err.to_string(),
+        });
+    }
+    drop(file);
+
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(TokenError::Io {
@@ -1595,6 +1692,12 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
             "wacom intuos pro m"
         ));
 
+        // Multi-byte UTF-8 case folding and `?` single-codepoint matching:
+        assert!(device_pattern_matches("Mäuse*日本語?", "mäuse Pro 日本語A"));
+        assert!(device_pattern_matches("MÄUSE*日本語?", "mäuse 日本語5"));
+        assert!(!device_pattern_matches("Mäuse*日本語?", "mäuse 日本語AB"));
+        assert!(!device_pattern_matches("Mäuse*日本語?", "mäuse 日本語"));
+
         // Adversarial ReDoS-style pattern must finish in linear/polynomial time without hanging.
         let evil_pat = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
         let evil_txt = "a".repeat(256);
@@ -1821,5 +1924,110 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["input.toml".to_owned()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&user_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn update_user_override_normalizes_values_on_disk_and_preserves_empty_cursor_theme() {
+        let dir = TempDir::new().expect("tempdir");
+        let sys_path = dir.path().join("sys/input.toml");
+        let user_path = dir.path().join("user/input.toml");
+        fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+        fs::write(&sys_path, "[cursor]\ntheme = \"Breeze\"\n").expect("write sys");
+
+        let store = InputConfigStore::load_from_paths(Some(sys_path), Some(user_path.clone()));
+        assert_eq!(
+            store.snapshot().config.cursor.theme.as_deref(),
+            Some("Breeze")
+        );
+
+        let snap = store
+            .update_user_override(|ov| {
+                let kb = ov.keyboard.get_or_insert_default();
+                kb.layout = Some("  us,de  ".to_owned());
+                kb.repeat_delay = Some(10);
+                kb.repeat_rate = Some(999);
+
+                let tp = ov.touchpad.get_or_insert_default();
+                tp.accel_speed = Some(f64::NAN);
+                tp.scroll_factor = Some(50.0);
+
+                let ptr = ov.pointer.get_or_insert_default();
+                ptr.accel_speed = Some(-5.0);
+                ptr.scroll_factor = Some(f64::INFINITY);
+
+                let cur = ov.cursor.get_or_insert_default();
+                cur.theme = Some("   ".to_owned());
+                cur.size = Some(4);
+
+                ov.devices.push(DeviceOverrideConfig {
+                    match_name: Some("  *Mouse*  ".to_owned()),
+                    accel_speed: Some(f64::NEG_INFINITY),
+                    scroll_factor: Some(0.01),
+                    calibration_matrix: Some([1.0, f32::NAN, 0.0, 0.0, 1.0, 0.0]),
+                    ..DeviceOverrideConfig::default()
+                });
+            })
+            .expect("normalized update_user_override");
+
+        // In-memory snapshot reflects normalized values and clears system cursor.theme.
+        assert_eq!(snap.config.cursor.theme, None);
+        assert_eq!(snap.config.cursor.size, Some(MIN_CURSOR_SIZE));
+
+        // Persisted TOML on disk must also contain strictly normalized, finite values and an
+        // explicit empty `cursor.theme = ""` so reloading continues to clear the system layer.
+        let disk_ov =
+            InputConfigOverride::from_toml_file(&user_path).expect("parse persisted override");
+        let kb = disk_ov.keyboard.expect("keyboard override");
+        assert_eq!(kb.layout.as_deref(), Some("us,de"));
+        assert_eq!(kb.repeat_delay, Some(MIN_REPEAT_DELAY_MS));
+        assert_eq!(kb.repeat_rate, Some(MAX_REPEAT_RATE));
+
+        let tp = disk_ov.touchpad.expect("touchpad override");
+        assert_eq!(tp.accel_speed, Some(DEFAULT_ACCEL_SPEED));
+        assert_eq!(tp.scroll_factor, Some(MAX_SCROLL_FACTOR));
+
+        let ptr = disk_ov.pointer.expect("pointer override");
+        assert_eq!(ptr.accel_speed, Some(MIN_ACCEL_SPEED));
+        assert_eq!(ptr.scroll_factor, Some(DEFAULT_SCROLL_FACTOR));
+
+        let cur = disk_ov.cursor.expect("cursor override");
+        assert_eq!(cur.theme.as_deref(), Some(""));
+        assert_eq!(cur.size, Some(MIN_CURSOR_SIZE));
+
+        assert_eq!(disk_ov.devices.len(), 1);
+        assert_eq!(disk_ov.devices[0].match_name.as_deref(), Some("*Mouse*"));
+        assert_eq!(disk_ov.devices[0].accel_speed, Some(DEFAULT_ACCEL_SPEED));
+        assert_eq!(disk_ov.devices[0].scroll_factor, Some(MIN_SCROLL_FACTOR));
+        assert_eq!(disk_ov.devices[0].calibration_matrix, None);
+    }
+
+    #[test]
+    fn non_not_found_read_errors_propagate_without_clobbering() {
+        let dir = TempDir::new().expect("tempdir");
+        // Point `user_path` at an existing directory so `fs::read_to_string` fails with a
+        // non-`NotFound` error (EISDIR) rather than being treated as an absent file.
+        let user_dir_as_file = dir.path().join("input.toml");
+        fs::create_dir(&user_dir_as_file).expect("mkdir directory at user_path");
+
+        let store = InputConfigStore::load_from_paths(None, Some(user_dir_as_file.clone()));
+        assert!(matches!(store.reload(), Err(TokenError::Io { .. })));
+        assert!(matches!(
+            store.update_user_override(|ov| {
+                ov.keyboard.get_or_insert_default().layout = Some("de".to_owned());
+            }),
+            Err(TokenError::Io { .. })
+        ));
+        assert!(user_dir_as_file.is_dir());
     }
 }

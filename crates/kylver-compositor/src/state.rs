@@ -1464,8 +1464,9 @@ impl KylverState {
     /// session D-Bus consumers.
     ///
     /// While the session is locked (`Locking`, `Locked`, or `LockedCrashed`), open window titles,
-    /// app IDs, focused window ID, and overview state are redacted so background processes cannot
-    /// enumerate desktop contents.
+    /// app IDs, focused window ID, overview state, and connected input devices are redacted so
+    /// background processes cannot enumerate desktop contents or attached hardware (keyboard layout
+    /// state remains available for lock-screen indicators).
     #[must_use]
     pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
         let mut snapshot = self.compositor_snapshot();
@@ -1473,6 +1474,7 @@ impl KylverState {
             snapshot.windows.clear();
             snapshot.focused_window_id = None;
             snapshot.overview = None;
+            snapshot.input.devices.clear();
             snapshot.locked = true;
         }
         snapshot

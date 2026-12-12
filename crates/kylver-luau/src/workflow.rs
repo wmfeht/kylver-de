@@ -1143,6 +1143,27 @@ function M.setup(kylver)
     kylver.bind("Mod+Ctrl+3", function(_ctx)
         return { kylver.action.cycle_keyboard_layout(1.5) }
     end)
+    kylver.bind("Mod+Ctrl+4", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(0 / 0) }
+    end)
+    kylver.bind("Mod+Ctrl+5", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(math.huge) }
+    end)
+    kylver.bind("Mod+Ctrl+6", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(-math.huge) }
+    end)
+    kylver.bind("Mod+Ctrl+7", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(2 ^ 31) }
+    end)
+    kylver.bind("Mod+Ctrl+8", function(_ctx)
+        return { kylver.action.set_keyboard_layout(2 ^ 32) }
+    end)
+    kylver.bind("Mod+Ctrl+9", function(_ctx)
+        return { kylver.action.set_keyboard_layout(0 / 0) }
+    end)
+    kylver.bind("Mod+Ctrl+0", function(_ctx)
+        return { kylver.action.set_keyboard_layout(math.huge) }
+    end)
 end
 return M
 "#,
@@ -1153,8 +1174,6 @@ return M
         let next_chord = KeyChord::parse("Mod+Space").expect("parse Mod+Space");
         let prev_chord = KeyChord::parse("Mod+Shift+Space").expect("parse Mod+Shift+Space");
         let set_chord = KeyChord::parse("Mod+Ctrl+1").expect("parse Mod+Ctrl+1");
-        let bad_neg_index = KeyChord::parse("Mod+Ctrl+2").expect("parse Mod+Ctrl+2");
-        let bad_float_delta = KeyChord::parse("Mod+Ctrl+3").expect("parse Mod+Ctrl+3");
 
         assert_eq!(
             plugin.trigger(&next_chord, &ctx).expect("trigger next"),
@@ -1168,13 +1187,23 @@ return M
             plugin.trigger(&set_chord, &ctx).expect("trigger set"),
             Some(vec![Action::SetKeyboardLayoutIndex(2)])
         );
-        assert!(
-            plugin.trigger(&bad_neg_index, &ctx).is_err(),
-            "negative layout index must be rejected"
-        );
-        assert!(
-            plugin.trigger(&bad_float_delta, &ctx).is_err(),
-            "fractional delta must be rejected"
-        );
+
+        for (chord_str, reason) in [
+            ("Mod+Ctrl+2", "negative layout index"),
+            ("Mod+Ctrl+3", "fractional delta"),
+            ("Mod+Ctrl+4", "NaN (0/0) delta"),
+            ("Mod+Ctrl+5", "+inf (math.huge) delta"),
+            ("Mod+Ctrl+6", "-inf (-math.huge) delta"),
+            ("Mod+Ctrl+7", "out-of-range i32 (2^31) delta"),
+            ("Mod+Ctrl+8", "out-of-range u32 (2^32) index"),
+            ("Mod+Ctrl+9", "NaN (0/0) index"),
+            ("Mod+Ctrl+0", "+inf (math.huge) index"),
+        ] {
+            let chord = KeyChord::parse(chord_str).expect("parse invalid test chord");
+            assert!(
+                plugin.trigger(&chord, &ctx).is_err(),
+                "{reason} must be rejected"
+            );
+        }
     }
 }
