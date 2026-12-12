@@ -1,0 +1,7642 @@
+//! Unified Stage B single-pass Vulkan/`wgpu` scene host, buffer synchronization, frosted-glass
+//! backdrop blur scheduling, in-compositor Rune SSD integration, and Direct Scanout evaluation.
+//!
+//! [`StageBSceneHost`] owns all per-output Stage B GPU caches and pipelines ([`SceneCompositor`],
+//! [`BackdropBlurPipeline`], [`DmabufImportCache`], [`ShmTextureCache`],
+//! [`SinglePixelTextureCache`], [`AsyncCaptureReadback`], [`SsdSceneBuilder`],
+//! [`SsdHoverState`], and [`DirectScanoutStats`]) and encodes an entire compositor frame (dirty
+//! `kylver-shell` panels, in-compositor `kylver-ssd` chrome, client surfaces, resize crossfades,
+//! scissor-clipped frosted-glass backdrop blur, drop shadows, overlays, and cursor) into a single
+//! `wgpu::Queue::submit` batch.
+
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+use kylver_core::{
+    Anchor, DecorationStyle, GradientKind, OVERVIEW_FILTER_HUD_INSET, Rect, Size, TabStripSpec,
+    WindowId, WindowPose,
+};
+use kylver_gpu::{
+    AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, CaptureCropRect,
+    CapturePixelFormat, CaptureReadbackResult, CaptureSlotTicket, ClientBufferId, ClientDmabufDesc,
+    DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, DirectScanoutDecision,
+    DirectScanoutFallbackReason, DirectScanoutStats, DmabufImportCache, DmabufPlaneDesc,
+    ExternalTextureRef, GpuError, GradientRingDraw, ImportedClientTexture, MAX_DMABUF_PLANES,
+    MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker, OverlayBlockerKind,
+    PanelId, ScanoutCandidateSurface, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
+    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat,
+    ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
+    encode_foreign_queue_acquire, encode_foreign_queue_release, evaluate_direct_scanout,
+};
+use kylver_protocol::{
+    shm_ring::PanelGlassSpec,
+    wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole},
+};
+use kylver_ssd::{
+    CompiledOverviewHud, CompiledPass, CompiledTabIndicator, CompiledWindowLabel,
+    DEFAULT_LABEL_HEIGHT, DecorationPass, OverviewEmptyStateSpec, OverviewFilterBarSpec,
+    RenderMode, SsdEngine, SsdMetrics, SsdNegotiationPolicy, SsdSceneBuilder, SsdWindowSpec,
+    WindowLabelSpec,
+};
+use kylver_tokens::{Rgba, SemanticTokens};
+use rune::render::Instance;
+use smithay::{
+    backend::{
+        allocator::Buffer as AllocatorBuffer,
+        renderer::utils::{
+            Buffer as RendererBuffer, CommitCounter, RendererSurfaceStateUserData,
+            with_renderer_surface_state,
+        },
+    },
+    desktop::PopupManager,
+    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
+    reexports::wayland_server::{
+        Resource,
+        backend::ObjectId,
+        protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface},
+    },
+    utils::{IsAlive, Logical, Physical, Point, Rectangle, Transform},
+    wayland::{
+        compositor::{
+            BufferAssignment, SubsurfaceCachedState, SurfaceAttributes, SurfaceData,
+            TraversalAction, with_states, with_surface_tree_downward, with_surface_tree_upward,
+        },
+        dmabuf::get_dmabuf,
+        shm::{BufferData, with_buffer_contents},
+        single_pixel_buffer::get_single_pixel_buffer,
+    },
+};
+use tracing::{debug, trace, warn};
+
+use crate::{
+    capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
+    cursor_theme::{CursorThemeCache, ssd_cursor_to_cursor_icon},
+    rune_surface::MAX_RUNE_SURFACE_DIMENSION,
+    shell_protocol::ShellPanelRecord,
+    ssd_input::{SsdCursorIcon, SsdHoverState, build_ssd_window_spec_with_policy},
+    state::{KylverState, managed_window_metadata, window_geometry_offset},
+    wallpaper::WallpaperRenderer,
+    xwayland::ManagedWindow,
+};
+
+/// Duration of the Niri-style ease-out crossfade when a client commits a newly resized frame.
+pub const RESIZE_CROSSFADE_DURATION: Duration = Duration::from_millis(120);
+
+/// Software pointer cursor sprite width in pixels.
+pub const CURSOR_WIDTH: i32 = 16;
+/// Software pointer cursor sprite height in pixels.
+pub const CURSOR_HEIGHT: i32 = 22;
+
+/// Reserved [`ClientBufferId`] for the software pointer arrow uploaded once into
+/// [`ShmTextureCache`]. Client buffer IDs wrap before `u64::MAX - 16`.
+const SOFTWARE_CURSOR_BUFFER_ID: ClientBufferId = ClientBufferId(u64::MAX);
+
+/// Two reserved [`ClientBufferId`] slots for Layer 0 decoded wallpaper crossfade textures.
+const WALLPAPER_BUFFER_IDS: [ClientBufferId; 2] =
+    [ClientBufferId(u64::MAX - 1), ClientBufferId(u64::MAX - 2)];
+
+/// External texture ID reserved for the intermediate backdrop-blur render target when the output
+/// target texture lacks [`wgpu::TextureUsages::TEXTURE_BINDING`].
+const INTERMEDIATE_SCENE_VIEW_ID: u64 = 1;
+
+/// Reserved [`BackdropBlurPipeline`] source ID for `StageBSceneHost`'s internal pooled
+/// intermediate blur target. Caller-supplied [`StageBRenderOptions::target_source_key`] values
+/// with `source_id == BLUR_INTERMEDIATE_SOURCE_ID` (`u64::MAX`) are filtered out to prevent any
+/// bind-group namespace collision.
+const BLUR_INTERMEDIATE_SOURCE_ID: u64 = u64::MAX;
+
+/// Semi-transparent backdrop scrim rendered behind managed windows while overview mode is active.
+const OVERVIEW_SCRIM_COLOR: [f32; 4] = [0.03, 0.04, 0.06, 0.38];
+
+/// Vertical gap (px) between an overview window card's bottom edge and its label pill.
+const OVERVIEW_LABEL_GAP: i32 = 12;
+
+/// Vertical top margin (px) below the top bar for the overview live-filter bar pill.
+const OVERVIEW_FILTER_BAR_TOP_MARGIN: i32 = 16;
+
+/// Alpha for scroll-drag drop-zone preview highlights.
+const DROP_PREVIEW_ALPHA: f32 = 0.22;
+
+/// Filtering options controlling which elements are rendered in a Stage B frame pass (live display
+/// presentation vs capture-filtered screenshot/recording/screencopy passes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageBRenderOptions {
+    /// Whether the pointer cursor (client cursor surface or software arrow sprite) should be drawn.
+    pub include_cursor: bool,
+    /// When `true`, omits `capture-overlay` and `capture-hud` shell panels so screenshots and
+    /// recordings never capture their own chrome.
+    pub exclude_capture_ui: bool,
+    /// When `Some(id)`, isolates rendering to the specified window (and its popups) without shell
+    /// panels or other overlapping windows.
+    pub only_window: Option<WindowId>,
+    /// Optional stable `(source_id, generation)` key identifying the caller's `target_view` when
+    /// it supports `TEXTURE_BINDING` (e.g. a DRM [`kylver_gpu::ScanoutSlot`]), enabling
+    /// [`BackdropBlurPipeline::encode_region_backdrop_cached`] to reuse its source `BindGroup`
+    /// across steady-state frames with zero allocations.
+    ///
+    /// Note: `source_id == u64::MAX` is reserved for `StageBSceneHost`'s internal intermediate
+    /// blur target and falls back cleanly to an uncached bind group if supplied by a caller.
+    pub target_source_key: Option<(u64, u64)>,
+}
+
+impl StageBRenderOptions {
+    /// Default options for live display presentation (`include_cursor = true`, no filtering).
+    #[must_use]
+    pub const fn display() -> Self {
+        Self {
+            include_cursor: true,
+            exclude_capture_ui: false,
+            only_window: None,
+            target_source_key: None,
+        }
+    }
+}
+
+impl Default for StageBRenderOptions {
+    fn default() -> Self {
+        Self::display()
+    }
+}
+
+/// Per-frame telemetry returned by [`StageBSceneHost::render_frame_into_view`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StageBFrameReport {
+    /// Number of dirty out-of-process `kylver-shell` panels rasterized in this frame.
+    pub dirty_panels_encoded: usize,
+    /// Number of [`SceneCompositor::encode_pass`] render passes encoded into the command encoder.
+    pub scene_passes_encoded: usize,
+    /// Cumulative frosted-glass backdrop blur and drop-shadow statistics for this frame.
+    pub blur_stats: BlurPassStats,
+    /// Scene compositor draw and cache statistics for this frame.
+    pub compositor_stats: SceneCompositorStats,
+    /// Number of active client DMA-BUF textures bracketed by foreign-queue barriers.
+    pub active_dmabuf_count: usize,
+    /// Whether an intermediate texture was used because the output target lacked
+    /// [`wgpu::TextureUsages::TEXTURE_BINDING`].
+    pub used_intermediate_blur_target: bool,
+}
+
+/// Resolved GPU texture metadata for a single committed Wayland surface after
+/// [`StageBSceneHost::sync_surface_buffers`].
+#[derive(Debug, Clone)]
+pub struct ResolvedSurfaceBuffer {
+    /// Texture lookup key in [`SceneCompositor`]'s caches.
+    pub texture_key: SceneTextureKey,
+    /// Stable compositor buffer ID for DMA-BUF / `wl_shm` buffers (`None` for transient
+    /// `wp_single_pixel_buffer_v1` buffers cached by color value).
+    pub buffer_id: Option<ClientBufferId>,
+    /// Backing buffer dimensions in buffer pixels.
+    pub buffer_size: (u32, u32),
+    /// Logical surface destination dimensions (`wp_viewport` or `buffer_size / buffer_scale`).
+    pub surface_size: (i32, i32),
+    /// Normalized `[0.0, 1.0]` UV source rectangle (honoring `wp_viewport::set_source`).
+    pub src_uv: Rect,
+    /// Surface commit counter captured when inspecting `RendererSurfaceState` (`None` on fallback
+    /// `SurfaceAttributes` path).
+    pub commit: Option<CommitCounter>,
+    /// Whether this surface is backed by a zero-copy imported Linux DMA-BUF.
+    pub is_dmabuf: bool,
+    /// DRM `(fourcc, modifier)` format pair when `is_dmabuf` is `true`.
+    pub dmabuf_format: Option<(u32, u64)>,
+    /// Buffer orientation transform reported by the Wayland surface.
+    pub buffer_transform: OutputTransform,
+    /// Whether the surface is fully opaque (opaque pixel format or full-surface opaque region).
+    pub is_opaque: bool,
+    /// Retained Smithay `Buffer` (`Arc<InnerBuffer>`) handle for zero-copy DMA-BUF surfaces so
+    /// resize crossfades keep the previous DMA-BUF alive (delaying `wl_buffer::release`) until the
+    /// fade expires.
+    held_buffer: Option<RendererBuffer>,
+}
+
+/// Snapshot of synchronized client surface textures produced by
+/// [`StageBSceneHost::sync_surface_buffers`].
+#[derive(Debug, Default)]
+pub struct SyncedSurfaceBuffers {
+    /// Map from `wl_surface` [`ObjectId`] to its resolved GPU texture metadata.
+    pub surfaces: HashMap<ObjectId, ResolvedSurfaceBuffer>,
+    /// Deduplicated list of active DMA-BUF [`ClientBufferId`]s referenced this frame for
+    /// foreign-queue acquire/release barriers.
+    pub active_dmabuf_ids: Vec<ClientBufferId>,
+}
+
+impl SyncedSurfaceBuffers {
+    /// Looks up the resolved buffer metadata for `surface`, if synchronized.
+    #[must_use]
+    pub fn get(&self, surface: &WlSurface) -> Option<&ResolvedSurfaceBuffer> {
+        self.surfaces.get(&surface.id())
+    }
+}
+
+struct PooledRenderTarget {
+    // Field order is load-bearing: `view` MUST drop before `texture`.
+    view: wgpu::TextureView,
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    generation: u64,
+}
+
+impl PooledRenderTarget {
+    fn new(
+        device: &wgpu::Device,
+        label: &'static str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        generation: u64,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            view,
+            texture,
+            width,
+            height,
+            format,
+            generation,
+        }
+    }
+
+    fn matches(&self, width: u32, height: u32, format: wgpu::TextureFormat) -> bool {
+        self.width == width && self.height == height && self.format == format
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StageBWindowSnapshot {
+    commit: Option<CommitCounter>,
+    committed_size: Size,
+    texture_key: SceneTextureKey,
+    surface_size: (i32, i32),
+    src_uv: Rect,
+    geo_offset: Point<i32, Logical>,
+    held_buffer: Option<RendererBuffer>,
+}
+
+#[derive(Debug, Clone)]
+struct StageBResizeCrossfade {
+    old_texture_key: SceneTextureKey,
+    old_surface_size: (i32, i32),
+    old_src_uv: Rect,
+    old_geo_offset: Point<i32, Logical>,
+    _held_buffer: Option<RendererBuffer>,
+    started_at: Instant,
+    duration: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveCrossfadeDraw {
+    texture_key: SceneTextureKey,
+    surface_size: (i32, i32),
+    src_uv: Rect,
+    geo_offset: Point<i32, Logical>,
+    alpha: f32,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSsdDraw {
+    window_id: WindowId,
+    pose: WindowPose,
+    start: usize,
+    end: usize,
+    content_revision: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WindowDecorationPlan {
+    client_radii: [f32; 4],
+    underlay: Option<(DecorationSurfaceId, RenderMode, u32, u32)>,
+    overlay: Option<(DecorationSurfaceId, RenderMode, u32, u32)>,
+    label: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    tab_indicator: Option<(DecorationSurfaceId, i32, i32, u32, u32, u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecorationSyncKey {
+    ctx_gen: u64,
+    ssd_revision: u64,
+    geometry_revision: u64,
+    metadata_revision: u64,
+    theme_rev: u64,
+    animations_enabled: bool,
+    out_w: u32,
+    live_window_count: usize,
+    overview_active: bool,
+    overview_selected: Option<WindowId>,
+    overview_hovered: Option<WindowId>,
+    overview_workspace: u32,
+    overview_filter_hash: u64,
+    overview_matched_count: usize,
+    overview_total_count: usize,
+}
+
+fn fnv1a_hash_str(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in s.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Unified Stage B GPU scene host owning all per-output compositing, blur, client import, SSD,
+/// Luau decoration rendering, wallpaper crossfading, capture readback, and Direct Scanout state.
+pub struct StageBSceneHost {
+    /// Single-pass `wgpu` scene compositor with dynamic uniform slab and bind-group cache.
+    pub compositor: SceneCompositor,
+    /// Lazily allocated scissor-clipped frosted-glass backdrop blur & analytical drop shadow pass.
+    pub backdrop_blur: BackdropBlurPipeline,
+    /// In-compositor GPU host for Luau decorations (9-slice borders/shadows, gradient rings,
+    /// overview label pills, Niri tab strip indicators, and overview filter/empty-state HUDs).
+    pub decoration_host: DecorationRenderHost,
+    /// Compositor-native async still-image wallpaper decoder and crossfade state machine.
+    pub wallpaper: WallpaperRenderer,
+    /// Zero-copy imported client DMA-BUF texture cache.
+    pub dmabuf_cache: DmabufImportCache,
+    /// Uploaded `wl_shm` CPU-backed client texture cache (plus software pointer cursor & wallpaper).
+    pub shm_cache: ShmTextureCache,
+    /// Bounded 1×1 texture cache for `wp_single_pixel_buffer_v1` surfaces.
+    pub single_pixel_cache: SinglePixelTextureCache,
+    /// Pooled double-buffered async/sync offscreen capture readback ring.
+    pub capture_readback: AsyncCaptureReadback,
+    /// CPU-only Rune Server-Side Decoration (SSD) layout engine & per-window instance cache.
+    pub ssd_builder: SsdSceneBuilder,
+    /// Pointer hover state over SSD chrome zones (drives hover highlights and cursor feedback).
+    pub ssd_hover: SsdHoverState,
+    /// Per-output Direct Scanout decision telemetry.
+    pub scanout_stats: DirectScanoutStats,
+
+    ssd_negotiation: SsdNegotiationPolicy,
+    retired_surface_buffers: HashMap<ObjectId, (ObjectId, ClientBufferId)>,
+    shm_commits: HashMap<(ObjectId, ClientBufferId), CommitCounter>,
+    fallback_surfaces: HashMap<ObjectId, ResolvedSurfaceBuffer>,
+    window_snapshots: HashMap<WindowId, StageBWindowSnapshot>,
+    crossfades: HashMap<WindowId, StageBResizeCrossfade>,
+    cursor_theme: CursorThemeCache,
+    uploaded_cursor: Option<(CursorIcon, u32, u32, i32, i32)>,
+    wallpaper_slots: [(ClientBufferId, Option<u64>); 2],
+    window_decorations: HashMap<WindowId, WindowDecorationPlan>,
+    overview_filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    overview_empty_state: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    deco_view_ids: HashMap<DecorationSurfaceId, (u64, u64)>,
+    next_deco_view_id: u64,
+    deco_ctx_generation: u64,
+    last_deco_sync_key: Option<DecorationSyncKey>,
+    #[cfg(test)]
+    pub(crate) deco_sync_full_runs: u64,
+    intermediate_target: Option<PooledRenderTarget>,
+    capture_target: Option<PooledRenderTarget>,
+    next_target_generation: u64,
+    cached_theme: Option<(u64, SemanticTokens, SsdMetrics)>,
+    ssd_instance_scratch: Vec<Instance>,
+    live_ids_scratch: HashSet<WindowId>,
+    active_dmabuf_set_scratch: HashSet<ClientBufferId>,
+    visited_surfaces_scratch: HashSet<ObjectId>,
+    root_surfaces_scratch: Vec<WlSurface>,
+    all_surfaces_scratch: Vec<WlSurface>,
+    pruned_retired_scratch: Vec<ClientBufferId>,
+    scanout_candidates_scratch: Vec<ScanoutCandidateSurface>,
+    scanout_blockers_scratch: Vec<OverlayBlocker>,
+    scanout_ordered_scratch: Vec<(WindowId, WindowPose)>,
+    ordered_windows_scratch: Vec<OrderedVisibleWindow>,
+    seen_windows_scratch: HashSet<WindowId>,
+    window_ssd_specs_scratch: HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
+    active_fades_scratch: HashMap<WindowId, ActiveCrossfadeDraw>,
+}
+
+impl StageBSceneHost {
+    /// Creates a new [`StageBSceneHost`] backed by the shared [`VulkanHostContext`] device.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`, or
+    /// [`GpuError::RendererInit`] if initializing [`DecorationRenderHost`] fails.
+    pub fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
+        let compositor = SceneCompositor::new(ctx)?;
+        let decoration_host = DecorationRenderHost::new_internal_texture(ctx)?;
+        Ok(Self {
+            compositor,
+            backdrop_blur: BackdropBlurPipeline::new(),
+            decoration_host,
+            wallpaper: WallpaperRenderer::new(),
+            dmabuf_cache: DmabufImportCache::new(),
+            shm_cache: ShmTextureCache::new(),
+            single_pixel_cache: SinglePixelTextureCache::new(),
+            capture_readback: AsyncCaptureReadback::new(),
+            ssd_builder: SsdSceneBuilder::new(),
+            ssd_hover: SsdHoverState::new(),
+            scanout_stats: DirectScanoutStats::new(),
+            ssd_negotiation: SsdNegotiationPolicy::default(),
+            retired_surface_buffers: HashMap::new(),
+            shm_commits: HashMap::new(),
+            fallback_surfaces: HashMap::new(),
+            window_snapshots: HashMap::new(),
+            crossfades: HashMap::new(),
+            cursor_theme: CursorThemeCache::from_env(),
+            uploaded_cursor: None,
+            wallpaper_slots: [
+                (WALLPAPER_BUFFER_IDS[0], None),
+                (WALLPAPER_BUFFER_IDS[1], None),
+            ],
+            window_decorations: HashMap::new(),
+            overview_filter_bar: None,
+            overview_empty_state: None,
+            deco_view_ids: HashMap::new(),
+            next_deco_view_id: INTERMEDIATE_SCENE_VIEW_ID + 1,
+            deco_ctx_generation: 0,
+            last_deco_sync_key: None,
+            #[cfg(test)]
+            deco_sync_full_runs: 0,
+            intermediate_target: None,
+            capture_target: None,
+            next_target_generation: 1,
+            cached_theme: None,
+            ssd_instance_scratch: Vec::new(),
+            live_ids_scratch: HashSet::new(),
+            active_dmabuf_set_scratch: HashSet::new(),
+            visited_surfaces_scratch: HashSet::new(),
+            root_surfaces_scratch: Vec::new(),
+            all_surfaces_scratch: Vec::new(),
+            pruned_retired_scratch: Vec::new(),
+            scanout_candidates_scratch: Vec::new(),
+            scanout_blockers_scratch: Vec::new(),
+            scanout_ordered_scratch: Vec::new(),
+            ordered_windows_scratch: Vec::new(),
+            seen_windows_scratch: HashSet::new(),
+            window_ssd_specs_scratch: HashMap::new(),
+            active_fades_scratch: HashMap::new(),
+        })
+    }
+
+    /// Returns the active [`SsdNegotiationPolicy`] used for CSD/SSD decoration resolution.
+    #[must_use]
+    pub const fn ssd_negotiation(&self) -> SsdNegotiationPolicy {
+        self.ssd_negotiation
+    }
+
+    /// Updates the [`SsdNegotiationPolicy`] used when building window decorations.
+    pub fn set_ssd_negotiation(&mut self, policy: SsdNegotiationPolicy) {
+        self.ssd_negotiation = policy;
+    }
+
+    /// Returns `true` while any window has an in-flight zero-copy resize texture crossfade.
+    #[must_use]
+    pub fn has_active_crossfades(&self) -> bool {
+        !self.crossfades.is_empty()
+    }
+
+    /// Polls and synchronizes the compositor-native desktop wallpaper decoder and crossfade state
+    /// against `state`'s active theme tokens and output size.
+    ///
+    /// Returns `true` if a newly decoded wallpaper or crossfade step requires a redraw.
+    pub fn sync_wallpaper(&mut self, state: &KylverState) -> bool {
+        let snap = state.theme_store.snapshot();
+        let bg = snap.tokens.surface.base;
+        let bg_rgba = [
+            (bg.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (bg.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (bg.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ];
+        let out = state.core.output_size();
+        let out_w = u32::try_from(out.width.max(1)).unwrap_or(1);
+        let out_h = u32::try_from(out.height.max(1)).unwrap_or(1);
+        let changed = self.wallpaper.sync(
+            snap.tokens.wallpaper.as_deref(),
+            snap.tokens.wallpaper_fit,
+            out_w,
+            out_h,
+            bg_rgba,
+        );
+        changed || self.wallpaper.is_animating()
+    }
+
+    /// Returns `true` while a wallpaper background decode or crossfade transition is active.
+    #[must_use]
+    pub fn has_active_wallpaper_animation(&self) -> bool {
+        self.wallpaper.is_animating()
+    }
+
+    /// Clears all cached Luau decoration plans and external-view bindings (used on `GPU_LOST`).
+    pub fn clear_decorations(&mut self) {
+        self.window_decorations.clear();
+        self.overview_filter_bar = None;
+        self.overview_empty_state = None;
+        for &(view_id, _) in self.deco_view_ids.values() {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ExternalView(view_id));
+        }
+        self.deco_view_ids.clear();
+        self.last_deco_sync_key = None;
+    }
+
+    /// Returns the currently planned `(underlay, overlay)` [`DecorationSurfaceId`]s for `win_id`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn window_decoration_surface_ids(
+        &self,
+        win_id: WindowId,
+    ) -> (Option<DecorationSurfaceId>, Option<DecorationSurfaceId>) {
+        self.window_decorations
+            .get(&win_id)
+            .map_or((None, None), |p| {
+                (
+                    p.underlay.map(|(id, _, _, _)| id),
+                    p.overlay.map(|(id, _, _, _)| id),
+                )
+            })
+    }
+
+    /// Returns `true` if `decoration_host` currently retains a live GPU surface for `id`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_decoration_backing(&self, id: DecorationSurfaceId) -> bool {
+        self.deco_view_ids.contains_key(&id) && self.decoration_host.sampleable_view(id).is_some()
+    }
+
+    /// Synchronizes Luau window decorations (`SsdEngine` -> `DecorationRenderHost`), overview
+    /// window label pills, Niri-style tab strip indicators, and overview filter/empty-state HUDs
+    /// into Stage B `InternalTexture` surfaces on the shared `VkDevice`.
+    ///
+    /// Uses an O(1) `DecorationSyncKey` fast-path skip so idle/cursor-only frames execute zero
+    /// compilation and zero GPU work. Returns `true` if any GPU decoration surface was newly
+    /// rendered or updated.
+    pub fn sync_window_decorations(
+        &mut self,
+        ctx: &VulkanHostContext,
+        ctx_gen: u64,
+        state: &mut KylverState,
+    ) -> bool {
+        if ctx.gpu_lost() {
+            return false;
+        }
+
+        if self.deco_ctx_generation != 0 && self.deco_ctx_generation != ctx_gen {
+            if let Err(err) = self.decoration_host.handle_gpu_reset(ctx) {
+                warn!(error = %err, "failed to rebuild DecorationRenderHost after GPU reset");
+                return false;
+            }
+            self.clear_decorations();
+        }
+        self.deco_ctx_generation = ctx_gen;
+
+        let snap = state.theme_store.snapshot();
+        let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
+        let animations_enabled = snap.tokens.motion.animations_enabled;
+        let overview_active = state.core.is_overview_active();
+        let overview = state.core.overview();
+        let overview_selected = overview.selected;
+        let overview_hovered = overview.hovered;
+        let overview_workspace = overview.workspace;
+        let overview_matched_count = overview.items.len();
+        let overview_total_count = overview.all_items.len();
+        let out_w = u32::try_from(state.core.output_size().width.max(1)).unwrap_or(1);
+
+        let mut sync_key = DecorationSyncKey {
+            ctx_gen,
+            ssd_revision: state.ssd_engine.revision(),
+            geometry_revision: state.reconciler.geometry_revision(),
+            metadata_revision: state.metadata_revision(),
+            theme_rev,
+            animations_enabled,
+            out_w,
+            live_window_count: state.windows.len(),
+            overview_active,
+            overview_selected,
+            overview_hovered,
+            overview_workspace,
+            overview_filter_hash: fnv1a_hash_str(&overview.filter_query),
+            overview_matched_count,
+            overview_total_count,
+        };
+
+        if !state.decorations_dirty && self.last_deco_sync_key == Some(sync_key) {
+            return false;
+        }
+
+        #[cfg(test)]
+        {
+            self.deco_sync_full_runs += 1;
+        }
+
+        let overview_filter_query = overview.filter_query.clone();
+
+        self.decoration_host.begin_frame();
+        let live_ids: HashSet<WindowId> = state
+            .windows
+            .keys()
+            .copied()
+            .chain(state.core.window_order().iter().copied())
+            .collect();
+        for removed in self.decoration_host.prune_windows(&live_ids) {
+            self.evict_decoration_view_id(removed);
+        }
+
+        struct SyncWindowEntry {
+            id: WindowId,
+            vis_w: u32,
+            vis_h: u32,
+            in_overview: bool,
+            outgoing: bool,
+            title: String,
+            app_id: String,
+            badge: Option<String>,
+            tab_strip: Option<TabStripSpec>,
+        }
+
+        let entries: Vec<SyncWindowEntry> = state
+            .reconciler
+            .visible_windows(&state.core)
+            .into_iter()
+            .filter_map(|entry| {
+                if entry.pose.hidden || entry.pose.opacity <= 0.01 {
+                    return None;
+                }
+                let win = state.core.window(entry.id)?;
+                let vis_w = (entry.pose.rect.width * entry.pose.scale).round().max(1.0) as u32;
+                let vis_h = (entry.pose.rect.height * entry.pose.scale).round().max(1.0) as u32;
+                let (app_id, title) = if entry.in_overview {
+                    state
+                        .windows
+                        .get(&entry.id)
+                        .map(managed_window_metadata)
+                        .unwrap_or_else(|| (win.app_id.clone(), win.title.clone()))
+                } else {
+                    (String::new(), String::new())
+                };
+                let badge = if entry.in_overview {
+                    state.overview_badge_for_window(entry.id)
+                } else {
+                    None
+                };
+                let tab_strip = if entry.in_overview {
+                    None
+                } else {
+                    entry.pose.tab_strip.clone()
+                };
+                Some(SyncWindowEntry {
+                    id: entry.id,
+                    vis_w,
+                    vis_h,
+                    in_overview: entry.in_overview,
+                    outgoing: entry.outgoing,
+                    title,
+                    app_id,
+                    badge,
+                    tab_strip,
+                })
+            })
+            .collect();
+
+        let mut updated = false;
+        let mut next_plans = HashMap::new();
+
+        for entry in entries {
+            let is_transitioning = state
+                .ssd_engine
+                .is_window_transitioning(entry.id, animations_enabled);
+            let compiled = state.ssd_engine.compile_window(
+                entry.id,
+                entry.vis_w,
+                entry.vis_h,
+                animations_enabled,
+            );
+
+            let underlay = compiled.underlay.as_ref().and_then(|pass| {
+                self.sync_single_decoration_pass(
+                    ctx,
+                    entry.id,
+                    pass,
+                    is_transitioning,
+                    &mut updated,
+                )
+                .map(|meta| {
+                    (
+                        meta.surface_id,
+                        pass.mode,
+                        meta.target_width,
+                        meta.target_height,
+                    )
+                })
+            });
+
+            let overlay = compiled.overlay.as_ref().and_then(|pass| {
+                self.sync_single_decoration_pass(
+                    ctx,
+                    entry.id,
+                    pass,
+                    is_transitioning,
+                    &mut updated,
+                )
+                .map(|meta| {
+                    (
+                        meta.surface_id,
+                        pass.mode,
+                        meta.target_width,
+                        meta.target_height,
+                    )
+                })
+            });
+
+            let label = if entry.in_overview {
+                let spec = WindowLabelSpec {
+                    window_id: entry.id,
+                    title: entry.title,
+                    app_id: entry.app_id,
+                    badge: entry.badge,
+                    max_width: entry.vis_w,
+                    height: DEFAULT_LABEL_HEIGHT,
+                    selected: !entry.outgoing && overview_selected == Some(entry.id),
+                    hovered: !entry.outgoing && overview_hovered == Some(entry.id),
+                };
+                let compiled_label =
+                    state
+                        .ssd_engine
+                        .compile_window_label(&spec, &snap.tokens, theme_rev);
+                self.sync_window_label_pass(
+                    ctx,
+                    entry.id,
+                    &compiled_label,
+                    &state.ssd_engine,
+                    &mut updated,
+                )
+                .map(|meta| {
+                    (
+                        meta.surface_id,
+                        compiled_label.width,
+                        compiled_label.height,
+                        meta.target_width,
+                        meta.target_height,
+                    )
+                })
+            } else {
+                None
+            };
+
+            let tab_indicator = if !entry.in_overview
+                && let Some(ref tab_spec) = entry.tab_strip
+                && let Some(compiled_tab) = state.ssd_engine.compile_tab_indicator(
+                    tab_spec,
+                    entry.vis_w,
+                    entry.vis_h,
+                    &snap.tokens,
+                    theme_rev,
+                ) {
+                self.sync_tab_indicator_pass(ctx, entry.id, &compiled_tab, &mut updated)
+                    .map(|meta| {
+                        (
+                            meta.surface_id,
+                            compiled_tab.offset_x,
+                            compiled_tab.offset_y,
+                            compiled_tab.width,
+                            compiled_tab.height,
+                            meta.target_width,
+                            meta.target_height,
+                        )
+                    })
+            } else {
+                None
+            };
+
+            next_plans.insert(
+                entry.id,
+                WindowDecorationPlan {
+                    client_radii: compiled.client_radii,
+                    underlay,
+                    overlay,
+                    label,
+                    tab_indicator,
+                },
+            );
+        }
+
+        if overview_active {
+            let max_hud_width = out_w.saturating_sub(48).max(1);
+            if !overview_filter_query.is_empty() {
+                let spec = OverviewFilterBarSpec {
+                    query: overview_filter_query.clone(),
+                    matched_count: overview_matched_count,
+                    total_count: overview_total_count,
+                    workspace: overview_workspace,
+                    max_width: max_hud_width,
+                };
+                let compiled_bar =
+                    state
+                        .ssd_engine
+                        .compile_overview_filter_bar(&spec, &snap.tokens, theme_rev);
+                self.overview_filter_bar = self
+                    .sync_overview_hud_pass(
+                        ctx,
+                        true,
+                        &compiled_bar,
+                        &state.ssd_engine,
+                        &mut updated,
+                    )
+                    .map(|meta| {
+                        (
+                            meta.surface_id,
+                            compiled_bar.width,
+                            compiled_bar.height,
+                            meta.target_width,
+                            meta.target_height,
+                        )
+                    });
+            } else {
+                self.overview_filter_bar = None;
+            }
+
+            if overview_matched_count == 0 {
+                let spec = OverviewEmptyStateSpec {
+                    query: overview_filter_query,
+                    workspace: overview_workspace,
+                    max_width: max_hud_width,
+                };
+                let compiled_empty =
+                    state
+                        .ssd_engine
+                        .compile_overview_empty_state(&spec, &snap.tokens, theme_rev);
+                self.overview_empty_state = self
+                    .sync_overview_hud_pass(
+                        ctx,
+                        false,
+                        &compiled_empty,
+                        &state.ssd_engine,
+                        &mut updated,
+                    )
+                    .map(|meta| {
+                        (
+                            meta.surface_id,
+                            compiled_empty.width,
+                            compiled_empty.height,
+                            meta.target_width,
+                            meta.target_height,
+                        )
+                    });
+            } else {
+                self.overview_empty_state = None;
+            }
+        } else {
+            for removed in self.decoration_host.clear_overview_huds() {
+                self.evict_decoration_view_id(removed);
+            }
+            self.overview_filter_bar = None;
+            self.overview_empty_state = None;
+        }
+
+        let stale_ids: Vec<DecorationSurfaceId> = self
+            .deco_view_ids
+            .keys()
+            .copied()
+            .filter(|surf_id| match surf_id {
+                DecorationSurfaceId::WindowLabel { window_id } => !next_plans
+                    .get(window_id)
+                    .and_then(|plan| plan.label)
+                    .is_some_and(|(id, _, _, _, _)| id == *surf_id),
+                DecorationSurfaceId::TabIndicator { window_id } => !next_plans
+                    .get(window_id)
+                    .and_then(|plan| plan.tab_indicator)
+                    .is_some_and(|(id, _, _, _, _, _, _)| id == *surf_id),
+                DecorationSurfaceId::OverviewFilterBar => !self
+                    .overview_filter_bar
+                    .is_some_and(|(id, _, _, _, _)| id == *surf_id),
+                DecorationSurfaceId::OverviewEmptyState => !self
+                    .overview_empty_state
+                    .is_some_and(|(id, _, _, _, _)| id == *surf_id),
+                DecorationSurfaceId::NineSlicePatch(_)
+                | DecorationSurfaceId::WindowNineSlice { .. }
+                | DecorationSurfaceId::WindowFullFrame { .. } => false,
+            })
+            .collect();
+        for stale in stale_ids {
+            self.evict_decoration_view_id(stale);
+        }
+
+        self.window_decorations = next_plans;
+        sync_key.ssd_revision = state.ssd_engine.revision();
+        self.last_deco_sync_key = (!state.decorations_dirty).then_some(sync_key);
+        updated
+    }
+
+    fn register_decoration_output(&mut self, meta: DecorationDrawOutput, updated: &mut bool) {
+        if meta.rendered {
+            *updated = true;
+        }
+        let next_id = &mut self.next_deco_view_id;
+        let entry = self
+            .deco_view_ids
+            .entry(meta.surface_id)
+            .or_insert_with(|| {
+                let id = *next_id;
+                *next_id = next_id.wrapping_add(1).max(INTERMEDIATE_SCENE_VIEW_ID + 1);
+                (id, meta.target_generation)
+            });
+        entry.1 = meta.target_generation;
+    }
+
+    fn evict_decoration_view_id(&mut self, id: DecorationSurfaceId) {
+        if let Some((view_id, _)) = self.deco_view_ids.remove(&id) {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ExternalView(view_id));
+        }
+    }
+
+    fn sync_single_decoration_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        window_id: WindowId,
+        pass: &CompiledPass,
+        is_transitioning: bool,
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let gradient_draws: Vec<GradientRingDraw> = pass
+            .gradient_effects
+            .iter()
+            .map(|eff| GradientRingDraw {
+                rect: eff.rect,
+                radii: eff.radii,
+                widths: eff.widths,
+                is_conic: eff.kind == GradientKind::Conic,
+                angle_rad: eff.angle_rad,
+                stop_count: eff.stop_count,
+                stops: eff.stops,
+            })
+            .collect();
+
+        let pass_tag = match pass.pass {
+            DecorationPass::Underlay => 0_u8,
+            DecorationPass::Overlay => 1_u8,
+        };
+
+        let meta = match pass.mode {
+            RenderMode::NineSlice {
+                patch_width,
+                patch_height,
+                cache_key,
+                ..
+            } if is_transitioning => match self.decoration_host.render_window_nine_slice(
+                ctx,
+                window_id,
+                pass_tag,
+                cache_key,
+                patch_width,
+                patch_height,
+                &pass.instances,
+                &gradient_draws,
+            ) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    warn!(error = %err, "failed to render transient per-window 9-slice Rune decoration");
+                    return None;
+                }
+            },
+            RenderMode::NineSlice {
+                patch_width,
+                patch_height,
+                cache_key,
+                ..
+            } => match self.decoration_host.ensure_nine_slice_patch(
+                ctx,
+                cache_key,
+                patch_width,
+                patch_height,
+                &pass.instances,
+                &gradient_draws,
+            ) {
+                Ok((meta, evicted)) => {
+                    for id in evicted {
+                        self.evict_decoration_view_id(id);
+                    }
+                    meta
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to render 9-slice Rune decoration patch");
+                    return None;
+                }
+            },
+            RenderMode::FullFrame {
+                width,
+                height,
+                cache_key,
+                ..
+            } => match self.decoration_host.render_window_full_frame(
+                ctx,
+                window_id,
+                pass_tag,
+                cache_key,
+                width,
+                height,
+                &pass.instances,
+                &gradient_draws,
+            ) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    warn!(error = %err, "failed to render full-frame Rune window decoration");
+                    return None;
+                }
+            },
+        };
+
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+
+    fn sync_window_label_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        window_id: WindowId,
+        compiled: &CompiledWindowLabel,
+        ssd_engine: &SsdEngine,
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let meta = match self.decoration_host.render_window_label(
+            ctx,
+            window_id,
+            compiled.cache_key,
+            compiled.width,
+            compiled.height,
+            &compiled.instances,
+            ssd_engine.glyph_atlas(),
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(error = %err, "failed to render overview Rune window label pill");
+                return None;
+            }
+        };
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+
+    fn sync_tab_indicator_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        window_id: WindowId,
+        compiled: &CompiledTabIndicator,
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let meta = match self.decoration_host.render_tab_indicator(
+            ctx,
+            window_id,
+            compiled.cache_key,
+            compiled.width,
+            compiled.height,
+            &compiled.instances,
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(error = %err, "failed to render Rune tab strip indicator");
+                return None;
+            }
+        };
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+
+    fn sync_overview_hud_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        is_filter_bar: bool,
+        compiled: &CompiledOverviewHud,
+        ssd_engine: &SsdEngine,
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let res = if is_filter_bar {
+            self.decoration_host.render_overview_filter_bar(
+                ctx,
+                compiled.cache_key,
+                compiled.width,
+                compiled.height,
+                &compiled.instances,
+                ssd_engine.glyph_atlas(),
+            )
+        } else {
+            self.decoration_host.render_overview_empty_state(
+                ctx,
+                compiled.cache_key,
+                compiled.width,
+                compiled.height,
+                &compiled.instances,
+                ssd_engine.glyph_atlas(),
+            )
+        };
+        let meta = match res {
+            Ok(meta) => meta,
+            Err(err) => {
+                let kind = if is_filter_bar {
+                    "overview filter bar"
+                } else {
+                    "overview empty-state"
+                };
+                warn!(error = %err, "failed to render {kind} Rune HUD pill");
+                return None;
+            }
+        };
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+
+    fn upload_active_wallpaper_layers(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &KylverState,
+    ) -> Vec<(ClientBufferId, f32)> {
+        let _ = self.sync_wallpaper(state);
+        let layers = self.wallpaper.active_layers();
+        if layers.is_empty() {
+            return Vec::new();
+        }
+        let active_gens: [Option<u64>; 2] = [
+            layers.first().map(|l| l.generation),
+            layers.get(1).map(|l| l.generation),
+        ];
+        let mut draws = Vec::with_capacity(layers.len());
+        for layer in &layers {
+            let slot_idx = if let Some(idx) = self
+                .wallpaper_slots
+                .iter()
+                .position(|&(_, cached)| cached == Some(layer.generation))
+            {
+                idx
+            } else {
+                // Pick an unused slot (or one whose generation is no longer active).
+                let idx = self
+                    .wallpaper_slots
+                    .iter()
+                    .position(|&(_, cached)| cached.is_none_or(|g| !active_gens.contains(&Some(g))))
+                    .unwrap_or(0);
+                let buf_id = self.wallpaper_slots[idx].0;
+                if let Err(err) = self.shm_cache.upload_full(
+                    ctx,
+                    buf_id,
+                    layer.width,
+                    layer.height,
+                    layer.width.saturating_mul(4),
+                    ShmPixelFormat::Abgr8888,
+                    layer.rgba,
+                ) {
+                    warn!(error = %err, "failed to upload decoded wallpaper RGBA8 texture");
+                    continue;
+                }
+                self.wallpaper_slots[idx].1 = Some(layer.generation);
+                idx
+            };
+            draws.push((self.wallpaper_slots[slot_idx].0, layer.alpha));
+        }
+        draws
+    }
+
+    /// Records a runtime Direct Scanout fallback (e.g. KMS framebuffer export failure, atomic
+    /// `IN_FENCE_FD` export failure, or DRM pageflip rejection) so [`Self::scanout_stats`]
+    /// accurately reflects that the current frame fell back to GPU compositing.
+    ///
+    /// If the most recently recorded decision from [`Self::evaluate_output_scanout`] was
+    /// [`DirectScanoutDecision::DirectScanout`], this reclassifies that frame in-place without
+    /// double-counting `total_frames`; otherwise it appends a new `Composite { reason }` entry.
+    pub fn record_direct_scanout_fallback(&mut self, reason: DirectScanoutFallbackReason) {
+        if self.scanout_stats.is_currently_scanning_out() {
+            self.scanout_stats.scanout_frames = self.scanout_stats.scanout_frames.saturating_sub(1);
+            self.scanout_stats.composite_frames =
+                self.scanout_stats.composite_frames.saturating_add(1);
+            self.scanout_stats.last_decision = Some(DirectScanoutDecision::Composite { reason });
+        } else {
+            self.scanout_stats
+                .record(DirectScanoutDecision::Composite { reason });
+        }
+    }
+
+    /// Evicts the specified [`ClientBufferId`]s from [`DmabufImportCache`], [`ShmTextureCache`],
+    /// and [`SceneCompositor`]'s bind-group cache, dropping any crossfade referencing them.
+    pub fn evict_client_buffers(&mut self, ids: &[ClientBufferId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<ClientBufferId> = ids.iter().copied().collect();
+        for &id in ids {
+            let _ = self.dmabuf_cache.evict(id);
+            let _ = self.shm_cache.evict(id);
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ClientBuffer(id));
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ShmBuffer(id));
+        }
+        self.retired_surface_buffers
+            .retain(|_, (_, cid)| !id_set.contains(cid));
+        self.shm_commits.retain(|(_, cid), _| !id_set.contains(cid));
+        self.fallback_surfaces
+            .retain(|_, res| res.buffer_id.is_none_or(|cid| !id_set.contains(&cid)));
+        self.crossfades
+            .retain(|_, fade| match fade.old_texture_key {
+                SceneTextureKey::ClientBuffer(id) | SceneTextureKey::ShmBuffer(id) => {
+                    !id_set.contains(&id)
+                }
+                _ => true,
+            });
+        self.window_snapshots
+            .retain(|_, snap| match snap.texture_key {
+                SceneTextureKey::ClientBuffer(id) | SceneTextureKey::ShmBuffer(id) => {
+                    !id_set.contains(&id)
+                }
+                _ => true,
+            });
+    }
+
+    /// Synchronizes committed Wayland client buffers (DMA-BUF, `wl_shm`, and
+    /// `wp_single_pixel_buffer_v1`) across all live managed windows, subsurfaces, `xdg_popup`s,
+    /// XWayland override-redirect windows, drag-and-drop icons, and client cursor surfaces.
+    ///
+    /// Uses [`KylverState`]'s unified [`ClientBufferId`] namespace so destroyed `wl_buffer` IDs
+    /// drained from [`KylverState::take_evicted_client_buffers`] can be passed directly into
+    /// [`Self::evict_client_buffers`].
+    ///
+    /// Returns a [`SyncedSurfaceBuffers`] map of resolved [`SceneTextureKey`]s plus the
+    /// deduplicated list of active DMA-BUF [`ClientBufferId`]s requiring Vulkan foreign-queue
+    /// acquire/release barriers around the scene pass.
+    pub fn sync_surface_buffers(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &mut KylverState,
+    ) -> SyncedSurfaceBuffers {
+        let mut synced = SyncedSurfaceBuffers::default();
+        let mut active_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
+        let mut visited_surfaces = std::mem::take(&mut self.visited_surfaces_scratch);
+        let mut root_surfaces = std::mem::take(&mut self.root_surfaces_scratch);
+        let mut all_surfaces = std::mem::take(&mut self.all_surfaces_scratch);
+        let mut pruned_retired_ids = std::mem::take(&mut self.pruned_retired_scratch);
+
+        active_dmabuf_set.clear();
+        visited_surfaces.clear();
+        root_surfaces.clear();
+        all_surfaces.clear();
+        pruned_retired_ids.clear();
+
+        for win in state.core.windows_back_to_front() {
+            if let Some(managed) = state.windows.get(&win.id) {
+                if let Some(surface) = managed.wl_surface() {
+                    root_surfaces.push(surface);
+                }
+                if let ManagedWindow::Wayland(toplevel) = managed {
+                    for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                        root_surfaces.push(popup.wl_surface().clone());
+                    }
+                }
+            }
+        }
+
+        for or_win in &state.override_redirect_windows {
+            if or_win.alive()
+                && let Some(surface) = or_win.wl_surface()
+            {
+                root_surfaces.push(surface);
+            }
+        }
+
+        if let Some(ref dnd_icon) = state.dnd_icon
+            && dnd_icon.surface.alive()
+        {
+            root_surfaces.push(dnd_icon.surface.clone());
+        }
+
+        if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+            && cursor_surface.alive()
+        {
+            root_surfaces.push(cursor_surface.clone());
+        }
+
+        // Expand every root surface into its full subsurface tree and sync each unique surface.
+        for root in root_surfaces.drain(..) {
+            with_surface_tree_downward(
+                &root,
+                (),
+                |_, _, ()| TraversalAction::DoChildren(()),
+                |surf, _, ()| {
+                    if visited_surfaces.insert(surf.id()) {
+                        all_surfaces.push(surf.clone());
+                    }
+                },
+                |_, _, ()| true,
+            );
+        }
+
+        for surface in &all_surfaces {
+            if let Some(resolved) = self.sync_single_surface(ctx, state, surface) {
+                if resolved.is_dmabuf
+                    && let Some(buf_id) = resolved.buffer_id
+                    && active_dmabuf_set.insert(buf_id)
+                {
+                    synced.active_dmabuf_ids.push(buf_id);
+                }
+                synced.surfaces.insert(surface.id(), resolved);
+            }
+        }
+        all_surfaces.clear();
+
+        // Prune retired commit-then-destroy buffers, SHM commits, and fallback tracking for
+        // surfaces that are no longer live, evicting their GPU textures cleanly.
+        self.retired_surface_buffers.retain(|surf_id, (_, cid)| {
+            if visited_surfaces.contains(surf_id) {
+                true
+            } else {
+                pruned_retired_ids.push(*cid);
+                false
+            }
+        });
+        if !pruned_retired_ids.is_empty() {
+            self.evict_client_buffers(&pruned_retired_ids);
+            pruned_retired_ids.clear();
+        }
+        self.shm_commits
+            .retain(|(surf_id, _), _| visited_surfaces.contains(surf_id));
+        self.fallback_surfaces
+            .retain(|surf_id, _| visited_surfaces.contains(surf_id));
+
+        visited_surfaces.clear();
+        active_dmabuf_set.clear();
+        self.active_dmabuf_set_scratch = active_dmabuf_set;
+        self.visited_surfaces_scratch = visited_surfaces;
+        self.root_surfaces_scratch = root_surfaces;
+        self.all_surfaces_scratch = all_surfaces;
+        self.pruned_retired_scratch = pruned_retired_ids;
+
+        synced
+    }
+
+    /// Evaluates whether the active output can engage zero-copy Direct Scanout on this frame,
+    /// updating [`Self::scanout_stats`] with the resulting [`DirectScanoutDecision`].
+    pub fn evaluate_output_scanout(
+        &mut self,
+        state: &KylverState,
+        caps: &OutputScanoutCaps,
+    ) -> DirectScanoutDecision {
+        self.scanout_candidates_scratch.clear();
+        self.scanout_blockers_scratch.clear();
+        self.scanout_ordered_scratch.clear();
+
+        let has_fullscreen = state.core.has_active_fullscreen();
+        let phys_scale = caps.scale.max(0.05);
+
+        // 1. Capture & global interactive drag/crossfade blockers.
+        if state.capture.has_work_due() || state.capture.is_recording() {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
+                kind: OverlayBlockerKind::CaptureInProgress,
+                rect: caps.output_rect(),
+                visible: true,
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            });
+        }
+
+        if state.core.active_grab().is_some()
+            || self.has_active_crossfades()
+            || state.core.is_overview_active()
+            || state.reconciler.is_workspace_sliding()
+        {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
+                kind: OverlayBlockerKind::ActiveDragOrCrossfade,
+                rect: Rect::default(),
+                visible: true,
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            });
+        }
+
+        // 2. Obstructing visible shell panels (layers above managed windows), scaled into physical
+        //    output coordinates to match `caps.output_size`.
+        for panel in state.shell.visible_panels_front_to_back() {
+            let hidden_by_fullscreen =
+                has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
+            let behind_windows = matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom);
+            if hidden_by_fullscreen || behind_windows {
+                continue;
+            }
+            let kind = match panel.panel_key.as_str() {
+                CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY => {
+                    OverlayBlockerKind::CaptureOverlay
+                }
+                _ => match panel.role {
+                    PanelRole::Notification => OverlayBlockerKind::NotificationToast,
+                    PanelRole::Hud => OverlayBlockerKind::HudOrOsd,
+                    PanelRole::Modal => OverlayBlockerKind::BackdropScrim,
+                    _ => OverlayBlockerKind::ShellPanel,
+                },
+            };
+            self.scanout_blockers_scratch.push(OverlayBlocker {
+                kind,
+                rect: scale_rect(panel_geometry_rect(panel), phys_scale),
+                visible: panel.visible,
+                blur_px: panel.last_glass.blur_px,
+                opacity_u8: panel.last_glass.opacity_u8,
+            });
+        }
+
+        // 3. Alive X11 override-redirect windows (menus/tooltips above fullscreen windows).
+        for or_win in &state.override_redirect_windows {
+            if !or_win.alive() {
+                continue;
+            }
+            let geo = or_win.geometry();
+            if geo.size.w > 0 && geo.size.h > 0 {
+                self.scanout_blockers_scratch.push(OverlayBlocker {
+                    kind: OverlayBlockerKind::ShellPanel,
+                    rect: scale_rect(
+                        Rect::new(
+                            geo.loc.x as f32,
+                            geo.loc.y as f32,
+                            geo.size.w as f32,
+                            geo.size.h as f32,
+                        ),
+                        phys_scale,
+                    ),
+                    visible: true,
+                    blur_px: 0,
+                    opacity_u8: u8::MAX,
+                });
+            }
+        }
+
+        // 4. Software cursor blocker when no hardware cursor plane is available.
+        let force_default_cursor = state.shell.has_visible_overlay_or_launcher();
+        let cursor_hidden = !force_default_cursor
+            && (state.is_pointer_locked()
+                || matches!(state.cursor_status, CursorImageStatus::Hidden));
+        if !cursor_hidden {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
+                kind: OverlayBlockerKind::SoftwareCursor,
+                rect: scale_rect(
+                    Rect::new(
+                        state.pointer_location.x as f32,
+                        state.pointer_location.y as f32,
+                        CURSOR_WIDTH as f32,
+                        CURSOR_HEIGHT as f32,
+                    ),
+                    phys_scale,
+                ),
+                visible: true,
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            });
+        }
+
+        // 5. Managed client window candidates in back-to-front stacking order.
+        self.scanout_ordered_scratch
+            .extend(state.core.windows_back_to_front().into_iter().map(|win| {
+                let pose = state
+                    .visual_pose(win.id)
+                    .unwrap_or_else(|| win.desired_pose.clone());
+                (win.id, pose)
+            }));
+        self.scanout_ordered_scratch
+            .sort_by_key(|(id, pose)| (pose.z_index, *id));
+
+        for &(win_id, ref pose) in &self.scanout_ordered_scratch {
+            let Some(managed) = state.windows.get(&win_id) else {
+                continue;
+            };
+            let Some(wl_surface) = managed.wl_surface() else {
+                continue;
+            };
+
+            let Some(info) = inspect_surface_scanout_info(&wl_surface) else {
+                continue;
+            };
+
+            let Some(buffer_id) = state.lookup_client_buffer_id(&info.wl_buffer).or_else(|| {
+                self.retired_surface_buffers
+                    .get(&wl_surface.id())
+                    .and_then(|(buf_obj, cid)| (*buf_obj == info.wl_buffer.id()).then_some(*cid))
+            }) else {
+                continue;
+            };
+            let ssd_spec =
+                build_ssd_window_spec_with_policy(state, win_id, None, self.ssd_negotiation);
+            let has_ssd = ssd_spec.is_some_and(|spec| spec.style != DecorationStyle::None);
+
+            let has_popups = match managed {
+                ManagedWindow::Wayland(toplevel) => {
+                    PopupManager::popups_for_surface(toplevel.wl_surface())
+                        .next()
+                        .is_some()
+                }
+                ManagedWindow::X11(_) => false,
+            };
+            let has_subsurfaces = surface_has_subsurfaces(&wl_surface);
+
+            let has_animation = self.crossfades.contains_key(&win_id)
+                || state.core.grabbed_window() == Some(win_id)
+                || state.core.window(win_id).is_some_and(|w| {
+                    let dp = &w.desired_pose;
+                    (dp.rect.x - pose.rect.x).abs() > 0.5
+                        || (dp.rect.y - pose.rect.y).abs() > 0.5
+                        || (dp.rect.width - pose.rect.width).abs() > 0.5
+                        || (dp.rect.height - pose.rect.height).abs() > 0.5
+                });
+
+            let phys_rect = scale_rect(pose.rect, phys_scale);
+            let requires_explicit_sync = crate::syncobj::surface_sync_points(&wl_surface)
+                .acquire_point
+                .is_some();
+
+            self.scanout_candidates_scratch
+                .push(ScanoutCandidateSurface {
+                    window_id: win_id,
+                    buffer_id: buffer_id.0,
+                    rect: phys_rect,
+                    scale: pose.scale,
+                    rotation: pose.rotation,
+                    opacity: pose.opacity,
+                    is_opaque: info.is_opaque,
+                    fourcc: info.fourcc,
+                    modifier: info.modifier,
+                    buffer_transform: info.buffer_transform,
+                    has_ssd,
+                    has_subsurfaces_or_popups: has_popups || has_subsurfaces,
+                    has_active_animation_or_crossfade: has_animation,
+                    requires_explicit_sync,
+                });
+        }
+
+        let decision = evaluate_direct_scanout(
+            caps,
+            &self.scanout_candidates_scratch,
+            &self.scanout_blockers_scratch,
+        );
+        self.scanout_stats.record(decision);
+        decision
+    }
+
+    /// Encodes and submits a complete Stage B compositor frame into `target_view` in **one**
+    /// `wgpu::Queue::submit` batch (`[acquire_cmd?, scene_and_blur_cmd, release_cmd?]`).
+    ///
+    /// Includes:
+    /// 1. Synchronizing queued `kylver-shell` panel commits and encoding dirty Rune panel passes
+    ///    into the shared `CommandEncoder`.
+    /// 2. Base scene composite (theme `surface.base` clear, back-to-front windows with full 2D
+    ///    [`WindowPose`], concentric SDF corner clipping, grow-pad strips, zero-copy resize
+    ///    crossfades, in-compositor `kylver-ssd` chrome, popups, and X11 override-redirect
+    ///    windows).
+    /// 3. Scissor-clipped frosted-glass backdrop blur and drop shadows for visible shell panels
+    ///    (automatically routing through a pooled intermediate texture when `target_texture` lacks
+    ///    [`wgpu::TextureUsages::TEXTURE_BINDING`], such as a `wgpu::SurfaceTexture`).
+    /// 4. Software/client pointer cursor and foreign-queue DMA-BUF acquire/release barriers.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or any encoding/renderer
+    /// initialization error from [`MemfdPanelHost`], [`SceneCompositor`], or
+    /// [`BackdropBlurPipeline`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the Stage B single-pass presentation contract threading state, panel host, target view/texture/format, size, and options"
+    )]
+    pub fn render_frame_into_view(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        output_size: (u32, u32),
+        options: StageBRenderOptions,
+    ) -> Result<StageBFrameReport, GpuError> {
+        self.render_frame_into_view_with_cmds(
+            state,
+            panel_host,
+            target_view,
+            target_texture,
+            target_format,
+            output_size,
+            options,
+            None,
+            None,
+        )
+    }
+
+    /// Encodes and submits a complete Stage B compositor frame into `target_view` along with
+    /// optional caller-provided `pre_submit_cmd` / `post_submit_cmd` command buffers (e.g. DRM
+    /// scanout foreign-queue acquire and release barriers) in **one** `wgpu::Queue::submit` call:
+    /// `[pre_submit_cmd?, dmabuf_acquire?, scene_and_blur, dmabuf_release?, post_submit_cmd?]`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or any encoding/renderer
+    /// initialization error from [`MemfdPanelHost`], [`SceneCompositor`], or
+    /// [`BackdropBlurPipeline`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the Stage B single-submit presentation contract threading state, panel host, target, options, and optional pre/post barrier commands"
+    )]
+    pub fn render_frame_into_view_with_cmds(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        output_size: (u32, u32),
+        options: StageBRenderOptions,
+        pre_submit_cmd: Option<wgpu::CommandBuffer>,
+        post_submit_cmd: Option<wgpu::CommandBuffer>,
+    ) -> Result<StageBFrameReport, GpuError> {
+        if panel_host.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let (out_w, out_h) = output_size;
+        if out_w == 0 || out_h == 0 {
+            return Err(GpuError::InvalidDimensions {
+                width: out_w,
+                height: out_h,
+            });
+        }
+
+        let now = Instant::now();
+        let theme_snapshot = state.theme_store.snapshot();
+        let theme_revision = theme_snapshot.revision;
+        let needs_theme_refresh = self
+            .cached_theme
+            .as_ref()
+            .is_none_or(|(rev, _, _)| *rev != theme_revision);
+        if needs_theme_refresh {
+            let normalized = theme_snapshot.tokens.clone().normalized();
+            let metrics = SsdMetrics::from_tokens(&normalized);
+            self.cached_theme = Some((theme_revision, normalized, metrics));
+        }
+
+        self.compositor.begin_frame();
+        self.backdrop_blur.begin_frame();
+
+        // Ensure the active named software cursor sprite is uploaded into `ShmTextureCache`.
+        let software_cursor_metrics = if options.include_cursor {
+            let force_default =
+                state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active();
+            let ssd_icon = self.ssd_hover.cursor_icon();
+            let icon = if force_default {
+                CursorIcon::Default
+            } else if ssd_icon != SsdCursorIcon::Default {
+                ssd_cursor_to_cursor_icon(ssd_icon)
+            } else if let CursorImageStatus::Named(named) = state.cursor_status {
+                named
+            } else {
+                CursorIcon::Default
+            };
+            Some(self.ensure_software_cursor_uploaded(panel_host.context(), icon)?)
+        } else {
+            None
+        };
+
+        // Prune closed windows from snapshots, crossfades, SSD builder, decoration host, and
+        // compositor SSD cache using reusable scratch set (0 steady-state heap allocations).
+        let mut live_ids = std::mem::take(&mut self.live_ids_scratch);
+        live_ids.clear();
+        live_ids.extend(
+            state
+                .windows
+                .keys()
+                .copied()
+                .chain(state.core.window_order().iter().copied()),
+        );
+        self.prune_closed_windows(&live_ids);
+        live_ids.clear();
+        self.live_ids_scratch = live_ids;
+
+        // 1. Sync pending `kylver-shell` panels and unprivileged `kylver_rune_surface_v1` windows
+        //    (registrations, resizes, rings, and commits) and encode each dirty Rune surface
+        //    directly into the shared CommandEncoder before borrowing `panel_host` immutably.
+        let mut encoder =
+            panel_host
+                .context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-stage-b-frame-encoder"),
+                });
+        let dirty_panels_encoded =
+            self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
+
+        // From here onward `panel_host` is strictly immutable, allowing simultaneous borrows of
+        // `ctx = panel_host.context()` and `panels: Some(&*panel_host)`.
+        let panel_host_ref: &MemfdPanelHost = &*panel_host;
+        let ctx = panel_host_ref.context();
+
+        // 1b. Sync Luau window decorations, overview window labels, Niri tab strips, and overview
+        //     filter/empty-state HUDs into Stage B `InternalTexture` surfaces on `ctx`.
+        let _ = self.sync_window_decorations(ctx, panel_host_ref.context_generation(), state);
+
+        // 1c. Sync & upload Layer 0 decoded wallpaper crossfade layers into `ShmTextureCache`.
+        let isolating_window = options.only_window.is_some();
+        let wallpaper_draws = if !isolating_window {
+            self.upload_active_wallpaper_layers(ctx, state)
+        } else {
+            Vec::new()
+        };
+
+        // 2. Sync live client buffers (DMA-BUF, wl_shm, single-pixel).
+        let mut synced = self.sync_surface_buffers(ctx, state);
+
+        // Update zero-copy resize crossfade snapshots for all active-workspace windows.
+        self.update_window_snapshots(state, &synced, now);
+
+        // Keep any DMA-BUF texture referenced by an active crossfade in the barrier list.
+        if !self.crossfades.is_empty() {
+            self.active_dmabuf_set_scratch.clear();
+            self.active_dmabuf_set_scratch
+                .extend(synced.active_dmabuf_ids.iter().copied());
+            for fade in self.crossfades.values() {
+                if let SceneTextureKey::ClientBuffer(id) = fade.old_texture_key
+                    && self.active_dmabuf_set_scratch.insert(id)
+                {
+                    synced.active_dmabuf_ids.push(id);
+                }
+            }
+            self.active_dmabuf_set_scratch.clear();
+        }
+
+        // 3. Collect ordered visible windows back-to-front (including overview cards and outgoing
+        //    workspace-slide windows) and pre-sync Stage B `SsdSceneBuilder` chrome for floating
+        //    titlebars / tab strips (or fallback borders when Luau decoration overlay is absent).
+        collect_visible_windows_into(
+            state,
+            options.only_window,
+            &mut self.ordered_windows_scratch,
+            &mut self.seen_windows_scratch,
+        );
+        let ordered_windows = std::mem::take(&mut self.ordered_windows_scratch);
+
+        self.ssd_instance_scratch.clear();
+        let mut window_ssd_specs = std::mem::take(&mut self.window_ssd_specs_scratch);
+        window_ssd_specs.clear();
+
+        let (clear_color, drop_preview_color, pad_color, ssd_metrics, panel_specs) = {
+            let Some((_, ref tokens, ssd_metrics)) = self.cached_theme else {
+                unreachable!("cached_theme was populated immediately above");
+            };
+            for item in &ordered_windows {
+                let win_id = item.id;
+                let hovered = self.ssd_hover.hovered_zone_for(win_id);
+                let Some(spec) =
+                    build_ssd_window_spec_with_policy(state, win_id, hovered, self.ssd_negotiation)
+                else {
+                    continue;
+                };
+                let has_luau_overlay = self
+                    .window_decorations
+                    .get(&win_id)
+                    .and_then(|p| p.overlay)
+                    .is_some();
+                // FloatingTitlebar and TabStrip always render interactive Stage B `SsdSceneBuilder`
+                // chrome; TilingBorder defers to Luau `DecorationRenderHost` when active so windows
+                // never draw double borders.
+                let use_ssd_builder = match spec.style {
+                    DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => {
+                        !item.in_overview
+                    }
+                    DecorationStyle::TilingBorder => !has_luau_overlay && !item.in_overview,
+                    DecorationStyle::None => false,
+                };
+                let pending_draw = if use_ssd_builder {
+                    let (instances, content_revision) =
+                        self.ssd_builder
+                            .sync_window_with_revision(&spec, tokens, theme_revision);
+                    if instances.is_empty() {
+                        None
+                    } else {
+                        let start = self.ssd_instance_scratch.len();
+                        self.ssd_instance_scratch.extend_from_slice(instances);
+                        let end = self.ssd_instance_scratch.len();
+                        Some(PendingSsdDraw {
+                            window_id: win_id,
+                            pose: item.pose.clone(),
+                            start,
+                            end,
+                            content_revision,
+                        })
+                    }
+                } else {
+                    None
+                };
+                window_ssd_specs.insert(win_id, (spec, pending_draw));
+            }
+
+            // 4. Inspect visible shell panels per layer (back-to-front) and check if any panel needs
+            //    frosted-glass backdrop blur.
+            let has_fullscreen = state.core.has_active_fullscreen();
+            let panel_specs = collect_visible_panel_draws(
+                state,
+                panel_host_ref,
+                tokens,
+                output_size,
+                isolating_window,
+                has_fullscreen,
+                options.exclude_capture_ui,
+            );
+            let clear_color = [
+                tokens.surface.base.r,
+                tokens.surface.base.g,
+                tokens.surface.base.b,
+                1.0,
+            ];
+            let drop_preview_color = [
+                tokens.border.accent.r,
+                tokens.border.accent.g,
+                tokens.border.accent.b,
+                DROP_PREVIEW_ALPHA,
+            ];
+            let pad_color = [
+                tokens.surface.base.r,
+                tokens.surface.base.g,
+                tokens.surface.base.b,
+                tokens.surface.base.a,
+            ];
+            (
+                clear_color,
+                drop_preview_color,
+                pad_color,
+                ssd_metrics,
+                panel_specs,
+            )
+        };
+
+        let has_fullscreen = state.core.has_active_fullscreen();
+        let overview_active = state.core.is_overview_active();
+        let any_panel_wants_blur = panel_specs.iter().any(|p| p.blur_region.blur_px > 0);
+        let target_supports_sampling = target_texture
+            .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+        let use_intermediate = any_panel_wants_blur && !target_supports_sampling;
+
+        // Move the pooled intermediate target out of `self` temporarily so `&mut self` calls
+        // (`active_crossfade`, `compositor.encode_pass`) never conflict with `&active_view`.
+        let taken_intermediate = if use_intermediate {
+            Some(self.take_or_create_intermediate_target(ctx, out_w, out_h, target_format))
+        } else {
+            None
+        };
+
+        let active_view = taken_intermediate.as_ref().map_or(target_view, |t| &t.view);
+        let blur_source_key = taken_intermediate.as_ref().map_or_else(
+            || {
+                options
+                    .target_source_key
+                    .filter(|&(source_id, _)| source_id != BLUR_INTERMEDIATE_SOURCE_ID)
+            },
+            |inter| Some((BLUR_INTERMEDIATE_SOURCE_ID, inter.generation)),
+        );
+
+        let mut scene_passes_encoded = 0_usize;
+        let mut total_blur_stats = BlurPassStats {
+            output_pixels: u64::from(out_w) * u64::from(out_h),
+            ..BlurPassStats::default()
+        };
+        let mut has_cleared_target = false;
+
+        let mut pending_items: Vec<SceneItem<'_>> =
+            Vec::with_capacity(ordered_windows.len() * 8 + 24);
+
+        // Pre-resolve active crossfades so we don't need `&mut self` while `pending_items`
+        // borrows `&self.ssd_instance_scratch` and `&self.decoration_host`.
+        let mut active_fades = std::mem::take(&mut self.active_fades_scratch);
+        active_fades.clear();
+        if !self.crossfades.is_empty() {
+            for item in &ordered_windows {
+                if let Some(fade) = self.active_crossfade(item.id, now) {
+                    active_fades.insert(item.id, fade);
+                }
+            }
+        }
+
+        // Snapshot all live `DecorationRenderHost` texture views once for `SceneResources`.
+        let deco_external_views: Vec<(u64, ExternalTextureRef<'_>)> = self
+            .deco_view_ids
+            .iter()
+            .filter_map(|(&surf_id, &(view_id, generation))| {
+                let view = self.decoration_host.sampleable_view(surf_id)?;
+                Some((view_id, ExternalTextureRef { view, generation }))
+            })
+            .collect();
+
+        // Helper to flush `pending_items` to `active_view` via `SceneCompositor::encode_pass`.
+        macro_rules! flush_scene_items {
+            ($force_clear_if_uninitialized:expr) => {{
+                let must_run = !pending_items.is_empty()
+                    || ($force_clear_if_uninitialized && !has_cleared_target);
+                if must_run {
+                    let load_op = if has_cleared_target {
+                        SceneLoadOp::Load
+                    } else {
+                        has_cleared_target = true;
+                        SceneLoadOp::Clear
+                    };
+                    let frame = SceneFrame {
+                        output_width: out_w,
+                        output_height: out_h,
+                        clear_color,
+                        items: &pending_items,
+                    };
+                    let mut resources = SceneResources {
+                        dmabufs: Some(&self.dmabuf_cache),
+                        shm: Some(&self.shm_cache),
+                        single_pixel: Some(&self.single_pixel_cache),
+                        panels: Some(panel_host_ref),
+                        external_views: &deco_external_views,
+                        ssd_atlas: Some(self.ssd_builder.atlas_mut()),
+                    };
+                    let res = self.compositor.encode_pass(
+                        ctx,
+                        &mut encoder,
+                        active_view,
+                        target_format,
+                        &frame,
+                        &mut resources,
+                        load_op,
+                    );
+                    if let Err(err) = res {
+                        if let Some(inter) = taken_intermediate {
+                            self.intermediate_target = Some(inter);
+                        }
+                        self.ordered_windows_scratch = ordered_windows;
+                        self.window_ssd_specs_scratch = window_ssd_specs;
+                        self.active_fades_scratch = active_fades;
+                        return Err(err);
+                    }
+                    scene_passes_encoded += 1;
+                    pending_items.clear();
+                }
+            }};
+        }
+
+        // Helper to emit all visible panels belonging to `layer` (with flush-before-blur/shadow).
+        macro_rules! emit_panel_layer {
+            ($layer:expr) => {{
+                for panel in panel_specs.iter().filter(|p| p.layer == $layer) {
+                    let needs_backdrop = panel.blur_region.blur_px > 0
+                        || (panel.blur_region.shadow_radius_px > 0.0
+                            && panel.blur_region.shadow_color[3] > 0.0);
+                    if needs_backdrop {
+                        flush_scene_items!(true);
+                        match self.backdrop_blur.encode_region_backdrop_cached(
+                            ctx,
+                            &mut encoder,
+                            active_view,
+                            blur_source_key,
+                            active_view,
+                            target_format,
+                            output_size,
+                            &panel.blur_region,
+                        ) {
+                            Ok(stats) => total_blur_stats.accumulate(stats),
+                            Err(err) => {
+                                if let Some(inter) = taken_intermediate {
+                                    self.intermediate_target = Some(inter);
+                                }
+                                self.ordered_windows_scratch = ordered_windows;
+                                self.window_ssd_specs_scratch = window_ssd_specs;
+                                self.active_fades_scratch = active_fades;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    let mut quad = SceneQuad::new(screen_pose(
+                        panel.rect,
+                        f32::from(panel.glass.opacity_u8) / 255.0,
+                    ));
+                    quad.corner_radius_px = panel.blur_region.corner_radius_px;
+                    pending_items.push(SceneItem::TexturedQuad {
+                        texture: SceneTextureKey::ShellPanel(panel.panel_id),
+                        quad,
+                    });
+                }
+            }};
+        }
+
+        // Layer 0: Compositor-native desktop wallpaper + crossfade behind everything.
+        for &(buf_id, alpha) in &wallpaper_draws {
+            let mut quad = SceneQuad::new(screen_pose(
+                Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
+                alpha,
+            ));
+            quad.flags.straight_alpha = true;
+            pending_items.push(SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ShmBuffer(buf_id),
+                quad,
+            });
+        }
+
+        // Layer 1 & 2: Background & Bottom shell panels behind managed windows.
+        emit_panel_layer!(PanelLayer::Background);
+        emit_panel_layer!(PanelLayer::Bottom);
+
+        // Layer 2b: Overview backdrop scrim behind all managed windows and above wallpaper /
+        // Background / Bottom shell panels.
+        if overview_active && !isolating_window {
+            pending_items.push(SceneItem::SolidRect {
+                pose: screen_pose(Rect::new(0.0, 0.0, out_w as f32, out_h as f32), 1.0),
+                corner_radius_px: 0.0,
+                color: OVERVIEW_SCRIM_COLOR,
+            });
+        }
+
+        // Optional scroll-drag drop-zone preview (emitted above lower-z tiled windows and right
+        // behind the grabbed window).
+        let drop_preview_rect = if !isolating_window && !overview_active {
+            state.core.drop_preview()
+        } else {
+            None
+        };
+        let grabbed_id = state.core.grabbed_window();
+        let mut drop_preview_emitted = false;
+
+        let out_h_f = out_h as f32;
+        let top_inset = state.core.top_inset().max(0);
+        let is_workspace_sliding = state.reconciler.is_workspace_sliding();
+        let viewport_clip =
+            if is_workspace_sliding && top_inset > 0 && !has_fullscreen && !isolating_window {
+                Some(Rect::new(
+                    0.0,
+                    top_inset as f32,
+                    out_w as f32,
+                    (out_h as f32 - top_inset as f32).max(1.0),
+                ))
+            } else {
+                None
+            };
+
+        // Layer 3: Managed windows back-to-front (outgoing workspace slots behind active slots).
+        for item in &ordered_windows {
+            let win_id = item.id;
+            let pose = &item.pose;
+            let committed_size = item.committed_size;
+            let is_fullscreen = item.fullscreen;
+
+            let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+            let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+            let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+            let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+            let label_pad = if item.in_overview {
+                (OVERVIEW_LABEL_GAP + DEFAULT_LABEL_HEIGHT as i32) as f32
+            } else {
+                0.0
+            };
+            if vis_y_f + vis_h_f + label_pad < 0.0 || vis_y_f > out_h_f {
+                continue;
+            }
+            let visual_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+
+            // Emit scroll-drag drop-zone preview immediately behind the grabbed window.
+            if !drop_preview_emitted
+                && !item.outgoing
+                && grabbed_id == Some(win_id)
+                && let Some(preview_rect) = drop_preview_rect
+            {
+                pending_items.push(SceneItem::SolidRect {
+                    pose: screen_pose(preview_rect, 1.0),
+                    corner_radius_px: 0.0,
+                    color: drop_preview_color,
+                });
+                drop_preview_emitted = true;
+            }
+
+            let deco_plan = self.window_decorations.get(&win_id).copied();
+            let (insets, ssd_radius_px, pending_ssd) =
+                if let Some((spec, pending)) = window_ssd_specs.get(&win_id) {
+                    let use_insets = pending.is_some();
+                    let insets = if use_insets {
+                        ssd_metrics.insets(spec.style, spec.state)
+                    } else {
+                        kylver_ssd::SsdInsets::ZERO
+                    };
+                    let radius = if is_fullscreen {
+                        0.0
+                    } else {
+                        ssd_metrics.content_radius(spec.style, spec.state)
+                    };
+                    (insets, radius, pending.as_ref())
+                } else {
+                    (kylver_ssd::SsdInsets::ZERO, 0.0, None)
+                };
+
+            let deco_radius_px = if is_fullscreen {
+                0.0
+            } else {
+                let raw_max = deco_plan.map_or(0.0_f32, |p| {
+                    p.client_radii.into_iter().fold(0.0_f32, f32::max)
+                });
+                if pose.scale < 0.999 {
+                    raw_max * pose.scale.clamp(0.35, 1.0)
+                } else {
+                    raw_max
+                }
+            };
+            let content_radius_px = ssd_radius_px.max(deco_radius_px);
+
+            let content_rect = insets.content_rect(pose.rect);
+
+            // 3a-0. Underlay Luau decoration pass (analytic drop shadows + outer glow) cleanly
+            //       behind this window's surface and above lower-z windows.
+            if let Some(plan) = deco_plan
+                && let Some((surf_id, mode, tw, th)) = plan.underlay
+                && let Some(&(ext_id, _)) = self.deco_view_ids.get(&surf_id)
+            {
+                push_decoration_pass_items(
+                    &mut pending_items,
+                    ext_id,
+                    mode,
+                    tw,
+                    th,
+                    visual_rect,
+                    pose.opacity,
+                    viewport_clip,
+                );
+            }
+
+            // Transform screen-space `viewport_clip` into `pose`'s unscaled coordinate space
+            // around its scaling pivot so grow pads and client surfaces clip in lockstep with
+            // scaled `visual_rect` and Luau decorations during scaled overview workspace slides.
+            let content_viewport_clip = viewport_clip.map(|vp| unscale_clip_for_pose(vp, pose));
+
+            // 3a. Exposed growing backdrop pad strips (`surface.base`) behind client surfaces.
+            for strip in compute_logical_pad_strips(content_rect, committed_size)
+                .into_iter()
+                .flatten()
+            {
+                let clipped_strip = match content_viewport_clip {
+                    Some(vp) => {
+                        let Some((r, _)) =
+                            clip_rect_with_uv(strip, Rect::new(0.0, 0.0, 1.0, 1.0), vp)
+                        else {
+                            continue;
+                        };
+                        r
+                    }
+                    None => strip,
+                };
+                pending_items.push(SceneItem::SolidRect {
+                    pose: child_pose_sharing_pivot(pose, clipped_strip),
+                    corner_radius_px: 0.0,
+                    color: pad_color,
+                });
+            }
+
+            // 3b. Live client surface (or unprivileged `kylver_rune_surface_v1` memfd window, plus
+            //     any attached subsurfaces) clipped 1:1 to content_rect (and workspace slide clip).
+            let effective_content_clip = match content_viewport_clip {
+                Some(vp) => clip_rect_with_uv(content_rect, Rect::new(0.0, 0.0, 1.0, 1.0), vp)
+                    .map(|(r, _)| r),
+                None => Some(content_rect),
+            };
+            if let Some(clipped_content_rect) = effective_content_clip
+                && let Some(window) = state.windows.get(&win_id)
+                && let Some(wl_surface) = window.wl_surface()
+            {
+                let geo_offset = match window {
+                    ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
+                    ManagedWindow::X11(_) => (0, 0).into(),
+                };
+
+                if let ManagedWindow::Wayland(_) = window
+                    && let Some(rune_surf) = state.rune_surfaces.surface(&wl_surface.id())
+                {
+                    if let Some(panel_surf) = panel_host_ref.panel(rune_surf.id) {
+                        let surf_alpha = (pose.opacity
+                            * (f32::from(rune_surf.last_glass.opacity_u8) / 255.0))
+                            .clamp(0.0, 1.0);
+                        let rune_size = (
+                            i32::try_from(panel_surf.width().max(1)).unwrap_or(1),
+                            i32::try_from(panel_surf.height().max(1)).unwrap_or(1),
+                        );
+                        if let Some((draw_rect, uv_rect)) = compute_native_cropped_quad(
+                            content_rect,
+                            rune_size,
+                            Rect::new(0.0, 0.0, 1.0, 1.0),
+                            geo_offset,
+                        ) && let Some((final_rect, final_uv)) =
+                            clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
+                        {
+                            let mut quad =
+                                SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
+                            quad.corner_radius_px = content_radius_px;
+                            quad.uv_rect = final_uv;
+                            quad.opacity_override = Some(surf_alpha);
+                            pending_items.push(SceneItem::TexturedQuad {
+                                texture: SceneTextureKey::ShellPanel(rune_surf.id),
+                                quad,
+                            });
+                        }
+                    }
+                } else {
+                    // Render the root surface and its entire subsurface tree in exact Wayland
+                    // back-to-front stacking order (`with_surface_tree_upward`), honoring both
+                    // `wl_subsurface::place_below` and `place_above` and each subsurface's own
+                    // `SubsurfaceCachedState.location`.
+                    let root_id = wl_surface.id();
+                    for (surf, sub_offset) in
+                        collect_surface_tree_back_to_front(&wl_surface, (0, 0))
+                    {
+                        let Some(resolved) = synced.get(&surf) else {
+                            continue;
+                        };
+                        if surf.id() == root_id {
+                            if let Some((draw_rect, uv_rect)) = compute_native_cropped_quad(
+                                content_rect,
+                                resolved.surface_size,
+                                resolved.src_uv,
+                                geo_offset,
+                            ) && let Some((final_rect, final_uv)) =
+                                clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
+                            {
+                                let mut quad =
+                                    SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
+                                quad.corner_radius_px = content_radius_px;
+                                quad.uv_rect = final_uv;
+                                pending_items.push(SceneItem::TexturedQuad {
+                                    texture: resolved.texture_key,
+                                    quad,
+                                });
+                            }
+                        } else {
+                            let sub_x = content_rect.x + (sub_offset.x - geo_offset.x) as f32;
+                            let sub_y = content_rect.y + (sub_offset.y - geo_offset.y) as f32;
+                            let sub_w = resolved.surface_size.0.max(1) as f32;
+                            let sub_h = resolved.surface_size.1.max(1) as f32;
+                            let sub_rect = Rect::new(sub_x, sub_y, sub_w, sub_h);
+                            if let Some((clipped_rect, clipped_uv)) =
+                                clip_rect_with_uv(sub_rect, resolved.src_uv, clipped_content_rect)
+                            {
+                                let mut quad =
+                                    SceneQuad::new(child_pose_sharing_pivot(pose, clipped_rect));
+                                quad.uv_rect = clipped_uv;
+                                pending_items.push(SceneItem::TexturedQuad {
+                                    texture: resolved.texture_key,
+                                    quad,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3c. Optional zero-copy ease-out resize crossfade over the live resized frame.
+            if let Some(clipped_content_rect) = effective_content_clip
+                && let Some(&fade) = active_fades.get(&win_id)
+                && let Some((draw_rect, uv_rect)) = compute_native_cropped_quad(
+                    content_rect,
+                    fade.surface_size,
+                    fade.src_uv,
+                    fade.geo_offset,
+                )
+                && let Some((final_rect, final_uv)) =
+                    clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
+            {
+                let mut quad = SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
+                quad.corner_radius_px = content_radius_px;
+                quad.uv_rect = final_uv;
+                quad.opacity_override = Some(fade.alpha * pose.opacity);
+                pending_items.push(SceneItem::TexturedQuad {
+                    texture: fade.texture_key,
+                    quad,
+                });
+            }
+
+            // 3d. In-compositor Rune SSD chrome (`SsdSceneBuilder` for interactive floating
+            //     titlebars / tab strips) OR Luau overlay decoration pass (borders + inner glow).
+            if let Some(ssd) = pending_ssd {
+                pending_items.push(SceneItem::SsdOverlay(SsdDrawItem {
+                    window_id: ssd.window_id,
+                    pose: ssd.pose.clone(),
+                    instances: &self.ssd_instance_scratch[ssd.start..ssd.end],
+                    content_revision: Some(ssd.content_revision),
+                }));
+            } else if let Some(plan) = deco_plan
+                && let Some((surf_id, mode, tw, th)) = plan.overlay
+                && let Some(&(ext_id, _)) = self.deco_view_ids.get(&surf_id)
+            {
+                push_decoration_pass_items(
+                    &mut pending_items,
+                    ext_id,
+                    mode,
+                    tw,
+                    th,
+                    visual_rect,
+                    pose.opacity,
+                    viewport_clip,
+                );
+            }
+
+            // 3e. Overview per-window label pill centered beneath the live spring-reconciled card
+            //     rect, OR Niri-style tab strip indicator above the border.
+            if item.in_overview
+                && let Some(plan) = deco_plan
+                && let Some((label_surf_id, lw, lh, tw, th)) = plan.label
+                && let Some(&(ext_id, _)) = self.deco_view_ids.get(&label_surf_id)
+            {
+                let lw_f = lw.max(1) as f32;
+                let lh_f = lh.max(1) as f32;
+                let label_rect = Rect::new(
+                    vis_x_f + (vis_w_f - lw_f) * 0.5,
+                    vis_y_f + vis_h_f + OVERVIEW_LABEL_GAP as f32,
+                    lw_f,
+                    lh_f,
+                );
+                let src_uv = Rect::new(0.0, 0.0, lw_f / tw.max(1) as f32, lh_f / th.max(1) as f32);
+                push_decoration_subquad_item(
+                    &mut pending_items,
+                    ext_id,
+                    src_uv,
+                    label_rect,
+                    pose.opacity,
+                    viewport_clip,
+                );
+            } else if !item.in_overview
+                && let Some(plan) = deco_plan
+                && let Some((tab_surf_id, off_x, off_y, cw, ch, tw, th)) = plan.tab_indicator
+                && let Some(&(ext_id, _)) = self.deco_view_ids.get(&tab_surf_id)
+            {
+                let cw_f = cw.max(1) as f32;
+                let ch_f = ch.max(1) as f32;
+                let tab_rect =
+                    Rect::new(vis_x_f + off_x as f32, vis_y_f + off_y as f32, cw_f, ch_f);
+                let src_uv = Rect::new(0.0, 0.0, cw_f / tw.max(1) as f32, ch_f / th.max(1) as f32);
+                push_decoration_subquad_item(
+                    &mut pending_items,
+                    ext_id,
+                    src_uv,
+                    tab_rect,
+                    pose.opacity,
+                    viewport_clip,
+                );
+            }
+        }
+
+        if !drop_preview_emitted && let Some(preview_rect) = drop_preview_rect {
+            pending_items.push(SceneItem::SolidRect {
+                pose: screen_pose(preview_rect, 1.0),
+                corner_radius_px: 0.0,
+                color: drop_preview_color,
+            });
+        }
+
+        // Layer 3f: In-compositor overview live-filter bar and centered empty-state HUD pills
+        // rendered above managed windows and below Bar / Top / Overlay shell layers.
+        if overview_active && !isolating_window {
+            let ov = state.core.overview();
+            let has_filter_bar = !ov.filter_query.is_empty();
+
+            if has_filter_bar
+                && let Some((surf_id, bar_w, bar_h, tw, th)) = self.overview_filter_bar
+                && let Some(&(ext_id, _)) = self.deco_view_ids.get(&surf_id)
+            {
+                let bw = bar_w.max(1) as f32;
+                let bh = bar_h.max(1) as f32;
+                let bar_rect = Rect::new(
+                    (out_w as f32 - bw) * 0.5,
+                    (top_inset + OVERVIEW_FILTER_BAR_TOP_MARGIN) as f32,
+                    bw,
+                    bh,
+                );
+                let src_uv = Rect::new(0.0, 0.0, bw / tw.max(1) as f32, bh / th.max(1) as f32);
+                push_decoration_subquad_item(
+                    &mut pending_items,
+                    ext_id,
+                    src_uv,
+                    bar_rect,
+                    1.0,
+                    None,
+                );
+            }
+
+            if ov.items.is_empty()
+                && let Some((surf_id, empty_w, empty_h, tw, th)) = self.overview_empty_state
+                && let Some(&(ext_id, _)) = self.deco_view_ids.get(&surf_id)
+            {
+                let ew = empty_w.max(1) as f32;
+                let eh = empty_h.max(1) as f32;
+                let top_hud_inset = if has_filter_bar {
+                    OVERVIEW_FILTER_HUD_INSET
+                } else {
+                    0.0
+                };
+                let stage_top = top_inset as f32 + top_hud_inset;
+                let stage_h = (out_h as f32 - stage_top).max(eh);
+                let empty_rect = Rect::new(
+                    (out_w as f32 - ew) * 0.5,
+                    stage_top + (stage_h - eh) * 0.5,
+                    ew,
+                    eh,
+                );
+                let src_uv = Rect::new(0.0, 0.0, ew / tw.max(1) as f32, eh / th.max(1) as f32);
+                push_decoration_subquad_item(
+                    &mut pending_items,
+                    ext_id,
+                    src_uv,
+                    empty_rect,
+                    1.0,
+                    None,
+                );
+            }
+        }
+
+        // Layer 4: Docked status bar panels (above windows, hidden during fullscreen).
+        emit_panel_layer!(PanelLayer::Bar);
+
+        // Layer 5: Active `xdg_popup` trees anchored to each window's SSD client content origin
+        // (unclipped by parent window bounds; suppressed in overview and for outgoing slots).
+        if !overview_active {
+            for item in &ordered_windows {
+                if item.outgoing {
+                    continue;
+                }
+                let win_id = item.id;
+                let pose = &item.pose;
+                let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
+                    continue;
+                };
+                let insets = window_ssd_specs
+                    .get(&win_id)
+                    .filter(|(_, pending)| pending.is_some())
+                    .map(|(spec, _)| ssd_metrics.insets(spec.style, spec.state))
+                    .unwrap_or(kylver_ssd::SsdInsets::ZERO);
+                let content_rect = insets.content_rect(pose.rect);
+                let win_x = content_rect.x.round() as i32;
+                let win_y = content_rect.y.round() as i32;
+                for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                    let popup_geo_loc = popup.geometry().loc;
+                    let px = win_x + popup_loc.x - popup_geo_loc.x;
+                    let py = win_y + popup_loc.y - popup_geo_loc.y;
+                    push_surface_tree_items(
+                        &mut pending_items,
+                        popup.wl_surface(),
+                        (px, py),
+                        pose.opacity,
+                        &synced,
+                    );
+                }
+            }
+        }
+
+        // Layer 6: XWayland override-redirect windows (menus, tooltips, dropdowns; suppressed in
+        // overview so overview cards remain unobstructed).
+        if !isolating_window && !overview_active {
+            for or_win in &state.override_redirect_windows {
+                if !or_win.alive() {
+                    continue;
+                }
+                let Some(wl_surface) = or_win.wl_surface() else {
+                    continue;
+                };
+                let geo = or_win.geometry();
+                push_surface_tree_items(
+                    &mut pending_items,
+                    &wl_surface,
+                    (geo.loc.x, geo.loc.y),
+                    1.0,
+                    &synced,
+                );
+            }
+        }
+
+        // Layer 7 & 8: Top & Overlay shell panels (popovers, Start Menu, modals, HUDs).
+        emit_panel_layer!(PanelLayer::Top);
+        emit_panel_layer!(PanelLayer::Overlay);
+
+        // Layer 9: Drag-and-drop preview icon beneath pointer cursor.
+        if let Some(ref dnd_icon) = state.dnd_icon
+            && dnd_icon.surface.alive()
+        {
+            let icon_x = state.pointer_location.x.round() as i32 + dnd_icon.offset.x;
+            let icon_y = state.pointer_location.y.round() as i32 + dnd_icon.offset.y;
+            push_surface_tree_items(
+                &mut pending_items,
+                &dnd_icon.surface,
+                (icon_x, icon_y),
+                1.0,
+                &synced,
+            );
+        }
+
+        // Layer 10: Pointer cursor on top.
+        if let Some((cursor_w, cursor_h, cursor_hx, cursor_hy)) = software_cursor_metrics {
+            let force_default_cursor =
+                state.shell.has_visible_overlay_or_launcher() || overview_active;
+            let ssd_override =
+                !force_default_cursor && self.ssd_hover.cursor_icon() != SsdCursorIcon::Default;
+            let locked_hidden = !force_default_cursor && state.is_pointer_locked();
+            match &state.cursor_status {
+                _ if locked_hidden => {}
+                CursorImageStatus::Hidden if !force_default_cursor => {}
+                CursorImageStatus::Surface(cursor_surface)
+                    if !force_default_cursor && !ssd_override =>
+                {
+                    let hotspot = with_states(cursor_surface, |states| {
+                        states
+                            .data_map
+                            .get::<CursorImageSurfaceData>()
+                            .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
+                            .unwrap_or_default()
+                    });
+                    let cx = state.pointer_location.x.round() as i32 - hotspot.x;
+                    let cy = state.pointer_location.y.round() as i32 - hotspot.y;
+                    let before = pending_items.len();
+                    push_surface_tree_items(
+                        &mut pending_items,
+                        cursor_surface,
+                        (cx, cy),
+                        1.0,
+                        &synced,
+                    );
+                    if pending_items.len() == before {
+                        push_software_cursor_item(
+                            &mut pending_items,
+                            state.pointer_location,
+                            (cursor_w, cursor_h),
+                            (cursor_hx, cursor_hy),
+                        );
+                    }
+                }
+                _ => {
+                    push_software_cursor_item(
+                        &mut pending_items,
+                        state.pointer_location,
+                        (cursor_w, cursor_h),
+                        (cursor_hx, cursor_hy),
+                    );
+                }
+            }
+        }
+
+        // Flush remaining items (and guarantee at least one Clear pass even for an empty scene).
+        flush_scene_items!(true);
+        let _ = has_cleared_target;
+
+        // Return reusable scratch buffers to `self` before the optional intermediate blit so
+        // every error exit path (`blit_res?`) leaves scratch buffers restored consistently.
+        self.ordered_windows_scratch = ordered_windows;
+        self.window_ssd_specs_scratch = window_ssd_specs;
+        self.active_fades_scratch = active_fades;
+
+        // If we rendered into an intermediate blur-capable texture, blit it cleanly onto
+        // `target_view` inside the exact same `CommandEncoder` (still 1 queue submit!).
+        if let Some(inter) = taken_intermediate {
+            let blit_item = [SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(INTERMEDIATE_SCENE_VIEW_ID),
+                quad: SceneQuad::new(screen_pose(
+                    Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
+                    1.0,
+                )),
+            }];
+            let blit_frame = SceneFrame {
+                output_width: out_w,
+                output_height: out_h,
+                clear_color,
+                items: &blit_item,
+            };
+            let external = [(
+                INTERMEDIATE_SCENE_VIEW_ID,
+                ExternalTextureRef {
+                    view: &inter.view,
+                    generation: inter.generation,
+                },
+            )];
+            let mut resources = SceneResources {
+                external_views: &external,
+                ..SceneResources::default()
+            };
+            let blit_res = self.compositor.encode_pass(
+                ctx,
+                &mut encoder,
+                target_view,
+                target_format,
+                &blit_frame,
+                &mut resources,
+                SceneLoadOp::Clear,
+            );
+            self.intermediate_target = Some(inter);
+            blit_res?;
+            scene_passes_encoded += 1;
+        }
+
+        // 6. Bracket with DMA-BUF foreign-queue acquire/release barriers and any caller-provided
+        //    pre/post scanout barriers, submitting ALL command buffers in ONE `ctx.queue().submit`.
+        let active_dmabuf_textures: Vec<&ImportedClientTexture> = synced
+            .active_dmabuf_ids
+            .iter()
+            .filter_map(|&id| self.dmabuf_cache.get(id))
+            .collect();
+        let active_dmabuf_count = active_dmabuf_textures.len();
+
+        let acquire_cmd = encode_foreign_queue_acquire(ctx, &active_dmabuf_textures);
+        let scene_cmd = encoder.finish();
+        let release_cmd = encode_foreign_queue_release(ctx, &active_dmabuf_textures);
+
+        let submit_cmds = [
+            pre_submit_cmd,
+            acquire_cmd,
+            Some(scene_cmd),
+            release_cmd,
+            post_submit_cmd,
+        ];
+        let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+
+        Ok(StageBFrameReport {
+            dirty_panels_encoded,
+            scene_passes_encoded,
+            blur_stats: total_blur_stats,
+            compositor_stats: self.compositor.stats(),
+            active_dmabuf_count,
+            used_intermediate_blur_target: use_intermediate,
+        })
+    }
+
+    /// Resets every GPU cache, pipeline, pooled render target, SSD renderer, decoration host, and
+    /// capture readback ring cleanly on `GPU_LOST`, triggers [`MemfdPanelHost::handle_gpu_reset`],
+    /// and rebuilds [`SceneCompositor`] and [`DecorationRenderHost`] on the recreated
+    /// [`VulkanHostContext`].
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] if recreating `panel_host`, `SceneCompositor`, or
+    /// `DecorationRenderHost` fails.
+    pub fn reset_for_gpu_lost(&mut self, panel_host: &mut MemfdPanelHost) -> Result<(), GpuError> {
+        self.dmabuf_cache.clear();
+        self.shm_cache.clear();
+        self.single_pixel_cache.clear();
+        self.backdrop_blur.invalidate();
+        self.capture_readback.reset_for_gpu_lost();
+        self.ssd_builder.invalidate_all();
+        self.scanout_stats.reset();
+        self.retired_surface_buffers.clear();
+        self.shm_commits.clear();
+        self.fallback_surfaces.clear();
+        self.window_snapshots.clear();
+        self.crossfades.clear();
+        self.uploaded_cursor = None;
+        self.wallpaper_slots[0].1 = None;
+        self.wallpaper_slots[1].1 = None;
+        self.clear_decorations();
+        // Drop all GPU backing textures owned by `decoration_host` BEFORE `panel_host` tears down
+        // the old `VulkanHostContext` / `VkDevice`.
+        self.decoration_host.clear();
+        self.intermediate_target = None;
+        self.capture_target = None;
+
+        panel_host.handle_gpu_reset()?;
+        self.compositor.reset_for_gpu_lost(panel_host.context())?;
+        self.decoration_host
+            .handle_gpu_reset(panel_host.context())?;
+        self.deco_ctx_generation = panel_host.context_generation();
+        Ok(())
+    }
+
+    /// Synchronous offscreen capture helper used by [`crate::capture`] for screenshots and
+    /// `zwlr_screencopy_v1`: reuses `rendered_output` directly when eligible (zero redundant
+    /// full-scene re-render) or renders a capture-filtered frame into the pooled offscreen
+    /// `Rgba8Unorm` capture texture.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] if rendering or reading back the capture region fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "capture helper threads state, panel host, optional rendered output, size, crop, options, and cursor flag"
+    )]
+    pub(crate) fn capture_region_sync_for_state(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        output_size: (u32, u32),
+        crop: CaptureCropRect,
+        options: StageBRenderOptions,
+        rendered_has_cursor: bool,
+    ) -> Result<CaptureReadbackResult, GpuError> {
+        let can_reuse_rendered = can_reuse_rendered_output(
+            state,
+            rendered_output,
+            output_size,
+            options,
+            rendered_has_cursor,
+        );
+        if can_reuse_rendered && let Some((tex, fmt, size)) = rendered_output {
+            return self.capture_readback.read_region_sync(
+                panel_host.context(),
+                tex,
+                fmt,
+                size,
+                crop,
+            );
+        }
+
+        // Render capture-filtered scene into pooled offscreen Rgba8Unorm capture target.
+        let (out_w, out_h) = output_size;
+        let target = self.take_or_create_capture_target(panel_host.context(), out_w, out_h)?;
+        let render_res = self.render_frame_into_view(
+            state,
+            panel_host,
+            &target.view,
+            Some(&target.texture),
+            target.format,
+            (target.width, target.height),
+            options,
+        );
+        let read_res = match render_res {
+            Ok(_report) => self.capture_readback.read_region_sync(
+                panel_host.context(),
+                &target.texture,
+                target.format,
+                (target.width, target.height),
+                crop,
+            ),
+            Err(err) => Err(err),
+        };
+        self.capture_target = Some(target);
+        read_res
+    }
+
+    /// Non-blocking asynchronous capture copy helper used by [`crate::capture`] for active video
+    /// recordings. Reuses `rendered_output` when eligible or renders a filtered scene into the
+    /// pooled capture target, encodes a staging copy, submits it, and begins async `MAP_READ`.
+    ///
+    /// Returns `Ok(None)` if all staging slots are currently busy (backpressure).
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] if rendering or encoding the staging copy fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "async capture helper threads state, panel host, optional rendered output, size, crop, options, and cursor flag"
+    )]
+    pub(crate) fn start_capture_region_async_for_state(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        output_size: (u32, u32),
+        crop: CaptureCropRect,
+        options: StageBRenderOptions,
+        rendered_has_cursor: bool,
+    ) -> Result<Option<CaptureSlotTicket>, GpuError> {
+        if self.capture_readback.idle_slot_count() == 0 {
+            return Ok(None);
+        }
+
+        let can_reuse_rendered = can_reuse_rendered_output(
+            state,
+            rendered_output,
+            output_size,
+            options,
+            rendered_has_cursor,
+        );
+        if can_reuse_rendered && let Some((tex, fmt, size)) = rendered_output {
+            let ctx = panel_host.context();
+            let mut encoder =
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("kylver-capture-async-copy"),
+                    });
+            let ticket =
+                self.capture_readback
+                    .encode_copy(ctx, &mut encoder, tex, fmt, size, crop)?;
+            let _submission = ctx.queue().submit([encoder.finish()]);
+            self.capture_readback.begin_map(ticket);
+            return Ok(Some(ticket));
+        }
+
+        let (out_w, out_h) = output_size;
+        let target = self.take_or_create_capture_target(panel_host.context(), out_w, out_h)?;
+        let render_res = self.render_frame_into_view(
+            state,
+            panel_host,
+            &target.view,
+            Some(&target.texture),
+            target.format,
+            (target.width, target.height),
+            options,
+        );
+        let encode_res = match render_res {
+            Ok(_report) => {
+                let ctx = panel_host.context();
+                let mut encoder =
+                    ctx.device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("kylver-capture-async-copy-offscreen"),
+                        });
+                match self.capture_readback.encode_copy(
+                    ctx,
+                    &mut encoder,
+                    &target.texture,
+                    target.format,
+                    (target.width, target.height),
+                    crop,
+                ) {
+                    Ok(ticket) => {
+                        let _submission = ctx.queue().submit([encoder.finish()]);
+                        self.capture_readback.begin_map(ticket);
+                        Ok(Some(ticket))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        self.capture_target = Some(target);
+        encode_res
+    }
+
+    fn take_or_create_capture_target(
+        &mut self,
+        ctx: &VulkanHostContext,
+        width: u32,
+        height: u32,
+    ) -> Result<PooledRenderTarget, GpuError> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidDimensions { width, height });
+        }
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        if let Some(existing) = self.capture_target.take()
+            && existing.matches(width, height, format)
+        {
+            return Ok(existing);
+        }
+        let generation = self.allocate_target_generation();
+        Ok(PooledRenderTarget::new(
+            ctx.device(),
+            "kylver-stage-b-capture-target",
+            width,
+            height,
+            format,
+            generation,
+        ))
+    }
+
+    fn take_or_create_intermediate_target(
+        &mut self,
+        ctx: &VulkanHostContext,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> PooledRenderTarget {
+        if let Some(existing) = self.intermediate_target.take()
+            && existing.matches(width, height, format)
+        {
+            return existing;
+        }
+        let generation = self.allocate_target_generation();
+        PooledRenderTarget::new(
+            ctx.device(),
+            "kylver-stage-b-intermediate-blur-target",
+            width,
+            height,
+            format,
+            generation,
+        )
+    }
+
+    fn allocate_target_generation(&mut self) -> u64 {
+        let generation = self.next_target_generation;
+        self.next_target_generation = self.next_target_generation.wrapping_add(1).max(1);
+        generation
+    }
+
+    fn ensure_software_cursor_uploaded(
+        &mut self,
+        ctx: &VulkanHostContext,
+        icon: CursorIcon,
+    ) -> Result<(u32, u32, i32, i32), GpuError> {
+        if let Some((cached_icon, w, h, hx, hy)) = self.uploaded_cursor
+            && cached_icon == icon
+            && self.shm_cache.contains(SOFTWARE_CURSOR_BUFFER_ID)
+        {
+            return Ok((w, h, hx, hy));
+        }
+        let sprite = self.cursor_theme.get(icon).clone();
+        let _ = self.shm_cache.upload_full(
+            ctx,
+            SOFTWARE_CURSOR_BUFFER_ID,
+            sprite.width,
+            sprite.height,
+            sprite.width * 4,
+            ShmPixelFormat::Abgr8888,
+            &sprite.rgba8_premul,
+        )?;
+        self.uploaded_cursor = Some((
+            icon,
+            sprite.width,
+            sprite.height,
+            sprite.hotspot_x,
+            sprite.hotspot_y,
+        ));
+        Ok((
+            sprite.width,
+            sprite.height,
+            sprite.hotspot_x,
+            sprite.hotspot_y,
+        ))
+    }
+
+    fn prune_closed_windows(&mut self, live_ids: &HashSet<WindowId>) {
+        self.window_snapshots.retain(|id, _| live_ids.contains(id));
+        self.crossfades.retain(|id, _| live_ids.contains(id));
+        self.window_decorations
+            .retain(|id, _| live_ids.contains(id));
+        for removed in self.decoration_host.prune_windows(live_ids) {
+            self.evict_decoration_view_id(removed);
+        }
+        self.ssd_builder.retain_windows(|id| live_ids.contains(&id));
+        self.compositor
+            .retain_ssd_windows(|id| live_ids.contains(&id));
+    }
+
+    fn sync_and_encode_shell_panels(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<usize, GpuError> {
+        let _ = state.rune_surfaces.prune_dead_surfaces();
+
+        for removed_id in state
+            .shell
+            .take_removed_panel_ids()
+            .into_iter()
+            .chain(state.rune_surfaces.take_removed_panel_ids())
+        {
+            let _ = panel_host.unregister_panel(removed_id);
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ShellPanel(removed_id));
+        }
+
+        let mut dirty_encoded = 0_usize;
+        let mut deferred_frame_dones: Vec<(PanelId, u32, u32)> = Vec::new();
+        let mut deferred_rune_frame_dones: Vec<(PanelId, u32, u32)> = Vec::new();
+        let mut device_lost = false;
+
+        for panel in state.shell.panels_mut() {
+            if !panel.visible && panel.pending_commit.is_none() {
+                continue;
+            }
+            let width = panel.geometry.width.max(1);
+            let height = panel.geometry.height.max(1);
+
+            if panel_host.panel(panel.id).is_none() {
+                if let Err(err) =
+                    panel_host.register_panel(panel.id, &panel.panel_key, width, height)
+                {
+                    if let Some(commit) = panel.pending_commit.take()
+                        && panel.resource.is_alive()
+                    {
+                        panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                    if matches!(err, GpuError::DeviceLost) {
+                        device_lost = true;
+                        break;
+                    }
+                    warn!(
+                        panel = %panel.id,
+                        key = %panel.panel_key,
+                        error = %err,
+                        "failed to register out-of-process shell panel on Stage B MemfdPanelHost"
+                    );
+                    continue;
+                }
+            } else if panel_host
+                .panel(panel.id)
+                .is_some_and(|existing| existing.width() != width || existing.height() != height)
+                && let Err(err) = panel_host.resize(panel.id, width, height)
+            {
+                if matches!(err, GpuError::DeviceLost) {
+                    if let Some(commit) = panel.pending_commit.take()
+                        && panel.resource.is_alive()
+                    {
+                        panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                    device_lost = true;
+                    break;
+                }
+                warn!(panel = %panel.id, width, height, error = %err, "failed to resize shell panel");
+            }
+
+            if let Some(ring) = panel.pending_ring.take()
+                && let Err(err) = panel_host.attach_ring(panel.id, ring)
+            {
+                warn!(panel = %panel.id, error = %err, "failed to attach memfd ring on Stage B MemfdPanelHost");
+            }
+
+            if let Some(commit) = panel.pending_commit.take() {
+                match panel_host.ingest_commit_into_encoder(panel.id, &commit, encoder) {
+                    Ok(encoded) => {
+                        if encoded {
+                            dirty_encoded += 1;
+                        }
+                        panel.last_frame_seq = Some(commit.frame_seq);
+                        if panel.visible {
+                            deferred_frame_dones.push((
+                                panel.id,
+                                commit.slot_idx,
+                                commit.frame_seq,
+                            ));
+                        } else if panel.resource.is_alive() {
+                            panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                    }
+                    Err(GpuError::DeviceLost) => {
+                        if panel.resource.is_alive() {
+                            panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                        device_lost = true;
+                        break;
+                    }
+                    Err(err) => {
+                        // Isolate faulty/unattached panels so one broken panel never aborts the
+                        // rest of the desktop frame, and emit frame_done to avoid stalling shell.
+                        warn!(
+                            panel = %panel.id,
+                            frame_seq = commit.frame_seq,
+                            error = %err,
+                            "skipping faulty shell panel commit on Stage B MemfdPanelHost"
+                        );
+                        if panel.resource.is_alive() {
+                            panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !device_lost {
+            for record in state.rune_surfaces.surfaces_mut() {
+                if record.pending_commit.is_none()
+                    && (record.logical_width == 0 || record.logical_height == 0)
+                    && panel_host.panel(record.id).is_none()
+                {
+                    continue;
+                }
+                let width = record.logical_width.clamp(1, MAX_RUNE_SURFACE_DIMENSION);
+                let height = record.logical_height.clamp(1, MAX_RUNE_SURFACE_DIMENSION);
+
+                if panel_host.panel(record.id).is_none() {
+                    if let Err(err) =
+                        panel_host.register_panel(record.id, &record.panel_key, width, height)
+                    {
+                        if let Some(commit) = record.pending_commit.take()
+                            && record.resource.is_alive()
+                        {
+                            record
+                                .resource
+                                .frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                        if matches!(err, GpuError::DeviceLost) {
+                            device_lost = true;
+                            break;
+                        }
+                        warn!(
+                            panel = %record.id,
+                            key = %record.panel_key,
+                            error = %err,
+                            "failed to register kylver_rune_surface_v1 on Stage B MemfdPanelHost"
+                        );
+                        continue;
+                    }
+                } else if panel_host.panel(record.id).is_some_and(|existing| {
+                    existing.width() != width || existing.height() != height
+                }) && let Err(err) = panel_host.resize(record.id, width, height)
+                {
+                    if matches!(err, GpuError::DeviceLost) {
+                        if let Some(commit) = record.pending_commit.take()
+                            && record.resource.is_alive()
+                        {
+                            record
+                                .resource
+                                .frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                        device_lost = true;
+                        break;
+                    }
+                    warn!(
+                        panel = %record.id,
+                        width,
+                        height,
+                        error = %err,
+                        "failed to resize kylver_rune_surface_v1"
+                    );
+                }
+
+                if let Some(ring) = record.pending_ring.take()
+                    && let Err(err) = panel_host.attach_ring(record.id, ring)
+                {
+                    warn!(
+                        panel = %record.id,
+                        error = %err,
+                        "failed to attach memfd ring for kylver_rune_surface_v1 on Stage B MemfdPanelHost"
+                    );
+                }
+
+                if let Some(commit) = record.pending_commit.take() {
+                    match panel_host.ingest_commit_into_encoder(record.id, &commit, encoder) {
+                        Ok(encoded) => {
+                            if encoded {
+                                dirty_encoded += 1;
+                            }
+                            record.last_frame_seq = Some(commit.frame_seq);
+                            deferred_rune_frame_dones.push((
+                                record.id,
+                                commit.slot_idx,
+                                commit.frame_seq,
+                            ));
+                        }
+                        Err(GpuError::DeviceLost) => {
+                            if record.resource.is_alive() {
+                                record
+                                    .resource
+                                    .frame_done(commit.slot_idx, commit.frame_seq);
+                            }
+                            device_lost = true;
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(
+                                panel = %record.id,
+                                frame_seq = commit.frame_seq,
+                                error = %err,
+                                "skipping faulty kylver_rune_surface_v1 commit on Stage B MemfdPanelHost"
+                            );
+                            if record.resource.is_alive() {
+                                record
+                                    .resource
+                                    .frame_done(commit.slot_idx, commit.frame_seq);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Always flush/queue deferred `frame_done` acknowledgements collected before any error so
+        // earlier panels/surfaces whose `pending_commit` was consumed are never stalled.
+        for (panel_id, slot_idx, frame_seq) in deferred_frame_dones {
+            state.shell.queue_frame_done(panel_id, slot_idx, frame_seq);
+        }
+        for (panel_id, slot_idx, frame_seq) in deferred_rune_frame_dones {
+            state
+                .rune_surfaces
+                .queue_frame_done(panel_id, slot_idx, frame_seq);
+        }
+        if device_lost {
+            state.shell.flush_frame_dones();
+            state.rune_surfaces.flush_frame_dones();
+            return Err(GpuError::DeviceLost);
+        }
+
+        // Also encode any commits queued directly on `panel_host` outside `state.shell`.
+        match panel_host.encode_dirty_panels(encoder) {
+            Ok(extra) => dirty_encoded += extra,
+            Err(GpuError::DeviceLost) => {
+                state.shell.flush_frame_dones();
+                state.rune_surfaces.flush_frame_dones();
+                return Err(GpuError::DeviceLost);
+            }
+            Err(err) => {
+                warn!(error = %err, "skipping directly-queued dirty panel error");
+            }
+        }
+
+        Ok(dirty_encoded)
+    }
+
+    fn sync_single_surface(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &mut KylverState,
+        surface: &WlSurface,
+    ) -> Option<ResolvedSurfaceBuffer> {
+        let surface_id = surface.id();
+
+        let extracted = match extract_surface_buffer_state(surface) {
+            SurfaceBufferExtract::Renderer(buf) => {
+                self.fallback_surfaces.remove(&surface_id);
+                buf
+            }
+            SurfaceBufferExtract::FallbackNew(buf) => buf,
+            SurfaceBufferExtract::FallbackRemoved => {
+                self.fallback_surfaces.remove(&surface_id);
+                if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
+                return None;
+            }
+            SurfaceBufferExtract::FallbackUnchanged => {
+                return self.fallback_surfaces.get(&surface_id).cloned();
+            }
+            SurfaceBufferExtract::None => {
+                if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
+                return None;
+            }
+        };
+
+        let is_fallback = extracted.commit.is_none();
+
+        // 1. Check `wp_single_pixel_buffer_v1` BEFORE assigning a `ClientBufferId` so transient
+        //    single-pixel buffers never allocate or retain entries in `state.buffer_ids`.
+        if let Ok(spb) = get_single_pixel_buffer(&extracted.wl_buffer) {
+            if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
+                self.evict_client_buffers(&[prev_retired]);
+            }
+            let rgba = SinglePixelTextureCache::rgba8_from_wp_u32(spb.r, spb.g, spb.b, spb.a);
+            if is_fallback {
+                extracted.wl_buffer.release();
+            }
+            if let Err(err) = self.single_pixel_cache.get_or_create(ctx, rgba) {
+                debug!(error = %err, "single-pixel texture cache creation failed");
+                return None;
+            }
+            let resolved = ResolvedSurfaceBuffer {
+                texture_key: SceneTextureKey::SinglePixel(rgba),
+                buffer_id: None,
+                buffer_size: (1, 1),
+                surface_size: extracted.surface_size,
+                src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                commit: extracted.commit,
+                is_dmabuf: false,
+                dmabuf_format: None,
+                buffer_transform: extracted.buffer_transform,
+                is_opaque: rgba[3] == u8::MAX,
+                held_buffer: None,
+            };
+            if is_fallback {
+                self.fallback_surfaces.insert(surface_id, resolved.clone());
+            }
+            return Some(resolved);
+        }
+
+        // Resolve the unified `ClientBufferId`. When a client legally commits a `wl_buffer` and
+        // immediately destroys it while keeping the surface mapped (`!wl_buffer.is_alive()`),
+        // cache its retired ID per surface so subsequent frames reuse the existing GPU texture
+        // instead of allocating a fresh `ClientBufferId` every frame, and evict it once replaced
+        // or when the surface unmaps.
+        let buffer_id = if extracted.wl_buffer.is_alive() {
+            let live_id = state.client_buffer_id(&extracted.wl_buffer);
+            if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id)
+                && prev_retired != live_id
+            {
+                self.evict_client_buffers(&[prev_retired]);
+            }
+            live_id
+        } else {
+            let wl_buf_obj = extracted.wl_buffer.id();
+            if let Some((cached_obj, cached_id)) = self.retired_surface_buffers.get(&surface_id)
+                && *cached_obj == wl_buf_obj
+            {
+                *cached_id
+            } else {
+                let retired_id = state.client_buffer_id(&extracted.wl_buffer);
+                if let Some((_, prev_retired)) = self
+                    .retired_surface_buffers
+                    .insert(surface_id.clone(), (wl_buf_obj, retired_id))
+                    && prev_retired != retired_id
+                {
+                    self.evict_client_buffers(&[prev_retired]);
+                }
+                retired_id
+            }
+        };
+
+        // 2. DMA-BUF fast path (zero-copy external memory import).
+        if let Ok(dmabuf) = get_dmabuf(&extracted.wl_buffer) {
+            let width = u32::try_from(dmabuf.size().w).ok()?;
+            let height = u32::try_from(dmabuf.size().h).ok()?;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let fmt = dmabuf.format();
+            let fourcc = fmt.code as u32;
+            let modifier = u64::from(fmt.modifier);
+
+            // Fast-path cache hit without allocating a plane descriptor Vec.
+            let imported = if let Some(cached) = self.dmabuf_cache.get(buffer_id) {
+                Ok(cached)
+            } else {
+                let mut planes = Vec::with_capacity(dmabuf.num_planes().min(MAX_DMABUF_PLANES));
+                for ((fd, offset), stride) in dmabuf
+                    .handles()
+                    .zip(dmabuf.offsets())
+                    .zip(dmabuf.strides())
+                    .take(MAX_DMABUF_PLANES)
+                {
+                    planes.push(DmabufPlaneDesc { fd, offset, stride });
+                }
+                let desc = ClientDmabufDesc {
+                    width,
+                    height,
+                    fourcc,
+                    modifier,
+                    planes: &planes,
+                };
+                self.dmabuf_cache.get_or_import(ctx, buffer_id, &desc)
+            };
+
+            match imported {
+                Ok(imported) => {
+                    let is_opaque = extracted.is_opaque || imported.format().is_opaque;
+                    let resolved = ResolvedSurfaceBuffer {
+                        texture_key: SceneTextureKey::ClientBuffer(buffer_id),
+                        buffer_id: Some(buffer_id),
+                        buffer_size: (width, height),
+                        surface_size: extracted.surface_size,
+                        src_uv: extracted.src_uv,
+                        commit: extracted.commit,
+                        is_dmabuf: true,
+                        dmabuf_format: Some((fourcc, modifier)),
+                        buffer_transform: extracted.buffer_transform,
+                        is_opaque,
+                        held_buffer: extracted.held_buffer,
+                    };
+                    if is_fallback {
+                        self.fallback_surfaces.insert(surface_id, resolved.clone());
+                    }
+                    return Some(resolved);
+                }
+                Err(err) => {
+                    debug!(
+                        buffer = %buffer_id,
+                        error = %err,
+                        "DMA-BUF import failed for client surface"
+                    );
+                    return None;
+                }
+            }
+        }
+
+        // 3. `wl_shm` CPU buffer path.
+        //    Key commit tracking by `(surface_id, buffer_id)` so double-buffered clients
+        //    alternating between buffers with partial damage never lose prior damage!
+        let shm_key = (surface_id.clone(), buffer_id);
+        let prev_shm_commit = self.shm_commits.get(&shm_key).copied();
+        let already_current = extracted.commit.is_some()
+            && prev_shm_commit == extracted.commit
+            && self.shm_cache.contains(buffer_id);
+        if already_current && let Some(cached) = self.shm_cache.get(buffer_id) {
+            return Some(ResolvedSurfaceBuffer {
+                texture_key: SceneTextureKey::ShmBuffer(buffer_id),
+                buffer_id: Some(buffer_id),
+                buffer_size: (cached.width(), cached.height()),
+                surface_size: extracted.surface_size,
+                src_uv: extracted.src_uv,
+                commit: extracted.commit,
+                is_dmabuf: false,
+                dmabuf_format: None,
+                buffer_transform: extracted.buffer_transform,
+                is_opaque: extracted.is_opaque || cached.format().is_opaque,
+                held_buffer: None,
+            });
+        }
+
+        let damage_rects = if let Some(prev) = prev_shm_commit {
+            collect_surface_damage_since(surface, Some(prev))
+        } else {
+            Vec::new()
+        };
+
+        let copy_res = copy_wl_shm_buffer_bytes(&extracted.wl_buffer);
+        // When `track_renderer_buffers == false`, we took `NewBuffer` out of `SurfaceAttributes`
+        // and finished reading the CPU pixels, so release the `wl_buffer` immediately so
+        // single-buffered `wl_shm` clients never stall. When `track_renderer_buffers == true`,
+        // Smithay's `RendererSurfaceState` owns `Arc<InnerBuffer>` and sends `wl_buffer::release`
+        // on replacement/destruction (calling it manually here would emit a duplicate release).
+        if is_fallback {
+            extracted.wl_buffer.release();
+        }
+
+        match copy_res {
+            Ok(shm_copy) => {
+                let upload_res = if prev_shm_commit.is_some()
+                    && !damage_rects.is_empty()
+                    && self.shm_cache.contains(buffer_id)
+                {
+                    self.shm_cache.upload_damage(
+                        ctx,
+                        buffer_id,
+                        shm_copy.width,
+                        shm_copy.height,
+                        shm_copy.stride,
+                        shm_copy.format,
+                        &shm_copy.bytes,
+                        &damage_rects,
+                    )
+                } else {
+                    self.shm_cache.upload_full(
+                        ctx,
+                        buffer_id,
+                        shm_copy.width,
+                        shm_copy.height,
+                        shm_copy.stride,
+                        shm_copy.format,
+                        &shm_copy.bytes,
+                    )
+                };
+                match upload_res {
+                    Ok(imported) => {
+                        if let Some(commit) = extracted.commit {
+                            self.shm_commits.insert(shm_key, commit);
+                        }
+                        let resolved = ResolvedSurfaceBuffer {
+                            texture_key: SceneTextureKey::ShmBuffer(buffer_id),
+                            buffer_id: Some(buffer_id),
+                            buffer_size: (shm_copy.width, shm_copy.height),
+                            surface_size: extracted.surface_size,
+                            src_uv: extracted.src_uv,
+                            commit: extracted.commit,
+                            is_dmabuf: false,
+                            dmabuf_format: None,
+                            buffer_transform: extracted.buffer_transform,
+                            is_opaque: extracted.is_opaque || imported.format().is_opaque,
+                            held_buffer: None,
+                        };
+                        if is_fallback {
+                            self.fallback_surfaces.insert(surface_id, resolved.clone());
+                        }
+                        Some(resolved)
+                    }
+                    Err(err) => {
+                        trace!(buffer = %buffer_id, error = %err, "wl_shm upload failed");
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                trace!(buffer = %buffer_id, error = %err, "skipping unsupported wl_buffer");
+                None
+            }
+        }
+    }
+
+    fn update_window_snapshots(
+        &mut self,
+        state: &KylverState,
+        synced: &SyncedSurfaceBuffers,
+        now: Instant,
+    ) {
+        for win in state.core.windows_back_to_front() {
+            let Some(managed) = state.windows.get(&win.id) else {
+                continue;
+            };
+            let Some(wl_surface) = managed.wl_surface() else {
+                continue;
+            };
+            let Some(resolved) = synced.get(&wl_surface) else {
+                continue;
+            };
+
+            let geo_offset = match managed {
+                ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
+                ManagedWindow::X11(_) => (0, 0).into(),
+            };
+
+            let matches_prev = self.window_snapshots.get(&win.id).is_some_and(|prev| {
+                prev.commit == resolved.commit
+                    && prev.committed_size == win.committed_size
+                    && prev.texture_key == resolved.texture_key
+            });
+            if matches_prev {
+                continue;
+            }
+
+            if let Some(prev) = self.window_snapshots.get(&win.id)
+                && prev.committed_size != win.committed_size
+                && prev.committed_size.width > 0
+                && prev.committed_size.height > 0
+                && win.committed_size.width > 0
+                && win.committed_size.height > 0
+                && prev.texture_key != resolved.texture_key
+            {
+                self.crossfades.insert(
+                    win.id,
+                    StageBResizeCrossfade {
+                        old_texture_key: prev.texture_key,
+                        old_surface_size: prev.surface_size,
+                        old_src_uv: prev.src_uv,
+                        old_geo_offset: prev.geo_offset,
+                        _held_buffer: prev.held_buffer.clone(),
+                        started_at: now,
+                        duration: RESIZE_CROSSFADE_DURATION,
+                    },
+                );
+            }
+
+            self.window_snapshots.insert(
+                win.id,
+                StageBWindowSnapshot {
+                    commit: resolved.commit,
+                    committed_size: win.committed_size,
+                    texture_key: resolved.texture_key,
+                    surface_size: resolved.surface_size,
+                    src_uv: resolved.src_uv,
+                    geo_offset,
+                    held_buffer: resolved.held_buffer.clone(),
+                },
+            );
+        }
+    }
+
+    fn active_crossfade(&mut self, win_id: WindowId, now: Instant) -> Option<ActiveCrossfadeDraw> {
+        let alpha = {
+            let fade = self.crossfades.get(&win_id)?;
+            crossfade_old_alpha(
+                now.saturating_duration_since(fade.started_at),
+                fade.duration,
+            )
+        };
+        if alpha <= 0.001 {
+            self.crossfades.remove(&win_id);
+            return None;
+        }
+        self.crossfades.get(&win_id).map(|f| ActiveCrossfadeDraw {
+            texture_key: f.old_texture_key,
+            surface_size: f.old_surface_size,
+            src_uv: f.old_src_uv,
+            geo_offset: f.old_geo_offset,
+            alpha,
+        })
+    }
+}
+
+struct PanelDrawSpec {
+    panel_id: PanelId,
+    layer: PanelLayer,
+    rect: Rect,
+    glass: PanelGlassSpec,
+    blur_region: BackdropBlurRegion,
+}
+
+fn collect_visible_panel_draws(
+    state: &KylverState,
+    panel_host: &MemfdPanelHost,
+    tokens: &SemanticTokens,
+    output_size: (u32, u32),
+    isolating_window: bool,
+    has_fullscreen: bool,
+    exclude_capture_ui: bool,
+) -> Vec<PanelDrawSpec> {
+    if isolating_window {
+        return Vec::new();
+    }
+
+    // Reverse front-to-back order to get deterministic back-to-front painter's order.
+    let mut panels_btf = state.shell.visible_panels_front_to_back();
+    panels_btf.reverse();
+
+    let mut out = Vec::with_capacity(panels_btf.len());
+    for panel in panels_btf {
+        if has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top) {
+            continue;
+        }
+        if exclude_capture_ui
+            && matches!(
+                panel.panel_key.as_str(),
+                CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
+            )
+        {
+            continue;
+        }
+        let Some(host_surface) = panel_host.panel(panel.id) else {
+            continue;
+        };
+        if host_surface.texture_view().is_none() {
+            continue;
+        }
+
+        let rect = panel_geometry_rect(panel);
+        let glass = host_surface.glass_spec();
+        let effective_glass = if glass.blur_px > 0 || glass.opacity_u8 != u8::MAX {
+            glass
+        } else {
+            panel.last_glass
+        };
+
+        let is_full_width_bar =
+            panel.role == PanelRole::Bar && panel.geometry.width >= output_size.0;
+        let is_fullscreen_panel =
+            panel.geometry.width >= output_size.0 && panel.geometry.height >= output_size.1;
+
+        let corner_radius_px = if is_full_width_bar || is_fullscreen_panel {
+            0.0
+        } else {
+            tokens.scaled_radius(tokens.base_radius * 2.0)
+        };
+
+        let base_tint = match panel.layer {
+            PanelLayer::Bar => tokens.surface.bar,
+            PanelLayer::Top | PanelLayer::Overlay => tokens.surface.overlay,
+            PanelLayer::Background | PanelLayer::Bottom => tokens.surface.raised,
+            _ => tokens.surface.overlay,
+        };
+        // Keep frosted-glass tint subtle so the live blurred scene shows cleanly behind the
+        // panel's own Rune surface.
+        let glass_tint_alpha = (1.0 - tokens.transparency.surface_opacity).clamp(0.08, 0.35);
+        let tint = Rgba {
+            r: base_tint.r,
+            g: base_tint.g,
+            b: base_tint.b,
+            a: glass_tint_alpha,
+        };
+
+        // Apply analytical drop shadows only to floating Top/Overlay panels (not bars, wallpapers,
+        // or fullscreen capture overlays).
+        let wants_shadow = matches!(panel.layer, PanelLayer::Top | PanelLayer::Overlay)
+            && !is_fullscreen_panel
+            && !is_full_width_bar
+            && !matches!(
+                panel.panel_key.as_str(),
+                CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
+            );
+        let shadow_color = if wants_shadow {
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.38,
+            }
+        } else {
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        };
+        let mut effects = tokens.effects;
+        if !wants_shadow {
+            effects.shadow_blur = 0.0;
+        }
+
+        let blur_region = BackdropBlurRegion::from_tokens(
+            rect,
+            corner_radius_px,
+            effective_glass,
+            &tokens.transparency,
+            &effects,
+            tint,
+            shadow_color,
+        );
+
+        out.push(PanelDrawSpec {
+            panel_id: panel.id,
+            layer: panel.layer,
+            rect,
+            glass: effective_glass,
+            blur_region,
+        });
+    }
+
+    out
+}
+
+fn can_reuse_rendered_output(
+    state: &KylverState,
+    rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+    output_size: (u32, u32),
+    options: StageBRenderOptions,
+    rendered_has_cursor: bool,
+) -> bool {
+    let Some((tex, fmt, size)) = rendered_output else {
+        return false;
+    };
+    if size != output_size {
+        return false;
+    }
+    if !tex.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        return false;
+    }
+    if CapturePixelFormat::from_wgpu_format(fmt).is_err() {
+        return false;
+    }
+    if options.only_window.is_some() {
+        return false;
+    }
+    if options.include_cursor != rendered_has_cursor {
+        return false;
+    }
+    if options.exclude_capture_ui && has_visible_capture_ui(state) {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if either `capture-overlay` or `capture-hud` is currently visible.
+#[must_use]
+pub(crate) fn has_visible_capture_ui(state: &KylverState) -> bool {
+    state.shell.panels().any(|panel| {
+        panel.visible
+            && matches!(
+                panel.panel_key.as_str(),
+                CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
+            )
+    })
+}
+
+fn panel_geometry_rect(panel: &ShellPanelRecord) -> Rect {
+    Rect::new(
+        panel.geometry.x as f32,
+        panel.geometry.y as f32,
+        panel.geometry.width as f32,
+        panel.geometry.height as f32,
+    )
+}
+
+const fn scale_rect(rect: Rect, scale: f32) -> Rect {
+    Rect::new(
+        rect.x * scale,
+        rect.y * scale,
+        rect.width * scale,
+        rect.height * scale,
+    )
+}
+
+struct OrderedVisibleWindow {
+    id: WindowId,
+    pose: WindowPose,
+    committed_size: Size,
+    fullscreen: bool,
+    outgoing: bool,
+    in_overview: bool,
+}
+
+fn collect_visible_windows_into(
+    state: &KylverState,
+    only_window: Option<WindowId>,
+    out: &mut Vec<OrderedVisibleWindow>,
+    seen: &mut HashSet<WindowId>,
+) {
+    out.clear();
+    seen.clear();
+    for entry in state.reconciler.visible_windows(&state.core) {
+        if only_window.is_some_and(|target| entry.id != target) {
+            continue;
+        }
+        if entry.pose.hidden || entry.pose.opacity <= 0.01 {
+            continue;
+        }
+        let Some(win) = state.core.window(entry.id) else {
+            continue;
+        };
+        seen.insert(entry.id);
+        out.push(OrderedVisibleWindow {
+            id: entry.id,
+            pose: entry.pose,
+            committed_size: win.committed_size,
+            fullscreen: win.fullscreen,
+            outgoing: entry.outgoing,
+            in_overview: entry.in_overview,
+        });
+    }
+
+    // Fallback for freshly added windows in tests before `tick_animations` populates `reconciler`.
+    if !state.reconciler.is_workspace_sliding() {
+        let in_overview = state.core.is_overview_active();
+        for win in state.core.windows_back_to_front() {
+            if seen.contains(&win.id) || only_window.is_some_and(|target| win.id != target) {
+                continue;
+            }
+            let pose = state
+                .visual_pose(win.id)
+                .unwrap_or_else(|| win.desired_pose.clone());
+            if pose.hidden || pose.opacity <= 0.01 {
+                continue;
+            }
+            out.push(OrderedVisibleWindow {
+                id: win.id,
+                pose,
+                committed_size: win.committed_size,
+                fullscreen: win.fullscreen,
+                outgoing: false,
+                in_overview,
+            });
+        }
+        out.sort_by_key(|w| (!w.outgoing, w.pose.z_index, w.id));
+    }
+}
+
+fn screen_pose(rect: Rect, opacity: f32) -> WindowPose {
+    WindowPose {
+        rect,
+        opacity,
+        decorations: DecorationStyle::None,
+        ..WindowPose::default()
+    }
+}
+
+fn push_decoration_subquad_item(
+    items: &mut Vec<SceneItem<'_>>,
+    external_view_id: u64,
+    src_uv: Rect,
+    dst_rect: Rect,
+    alpha: f32,
+    viewport_clip: Option<Rect>,
+) {
+    if dst_rect.width <= 0.0
+        || dst_rect.height <= 0.0
+        || src_uv.width <= 0.0
+        || src_uv.height <= 0.0
+        || alpha <= 0.005
+    {
+        return;
+    }
+    let (final_rect, final_uv) = match viewport_clip {
+        Some(vp) => {
+            let Some(clipped) = clip_rect_with_uv(dst_rect, src_uv, vp) else {
+                return;
+            };
+            clipped
+        }
+        None => (dst_rect, src_uv),
+    };
+    let mut quad = SceneQuad::new(screen_pose(final_rect, alpha));
+    quad.uv_rect = final_uv;
+    items.push(SceneItem::TexturedQuad {
+        texture: SceneTextureKey::ExternalView(external_view_id),
+        quad,
+    });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "9-slice and full-frame decoration quad emission takes target dims, mode, rect, alpha, and clip"
+)]
+fn push_decoration_pass_items(
+    items: &mut Vec<SceneItem<'_>>,
+    external_view_id: u64,
+    mode: RenderMode,
+    target_width: u32,
+    target_height: u32,
+    window_rect: Rect,
+    alpha: f32,
+    viewport_clip: Option<Rect>,
+) {
+    let tw = target_width.max(1) as f32;
+    let th = target_height.max(1) as f32;
+    let x = window_rect.x;
+    let y = window_rect.y;
+    let vis_w = window_rect.width;
+    let vis_h = window_rect.height;
+
+    match mode {
+        RenderMode::NineSlice {
+            patch_width,
+            patch_height,
+            slice_left,
+            slice_top,
+            slice_right,
+            slice_bottom,
+            bleed,
+            ..
+        } => {
+            let ox = x - bleed.left as f32;
+            let oy = y - bleed.top as f32;
+            let ow = vis_w + (bleed.left + bleed.right) as f32;
+            let oh = vis_h + (bleed.top + bleed.bottom) as f32;
+            let sl = slice_left as f32;
+            let st = slice_top as f32;
+            let sr = slice_right as f32;
+            let sb = slice_bottom as f32;
+            let pw = patch_width as f32;
+            let ph = patch_height as f32;
+            let mid_src_w = (pw - sl - sr).max(1.0);
+            let mid_src_h = (ph - st - sb).max(1.0);
+            let mid_dst_w = ow - sl - sr;
+            let mid_dst_h = oh - st - sb;
+
+            let uv =
+                |sx: f32, sy: f32, sw: f32, sh: f32| Rect::new(sx / tw, sy / th, sw / tw, sh / th);
+
+            // 8 non-overlapping corner + edge quads (center intentionally omitted: 0 interior overdraw)
+            let slices = [
+                // Top-left corner
+                (uv(0.0, 0.0, sl, st), Rect::new(ox, oy, sl, st)),
+                // Top edge
+                (
+                    uv(sl, 0.0, mid_src_w, st),
+                    Rect::new(ox + sl, oy, mid_dst_w, st),
+                ),
+                // Top-right corner
+                (
+                    uv(pw - sr, 0.0, sr, st),
+                    Rect::new(ox + ow - sr, oy, sr, st),
+                ),
+                // Left edge
+                (
+                    uv(0.0, st, sl, mid_src_h),
+                    Rect::new(ox, oy + st, sl, mid_dst_h),
+                ),
+                // Right edge
+                (
+                    uv(pw - sr, st, sr, mid_src_h),
+                    Rect::new(ox + ow - sr, oy + st, sr, mid_dst_h),
+                ),
+                // Bottom-left corner
+                (
+                    uv(0.0, ph - sb, sl, sb),
+                    Rect::new(ox, oy + oh - sb, sl, sb),
+                ),
+                // Bottom edge
+                (
+                    uv(sl, ph - sb, mid_src_w, sb),
+                    Rect::new(ox + sl, oy + oh - sb, mid_dst_w, sb),
+                ),
+                // Bottom-right corner
+                (
+                    uv(pw - sr, ph - sb, sr, sb),
+                    Rect::new(ox + ow - sr, oy + oh - sb, sr, sb),
+                ),
+            ];
+            for (src_uv, dst_rect) in slices {
+                push_decoration_subquad_item(
+                    items,
+                    external_view_id,
+                    src_uv,
+                    dst_rect,
+                    alpha,
+                    viewport_clip,
+                );
+            }
+        }
+        RenderMode::FullFrame {
+            width,
+            height,
+            bleed,
+            ..
+        } => {
+            let ox = x - bleed.left as f32;
+            let oy = y - bleed.top as f32;
+            let cw = width as f32;
+            let ch = height as f32;
+            let src_uv = Rect::new(0.0, 0.0, cw / tw, ch / th);
+            push_decoration_subquad_item(
+                items,
+                external_view_id,
+                src_uv,
+                Rect::new(ox, oy, cw, ch),
+                alpha,
+                viewport_clip,
+            );
+        }
+    }
+}
+
+/// Transforms a screen-space clip rectangle into `pose`'s unscaled coordinate space around
+/// `pose`'s scaling pivot so unscaled child quads (client content, grow pads) rendered with
+/// [`child_pose_sharing_pivot`] clip accurately to the exact same screen-space boundary when
+/// `pose.scale != 1.0`.
+fn unscale_clip_for_pose(clip: Rect, pose: &WindowPose) -> Rect {
+    let scale = pose.scale;
+    if !scale.is_finite() || (scale - 1.0).abs() <= 1e-4 || scale <= 1e-4 {
+        return clip;
+    }
+    let pivot_x = pose.rect.x + pose.rect.width * pose.anchor.x;
+    let pivot_y = pose.rect.y + pose.rect.height * pose.anchor.y;
+    let inv_scale = 1.0 / scale;
+    let x0 = pivot_x + (clip.x - pivot_x) * inv_scale;
+    let y0 = pivot_y + (clip.y - pivot_y) * inv_scale;
+    let x1 = pivot_x + (clip.x + clip.width - pivot_x) * inv_scale;
+    let y1 = pivot_y + (clip.y + clip.height - pivot_y) * inv_scale;
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+/// Computes a child [`WindowPose`] whose `rect` is `child_rect` while sharing the exact same
+/// output-space scale/rotation pivot as `parent_pose`.
+fn child_pose_sharing_pivot(parent_pose: &WindowPose, child_rect: Rect) -> WindowPose {
+    let pivot_x = parent_pose.rect.x + parent_pose.rect.width * parent_pose.anchor.x;
+    let pivot_y = parent_pose.rect.y + parent_pose.rect.height * parent_pose.anchor.y;
+    let anchor = if child_rect.width > f32::EPSILON && child_rect.height > f32::EPSILON {
+        Anchor {
+            x: (pivot_x - child_rect.x) / child_rect.width,
+            y: (pivot_y - child_rect.y) / child_rect.height,
+        }
+    } else {
+        parent_pose.anchor
+    };
+    WindowPose {
+        rect: child_rect,
+        anchor,
+        ..parent_pose.clone()
+    }
+}
+
+/// Computes up to two non-overlapping exposed grow-pad rectangles (`[right_strip, bottom_strip]`)
+/// in logical coordinates when the committed client buffer is smaller than `content_rect`.
+fn compute_logical_pad_strips(content_rect: Rect, committed: Size) -> [Option<Rect>; 2] {
+    let vis_w = content_rect.width.max(0.0);
+    let vis_h = content_rect.height.max(0.0);
+    if vis_w <= 0.0 || vis_h <= 0.0 {
+        return [None, None];
+    }
+    if committed.width <= 0 || committed.height <= 0 {
+        return [Some(content_rect), None];
+    }
+
+    let covered_w = (committed.width as f32).clamp(0.0, vis_w);
+    let covered_h = (committed.height as f32).clamp(0.0, vis_h);
+
+    let right_strip = if vis_w > covered_w + 0.5 {
+        Some(Rect::new(
+            content_rect.x + covered_w,
+            content_rect.y,
+            vis_w - covered_w,
+            vis_h,
+        ))
+    } else {
+        None
+    };
+
+    let bottom_strip = if vis_h > covered_h + 0.5 && covered_w > 0.0 {
+        Some(Rect::new(
+            content_rect.x,
+            content_rect.y + covered_h,
+            covered_w,
+            vis_h - covered_h,
+        ))
+    } else {
+        None
+    };
+
+    [right_strip, bottom_strip]
+}
+
+/// Computes the 1:1 native drawn destination rectangle and corresponding normalized UV crop rect
+/// for a client surface positioned inside `content_rect` with Wayland CSD `geo_offset`.
+fn compute_native_cropped_quad(
+    content_rect: Rect,
+    surface_size: (i32, i32),
+    src_uv: Rect,
+    geo_offset: Point<i32, Logical>,
+) -> Option<(Rect, Rect)> {
+    let surf_w = surface_size.0 as f32;
+    let surf_h = surface_size.1 as f32;
+    if surf_w <= 0.0 || surf_h <= 0.0 || content_rect.width <= 0.0 || content_rect.height <= 0.0 {
+        return None;
+    }
+
+    let gx = (geo_offset.x as f32).clamp(0.0, surf_w);
+    let gy = (geo_offset.y as f32).clamp(0.0, surf_h);
+    let avail_w = (surf_w - gx).max(0.0);
+    let avail_h = (surf_h - gy).max(0.0);
+    let draw_w = avail_w.min(content_rect.width);
+    let draw_h = avail_h.min(content_rect.height);
+    if draw_w <= 0.0 || draw_h <= 0.0 {
+        return None;
+    }
+
+    let u0 = src_uv.x + (gx / surf_w) * src_uv.width;
+    let v0 = src_uv.y + (gy / surf_h) * src_uv.height;
+    let du = (draw_w / surf_w) * src_uv.width;
+    let dv = (draw_h / surf_h) * src_uv.height;
+
+    Some((
+        Rect::new(content_rect.x, content_rect.y, draw_w, draw_h),
+        Rect::new(u0, v0, du, dv),
+    ))
+}
+
+fn clip_rect_with_uv(rect: Rect, uv: Rect, clip: Rect) -> Option<(Rect, Rect)> {
+    if rect.width <= 0.0 || rect.height <= 0.0 || clip.width <= 0.0 || clip.height <= 0.0 {
+        return None;
+    }
+    let x0 = rect.x.max(clip.x);
+    let y0 = rect.y.max(clip.y);
+    let x1 = (rect.x + rect.width).min(clip.x + clip.width);
+    let y1 = (rect.y + rect.height).min(clip.y + clip.height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    let fx0 = (x0 - rect.x) / rect.width;
+    let fy0 = (y0 - rect.y) / rect.height;
+    let fw = (x1 - x0) / rect.width;
+    let fh = (y1 - y0) / rect.height;
+
+    Some((
+        Rect::new(x0, y0, x1 - x0, y1 - y0),
+        Rect::new(
+            uv.x + fx0 * uv.width,
+            uv.y + fy0 * uv.height,
+            fw * uv.width,
+            fh * uv.height,
+        ),
+    ))
+}
+
+fn subsurface_offset_from_states(
+    surf: &WlSurface,
+    root_id: &ObjectId,
+    states: &SurfaceData,
+) -> Point<i32, Logical> {
+    if surf.id() == *root_id {
+        return Point::from((0, 0));
+    }
+    states
+        .cached_state
+        .get::<SubsurfaceCachedState>()
+        .current()
+        .location
+}
+
+/// Collects `root` and all mapped descendant subsurfaces in exact Wayland back-to-front painter's
+/// order (`with_surface_tree_upward`) with each surface's accumulated logical position.
+///
+/// Smithay's `with_surface_tree_upward` passes the parent's accumulated location (`initial`) to
+/// `processor` and only forwards `filter`'s `TraversalAction::DoChildren(loc)` to child surfaces;
+/// therefore both `filter` and `processor` MUST add each subsurface's own
+/// `SubsurfaceCachedState.location` (matching Smithay's `under_from_surface_tree` and
+/// `render_elements_from_surface_tree`).
+fn collect_surface_tree_back_to_front(
+    root: &WlSurface,
+    origin: (i32, i32),
+) -> Vec<(WlSurface, Point<i32, Logical>)> {
+    let root_id = root.id();
+    let mut entries: Vec<(WlSurface, Point<i32, Logical>)> = Vec::new();
+    with_surface_tree_upward(
+        root,
+        Point::<i32, Logical>::from(origin),
+        |surf, states, &parent_loc| {
+            let is_mapped = states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .is_none_or(|data| {
+                    data.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .view()
+                        .is_some()
+                });
+            if !is_mapped {
+                return TraversalAction::SkipChildren;
+            }
+            let loc = parent_loc + subsurface_offset_from_states(surf, &root_id, states);
+            TraversalAction::DoChildren(loc)
+        },
+        |surf, states, &parent_loc| {
+            let loc = parent_loc + subsurface_offset_from_states(surf, &root_id, states);
+            entries.push((surf.clone(), loc));
+        },
+        |_, _, _| true,
+    );
+    entries
+}
+
+fn surface_has_subsurfaces(root: &WlSurface) -> bool {
+    let root_id = root.id();
+    let found = Cell::new(false);
+    with_surface_tree_downward(
+        root,
+        (),
+        |_, _, ()| TraversalAction::DoChildren(()),
+        |surf, _, ()| {
+            if surf.id() != root_id {
+                found.set(true);
+            }
+        },
+        |_, _, ()| !found.get(),
+    );
+    found.get()
+}
+
+fn push_surface_tree_items(
+    items: &mut Vec<SceneItem<'_>>,
+    root: &WlSurface,
+    origin: (i32, i32),
+    opacity: f32,
+    synced: &SyncedSurfaceBuffers,
+) {
+    for (surf, loc) in collect_surface_tree_back_to_front(root, origin) {
+        let Some(resolved) = synced.get(&surf) else {
+            continue;
+        };
+        let w = resolved.surface_size.0.max(1) as f32;
+        let h = resolved.surface_size.1.max(1) as f32;
+        let mut quad = SceneQuad::new(screen_pose(
+            Rect::new(loc.x as f32, loc.y as f32, w, h),
+            opacity,
+        ));
+        quad.uv_rect = resolved.src_uv;
+        items.push(SceneItem::TexturedQuad {
+            texture: resolved.texture_key,
+            quad,
+        });
+    }
+}
+
+fn push_software_cursor_item(
+    items: &mut Vec<SceneItem<'_>>,
+    pointer_location: Point<f64, Logical>,
+    size: (u32, u32),
+    hotspot: (i32, i32),
+) {
+    let mut quad = SceneQuad::new(screen_pose(
+        Rect::new(
+            pointer_location.x as f32 - hotspot.0 as f32,
+            pointer_location.y as f32 - hotspot.1 as f32,
+            size.0.max(1) as f32,
+            size.1.max(1) as f32,
+        ),
+        1.0,
+    ));
+    quad.flags = SceneQuadFlags {
+        force_opaque: false,
+        swap_rb: false,
+        straight_alpha: false,
+    };
+    items.push(SceneItem::TexturedQuad {
+        texture: SceneTextureKey::ShmBuffer(SOFTWARE_CURSOR_BUFFER_ID),
+        quad,
+    });
+}
+
+struct ExtractedSurfaceBuffer {
+    wl_buffer: WlBuffer,
+    held_buffer: Option<RendererBuffer>,
+    surface_size: (i32, i32),
+    src_uv: Rect,
+    commit: Option<CommitCounter>,
+    buffer_transform: OutputTransform,
+    is_opaque: bool,
+}
+
+enum SurfaceBufferExtract {
+    Renderer(ExtractedSurfaceBuffer),
+    FallbackNew(ExtractedSurfaceBuffer),
+    FallbackRemoved,
+    FallbackUnchanged,
+    None,
+}
+
+fn extract_surface_buffer_state(surface: &WlSurface) -> SurfaceBufferExtract {
+    if let Some(maybe_buf) = with_renderer_surface_state(surface, |rs| {
+        let buffer = rs.buffer()?.clone();
+        let wl_buffer: WlBuffer = (*buffer).clone();
+        let buf_logical = rs.buffer_size()?;
+        let view = rs.view();
+        let dst = view.map(|v| v.dst).unwrap_or(buf_logical);
+        let src_uv = if let Some(v) = view
+            && buf_logical.w > 0
+            && buf_logical.h > 0
+        {
+            let bw = f64::from(buf_logical.w);
+            let bh = f64::from(buf_logical.h);
+            Rect::new(
+                (v.src.loc.x / bw).clamp(0.0, 1.0) as f32,
+                (v.src.loc.y / bh).clamp(0.0, 1.0) as f32,
+                (v.src.size.w / bw).clamp(0.0, 1.0) as f32,
+                (v.src.size.h / bh).clamp(0.0, 1.0) as f32,
+            )
+        } else {
+            Rect::new(0.0, 0.0, 1.0, 1.0)
+        };
+
+        let commit = rs.current_commit();
+        let is_opaque = rs.opaque_regions().is_some_and(|regions| {
+            regions
+                .iter()
+                .any(|r| r.loc.x <= 0 && r.loc.y <= 0 && r.size.w >= dst.w && r.size.h >= dst.h)
+        });
+
+        Some(ExtractedSurfaceBuffer {
+            wl_buffer,
+            held_buffer: Some(buffer),
+            surface_size: (dst.w.max(1), dst.h.max(1)),
+            src_uv,
+            commit: Some(commit),
+            buffer_transform: map_smithay_transform(rs.buffer_transform()),
+            is_opaque,
+        })
+    }) {
+        return match maybe_buf {
+            Some(buf) => SurfaceBufferExtract::Renderer(buf),
+            None => SurfaceBufferExtract::None,
+        };
+    }
+
+    // Fallback when `track_renderer_buffers == false` (e.g., headless unit tests): take newly
+    // attached buffers out of `SurfaceAttributes` so copied SHM/single-pixel buffers are released
+    // cleanly without fabricating a fake `CommitCounter`.
+    with_states(surface, |states| {
+        let mut guard = states.cached_state.get::<SurfaceAttributes>();
+        let attrs = guard.current();
+        match attrs.buffer.take() {
+            Some(BufferAssignment::NewBuffer(wl_buffer)) => {
+                let Some(dims) = smithay::backend::renderer::buffer_dimensions(&wl_buffer) else {
+                    wl_buffer.release();
+                    return SurfaceBufferExtract::None;
+                };
+                let scale = attrs.buffer_scale.max(1);
+                let logical_w = (dims.w / scale).max(1);
+                let logical_h = (dims.h / scale).max(1);
+                SurfaceBufferExtract::FallbackNew(ExtractedSurfaceBuffer {
+                    wl_buffer,
+                    held_buffer: None,
+                    surface_size: (logical_w, logical_h),
+                    src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    commit: None,
+                    buffer_transform: map_smithay_transform(attrs.buffer_transform.into()),
+                    is_opaque: false,
+                })
+            }
+            Some(BufferAssignment::Removed) => SurfaceBufferExtract::FallbackRemoved,
+            None => SurfaceBufferExtract::FallbackUnchanged,
+        }
+    })
+}
+
+fn collect_surface_damage_since(
+    surface: &WlSurface,
+    prev_commit: Option<CommitCounter>,
+) -> Vec<(u32, u32, u32, u32)> {
+    with_renderer_surface_state(surface, |rs| {
+        rs.damage_since(prev_commit)
+            .into_iter()
+            .filter_map(|r| {
+                let x = u32::try_from(r.loc.x.max(0)).ok()?;
+                let y = u32::try_from(r.loc.y.max(0)).ok()?;
+                let w = u32::try_from(r.size.w).ok()?;
+                let h = u32::try_from(r.size.h).ok()?;
+                (w > 0 && h > 0).then_some((x, y, w, h))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+struct SurfaceScanoutInfo {
+    wl_buffer: WlBuffer,
+    fourcc: u32,
+    modifier: u64,
+    buffer_transform: OutputTransform,
+    is_opaque: bool,
+}
+
+fn inspect_surface_scanout_info(surface: &WlSurface) -> Option<SurfaceScanoutInfo> {
+    // Non-destructively inspect the committed buffer without mutating `SurfaceAttributes`.
+    let (wl_buffer, buffer_transform, is_opaque) = if let Some(Some(info)) =
+        with_renderer_surface_state(surface, |rs| {
+            let buffer = rs.buffer()?;
+            let wl_buffer: WlBuffer = (**buffer).clone();
+            let dst = rs.surface_size().or_else(|| rs.buffer_size())?;
+            let is_opaque = rs.opaque_regions().is_some_and(|regions| {
+                regions
+                    .iter()
+                    .any(|r| r.loc.x <= 0 && r.loc.y <= 0 && r.size.w >= dst.w && r.size.h >= dst.h)
+            });
+            Some((
+                wl_buffer,
+                map_smithay_transform(rs.buffer_transform()),
+                is_opaque,
+            ))
+        }) {
+        info
+    } else {
+        with_states(surface, |states| {
+            let mut guard = states.cached_state.get::<SurfaceAttributes>();
+            let attrs = guard.current();
+            let BufferAssignment::NewBuffer(ref wl_buffer) = *attrs.buffer.as_ref()? else {
+                return None;
+            };
+            Some((
+                wl_buffer.clone(),
+                map_smithay_transform(attrs.buffer_transform.into()),
+                false,
+            ))
+        })?
+    };
+
+    let dmabuf = get_dmabuf(&wl_buffer).ok()?;
+    let fmt = dmabuf.format();
+    let fourcc = fmt.code as u32;
+    let modifier = u64::from(fmt.modifier);
+    let format_opaque = kylver_gpu::fourcc_to_client_format(fourcc).is_some_and(|f| f.is_opaque);
+    Some(SurfaceScanoutInfo {
+        wl_buffer,
+        fourcc,
+        modifier,
+        buffer_transform,
+        is_opaque: is_opaque || format_opaque,
+    })
+}
+
+/// Computes the ease-out opacity (`1.0 -> 0.0`) of the previous 1:1 texture during a resize
+/// crossfade transition.
+#[must_use]
+pub fn crossfade_old_alpha(elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() || elapsed >= duration {
+        return 0.0;
+    }
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+    let remaining = 1.0 - t;
+    remaining * remaining
+}
+
+/// Computes up to two non-overlapping exposed backdrop pad rectangles (`[right_strip, bottom_strip]`)
+/// between the 1:1 committed client buffer size and the animated window clip rect.
+///
+/// Shrinking yields `[None, None]` (cropped cleanly with zero pad). Growing yields only the
+/// exposed strip(s) outside the committed client pixels, preserving translucent terminal alpha
+/// over the already-painted region while seamlessly filling growing edges with `surface.canvas`.
+#[must_use]
+pub fn compute_pad_strips(
+    clip: Rectangle<i32, Physical>,
+    committed: Size,
+    pose_scale: f32,
+) -> [Option<Rectangle<i32, Physical>>; 2] {
+    let vis_w = clip.size.w.max(0);
+    let vis_h = clip.size.h.max(0);
+    if vis_w == 0 || vis_h == 0 {
+        return [None, None];
+    }
+
+    if committed.width <= 0 || committed.height <= 0 {
+        return [Some(clip), None];
+    }
+
+    let scale = f64::from(pose_scale.max(0.05));
+    let cw = (f64::from(committed.width) * scale).round() as i32;
+    let ch = (f64::from(committed.height) * scale).round() as i32;
+    let covered_w = cw.clamp(0, vis_w);
+    let covered_h = ch.clamp(0, vis_h);
+
+    let right_strip = if vis_w > covered_w {
+        Some(Rectangle::<i32, Physical>::new(
+            (clip.loc.x + covered_w, clip.loc.y).into(),
+            (vis_w - covered_w, vis_h).into(),
+        ))
+    } else {
+        None
+    };
+
+    let bottom_strip = if vis_h > covered_h && covered_w > 0 {
+        Some(Rectangle::<i32, Physical>::new(
+            (clip.loc.x, clip.loc.y + covered_h).into(),
+            (covered_w, vis_h - covered_h).into(),
+        ))
+    } else {
+        None
+    };
+
+    [right_strip, bottom_strip]
+}
+
+/// Returns the default 16×22 RGBA8 pointer arrow pixels (`hotspot = (0, 0)`), shared between the
+/// bare-metal DRM software cursor and XWayland's default root cursor.
+#[must_use]
+pub fn default_cursor_rgba() -> Vec<u8> {
+    const PATTERN: [&str; CURSOR_HEIGHT as usize] = [
+        "X...............",
+        "XX..............",
+        "X.X.............",
+        "X..X............",
+        "X...X...........",
+        "X....X..........",
+        "X.....X.........",
+        "X......X........",
+        "X.......X.......",
+        "X........X......",
+        "X.........X.....",
+        "X..........X....",
+        "X......XXXXX....",
+        "X...X..X........",
+        "X..X.X..X.......",
+        "X.X..X..X.......",
+        "XX....X..X......",
+        "X.....X..X......",
+        ".......X..X.....",
+        ".......X..X.....",
+        "........XX......",
+        "................",
+    ];
+    rasterize_cursor_rgba(&PATTERN)
+}
+
+/// Converts the ASCII outline pattern into RGBA8 bytes with dark outline and bright white interior.
+#[must_use]
+pub fn rasterize_cursor_rgba(pattern: &[&str]) -> Vec<u8> {
+    let mut out = vec![0u8; (CURSOR_WIDTH * CURSOR_HEIGHT * 4) as usize];
+    for (y, row) in pattern.iter().enumerate() {
+        let bytes = row.as_bytes();
+        let first_x = bytes.iter().position(|&b| b == b'X');
+        let last_x = bytes.iter().rposition(|&b| b == b'X');
+        for (x, &ch) in bytes.iter().enumerate() {
+            let idx = (y * (CURSOR_WIDTH as usize) + x) * 4;
+            if ch == b'X' {
+                out[idx] = 11;
+                out[idx + 1] = 14;
+                out[idx + 2] = 20;
+                out[idx + 3] = 255;
+            } else if let (Some(lo), Some(hi)) = (first_x, last_x)
+                && x > lo
+                && x < hi
+                && y < 20
+            {
+                let left_walls = bytes[..x].iter().filter(|&&b| b == b'X').count();
+                let is_gap = (13..=17).contains(&y) && left_walls == 2;
+                let is_single_stem_row = y == 17 && left_walls == 1;
+                if !is_gap && !is_single_stem_row {
+                    out[idx] = 244;
+                    out[idx + 1] = 247;
+                    out[idx + 2] = 252;
+                    out[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    out
+}
+
+const fn map_smithay_transform(transform: Transform) -> OutputTransform {
+    match transform {
+        Transform::Normal => OutputTransform::Normal,
+        Transform::_90 => OutputTransform::Rotate90,
+        Transform::_180 => OutputTransform::Rotate180,
+        Transform::_270 => OutputTransform::Rotate270,
+        Transform::Flipped => OutputTransform::Flipped,
+        Transform::Flipped90 => OutputTransform::Flipped90,
+        Transform::Flipped180 => OutputTransform::Flipped180,
+        Transform::Flipped270 => OutputTransform::Flipped270,
+    }
+}
+
+struct CopiedShmBuffer {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: ShmPixelFormat,
+    bytes: Vec<u8>,
+}
+
+struct ValidatedShmCopy {
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: usize,
+    byte_len: usize,
+    format: ShmPixelFormat,
+}
+
+fn validate_shm_copy_params(data: BufferData, pool_len: usize) -> Result<ValidatedShmCopy, String> {
+    let format = map_wl_shm_format(data.format)
+        .ok_or_else(|| format!("unsupported wl_shm format {:?}", data.format))?;
+    let width = u32::try_from(data.width).map_err(|_| "negative wl_shm width".to_owned())?;
+    let height = u32::try_from(data.height).map_err(|_| "negative wl_shm height".to_owned())?;
+    let stride = u32::try_from(data.stride).map_err(|_| "negative wl_shm stride".to_owned())?;
+    let offset = usize::try_from(data.offset).map_err(|_| "negative wl_shm offset".to_owned())?;
+    if width == 0 || height == 0 {
+        return Err("empty wl_shm buffer dimensions".to_owned());
+    }
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| "wl_shm row byte overflow".to_owned())?;
+    if stride < row_bytes {
+        return Err("wl_shm stride smaller than row bytes".to_owned());
+    }
+    let byte_len = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "wl_shm buffer byte length overflow".to_owned())?;
+    let end = offset
+        .checked_add(byte_len)
+        .ok_or_else(|| "wl_shm pool end overflow".to_owned())?;
+    if end > pool_len {
+        return Err("wl_shm buffer exceeds shm pool bounds".to_owned());
+    }
+    Ok(ValidatedShmCopy {
+        width,
+        height,
+        stride,
+        offset,
+        byte_len,
+        format,
+    })
+}
+
+/// Copies a client `wl_shm` buffer into an owned tightly-bounded `Vec<u8>` without constructing a
+/// `&[u8]` slice over client-mutable shared memory.
+#[expect(
+    unsafe_code,
+    reason = "Smithay 0.7's wl_shm::with_buffer_contents provides a raw *const u8 pointer into client shared memory; raw copy_nonoverlapping into an owned Vec avoids UB from aliased &[u8] slices"
+)]
+fn copy_wl_shm_buffer_bytes(buffer: &WlBuffer) -> Result<CopiedShmBuffer, String> {
+    with_buffer_contents(buffer, |ptr, pool_len, data| {
+        let validated = validate_shm_copy_params(data, pool_len)?;
+        let mut bytes = vec![0_u8; validated.byte_len];
+        let src_ptr = ptr.wrapping_add(validated.offset);
+        // SAFETY: `validated.offset + validated.byte_len <= pool_len` was verified by
+        // `validate_shm_copy_params`, `src_ptr` points inside the SIGBUS-guarded shm pool mapping
+        // held for this closure's duration, and `bytes` is a freshly allocated disjoint Rust Vec
+        // of exact length `validated.byte_len`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_ptr, bytes.as_mut_ptr(), validated.byte_len);
+        }
+
+        Ok(CopiedShmBuffer {
+            width: validated.width,
+            height: validated.height,
+            stride: validated.stride,
+            format: validated.format,
+            bytes,
+        })
+    })
+    .map_err(|err| format!("wl_shm read error: {err:?}"))?
+}
+
+const fn map_wl_shm_format(format: wl_shm::Format) -> Option<ShmPixelFormat> {
+    match format {
+        wl_shm::Format::Argb8888 => Some(ShmPixelFormat::Argb8888),
+        wl_shm::Format::Xrgb8888 => Some(ShmPixelFormat::Xrgb8888),
+        wl_shm::Format::Abgr8888 => Some(ShmPixelFormat::Abgr8888),
+        wl_shm::Format::Xbgr8888 => Some(ShmPixelFormat::Xbgr8888),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use kylver_core::{Action, Rect, Size};
+    use kylver_gpu::{
+        DirectScanoutDecision, DirectScanoutFallbackReason, MemfdPanelHost, OutputScanoutCaps,
+        OutputTransform, PanelId, VulkanHostContext, readback_texture_rgba,
+    };
+    use kylver_protocol::{
+        ipc::{CaptureAction, CaptureEventPayload, CaptureTarget},
+        shm_ring::{FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingWriter},
+        wayland::client::{
+            kylver_shell_manager_v1::{
+                Edge, KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+            },
+            kylver_shell_panel_v1::{self, KylverShellPanelV1},
+        },
+    };
+    use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, el, text};
+    use smithay::reexports::wayland_server::Display;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        protocol::{
+            wl_compositor::WlCompositor,
+            wl_registry::{self, WlRegistry},
+            wl_surface::{self, WlSurface},
+        },
+    };
+
+    use super::*;
+    use crate::state::ClientState;
+
+    #[derive(Clone)]
+    struct TestPanelModel {
+        bg: Color,
+        label: &'static str,
+    }
+
+    fn test_panel_view(model: &TestPanelModel, _: &mut Cx<TestPanelModel>) -> El {
+        col().w_full().h_full().fill(model.bg).child(
+            el().w_full().h(28.0).child(
+                text(model.label)
+                    .font(TextStyle::new(16.0, 600.0))
+                    .color(Color::WHITE),
+            ),
+        )
+    }
+
+    #[derive(Default)]
+    struct MockShellClient {
+        compositor: Option<WlCompositor>,
+        manager: Option<KylverShellManagerV1>,
+    }
+
+    impl Dispatch<WlRegistry, ()> for MockShellClient {
+        fn event(
+            state: &mut Self,
+            registry: &WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                if interface == "wl_compositor" && state.compositor.is_none() {
+                    state.compositor =
+                        Some(registry.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
+                } else if interface == "kylver_shell_manager_v1" && state.manager.is_none() {
+                    state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
+                }
+            }
+        }
+    }
+
+    impl Dispatch<WlCompositor, ()> for MockShellClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlCompositor,
+            _event: wayland_client::protocol::wl_compositor::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlSurface, ()> for MockShellClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlSurface,
+            _event: wl_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<KylverShellManagerV1, ()> for MockShellClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &KylverShellManagerV1,
+            _event: kylver_protocol::wayland::client::kylver_shell_manager_v1::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<KylverShellPanelV1, ()> for MockShellClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &KylverShellPanelV1,
+            _event: kylver_shell_panel_v1::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    struct MountedMockPanel {
+        _surface: WlSurface,
+        _panel: KylverShellPanelV1,
+        _writer: ShmRingWriter,
+    }
+
+    struct MockPanelSpec<'a> {
+        panel_key: &'a str,
+        layer: PanelLayer,
+        role: PanelRole,
+        geom: (i32, i32, u32, u32),
+        bg: Color,
+        label: &'static str,
+        glass: PanelGlassSpec,
+    }
+
+    fn mount_mock_shell_panel(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        client_conn: &Connection,
+        qh: &QueueHandle<MockShellClient>,
+        client: &MockShellClient,
+        spec: MockPanelSpec<'_>,
+    ) -> MountedMockPanel {
+        let compositor = client.compositor.as_ref().expect("wl_compositor bound");
+        let manager = client.manager.as_ref().expect("shell manager bound");
+
+        let surface = compositor.create_surface(qh, ());
+        let panel = manager.create_panel(
+            &surface,
+            None,
+            spec.role,
+            spec.layer,
+            spec.panel_key.to_owned(),
+            qh,
+            (),
+        );
+        panel.set_geometry(spec.geom.0, spec.geom.1, spec.geom.2, spec.geom.3);
+        panel.set_exclusive_zone(Edge::None, 0);
+        panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+        panel.set_visible(1);
+
+        let mut rt = Runtime::new(
+            TestPanelModel {
+                bg: spec.bg,
+                label: spec.label,
+            },
+            test_panel_view,
+            (spec.geom.2 as f32, spec.geom.3 as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        rt.set_transparent(true);
+        let _ = rt.frame(0.0);
+
+        let layout = RingLayout::new(1024, rune::text::ATLAS_SIZE, 256).expect("ring layout");
+        let writer = ShmRingWriter::create(spec.panel_key, layout).expect("create memfd ring");
+        let inst_bytes: &[u8] = bytemuck::cast_slice(rt.instances.as_slice());
+        let inst_count = writer
+            .write_slot_instances(0, inst_bytes)
+            .expect("write instances");
+        let atlas_h = u32::try_from(rt.text.atlas.data.len() / (rune::text::ATLAS_SIZE as usize))
+            .expect("atlas height");
+        let (dirty_y0, dirty_y1) = if let Some((y0, y1)) = rt.text.atlas.dirty.take() {
+            let y1 = y1.min(atlas_h);
+            let start = (y0 as usize) * (rune::text::ATLAS_SIZE as usize);
+            let end = (y1 as usize) * (rune::text::ATLAS_SIZE as usize);
+            writer
+                .write_slot_atlas_rows(0, y0, y1, &rt.text.atlas.data[start..end])
+                .expect("write atlas rows");
+            (y0, y1)
+        } else {
+            (0, 0)
+        };
+
+        let ring_fd = writer.try_clone_fd().expect("clone ring fd");
+        panel.attach_ring(
+            std::os::fd::AsFd::as_fd(&ring_fd),
+            u32::try_from(writer.byte_size()).expect("ring bytes fit u32"),
+        );
+        let commit = FrameCommitMeta {
+            slot_idx: 0,
+            frame_seq: 1,
+            instance_count: inst_count,
+            atlas_dirty_y_start: dirty_y0,
+            atlas_dirty_y_end: dirty_y1,
+            atlas_width: rune::text::ATLAS_SIZE,
+            atlas_height: atlas_h,
+            glass: spec.glass,
+            wants_next_frame: false,
+        };
+        panel.commit_frame(
+            commit.slot_idx,
+            commit.frame_seq,
+            commit.instance_count,
+            commit.atlas_dirty_y_start,
+            commit.atlas_dirty_y_end,
+            commit.atlas_width,
+            commit.atlas_height,
+            commit.glass.blur_px,
+            u32::from(commit.glass.opacity_u8),
+            u32::from(commit.wants_next_frame),
+        );
+
+        client_conn.flush().expect("flush client requests");
+        display
+            .dispatch_clients(state)
+            .expect("dispatch client requests");
+        display.flush_clients().expect("flush server events");
+
+        MountedMockPanel {
+            _surface: surface,
+            _panel: panel,
+            _writer: writer,
+        }
+    }
+
+    fn connect_mock_shell(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+    ) -> (
+        Connection,
+        wayland_client::EventQueue<MockShellClient>,
+        MockShellClient,
+    ) {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell client");
+
+        let conn = Connection::from_socket(client_sock).expect("client connection");
+        let mut queue = conn.new_event_queue::<MockShellClient>();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut client = MockShellClient::default();
+
+        // Pump bidirectional handshake between server and client on the same thread.
+        for _ in 0..8 {
+            conn.flush().expect("client flush");
+            display.dispatch_clients(state).expect("server dispatch");
+            display.flush_clients().expect("server flush");
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            queue
+                .dispatch_pending(&mut client)
+                .expect("client dispatch");
+            if client.compositor.is_some() && client.manager.is_some() {
+                break;
+            }
+        }
+        assert!(client.compositor.is_some(), "wl_compositor must bind");
+        assert!(
+            client.manager.is_some(),
+            "kylver_shell_manager_v1 must bind"
+        );
+        (conn, queue, client)
+    }
+
+    fn create_offscreen_target(
+        ctx: &VulkanHostContext,
+        width: u32,
+        height: u32,
+        usage: wgpu::TextureUsages,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("stage-b-test-output"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
+
+    #[test]
+    fn stage_b_scene_host_renders_ssd_frosted_panel_capture_exclusion_and_wgpu_capture() {
+        let out_w = 320_u32;
+        let out_h = 200_u32;
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-stage-b-scene-test".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Add a floating window with Rune SSD titlebar chrome.
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(20.0, 20.0, 180.0, 120.0),
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Connect a trusted mock shell client and mount:
+        // 1. A translucent frosted-glass panel (`blur_px: 12`, green tint) at `(140, 60, 140, 80)`.
+        // 2. A bright red `capture-overlay` panel at `(220, 10, 80, 40)` to test capture exclusion.
+        let (conn, queue, client) = connect_mock_shell(&mut display, &mut state);
+        let qh = queue.handle();
+        let _frosted_panel = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &conn,
+            &qh,
+            &client,
+            MockPanelSpec {
+                panel_key: "frosted-card",
+                layer: PanelLayer::Overlay,
+                role: PanelRole::Panel,
+                geom: (140, 60, 140, 80),
+                bg: Color {
+                    r: 0.10,
+                    g: 0.65,
+                    b: 0.35,
+                    a: 0.65,
+                },
+                label: "GLASS",
+                glass: PanelGlassSpec {
+                    blur_px: 12,
+                    opacity_u8: 220,
+                },
+            },
+        );
+        let _capture_overlay = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &conn,
+            &qh,
+            &client,
+            MockPanelSpec {
+                panel_key: CAPTURE_OVERLAY_PANEL_KEY,
+                layer: PanelLayer::Overlay,
+                role: PanelRole::Hud,
+                geom: (220, 10, 80, 40),
+                bg: Color {
+                    r: 0.95,
+                    g: 0.08,
+                    b: 0.08,
+                    a: 1.0,
+                },
+                label: "CAP",
+                glass: PanelGlassSpec {
+                    blur_px: 0,
+                    opacity_u8: 255,
+                },
+            },
+        );
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext on llvmpipe/GPU");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        // Render live display frame into a target WITHOUT `TEXTURE_BINDING` (simulating a
+        // `wgpu::SurfaceTexture`) to verify automatic intermediate blur target routing in 1 submit.
+        let (target_tex, target_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let report = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &target_view,
+                Some(&target_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions::display(),
+            )
+            .expect("render Stage B display frame");
+
+        assert_eq!(report.dirty_panels_encoded, 2);
+        assert!(report.used_intermediate_blur_target);
+        assert!(
+            report.blur_stats.blur_passes_executed >= 2,
+            "frosted panel must execute separable Gaussian blur passes, got {:?}",
+            report.blur_stats
+        );
+        assert!(
+            report.compositor_stats.ssd_renders_last_frame >= 1,
+            "floating window must rasterize Rune SSD chrome"
+        );
+
+        let display_rgba = readback_texture_rgba(panel_host.context(), &target_tex, out_w, out_h)
+            .expect("readback display");
+
+        // Background corner pixel at bottom-right (away from the default `(0, 0)` software cursor)
+        // must match theme `surface.base` (dark slate).
+        let bg = pixel_at(&display_rgba, out_w, out_w - 3, out_h - 3);
+        assert!(
+            bg[0] < 40 && bg[1] < 40 && bg[2] < 50 && bg[3] == 255,
+            "bg={bg:?}"
+        );
+
+        // Frosted green panel interior at (210, 110) must be visibly greenish (different from bg).
+        let glass_px = pixel_at(&display_rgba, out_w, 210, 110);
+        assert!(
+            glass_px[1] > glass_px[0] + 20 && glass_px[1] > 60,
+            "expected green frosted panel pixel at (210,110), got {glass_px:?}"
+        );
+
+        // Bright red `capture-overlay` pixel at (260, 25) MUST be visible in live display frame
+        // (Rune encodes linear Color(0.95, 0.08, 0.08) to sRGB ~[249, 80, 80, 255]).
+        let cap_px_display = pixel_at(&display_rgba, out_w, 260, 25);
+        assert!(
+            cap_px_display[0] > 200
+                && cap_px_display[0] > cap_px_display[1].saturating_add(100)
+                && cap_px_display[3] == 255,
+            "expected bright red capture-overlay pixel in display pass, got {cap_px_display:?}"
+        );
+
+        // Now render with `exclude_capture_ui = true` into a sampleable target and verify the
+        // red `capture-overlay` is completely excluded while the frosted panel remains visible.
+        let (filtered_tex, filtered_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let filtered_report = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &filtered_view,
+                Some(&filtered_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    exclude_capture_ui: true,
+                    only_window: None,
+                    target_source_key: None,
+                },
+            )
+            .expect("render capture-filtered frame");
+        assert!(
+            !filtered_report.used_intermediate_blur_target,
+            "target with TEXTURE_BINDING must blur directly without intermediate target"
+        );
+        assert_eq!(
+            filtered_report.dirty_panels_encoded, 0,
+            "unchanged panels must do zero Rune work on subsequent frames"
+        );
+
+        let filtered_rgba =
+            readback_texture_rgba(panel_host.context(), &filtered_tex, out_w, out_h)
+                .expect("readback filtered");
+        let cap_px_filtered = pixel_at(&filtered_rgba, out_w, 260, 25);
+        assert!(
+            cap_px_filtered[0] < 50 && cap_px_filtered[1] < 50,
+            "capture-overlay must be excluded when exclude_capture_ui=true, got {cap_px_filtered:?}"
+        );
+        let glass_px_filtered = pixel_at(&filtered_rgba, out_w, 210, 110);
+        assert!(
+            glass_px_filtered[1] > 60,
+            "normal frosted panel must still render when exclude_capture_ui=true, got {glass_px_filtered:?}"
+        );
+
+        // Test `evaluate_output_scanout` records telemetry and falls back cleanly while capture
+        // overlay + floating windows are active.
+        let caps = OutputScanoutCaps {
+            output_size: Size::new(out_w as i32, out_h as i32),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: Vec::new(),
+            supports_explicit_sync: false,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+        };
+        let decision = scene_host.evaluate_output_scanout(&state, &caps);
+        assert_eq!(
+            decision,
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::CaptureOverlay
+                )
+            }
+        );
+        assert_eq!(scene_host.scanout_stats.total_frames, 1);
+        assert_eq!(scene_host.scanout_stats.composite_frames, 1);
+
+        // Test `KylverState::process_wgpu_captures` (filtered offscreen fallback while
+        // `capture-overlay` is visible): queue a cropped region screenshot covering both the
+        // frosted panel and the excluded `capture-overlay` area, and verify the saved PNG has
+        // exact dimensions and excludes the red `capture-overlay`!
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png_path = dir.path().join("stage-b-crop.png");
+        let _ = state
+            .execute_capture_action(CaptureAction::Screenshot {
+                target: CaptureTarget::Region {
+                    x: 140,
+                    y: 10,
+                    width: 150,
+                    height: 130,
+                },
+                include_cursor: false,
+                copy_to_clipboard: false,
+                save_path: Some(png_path.to_string_lossy().into_owned()),
+            })
+            .expect("queue screenshot");
+
+        state.process_wgpu_captures(
+            &mut scene_host,
+            &mut panel_host,
+            Some((&target_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+            true,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saved_event = None;
+        while Instant::now() < deadline {
+            let events = state.capture.poll_completions();
+            if let Some(ev) = events
+                .into_iter()
+                .find(|e| matches!(e, CaptureEventPayload::ScreenshotSaved { .. }))
+            {
+                saved_event = Some(ev);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                saved_event,
+                Some(CaptureEventPayload::ScreenshotSaved {
+                    width: 150,
+                    height: 130,
+                    ..
+                })
+            ),
+            "expected ScreenshotSaved 150x130, got {saved_event:?}"
+        );
+
+        let img = image::open(&png_path)
+            .expect("open captured PNG")
+            .to_rgba8();
+        assert_eq!(img.dimensions(), (150, 130));
+        // Point (260, 25) in output coords maps to (120, 15) in crop (140, 10) -> must NOT be red!
+        let crop_cap_px = img.get_pixel(120, 15).0;
+        assert!(
+            crop_cap_px[0] < 50 && crop_cap_px[3] == 255,
+            "captured PNG must exclude capture-overlay and force opaque alpha, got {crop_cap_px:?}"
+        );
+        // Point (210, 110) in output coords maps to (70, 100) in crop -> green frosted panel!
+        let crop_glass_px = img.get_pixel(70, 100).0;
+        assert!(
+            crop_glass_px[1] > 60 && crop_glass_px[3] == 255,
+            "captured PNG must contain green frosted panel pixels, got {crop_glass_px:?}"
+        );
+
+        // Hide `capture-overlay` and verify direct zero-rerender reuse of `filtered_tex` via
+        // `process_wgpu_captures`.
+        for panel in state.shell.panels_mut() {
+            if panel.panel_key == CAPTURE_OVERLAY_PANEL_KEY {
+                panel.visible = false;
+            }
+        }
+        let reuse_png_path = dir.path().join("stage-b-reuse.png");
+        let _ = state
+            .execute_capture_action(CaptureAction::Screenshot {
+                target: CaptureTarget::Region {
+                    x: 150,
+                    y: 70,
+                    width: 90,
+                    height: 60,
+                },
+                include_cursor: false,
+                copy_to_clipboard: false,
+                save_path: Some(reuse_png_path.to_string_lossy().into_owned()),
+            })
+            .expect("queue reuse screenshot");
+        state.process_wgpu_captures(
+            &mut scene_host,
+            &mut panel_host,
+            Some((
+                &filtered_tex,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+            )),
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut reused_event = None;
+        while Instant::now() < deadline {
+            let events = state.capture.poll_completions();
+            if let Some(ev) = events
+                .into_iter()
+                .find(|e| matches!(e, CaptureEventPayload::ScreenshotSaved { .. }))
+            {
+                reused_event = Some(ev);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                reused_event,
+                Some(CaptureEventPayload::ScreenshotSaved {
+                    width: 90,
+                    height: 60,
+                    ..
+                })
+            ),
+            "expected direct-reuse ScreenshotSaved 90x60, got {reused_event:?}"
+        );
+        let reuse_img = image::open(&reuse_png_path)
+            .expect("open direct-reuse PNG")
+            .to_rgba8();
+        assert_eq!(reuse_img.dimensions(), (90, 60));
+        let reuse_px = reuse_img.get_pixel(45, 30).0;
+        assert!(
+            reuse_px[1] > 60 && reuse_px[3] == 255,
+            "direct-reuse PNG must match green frosted panel pixels, got {reuse_px:?}"
+        );
+    }
+
+    #[test]
+    fn stage_b_evict_client_buffers_cleans_caches_and_scanout_reports_no_candidate_when_empty() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let id = ClientBufferId(77);
+        let pixels = vec![255_u8; 4 * 4 * 4];
+        let _ = scene_host
+            .shm_cache
+            .upload_full(
+                panel_host.context(),
+                id,
+                4,
+                4,
+                16,
+                ShmPixelFormat::Abgr8888,
+                &pixels,
+            )
+            .expect("upload test shm");
+        assert!(scene_host.shm_cache.contains(id));
+
+        scene_host.evict_client_buffers(&[id]);
+        assert!(!scene_host.shm_cache.contains(id));
+
+        let display: Display<KylverState> = Display::new().expect("display");
+        let state = KylverState::new(
+            display.handle(),
+            "kylver-scanout-empty-test".to_owned(),
+            Size::new(640, 480),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let caps = OutputScanoutCaps {
+            output_size: Size::new(640, 480),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: Vec::new(),
+            supports_explicit_sync: false,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+        };
+        assert_eq!(
+            scene_host.evaluate_output_scanout(&state, &caps),
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::NoCandidate,
+            }
+        );
+
+        let _ = panel_host.register_panel(PanelId(1), "test-bar", 640, 30);
+        scene_host
+            .reset_for_gpu_lost(&mut panel_host)
+            .expect("GPU reset recovery must succeed cleanly");
+        assert_eq!(scene_host.scanout_stats.total_frames, 0);
+    }
+
+    #[test]
+    fn validate_shm_copy_params_rejects_negative_zero_overflow_and_unsupported_formats() {
+        let valid = BufferData {
+            offset: 64,
+            width: 8,
+            height: 4,
+            stride: 40,
+            format: wl_shm::Format::Argb8888,
+        };
+        let ok = validate_shm_copy_params(valid, 64 + 40 * 4).expect("valid shm params");
+        assert_eq!(
+            (ok.width, ok.height, ok.stride, ok.offset, ok.byte_len),
+            (8, 4, 40, 64, 160)
+        );
+        assert_eq!(ok.format, ShmPixelFormat::Argb8888);
+
+        // Negative width/height/stride/offset.
+        assert!(validate_shm_copy_params(BufferData { width: -1, ..valid }, 1024).is_err());
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    height: -2,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    stride: -16,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    offset: -4,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+
+        // Zero width/height.
+        assert!(validate_shm_copy_params(BufferData { width: 0, ..valid }, 1024).is_err());
+        assert!(validate_shm_copy_params(BufferData { height: 0, ..valid }, 1024).is_err());
+
+        // Stride smaller than width * 4.
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    stride: 28,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+
+        // Row byte overflow (i32::MAX * 4 overflows u32).
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    width: i32::MAX,
+                    stride: i32::MAX,
+                    height: 1,
+                    offset: 0,
+                    format: wl_shm::Format::Argb8888,
+                },
+                usize::MAX
+            )
+            .is_err()
+        );
+
+        // Exceeds pool bounds.
+        assert!(validate_shm_copy_params(valid, 64 + 40 * 4 - 1).is_err());
+
+        // Unsupported format.
+        assert!(
+            validate_shm_copy_params(
+                BufferData {
+                    format: wl_shm::Format::Rgb565,
+                    ..valid
+                },
+                1024
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn double_buffered_wl_shm_partial_damage_and_single_pixel_buffer_id_hygiene() {
+        use std::{
+            fs::File,
+            io::{Seek, SeekFrom, Write},
+            os::fd::AsFd,
+        };
+        use wayland_client::protocol::{
+            wl_buffer as c_wl_buffer, wl_shm as c_wl_shm, wl_shm_pool as c_wl_shm_pool,
+        };
+        use wayland_protocols::{
+            wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::{
+                self, WpSinglePixelBufferManagerV1,
+            },
+            xdg::shell::client::{
+                xdg_surface as c_xdg_surface, xdg_toplevel as c_xdg_toplevel,
+                xdg_wm_base as c_xdg_wm_base,
+            },
+        };
+
+        #[derive(Default)]
+        struct ShmTestClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<c_wl_shm::WlShm>,
+            wm_base: Option<c_xdg_wm_base::XdgWmBase>,
+            spb_mgr: Option<WpSinglePixelBufferManagerV1>,
+            configured: bool,
+        }
+
+        impl Dispatch<WlRegistry, ()> for ShmTestClient {
+            fn event(
+                s: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            s.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_shm" => {
+                            s.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            s.wm_base = Some(reg.bind(name, version.min(3), qh, ()));
+                        }
+                        "wp_single_pixel_buffer_manager_v1" => {
+                            s.spb_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm::WlShm, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm_pool::WlShmPool, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_buffer::WlBuffer, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                _: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WpSinglePixelBufferManagerV1, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &WpSinglePixelBufferManagerV1,
+                _: wp_single_pixel_buffer_manager_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_xdg_wm_base::XdgWmBase, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                wm: &c_xdg_wm_base::XdgWmBase,
+                ev: c_xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<c_xdg_surface::XdgSurface, ()> for ShmTestClient {
+            fn event(
+                s: &mut Self,
+                xs: &c_xdg_surface::XdgSurface,
+                ev: c_xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_xdg_surface::Event::Configure { serial } = ev {
+                    xs.ack_configure(serial);
+                    s.configured = true;
+                }
+            }
+        }
+        impl Dispatch<c_xdg_toplevel::XdgToplevel, ()> for ShmTestClient {
+            fn event(
+                _: &mut Self,
+                _: &c_xdg_toplevel::XdgToplevel,
+                _: c_xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<ShmTestClient>,
+                    client: &mut ShmTestClient| {
+            for _ in 0..6 {
+                conn.flush().expect("flush");
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shm-test".to_owned(),
+            Size::new(320, 200),
+            true, // track_renderer_buffers = true
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("pair");
+        let _sc = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(client_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<ShmTestClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = ShmTestClient::default();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let comp = client.compositor.as_ref().expect("compositor").clone();
+        let shm = client.shm.as_ref().expect("wl_shm").clone();
+        let wm = client.wm_base.as_ref().expect("xdg_wm_base").clone();
+        let spb_mgr = client.spb_mgr.as_ref().expect("spb").clone();
+
+        // Create toplevel surface + configure handshake.
+        let surf = comp.create_surface(&qh, ());
+        let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.configured);
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        // 1. Attach a single-pixel buffer first and verify zero `buffer_ids` entries are allocated!
+        let spb_buf = spb_mgr.create_u32_rgba_buffer(u32::MAX, 0, 0, u32::MAX, &qh, ());
+        surf.attach(Some(&spb_buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let synced_spb = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
+        assert_eq!(synced_spb.surfaces.len(), 1);
+        assert_eq!(
+            state.tracked_client_buffer_count(),
+            0,
+            "single-pixel buffers must never allocate entries in KylverState buffer_ids"
+        );
+
+        // 2. Create a double-buffered wl_shm pool (offset 32, padded stride 24 for 4x4 ARGB8888).
+        let w = 4_i32;
+        let h = 4_i32;
+        let stride = 24_i32; // padded beyond 4 * 4 = 16
+        let buf_bytes = (stride * h) as usize;
+        let offset1 = 32_usize;
+        let offset2 = offset1 + buf_bytes;
+        let total_pool = offset2 + buf_bytes;
+
+        let mut shm_file: File = tempfile::tempfile().expect("shm tempfile");
+        let mut pool_data = vec![0_u8; total_pool];
+        // Fill B1 with solid blue (BGRA: B=255, G=0, R=0, A=255).
+        for row in 0..(h as usize) {
+            for col in 0..(w as usize) {
+                let p = offset1 + row * (stride as usize) + col * 4;
+                pool_data[p..p + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        // Fill B2 with solid green (BGRA: B=0, G=255, R=0, A=255).
+        for row in 0..(h as usize) {
+            for col in 0..(w as usize) {
+                let p = offset2 + row * (stride as usize) + col * 4;
+                pool_data[p..p + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        shm_file.write_all(&pool_data).expect("write shm pool");
+        shm_file.flush().expect("flush shm pool");
+
+        let pool = shm.create_pool(shm_file.as_fd(), total_pool as i32, &qh, ());
+        let b1 = pool.create_buffer(
+            offset1 as i32,
+            w,
+            h,
+            stride,
+            c_wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+        let b2 = pool.create_buffer(
+            offset2 as i32,
+            w,
+            h,
+            stride,
+            c_wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+
+        // Commit 1: B1 full buffer (blue).
+        surf.attach(Some(&b1), 0, 0);
+        surf.damage_buffer(0, 0, w, h);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let synced1 = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
+        let b1_id = synced1
+            .surfaces
+            .values()
+            .next()
+            .and_then(|r| r.buffer_id)
+            .expect("B1 buffer_id");
+        assert_eq!(scene_host.shm_commits.len(), 1);
+
+        // Verify `copy_wl_shm_buffer_bytes` directly on the server's committed WlBuffer (non-zero
+        // offset + padded stride).
+        let server_surf = state
+            .windows
+            .values()
+            .next()
+            .and_then(ManagedWindow::wl_surface)
+            .expect("server wl_surface");
+        let copied = with_renderer_surface_state(&server_surf, |rs| {
+            let b = rs.buffer().expect("attached wl_buffer");
+            copy_wl_shm_buffer_bytes(b).expect("copy_wl_shm_buffer_bytes")
+        })
+        .expect("renderer surface state");
+        assert_eq!((copied.width, copied.height, copied.stride), (4, 4, 24));
+        assert_eq!(&copied.bytes[0..4], &[255, 0, 0, 255]);
+
+        // Commit 2: B2 full buffer (green) with partial damage rect (0, 0, 2, 2).
+        surf.attach(Some(&b2), 0, 0);
+        surf.damage_buffer(0, 0, 2, 2);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let synced2 = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
+        let b2_id = synced2
+            .surfaces
+            .values()
+            .next()
+            .and_then(|r| r.buffer_id)
+            .expect("B2 buffer_id");
+        assert_ne!(b1_id, b2_id);
+        assert_eq!(
+            scene_host.shm_commits.len(),
+            2,
+            "double-buffered wl_shm must track commits per (surface, buffer_id)"
+        );
+
+        // Commit 3: Mutate B1 pixel (0, 0) (which was damaged during Commit 2!) AND pixel (3, 3)
+        // (damaged in Commit 3) to red, and commit B1 with ONLY Commit 3's damage (3, 3, 1, 1).
+        // Because `shm_commits` is keyed by `(surface, B1)`, `damage_since(commit1)` unions
+        // Commit 2's `(0, 0, 2, 2)` AND Commit 3's `(3, 3, 1, 1)` so BOTH updated pixels upload!
+        shm_file
+            .seek(SeekFrom::Start(offset1 as u64))
+            .expect("seek B1 (0,0)");
+        shm_file
+            .write_all(&[0, 0, 255, 255])
+            .expect("write red (0,0)");
+        shm_file
+            .seek(SeekFrom::Start(
+                (offset1 + 3 * (stride as usize) + 3 * 4) as u64,
+            ))
+            .expect("seek B1 (3,3)");
+        shm_file
+            .write_all(&[0, 0, 255, 255])
+            .expect("write red (3,3)");
+        shm_file.flush().expect("flush");
+
+        surf.attach(Some(&b1), 0, 0);
+        surf.damage_buffer(3, 3, 1, 1);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let _synced3 = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
+
+        // Read back B1's uploaded GPU texture (Bgra8Unorm) and verify BOTH (0,0) and (3,3) are red!
+        let b1_tex = scene_host.shm_cache.get(b1_id).expect("B1 in shm_cache");
+        let b1_gpu = readback_texture_rgba(panel_host.context(), b1_tex.texture(), 4, 4)
+            .expect("readback B1 GPU texture");
+        // Bgra8Unorm stores [B, G, R, A]; red is [0, 0, 255, 255].
+        assert_eq!(
+            pixel_at(&b1_gpu, 4, 0, 0),
+            [0, 0, 255, 255],
+            "Commit 2 damage must be replayed onto B1 on Commit 3"
+        );
+        assert_eq!(
+            pixel_at(&b1_gpu, 4, 3, 3),
+            [0, 0, 255, 255],
+            "Commit 3 damage must upload onto B1"
+        );
+        assert_eq!(
+            pixel_at(&b1_gpu, 4, 2, 2),
+            [255, 0, 0, 255],
+            "undamaged interior pixel stays blue"
+        );
+
+        // Evicting B1 must prune its entry from `shm_commits` while keeping B2 intact.
+        scene_host.evict_client_buffers(&[b1_id]);
+        assert_eq!(scene_host.shm_commits.len(), 1);
+        assert!(!scene_host.shm_cache.contains(b1_id));
+        assert!(scene_host.shm_cache.contains(b2_id));
+    }
+
+    #[test]
+    fn stage_b_wgpu_captures_cover_async_recording_screencopy_and_window_isolation() {
+        use kylver_protocol::ipc::CaptureAudioMode;
+        use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
+            zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1 as ServerScFrame,
+            zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 as ServerScMgr,
+        };
+        use std::{
+            fs::File,
+            io::{Read, Seek, SeekFrom, Write},
+            os::fd::AsFd,
+            sync::{Arc as StdArc, Mutex},
+        };
+        use wayland_client::{
+            Proxy,
+            backend::{
+                Backend, ObjectData, ObjectId as ClientObjectId,
+                protocol::{Argument, Message},
+            },
+            protocol::{
+                wl_buffer as c_wl_buffer, wl_output as c_wl_output, wl_shm as c_wl_shm,
+                wl_shm_pool as c_wl_shm_pool,
+            },
+        };
+
+        let out_w = 240_u32;
+        let out_h = 160_u32;
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-wgpu-capture-suite".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        // Add a floating window at (20, 20, 120, 90) for CaptureTarget::Window isolation test.
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(20.0, 20.0, 120.0, 90.0),
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Mount a bright red overlay panel covering the window + a faulty unattached panel to also
+        // verify per-panel error isolation!
+        let (shell_conn, shell_queue, shell_client) = connect_mock_shell(&mut display, &mut state);
+        let shell_qh = shell_queue.handle();
+        let _cover_panel = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &shell_conn,
+            &shell_qh,
+            &shell_client,
+            MockPanelSpec {
+                panel_key: "red-overlay",
+                layer: PanelLayer::Overlay,
+                role: PanelRole::Panel,
+                geom: (10, 10, 160, 110),
+                bg: Color {
+                    r: 0.95,
+                    g: 0.05,
+                    b: 0.05,
+                    a: 1.0,
+                },
+                label: "COVER",
+                glass: PanelGlassSpec {
+                    blur_px: 0,
+                    opacity_u8: 255,
+                },
+            },
+        );
+        // Faulty panel: commits a frame WITHOUT attaching a memfd ring.
+        let faulty_surf = shell_client
+            .compositor
+            .as_ref()
+            .expect("comp")
+            .create_surface(&shell_qh, ());
+        let faulty_panel = shell_client.manager.as_ref().expect("mgr").create_panel(
+            &faulty_surf,
+            None,
+            PanelRole::Panel,
+            PanelLayer::Overlay,
+            "faulty-no-ring".to_owned(),
+            &shell_qh,
+            (),
+        );
+        faulty_panel.set_geometry(0, 0, 40, 20);
+        faulty_panel.set_visible(1);
+        faulty_panel.commit_frame(0, 1, 1, 0, 0, 2048, 256, 0, 255, 0);
+        shell_conn.flush().expect("flush faulty panel");
+        display
+            .dispatch_clients(&mut state)
+            .expect("dispatch faulty");
+        display.flush_clients().expect("flush server");
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let (out_tex, out_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+
+        // Per-panel error isolation: faulty panel (RingNotAttached) is skipped while valid panel
+        // still renders cleanly (`dirty_panels_encoded == 1`).
+        let report = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &out_view,
+                Some(&out_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions::display(),
+            )
+            .expect("faulty panel must not abort desktop frame");
+        assert_eq!(report.dirty_panels_encoded, 1);
+
+        // HiDPI scanout blocker scaling check: at scale = 2.0 on 480x320 physical output,
+        // red-overlay logical (10, 10, 160, 110) maps to physical (20, 20, 320, 220) and obstructs.
+        let hidpi_caps = OutputScanoutCaps {
+            output_size: Size::new((out_w * 2) as i32, (out_h * 2) as i32),
+            scale: 2.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: Vec::new(),
+            supports_explicit_sync: false,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+        };
+        assert_eq!(
+            scene_host.evaluate_output_scanout(&state, &hidpi_caps),
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ShellPanel
+                )
+            }
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // (a) CaptureTarget::Window isolation: must capture exact 120x90 window bounds and
+        //     EXCLUDE the bright red overlay panel sitting over it!
+        let win_png = dir.path().join("window-isolated.png");
+        let _ = state
+            .execute_capture_action(CaptureAction::Screenshot {
+                target: CaptureTarget::Window { id: win_id.0 },
+                include_cursor: false,
+                copy_to_clipboard: false,
+                save_path: Some(win_png.to_string_lossy().into_owned()),
+            })
+            .expect("queue window screenshot");
+        state.process_wgpu_captures(
+            &mut scene_host,
+            &mut panel_host,
+            Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut win_saved = false;
+        while Instant::now() < deadline {
+            if state.capture.poll_completions().into_iter().any(|e| {
+                matches!(
+                    e,
+                    CaptureEventPayload::ScreenshotSaved {
+                        width: 120,
+                        height: 90,
+                        ..
+                    }
+                )
+            }) {
+                win_saved = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            win_saved,
+            "CaptureTarget::Window screenshot must save 120x90 PNG"
+        );
+        let win_img = image::open(&win_png).expect("open window PNG").to_rgba8();
+        assert_eq!(win_img.dimensions(), (120, 90));
+        let center_px = win_img.get_pixel(60, 60).0;
+        assert!(
+            center_px[0] < 80 && center_px[3] == 255,
+            "isolated window capture must exclude bright red overlay panel, got {center_px:?}"
+        );
+
+        // (b) Async video recording lifecycle: RecordStart -> process_wgpu_captures -> drained
+        //     frames -> RecordStop + mismatched-session/dimension guard!
+        let rec_path = dir.path().join("stage-b-rec.mp4");
+        let _ = state
+            .execute_capture_action(CaptureAction::RecordStart {
+                target: CaptureTarget::Region {
+                    x: 10,
+                    y: 10,
+                    width: 64,
+                    height: 48,
+                },
+                fps: 60,
+                audio: CaptureAudioMode::None,
+                include_cursor: false,
+                save_path: Some(rec_path.to_string_lossy().into_owned()),
+            })
+            .expect("start recording");
+
+        for _ in 0..8 {
+            state.process_wgpu_captures(
+                &mut scene_host,
+                &mut panel_host,
+                Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+                false,
+            );
+            thread::sleep(Duration::from_millis(18));
+        }
+
+        // Stop session 1 and immediately start session 2 with DIFFERENT dimensions (80x60);
+        // verify any leftover async readback from session 1 is dropped cleanly and session 2
+        // writes valid frames without panicking or corrupting dimensions.
+        let stop_msg = state
+            .execute_capture_action(CaptureAction::RecordStop)
+            .expect("stop session 1");
+        assert!(stop_msg.contains("Recording stopped"), "msg={stop_msg}");
+
+        let rec_path_2 = dir.path().join("stage-b-rec-2.mp4");
+        let _ = state
+            .execute_capture_action(CaptureAction::RecordStart {
+                target: CaptureTarget::Region {
+                    x: 0,
+                    y: 0,
+                    width: 80,
+                    height: 60,
+                },
+                fps: 60,
+                audio: CaptureAudioMode::None,
+                include_cursor: false,
+                save_path: Some(rec_path_2.to_string_lossy().into_owned()),
+            })
+            .expect("start session 2");
+
+        for _ in 0..5 {
+            state.process_wgpu_captures(
+                &mut scene_host,
+                &mut panel_host,
+                Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+                false,
+            );
+            thread::sleep(Duration::from_millis(18));
+        }
+        let _ = state
+            .execute_capture_action(CaptureAction::RecordStop)
+            .expect("stop session 2");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (!rec_path.exists() || !rec_path_2.exists()) {
+            let _ = state.capture.poll_completions();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rec1_text = std::fs::read_to_string(&rec_path).expect("read session 1 mock recording");
+        let rec2_text =
+            std::fs::read_to_string(&rec_path_2).expect("read session 2 mock recording");
+        assert!(
+            rec1_text.starts_with("kylver-headless-recording 64x48 frames="),
+            "unexpected session 1 header: {rec1_text:?}"
+        );
+        let rec1_frames: u64 = rec1_text
+            .trim()
+            .rsplit_once("frames=")
+            .and_then(|(_, n)| n.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            rec1_frames >= 1,
+            "session 1 async wgpu recording must drain >= 1 frame, got {rec1_text:?}"
+        );
+        assert!(
+            rec2_text.starts_with("kylver-headless-recording 80x60 frames="),
+            "unexpected session 2 header: {rec2_text:?}"
+        );
+        let rec2_frames: u64 = rec2_text
+            .trim()
+            .rsplit_once("frames=")
+            .and_then(|(_, n)| n.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            rec2_frames >= 1,
+            "session 2 async wgpu recording must drain >= 1 frame without stale session 1 corruption, got {rec2_text:?}"
+        );
+
+        // (c) `zwlr_screencopy_v1` over `process_wgpu_captures`: real Wayland wire client binds
+        //     `wl_shm`, `wl_output`, and `zwlr_screencopy_manager_v1`, requests a 64x48 region
+        //     over `red-overlay`, supplies a `wl_shm` buffer, and verifies `Ready` + pixel copy!
+        #[derive(Default)]
+        struct ScFrameLog {
+            buffer_dims: Option<(u32, u32, u32)>,
+            ready: bool,
+            failed: bool,
+        }
+        struct ScFrameData(StdArc<Mutex<ScFrameLog>>);
+        impl ObjectData for ScFrameData {
+            fn event(
+                self: StdArc<Self>,
+                _backend: &Backend,
+                msg: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<StdArc<dyn ObjectData>> {
+                let mut log = self.0.lock().expect("lock frame log");
+                match msg.opcode {
+                    0 => {
+                        // buffer(format, width, height, stride)
+                        if let [
+                            Argument::Uint(_fmt),
+                            Argument::Uint(w),
+                            Argument::Uint(h),
+                            Argument::Uint(stride),
+                        ] = msg.args.as_slice()
+                        {
+                            log.buffer_dims = Some((*w, *h, *stride));
+                        }
+                    }
+                    2 => log.ready = true,
+                    3 => log.failed = true,
+                    _ => {}
+                }
+                None
+            }
+            fn destroyed(&self, _: ClientObjectId) {}
+        }
+
+        struct NoopObjData;
+        impl ObjectData for NoopObjData {
+            fn event(
+                self: StdArc<Self>,
+                _: &Backend,
+                _: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<StdArc<dyn ObjectData>> {
+                None
+            }
+            fn destroyed(&self, _: ClientObjectId) {}
+        }
+
+        #[derive(Default)]
+        struct ScClient {
+            shm: Option<c_wl_shm::WlShm>,
+            output: Option<c_wl_output::WlOutput>,
+            sc_global: Option<(u32, u32)>,
+        }
+        impl Dispatch<WlRegistry, ()> for ScClient {
+            fn event(
+                s: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_shm" => s.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                        "wl_output" => s.output = Some(reg.bind(name, version.min(3), qh, ())),
+                        "zwlr_screencopy_manager_v1" => s.sc_global = Some((name, version.min(3))),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<c_wl_shm::WlShm, ()> for ScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm_pool::WlShmPool, ()> for ScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_buffer::WlBuffer, ()> for ScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                _: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_output::WlOutput, ()> for ScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_output::WlOutput,
+                _: c_wl_output::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let (sc_server_sock, sc_client_sock) = UnixStream::pair().expect("sc pair");
+        let _sc_srv = display
+            .handle()
+            .insert_client(sc_server_sock, Arc::new(ClientState::default()))
+            .expect("insert sc client");
+        let sc_conn = Connection::from_socket(sc_client_sock).expect("sc conn");
+        let mut sc_queue = sc_conn.new_event_queue::<ScClient>();
+        let sc_qh = sc_queue.handle();
+        let sc_reg = sc_conn.display().get_registry(&sc_qh, ());
+        let mut sc_client = ScClient::default();
+
+        for _ in 0..8 {
+            sc_conn.flush().expect("sc flush");
+            display.dispatch_clients(&mut state).expect("srv dispatch");
+            display.flush_clients().expect("srv flush");
+            if let Some(g) = sc_conn.prepare_read() {
+                let _ = g.read();
+            }
+            sc_queue
+                .dispatch_pending(&mut sc_client)
+                .expect("sc dispatch");
+        }
+        let (sc_name, sc_ver) = sc_client.sc_global.expect("screencopy manager global");
+        let sc_output = sc_client.output.as_ref().expect("wl_output").clone();
+        let sc_shm = sc_client.shm.as_ref().expect("wl_shm").clone();
+
+        // Bind `zwlr_screencopy_manager_v1` via raw registry.bind request (opcode 0).
+        let backend = sc_conn.backend();
+        let mgr_id = backend
+            .send_request(
+                Message {
+                    sender_id: sc_reg.id(),
+                    opcode: 0,
+                    args: [
+                        Argument::Uint(sc_name),
+                        Argument::Str(Some(Box::new(
+                            std::ffi::CString::new("zwlr_screencopy_manager_v1").expect("cstring"),
+                        ))),
+                        Argument::Uint(sc_ver),
+                        Argument::NewId(ClientObjectId::null()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(StdArc::new(NoopObjData)),
+                Some((ServerScMgr::interface(), sc_ver)),
+            )
+            .expect("bind zwlr_screencopy_manager_v1");
+
+        // Issue `capture_output_region` (opcode 1) over (20, 20, 64, 48) inside `red-overlay`.
+        let frame_log = StdArc::new(Mutex::new(ScFrameLog::default()));
+        let frame_id = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id,
+                    opcode: 1,
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0), // overlay_cursor = 0
+                        Argument::Object(sc_output.id()),
+                        Argument::Int(20),
+                        Argument::Int(20),
+                        Argument::Int(64),
+                        Argument::Int(48),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(StdArc::new(ScFrameData(StdArc::clone(&frame_log)))),
+                Some((ServerScFrame::interface(), sc_ver)),
+            )
+            .expect("capture_output_region");
+
+        for _ in 0..6 {
+            sc_conn.flush().expect("sc flush");
+            display.dispatch_clients(&mut state).expect("srv dispatch");
+            display.flush_clients().expect("srv flush");
+            if let Some(g) = sc_conn.prepare_read() {
+                let _ = g.read();
+            }
+            sc_queue
+                .dispatch_pending(&mut sc_client)
+                .expect("sc dispatch");
+        }
+        let (sc_w, sc_h, sc_stride) = frame_log
+            .lock()
+            .expect("lock")
+            .buffer_dims
+            .expect("screencopy Buffer event must advertise dimensions");
+        assert_eq!((sc_w, sc_h, sc_stride), (64, 48, 64 * 4));
+
+        // Create wl_shm buffer and send `copy` (opcode 0) on zwlr_screencopy_frame_v1.
+        let sc_bytes_len = (sc_stride * sc_h) as usize;
+        let mut sc_file: File = tempfile::tempfile().expect("sc shm file");
+        sc_file
+            .write_all(&vec![0_u8; sc_bytes_len])
+            .expect("zero sc shm");
+        sc_file.flush().expect("flush sc shm");
+        let sc_pool = sc_shm.create_pool(sc_file.as_fd(), sc_bytes_len as i32, &sc_qh, ());
+        let sc_buf = sc_pool.create_buffer(
+            0,
+            sc_w as i32,
+            sc_h as i32,
+            sc_stride as i32,
+            c_wl_shm::Format::Argb8888,
+            &sc_qh,
+            (),
+        );
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: frame_id,
+                    opcode: 0,
+                    args: [Argument::Object(sc_buf.id())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send screencopy copy");
+
+        sc_conn.flush().expect("sc flush copy");
+        display
+            .dispatch_clients(&mut state)
+            .expect("srv dispatch copy");
+
+        // Execute Stage B wgpu capture -> fulfills zwlr_screencopy_frame_v1 into `sc_buf`!
+        state.process_wgpu_captures(
+            &mut scene_host,
+            &mut panel_host,
+            Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+            false,
+        );
+
+        for _ in 0..6 {
+            display.flush_clients().expect("srv flush ready");
+            if let Some(g) = sc_conn.prepare_read() {
+                let _ = g.read();
+            }
+            sc_queue
+                .dispatch_pending(&mut sc_client)
+                .expect("sc dispatch ready");
+        }
+        let final_log = frame_log.lock().expect("lock final");
+        assert!(
+            final_log.ready && !final_log.failed,
+            "zwlr_screencopy_v1 must deliver Ready event via process_wgpu_captures"
+        );
+
+        // Verify the client's `wl_shm` file now contains opaque BGRA pixels of `red-overlay`!
+        sc_file.seek(SeekFrom::Start(0)).expect("seek sc shm");
+        let mut out_bytes = vec![0_u8; sc_bytes_len];
+        sc_file.read_exact(&mut out_bytes).expect("read sc shm");
+        let mid_idx = ((24 * sc_w + 32) * 4) as usize;
+        // ARGB8888 little-endian = [B, G, R, A]: red-overlay has high R (>200) and A == 255.
+        assert!(
+            out_bytes[mid_idx + 2] > 200 && out_bytes[mid_idx + 3] == 255,
+            "screencopy shm pixel must contain bright red overlay in BGRA8, got {:?}",
+            &out_bytes[mid_idx..mid_idx + 4]
+        );
+    }
+
+    #[test]
+    fn stage_b_sync_window_decorations_fast_path_skip_and_transient_nine_slice_routing() {
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use kylver_core::Action;
+        use kylver_tokens::ThemeStore;
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_registry, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        use crate::state::ClientState;
+
+        #[derive(Default)]
+        struct DecoClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for DecoClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for DecoClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for DecoClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for DecoClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for DecoClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for DecoClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<DecoClient>,
+                    client: &mut DecoClient| {
+            for _ in 0..6 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        let step_16ms = |state: &mut KylverState| -> bool {
+            state.last_tick = state
+                .last_tick
+                .checked_sub(Duration::from_millis(16))
+                .unwrap_or(state.last_tick);
+            state.tick_animations()
+        };
+
+        let ctx = VulkanHostContext::new()
+            .or_else(|_| VulkanHostContext::new_headless_fallback())
+            .expect("init VulkanHostContext");
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-stage-b-deco-fastpath".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<DecoClient>();
+        let qh = queue.handle();
+        let mut client = DecoClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+
+        let s1 = compositor.create_surface(&qh, ());
+        let x1 = wm_base.get_xdg_surface(&s1, &qh, ());
+        let t1 = x1.get_toplevel(&qh, ());
+        s1.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let s2 = compositor.create_surface(&qh, ());
+        let x2 = wm_base.get_xdg_surface(&s2, &qh, ());
+        let _t2 = x2.get_toplevel(&qh, ());
+        s2.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let mut ids: Vec<WindowId> = state.windows.keys().copied().collect();
+        ids.sort();
+        assert_eq!(ids.len(), 2);
+        let (w1, w2) = (ids[0], ids[1]);
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        for _ in 0..200 {
+            if !step_16ms(&mut state) {
+                break;
+            }
+        }
+        assert!(!state.decorations_dirty);
+
+        let ctx_ref = panel_host.context();
+        let ctx_gen = panel_host.context_generation();
+        let _ = scene.sync_window_decorations(ctx_ref, ctx_gen, &mut state);
+        let (u1, o1) = scene.window_decoration_surface_ids(w1);
+        assert!(
+            matches!(u1, Some(DecorationSurfaceId::NineSlicePatch(_)))
+                || matches!(o1, Some(DecorationSurfaceId::NineSlicePatch(_))),
+            "settled window must use shared NineSlicePatch cache: underlay={u1:?}, overlay={o1:?}"
+        );
+
+        // Idle cursor-only motion frames inside the focused window must hit the O(1) skip with
+        // 0 full runs and 0 GPU renders.
+        let w2_rect = state.visual_pose(w2).expect("w2 pose").rect;
+        let w2_cx = f64::from(w2_rect.x + w2_rect.width * 0.5);
+        let w2_cy = f64::from(w2_rect.y + w2_rect.height * 0.5);
+        let runs_settled = scene.deco_sync_full_runs;
+        let renders_settled = scene.decoration_host.render_count();
+        for i in 0..5 {
+            state.apply_pointer_motion((w2_cx + f64::from(i) * 4.0, w2_cy).into(), 100 + i * 8);
+            assert!(!step_16ms(&mut state));
+            assert!(!scene.sync_window_decorations(ctx_ref, ctx_gen, &mut state));
+        }
+        assert_eq!(scene.deco_sync_full_runs, runs_settled);
+        assert_eq!(scene.decoration_host.render_count(), renders_settled);
+
+        // Focus transition routes 9-slice to per-window transient `WindowNineSlice` without
+        // bloating the shared `NineSlicePatch` LRU cache, then switches back once settled.
+        state.dispatch(Action::FocusWindow { id: w1 });
+        assert!(step_16ms(&mut state));
+        assert!(state.ssd_engine.is_window_transitioning(w1, true));
+        let patches_before = scene.decoration_host.patch_cache_len();
+        let _ = scene.sync_window_decorations(ctx_ref, ctx_gen, &mut state);
+        let (u1_mid, o1_mid) = scene.window_decoration_surface_ids(w1);
+        assert_eq!(
+            u1_mid,
+            Some(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 0,
+            })
+        );
+        assert_eq!(
+            o1_mid,
+            Some(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 1,
+            })
+        );
+        assert_eq!(scene.decoration_host.patch_cache_len(), patches_before);
+
+        for _ in 0..240 {
+            let _ = step_16ms(&mut state);
+            if !state.ssd_engine.is_window_transitioning(w1, true) {
+                break;
+            }
+        }
+        let _ = scene.sync_window_decorations(ctx_ref, ctx_gen, &mut state);
+        let (u1_settled, o1_settled) = scene.window_decoration_surface_ids(w1);
+        assert!(matches!(
+            u1_settled,
+            Some(DecorationSurfaceId::NineSlicePatch(_))
+        ));
+        assert!(matches!(
+            o1_settled,
+            Some(DecorationSurfaceId::NineSlicePatch(_))
+        ));
+
+        // Overview mode renders `WindowLabel` backing and re-renders on `ToggleFloating`.
+        state.dispatch(Action::OpenOverview);
+        for _ in 0..240 {
+            if !step_16ms(&mut state) {
+                break;
+            }
+        }
+        let _ = scene.sync_window_decorations(ctx_ref, ctx_gen, &mut state);
+        assert!(scene.has_decoration_backing(DecorationSurfaceId::WindowLabel { window_id: w1 }));
+
+        let renders_before_float = scene.decoration_host.render_count();
+        state.dispatch(Action::ToggleFloating { id: w1 });
+        let _ = step_16ms(&mut state);
+        assert!(scene.sync_window_decorations(ctx_ref, ctx_gen, &mut state));
+        assert!(scene.decoration_host.render_count() > renders_before_float);
+
+        // Closing `w1` prunes its GPU decoration backings cleanly.
+        t1.destroy();
+        x1.destroy();
+        s1.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let live: HashSet<WindowId> = state.windows.keys().copied().collect();
+        scene.prune_closed_windows(&live);
+        assert!(
+            !scene.has_decoration_backing(DecorationSurfaceId::WindowNineSlice {
+                window_id: w1,
+                pass_tag: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn stage_b_rune_surface_memfd_renders_into_scene_and_cleans_up() {
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use kylver_gpu::readback_texture_rgba;
+        use kylver_protocol::{
+            shm_ring::{INSTANCE_BYTE_SIZE, RingLayout, ShmRingWriter},
+            wayland::client::{
+                kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
+                kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
+            },
+        };
+        use kylver_tokens::ThemeStore;
+        use rune::render::{Instance, KIND_RECT, NO_CLIP};
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_registry, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        use crate::state::ClientState;
+
+        #[derive(Default)]
+        struct RuneClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            rune_manager: Option<KylverRuneSurfaceManagerV1>,
+            frame_dones: Vec<(u32, u32)>,
+            gpu_resets: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for RuneClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "kylver_rune_surface_manager_v1" => {
+                            state.rune_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for RuneClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for RuneClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for RuneClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for RuneClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for RuneClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<KylverRuneSurfaceManagerV1, ()> for RuneClient {
+            fn event(
+                state: &mut Self,
+                _: &KylverRuneSurfaceManagerV1,
+                event: kylver_protocol::wayland::client::kylver_rune_surface_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(
+                    event,
+                    kylver_protocol::wayland::client::kylver_rune_surface_manager_v1::Event::GpuReset
+                ) {
+                    state.gpu_resets += 1;
+                }
+            }
+        }
+        impl Dispatch<KylverRuneSurfaceV1, ()> for RuneClient {
+            fn event(
+                state: &mut Self,
+                _: &KylverRuneSurfaceV1,
+                event: kylver_rune_surface_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let kylver_rune_surface_v1::Event::FrameDone {
+                    slot_idx,
+                    frame_seq,
+                } = event
+                {
+                    state.frame_dones.push((slot_idx, frame_seq));
+                }
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<RuneClient>,
+                    client: &mut RuneClient| {
+            for _ in 0..6 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        let ctx = VulkanHostContext::new()
+            .or_else(|_| VulkanHostContext::new_headless_fallback())
+            .expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-stage-b-rune-surface-test".to_owned(),
+            Size::new(320, 200),
+            true,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<RuneClient>();
+        let qh = queue.handle();
+        let mut client = RuneClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let rune_mgr = client
+            .rune_manager
+            .clone()
+            .expect("kylver_rune_surface_manager_v1");
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let layout = RingLayout::new(16, 64, 32).expect("valid layout");
+        let writer = ShmRingWriter::create("stage-b-rune-ring", layout).expect("create ring");
+        rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
+
+        // Bright green rect filling the entire 320x200 Rune surface window.
+        let green_inst = Instance {
+            rect: [0.0, 0.0, 320.0, 200.0],
+            radii: [0.0; 4],
+            fill: [0.05, 0.90, 0.15, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        let bytes: &[u8] = bytemuck::bytes_of(&green_inst);
+        assert_eq!(bytes.len(), INSTANCE_BYTE_SIZE);
+        let count = writer.write_slot_instances(0, bytes).expect("write slot 0");
+        assert_eq!(count, 1);
+        rune_surface.commit_frame(0, 1, 1, 0, 0, 64, 32, 320, 200, 0, 255, 1);
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(state.rune_surfaces.has_pending_commits());
+        let panel_id = state
+            .rune_surfaces
+            .surfaces()
+            .next()
+            .expect("rune surface record")
+            .id;
+
+        // Settle initial spawn spring/fade animation so the window reaches full opacity.
+        for _ in 0..200 {
+            state.last_tick = state
+                .last_tick
+                .checked_sub(Duration::from_millis(16))
+                .unwrap_or(state.last_tick);
+            if !state.tick_animations() {
+                break;
+            }
+        }
+
+        let (target_tex, target_view) = create_offscreen_target(
+            panel_host.context(),
+            320,
+            200,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let report = scene
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &target_view,
+                Some(&target_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (320, 200),
+                StageBRenderOptions::display(),
+            )
+            .expect("render Stage B frame with kylver_rune_surface_v1");
+        assert_eq!(report.dirty_panels_encoded, 1);
+        assert!(!state.rune_surfaces.has_pending_commits());
+        assert!(panel_host.panel(panel_id).is_some());
+        assert!(state.rune_surfaces.has_pending_frame_dones());
+
+        // Center pixel of the rendered frame must show the bright green Rune surface!
+        let rgba = readback_texture_rgba(panel_host.context(), &target_tex, 320, 200)
+            .expect("readback rendered frame");
+        let center = pixel_at(&rgba, 320, 160, 100);
+        assert!(
+            center[1] > 180 && center[1] > center[0].saturating_add(100) && center[3] == 255,
+            "expected bright green kylver_rune_surface_v1 window pixel at center, got {center:?}"
+        );
+
+        state.rune_surfaces.flush_frame_dones();
+        state.rune_surfaces.send_gpu_reset();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.frame_dones, vec![(0, 1)]);
+        assert_eq!(client.gpu_resets, 1);
+
+        // Destroying wl_surface cleans up MemfdPanelHost on the next render frame.
+        toplevel.destroy();
+        xdg_surface.destroy();
+        surface.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!state.rune_surfaces.any_wants_next_frame());
+
+        let _ = scene
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &target_view,
+                Some(&target_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (320, 200),
+                StageBRenderOptions::display(),
+            )
+            .expect("render after surface destroy");
+        assert!(panel_host.panel(panel_id).is_none());
+
+        rune_surface.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.rune_surfaces.is_empty());
+    }
+
+    #[test]
+    fn unscale_clip_for_pose_aligns_scaled_content_with_screen_viewport_clip() {
+        let pose = WindowPose {
+            rect: Rect::new(100.0, -40.0, 600.0, 400.0),
+            scale: 0.5,
+            anchor: Anchor { x: 0.5, y: 0.5 },
+            ..WindowPose::default()
+        };
+        // Pivot is (400, 160). At scale 0.5, visual_rect spans y in [60, 260]; slide it up so it
+        // crosses top_inset = 36:
+        let sliding_pose = WindowPose {
+            rect: Rect::new(100.0, -140.0, 600.0, 400.0),
+            ..pose
+        };
+        // Pivot is (400, 60); visual_rect spans y in [-40, 160].
+        let screen_clip = Rect::new(0.0, 36.0, 1280.0, 684.0);
+        let pose_clip = unscale_clip_for_pose(screen_clip, &sliding_pose);
+        let (clipped, _) =
+            clip_rect_with_uv(sliding_pose.rect, Rect::new(0.0, 0.0, 1.0, 1.0), pose_clip)
+                .expect("clipped rect");
+
+        // Forward-transform clipped top/bottom edges around pivot (400, 60) with scale 0.5.
+        let pivot_y = sliding_pose.rect.y + sliding_pose.rect.height * sliding_pose.anchor.y;
+        let screen_top = pivot_y + (clipped.y - pivot_y) * sliding_pose.scale;
+        let screen_bottom = pivot_y + (clipped.y + clipped.height - pivot_y) * sliding_pose.scale;
+        assert!(
+            (screen_top - 36.0).abs() < 1e-3,
+            "scaled clipped top edge must land exactly on top_inset=36, got {screen_top}"
+        );
+        assert!(
+            (screen_bottom - 160.0).abs() < 1e-3,
+            "scaled clipped bottom edge must remain at visual bottom=160, got {screen_bottom}"
+        );
+    }
+
+    #[test]
+    fn target_source_key_never_aliases_internal_intermediate_blur_target() {
+        let out_w = 200_u32;
+        let out_h = 160_u32;
+
+        let mut red_tokens = SemanticTokens::dark_default();
+        red_tokens.surface.base = Rgba::from_rgb8(242, 12, 12);
+        red_tokens.transparency.frosted_glass = true;
+        red_tokens.transparency.raised_opacity = 0.0;
+        red_tokens.effects.shadow_blur = 0.0;
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-blur-key-isolation-test".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(red_tokens.clone()),
+        )
+        .expect("init isolated KylverState");
+
+        let (conn, queue, client) = connect_mock_shell(&mut display, &mut state);
+        let qh = queue.handle();
+        let _frosted = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &conn,
+            &qh,
+            &client,
+            MockPanelSpec {
+                panel_key: "clear-glass",
+                layer: PanelLayer::Overlay,
+                role: PanelRole::Panel,
+                geom: (40, 40, 120, 80),
+                bg: Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
+                label: "",
+                glass: PanelGlassSpec {
+                    blur_px: 12,
+                    opacity_u8: 0,
+                },
+            },
+        );
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        // Frame 1: non-sampleable target forces `intermediate_target` path (caches internal key
+        // with bright RED backdrop).
+        let (non_sampleable_tex, non_sampleable_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let rep_1 = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &non_sampleable_view,
+                Some(&non_sampleable_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render Frame 1 via intermediate blur target");
+        assert!(rep_1.used_intermediate_blur_target);
+        assert!(rep_1.blur_stats.blur_passes_executed >= 2);
+        let rgba_1 = readback_texture_rgba(panel_host.context(), &non_sampleable_tex, out_w, out_h)
+            .expect("readback Frame 1");
+        let px_1 = pixel_at(&rgba_1, out_w, 100, 80);
+        assert!(
+            px_1[0] > 180 && px_1[2] < 60,
+            "Frame 1 frosted panel over red backdrop must be red, got {px_1:?}"
+        );
+
+        // Frame 2: switch backdrop to bright BLUE and render into a sampleable target with
+        // `target_source_key: Some((1, 1))` (the old colliding ID). Must sample the BLUE target
+        // rather than the stale RED intermediate target!
+        let mut blue_tokens = red_tokens.clone();
+        blue_tokens.surface.base = Rgba::from_rgb8(12, 12, 242);
+        let _ = state.theme_store.replace(blue_tokens);
+
+        let (sampleable_tex, sampleable_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let rep_2 = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &sampleable_view,
+                Some(&sampleable_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    target_source_key: Some((1, 1)),
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render Frame 2 into sampleable target with key (1, 1)");
+        assert!(!rep_2.used_intermediate_blur_target);
+        let rgba_2 = readback_texture_rgba(panel_host.context(), &sampleable_tex, out_w, out_h)
+            .expect("readback Frame 2");
+        let px_2 = pixel_at(&rgba_2, out_w, 100, 80);
+        assert!(
+            px_2[2] > 180 && px_2[0] < 60,
+            "Frame 2 frosted panel with target_source_key=(1, 1) must blur BLUE target instead of aliasing stale RED intermediate, got {px_2:?}"
+        );
+
+        // Frame 3: even if a caller passes the reserved `u64::MAX` source ID, the guard filters
+        // it to uncached instead of aliasing the internal intermediate target.
+        let mut green_tokens = red_tokens;
+        green_tokens.surface.base = Rgba::from_rgb8(12, 242, 12);
+        let _ = state.theme_store.replace(green_tokens);
+
+        let rep_3 = scene_host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &sampleable_view,
+                Some(&sampleable_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    target_source_key: Some((u64::MAX, 1)),
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render Frame 3 with reserved u64::MAX key");
+        assert!(!rep_3.used_intermediate_blur_target);
+        let rgba_3 = readback_texture_rgba(panel_host.context(), &sampleable_tex, out_w, out_h)
+            .expect("readback Frame 3");
+        let px_3 = pixel_at(&rgba_3, out_w, 100, 80);
+        assert!(
+            px_3[1] > 180 && px_3[0] < 60 && px_3[2] < 60,
+            "Frame 3 frosted panel with reserved u64::MAX key must fall back cleanly and blur GREEN target, got {px_3:?}"
+        );
+    }
+
+    #[test]
+    fn collect_surface_tree_back_to_front_preserves_subsurface_offsets_and_painter_order() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::desktop::{WindowSurfaceType, utils::under_from_surface_tree};
+        use smithay::reexports::wayland_server::Display;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::protocol::{
+            wl_buffer::{self, WlBuffer},
+            wl_shm::{self, Format as ShmFormat, WlShm},
+            wl_shm_pool::{self, WlShmPool},
+            wl_subcompositor::{self, WlSubcompositor},
+            wl_subsurface::{self, WlSubsurface},
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Default)]
+        struct SubClient {
+            compositor: Option<WlCompositor>,
+            subcompositor: Option<WlSubcompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for SubClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                _data: &(),
+                _conn: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_subcompositor" => {
+                            state.subcompositor = Some(registry.bind::<WlSubcompositor, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_shm" => {
+                            state.shm =
+                                Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind::<XdgWmBase, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSubcompositor, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSubcompositor,
+                _: wl_subcompositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSubsurface, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSubsurface,
+                _: wl_subsurface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-scene-subsurface-order-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(crate::state::ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<SubClient>();
+        let qh = eq.handle();
+        let mut cstate = SubClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<SubClient>,
+                    cstate: &mut SubClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let compositor = cstate.compositor.clone().expect("wl_compositor");
+        let subcompositor = cstate.subcompositor.clone().expect("wl_subcompositor");
+        let shm = cstate.shm.clone().expect("wl_shm");
+        let wm_base = cstate.wm_base.clone().expect("xdg_wm_base");
+
+        // Allocate a shared SHM pool large enough for 600x400 RGBA buffers.
+        let pool_bytes = 600_i32 * 400 * 4;
+        let memfd =
+            memfd_create(c"kylver-subsurface-test", MemfdFlags::CLOEXEC).expect("memfd_create");
+        let pool_file = std::fs::File::from(memfd);
+        pool_file.set_len(pool_bytes as u64).expect("set_len");
+        let pool = shm.create_pool(pool_file.as_fd(), pool_bytes, &qh, ());
+        let make_buf =
+            |w: i32, h: i32| pool.create_buffer(0, w, h, w * 4, ShmFormat::Argb8888, &qh, ());
+
+        // Create root toplevel + below subsurface + above Chromium-style bubble subsurface +
+        // nested grandchild subsurface.
+        let root_wl = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&root_wl, &qh, ());
+        let _toplevel = xdg.get_toplevel(&qh, ());
+        let root_buf = make_buf(600, 400);
+        root_wl.attach(Some(&root_buf), 0, 0);
+        root_wl.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let below_wl = compositor.create_surface(&qh, ());
+        let below_sub = subcompositor.get_subsurface(&below_wl, &root_wl, &qh, ());
+        below_sub.set_desync();
+        below_sub.place_below(&root_wl);
+        below_sub.set_position(10, 20);
+        let below_buf = make_buf(100, 80);
+        below_wl.attach(Some(&below_buf), 0, 0);
+        below_wl.commit();
+
+        let bubble_wl = compositor.create_surface(&qh, ());
+        let bubble_sub = subcompositor.get_subsurface(&bubble_wl, &root_wl, &qh, ());
+        bubble_sub.set_desync();
+        bubble_sub.place_above(&root_wl);
+        bubble_sub.set_position(240, 60);
+        let bubble_buf = make_buf(200, 120);
+        bubble_wl.attach(Some(&bubble_buf), 0, 0);
+        bubble_wl.commit();
+
+        let grand_wl = compositor.create_surface(&qh, ());
+        let grand_sub = subcompositor.get_subsurface(&grand_wl, &bubble_wl, &qh, ());
+        grand_sub.set_desync();
+        grand_sub.place_above(&bubble_wl);
+        grand_sub.set_position(15, 25);
+        let grand_buf = make_buf(80, 40);
+        grand_wl.attach(Some(&grand_buf), 0, 0);
+        grand_wl.commit();
+
+        root_wl.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let server_root = state
+            .windows
+            .values()
+            .next()
+            .and_then(ManagedWindow::wl_surface)
+            .expect("mapped toplevel surface");
+
+        let collected = collect_surface_tree_back_to_front(&server_root, (100, 50));
+        assert_eq!(
+            collected.len(),
+            4,
+            "expected below + root + bubble + grandchild"
+        );
+
+        // Verify strict back-to-front painter's order AND exact accumulated coordinates:
+        // 0: below subsurface at (100 + 10, 50 + 20) = (110, 70)
+        // 1: root toplevel at (100, 50)
+        // 2: bubble subsurface at (100 + 240, 50 + 60) = (340, 110)
+        // 3: grandchild subsurface at (100 + 240 + 15, 50 + 60 + 25) = (355, 135)
+        assert_eq!(collected[0].1, Point::from((110, 70)));
+        assert_eq!(collected[1].0, server_root);
+        assert_eq!(collected[1].1, Point::from((100, 50)));
+        assert_eq!(collected[2].1, Point::from((340, 110)));
+        assert_eq!(collected[3].1, Point::from((355, 135)));
+
+        // Verify Smithay's `under_from_surface_tree` hit-tests the exact same bubble & grandchild
+        // coordinates (relative to root origin (0, 0)) that `collect_surface_tree_back_to_front`
+        // renders them at.
+        let (hit_grand, hit_grand_loc) = under_from_surface_tree(
+            &server_root,
+            (260.0, 90.0).into(),
+            (0, 0),
+            WindowSurfaceType::ALL,
+        )
+        .expect("hit grandchild inside bubble");
+        assert_eq!(hit_grand, collected[3].0);
+        assert_eq!(hit_grand_loc, Point::from((255, 85)));
+
+        let (hit_bubble, hit_bubble_loc) = under_from_surface_tree(
+            &server_root,
+            (245.0, 65.0).into(),
+            (0, 0),
+            WindowSurfaceType::ALL,
+        )
+        .expect("hit bubble outside grandchild");
+        assert_eq!(hit_bubble, collected[2].0);
+        assert_eq!(hit_bubble_loc, Point::from((240, 60)));
+    }
+}

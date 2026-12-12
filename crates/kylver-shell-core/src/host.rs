@@ -2446,6 +2446,15 @@ fn build_detached_app_command(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    // Do not leak Kylver's compositor-scoped `RUST_LOG` filter (e.g. `kylver=info,...` from
+    // `mise.toml`) into launched Rust apps such as Discord Phoenix, which would otherwise silence
+    // the app's own diagnostics and crash/error logs.
+    if std::env::var("RUST_LOG")
+        .ok()
+        .is_some_and(|v| v.starts_with("kylver="))
+    {
+        cmd.env_remove("RUST_LOG");
+    }
     if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
         cmd.env("WAYLAND_DISPLAY", wd);
     }

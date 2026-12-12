@@ -1826,6 +1826,7 @@ name = "kylver-compositor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "chrono",
  "image",
  "kylver-core",
@@ -1835,6 +1836,7 @@ dependencies = [
  "kylver-ssd",
  "kylver-tokens",
  "notify",
+ "rune",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -1845,6 +1847,8 @@ dependencies = [
  "tracing",
  "wayland-client",
  "wayland-protocols",
+ "wgpu",
+ "winit",
  "zbus",
 ]
 
@@ -4043,11 +4047,9 @@ dependencies = [
  "encoding_rs",
  "errno",
  "gbm",
- "gl_generator",
  "indexmap",
  "input",
  "libc",
- "libloading",
  "libseat",
  "pkg-config",
  "profiling",
@@ -4060,14 +4062,10 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "udev",
- "wayland-client",
- "wayland-cursor",
- "wayland-egl",
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wayland-server",
- "winit",
  "x11rb",
  "xkbcommon",
 ]
@@ -4837,16 +4835,6 @@ dependencies = [
  "rustix 1.1.6",
  "wayland-client",
  "xcursor",
-]
-
-[[package]]
-name = "wayland-egl"
-version = "0.32.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b97bdb7c49e5bd9b7562f38ff84f0dad47079fdc9e926f691a787f6dbc05451"
-dependencies = [
- "wayland-backend",
- "wayland-sys",
 ]
 
 [[package]]

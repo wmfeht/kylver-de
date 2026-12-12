@@ -1,8 +1,8 @@
-//! Compositor-native async still-image wallpaper decoder and crossfade renderer.
+//! Compositor-native async still-image wallpaper decoder and crossfade state machine.
 //!
 //! Decodes PNG, JPEG, WebP, BMP, and GIF wallpapers off the compositor thread with strict
-//! [`image::Limits`] and renders them as cached [`MemoryRenderBuffer`] elements behind all windows
-//! and `PanelLayer::Background` surfaces with a 320 ms ease-out crossfade transition.
+//! [`image::Limits`] and exposes decoded RGBA8 frame layers with a 320 ms ease-out crossfade
+//! transition for Layer 0 compositing in the Stage B Vulkan/`wgpu` scene pipeline.
 
 use std::{
     path::{Path, PathBuf},
@@ -17,19 +17,6 @@ use std::{
 
 use image::{ImageReader, Limits, RgbaImage, imageops::FilterType};
 use kylver_tokens::WallpaperFit;
-use smithay::{
-    backend::{
-        allocator::Fourcc,
-        renderer::{
-            element::{
-                Kind,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-            },
-            gles::GlesRenderer,
-        },
-    },
-    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Transform},
-};
 use tracing::warn;
 
 /// Duration of the ease-out crossfade between wallpaper switches.
@@ -52,40 +39,37 @@ struct WallpaperRequest {
 }
 
 struct DecodedWallpaper {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+struct WallpaperDecodeResult {
+    generation: u64,
+    decoded: Option<DecodedWallpaper>,
+}
+
+struct WallpaperLayer {
     generation: u64,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
 }
 
-struct WallpaperLayer {
-    buffer: MemoryRenderBuffer,
-    width: u32,
-    height: u32,
-}
-
-impl WallpaperLayer {
-    fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Self {
-        let w = i32::try_from(width.max(1)).unwrap_or(1);
-        let h = i32::try_from(height.max(1)).unwrap_or(1);
-        let mut buffer =
-            MemoryRenderBuffer::new(Fourcc::Abgr8888, (w, h), 1, Transform::Normal, None);
-        {
-            let mut ctx = buffer.render();
-            let _ = ctx.draw(
-                |dst| -> Result<Vec<Rectangle<i32, BufferCoord>>, std::convert::Infallible> {
-                    let len = dst.len().min(rgba.len());
-                    dst[..len].copy_from_slice(&rgba[..len]);
-                    Ok(vec![Rectangle::from_size((w, h).into())])
-                },
-            );
-        }
-        Self {
-            buffer,
-            width: width.max(1),
-            height: height.max(1),
-        }
-    }
+/// Borrowed RGBA8 wallpaper layer ready for Layer 0 compositing in back-to-front order.
+#[derive(Debug, Clone, Copy)]
+pub struct WallpaperLayerDraw<'a> {
+    /// Monotonic decode generation identifying this immutable RGBA8 pixel buffer for GPU texture
+    /// cache reuse.
+    pub generation: u64,
+    /// Decoded image width in pixels.
+    pub width: u32,
+    /// Decoded image height in pixels.
+    pub height: u32,
+    /// Tightly packed straight RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: &'a [u8],
+    /// Crossfade opacity in `[0.0, 1.0]`.
+    pub alpha: f32,
 }
 
 /// Manages off-thread wallpaper decoding, GPU buffer caching, and smooth crossfades.
@@ -93,8 +77,8 @@ pub struct WallpaperRenderer {
     requested: Option<WallpaperRequest>,
     generation: Arc<AtomicU64>,
     in_flight_generation: Option<u64>,
-    tx: Sender<DecodedWallpaper>,
-    rx: Receiver<DecodedWallpaper>,
+    tx: Sender<WallpaperDecodeResult>,
+    rx: Receiver<WallpaperDecodeResult>,
     current: Option<WallpaperLayer>,
     previous: Option<WallpaperLayer>,
     crossfade_start: Option<Instant>,
@@ -156,8 +140,16 @@ impl WallpaperRenderer {
             let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
             match desired {
                 Some(req) => {
-                    self.in_flight_generation = Some(next_gen);
-                    spawn_decode_job(req, next_gen, Arc::clone(&self.generation), self.tx.clone());
+                    if spawn_decode_job(
+                        req,
+                        next_gen,
+                        Arc::clone(&self.generation),
+                        self.tx.clone(),
+                    ) {
+                        self.in_flight_generation = Some(next_gen);
+                    } else {
+                        self.in_flight_generation = None;
+                    }
                 }
                 None => {
                     self.in_flight_generation = None;
@@ -172,12 +164,20 @@ impl WallpaperRenderer {
 
         // Drain completed background decodes, committing only the latest matching generation.
         let latest_gen = self.generation.load(Ordering::Acquire);
-        while let Ok(decoded) = self.rx.try_recv() {
-            if decoded.generation != latest_gen {
+        while let Ok(result) = self.rx.try_recv() {
+            if result.generation != latest_gen {
                 continue;
             }
             self.in_flight_generation = None;
-            let new_layer = WallpaperLayer::from_rgba(decoded.width, decoded.height, &decoded.rgba);
+            let Some(decoded) = result.decoded else {
+                continue;
+            };
+            let new_layer = WallpaperLayer {
+                generation: result.generation,
+                width: decoded.width.max(1),
+                height: decoded.height.max(1),
+                rgba: decoded.rgba,
+            };
             if let Some(old_layer) = self.current.replace(new_layer) {
                 self.previous = Some(old_layer);
                 self.crossfade_start = Some(Instant::now());
@@ -206,12 +206,11 @@ impl WallpaperRenderer {
         self.in_flight_generation.is_some() || self.crossfade_start.is_some()
     }
 
-    /// Builds front-to-back wallpaper [`MemoryRenderBufferRenderElement`]s to be appended at the
-    /// very back of the compositor scene (behind `PanelLayer::Background` and all windows).
-    pub fn render_elements(
-        &self,
-        renderer: &mut GlesRenderer,
-    ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
+    /// Returns active decoded wallpaper layers in **back-to-front** compositing order (previous
+    /// layer first during a crossfade, followed by the current layer) ready for Layer 0 upload in
+    /// the Stage B `wgpu` scene compositor.
+    #[must_use]
+    pub fn active_layers(&self) -> Vec<WallpaperLayerDraw<'_>> {
         let mut out = Vec::with_capacity(2);
         let t = self.crossfade_start.map_or(1.0_f32, |start| {
             let frac = (start.elapsed().as_secs_f32() / WALLPAPER_CROSSFADE_DURATION.as_secs_f32())
@@ -219,44 +218,33 @@ impl WallpaperRenderer {
             ease_out_cubic(frac)
         });
 
-        let origin: Point<f64, Physical> = (0.0, 0.0).into();
-        if let Some(cur) = &self.current
-            && let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                origin,
-                &cur.buffer,
-                Some(t),
-                Some(Rectangle::from_size(
-                    (cur.width as f64, cur.height as f64).into(),
-                )),
-                None,
-                Kind::Unspecified,
-            )
-        {
-            out.push(elem);
-        }
-
         if let Some(prev) = &self.previous {
             let prev_alpha = if self.current.is_some() {
                 1.0
             } else {
                 (1.0 - t).clamp(0.0, 1.0)
             };
-            if prev_alpha > 0.005
-                && let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    origin,
-                    &prev.buffer,
-                    Some(prev_alpha),
-                    Some(Rectangle::from_size(
-                        (prev.width as f64, prev.height as f64).into(),
-                    )),
-                    None,
-                    Kind::Unspecified,
-                )
-            {
-                out.push(elem);
+            if prev_alpha > 0.005 {
+                out.push(WallpaperLayerDraw {
+                    generation: prev.generation,
+                    width: prev.width,
+                    height: prev.height,
+                    rgba: prev.rgba.as_slice(),
+                    alpha: prev_alpha,
+                });
             }
+        }
+
+        if let Some(cur) = &self.current
+            && t > 0.005
+        {
+            out.push(WallpaperLayerDraw {
+                generation: cur.generation,
+                width: cur.width,
+                height: cur.height,
+                rgba: cur.rgba.as_slice(),
+                alpha: t,
+            });
         }
 
         out
@@ -267,34 +255,53 @@ fn spawn_decode_job(
     req: WallpaperRequest,
     job_gen: u64,
     latest_gen: Arc<AtomicU64>,
-    tx: Sender<DecodedWallpaper>,
-) {
-    let _ = thread::Builder::new()
+    tx: Sender<WallpaperDecodeResult>,
+) -> bool {
+    let path_for_err = req.path.clone();
+    match thread::Builder::new()
         .name("kylver-wallpaper-decode".to_owned())
         .spawn(move || {
             if latest_gen.load(Ordering::Acquire) != job_gen {
                 return;
             }
-            match decode_and_fit_wallpaper(&req.path, req.fit, req.width, req.height, req.bg_rgba) {
-                Ok(rgba) => {
-                    if latest_gen.load(Ordering::Acquire) == job_gen {
-                        let _ = tx.send(DecodedWallpaper {
-                            generation: job_gen,
-                            width: req.width,
-                            height: req.height,
-                            rgba,
-                        });
-                    }
-                }
+            let decoded = match decode_and_fit_wallpaper(
+                &req.path,
+                req.fit,
+                req.width,
+                req.height,
+                req.bg_rgba,
+            ) {
+                Ok(rgba) => Some(DecodedWallpaper {
+                    width: req.width,
+                    height: req.height,
+                    rgba,
+                }),
                 Err(err) => {
                     warn!(
                         path = %req.path.display(),
                         error = %err,
                         "failed to decode wallpaper image"
                     );
+                    None
                 }
+            };
+            if latest_gen.load(Ordering::Acquire) == job_gen {
+                let _ = tx.send(WallpaperDecodeResult {
+                    generation: job_gen,
+                    decoded,
+                });
             }
-        });
+        }) {
+        Ok(_) => true,
+        Err(err) => {
+            warn!(
+                path = %path_for_err.display(),
+                error = %err,
+                "failed to spawn wallpaper decode thread"
+            );
+            false
+        }
+    }
 }
 
 /// Decodes `path` with strict [`image::Limits`] and renders it into an exact `out_w × out_h`
@@ -466,5 +473,30 @@ mod tests {
             &contain[center_offset..center_offset + 4],
             &[0x7f, 0xbb, 0xb3, 0xff]
         );
+    }
+
+    #[test]
+    fn failed_wallpaper_decode_clears_in_flight_animation_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_path = dir.path().join("does-not-exist.png");
+        let corrupt_path = dir.path().join("corrupt.png");
+        std::fs::write(&corrupt_path, b"not a valid png file").expect("write corrupt file");
+
+        let mut renderer = WallpaperRenderer::new();
+        for path in [missing_path, corrupt_path] {
+            let path_str = path.to_string_lossy().into_owned();
+            let _ = renderer.sync(Some(&path_str), WallpaperFit::Cover, 64, 64, [0, 0, 0, 255]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while renderer.is_animating() && Instant::now() < deadline {
+                let _ = renderer.sync(Some(&path_str), WallpaperFit::Cover, 64, 64, [0, 0, 0, 255]);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                !renderer.is_animating(),
+                "is_animating must clear after failed wallpaper decode for {}",
+                path.display()
+            );
+            assert!(renderer.active_layers().is_empty());
+        }
     }
 }

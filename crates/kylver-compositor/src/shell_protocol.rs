@@ -610,11 +610,15 @@ pub fn spawn_trusted_shell_with_args(
         .context("failed to clear FD_CLOEXEC on kylver-shell WAYLAND_SOCKET")?;
     let child_fd = child_stream.as_raw_fd();
 
+    let xcursor_size = crate::cursor_theme::effective_cursor_size().to_string();
+    let xcursor_theme = crate::cursor_theme::effective_cursor_theme_name();
     let mut cmd = Command::new(&binary);
     cmd.args(args)
         .env("WAYLAND_SOCKET", child_fd.to_string())
         .env("WAYLAND_DISPLAY", socket_name)
         .env("XDG_SESSION_TYPE", "wayland")
+        .env("XCURSOR_SIZE", xcursor_size)
+        .env("XCURSOR_THEME", xcursor_theme)
         .env_remove("DISPLAY");
 
     let mut child = cmd

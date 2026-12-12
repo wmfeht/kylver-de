@@ -2,24 +2,80 @@
 //! zero-copy DMA-BUF export bridge, and out-of-process Rune panel renderer host.
 
 pub mod atlas_mirror;
+pub mod backdrop_blur;
+pub mod capture_readback;
+pub mod client_import;
+pub mod compositor;
 pub mod decoration_host;
 pub mod device;
+pub mod direct_scanout;
 pub mod dmabuf_bridge;
 pub mod error;
+pub mod explicit_sync;
+pub mod format_table;
 pub mod gradient_ring;
 pub mod panel_host;
+pub mod scanout_target;
 
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
+pub use backdrop_blur::{
+    BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, MAX_BLUR_RADIUS_PX,
+    MAX_SHADOW_RADIUS_PX, compute_scissor_rect,
+};
+pub use capture_readback::{
+    AsyncCaptureReadback, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
+    CaptureSlotTicket, DEFAULT_CAPTURE_SLOT_COUNT, aligned_bytes_per_row,
+};
+pub use client_import::{
+    ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
+    DmabufPlaneDesc, ImportedClientTexture, MAX_DMABUF_PLANES, ShmTextureCache,
+    SinglePixelTextureCache, encode_foreign_queue_acquire, encode_foreign_queue_release,
+    foreign_queue_acquire_barrier, foreign_queue_release_barrier, record_foreign_queue_acquire,
+    record_foreign_queue_release,
+};
+pub use compositor::{
+    ExternalTextureRef, SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
+    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,
+    readback_texture_rgba,
+};
 pub use decoration_host::{DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId};
-pub use device::{VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles};
+pub use device::{
+    DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
+};
+pub use direct_scanout::{
+    DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
+    HardwareCursorCandidate, HardwareCursorCaps, MultiPlaneScanoutDecision, OutputScanoutCaps,
+    OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
+    OverlayPromotionCandidate, ScanoutCandidateSurface, ScanoutFormatModifier,
+    evaluate_direct_scanout, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
+};
 pub use dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
     DmabufPanelTarget, ExportedDmabuf, PanelRenderOutput, PanelRenderTarget,
     wgpu_format_to_vk_and_drm,
 };
 pub use error::GpuError;
+pub use explicit_sync::{
+    AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, ReleaseSyncHandle, SyncMode,
+    SyncPoolStats,
+};
+pub use format_table::{
+    CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB2101010,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
+    ShmPixelFormat, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888, fourcc_to_client_format,
+    vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
+};
 pub use gradient_ring::GradientRingDraw;
-pub use panel_host::{MemfdPanelHost, MemfdPanelSurface, PanelId};
+pub use panel_host::{
+    DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, MemfdPanelSurface, PanelHostMemoryStats, PanelId,
+    PanelTargetMode,
+};
+pub use scanout_target::{
+    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot, ScanoutSwapchain,
+    copy_packed_pixels_to_strided, encode_scanout_acquire, encode_scanout_release,
+    record_scanout_acquire, record_scanout_release, scanout_acquire_barrier,
+    scanout_release_barrier, validate_scanout_modifier_props,
+};
 
 #[cfg(test)]
 mod tests {
@@ -739,6 +795,60 @@ mod tests {
         assert!(
             rgba_2.iter().all(|&b| b == 0),
             "zero-instance commit must clear all pixels to transparent black"
+        );
+    }
+
+    #[test]
+    fn stage_b_gpu_error_variants_format_cleanly() {
+        let cases = [
+            (
+                GpuError::DmabufImport("bad modifier".to_owned()),
+                "DMA-BUF import failed: bad modifier",
+            ),
+            (
+                GpuError::SyncObj("invalid timeline point".to_owned()),
+                "explicit sync error: invalid timeline point",
+            ),
+            (
+                GpuError::ShaderCompile("wgsl parse error".to_owned()),
+                "shader compilation failed: wgsl parse error",
+            ),
+            (
+                GpuError::SurfacePresent("surface outdated".to_owned()),
+                "surface presentation failed: surface outdated",
+            ),
+            (
+                GpuError::ScanoutTarget("unsupported modifier".to_owned()),
+                "DRM scanout target error: unsupported modifier",
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn memfd_panel_host_handle_gpu_reset_preserves_preferred_drm_node() {
+        let target_node = super::DrmNodeId::new(226, 0);
+        let ctx = VulkanHostContext::new_for_drm_node(Some(target_node))
+            .expect("init VulkanHostContext for DRM node");
+        assert_eq!(ctx.preferred_drm_node(), Some(target_node));
+
+        let mut host = MemfdPanelHost::new_offscreen(ctx);
+        host.register_panel(PanelId(55), "drm-node-reset-panel", 64, 64)
+            .expect("register panel");
+
+        host.context().mark_lost();
+        assert!(host.gpu_lost());
+
+        host.handle_gpu_reset()
+            .expect("handle_gpu_reset must succeed");
+        assert!(!host.gpu_lost());
+        assert_eq!(
+            host.context().preferred_drm_node(),
+            Some(target_node),
+            "handle_gpu_reset must preserve preferred_drm_node on the recreated context"
         );
     }
 

@@ -23,6 +23,7 @@ use crate::device::VulkanHostContext;
 use crate::dmabuf_bridge::{PanelRenderOutput, PanelRenderTarget};
 use crate::error::GpuError;
 use crate::gradient_ring::{GradientRingDraw, GradientRingPipeline};
+use crate::panel_host::PanelTargetMode;
 
 /// Maximum number of cached 9-slice canonical decoration patches retained in VRAM.
 const MAX_PATCH_CACHE_ENTRIES: usize = 64;
@@ -148,19 +149,114 @@ pub struct DecorationDrawOutput {
     pub target_height: u32,
 }
 
+enum DecorationBackingTarget {
+    Legacy(PanelRenderTarget),
+    InternalTexture {
+        // Keep `view` before `_texture` so views drop before their parent texture.
+        view: wgpu::TextureView,
+        _texture: wgpu::Texture,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl DecorationBackingTarget {
+    fn new(
+        ctx: &VulkanHostContext,
+        width: u32,
+        height: u32,
+        mode: PanelTargetMode,
+    ) -> Result<Self, GpuError> {
+        match mode {
+            PanelTargetMode::DmabufOrPixels => Ok(Self::Legacy(PanelRenderTarget::new(
+                ctx, width, height, true,
+            )?)),
+            PanelTargetMode::OffscreenPixels => Ok(Self::Legacy(PanelRenderTarget::new(
+                ctx, width, height, false,
+            )?)),
+            PanelTargetMode::InternalTexture => {
+                if width == 0 || height == 0 {
+                    return Err(GpuError::InvalidDimensions { width, height });
+                }
+                let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("kylver-decoration-internal-tex"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: OFFSCREEN_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                Ok(Self::InternalTexture {
+                    view,
+                    _texture: texture,
+                    width,
+                    height,
+                })
+            }
+        }
+    }
+
+    const fn width(&self) -> u32 {
+        match self {
+            Self::Legacy(target) => target.width(),
+            Self::InternalTexture { width, .. } => *width,
+        }
+    }
+
+    const fn height(&self) -> u32 {
+        match self {
+            Self::Legacy(target) => target.height(),
+            Self::InternalTexture { height, .. } => *height,
+        }
+    }
+
+    const fn render_view(&self) -> &wgpu::TextureView {
+        match self {
+            Self::Legacy(target) => target.view(),
+            Self::InternalTexture { view, .. } => view,
+        }
+    }
+
+    const fn sampleable_view(&self) -> Option<&wgpu::TextureView> {
+        match self {
+            Self::InternalTexture { view, .. } => Some(view),
+            Self::Legacy(PanelRenderTarget::Dmabuf(target)) => Some(target.view()),
+            Self::Legacy(PanelRenderTarget::Offscreen(_)) => None,
+        }
+    }
+
+    const fn is_dmabuf(&self) -> bool {
+        match self {
+            Self::Legacy(target) => target.is_dmabuf(),
+            Self::InternalTexture { .. } => false,
+        }
+    }
+}
+
 struct CachedPatch {
-    _target: PanelRenderTarget,
+    target: DecorationBackingTarget,
     target_generation: u64,
     output: Option<PanelRenderOutput>,
+    has_rendered: bool,
     width: u32,
     height: u32,
     last_used_tick: u64,
 }
 
 struct BucketedSurface {
-    target: PanelRenderTarget,
+    target: DecorationBackingTarget,
     target_generation: u64,
     output: Option<PanelRenderOutput>,
+    has_rendered: bool,
     last_cache_key: Option<u64>,
     content_width: u32,
     content_height: u32,
@@ -335,7 +431,7 @@ pub struct DecorationRenderHost {
     renderer: Renderer,
     glyph_sync: LocalAtlasSync,
     gradient_pipeline: GradientRingPipeline,
-    prefer_dmabuf: bool,
+    target_mode: PanelTargetMode,
     patches: HashMap<u64, CachedPatch>,
     window_surfaces: HashMap<WindowSurfaceKey, BucketedSurface>,
     next_generation: u64,
@@ -346,7 +442,7 @@ pub struct DecorationRenderHost {
 impl std::fmt::Debug for DecorationRenderHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DecorationRenderHost")
-            .field("prefer_dmabuf", &self.prefer_dmabuf)
+            .field("target_mode", &self.target_mode)
             .field("patch_count", &self.patches.len())
             .field("window_surface_count", &self.window_surfaces.len())
             .field("render_count", &self.render_count)
@@ -362,7 +458,7 @@ impl DecorationRenderHost {
     /// Returns [`GpuError::RendererInit`] if initializing Rune's renderer or the gradient-ring
     /// pipeline fails.
     pub fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
-        Self::with_dmabuf_preference(ctx, true)
+        Self::with_target_mode(ctx, PanelTargetMode::DmabufOrPixels)
     }
 
     /// Creates a decoration host that always uses `Offscreen` RGBA8 pixel readback targets
@@ -371,7 +467,17 @@ impl DecorationRenderHost {
     /// # Errors
     /// Returns [`GpuError::RendererInit`] if renderer initialization fails.
     pub fn new_offscreen(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
-        Self::with_dmabuf_preference(ctx, false)
+        Self::with_target_mode(ctx, PanelTargetMode::OffscreenPixels)
+    }
+
+    /// Creates a decoration host in Stage B [`PanelTargetMode::InternalTexture`] mode, rendering
+    /// decoration passes directly into sampleable `wgpu::Texture` targets on the shared
+    /// [`VulkanHostContext`] with zero DMA-BUF export or CPU readback.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::RendererInit`] if renderer initialization fails.
+    pub fn new_internal_texture(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
+        Self::with_target_mode(ctx, PanelTargetMode::InternalTexture)
     }
 
     /// Creates a decoration host with explicit DMA-BUF vs. `Offscreen` target preference.
@@ -382,6 +488,22 @@ impl DecorationRenderHost {
         ctx: &VulkanHostContext,
         prefer_dmabuf: bool,
     ) -> Result<Self, GpuError> {
+        let mode = if prefer_dmabuf {
+            PanelTargetMode::DmabufOrPixels
+        } else {
+            PanelTargetMode::OffscreenPixels
+        };
+        Self::with_target_mode(ctx, mode)
+    }
+
+    /// Creates a decoration host with the specified [`PanelTargetMode`].
+    ///
+    /// # Errors
+    /// Returns [`GpuError::RendererInit`] if renderer initialization fails.
+    pub fn with_target_mode(
+        ctx: &VulkanHostContext,
+        target_mode: PanelTargetMode,
+    ) -> Result<Self, GpuError> {
         let renderer =
             Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
         let gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
@@ -389,7 +511,7 @@ impl DecorationRenderHost {
             renderer,
             glyph_sync: LocalAtlasSync::new(),
             gradient_pipeline,
-            prefer_dmabuf,
+            target_mode,
             patches: HashMap::new(),
             window_surfaces: HashMap::new(),
             next_generation: 1,
@@ -398,10 +520,16 @@ impl DecorationRenderHost {
         })
     }
 
+    /// Returns the active [`PanelTargetMode`] used for decoration surface allocations.
+    #[must_use]
+    pub const fn target_mode(&self) -> PanelTargetMode {
+        self.target_mode
+    }
+
     /// Returns whether newly allocated decoration targets prefer zero-copy DMA-BUF export.
     #[must_use]
     pub const fn prefers_dmabuf(&self) -> bool {
-        self.prefer_dmabuf
+        matches!(self.target_mode, PanelTargetMode::DmabufOrPixels)
     }
 
     /// Returns the total number of GPU decoration draws executed so far (for diagnostics/tests).
@@ -518,6 +646,55 @@ impl DecorationRenderHost {
         }
     }
 
+    /// Looks up a directly sampleable `wgpu::TextureView` for `id` on the shared
+    /// [`VulkanHostContext`] device (available in [`PanelTargetMode::InternalTexture`] and
+    /// DMA-BUF target modes for zero-copy [`crate::SceneCompositor`] compositing).
+    #[must_use]
+    pub fn sampleable_view(&self, id: DecorationSurfaceId) -> Option<&wgpu::TextureView> {
+        match id {
+            DecorationSurfaceId::NineSlicePatch(key) => self
+                .patches
+                .get(&key)
+                .and_then(|p| p.target.sampleable_view()),
+            DecorationSurfaceId::WindowNineSlice {
+                window_id,
+                pass_tag,
+            } => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::NineSlice {
+                    window_id,
+                    pass_tag,
+                })
+                .and_then(|s| s.target.sampleable_view()),
+            DecorationSurfaceId::WindowFullFrame {
+                window_id,
+                pass_tag,
+            } => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::FullFrame {
+                    window_id,
+                    pass_tag,
+                })
+                .and_then(|s| s.target.sampleable_view()),
+            DecorationSurfaceId::WindowLabel { window_id } => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::Label { window_id })
+                .and_then(|s| s.target.sampleable_view()),
+            DecorationSurfaceId::TabIndicator { window_id } => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::TabIndicator { window_id })
+                .and_then(|s| s.target.sampleable_view()),
+            DecorationSurfaceId::OverviewFilterBar => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewFilterBar)
+                .and_then(|s| s.target.sampleable_view()),
+            DecorationSurfaceId::OverviewEmptyState => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewEmptyState)
+                .and_then(|s| s.target.sampleable_view()),
+        }
+    }
+
     /// Ensures a canonical 9-slice patch for `cache_key` exists on the GPU, rendering it only on
     /// cache miss (performing zero GPU work on cache hit).
     ///
@@ -569,7 +746,7 @@ impl DecorationRenderHost {
         if let Some(cached) = self.patches.get_mut(&cache_key)
             && cached.width == width
             && cached.height == height
-            && cached.output.is_some()
+            && cached.has_rendered
         {
             cached.last_used_tick = self.tick;
             return Ok((
@@ -600,18 +777,18 @@ impl DecorationRenderHost {
             evicted.push(DecorationSurfaceId::NineSlicePatch(oldest_key));
         }
 
-        let target = PanelRenderTarget::new(ctx, width, height, self.prefer_dmabuf)?;
+        let target = DecorationBackingTarget::new(ctx, width, height, self.target_mode)?;
         let generation = self.alloc_generation();
         let output =
             self.draw_into_target(ctx, &target, instances, gradient_effects, glyph_atlas, true)?;
-        let rendered_output = output.expect("initial draw always produces PanelRenderOutput");
 
         self.patches.insert(
             cache_key,
             CachedPatch {
-                _target: target,
+                target,
                 target_generation: generation,
-                output: Some(rendered_output),
+                output,
+                has_rendered: true,
                 width,
                 height,
                 last_used_tick: self.tick,
@@ -909,7 +1086,7 @@ impl DecorationRenderHost {
             && existing.last_cache_key == Some(cache_key)
             && existing.content_width == content_width
             && existing.content_height == content_height
-            && existing.output.is_some()
+            && existing.has_rendered
         {
             return Ok(DecorationDrawOutput {
                 surface_id,
@@ -923,17 +1100,23 @@ impl DecorationRenderHost {
         }
 
         if needs_alloc {
-            let target = PanelRenderTarget::new(ctx, desired_w, desired_h, self.prefer_dmabuf)?;
+            let target = DecorationBackingTarget::new(ctx, desired_w, desired_h, self.target_mode)?;
             let generation = self.alloc_generation();
-            let output = self
-                .draw_into_target(ctx, &target, instances, gradient_effects, glyph_atlas, true)?
-                .expect("fresh bucketed target always produces PanelRenderOutput");
+            let output = self.draw_into_target(
+                ctx,
+                &target,
+                instances,
+                gradient_effects,
+                glyph_atlas,
+                true,
+            )?;
             self.window_surfaces.insert(
                 key,
                 BucketedSurface {
                     target,
                     target_generation: generation,
-                    output: Some(output),
+                    output,
+                    has_rendered: true,
                     last_cache_key: Some(cache_key),
                     content_width,
                     content_height,
@@ -954,7 +1137,7 @@ impl DecorationRenderHost {
         }
 
         // Reuse existing bucketed target in place (zero VkImage allocation / zero FD dup on
-        // DMA-BUF targets!).
+        // DMA-BUF or InternalTexture targets!).
         let Some(mut existing) = self.window_surfaces.remove(&key) else {
             unreachable!("checked existing entry above");
         };
@@ -972,6 +1155,7 @@ impl DecorationRenderHost {
                 if let Some(out) = maybe_out {
                     existing.output = Some(out);
                 }
+                existing.has_rendered = true;
                 existing.last_cache_key = Some(cache_key);
                 existing.content_width = content_width;
                 existing.content_height = content_height;
@@ -998,26 +1182,35 @@ impl DecorationRenderHost {
     /// Rebuilds the internal Rune renderer and gradient-ring pipeline on a freshly recovered
     /// [`VulkanHostContext`] and drops all cached targets cleanly (`GPU_LOST` recovery).
     ///
+    /// If `ctx.gpu_lost()` is `true` or rebuilding either GPU pipeline fails, `self` is left
+    /// untouched so cached targets never mix old and new `wgpu::Device` handles.
+    ///
     /// # Errors
-    /// Returns [`GpuError::RendererInit`] if rebuilding the renderer or pipeline fails.
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`, or
+    /// [`GpuError::RendererInit`] if rebuilding the renderer or pipeline fails.
     pub fn handle_gpu_reset(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
         info!(
             patches = self.patches.len(),
             window_surfaces = self.window_surfaces.len(),
             "rebuilding DecorationRenderHost after GPU_LOST"
         );
-        self.renderer =
+        let next_renderer =
             Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
-        self.gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
-        self.glyph_sync.invalidate();
+        let next_gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
         self.clear();
+        self.renderer = next_renderer;
+        self.gradient_pipeline = next_gradient_pipeline;
+        self.glyph_sync.invalidate();
         Ok(())
     }
 
     /// Switches future allocations to `Offscreen` RGBA8 pixel readback targets and clears cached
-    /// DMA-BUF surfaces (used when `GlesRenderer::import_dmabuf` rejects exported targets).
+    /// surfaces.
     pub fn switch_to_offscreen(&mut self) {
-        self.prefer_dmabuf = false;
+        self.target_mode = PanelTargetMode::OffscreenPixels;
         self.clear();
     }
 
@@ -1030,7 +1223,7 @@ impl DecorationRenderHost {
     fn draw_into_target(
         &mut self,
         ctx: &VulkanHostContext,
-        target: &PanelRenderTarget,
+        target: &DecorationBackingTarget,
         instances: &[Instance],
         gradient_effects: &[GradientRingDraw],
         glyph_atlas: Option<&Atlas>,
@@ -1063,7 +1256,8 @@ impl DecorationRenderHost {
 
         let clear = [0.0_f32, 0.0, 0.0, 0.0];
         if gradient_effects.is_empty() {
-            self.renderer.draw(&mut encoder, target.view(), clear);
+            self.renderer
+                .draw(&mut encoder, target.render_view(), clear);
         } else {
             let pipeline = &self.gradient_pipeline;
             let mut hook = |pass: &mut wgpu::RenderPass<'_>,
@@ -1071,18 +1265,26 @@ impl DecorationRenderHost {
                 pipeline.draw_slot(pass, site.mark as usize);
             };
             self.renderer
-                .draw_with(&mut encoder, target.view(), clear, &mut hook);
+                .draw_with(&mut encoder, target.render_view(), clear, &mut hook);
         }
 
-        target.encode_post_draw(&mut encoder);
-        let submission = self.renderer.submit(queue, encoder);
+        match target {
+            DecorationBackingTarget::Legacy(legacy) => {
+                legacy.encode_post_draw(&mut encoder);
+                let submission = self.renderer.submit(queue, encoder);
 
-        if !export_output && target.is_dmabuf() {
-            target.wait_for_submission(ctx, submission)?;
-            Ok(None)
-        } else {
-            let output = target.finish_output(ctx, submission)?;
-            Ok(Some(output))
+                if !export_output && legacy.is_dmabuf() {
+                    legacy.wait_for_submission(ctx, submission)?;
+                    Ok(None)
+                } else {
+                    let output = legacy.finish_output(ctx, submission)?;
+                    Ok(Some(output))
+                }
+            }
+            DecorationBackingTarget::InternalTexture { .. } => {
+                let _submission = self.renderer.submit(queue, encoder);
+                Ok(None)
+            }
         }
     }
 }
@@ -2046,5 +2248,84 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn decoration_host_internal_texture_mode_renders_caches_and_exposes_sampleable_view() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host =
+            DecorationRenderHost::new_internal_texture(&ctx).expect("internal texture deco host");
+        assert_eq!(host.target_mode(), crate::PanelTargetMode::InternalTexture);
+        assert!(!host.prefers_dmabuf());
+        host.begin_frame();
+
+        let instances = vec![Instance {
+            rect: [8.0, 8.0, 64.0, 64.0],
+            radii: [8.0; 4],
+            fill: [0.0; 4],
+            border: [0.3, 0.7, 1.0, 1.0],
+            params: [2.0, KIND_RECT, 0.5, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }];
+
+        let (meta1, evicted) = host
+            .ensure_nine_slice_patch(&ctx, 0xCAFE, 80, 80, &instances, &[])
+            .expect("render internal texture patch");
+        assert!(meta1.rendered);
+        assert!(evicted.is_empty());
+        assert_eq!(host.render_count(), 1);
+        assert!(
+            host.output(meta1.surface_id).is_none(),
+            "InternalTexture mode must not perform CPU readback or DMA-BUF export"
+        );
+        assert!(
+            host.sampleable_view(meta1.surface_id).is_some(),
+            "InternalTexture mode must expose a directly sampleable wgpu::TextureView"
+        );
+
+        // Cache hit must skip GPU rendering completely.
+        let (meta2, _) = host
+            .ensure_nine_slice_patch(&ctx, 0xCAFE, 80, 80, &instances, &[])
+            .expect("cache hit");
+        assert!(!meta2.rendered);
+        assert_eq!(host.render_count(), 1);
+
+        // Bucketed per-window transient 9-slice also renders, exposes sampleable_view, and caches.
+        let win = WindowId(77);
+        let wmeta1 = host
+            .render_window_nine_slice(&ctx, win, 1, 0xBEEF, 80, 80, &instances, &[])
+            .expect("render window 9-slice");
+        assert!(wmeta1.rendered);
+        assert!(host.sampleable_view(wmeta1.surface_id).is_some());
+        let wmeta2 = host
+            .render_window_nine_slice(&ctx, win, 1, 0xBEEF, 80, 80, &instances, &[])
+            .expect("window 9-slice cache hit");
+        assert!(!wmeta2.rendered);
+
+        // GPU_LOST recovery must reject a still-lost context without disturbing cached state,
+        // then atomically rebuild and render cleanly on a fresh VulkanHostContext.
+        ctx.mark_lost();
+        assert!(matches!(
+            host.handle_gpu_reset(&ctx),
+            Err(crate::GpuError::DeviceLost)
+        ));
+        assert_eq!(host.patch_cache_len(), 1);
+        assert_eq!(host.window_surface_count(), 1);
+
+        let fresh_ctx = VulkanHostContext::new().expect("init fresh VulkanHostContext");
+        host.clear();
+        host.handle_gpu_reset(&fresh_ctx)
+            .expect("rebuild InternalTexture DecorationRenderHost on fresh context");
+        assert_eq!(host.patch_cache_len(), 0);
+        assert_eq!(host.window_surface_count(), 0);
+        assert!(host.sampleable_view(meta1.surface_id).is_none());
+
+        let (rebuilt_meta, _) = host
+            .ensure_nine_slice_patch(&fresh_ctx, 0xCAFE, 80, 80, &instances, &[])
+            .expect("re-render patch after GPU reset");
+        assert!(rebuilt_meta.rendered);
+        assert!(host.sampleable_view(rebuilt_meta.surface_id).is_some());
     }
 }

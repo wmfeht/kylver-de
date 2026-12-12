@@ -21,6 +21,7 @@ kylver-protocol = { workspace = true, features = ["server"] }
 kylver-ssd.workspace = true
 kylver-tokens.workspace = true
 notify.workspace = true
+rune.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,9 +29,12 @@ smithay.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
+wgpu = { workspace = true, features = ["std", "vulkan"] }
+winit.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
+bytemuck.workspace = true
 kylver-protocol = { workspace = true, features = ["client", "server"] }
 rustix.workspace = true
 tempfile.workspace = true

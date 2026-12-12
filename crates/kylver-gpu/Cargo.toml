@@ -20,5 +20,5 @@ rune.workspace = true
 rustix.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-wgpu = { workspace = true, features = ["std", "vulkan"] }
+wgpu = { workspace = true, features = ["std", "vulkan", "wgsl"] }
 wgpu-hal = { workspace = true, features = ["vulkan"] }

@@ -11,9 +11,9 @@ use tracing_subscriber::EnvFilter;
 enum CliBackend {
     /// Auto-detect: `nested` if `WAYLAND_DISPLAY`/`DISPLAY` is set, otherwise bare-metal `drm`.
     Auto,
-    /// Bare-metal Linux TTY backend (DRM/KMS + GBM + EGL/GLES + libseat + libinput).
+    /// Bare-metal Linux TTY backend (DRM/KMS + GBM + Vulkan/wgpu + Direct Scanout + libseat + libinput).
     Drm,
-    /// Windowed nested development backend (winit + GLES).
+    /// Windowed nested development backend (winit + wgpu::Surface Stage B Vulkan pipeline).
     Nested,
     /// Headless Wayland server backend (no GPU or host display required).
     Headless,

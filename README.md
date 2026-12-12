@@ -2,7 +2,7 @@
 
 An opinionated, unified Wayland desktop environment built in Rust on [Smithay](https://github.com/Smithay/smithay), Vulkan (`ash`), `wgpu`, and Rune UI.
 
-> **Status:** Early repository initialization. Core architecture and workspace scaffolding are being established.
+> **Status:** Stage B single-pass Vulkan/`wgpu` desktop environment implemented — bare-metal DRM/KMS + zero-copy Direct Scanout, nested `winit` + `wgpu::Surface`, and headless backends (zero GLES/EGL), in-compositor Rune SSD (`kylver-ssd`), out-of-process GPU-free Rune shell (`kylver-shell`) with sandboxed Luau extensions and frosted-glass backdrop blur, native `wgpu` screenshots/recordings/`zwlr_screencopy_v1`, and `kylverctl` D-Bus/IPC control.
 
 ## Guiding Principles
 
