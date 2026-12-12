@@ -969,23 +969,28 @@ accent = "#bf616a"
         let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
 
         let cases = [
-            (0.0_f32, 0.0_f32),
-            (-0.0_f32, 0.0_f32),
-            (0.01_f32, 0.01_f32),
-            (0.02_f32, 0.02_f32),
-            (0.5_f32, 0.5_f32),
-            (1.0_f32, 1.0_f32),
-            (1.5_f32, 1.5_f32),
-            (2.0_f32, 2.0_f32),
-            (-0.5_f32, 0.0_f32),
-            (3.5_f32, 2.0_f32),
+            (0.0_f32, 0.0_f32, "roundness = 0.0"),
+            (-0.0_f32, 0.0_f32, "roundness = 0.0"),
+            (0.01_f32, 0.01_f32, "roundness = 0.01"),
+            (0.02_f32, 0.02_f32, "roundness = 0.02"),
+            (0.5_f32, 0.5_f32, "roundness = 0.5"),
+            (1.0_f32, 1.0_f32, "roundness = 1.0"),
+            (1.5_f32, 1.5_f32, "roundness = 1.5"),
+            (1.6_f32, 1.6_f32, "roundness = 1.6"),
+            (2.0_f32, 2.0_f32, "roundness = 2.0"),
+            (-0.5_f32, 0.0_f32, "roundness = 0.0"),
+            (3.5_f32, 2.0_f32, "roundness = 2.0"),
         ];
 
-        for (input, expected) in cases {
+        for (input, expected, expected_toml_line) in cases {
             store
                 .persist_user_roundness(input)
                 .expect("finite roundness must persist");
             let raw = fs::read_to_string(&user_path).expect("read theme.toml");
+            assert!(
+                raw.lines().any(|line| line == expected_toml_line),
+                "expected line {expected_toml_line:?} for input={input}, got {raw:?}"
+            );
             let table: toml::Table = toml::from_str(&raw).expect("parse theme.toml");
             assert!(
                 matches!(table.get("roundness"), Some(toml::Value::Float(_))),
