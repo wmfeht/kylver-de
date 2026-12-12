@@ -77,6 +77,17 @@ pub struct HeadlessRuneSurfaceInfo {
     pub wants_next_frame: bool,
 }
 
+/// Logical pointer position and `zwp_locked_pointer_v1` state inside the headless compositor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadlessPointerState {
+    /// Logical pointer X in output coordinates.
+    pub x: f64,
+    /// Logical pointer Y in output coordinates.
+    pub y: f64,
+    /// Whether [`crate::state::KylverState::is_pointer_locked`] is currently true.
+    pub locked: bool,
+}
+
 /// Diagnostic pose snapshot of a managed window inside the headless compositor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadlessWindowPose {
@@ -101,6 +112,9 @@ enum HeadlessControl {
     },
     QueryPointerTargetWindow {
         reply: mpsc::Sender<Option<WindowId>>,
+    },
+    QueryPointerState {
+        reply: mpsc::Sender<HeadlessPointerState>,
     },
     InsertTrustedShell {
         stream: UnixStream,
@@ -319,6 +333,20 @@ impl HeadlessHandle {
         reply_rx
             .recv()
             .context("headless compositor exited before replying with pointer target")
+    }
+
+    /// Returns the compositor's logical pointer position and whether a pointer lock is active.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn pointer_state(&self) -> anyhow::Result<HeadlessPointerState> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::QueryPointerState { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before replying with pointer state")
     }
 
     /// Moves the headless compositor pointer to logical `(x, y)` coordinates.
@@ -608,6 +636,14 @@ fn run_loop(
                                 })
                                 .and_then(|wl| data.state.surface_to_window.get(&wl.id()).copied());
                             let _ = reply.send(target);
+                        }
+                        channel::Event::Msg(HeadlessControl::QueryPointerState { reply }) => {
+                            let loc = data.state.pointer_location;
+                            let _ = reply.send(HeadlessPointerState {
+                                x: loc.x,
+                                y: loc.y,
+                                locked: data.state.is_pointer_locked(),
+                            });
                         }
                         channel::Event::Msg(HeadlessControl::PointerMotion(x, y)) => {
                             let time_ms =

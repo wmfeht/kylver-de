@@ -19,16 +19,19 @@ use kylver_tokens::SemanticTokens;
 use rustix::fs::MemfdFlags;
 use tempfile::TempDir;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     protocol::{
         wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-        wl_data_source, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_surface,
+        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
     },
 };
-use wayland_protocols::xdg::{
-    decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
-    shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
+use wayland_protocols::{
+    wp::pointer_constraints::zv1::client::{zwp_locked_pointer_v1, zwp_pointer_constraints_v1},
+    xdg::{
+        decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
+        shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
+    },
 };
 
 struct TestHarness {
@@ -95,6 +98,13 @@ struct PopupEvents {
     dismissed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedKey {
+    key: u32,
+    pressed: bool,
+    focus_surface: Option<u32>,
+}
+
 #[derive(Default)]
 struct TestClient {
     globals: HashSet<String>,
@@ -119,6 +129,12 @@ struct TestClient {
     windows: HashMap<u32, WindowEvents>,
     popups: HashMap<u32, PopupEvents>,
     pending_serials: HashMap<u32, u32>,
+    key_events: Vec<RecordedKey>,
+    keyboard_focus: Option<u32>,
+    keyboard_entered_keys: Vec<Vec<u32>>,
+    pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    pointer_lock_active: bool,
+    pointer_lock_unlocks: u32,
 }
 
 struct ManagedTestWindow {
@@ -273,6 +289,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                     let _ =
                         registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
                 }
+                "zwp_pointer_constraints_v1" => {
+                    state.pointer_constraints = Some(
+                        registry.bind::<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1, _, _>(
+                            name,
+                            1,
+                            qh,
+                            (),
+                        ),
+                    );
+                }
                 _ => {}
             }
         }
@@ -377,6 +403,7 @@ wayland_client::delegate_noop!(TestClient: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(TestClient: ignore wl_output::WlOutput);
 wayland_client::delegate_noop!(TestClient: ignore wl_data_device_manager::WlDataDeviceManager);
 wayland_client::delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+wayland_client::delegate_noop!(TestClient: zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 
 impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
     fn event(
@@ -396,6 +423,86 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
             state.last_button_press_serial = Some(serial);
         }
     }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                state.keyboard_focus = Some(surface.id().protocol_id());
+                state.keyboard_entered_keys.push(decode_wl_key_array(&keys));
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.keyboard_focus = None;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: key_state,
+                ..
+            } => {
+                let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                state.key_events.push(RecordedKey {
+                    key,
+                    pressed,
+                    focus_surface: state.keyboard_focus,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => {
+                state.pointer_lock_active = true;
+            }
+            zwp_locked_pointer_v1::Event::Unlocked => {
+                state.pointer_lock_active = false;
+                state.pointer_lock_unlocks = state.pointer_lock_unlocks.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn decode_wl_key_array(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| {
+            let raw: [u8; 4] = chunk
+                .try_into()
+                .expect("chunks_exact(4) yields 4-byte keycodes");
+            u32::from_ne_bytes(raw)
+        })
+        .collect()
+}
+
+fn key_press_release_counts(events: &[RecordedKey], key: u32) -> (usize, usize) {
+    let presses = events
+        .iter()
+        .filter(|ev| ev.key == key && ev.pressed)
+        .count();
+    let releases = events
+        .iter()
+        .filter(|ev| ev.key == key && !ev.pressed)
+        .count();
+    (presses, releases)
 }
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for TestClient {
@@ -1792,6 +1899,518 @@ impl Dispatch<xdg_popup::XdgPopup, u32> for TestClient {
             _ => {}
         }
     }
+}
+
+const KEY_TAB: u32 = 15;
+const KEY_RIGHT: u32 = 106;
+const KEY_LEFTMETA: u32 = 125;
+const BTN_LEFT: u32 = 0x110;
+
+fn point_in_rect(x: f64, y: f64, rect: (f64, f64, f64, f64)) -> bool {
+    let (rx, ry, rw, rh) = rect;
+    x >= rx && y >= ry && x < rx + rw && y < ry + rh
+}
+
+fn rects_overlap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+}
+
+fn pose_rect(pose: &HeadlessWindowPose) -> (f64, f64, f64, f64) {
+    visual_rect_of(&pose.visual)
+}
+
+fn pose_settled(pose: &HeadlessWindowPose) -> bool {
+    let desired = &pose.desired.rect;
+    let visual = &pose.visual.rect;
+    (f64::from(desired.x) - f64::from(visual.x)).abs() < 1.5
+        && (f64::from(desired.y) - f64::from(visual.y)).abs() < 1.5
+        && (f64::from(desired.width) - f64::from(visual.width)).abs() < 1.5
+        && (f64::from(desired.height) - f64::from(visual.height)).abs() < 1.5
+        && (f64::from(pose.visual.scale) - 1.0).abs() < 0.05
+        && !pose.visual.hidden
+}
+
+fn exposed_point_on_a(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> (f64, f64) {
+    let (ax, ay, aw, ah) = a;
+    let candidates = [
+        (ax + 24.0, ay + ah * 0.55),
+        (ax + aw * 0.12, ay + ah * 0.72),
+        (ax + 36.0, ay + ah * 0.35),
+        (ax + aw * 0.08, ay + 64.0),
+    ];
+    for (x, y) in candidates {
+        if point_in_rect(x, y, a) && !point_in_rect(x, y, b) {
+            return (x, y);
+        }
+    }
+    panic!("tiled window A has no point outside floating window B; A={a:?} B={b:?}");
+}
+
+/// niri-wm/niri#28 (fixed upstream in niri-wm/niri#58).
+///
+/// A bound chord's press is intercepted, but Smithay 0.7 still forwards a
+/// `FilterResult::Forward` release. The focused client must not observe a
+/// `wl_keyboard.key` RELEASED for a key it never saw pressed.
+#[test]
+fn repro_niri_28_bound_key_release_without_press() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    let window = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size.is_some() && w.activated)
+    });
+    window.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("roundtrip after map");
+
+    let _keyboard = state.seat.as_ref().expect("wl_seat").get_keyboard(&qh, ());
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.keyboard_focus.is_some()
+    });
+    state.key_events.clear();
+
+    // Mod+Right is bound to ResizeFocused and does not move keyboard focus.
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, true)
+        .expect("press Super");
+    harness
+        .handle
+        .send_key(KEY_RIGHT, true)
+        .expect("press Right");
+    harness
+        .handle
+        .send_key(KEY_RIGHT, false)
+        .expect("release Right");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, false)
+        .expect("release Super");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        queue.roundtrip(&mut state).expect("roundtrip keys");
+        let (_meta_presses, meta_releases) =
+            key_press_release_counts(&state.key_events, KEY_LEFTMETA);
+        let (_right_presses, right_releases) =
+            key_press_release_counts(&state.key_events, KEY_RIGHT);
+        if meta_releases > 0 || right_releases > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let (meta_presses, _meta_releases) = key_press_release_counts(&state.key_events, KEY_LEFTMETA);
+    let (right_presses, right_releases) = key_press_release_counts(&state.key_events, KEY_RIGHT);
+    assert!(
+        meta_presses >= 1,
+        "precondition: focused client must receive unbound Super press so key delivery is live; events={:?}",
+        state.key_events
+    );
+    assert_eq!(
+        right_presses, 0,
+        "precondition: Mod+Right press must be intercepted by the keybind filter; events={:?}",
+        state.key_events
+    );
+    assert_eq!(
+        right_releases, 0,
+        "niri#28: client received wl_keyboard.key RELEASED for KEY_RIGHT ({KEY_RIGHT}) which it never saw pressed. events={:?}",
+        state.key_events
+    );
+    assert!(
+        state.windows.get(&1).is_some_and(|w| w.activated),
+        "Mod+Right must not move keyboard focus"
+    );
+
+    window.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+/// niri-wm/niri#28, focus-changing bind: the release must not be delivered to the
+/// client that gains focus and never saw the press.
+#[test]
+fn repro_niri_28_bound_key_release_after_focus_change() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    queue_a.roundtrip(&mut state_a).expect("roundtrip window A");
+
+    let win_b = ManagedTestWindow::create(1, &mut state_b, &qh_b);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        queue_a
+            .roundtrip(&mut state_a)
+            .expect("roundtrip A while mapping B");
+        queue_b
+            .roundtrip(&mut state_b)
+            .expect("roundtrip B while mapping B");
+        let a_ready = state_a
+            .windows
+            .get(&1)
+            .is_some_and(|w| w.last_size.is_some());
+        let b_ready = state_b
+            .windows
+            .get(&1)
+            .is_some_and(|w| w.last_size.is_some() && w.activated);
+        if a_ready && b_ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    win_a.ack_and_attach(&mut state_a);
+    win_b.ack_and_attach(&mut state_b);
+    queue_a.roundtrip(&mut state_a).expect("ack A");
+    queue_b.roundtrip(&mut state_b).expect("ack B");
+    assert!(
+        state_b.windows.get(&1).is_some_and(|w| w.activated),
+        "precondition: client B's window must start keyboard-focused"
+    );
+    assert!(
+        !state_a.windows.get(&1).is_some_and(|w| w.activated),
+        "precondition: client A must not start keyboard-focused"
+    );
+
+    let _keyboard_a = state_a
+        .seat
+        .as_ref()
+        .expect("seat A")
+        .get_keyboard(&qh_a, ());
+    let _keyboard_b = state_b
+        .seat
+        .as_ref()
+        .expect("seat B")
+        .get_keyboard(&qh_b, ());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        queue_a.roundtrip(&mut state_a).expect("keyboard A");
+        queue_b.roundtrip(&mut state_b).expect("keyboard B");
+        if state_b.keyboard_focus.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        state_b.keyboard_focus.is_some(),
+        "precondition: client B must receive wl_keyboard.enter before the chord. enters={:?}",
+        state_b.keyboard_entered_keys
+    );
+    state_a.key_events.clear();
+    state_b.key_events.clear();
+
+    // Mod+Tab is bound to FocusNext and moves keyboard focus from B to A.
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, true)
+        .expect("press Super");
+    harness.handle.send_key(KEY_TAB, true).expect("press Tab");
+    harness
+        .handle
+        .send_key(KEY_TAB, false)
+        .expect("release Tab");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, false)
+        .expect("release Super");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        queue_a.roundtrip(&mut state_a).expect("roundtrip A keys");
+        queue_b.roundtrip(&mut state_b).expect("roundtrip B keys");
+        let focused = harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot")
+            .focused_window_id;
+        let chord_finished = state_a
+            .key_events
+            .iter()
+            .chain(state_b.key_events.iter())
+            .any(|ev| ev.key == KEY_LEFTMETA && !ev.pressed)
+            || state_a
+                .key_events
+                .iter()
+                .chain(state_b.key_events.iter())
+                .any(|ev| ev.key == KEY_TAB && !ev.pressed);
+        if focused == Some(1) && chord_finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let focused = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after Mod+Tab")
+        .focused_window_id;
+    assert_eq!(
+        focused,
+        Some(1),
+        "precondition: Mod+Tab must move keyboard focus onto client A's window. A activated={:?} B activated={:?}",
+        state_a.windows.get(&1).map(|w| w.activated),
+        state_b.windows.get(&1).map(|w| w.activated)
+    );
+
+    let (tab_press_a, tab_release_a) = key_press_release_counts(&state_a.key_events, KEY_TAB);
+    let (tab_press_b, tab_release_b) = key_press_release_counts(&state_b.key_events, KEY_TAB);
+    let (meta_press_b, _) = key_press_release_counts(&state_b.key_events, KEY_LEFTMETA);
+    assert!(
+        meta_press_b >= 1
+            || state_a
+                .keyboard_entered_keys
+                .iter()
+                .flatten()
+                .any(|k| *k == KEY_LEFTMETA),
+        "precondition: Super must be forwarded before the bind consumes Tab. A events={:?} B events={:?} A enters={:?}",
+        state_a.key_events,
+        state_b.key_events,
+        state_a.keyboard_entered_keys
+    );
+    assert_eq!(
+        tab_press_a + tab_press_b,
+        0,
+        "precondition: Tab press must be intercepted. A events={:?} B events={:?}",
+        state_a.key_events,
+        state_b.key_events
+    );
+    assert_eq!(
+        (tab_release_a, tab_release_b),
+        (0, 0),
+        "niri#28: a client received wl_keyboard.key RELEASED for KEY_TAB ({KEY_TAB}) which it never saw pressed after Mod+Tab moved focus. A events={:?} A enters={:?} B events={:?} B enters={:?}",
+        state_a.key_events,
+        state_a.keyboard_entered_keys,
+        state_b.key_events,
+        state_b.keyboard_entered_keys
+    );
+
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_a, &mut state_a);
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+/// niri-wm/niri#3729: `cursor_position_hint` moves `pointer_location` without pointer
+/// motion, and the next click runs click-to-focus via `window_at_visual` without
+/// checking `is_pointer_locked`. Keyboard focus must stay on the locked tiled window
+/// and the lock must stay active.
+#[test]
+fn repro_niri_3729_cursor_position_hint_breaks_pointer_lock_on_click() {
+    let harness = TestHarness::start_with_layout(Size::new(1000, 600), Some("kylver.master"));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    let win_a = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("roundtrip window A");
+
+    let win_b = ManagedTestWindow::create(2, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+            && s.windows
+                .get(&2)
+                .is_some_and(|w| w.last_size.is_some() && w.activated)
+    });
+    win_a.ack_and_attach(&mut state);
+    win_b.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("roundtrip both windows");
+
+    let _ = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |poses| poses.len() == 2 && poses.iter().all(pose_settled),
+    );
+
+    // Float the focused window (B) so it overlaps the remaining tiled window (A).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .expect("toggle floating");
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        let a = s.windows.get(&1).and_then(|w| w.last_size);
+        let b = s.windows.get(&2).and_then(|w| w.last_size);
+        matches!((a, b), (Some((aw, _)), Some((bw, _))) if aw > bw)
+    });
+    win_a.ack_and_attach(&mut state);
+    win_b.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("ack floating configure");
+
+    let poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |poses| {
+            poses.len() == 2
+                && poses.iter().all(pose_settled)
+                && poses.iter().any(|p| p.id == WindowId(1))
+                && poses.iter().any(|p| p.id == WindowId(2))
+        },
+    );
+    let pose_a = poses
+        .iter()
+        .find(|p| p.id == WindowId(1))
+        .expect("tiled window A")
+        .clone();
+    let pose_b = poses
+        .iter()
+        .find(|p| p.id == WindowId(2))
+        .expect("floating window B")
+        .clone();
+    let rect_a = pose_rect(&pose_a);
+    let rect_b = pose_rect(&pose_b);
+    assert!(
+        rects_overlap(rect_a, rect_b),
+        "precondition: floating B must overlap tiled A. A={rect_a:?} B={rect_b:?}"
+    );
+    assert!(
+        pose_b.desired.z_index > pose_a.desired.z_index,
+        "precondition: floating B must stack above tiled A (z {} vs {})",
+        pose_b.desired.z_index,
+        pose_a.desired.z_index
+    );
+
+    let (px, py) = exposed_point_on_a(rect_a, rect_b);
+    harness
+        .handle
+        .send_pointer_motion(px, py)
+        .expect("move pointer onto tiled A");
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.activated)
+            && s.windows.get(&2).is_some_and(|w| !w.activated)
+    });
+    let pointer_window = harness
+        .handle
+        .pointer_target_window()
+        .expect("pointer target");
+    assert_eq!(
+        pointer_window,
+        Some(WindowId(1)),
+        "precondition: pointer focus must be on tiled window A before lock_pointer. target={pointer_window:?} at ({px}, {py})"
+    );
+
+    let pointer = state.seat.as_ref().expect("wl_seat").get_pointer(&qh, ());
+    let constraints = state
+        .pointer_constraints
+        .as_ref()
+        .expect("zwp_pointer_constraints_v1")
+        .clone();
+    let locked = constraints.lock_pointer(
+        &win_a.surface,
+        &pointer,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.pointer_lock_active
+    });
+    assert!(
+        harness
+            .handle
+            .pointer_state()
+            .expect("pointer state")
+            .locked,
+        "precondition: compositor lock must be active before the hint"
+    );
+
+    // Probe the compositor's surface origin, then aim the hint at the center of B.
+    locked.set_cursor_position_hint(0.0, 0.0);
+    win_a.surface.commit();
+    queue
+        .roundtrip(&mut state)
+        .expect("commit cursor position hint origin");
+    let origin = harness.handle.pointer_state().expect("hint origin");
+    assert!(
+        origin.locked,
+        "cursor_position_hint must not drop the pointer lock"
+    );
+    let (bx, by, bw, bh) = rect_b;
+    let target_x = bx + bw * 0.5;
+    let target_y = by + bh * 0.5;
+    locked.set_cursor_position_hint(target_x - origin.x, target_y - origin.y);
+    win_a.surface.commit();
+    queue
+        .roundtrip(&mut state)
+        .expect("commit cursor position hint over B");
+    let hinted = harness.handle.pointer_state().expect("hinted pointer");
+    assert!(
+        point_in_rect(hinted.x, hinted.y, rect_b),
+        "precondition: cursor_position_hint must move pointer_location inside floating B without a motion event. pointer=({}, {}), origin=({}, {}), B={rect_b:?}",
+        hinted.x,
+        hinted.y,
+        origin.x,
+        origin.y
+    );
+    assert!(
+        hinted.locked && state.pointer_lock_active && state.pointer_lock_unlocks == 0,
+        "precondition: lock must still be active after the hint. state={hinted:?} unlocks={}",
+        state.pointer_lock_unlocks
+    );
+
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("click at hinted position");
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        queue.roundtrip(&mut state).expect("roundtrip after click");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let after = harness.handle.pointer_state().expect("pointer after click");
+    let focused = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after click")
+        .focused_window_id;
+    assert_eq!(
+        focused,
+        Some(1),
+        "niri#3729: BTN_LEFT press after cursor_position_hint over floating B moved keyboard focus to {focused:?}; A activated={:?} B activated={:?} pointer=({}, {}) locked={}",
+        state.windows.get(&1).map(|w| w.activated),
+        state.windows.get(&2).map(|w| w.activated),
+        after.x,
+        after.y,
+        after.locked
+    );
+    assert!(
+        state.windows.get(&1).is_some_and(|w| w.activated)
+            && state.windows.get(&2).is_some_and(|w| !w.activated),
+        "niri#3729: xdg_toplevel activation followed the click onto floating B"
+    );
+    assert!(
+        after.locked && state.pointer_lock_active && state.pointer_lock_unlocks == 0,
+        "niri#3729: pointer lock dropped on click (unlocks={}, client_active={}, compositor_locked={})",
+        state.pointer_lock_unlocks,
+        state.pointer_lock_active,
+        after.locked
+    );
+
+    locked.destroy();
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
 }
 
 fn w1_cleanup_noop(

@@ -30,7 +30,8 @@ use kylver_core::Size;
 use tracing::{info, warn};
 
 pub use backend::headless::{
-    HeadlessHandle, HeadlessPanelInfo, HeadlessRuneSurfaceInfo, HeadlessWindowPose, spawn_headless,
+    HeadlessHandle, HeadlessPanelInfo, HeadlessPointerState, HeadlessRuneSurfaceInfo,
+    HeadlessWindowPose, spawn_headless,
 };
 
 /// Compositor execution backend.
