@@ -601,9 +601,10 @@ impl XWaylandShellHandler for KylverState {
     }
 
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
-        self.output.enter(&wl_surface);
+        self.enter_surface_on_focused_output(&wl_surface);
         if let Some(&win_id) = self.x11_to_window.get(&surface.window_id()) {
             self.surface_to_window.insert(wl_surface.id(), win_id);
+            self.sync_window_output_membership(win_id);
             if self.core.focused_window() == Some(win_id) {
                 if let Some(xwm) = self.xwm.as_mut() {
                     let _ = xwm.raise_window(&surface);
@@ -678,7 +679,7 @@ impl XwmHandler for KylverState {
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let x11_id = window.window_id();
         if let Some(wl) = window.wl_surface() {
-            self.output.enter(&wl);
+            self.enter_surface_on_focused_output(&wl);
         }
         if !self
             .override_redirect_windows
@@ -981,7 +982,7 @@ impl KylverState {
         let class = window.class();
 
         if let Some(wl) = window.wl_surface() {
-            self.output.enter(&wl);
+            self.enter_surface_on_focused_output(&wl);
             self.surface_to_window.insert(wl.id(), id);
         }
 
@@ -996,6 +997,7 @@ impl KylverState {
             "mapped X11 window"
         );
         self.dispatch(Action::WindowAdded { id });
+        self.sync_window_output_membership(id);
         let _ = self.sync_window_metadata(id);
 
         let honor_floating_size = auto_float

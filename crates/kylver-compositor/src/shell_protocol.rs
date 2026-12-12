@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, WindowId};
+use kylver_core::{Action, OutputId, OutputInsets, WindowId};
 use kylver_gpu::PanelId;
 use kylver_protocol::{
     ipc::{CaptureEventPayload, PanelSummary},
@@ -185,6 +185,9 @@ pub struct ShellPanelRecord {
     pub role: PanelRole,
     /// Compositor Z-order layer (`Background`..`Overlay`).
     pub layer: PanelLayer,
+    /// Pinned compositor output identifier (`None` for unpinned panels such as launchers/modals
+    /// that track the focused output).
+    pub output_id: Option<OutputId>,
     /// Target output connector name, if known.
     pub output_name: Option<String>,
     /// Logical output-local geometry set via `set_geometry`.
@@ -405,6 +408,40 @@ impl ShellProtocolState {
             .unwrap_or(0)
     }
 
+    /// Computes the per-edge exclusive zone [`OutputInsets`] contributed by visible panels bound
+    /// to `output_id` (plus unpinned `output_id == None` panels when `output_id == focused_output`).
+    #[must_use]
+    pub fn exclusive_insets_for_output(
+        &self,
+        output_id: OutputId,
+        focused_output: OutputId,
+    ) -> OutputInsets {
+        let mut top = 0_i32;
+        let mut bottom = 0_i32;
+        let mut left = 0_i32;
+        let mut right = 0_i32;
+
+        for panel in self.panels.values() {
+            if !panel.visible {
+                continue;
+            }
+            let effective_output = panel.output_id.unwrap_or(focused_output);
+            if effective_output != output_id {
+                continue;
+            }
+            let size = panel.exclusive_size.max(0);
+            match panel.exclusive_edge {
+                Edge::Top => top = top.max(size),
+                Edge::Bottom => bottom = bottom.max(size),
+                Edge::Left => left = left.max(size),
+                Edge::Right => right = right.max(size),
+                _ => {}
+            }
+        }
+
+        OutputInsets::new(top, bottom, left, right)
+    }
+
     /// Returns the topmost visible panel requesting [`KeyboardInteractivity::Exclusive`], if any.
     #[must_use]
     pub fn exclusive_keyboard_surface(&self) -> Option<WlSurface> {
@@ -518,17 +555,83 @@ impl ShellProtocolState {
         }
     }
 
-    /// Sends updated `configure(width, height, scale_120, output_name)` events to all registered
-    /// panels (e.g. after output resize).
-    pub fn configure_all_panels(&self, width: u32, height: u32, scale_120: u32, output_name: &str) {
-        for panel in self.panels.values() {
+    /// Sends updated `configure(width, height, scale_120, output_name)` events to all panels
+    /// pinned to `output_id` (and optionally to unpinned `output_id == None` panels when
+    /// `include_unpinned` is `true`, e.g. when the focused output is resized or re-scaled).
+    pub fn configure_panels_for_output(
+        &mut self,
+        output_id: OutputId,
+        width: u32,
+        height: u32,
+        scale_120: u32,
+        output_name: &str,
+        include_unpinned: bool,
+    ) {
+        let clamped_scale = scale_120.max(60);
+        for panel in self.panels.values_mut() {
+            let matches = panel.output_id == Some(output_id)
+                || (include_unpinned && panel.output_id.is_none());
+            if !matches {
+                continue;
+            }
+            panel.output_name = Some(output_name.to_owned());
             if panel.resource.is_alive() {
-                let name = panel
-                    .output_name
-                    .as_deref()
-                    .unwrap_or(output_name)
-                    .to_owned();
-                panel.resource.configure(width, height, scale_120, name);
+                panel
+                    .resource
+                    .configure(width, height, clamped_scale, output_name.to_owned());
+            }
+        }
+    }
+
+    /// Closes and removes all panels explicitly pinned to `output_id` (emitting
+    /// `kylver_shell_panel_v1.closed` for every live panel resource), returning the removed
+    /// [`PanelId`]s. Unpinned panels (`output_id == None`) are left untouched so they can be
+    /// re-anchored to the newly focused output via [`Self::reanchor_unpinned_panels`].
+    pub fn close_panels_for_output(&mut self, output_id: OutputId) -> Vec<PanelId> {
+        let doomed: Vec<PanelId> = self
+            .panels
+            .iter()
+            .filter_map(|(&id, panel)| (panel.output_id == Some(output_id)).then_some(id))
+            .collect();
+        for &id in &doomed {
+            if let Some(panel) = self.panels.remove(&id) {
+                if panel.resource.is_alive() {
+                    panel.resource.closed();
+                }
+                self.removed_panel_ids.push(id);
+            }
+        }
+        doomed
+    }
+
+    /// Re-anchors all unpinned (`output_id == None`) panels (such as launcher/modal overlays) onto
+    /// `target_output`, updating `wl_surface` enter/leave membership and emitting a fresh
+    /// `configure` event with `target_output`'s logical dimensions and `scale_120`.
+    pub fn reanchor_unpinned_panels(
+        &mut self,
+        target_output: &Output,
+        width: u32,
+        height: u32,
+        scale_120: u32,
+        output_name: &str,
+        all_outputs: &[&Output],
+    ) {
+        let clamped_scale = scale_120.max(60);
+        for panel in self.panels.values_mut() {
+            if panel.output_id.is_some() {
+                continue;
+            }
+            for &out in all_outputs {
+                if out != target_output {
+                    out.leave(&panel.surface);
+                }
+            }
+            target_output.enter(&panel.surface);
+            panel.output_name = Some(output_name.to_owned());
+            if panel.resource.is_alive() {
+                panel
+                    .resource
+                    .configure(width, height, clamped_scale, output_name.to_owned());
             }
         }
     }
@@ -1096,16 +1199,37 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 let numeric_id = state.shell.allocate_panel_id();
                 let panel_resource = data_init.init(id, numeric_id);
 
-                state.output.enter(&surface);
-                let output_name = output
+                let requested_output = output
                     .as_ref()
-                    .and_then(Output::from_resource)
-                    .map(|out| out.name())
-                    .unwrap_or_else(|| state.output.name());
+                    .and_then(|res| state.outputs.output_by_resource(res));
+                let pinned_output_id = requested_output.map(|out| out.id);
+                let target_output = requested_output
+                    .or_else(|| state.focused_output())
+                    .or_else(|| state.primary_output());
 
-                let out_size = state.core.output_size();
-                let out_w = u32::try_from(out_size.width.max(1)).unwrap_or(1);
-                let out_h = u32::try_from(out_size.height.max(1)).unwrap_or(1);
+                let (out_w, out_h, scale_120, output_name) = if let Some(target) = target_output {
+                    target.wl_output.enter(&surface);
+                    let logical = target.logical_size();
+                    (
+                        u32::try_from(logical.width.max(1)).unwrap_or(1),
+                        u32::try_from(logical.height.max(1)).unwrap_or(1),
+                        target.info.scale_120.max(60),
+                        target.info.name.clone(),
+                    )
+                } else {
+                    let out_size = state.core.output_size();
+                    let fallback_name = output
+                        .as_ref()
+                        .and_then(Output::from_resource)
+                        .map(|out| out.name())
+                        .unwrap_or_else(|| "kylver-0".to_owned());
+                    (
+                        u32::try_from(out_size.width.max(1)).unwrap_or(1),
+                        u32::try_from(out_size.height.max(1)).unwrap_or(1),
+                        120,
+                        fallback_name,
+                    )
+                };
 
                 let record = ShellPanelRecord {
                     id: numeric_id,
@@ -1115,6 +1239,7 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                     client_id: client.id(),
                     role,
                     layer,
+                    output_id: pinned_output_id,
                     output_name: Some(output_name.clone()),
                     geometry: PanelGeometry::default(),
                     exclusive_edge: Edge::None,
@@ -1137,10 +1262,13 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                     role = panel_role_name(role),
                     layer = panel_layer_name(layer),
                     output = %output_name,
+                    output_id = ?pinned_output_id,
+                    scale_120,
                     "created kylver_shell_panel_v1"
                 );
 
-                panel_resource.configure(out_w, out_h, 120, output_name);
+                panel_resource.configure(out_w, out_h, scale_120, output_name);
+                state.sync_shell_exclusive_zone();
                 state.push_shell_state_snapshot();
                 state.needs_redraw = true;
             }
@@ -1325,6 +1453,7 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                     }
                 }
                 if changed {
+                    state.sync_shell_exclusive_zone();
                     state.push_shell_state_snapshot();
                     state.needs_redraw = true;
                 }
@@ -1988,6 +2117,330 @@ mod tests {
         assert!(
             !contents.contains("WL=999999\n"),
             "extra_env must never overwrite pre-authenticated WAYLAND_SOCKET: {contents}"
+        );
+    }
+
+    #[test]
+    fn per_output_panels_receive_real_scale_independent_insets_translated_hits_and_close_on_remove()
+    {
+        use std::collections::HashMap;
+
+        use kylver_core::{Action, OutputId, OutputInsets};
+        use kylver_protocol::{
+            ipc::OutputSummary,
+            wayland::client::{
+                kylver_shell_manager_v1::{
+                    Edge as ClientEdge, PanelLayer as ClientLayer, PanelRole as ClientRole,
+                },
+                kylver_shell_panel_v1::{
+                    Event as ClientPanelEvent, KylverShellPanelV1 as ClientPanel,
+                },
+            },
+        };
+        use wayland_client::protocol::{wl_compositor, wl_output, wl_surface};
+
+        #[derive(Default)]
+        struct MultiPanelClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            manager: Option<ClientManager>,
+            outputs: Vec<(u32, wl_output::WlOutput)>,
+            output_names: HashMap<u32, String>,
+            panel_configures: HashMap<String, Vec<(u32, u32, u32, String)>>,
+            closed_panels: Vec<String>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for MultiPanelClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "kylver_shell_manager_v1" => {
+                            state.manager = Some(registry.bind(name, version.min(3), qh, ()));
+                        }
+                        "wl_output" => {
+                            let out: wl_output::WlOutput =
+                                registry.bind(name, version.min(4), qh, name);
+                            state.outputs.push((name, out));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for MultiPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for MultiPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_output::WlOutput, u32> for MultiPanelClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_output::WlOutput,
+                event: wl_output::Event,
+                &global_name: &u32,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_output::Event::Name { name } = event {
+                    state.output_names.insert(global_name, name);
+                }
+            }
+        }
+        impl Dispatch<ClientManager, ()> for MultiPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &ClientManager,
+                _: ClientManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ClientPanel, String> for MultiPanelClient {
+            fn event(
+                state: &mut Self,
+                _: &ClientPanel,
+                event: ClientPanelEvent,
+                panel_key: &String,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    ClientPanelEvent::Configure {
+                        width,
+                        height,
+                        scale_120,
+                        output_name,
+                    } => {
+                        state
+                            .panel_configures
+                            .entry(panel_key.clone())
+                            .or_default()
+                            .push((width, height, scale_120, output_name));
+                    }
+                    ClientPanelEvent::Closed => {
+                        state.closed_panels.push(panel_key.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-multi-panel-test".to_owned(),
+            Size::new(1440, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Add second output at x=1440 with physical 1920x1080 @ 1.5x (scale_120=180) => 1280x720 logical.
+        let out2_id = state.add_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 120_000,
+            scale_120: 180,
+            x: 1440,
+            y: 0,
+            ..OutputSummary::default()
+        });
+        assert_eq!(out2_id, OutputId(2));
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+
+        let conn = Connection::from_socket(client_sock).expect("connect shell");
+        let mut queue = conn.new_event_queue::<MultiPanelClient>();
+        let qh = queue.handle();
+        let mut client = MultiPanelClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<MultiPanelClient>,
+                    client: &mut MultiPanelClient| {
+            for _ in 0..5 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.outputs.len(),
+            2,
+            "client must see 2 wl_output globals"
+        );
+
+        let wl_out1 = client
+            .outputs
+            .iter()
+            .find(|(id, _)| client.output_names.get(id).map(String::as_str) == Some("kylver-0"))
+            .map(|(_, o)| o.clone())
+            .expect("wl_output for kylver-0");
+        let wl_out2 = client
+            .outputs
+            .iter()
+            .find(|(id, _)| client.output_names.get(id).map(String::as_str) == Some("DP-2"))
+            .map(|(_, o)| o.clone())
+            .expect("wl_output for DP-2");
+
+        let compositor = client.compositor.clone().expect("compositor");
+        let manager = client.manager.clone().expect("shell manager");
+
+        // 1. Create bar pinned to kylver-0 (top exclusive zone 32).
+        let s_bar1 = compositor.create_surface(&qh, ());
+        let p_bar1 = manager.create_panel(
+            &s_bar1,
+            Some(&wl_out1),
+            ClientRole::Bar,
+            ClientLayer::Bar,
+            "bar:kylver-0".to_owned(),
+            &qh,
+            "bar:kylver-0".to_owned(),
+        );
+        p_bar1.set_geometry(0, 0, 1440, 32);
+        p_bar1.set_exclusive_zone(ClientEdge::Top, 32);
+        p_bar1.set_visible(1);
+
+        // 2. Create dock pinned to DP-2 (bottom exclusive zone 48).
+        let s_dock2 = compositor.create_surface(&qh, ());
+        let p_dock2 = manager.create_panel(
+            &s_dock2,
+            Some(&wl_out2),
+            ClientRole::Bar,
+            ClientLayer::Bar,
+            "dock:DP-2".to_owned(),
+            &qh,
+            "dock:DP-2".to_owned(),
+        );
+        p_dock2.set_geometry(0, 672, 1280, 48);
+        p_dock2.set_exclusive_zone(ClientEdge::Bottom, 48);
+        p_dock2.set_visible(1);
+
+        // 3. Create unpinned launcher (`output = None`).
+        let s_launcher = compositor.create_surface(&qh, ());
+        let p_launcher = manager.create_panel(
+            &s_launcher,
+            None,
+            ClientRole::Launcher,
+            ClientLayer::Overlay,
+            "launcher".to_owned(),
+            &qh,
+            "launcher".to_owned(),
+        );
+        p_launcher.set_geometry(100, 100, 400, 300);
+        p_launcher.set_visible(0);
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Verify real scale_120 & logical size delivered to DP-2 panel (180 = 1.5x, NOT 120).
+        assert_eq!(
+            client
+                .panel_configures
+                .get("dock:DP-2")
+                .and_then(|v| v.last()),
+            Some(&(1280, 720, 180, "DP-2".to_owned()))
+        );
+        assert_eq!(
+            client
+                .panel_configures
+                .get("bar:kylver-0")
+                .and_then(|v| v.last()),
+            Some(&(1440, 900, 120, "kylver-0".to_owned()))
+        );
+
+        // Verify independent per-output exclusive insets in CoreState.
+        assert_eq!(
+            state.core.output(OutputId(1)).expect("out1").insets,
+            OutputInsets::new(32, 0, 0, 0)
+        );
+        assert_eq!(
+            state.core.output(out2_id).expect("out2").insets,
+            OutputInsets::new(0, 48, 0, 0)
+        );
+
+        // Verify panel hit-testing translates by DP-2 logical_rect origin (1440, 0).
+        state.pointer_location = (1480.0, 690.0).into();
+        let (_, origin) = state
+            .shell_panel_under_pointer()
+            .expect("pointer at global (1480, 690) must hit dock:DP-2");
+        assert_eq!(origin, (1440.0, 672.0).into());
+
+        // Focus DP-2 -> unpinned launcher re-anchors to DP-2 with scale_120=180.
+        state.dispatch(Action::FocusOutput { id: out2_id });
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client
+                .panel_configures
+                .get("launcher")
+                .and_then(|v| v.last()),
+            Some(&(1280, 720, 180, "DP-2".to_owned()))
+        );
+
+        // Remove DP-2 -> pinned dock:DP-2 receives `closed`, unpinned launcher re-anchors to kylver-0.
+        assert!(state.remove_output(out2_id).is_some());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.closed_panels.contains(&"dock:DP-2".to_owned()),
+            "pinned panel on removed output must receive closed event"
+        );
+        assert!(
+            !client.closed_panels.contains(&"launcher".to_owned()),
+            "unpinned panel must re-anchor rather than close"
+        );
+        assert_eq!(
+            client
+                .panel_configures
+                .get("launcher")
+                .and_then(|v| v.last()),
+            Some(&(1440, 900, 120, "kylver-0".to_owned()))
         );
     }
 }

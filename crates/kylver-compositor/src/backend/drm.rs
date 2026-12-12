@@ -1602,7 +1602,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             };
             if rt.session_active && !rt.vblank_pending {
                 if rt.state.has_visible_pending_frame_callbacks() {
-                    let interval = drm_frame_interval(rt.state.output_info.refresh_mhz);
+                    let refresh_mhz = rt
+                        .state
+                        .primary_output_info()
+                        .map_or(60_000, |info| info.refresh_mhz);
+                    let interval = drm_frame_interval(refresh_mhz);
                     let remaining = interval.saturating_sub(rt.last_client_frame_cb.elapsed());
                     wait_timeout = wait_timeout.min(remaining);
                 } else if rt.state.has_inactive_pending_frame_callbacks() {
@@ -1736,9 +1740,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 if !rt.vblank_pending {
                     rt.state.shell.flush_frame_dones();
                     rt.state.rune_surfaces.flush_frame_dones();
+                    let refresh_mhz = rt
+                        .state
+                        .primary_output_info()
+                        .map_or(60_000, |info| info.refresh_mhz);
                     if rt.state.has_visible_pending_frame_callbacks()
-                        && rt.last_client_frame_cb.elapsed()
-                            >= drm_frame_interval(rt.state.output_info.refresh_mhz)
+                        && rt.last_client_frame_cb.elapsed() >= drm_frame_interval(refresh_mhz)
                     {
                         rt.state.send_visible_frame_callbacks();
                         rt.last_client_frame_cb = Instant::now();
@@ -4457,13 +4464,14 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         u32::try_from(mode_refresh_mhz(&rt.current_mode).max(1_000)).unwrap_or(change.refresh_mhz);
     let scale = f64::from(change.scale_120.max(60)) / 120.0;
 
-    // Reconcile `output_info`, Wayland/core logical geometry, and shell snapshots whenever the
-    // actual hardware mode differs from the optimistically requested dimensions or refresh rate.
-    if rt.state.output_info.width != actual_w
-        || rt.state.output_info.height != actual_h
-        || rt.state.output_info.refresh_mhz != actual_refresh
+    // Reconcile `primary_output_info`, Wayland/core logical geometry, and shell snapshots whenever
+    // the actual hardware mode differs from the optimistically requested dimensions or refresh rate.
+    if let Some(current_info) = rt.state.primary_output_info().cloned()
+        && (current_info.width != actual_w
+            || current_info.height != actual_h
+            || current_info.refresh_mhz != actual_refresh)
     {
-        let mut reconciled = rt.state.output_info.clone();
+        let mut reconciled = current_info;
         reconciled.width = actual_w;
         reconciled.height = actual_h;
         reconciled.refresh_mhz = actual_refresh;
@@ -4496,7 +4504,10 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         connector = %change.name,
         width = phys_w,
         height = phys_h,
-        refresh_mhz = rt.state.output_info.refresh_mhz,
+        refresh_mhz = rt
+            .state
+            .primary_output_info()
+            .map_or(actual_refresh, |info| info.refresh_mhz),
         scale,
         transform = change.transform,
         mode_switched,
