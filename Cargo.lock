@@ -1998,6 +1998,7 @@ dependencies = [
  "calloop 0.13.0",
  "calloop-wayland-source",
  "chrono",
+ "image",
  "kylver-luau",
  "kylver-protocol",
  "kylver-services",
@@ -2014,6 +2015,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "xkbcommon",
+ "zbus",
  "zeroize",
 ]
 

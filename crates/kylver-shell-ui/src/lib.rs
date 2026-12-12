@@ -5,6 +5,7 @@
 pub mod bar;
 pub mod capture_hud;
 pub mod capture_overlay;
+pub mod lock_screen;
 pub mod luau_bar;
 pub mod luau_modal;
 pub mod luau_panel;
@@ -39,6 +40,11 @@ pub use bar::{
 pub use capture_hud::{CAPTURE_HUD_SLICES, CaptureHudSurface};
 pub use capture_overlay::{
     CAPTURE_OVERLAY_SLICES, CaptureOverlay, CaptureOverlayState, CaptureTargetKind,
+};
+pub use lock_screen::{
+    AUTH_CARD_WIDTH, AVATAR_SIZE_PX, LockScreenPalette, LockScreenView, MIN_LOCK_CONTRAST_RATIO,
+    PASSWORD_FIELD_HEIGHT, composite_srgb_over, linear_contrast_ratio, lock_screen_font_setup,
+    lock_screen_view, readable_accent_ink, readable_ink_for_preferred,
 };
 pub use luau_bar::{LUAU_BAR_SLICES, LuauBarExtensions, LuauStatusBar};
 pub use luau_modal::{LUAU_MODAL_SLICES, LuauModalSurface, resolve_modal_rect};

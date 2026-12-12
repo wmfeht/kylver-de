@@ -12,19 +12,23 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use clap::Parser;
 use kylver_luau::{ExtensionManager, HostBridge};
-use kylver_services::{ServiceHub, ServicePaths, ShellConfig};
+use kylver_services::{
+    BatterySnapshot, BatteryState, PamAuthenticator, ServiceHub, ServicePaths, ShellConfig,
+    SystemPamAuthenticator, ThemeService,
+};
 use kylver_shell_core::{
     CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
     DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
-    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge,
-    ShellComponent, ShellDispatcher, ShellHost, SurfaceContext, discover_bundled_extensions_dir,
-    discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge, sync_extensions_config,
+    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, LockRuntimeConfig, NOTIFICATION_TOAST_SURFACE_ID,
+    NativeSessionLocker, RealHostBridge, ShellComponent, ShellDispatcher, ShellHost,
+    SurfaceContext, discover_bundled_extensions_dir, discover_user_extensions_dir,
+    spawn_extension_hot_reload_with_bridge, sync_extensions_config,
     wire_service_events_to_extensions,
 };
 use kylver_shell_ui::{
     CaptureHudSurface, CaptureOverlay, LuauBarExtensions, LuauHudSurface, LuauModalSurface,
     LuauPanelSurface, NotificationToastSurface, StartMenu, ZoneIndicatorsHook,
-    status_bar_factory_with_zone_indicators,
+    lock_screen_font_setup, lock_screen_view, status_bar_factory_with_zone_indicators,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -39,6 +43,16 @@ static TEMP_CONFIG_COUNTER: AtomicU64 = AtomicU64::new(1);
     about = "Kylver out-of-process GPU-free desktop shell daemon"
 )]
 struct Cli {
+    /// Run as the standalone GPU-free native Wayland `ext-session-lock-v1` + PAM screen locker
+    /// without mounting desktop bars, launcher, or Luau extensions.
+    #[arg(long, default_value_t = false)]
+    locker: bool,
+
+    /// Explicit Linux-PAM service name override used in `--locker` mode (defaults to
+    /// `[lock].pam_service` from `shell.toml`, then `kylver-lock`, then `login`).
+    #[arg(long, value_name = "SERVICE")]
+    pam_service: Option<String>,
+
     /// Force floating status bar mode (inset from monitor edges without an exclusive zone).
     #[arg(long, default_value_t = false)]
     floating: bool,
@@ -380,10 +394,106 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     })
 }
 
+fn resolve_locker_pam_override<'a>(
+    cli_override: Option<&'a str>,
+    config_override: Option<&'a str>,
+) -> Option<&'a str> {
+    cli_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| config_override.map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn read_sysfs_battery_snapshot_in(power_supply_dir: &Path) -> BatterySnapshot {
+    let Ok(entries) = std::fs::read_dir(power_supply_dir) else {
+        return BatterySnapshot::default();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        if !kind.trim().eq_ignore_ascii_case("battery") {
+            continue;
+        }
+        let Ok(cap_raw) = std::fs::read_to_string(path.join("capacity")) else {
+            continue;
+        };
+        let Ok(pct) = cap_raw.trim().parse::<f64>() else {
+            continue;
+        };
+        let status_raw = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+        let state = match status_raw.trim().to_ascii_lowercase().as_str() {
+            "charging" => BatteryState::Charging,
+            "discharging" => BatteryState::Discharging,
+            "full" => BatteryState::FullyCharged,
+            "not charging" => BatteryState::PendingCharge,
+            _ => BatteryState::Unknown,
+        };
+        return BatterySnapshot {
+            is_present: true,
+            percentage: pct.clamp(0.0, 100.0),
+            state,
+            ..BatterySnapshot::default()
+        };
+    }
+
+    BatterySnapshot::default()
+}
+
+fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String) {
+    let shell_cfg = if cli.no_watchers {
+        ShellConfig::default()
+    } else {
+        ShellConfig::load_default()
+    };
+    let theme_tokens = if cli.no_watchers {
+        ThemeService::offline().snapshot().tokens
+    } else {
+        ThemeService::load_default().snapshot().tokens
+    };
+    let battery = if cli.no_watchers {
+        BatterySnapshot::default()
+    } else {
+        read_sysfs_battery_snapshot_in(Path::new("/sys/class/power_supply"))
+    };
+
+    let pam_override = resolve_locker_pam_override(
+        cli.pam_service.as_deref(),
+        shell_cfg.lock.pam_service.as_deref(),
+    );
+    let authenticator = Arc::new(SystemPamAuthenticator::with_service_override(pam_override));
+    let resolved_pam = authenticator.service_name().to_owned();
+
+    let runtime_cfg = LockRuntimeConfig::from_system(theme_tokens, shell_cfg.lock, battery, None);
+    let locker = NativeSessionLocker::with_authenticator(authenticator, runtime_cfg)
+        .with_view(lock_screen_view)
+        .with_font_setup(lock_screen_font_setup());
+
+    (locker, resolved_pam)
+}
+
 fn main() -> Result<()> {
     init_tracing();
 
     let cli = Cli::parse();
+    if cli.locker {
+        let (locker, pam_service) = build_native_locker(&cli);
+        info!(
+            pam_service = %pam_service,
+            no_watchers = cli.no_watchers,
+            "starting GPU-free kylver-shell --locker"
+        );
+        return locker
+            .run()
+            .context("kylver-shell --locker exited with error");
+    }
+
     let bundle = build_shell_bundle(&cli)?;
 
     info!(
@@ -415,6 +525,8 @@ mod tests {
     #[test]
     fn cli_parses_default_and_explicit_daemon_flags() {
         let defaults = Cli::try_parse_from(["kylver-shell"]).expect("parse defaults");
+        assert!(!defaults.locker);
+        assert_eq!(defaults.pam_service, None);
         assert!(!defaults.floating);
         assert!(!defaults.no_watchers);
         assert_eq!(defaults.cutouts, None);
@@ -432,6 +544,7 @@ mod tests {
             "--no-extensions",
         ])
         .expect("parse custom flags");
+        assert!(!custom.locker);
         assert!(custom.floating);
         assert!(custom.no_watchers);
         assert_eq!(custom.cutouts, Some(PathBuf::from("/tmp/cutouts.json")));
@@ -443,8 +556,63 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_locker_mode_and_pam_service_flags() {
+        let locker_cli = Cli::try_parse_from([
+            "kylver-shell",
+            "--locker",
+            "--pam-service",
+            "kylver-lock",
+            "--no-watchers",
+        ])
+        .expect("parse locker flags");
+        assert!(locker_cli.locker);
+        assert_eq!(locker_cli.pam_service.as_deref(), Some("kylver-lock"));
+        assert!(locker_cli.no_watchers);
+
+        assert_eq!(
+            resolve_locker_pam_override(Some("  custom-pam  "), Some("cfg-pam")),
+            Some("custom-pam")
+        );
+        assert_eq!(
+            resolve_locker_pam_override(Some("   "), Some("cfg-pam")),
+            Some("cfg-pam")
+        );
+        assert_eq!(resolve_locker_pam_override(None, None), None);
+
+        let (locker, resolved) = build_native_locker(&locker_cli);
+        assert!(!resolved.is_empty());
+        assert_eq!(locker.is_locked_reply(), "false");
+    }
+
+    #[test]
+    fn sysfs_battery_reader_detects_laptop_battery_and_handles_desktop_absence() {
+        let tmp = TempDir::new().expect("tempdir");
+        let empty = read_sysfs_battery_snapshot_in(tmp.path());
+        assert!(!empty.is_present);
+
+        // AC adapter only -> still not a battery.
+        let ac = tmp.path().join("AC0");
+        std::fs::create_dir_all(&ac).expect("mkdir AC0");
+        std::fs::write(ac.join("type"), "Mains\n").expect("write type");
+        assert!(!read_sysfs_battery_snapshot_in(tmp.path()).is_present);
+
+        // Laptop battery entry -> parsed cleanly.
+        let bat = tmp.path().join("BAT0");
+        std::fs::create_dir_all(&bat).expect("mkdir BAT0");
+        std::fs::write(bat.join("type"), "Battery\n").expect("write type");
+        std::fs::write(bat.join("capacity"), "74\n").expect("write capacity");
+        std::fs::write(bat.join("status"), "Charging\n").expect("write status");
+        let snap = read_sysfs_battery_snapshot_in(tmp.path());
+        assert!(snap.is_present);
+        assert!((snap.percentage - 74.0).abs() < 0.01);
+        assert_eq!(snap.state, BatteryState::Charging);
+    }
+
+    #[test]
     fn build_service_hub_honors_offline_and_floating_override() {
         let offline_cli = Cli {
+            locker: false,
+            pam_service: None,
             floating: false,
             no_watchers: true,
             cutouts: None,
@@ -456,6 +624,8 @@ mod tests {
         assert!(!hub.snapshot().config.bar.floating);
 
         let floating_cli = Cli {
+            locker: false,
+            pam_service: None,
             floating: true,
             no_watchers: true,
             cutouts: None,
@@ -521,6 +691,8 @@ kinds = ["bar"]
         std::fs::write(bad_dir.join("init.luau"), "this is not valid luau !!!").expect("bad");
 
         let cli = Cli {
+            locker: false,
+            pam_service: None,
             floating: false,
             no_watchers: true,
             cutouts: None,
@@ -567,6 +739,8 @@ return ext
         .expect("script");
 
         let cli = Cli {
+            locker: false,
+            pam_service: None,
             floating: false,
             no_watchers: true,
             cutouts: None,
