@@ -419,9 +419,13 @@ impl StartMenuState {
     /// from an updated [`SurfaceContext`]. Returns `true` when state changed and requires redraw.
     pub fn apply_context(&mut self, ctx: &SurfaceContext) -> bool {
         let mut changed = false;
+        let mut invalidate_context_menu = false;
 
         if self.visible != ctx.visible {
             self.visible = ctx.visible;
+            if !self.visible {
+                invalidate_context_menu = true;
+            }
             changed = true;
         }
 
@@ -438,6 +442,8 @@ impl StartMenuState {
         });
 
         self.last_slices = Some(snap.slices);
+
+        let prev_top_inset = self.effective_top_inset();
 
         if theme_changed || config_changed {
             let next_look = crate::look_from_snapshot(snap);
@@ -459,9 +465,20 @@ impl StartMenuState {
         if config_changed {
             let next_cfg = snap.config.launcher.clone().normalized();
             if self.config != next_cfg {
+                if self.config.layout != next_cfg.layout
+                    || self.config.pinned_layout != next_cfg.pinned_layout
+                    || self.config.show_open_windows != next_cfg.show_open_windows
+                    || (self.config.max_recent != next_cfg.max_recent && self.recent_expanded)
+                {
+                    invalidate_context_menu = true;
+                }
                 self.config = next_cfg;
                 changed = true;
             }
+        }
+
+        if (self.effective_top_inset() - prev_top_inset).abs() > f32::EPSILON {
+            invalidate_context_menu = true;
         }
 
         if launcher_changed {
@@ -478,9 +495,25 @@ impl StartMenuState {
             }
             augment_menu_tree(&mut next_launcher.menu_tree);
             if self.launcher != next_launcher {
+                if let Some(ctx_menu) = &self.context_menu {
+                    let pin_state_changed = self.launcher.pins.is_pinned(&ctx_menu.item_id)
+                        != next_launcher.pins.is_pinned(&ctx_menu.item_id);
+                    let pins_mutated = self.launcher.pins != next_launcher.pins;
+                    if pin_state_changed
+                        || (pins_mutated
+                            && (matches!(ctx_menu.origin, ContextMenuOrigin::PinnedTile { .. })
+                                || self.is_searching()))
+                    {
+                        invalidate_context_menu = true;
+                    }
+                }
                 self.launcher = next_launcher;
                 changed = true;
             }
+        }
+
+        if invalidate_context_menu {
+            self.context_menu = None;
         }
 
         if changed {
@@ -489,6 +522,7 @@ impl StartMenuState {
             {
                 self.menu_folder = "root".to_owned();
                 self.menu_stack.clear();
+                self.context_menu = None;
             }
             self.rebuild_all();
         }
@@ -699,10 +733,45 @@ impl StartMenuState {
         });
     }
 
+    /// Returns `true` when `ctx` still refers to a valid, matching item in the current state.
+    #[must_use]
+    pub fn is_context_menu_valid(&self, ctx: &ContextMenuState) -> bool {
+        match ctx.origin {
+            ContextMenuOrigin::PinnedTile { index } => {
+                !self.is_searching()
+                    && matches!(self.mode, ViewMode::Home)
+                    && self.launcher.pins.is_pinned(&ctx.item_id)
+                    && self.pinned_tiles.get(index).is_some_and(|tile| {
+                        tile.item_id == ctx.item_id
+                            && tile.label == ctx.label
+                            && matches!(tile.kind, MenuKind::Menu | MenuKind::Link)
+                                == ctx.is_container
+                    })
+            }
+            ContextMenuOrigin::MenuItem => {
+                self.launcher
+                    .menu_tree
+                    .get(&ctx.item_id)
+                    .is_some_and(|entry| {
+                        entry.label == ctx.label && entry.is_container() == ctx.is_container
+                    })
+            }
+        }
+    }
+
+    fn reconcile_context_menu(&mut self) {
+        if let Some(ctx) = &self.context_menu
+            && !self.is_context_menu_valid(ctx)
+        {
+            self.context_menu = None;
+        }
+    }
+
     /// Pins `item_id` locally and emits [`ShellAction::PinItem`]. Returns `true` if newly pinned.
     pub fn pin_item(&mut self, item_id: &str) -> bool {
         let changed = self.launcher.pins.pin(item_id);
         if changed {
+            self.context_menu = None;
             self.rebuild_all();
             self.queue_action(ShellAction::PinItem(item_id.to_owned()));
         }
@@ -713,6 +782,7 @@ impl StartMenuState {
     pub fn unpin_item(&mut self, item_id: &str) -> bool {
         let changed = self.launcher.pins.unpin(item_id);
         if changed {
+            self.context_menu = None;
             self.rebuild_all();
             self.queue_action(ShellAction::UnpinItem(item_id.to_owned()));
         }
@@ -963,6 +1033,7 @@ impl StartMenuState {
                         self.return_home(tx);
                     } else {
                         let breadcrumbs = breadcrumbs_for_route(&self.launcher.menu_tree, &prev);
+                        self.context_menu = None;
                         self.active_menu = prev.clone();
                         self.mode = ViewMode::Browse {
                             route: prev,
@@ -993,6 +1064,7 @@ impl StartMenuState {
                 }
                 if self.recent_expanded {
                     self.recent_expanded = false;
+                    self.context_menu = None;
                     self.rebuild_tree_rows();
                     if let Some(idx) = self
                         .tree_rows
@@ -1215,6 +1287,7 @@ impl StartMenuState {
         self.rebuild_browse_rows();
         self.rebuild_search_rows();
         self.clamp_selections();
+        self.reconcile_context_menu();
     }
 
     fn rebuild_tree_rows(&mut self) {
@@ -1635,6 +1708,7 @@ impl StartMenuState {
         let Some(row) = self.tree_rows.get(idx).cloned() else {
             return;
         };
+        self.context_menu = None;
         match row.row_kind {
             TreeRowKind::RecentFolder => {
                 self.recent_expanded = !self.recent_expanded;
@@ -2025,6 +2099,7 @@ impl StartMenuState {
                             TreeRowKind::RecentFolder => {
                                 if !self.recent_expanded {
                                     self.recent_expanded = true;
+                                    self.context_menu = None;
                                     self.rebuild_tree_rows();
                                     self.clamp_selections();
                                     return true;

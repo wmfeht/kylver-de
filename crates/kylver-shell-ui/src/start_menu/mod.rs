@@ -1358,4 +1358,255 @@ mod tests {
             "SwitchTheme must preserve configured scrollbar_hover_width"
         );
     }
+
+    #[test]
+    fn pinned_tile_context_menu_closes_on_pin_and_unpin_mutations() {
+        let (mut panel, dispatcher, rx) = fixture_panel(LauncherLayout::StartMenu);
+
+        // Open context menu on pinned tile 0 ("apps.foot") and confirm it lays out `ctx-unpin`.
+        panel.cpu_runtime_mut().update_state(|s, _tx| {
+            s.open_context_menu(
+                "apps.foot".to_owned(),
+                "Foot Terminal".to_owned(),
+                false,
+                ContextMenuOrigin::PinnedTile { index: 0 },
+                PointerPress { x: 640.0, y: 260.0 },
+            );
+            true
+        });
+        let _ = panel
+            .step_frame(0.0, &dispatcher)
+            .expect("render pinned ctx menu");
+        assert!(panel.cpu_runtime().runtime().state.context_menu.is_some());
+        assert!(
+            panel.cpu_runtime().runtime().find("ctx-unpin").is_some(),
+            "valid pinned tile context menu must render ctx-unpin"
+        );
+
+        // Unpinning via IPC command (`unpin_item`) must close the stale context menu.
+        let unpin_res = panel
+            .on_command("unpin", &["apps.foot".to_owned()], &dispatcher)
+            .expect("unpin command");
+        assert_eq!(unpin_res["changed"], true);
+        assert_eq!(
+            drain_rx(&rx),
+            vec![ShellAction::UnpinItem("apps.foot".to_owned())]
+        );
+        assert!(
+            panel.cpu_runtime().runtime().state.context_menu.is_none(),
+            "unpinning the targeted pinned tile must close its stale context menu"
+        );
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("frame after unpin");
+        assert!(
+            panel.cpu_runtime().runtime().find("ctx-unpin").is_none(),
+            "closed context menu must no longer render ctx-unpin"
+        );
+
+        // Direct state checks: unpinning a preceding tile invalidates index 1, and pinning a new
+        // item invalidates an open PinnedTile menu, while a no-op pin leaves it open.
+        let mut state = StartMenuState::new(
+            KylverLook::default(),
+            fixture_launcher(),
+            LauncherConfig::default(),
+        );
+        state.visible = true;
+        state.open_context_menu(
+            "apps.firefox".to_owned(),
+            "Firefox".to_owned(),
+            false,
+            ContextMenuOrigin::PinnedTile { index: 1 },
+            PointerPress { x: 720.0, y: 260.0 },
+        );
+        assert!(state.unpin_item("apps.foot"));
+        assert!(
+            state.context_menu.is_none(),
+            "unpinning an earlier tile must close a shifted/out-of-bounds PinnedTile context menu"
+        );
+
+        state.open_context_menu(
+            "apps.firefox".to_owned(),
+            "Firefox".to_owned(),
+            false,
+            ContextMenuOrigin::PinnedTile { index: 0 },
+            PointerPress { x: 640.0, y: 260.0 },
+        );
+        assert!(
+            !state.pin_item("apps.firefox"),
+            "pinning an already-pinned item is a no-op"
+        );
+        assert!(
+            state.context_menu.is_some(),
+            "no-op pin_item must not dismiss an open context menu"
+        );
+        assert!(state.pin_item("apps.btop"));
+        assert!(
+            state.context_menu.is_none(),
+            "mutating pins via pin_item must close an open PinnedTile context menu"
+        );
+    }
+
+    #[test]
+    fn context_menu_reconciles_on_apply_context_pin_mutations_and_survives_unrelated_ticks() {
+        use kylver_services::PinnedLayout;
+
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.launcher = fixture_launcher();
+
+        let mut state = StartMenuState::from_snapshot(&snap);
+        state.visible = true;
+
+        let make_ctx = |snapshot: &ShellSnapshot, visible: bool| {
+            SurfaceContext::new(
+                START_MENU_ID,
+                Arc::new(snapshot.clone()),
+                None,
+                (1440.0, 900.0),
+                1.0,
+                visible,
+            )
+        };
+
+        // Open context menu on PinnedTile { index: 0 } ("apps.foot").
+        state.open_context_menu(
+            "apps.foot".to_owned(),
+            "Foot Terminal".to_owned(),
+            false,
+            ContextMenuOrigin::PinnedTile { index: 0 },
+            PointerPress { x: 640.0, y: 260.0 },
+        );
+
+        // 1. Unrelated clock tick (no subscribed slice changed) preserves the context menu.
+        snap.slices.bump(ServiceSlice::Clock);
+        assert!(!state.apply_context(&make_ctx(&snap, true)));
+        assert!(
+            state.context_menu.is_some(),
+            "clock tick must not dismiss an open context menu"
+        );
+
+        // 2. Unrelated compositor open-window update (pins & apps unchanged) preserves it.
+        snap.launcher.open_windows.push(OpenWindowEntry {
+            window_id: 99,
+            app_id: "btop".to_owned(),
+            title: "System Monitor".to_owned(),
+            workspace_id: 3,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+        });
+        snap.slices.bump(ServiceSlice::Compositor);
+        assert!(state.apply_context(&make_ctx(&snap, true)));
+        assert!(
+            state.context_menu.as_ref().is_some_and(|m| {
+                m.item_id == "apps.foot" && m.origin == ContextMenuOrigin::PinnedTile { index: 0 }
+            }),
+            "unrelated compositor update must preserve an unchanged PinnedTile context menu"
+        );
+
+        // 3. Reordering pins via `apply_context` (e.g. Settings / pins.toml reload) closes it.
+        snap.launcher.pins =
+            PinStore::from_ids(["apps.firefox".to_owned(), "apps.foot".to_owned()]);
+        snap.slices.bump(ServiceSlice::Launcher);
+        assert!(state.apply_context(&make_ctx(&snap, true)));
+        assert!(
+            state.context_menu.is_none(),
+            "reordering pins via apply_context must close stale PinnedTile context menu"
+        );
+
+        // 4. Removing the targeted pin via `apply_context` closes it.
+        state.open_context_menu(
+            "apps.firefox".to_owned(),
+            "Firefox".to_owned(),
+            false,
+            ContextMenuOrigin::PinnedTile { index: 0 },
+            PointerPress { x: 640.0, y: 260.0 },
+        );
+        snap.launcher.pins = PinStore::from_ids(["apps.foot".to_owned()]);
+        snap.slices.bump(ServiceSlice::Launcher);
+        assert!(state.apply_context(&make_ctx(&snap, true)));
+        assert!(
+            state.context_menu.is_none(),
+            "removing the targeted pin via apply_context must close stale PinnedTile context menu"
+        );
+
+        // 5. Appending a new pin via `apply_context` closes an open PinnedTile context menu.
+        state.open_context_menu(
+            "apps.foot".to_owned(),
+            "Foot Terminal".to_owned(),
+            false,
+            ContextMenuOrigin::PinnedTile { index: 0 },
+            PointerPress { x: 640.0, y: 260.0 },
+        );
+        snap.launcher.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
+        snap.slices.bump(ServiceSlice::Launcher);
+        assert!(state.apply_context(&make_ctx(&snap, true)));
+        assert!(
+            state.context_menu.is_none(),
+            "mutating pins via apply_context must close an open PinnedTile context menu"
+        );
+
+        // 6. Flipping pin state of a MenuItem target via `apply_context` closes its context menu.
+        state.open_context_menu(
+            "apps.firefox".to_owned(),
+            "Firefox".to_owned(),
+            false,
+            ContextMenuOrigin::MenuItem,
+            PointerPress { x: 240.0, y: 260.0 },
+        );
+        snap.launcher.pins.pin("apps.firefox");
+        snap.slices.bump(ServiceSlice::Launcher);
+        assert!(state.apply_context(&make_ctx(&snap, true)));
+        assert!(
+            state.context_menu.is_none(),
+            "pinning a MenuItem target via apply_context must close its stale context menu"
+        );
+
+        // 7. Switching pinned layout or hiding via `apply_context` closes the context menu.
+        state.open_context_menu(
+            "apps.foot".to_owned(),
+            "Foot Terminal".to_owned(),
+            false,
+            ContextMenuOrigin::PinnedTile { index: 0 },
+            PointerPress { x: 640.0, y: 260.0 },
+        );
+        snap.config.launcher.pinned_layout = PinnedLayout::List;
+        snap.slices.bump(ServiceSlice::Config);
+        assert!(state.apply_context(&make_ctx(&snap, true)));
+        assert!(
+            state.context_menu.is_none(),
+            "changing pinned_layout must close a positioned context menu"
+        );
+
+        state.open_context_menu(
+            "apps.foot".to_owned(),
+            "Foot Terminal".to_owned(),
+            false,
+            ContextMenuOrigin::PinnedTile { index: 0 },
+            PointerPress { x: 640.0, y: 260.0 },
+        );
+        assert!(state.apply_context(&make_ctx(&snap, false)));
+        assert!(
+            state.context_menu.is_none(),
+            "hiding via apply_context must close an open context menu"
+        );
+
+        // 8. Direct `rebuild_all` reconciles a stale context menu even if `launcher.pins` was
+        //    mutated directly.
+        state.visible = true;
+        state.open_context_menu(
+            "apps.foot".to_owned(),
+            "Foot Terminal".to_owned(),
+            false,
+            ContextMenuOrigin::PinnedTile { index: 0 },
+            PointerPress { x: 640.0, y: 260.0 },
+        );
+        assert!(state.launcher.pins.unpin("apps.foot"));
+        state.rebuild_all();
+        assert!(
+            state.context_menu.is_none(),
+            "rebuild_all must reconcile and close stale pinned tile context menus"
+        );
+    }
 }
