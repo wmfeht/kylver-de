@@ -26,6 +26,7 @@ pub mod media;
 pub mod monitor;
 pub mod network;
 pub mod notifications;
+pub mod pam;
 pub mod pipewire;
 pub mod power;
 pub mod theme;
@@ -104,6 +105,15 @@ pub use notifications::{
     NotificationCloseReason, NotificationPaths, NotificationRecord, NotificationRule,
     NotificationService, NotificationSnapshot, NotificationUrgency, NotificationsConfig,
     NotifyOutcome,
+};
+pub use pam::{
+    ACCOUNTS_SERVICE_ICONS_DIR, DEFAULT_PAM_DIR, DEFAULT_PAM_SERVICE, FALLBACK_PAM_SERVICE,
+    INITIAL_SECRET_CAPACITY, MockPamAuthenticator, PamAuthRequest, PamAuthResponse, PamAuthResult,
+    PamAuthWorker, PamAuthenticator, PamWorkerSubmitError, SecretBuffer, SystemPamAuthenticator,
+    current_display_name, current_username, discover_user_avatar, discover_user_avatar_in,
+    is_pam_service_configured, is_pam_service_configured_in, map_pam_status,
+    parse_gecos_display_name, resolve_pam_service, resolve_pam_service_in, resolve_username_with,
+    zeroize_bytes,
 };
 pub use pipewire::{
     AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireNode, PipeWireService,
