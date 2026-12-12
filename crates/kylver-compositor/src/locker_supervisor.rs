@@ -12,7 +12,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -34,18 +34,26 @@ pub const DEFAULT_LOCKER_BACKOFF_SCHEDULE: [Duration; 5] = [
     Duration::from_secs(3),
 ];
 
+/// Default sustained lock-secure duration required before resetting exponential backoff state
+/// while the session remains locked (`5 s`).
+pub const DEFAULT_LOCKER_HEALTHY_RESET_WINDOW: Duration = Duration::from_secs(5);
+
 /// Pure backoff and respawn timing policy governing [`LockerSupervisor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockerSupervisorPolicy {
     /// Ordered bounded backoff schedule indexed by 1-based failure attempt (attempts past the end
     /// clamp to the final entry).
     pub backoff_schedule: [Duration; 5],
+    /// Minimum continuous duration a live `ext_session_lock_v1` client must remain lock-secure
+    /// (`is_lock_secure == true`) while locked before consecutive failure backoff resets to `0`.
+    pub healthy_reset_window: Duration,
 }
 
 impl Default for LockerSupervisorPolicy {
     fn default() -> Self {
         Self {
             backoff_schedule: DEFAULT_LOCKER_BACKOFF_SCHEDULE,
+            healthy_reset_window: DEFAULT_LOCKER_HEALTHY_RESET_WINDOW,
         }
     }
 }
@@ -146,6 +154,7 @@ pub struct LockerSupervisorTracker {
     status: LockerSupervisorStatus,
     consecutive_failures: u32,
     spawn_count: u32,
+    secure_since: Option<Instant>,
     shutting_down: bool,
 }
 
@@ -158,6 +167,7 @@ impl LockerSupervisorTracker {
             status: LockerSupervisorStatus::Idle,
             consecutive_failures: 0,
             spawn_count: 0,
+            secure_since: None,
             shutting_down: false,
         }
     }
@@ -199,24 +209,64 @@ impl LockerSupervisorTracker {
         )
     }
 
-    /// Resets exponential backoff state once the session unlocks or a locker confirms
-    /// [`SessionLockPhase::Locked`] with a live `ext_session_lock_v1` client.
+    /// Decides whether an exited supervised locker child should count as a crash failure (entering
+    /// exponential backoff) vs a clean exit.
+    ///
+    /// When `phase == SessionLockPhase::Locked && has_live_lock_client`, if the active
+    /// `ext_session_lock_v1` client belongs to a different PID than the exited child (e.g. a
+    /// third-party locker such as `swaylock` already holds the lock), the exit is treated as clean
+    /// rather than a failure. Otherwise, any exit while a locker is required or any non-zero exit
+    /// while locked counts as a failure even if Wayland socket EOF has not yet been dispatched.
+    #[must_use]
+    pub fn should_treat_child_exit_as_failure(
+        phase: SessionLockPhase,
+        has_live_lock_client: bool,
+        exited_pid: u32,
+        exit_success: bool,
+        active_lock_client_pid: Option<u32>,
+    ) -> bool {
+        let handed_off_to_other_locker = phase == SessionLockPhase::Locked
+            && has_live_lock_client
+            && active_lock_client_pid.is_some_and(|active_pid| active_pid != exited_pid);
+        if handed_off_to_other_locker {
+            return false;
+        }
+        Self::needs_locker(phase, has_live_lock_client)
+            || (phase != SessionLockPhase::Unlocked && !exit_success)
+    }
+
+    /// Resets exponential backoff state immediately on [`SessionLockPhase::Unlocked`], or once a
+    /// live `ext_session_lock_v1` client has remained lock-secure (`is_lock_secure == true`)
+    /// continuously for at least [`LockerSupervisorPolicy::healthy_reset_window`].
     pub fn sync_healthy_lock_state(
         &mut self,
         phase: SessionLockPhase,
         has_live_lock_client: bool,
+        is_lock_secure: bool,
         has_running_child: bool,
+        now: Instant,
     ) {
         if self.shutting_down {
             return;
         }
-        let reset_backoff = phase == SessionLockPhase::Unlocked
-            || (phase == SessionLockPhase::Locked && has_live_lock_client);
-        if reset_backoff {
+        if phase == SessionLockPhase::Unlocked {
             self.consecutive_failures = 0;
+            self.secure_since = None;
             if !has_running_child {
                 self.status = LockerSupervisorStatus::Idle;
             }
+            return;
+        }
+        if phase == SessionLockPhase::Locked && has_live_lock_client && is_lock_secure {
+            let since = *self.secure_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.policy.healthy_reset_window {
+                self.consecutive_failures = 0;
+                if !has_running_child {
+                    self.status = LockerSupervisorStatus::Idle;
+                }
+            }
+        } else {
+            self.secure_since = None;
         }
     }
 
@@ -235,9 +285,11 @@ impl LockerSupervisorTracker {
     pub fn note_clean_exit(&mut self) -> LockerPollOutcome {
         if self.shutting_down {
             self.status = LockerSupervisorStatus::ShuttingDown;
+            self.secure_since = None;
             return LockerPollOutcome::ReapedClean;
         }
         self.consecutive_failures = 0;
+        self.secure_since = None;
         self.status = LockerSupervisorStatus::Idle;
         LockerPollOutcome::ReapedClean
     }
@@ -247,8 +299,10 @@ impl LockerSupervisorTracker {
     pub fn record_failure(&mut self, now: Instant) -> LockerPollOutcome {
         if self.shutting_down {
             self.status = LockerSupervisorStatus::ShuttingDown;
+            self.secure_since = None;
             return LockerPollOutcome::Unchanged;
         }
+        self.secure_since = None;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let attempt = self.consecutive_failures;
         let backoff = self.policy.backoff_for_attempt(attempt);
@@ -315,6 +369,7 @@ impl LockerSupervisorTracker {
     /// Marks the tracker as shutting down, suppressing all future spawns.
     pub fn mark_shutdown(&mut self) {
         self.shutting_down = true;
+        self.secure_since = None;
         self.status = LockerSupervisorStatus::ShuttingDown;
     }
 }
@@ -403,7 +458,18 @@ impl LockerSupervisor {
     ) -> LockerPollOutcome {
         let _ = state.poll_session_lock();
         let phase = state.core.session_lock_phase();
-        let has_live_lock_client = state.session_lock.active_client_id().is_some();
+        let active_lock_client_id = state.session_lock.active_client_id();
+        let has_live_lock_client = active_lock_client_id.is_some();
+        let is_lock_secure = state.is_session_lock_secure();
+        let active_lock_client_pid = active_lock_client_id
+            .and_then(|cid| {
+                state
+                    .display_handle
+                    .backend_handle()
+                    .get_client_credentials(cid)
+                    .ok()
+            })
+            .and_then(|creds| u32::try_from(creds.pid).ok());
 
         // Always reap exited child processes non-blockingly so zombies never accumulate.
         let mut child_exited = None;
@@ -423,9 +489,13 @@ impl LockerSupervisor {
         }
 
         if let Some((pid, exit_status)) = child_exited {
-            let treat_as_failure =
-                LockerSupervisorTracker::needs_locker(phase, has_live_lock_client)
-                    || (phase != SessionLockPhase::Unlocked && !exit_status.success());
+            let treat_as_failure = LockerSupervisorTracker::should_treat_child_exit_as_failure(
+                phase,
+                has_live_lock_client,
+                pid,
+                exit_status.success(),
+                active_lock_client_pid,
+            );
             if treat_as_failure {
                 warn!(
                     pid,
@@ -441,13 +511,19 @@ impl LockerSupervisor {
                 pid,
                 status = %exit_status,
                 phase = phase.as_str(),
+                active_lock_client_pid = ?active_lock_client_pid,
                 "reaped exited kylver-shell --locker child"
             );
             return self.tracker.note_clean_exit();
         }
 
-        self.tracker
-            .sync_healthy_lock_state(phase, has_live_lock_client, self.child.is_some());
+        self.tracker.sync_healthy_lock_state(
+            phase,
+            has_live_lock_client,
+            is_lock_secure,
+            self.child.is_some(),
+            now,
+        );
 
         match self
             .tracker
@@ -517,6 +593,7 @@ fn spawn_locker_process(
     let mut cmd = Command::new(&binary);
     cmd.arg("--locker")
         .args(extra_args)
+        .stdin(Stdio::null())
         .env("WAYLAND_DISPLAY", socket_name)
         .env("XDG_SESSION_TYPE", "wayland")
         .env("XCURSOR_SIZE", xcursor_size)
@@ -707,8 +784,24 @@ mod tests {
             );
         }
 
-        // Confirmed lock with a live client resets consecutive failure streak back to 0.
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true);
+        // Confirmed lock before surface commit (`is_lock_secure == false`) must NOT reset backoff.
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, now);
+        assert_eq!(tracker.consecutive_failures(), 6);
+
+        // Lock-secure for less than `healthy_reset_window` (5 s) must NOT reset backoff yet.
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, now);
+        tracker.sync_healthy_lock_state(
+            SessionLockPhase::Locked,
+            true,
+            true,
+            true,
+            now + Duration::from_secs(4),
+        );
+        assert_eq!(tracker.consecutive_failures(), 6);
+
+        // Sustained lock-secure for >= `healthy_reset_window` resets consecutive failures to 0.
+        now += tracker.policy().healthy_reset_window;
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, now);
         assert_eq!(tracker.consecutive_failures(), 0);
         // Subsequent crash restarts backoff from attempt 1 (200 ms).
         assert_eq!(
@@ -719,11 +812,147 @@ mod tests {
             }
         );
 
-        // Unlock also resets backoff and clears BackoffPending.
-        tracker.sync_healthy_lock_state(SessionLockPhase::Unlocked, false, false);
+        // Unlock immediately resets backoff and clears BackoffPending.
+        tracker.sync_healthy_lock_state(SessionLockPhase::Unlocked, false, false, false, now);
         assert_eq!(tracker.consecutive_failures(), 0);
         assert_eq!(tracker.status(), LockerSupervisorStatus::Idle);
         assert_eq!(tracker.next_deadline(now), None);
+    }
+
+    #[test]
+    fn crash_after_lock_before_surface_commit_escalates_backoff_ladder() {
+        let mut tracker = LockerSupervisorTracker::new(LockerSupervisorPolicy::default());
+        let mut now = Instant::now();
+        let expected = [
+            Duration::from_millis(200),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        ];
+
+        for (idx, &expected_backoff) in expected.iter().enumerate() {
+            let attempt_num = u32::try_from(idx + 1).expect("small test index");
+            let phase = if idx == 0 {
+                SessionLockPhase::Locking
+            } else {
+                SessionLockPhase::LockedCrashed
+            };
+            assert_eq!(
+                tracker.evaluate(phase, false, false, now),
+                LockerDecision::SpawnNow
+            );
+            let _ = tracker.note_spawned(5000 + attempt_num);
+
+            // Locker acquires `ext_session_lock_v1::locked` (`Locked`, live client) but crashes
+            // BEFORE committing a lock surface (`is_lock_secure == false`).
+            tracker.sync_healthy_lock_state(
+                SessionLockPhase::Locked,
+                true,
+                false,
+                true,
+                now + Duration::from_secs(10),
+            );
+            assert_eq!(
+                tracker.consecutive_failures(),
+                attempt_num.saturating_sub(1),
+                "uncommitted lock must never reset failure counter"
+            );
+
+            assert_eq!(
+                tracker.record_failure(now),
+                LockerPollOutcome::ScheduledRetry {
+                    attempt: attempt_num,
+                    backoff: expected_backoff,
+                }
+            );
+            now += expected_backoff;
+        }
+    }
+
+    #[test]
+    fn sigkill_before_eof_intermediate_poll_preserves_backoff_pending() {
+        let mut tracker = LockerSupervisorTracker::new(LockerSupervisorPolicy::default());
+        let t0 = Instant::now();
+
+        let _ = tracker.note_spawned(7777);
+        // Locker had been lock-secure for a full minute before being SIGKILLed.
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, t0);
+        let t_kill = t0 + Duration::from_secs(60);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, t_kill);
+
+        // Child exits via SIGKILL before Wayland EOF is dispatched -> record_failure clears
+        // `secure_since` and enters 200 ms BackoffPending.
+        assert_eq!(
+            tracker.record_failure(t_kill),
+            LockerPollOutcome::ScheduledRetry {
+                attempt: 1,
+                backoff: Duration::from_millis(200),
+            }
+        );
+
+        // Intermediate poll 10 ms later while Wayland EOF is still in flight (phase still Locked,
+        // live client still appears present, no running child) must preserve BackoffPending!
+        let t_mid = t_kill + Duration::from_millis(10);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, false, t_mid);
+        assert_eq!(tracker.consecutive_failures(), 1);
+        assert_eq!(
+            tracker.status(),
+            LockerSupervisorStatus::BackoffPending {
+                attempt: 1,
+                restart_at: t_kill + Duration::from_millis(200),
+            }
+        );
+
+        // Once EOF arrives (`LockedCrashed`), evaluator enforces remaining 190 ms backoff.
+        assert_eq!(
+            tracker.evaluate(SessionLockPhase::LockedCrashed, false, false, t_mid),
+            LockerDecision::WaitBackoff {
+                attempt: 1,
+                remaining: Duration::from_millis(190),
+            }
+        );
+    }
+
+    #[test]
+    fn third_party_locker_handoff_treats_built_in_exit_as_clean() {
+        // Another locker PID holds the confirmed lock -> exited built-in locker is clean.
+        assert!(
+            !LockerSupervisorTracker::should_treat_child_exit_as_failure(
+                SessionLockPhase::Locked,
+                true,
+                1234,
+                false,
+                Some(9999),
+            )
+        );
+        // Same PID as the active lock client exited non-zero (SIGKILL-before-EOF) -> failure.
+        assert!(LockerSupervisorTracker::should_treat_child_exit_as_failure(
+            SessionLockPhase::Locked,
+            true,
+            1234,
+            false,
+            Some(1234),
+        ));
+        // Unknown active PID with non-zero exit while locked -> fail-safe failure.
+        assert!(LockerSupervisorTracker::should_treat_child_exit_as_failure(
+            SessionLockPhase::Locked,
+            true,
+            1234,
+            false,
+            None,
+        ));
+        // Clean unlock exit -> clean.
+        assert!(
+            !LockerSupervisorTracker::should_treat_child_exit_as_failure(
+                SessionLockPhase::Unlocked,
+                false,
+                1234,
+                true,
+                None,
+            )
+        );
     }
 
     #[test]

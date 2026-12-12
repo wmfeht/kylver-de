@@ -1752,7 +1752,8 @@ struct DrmOutputSlot {
     pending_frame: Option<PresentedFrame>,
     vblank_pending: bool,
     dpms_off: bool,
-    locked_frame_submitted: bool,
+    locked_frame_pending: bool,
+    locked_frame_presented: bool,
     needs_redraw: bool,
     first_frame: bool,
     last_frame_direct_scanout: bool,
@@ -2246,7 +2247,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.has_ctm_color_override = false;
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
-                    slot.locked_frame_submitted = false;
+                    slot.locked_frame_pending = false;
+                    slot.locked_frame_presented = false;
                     slot.last_frame_direct_scanout = false;
                     slot.active_overlay_planes.clear();
                     slot.pending_frame = None;
@@ -2271,7 +2273,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.state.reset_keyboard_modifiers();
                 rt.locked_frame_submitted = false;
                 for slot in rt.outputs.values_mut() {
-                    slot.locked_frame_submitted = false;
+                    slot.locked_frame_pending = false;
+                    slot.locked_frame_presented = false;
                 }
                 if let Err(err) = rt.libinput_context.resume() {
                     warn!(?err, "failed to resume libinput");
@@ -2383,6 +2386,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     // direct-scanout client `wl_buffer`) strictly after VBlank swap.
                     slot.current_frame = slot.pending_frame.take();
                     slot.vblank_pending = false;
+                    promote_locked_frame_on_vblank(
+                        &mut slot.locked_frame_pending,
+                        &mut slot.locked_frame_presented,
+                    );
                     slot.last_client_frame_cb = Instant::now();
                     let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
                     let mirror_source = slot.mirror_of;
@@ -2390,6 +2397,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
                     flush_overlay_frame_dones(&rt.state, overlay_dones);
                     flush_panel_frame_dones_for_output(&mut rt.state, output_id);
+                }
+                sync_drm_locked_frame_submitted(rt);
+                if rt.locked_frame_submitted
+                    && matches!(
+                        rt.logind.sleep_state(),
+                        SleepInhibitState::WaitingForLock { .. }
+                    )
+                {
+                    let _ = rt.logind.poll(&mut rt.state, true, Instant::now());
                 }
             }
             DrmEvent::Error(err) => {
@@ -3210,7 +3226,8 @@ fn create_drm_output_slot(
         pending_frame: None,
         vblank_pending: false,
         dpms_off: false,
-        locked_frame_submitted: false,
+        locked_frame_pending: false,
+        locked_frame_presented: false,
         needs_redraw: true,
         first_frame: true,
         last_frame_direct_scanout: false,
@@ -3832,13 +3849,21 @@ fn compute_locked_frame_submitted(
     !any_active || all_submitted
 }
 
-/// Synchronizes `rt.locked_frame_submitted` and clears stale per-slot flags whenever the session
-/// is unlocked or not yet lock-secure.
+/// Promotes a queued locked DRM framebuffer (`locked_frame_pending`) to physically presented
+/// (`locked_frame_presented`) strictly on `DrmEvent::VBlank`, clearing the pending bit.
+fn promote_locked_frame_on_vblank(pending: &mut bool, presented: &mut bool) {
+    *presented = *pending;
+    *pending = false;
+}
+
+/// Synchronizes `rt.locked_frame_submitted` against VBlank-presented per-slot flags and clears
+/// stale pending/presented bits whenever the session is unlocked or not yet lock-secure.
 fn sync_drm_locked_frame_submitted(rt: &mut DrmRuntime) {
     let is_lock_secure = rt.state.is_session_lock_secure();
     if !is_lock_secure {
         for slot in rt.outputs.values_mut() {
-            slot.locked_frame_submitted = false;
+            slot.locked_frame_pending = false;
+            slot.locked_frame_presented = false;
         }
         rt.locked_frame_submitted = false;
         return;
@@ -3848,7 +3873,7 @@ fn sync_drm_locked_frame_submitted(rt: &mut DrmRuntime) {
         rt.outputs
             .values()
             .filter(|slot| slot.is_active())
-            .map(|slot| slot.locked_frame_submitted),
+            .map(|slot| slot.locked_frame_presented),
     );
 }
 
@@ -3981,7 +4006,8 @@ fn power_off_drm_slots(
         }
         slot.dpms_off = true;
         slot.vblank_pending = false;
-        slot.locked_frame_submitted = false;
+        slot.locked_frame_pending = false;
+        slot.locked_frame_presented = false;
         slot.needs_redraw = false;
         rt.dpms
             .mark_output_state(&slot.name, OutputPowerState::Off, now);
@@ -4018,13 +4044,22 @@ fn power_off_drm_slots(
 /// When `wake_kind` is `Some(kind)`, respects clamshell lid suppression via
 /// [`DpmsController::connector_eligible_for_wake`] and arms first-wake keystroke swallowing if
 /// locked. When `None` (explicit `Action::SetDpms(DpmsMode::On)`), wakes matching sleeping enabled
-/// outputs (all outputs when `target_output` is `None`, or only `name` when `Some(name)`).
+/// outputs (all non-clamshell outputs when `target_output` is `None`, or only `name` when
+/// `Some(name)`).
 fn wake_drm_slots(
     rt: &mut DrmRuntime,
     wake_kind: Option<InputWakeKind>,
     target_output: Option<&str>,
     now: Instant,
 ) -> bool {
+    let keep_internal_clamshell_off = target_output.is_none()
+        && rt.dpms.is_lid_closed()
+        && has_external_connected_display(
+            rt.outputs
+                .values()
+                .filter(|s| s.enabled)
+                .map(|s| s.name.as_str()),
+        );
     let mut woke_any = false;
 
     for (&output_id, slot) in &mut rt.outputs {
@@ -4034,6 +4069,9 @@ fn wake_drm_slots(
         if let Some(target) = target_output
             && slot.name != target
         {
+            continue;
+        }
+        if keep_internal_clamshell_off && is_internal_connector(&slot.name) {
             continue;
         }
         if let Some(kind) = wake_kind
@@ -4063,7 +4101,8 @@ fn wake_drm_slots(
         }
         slot.dpms_off = false;
         slot.vblank_pending = false;
-        slot.locked_frame_submitted = false;
+        slot.locked_frame_pending = false;
+        slot.locked_frame_presented = false;
         slot.current_frame = None;
         slot.pending_frame = None;
         slot.active_overlay_planes.clear();
@@ -4248,52 +4287,58 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
     let (wake_kind, key_info) = classify_drm_input_wake(&event, non_shift_mod_held);
 
     // Handle hardware sleep/suspend/power keys (`XF86Sleep`, `XF86Suspend`, `XF86PowerOff`)
-    // directly before DPMS wake or client forwarding.
-    if let Some((raw_keycode, KeyState::Pressed, _)) = key_info {
-        match classify_drm_power_key_action(raw_keycode, rt.power_button_action) {
-            DrmPowerKeyAction::None => {}
-            DrmPowerKeyAction::Suspend => {
-                info!(
-                    raw_keycode,
-                    "hardware sleep/suspend key pressed; requesting logind Suspend"
-                );
-                let _ = rt.logind.suspend();
+    // directly before DPMS wake or client forwarding, also suppressing their matching releases.
+    if let Some((raw_keycode, key_state, _)) = key_info {
+        let power_action = classify_drm_power_key_action(raw_keycode, rt.power_button_action);
+        if power_action != DrmPowerKeyAction::None {
+            if key_state == KeyState::Released {
                 return;
             }
-            DrmPowerKeyAction::PowerOff => {
-                info!(
-                    raw_keycode,
-                    "hardware power button pressed; requesting logind PowerOff"
-                );
-                let _ = rt.logind.power_off();
-                return;
-            }
-            DrmPowerKeyAction::Lock => {
-                info!(
-                    raw_keycode,
-                    "hardware power button pressed; locking session"
-                );
-                if !rt.state.core.is_locked() {
-                    rt.state.dispatch(Action::LockSession);
-                }
-                rt.mark_all_enabled_outputs_dirty();
-                return;
-            }
-            DrmPowerKeyAction::ShowPowerMenu => {
-                if rt.state.core.is_locked() {
+            match power_action {
+                DrmPowerKeyAction::None => {}
+                DrmPowerKeyAction::Suspend => {
+                    info!(
+                        raw_keycode,
+                        "hardware sleep/suspend key pressed; requesting logind Suspend"
+                    );
+                    let _ = rt.logind.suspend();
                     return;
                 }
-                if rt.state.shell.is_connected() {
-                    let seq = rt.state.shell.next_command_seq();
-                    rt.state
-                        .shell
-                        .send_shell_command(seq, "kylver.power", "toggle", "[]");
-                    rt.mark_all_enabled_outputs_dirty();
+                DrmPowerKeyAction::PowerOff => {
+                    info!(
+                        raw_keycode,
+                        "hardware power button pressed; requesting logind PowerOff"
+                    );
+                    let _ = rt.logind.power_off();
+                    return;
                 }
-                return;
-            }
-            DrmPowerKeyAction::Ignore => {
-                return;
+                DrmPowerKeyAction::Lock => {
+                    info!(
+                        raw_keycode,
+                        "hardware power button pressed; locking session"
+                    );
+                    if !rt.state.core.is_locked() {
+                        rt.state.dispatch(Action::LockSession);
+                    }
+                    rt.mark_all_enabled_outputs_dirty();
+                    return;
+                }
+                DrmPowerKeyAction::ShowPowerMenu => {
+                    if rt.state.core.is_locked() {
+                        return;
+                    }
+                    if rt.state.shell.is_connected() {
+                        let seq = rt.state.shell.next_command_seq();
+                        rt.state
+                            .shell
+                            .send_shell_command(seq, "kylver.power", "toggle", "[]");
+                        rt.mark_all_enabled_outputs_dirty();
+                    }
+                    return;
+                }
+                DrmPowerKeyAction::Ignore => {
+                    return;
+                }
             }
         }
     }
@@ -5222,6 +5267,7 @@ fn try_direct_scanout_frame_for_slot(
     });
     slot.vblank_pending = true;
     slot.first_frame = false;
+    slot.locked_frame_pending = false;
     slot.needs_redraw = false;
     Ok(())
 }
@@ -5482,7 +5528,7 @@ fn render_composited_dmabuf_frame_for_slot(
     slot.pending_frame = Some(PresentedFrame::CompositedGbm { _slot: gbm_slot });
     slot.vblank_pending = true;
     slot.first_frame = false;
-    slot.locked_frame_submitted = rt.state.is_session_lock_secure();
+    slot.locked_frame_pending = rt.state.is_session_lock_secure();
     slot.needs_redraw = cursor_failed;
     Ok(())
 }
@@ -5658,7 +5704,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
     slot.pending_frame = Some(PresentedFrame::CompositedDumb { slot_index });
     slot.vblank_pending = true;
     slot.first_frame = false;
-    slot.locked_frame_submitted = rt.state.is_session_lock_secure();
+    slot.locked_frame_pending = rt.state.is_session_lock_secure();
     slot.needs_redraw = cursor_failed;
     Ok(())
 }
@@ -10219,7 +10265,7 @@ mod tests {
 
     #[test]
     fn locked_frame_submitted_gate_requires_lock_secure_and_all_active_outputs() {
-        use super::compute_locked_frame_submitted;
+        use super::{compute_locked_frame_submitted, promote_locked_frame_on_vblank};
 
         assert!(!compute_locked_frame_submitted(false, [true, true]));
         assert!(!compute_locked_frame_submitted(false, std::iter::empty()));
@@ -10227,6 +10273,33 @@ mod tests {
         assert!(compute_locked_frame_submitted(true, [true, true]));
         // When all outputs are sleeping in DPMS off (zero active outputs), secure lock is ready.
         assert!(compute_locked_frame_submitted(true, std::iter::empty()));
+
+        // Two active outputs queue locked frames (`pending = true`, `presented = false`):
+        // gate MUST remain `false` after `queue_buffer` until VBlank promotes every active output.
+        let mut out0_pending = true;
+        let mut out0_presented = false;
+        let mut out1_pending = true;
+        let mut out1_presented = false;
+        assert!(
+            !compute_locked_frame_submitted(true, [out0_presented, out1_presented]),
+            "queued frames must NOT satisfy sleep inhibitor gate before VBlank"
+        );
+
+        // VBlank fires on output 0 only -> output 1 still unpresented -> gate remains `false`.
+        promote_locked_frame_on_vblank(&mut out0_pending, &mut out0_presented);
+        assert!(!out0_pending && out0_presented);
+        assert!(
+            !compute_locked_frame_submitted(true, [out0_presented, out1_presented]),
+            "gate must wait until every active output's VBlank presents a locked frame"
+        );
+
+        // VBlank fires on output 1 -> all active outputs presented -> gate becomes `true`.
+        promote_locked_frame_on_vblank(&mut out1_pending, &mut out1_presented);
+        assert!(!out1_pending && out1_presented);
+        assert!(compute_locked_frame_submitted(
+            true,
+            [out0_presented, out1_presented]
+        ));
     }
 
     #[test]

@@ -828,21 +828,21 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
         ControlRequest::Dpms { action, output } => {
             let resp = match action {
                 DpmsAction::On => {
-                    state.dispatch(Action::SetDpms(DpmsMode::On));
+                    state.request_dpms(DpmsMode::On, output.clone());
                     ControlResponse::ok_data(
                         "dpms on",
                         json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
                     )
                 }
                 DpmsAction::Off => {
-                    state.dispatch(Action::SetDpms(DpmsMode::Off));
+                    state.request_dpms(DpmsMode::Off, output.clone());
                     ControlResponse::ok_data(
                         "dpms off",
                         json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
                     )
                 }
                 DpmsAction::Toggle => {
-                    state.dispatch(Action::SetDpms(DpmsMode::Toggle));
+                    state.request_dpms(DpmsMode::Toggle, output.clone());
                     ControlResponse::ok_data(
                         "dpms toggled",
                         json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
@@ -2309,5 +2309,65 @@ mod tests {
             serde_json::from_value(restored_data).expect("decode restored snapshot");
         assert!(!restored_snap.locked);
         assert_eq!(restored_snap.windows.len(), 1);
+    }
+
+    #[test]
+    fn dpms_ipc_forwards_target_output_to_pending_dpms_apply() {
+        use kylver_core::Size;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-dpms-output-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::Off,
+                output: Some("DP-1".to_owned()),
+            },
+        ) else {
+            panic!("expected Ok response for DpmsAction::Off");
+        };
+        assert_eq!(
+            state.take_pending_dpms_apply(),
+            Some((false, Some("DP-1".to_owned())))
+        );
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::On,
+                output: Some("eDP-1".to_owned()),
+            },
+        ) else {
+            panic!("expected Ok response for DpmsAction::On");
+        };
+        assert_eq!(
+            state.take_pending_dpms_apply(),
+            Some((true, Some("eDP-1".to_owned())))
+        );
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::Toggle,
+                output: Some("HDMI-A-1".to_owned()),
+            },
+        ) else {
+            panic!("expected Ok response for DpmsAction::Toggle");
+        };
+        assert_eq!(
+            state.take_pending_dpms_apply(),
+            Some((false, Some("HDMI-A-1".to_owned())))
+        );
     }
 }
