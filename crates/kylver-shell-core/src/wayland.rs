@@ -783,6 +783,32 @@ impl WaylandShellState {
             }
         }
     }
+
+    /// Requests the compositor to update native Night Light settings via
+    /// `kylver_shell_manager_v1.set_night_light` (protocol v3).
+    ///
+    /// Returns `true` when the request was queued on a bound v3+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v3.
+    #[must_use]
+    pub fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 3 && self.manager_version >= 3 => {
+                manager.set_night_light(u32::from(enabled), temperature_k, mode.to_owned());
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v3; cannot send set_night_light"
+                );
+                false
+            }
+            None => {
+                tracing::warn!("kylver_shell_manager_v1 is not bound; cannot send set_night_light");
+                false
+            }
+        }
+    }
 }
 
 /// Connected `kylver_shell_v1` Wayland client ready to be inserted into a `calloop` event loop.
@@ -879,7 +905,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandShellState {
                     state.outputs.insert(name, OutputRecord::new(output, name));
                 }
                 "kylver_shell_manager_v1" if state.manager.is_none() => {
-                    let bound_version = version.min(2);
+                    let bound_version = version.min(3);
                     let manager =
                         registry.bind::<KylverShellManagerV1, _, _>(name, bound_version, qh, ());
                     state.manager_version = manager.version();
@@ -1623,15 +1649,22 @@ mod tests {
             !state.quit_session(),
             "quit_session must return false when kylver_shell_manager_v1 is unbound"
         );
+        assert!(
+            !state.set_night_light(true, 4000, "manual"),
+            "set_night_light must return false when kylver_shell_manager_v1 is unbound"
+        );
     }
 
     #[test]
     fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
         use std::os::unix::net::UnixStream;
 
-        for (advertised_version, expected_bound, expected_quit_session) in
-            [(1_u32, 1_u32, false), (2, 2, true), (3, 2, true)]
-        {
+        for (advertised_version, expected_bound, expected_quit_session, expected_night_light) in [
+            (1_u32, 1_u32, false, false),
+            (2, 2, true, false),
+            (3, 3, true, true),
+            (4, 3, true, true),
+        ] {
             let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
             let conn = Connection::from_socket(client_sock).expect("wayland connection");
             let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
@@ -1661,6 +1694,11 @@ mod tests {
                 state.quit_session(),
                 expected_quit_session,
                 "advertised version {advertised_version} should return quit_session={expected_quit_session}"
+            );
+            assert_eq!(
+                state.set_night_light(true, 3800, "manual"),
+                expected_night_light,
+                "advertised version {advertised_version} should return set_night_light={expected_night_light}"
             );
         }
     }

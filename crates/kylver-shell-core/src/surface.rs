@@ -707,6 +707,17 @@ pub enum ShellAction {
         /// JSON-encoded [`kylver_protocol::ipc::CaptureAction`] payload.
         args_json: String,
     },
+    /// Request the compositor to update native Night Light settings via
+    /// `kylver_shell_manager_v1.set_night_light` (protocol v3).
+    SetNightLight {
+        /// Whether Night Light should be enabled.
+        enabled: bool,
+        /// Target color temperature in Kelvin (`0` keeps the compositor's current target).
+        temperature_k: u32,
+        /// Mode string (`""` keeps current mode, or `"off"`, `"manual"`, `"schedule"`,
+        /// `"auto-solar"`).
+        mode: String,
+    },
     /// Request an immediate redraw of mounted visible surfaces (e.g. after Luau state or timer updates).
     RequestRedraw,
     /// Gracefully shut down only the `kylver-shell` daemon process.

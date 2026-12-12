@@ -943,6 +943,7 @@ impl RealHostBridge {
                     .get("mirror_of")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let enabled = params.get("enabled").and_then(Value::as_bool);
 
                 let req = ControlRequest::Monitor {
                     command: MonitorCommand::Set {
@@ -955,7 +956,7 @@ impl RealHostBridge {
                         x,
                         y,
                         mirror_of,
-                        enabled: None,
+                        enabled,
                     },
                 };
                 let sock = resolve_compositor_control_socket(&snap);
@@ -972,6 +973,86 @@ impl RealHostBridge {
                         "failed to send monitor settings to compositor: {err}"
                     ))),
                 }
+            }
+            "night_light_get" => {
+                let current = snap
+                    .compositor
+                    .raw()
+                    .night_light
+                    .clone()
+                    .unwrap_or_default();
+                serialize_json(&current)
+            }
+            "night_light_set" => {
+                let current = snap
+                    .compositor
+                    .raw()
+                    .night_light
+                    .clone()
+                    .unwrap_or_default();
+                let mode_opt = extract_str(&params, &["mode"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(
+                    match mode_opt.as_deref() {
+                        Some("off") => false,
+                        Some("manual" | "schedule" | "solar" | "auto-solar") => true,
+                        _ => current.enabled,
+                    },
+                );
+                let temperature_k = extract_u64(
+                    &params,
+                    &[
+                        "temperature_k",
+                        "temperature",
+                        "temp",
+                        "kelvin",
+                        "target_night_kelvin",
+                    ],
+                )
+                .and_then(|v| u32::try_from(v).ok())
+                .or_else(|| {
+                    extract_f64(
+                        &params,
+                        &[
+                            "temperature_k",
+                            "temperature",
+                            "temp",
+                            "kelvin",
+                            "target_night_kelvin",
+                        ],
+                    )
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.round() as u32)
+                })
+                .map_or(0, |k| k.clamp(1700, 6500));
+                let mode = mode_opt.unwrap_or_default();
+                self.dispatcher.dispatch(ShellAction::SetNightLight {
+                    enabled,
+                    temperature_k,
+                    mode: mode.clone(),
+                });
+                let reported_temp = if temperature_k == 0 {
+                    current.target_night_kelvin
+                } else {
+                    temperature_k
+                };
+                let reported_mode = if mode.is_empty() {
+                    if enabled && (current.mode.is_empty() || current.mode == "off") {
+                        "manual".to_owned()
+                    } else {
+                        current.mode
+                    }
+                } else {
+                    mode
+                };
+                Ok(json!({
+                    "ok": true,
+                    "enabled": enabled,
+                    "temperature_k": reported_temp,
+                    "mode": reported_mode,
+                }))
             }
             "brightness_get" => {
                 let connector_opt =
@@ -3919,6 +4000,7 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "theme_name": snap.compositor.theme_name(),
             "compositor_fps": snap.compositor.compositor_fps(),
             "compositor_cpu_tenths": snap.compositor.compositor_cpu_tenths(),
+            "night_light": snap.compositor.raw().night_light,
             "brightness_by_connector": snap.brightness_by_connector,
         })),
         ServiceDomain::Theme => Ok(json!({
@@ -5924,6 +6006,77 @@ return M
             .expect("pick-2 reply delivered")
             .expect("pick-2 cancelled reply");
         assert_eq!(reply2, (false, "[]".to_owned(), false));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_night_light_get_and_set_bridge_round_trip() {
+        use kylver_protocol::ipc::{CompositorSnapshot, NightLightSnapshot};
+
+        let hub = ServiceHub::offline();
+        let comp_snap = CompositorSnapshot {
+            night_light: Some(NightLightSnapshot {
+                enabled: true,
+                active: true,
+                mode: "auto-solar".to_owned(),
+                effective_kelvin: 3600,
+                target_night_kelvin: 3600,
+                hardware_ctm_active: true,
+                yielded_outputs: vec!["DP-1".to_owned()],
+                next_transition_unix: None,
+            }),
+            ..CompositorSnapshot::default()
+        };
+        hub.update_compositor_snapshot(comp_snap);
+
+        let recorded: Arc<Mutex<Vec<ShellAction>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let dispatcher = ShellDispatcher::new(move |act| {
+            rec_clone.lock().expect("lock").push(act);
+        });
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = RealHostBridge::new(hub.clone(), dispatcher, popups);
+
+        let snap_json = bridge
+            .service_read(ServiceDomain::Compositor)
+            .expect("compositor snapshot");
+        assert_eq!(snap_json["night_light"]["enabled"], json!(true));
+        assert_eq!(snap_json["night_light"]["mode"], json!("auto-solar"));
+        assert_eq!(snap_json["night_light"]["effective_kelvin"], json!(3600));
+        assert_eq!(snap_json["night_light"]["yielded_outputs"], json!(["DP-1"]));
+
+        let nl = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "night_light_get",
+                Value::Null,
+            )
+            .expect("night_light_get");
+        assert_eq!(nl["target_night_kelvin"], json!(3600));
+
+        // Partial update changes temperature while preserving existing mode (mode = "").
+        let res = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "night_light_set",
+                json!({ "enabled": true, "temperature_k": 3200 }),
+            )
+            .expect("night_light_set");
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["temperature_k"], json!(3200));
+
+        let actions = recorded.lock().expect("lock");
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ShellAction::SetNightLight {
+                enabled: true,
+                temperature_k: 3200,
+                mode,
+            } if mode.is_empty()
+        )));
 
         hub.stop();
     }

@@ -15,8 +15,8 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, Size};
-use kylver_gpu::{GpuError, MemfdPanelHost, VulkanHostContext};
+use kylver_core::{Action, Rect, Size};
+use kylver_gpu::{GpuError, MemfdPanelHost, OutputTransform, VulkanHostContext};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::SsdNegotiationPolicy;
 use smithay::{
@@ -31,7 +31,7 @@ use smithay::{
 use tracing::{debug, info, warn};
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalPosition},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{NativeKeyCode, PhysicalKey},
@@ -50,6 +50,7 @@ use crate::{
     build_session_env,
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
+    monitors::logical_output_size,
     poll_shell_supervisor,
     session::SessionEnvSync,
     shell_protocol::{ExternalShellTrustConfig, classify_accepted_client},
@@ -309,6 +310,11 @@ pub enum NestedEvent {
         /// New physical height in pixels.
         height: u32,
     },
+    /// Host window DPI scale factor changed (`WindowEvent::ScaleFactorChanged`).
+    ScaleFactorChanged {
+        /// New host scale factor reported by `winit` (e.g. `1.0`, `1.25`, `1.5`, `2.0`).
+        scale_factor: f64,
+    },
     /// Host window close button or WM close signal was triggered.
     CloseRequested,
     /// Host requested a repaint.
@@ -319,6 +325,17 @@ pub enum NestedEvent {
     Input(InputEvent<NestedInputBackend>),
 }
 
+/// Converts a `winit` host window `scale_factor` (`f64`) into a sanitized compositor fractional
+/// `scale_120` numerator in `60..=480` (`0.5x..=4.0x`), defaulting to `120` (`1.0x`) for
+/// non-finite or non-positive values.
+#[must_use]
+pub fn scale_factor_to_scale_120(scale_factor: f64) -> u32 {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return 120;
+    }
+    (scale_factor * 120.0).round().clamp(60.0, 480.0) as u32
+}
+
 /// Outcome returned by [`apply_nested_event`] describing side effects for the nested event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NestedEventOutcome {
@@ -327,6 +344,8 @@ pub struct NestedEventOutcome {
     /// Clamped non-zero `(width, height)` if the host window was resized and the `wgpu::Surface`
     /// must be reconfigured.
     pub resized: Option<(u32, u32)>,
+    /// New fractional `scale_120` numerator when the host window's DPI scale factor changed.
+    pub scale_120_changed: Option<u32>,
     /// Updated SSD cursor icon when pointer hover transitioned over window chrome.
     pub ssd_cursor_icon: Option<SsdCursorIcon>,
     /// `true` when the event (press or matching release) was consumed by in-compositor SSD chrome
@@ -761,9 +780,10 @@ impl NestedInputAdapter {
     ) -> Option<NestedEvent> {
         match event {
             WindowEvent::Resized(size) => Some(self.translate_resize(size.width, size.height)),
-            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::RedrawRequested => {
-                Some(NestedEvent::RedrawRequested)
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                Some(self.translate_scale_factor_changed(*scale_factor))
             }
+            WindowEvent::RedrawRequested => Some(NestedEvent::RedrawRequested),
             WindowEvent::CloseRequested => Some(NestedEvent::CloseRequested),
             WindowEvent::Focused(focused) => Some(NestedEvent::FocusChanged(*focused)),
             WindowEvent::KeyboardInput {
@@ -796,6 +816,12 @@ impl NestedInputAdapter {
         self.window_width = width;
         self.window_height = height;
         NestedEvent::Resized { width, height }
+    }
+
+    /// Translates a host DPI scale factor change into [`NestedEvent::ScaleFactorChanged`].
+    #[must_use]
+    pub const fn translate_scale_factor_changed(&self, scale_factor: f64) -> NestedEvent {
+        NestedEvent::ScaleFactorChanged { scale_factor }
     }
 
     /// Translates a keyboard key press/release into [`NestedEvent::Input`], ignoring key repeats,
@@ -910,6 +936,79 @@ fn refresh_ssd_hover(
     hover_changed.then(|| ssd_hover.cursor_icon())
 }
 
+/// Applies a fractional `scale_120` numerator (`60..=480`) to the nested primary output in
+/// [`KylverState`], updating Wayland `wl_output`, `wp_fractional_scale_v1`, XWayland DPI, shell
+/// panel configure events, and logical output geometry when the scale changed.
+fn apply_nested_scale_120(state: &mut KylverState, scale_120: u32) -> bool {
+    let clamped = scale_120.clamp(60, 480);
+    let Some(primary_id) = state.primary_output().map(|o| o.id) else {
+        return false;
+    };
+    let Some(mut next) = state.outputs.get(primary_id).map(|o| o.info.clone()) else {
+        return false;
+    };
+    if next.scale_120 == clamped {
+        return false;
+    }
+    next.scale_120 = clamped;
+    if let Err(err) = state.reconfigure_output(primary_id, next) {
+        warn!(error = %err, scale_120 = clamped, "failed to update nested output scale_120");
+        return false;
+    }
+    true
+}
+
+/// Builds the live Stage B [`OutputRenderTargetSpec`] for the nested `wgpu::Surface` frame pass,
+/// propagating the primary output's real fractional `scale_120`, quarter-turn `transform`,
+/// logical bounding rectangle, mirror source, and shader Night Light `color_matrix`.
+///
+/// If the host `winit` swapchain's `physical_size` momentarily differs from the output's stored
+/// mode dimensions (e.g. during an asynchronous WM resize), the logical size is derived from
+/// `physical_size`, `scale_120`, and `transform` so rendering never mismatches the surface target.
+#[must_use]
+pub fn build_nested_output_render_spec(
+    state: &KylverState,
+    physical_size: (u32, u32),
+) -> OutputRenderTargetSpec {
+    let clamped_phys = (physical_size.0.max(1), physical_size.1.max(1));
+    let Some(primary) = state.primary_output() else {
+        let output_id = state.core.focused_output();
+        let color_plan = state.resolve_output_color_policy_for_night_light(output_id, false);
+        let mut spec = OutputRenderTargetSpec::unscaled(output_id, clamped_phys);
+        spec.color_matrix = color_plan.shader_ctm.map(|ctm| ctm.to_f32_array());
+        return spec;
+    };
+
+    let output_id = primary.id;
+    let scale_120 = primary.info.scale_120.clamp(60, 480);
+    let scale = f32::from(u16::try_from(scale_120).unwrap_or(120)) / 120.0;
+    let transform_turns = primary.info.transform % 4;
+    let transform = OutputTransform::from_quarter_turns(transform_turns);
+    let logical_rect = if clamped_phys == (primary.info.width, primary.info.height) {
+        primary.logical_rect
+    } else {
+        let derived =
+            logical_output_size(clamped_phys.0, clamped_phys.1, scale_120, transform_turns);
+        Rect::new(
+            primary.logical_rect.x,
+            primary.logical_rect.y,
+            derived.width.max(1) as f32,
+            derived.height.max(1) as f32,
+        )
+    };
+    let color_plan = state.resolve_output_color_policy_for_night_light(output_id, false);
+
+    OutputRenderTargetSpec {
+        output_id,
+        logical_rect,
+        physical_size: clamped_phys,
+        scale,
+        transform,
+        mirror_source: primary.mirror_of,
+        color_matrix: color_plan.shader_ctm.map(|ctm| ctm.to_f32_array()),
+    }
+}
+
 /// Applies a translated [`NestedEvent`] to [`KylverState`], [`SsdHoverState`], and
 /// [`SsdButtonTracker`], routing SSD hover updates and pointer chrome actions while keeping
 /// press/release pairs symmetric and respecting active grabs, `Mod+Drag`, popups, and obstructing
@@ -930,10 +1029,16 @@ pub fn apply_nested_event(
         NestedEvent::Resized { width, height } => {
             let clamped_w = width.max(1);
             let clamped_h = height.max(1);
-            let logical_w = i32::try_from(clamped_w).unwrap_or(i32::MAX);
-            let logical_h = i32::try_from(clamped_h).unwrap_or(i32::MAX);
-            state.resize_output(Size::new(logical_w, logical_h));
+            let phys_w = i32::try_from(clamped_w).unwrap_or(i32::MAX);
+            let phys_h = i32::try_from(clamped_h).unwrap_or(i32::MAX);
+            state.resize_output(Size::new(phys_w, phys_h));
             outcome.resized = Some((clamped_w, clamped_h));
+            outcome.needs_redraw = true;
+        }
+        NestedEvent::ScaleFactorChanged { scale_factor } => {
+            let scale_120 = scale_factor_to_scale_120(scale_factor);
+            let _ = apply_nested_scale_120(state, scale_120);
+            outcome.scale_120_changed = Some(scale_120);
             outcome.needs_redraw = true;
         }
         NestedEvent::RedrawRequested => {
@@ -1309,12 +1414,15 @@ fn sync_nested_window_dimensions(
     let width = phys.width.max(1);
     let height = phys.height.max(1);
     input_adapter.set_window_size(width, height);
-    let logical_size = Size::new(
-        i32::try_from(width).unwrap_or(i32::MAX),
-        i32::try_from(height).unwrap_or(i32::MAX),
-    );
-    if state.core.output_size() != logical_size {
-        state.resize_output(logical_size);
+    let current_phys = state
+        .primary_output()
+        .map(|out| (out.info.width, out.info.height));
+    if current_phys != Some((width, height)) {
+        let phys_size = Size::new(
+            i32::try_from(width).unwrap_or(i32::MAX),
+            i32::try_from(height).unwrap_or(i32::MAX),
+        );
+        state.resize_output(phys_size);
     }
     (width, height)
 }
@@ -1417,6 +1525,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let initial_phys = window.inner_size();
     let initial_w = initial_phys.width.max(1);
     let initial_h = initial_phys.height.max(1);
+    let initial_scale_120 = scale_factor_to_scale_120(window.scale_factor());
     let initial_size = Size::new(
         i32::try_from(initial_w).unwrap_or(i32::MAX),
         i32::try_from(initial_h).unwrap_or(i32::MAX),
@@ -1447,6 +1556,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.keybinds_path.clone(),
         config.settings_socket_path.clone(),
     )?;
+    let _ = apply_nested_scale_120(&mut state, initial_scale_120);
 
     let dmabuf_advertised = sync_vulkan_protocols(&mut state, panel_host.context());
 
@@ -1614,6 +1724,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 }
                 if let Some((w, h)) = outcome.resized {
                     surface_host.resize(panel_host.context(), w, h);
+                } else if outcome.scale_120_changed.is_some() {
+                    let (w, h) =
+                        sync_nested_window_dimensions(&window, &mut state, &mut input_adapter);
+                    surface_host.resize(panel_host.context(), w, h);
                 }
                 if let Some(icon) = outcome.ssd_cursor_icon {
                     window.set_cursor(map_ssd_cursor_icon(icon));
@@ -1626,7 +1740,17 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             state.poll_plugin_reloads();
             let _ = state.poll_capture_completions();
-            if state.take_pending_output_change().is_some() {
+            while let Some(change) = state.take_pending_output_change() {
+                if state
+                    .primary_output()
+                    .is_some_and(|primary| primary.info.name == change.name)
+                {
+                    let target_w = change.width.max(1);
+                    let target_h = change.height.max(1);
+                    if (target_w, target_h) != surface_host.size() {
+                        let _ = window.request_inner_size(PhysicalSize::new(target_w, target_h));
+                    }
+                }
                 needs_redraw = true;
             }
 
@@ -1797,14 +1921,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     let frame_view = frame
                         .texture
                         .create_view(&wgpu::TextureViewDescriptor::default());
-                    let output_id = state
-                        .primary_output()
-                        .map_or_else(|| state.core.focused_output(), |o| o.id);
-                    let color_plan =
-                        state.resolve_output_color_policy_for_night_light(output_id, false);
-                    let mut target_spec =
-                        OutputRenderTargetSpec::unscaled(output_id, surface_host.size());
-                    target_spec.color_matrix = color_plan.shader_ctm.map(|ctm| ctm.to_f32_array());
+                    let target_spec = build_nested_output_render_spec(&state, surface_host.size());
                     let render_res = scene.render_output_frame_into_view(
                         &mut state,
                         &mut panel_host,
@@ -1999,7 +2116,7 @@ mod tests {
 
     fn create_test_state(output_size: Size) -> (Display<KylverState>, KylverState) {
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
-        let state = KylverState::new(
+        let mut state = KylverState::new(
             display.handle(),
             "kylver-nested-unit-test".to_owned(),
             output_size,
@@ -2009,6 +2126,8 @@ mod tests {
             None,
         )
         .expect("init KylverState");
+        state.monitor_store = crate::monitors::MonitorConfigStore::in_memory();
+        state.night_light = crate::night_light::NightLightManager::in_memory();
         (display, state)
     }
 
@@ -3103,5 +3222,115 @@ mod tests {
             "left click on overview card must select it and exit overview"
         );
         assert_eq!(state.core.focused_window(), Some(win_id));
+    }
+
+    #[test]
+    fn scale_factor_to_scale_120_converts_and_clamps_cleanly() {
+        assert_eq!(scale_factor_to_scale_120(1.0), 120);
+        assert_eq!(scale_factor_to_scale_120(1.25), 150);
+        assert_eq!(scale_factor_to_scale_120(1.5), 180);
+        assert_eq!(scale_factor_to_scale_120(2.0), 240);
+        assert_eq!(scale_factor_to_scale_120(0.25), 60);
+        assert_eq!(scale_factor_to_scale_120(8.0), 480);
+        assert_eq!(scale_factor_to_scale_120(0.0), 120);
+        assert_eq!(scale_factor_to_scale_120(-1.5), 120);
+        assert_eq!(scale_factor_to_scale_120(f64::NAN), 120);
+        assert_eq!(scale_factor_to_scale_120(f64::INFINITY), 120);
+    }
+
+    #[test]
+    fn scale_factor_changed_updates_output_scale_and_render_spec() {
+        let (_display, mut state) = create_test_state(Size::new(2560, 1440));
+        let mut hover = SsdHoverState::new();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let policy = SsdNegotiationPolicy::default();
+        let adapter = NestedInputAdapter::new(2560, 1440, false);
+
+        let scale_ev = adapter.translate_scale_factor_changed(1.25);
+        let outcome =
+            apply_nested_event(scale_ev, &mut state, &mut hover, &mut ssd_buttons, policy);
+        assert!(outcome.needs_redraw);
+        assert_eq!(outcome.scale_120_changed, Some(150));
+
+        let primary = state.primary_output().expect("primary output");
+        assert_eq!(primary.info.scale_120, 150);
+        assert_eq!(primary.logical_size(), Size::new(2048, 1152));
+        assert_eq!(state.core.output_size(), Size::new(2048, 1152));
+
+        let spec = build_nested_output_render_spec(&state, (2560, 1440));
+        assert!((spec.scale - 1.25).abs() < 1e-4);
+        assert_eq!(spec.transform, OutputTransform::Normal);
+        assert_eq!(spec.physical_size, (2560, 1440));
+        assert_eq!(spec.logical_rect, Rect::new(0.0, 0.0, 2048.0, 1152.0));
+        assert!(spec.color_matrix.is_none());
+    }
+
+    #[test]
+    fn live_monitor_set_scale_transform_and_night_light_populate_nested_render_spec() {
+        use kylver_protocol::ipc::NightLightCommand;
+
+        let (_display, mut state) = create_test_state(Size::new(1920, 1080));
+        state.monitor_store = crate::monitors::MonitorConfigStore::in_memory();
+        let name = state
+            .primary_output()
+            .expect("primary output")
+            .info
+            .name
+            .clone();
+
+        // Apply live 1.5x fractional scale and 90-degree rotation via MonitorCommand::Set path.
+        let updated = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                Some(180),
+                Some(1),
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("apply_monitor_set");
+        assert_eq!(updated.scale_120, 180);
+        assert_eq!(updated.transform, 1);
+
+        // Enable Night Light at 3400K and finish its smooth toggle ramp so effective_kelvin == 3400.
+        let _ = state
+            .apply_night_light_command(NightLightCommand::Set {
+                temperature_k: Some(3400),
+                mode: Some("manual".to_owned()),
+                start_minute: None,
+                end_minute: None,
+                latitude_deg: None,
+                longitude_deg: None,
+                transition_mins: None,
+            })
+            .expect("night light set");
+        let _ = state
+            .apply_night_light_command(NightLightCommand::On)
+            .expect("night light on");
+        let far_future = Instant::now() + Duration::from_secs(5);
+        let _ = state.night_light.tick_at(far_future, 0, 0);
+
+        // Matching surface size uses exact logical rect (rotated 1920x1080 @ 1.5x -> 720x1280).
+        let spec = build_nested_output_render_spec(&state, (1920, 1080));
+        assert!((spec.scale - 1.5).abs() < 1e-4);
+        assert_eq!(spec.transform, OutputTransform::Rotate90);
+        assert_eq!(spec.logical_rect, Rect::new(0.0, 0.0, 720.0, 1280.0));
+        let ctm = spec
+            .color_matrix
+            .expect("warm Night Light must set shader color_matrix in nested backend");
+        assert!(
+            ctm[0] > ctm[8],
+            "warm 3400K CTM must attenuate blue relative to red: {ctm:?}"
+        );
+
+        // Transient physical swapchain mismatch derives logical size cleanly without panicking.
+        let transient = build_nested_output_render_spec(&state, (1500, 900));
+        assert_eq!(transient.physical_size, (1500, 900));
+        assert_eq!(transient.transform, OutputTransform::Rotate90);
+        assert_eq!(transient.logical_rect, Rect::new(0.0, 0.0, 600.0, 1000.0));
     }
 }

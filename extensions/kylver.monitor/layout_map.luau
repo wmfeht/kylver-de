@@ -15,8 +15,12 @@ export type MonitorInfo = {
 	description: string,
 	make: string?,
 	model: string?,
+	serial: string?,
 	internal: boolean,
 	focused: boolean,
+	enabled: boolean,
+	active_workspace: number?,
+	gamma_controlled: boolean,
 	width: number,
 	height: number,
 	refresh: number,
@@ -28,6 +32,7 @@ export type MonitorInfo = {
 	transform: number, -- 0=0°, 1=90°, 2=180°, 3=270°
 	brightness: number,
 	brightness_available: boolean?,
+	brightness_backend: string?,
 	mirror_of: string?,
 	ppi: number?,
 	width_mm: number?,
@@ -410,14 +415,22 @@ function LayoutMap.render(
 	for _, r in ipairs(proj.rects) do
 		local mon = monitors[r.index]
 		local is_selected = (r.index == selected_idx)
-		local fill = if is_selected then "accent.bg" else "surface.raised"
-		local stroke = if is_selected then "accent" else "border"
+		local is_enabled = (mon.enabled ~= false)
+		local fill = if not is_enabled
+			then "surface.base"
+			elseif is_selected then "accent.bg"
+			else "surface.raised"
+		local stroke = if is_selected then "accent" elseif not is_enabled then "border.muted" else "border"
 		local stroke_w = if is_selected then 1.5 else 1
 
 		local deg = LayoutMap.rotation_degrees(mon.transform)
 		local rot_tag = if deg ~= 0 then string.format(" %d°", deg) else ""
 		local label = string.format("%d · %s%s", r.index, mon.name, rot_tag)
-		local sub = if mirror then "Mirrored" else string.format("%d×%d", mon.width, mon.height)
+		local sub = if not is_enabled
+			then "Disabled"
+			elseif mon.mirror_of ~= nil and mon.mirror_of ~= "" then ("Mirrors " .. mon.mirror_of)
+			elseif mirror then "Mirrored"
+			else string.format("%d×%d", mon.width, mon.height)
 
 		table.insert(
 			stack_children,
@@ -432,6 +445,7 @@ function LayoutMap.render(
 				padding = { v = 2, h = 4 },
 				gap = 2,
 				bg = fill,
+				opacity = if is_enabled then 1.0 else 0.55,
 				border_color = stroke,
 				border_width = stroke_w,
 				radius = 4,
@@ -440,12 +454,12 @@ function LayoutMap.render(
 				ui.text(label, {
 					font_size = 10,
 					font_weight = if is_selected then "semibold" else "medium",
-					color = if is_selected then "accent.fg" else "bar.fg",
+					color = if is_selected and is_enabled then "accent.fg" else "bar.fg",
 					ellipsize = true,
 				}),
 				ui.text(sub, {
 					font_size = 9,
-					color = if is_selected then "bar.fg" else "text.muted",
+					color = if is_selected and is_enabled then "bar.fg" else "text.muted",
 					ellipsize = true,
 				}),
 			})

@@ -973,6 +973,13 @@ export type WindowSummary = {
 	fullscreen: boolean,
 }
 
+export type OutputModeSummary = {
+	width: number,
+	height: number,
+	refresh_mhz: number,
+	preferred: boolean?,
+}
+
 export type OutputSummary = {
 	name: string,
 	width: number,
@@ -980,6 +987,56 @@ export type OutputSummary = {
 	refresh_mhz: number,
 	scale_120: number,
 	focused: boolean,
+	x: number?,
+	y: number?,
+	transform: number?,
+	physical_width_mm: number?,
+	physical_height_mm: number?,
+	internal: boolean?,
+	make: string?,
+	model: string?,
+	serial: string?,
+	description: string?,
+	mirror_of: string?,
+	available_modes: { OutputModeSummary }?,
+	enabled: boolean?,
+	active_workspace: number?,
+	gamma_controlled: boolean?,
+}
+
+export type NightLightMode = "off" | "manual" | "schedule" | "auto-solar" | string
+
+export type NightLightSnapshot = {
+	enabled: boolean,
+	active: boolean,
+	mode: NightLightMode,
+	effective_kelvin: number,
+	target_night_kelvin: number,
+	hardware_ctm_active: boolean,
+	yielded_outputs: { string },
+	next_transition_unix: number?,
+}
+
+export type NightLightPatch = {
+	enabled: boolean?,
+	temperature_k: number?,
+	mode: NightLightMode?,
+}
+
+export type MonitorSetPatch = {
+	name: string?,
+	monitor: string?,
+	width: number?,
+	height: number?,
+	refresh_mhz: number?,
+	refresh: number?,
+	scale_120: number?,
+	scale: number?,
+	transform: number?,
+	x: number?,
+	y: number?,
+	mirror_of: string?,
+	enabled: boolean?,
 }
 
 export type PanelSummary = {
@@ -1015,6 +1072,7 @@ export type CompositorSnapshot = {
 	windows: { WindowSummary },
 	outputs: { OutputSummary },
 	panels: { PanelSummary },
+	night_light: NightLightSnapshot?,
 	brightness_by_connector: { [string]: DisplayBrightnessInfo }?,
 	locked: boolean?,
 	dpms_on: boolean?,
@@ -1034,6 +1092,7 @@ export type ShellCompositorModule = {
 	focus_window: (window_id: number) -> JsonValue,
 	close_window: (window_id: number) -> JsonValue,
 	toggle_float: (window_id: number) -> JsonValue,
+	set_monitor: (patch: MonitorSetPatch) -> JsonValue,
 	brightness_get: (
 		connectorOrParams: (string | { connector: string?, monitor: string?, name: string? })?
 	) -> DisplayBrightnessInfo,
@@ -1045,6 +1104,8 @@ export type ShellCompositorModule = {
 		deltaOrParams: number | { delta: number, connector: string?, monitor: string? },
 		connector: string?
 	) -> DisplayBrightnessInfo,
+	night_light_get: () -> NightLightSnapshot,
+	night_light_set: (patch: NightLightPatch) -> JsonValue,
 	on_event: (eventOrCb: string | TopicCallback?, cb: TopicCallback?) -> (),
 	on_change: (cb: TopicCallback?) -> (),
 }
