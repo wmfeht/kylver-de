@@ -166,7 +166,7 @@ pub fn kylver_data_dirs(env: &XdgEnv, subdir: &str) -> Vec<PathBuf> {
 
     if let Some(data_home) = env.data_home() {
         let candidate = join_kylver_subdir(&data_home, subdir);
-        push_unique(&mut dirs, candidate);
+        push_unique_promote(&mut dirs, candidate);
     }
 
     dirs
@@ -222,10 +222,10 @@ pub fn kylver_layered_asset_dirs(
 /// `theme.toml` (e.g. `/usr/share/kylver/shell.toml` -> `/usr/local/share/kylver/shell.toml` ->
 /// `~/.local/share/kylver/shell.toml`).
 ///
-/// Returns an empty list if `rel_file` is empty.
+/// Returns an empty list if `rel_file` is empty or an absolute path.
 #[must_use]
 pub fn kylver_data_file_candidates(env: &XdgEnv, rel_file: &str) -> Vec<PathBuf> {
-    if rel_file.is_empty() {
+    if rel_file.is_empty() || Path::new(rel_file).is_absolute() {
         return Vec::new();
     }
     kylver_data_dirs(env, "")
@@ -253,7 +253,8 @@ fn resolve_xdg_home(
     home: Option<&Path>,
     home_suffix: &str,
 ) -> Option<PathBuf> {
-    if let Some(dir) = non_empty_path(explicit) {
+    // Per XDG Base Directory Specification, relative paths in XDG_*_HOME are invalid and ignored.
+    if let Some(dir) = non_empty_path(explicit).filter(|dir| dir.is_absolute()) {
         return Some(normalize_lexical(dir));
     }
     non_empty_path(home).map(|h| normalize_lexical(&h.join(home_suffix)))
@@ -607,6 +608,81 @@ mod tests {
             ]
         );
         assert!(kylver_data_file_candidates(&env, "").is_empty());
+        assert!(kylver_data_file_candidates(&env, "/etc/kylver/shell.toml").is_empty());
+    }
+
+    #[test]
+    fn xdg_env_rejects_relative_xdg_homes_with_and_without_home() {
+        let with_home = XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_config_home: Some(PathBuf::from("relative/config")),
+            xdg_data_home: Some(PathBuf::from("./data")),
+            xdg_state_home: Some(PathBuf::from("../state")),
+            xdg_cache_home: Some(PathBuf::from("cache")),
+            ..XdgEnv::default()
+        };
+        assert_eq!(
+            with_home.config_home(),
+            Some(PathBuf::from("/home/alice/.config"))
+        );
+        assert_eq!(
+            with_home.data_home(),
+            Some(PathBuf::from("/home/alice/.local/share"))
+        );
+        assert_eq!(
+            with_home.state_home(),
+            Some(PathBuf::from("/home/alice/.local/state"))
+        );
+        assert_eq!(
+            with_home.cache_home(),
+            Some(PathBuf::from("/home/alice/.cache"))
+        );
+
+        let without_home = XdgEnv {
+            home: None,
+            ..with_home
+        };
+        assert_eq!(without_home.config_home(), None);
+        assert_eq!(without_home.data_home(), None);
+        assert_eq!(without_home.state_home(), None);
+        assert_eq!(without_home.cache_home(), None);
+    }
+
+    #[test]
+    fn kylver_data_dirs_promotes_xdg_data_home_above_xdg_data_dirs_and_exe_prefix() {
+        let env = XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_data_home: Some(PathBuf::from("/home/alice/.local/share")),
+            xdg_data_dirs: Some("/usr/local/share:/home/alice/.local/share:/usr/share".to_owned()),
+            exe_dir: Some(PathBuf::from("/opt/kylver/bin")),
+            ..XdgEnv::default()
+        };
+
+        assert_eq!(
+            kylver_data_dirs(&env, "themes"),
+            vec![
+                PathBuf::from("/usr/share/kylver/themes"),
+                PathBuf::from("/usr/local/share/kylver/themes"),
+                PathBuf::from("/opt/kylver/share/kylver/themes"),
+                PathBuf::from("/home/alice/.local/share/kylver/themes"),
+            ]
+        );
+    }
+
+    #[test]
+    fn kylver_data_dirs_deduplicates_lexical_parent_and_trailing_slash_paths() {
+        let env = XdgEnv {
+            xdg_data_dirs: Some("/opt/a/sub/..:/opt/b/:/opt/a/:/opt/b/nested/..".to_owned()),
+            ..XdgEnv::default()
+        };
+
+        assert_eq!(
+            kylver_data_dirs(&env, "extensions"),
+            vec![
+                PathBuf::from("/opt/b/kylver/extensions"),
+                PathBuf::from("/opt/a/kylver/extensions"),
+            ]
+        );
     }
 
     #[test]

@@ -129,7 +129,10 @@ mod tests {
         use super::client::kylver_shell_panel_v1::Event as PanelEvent;
         use wayland_client::Proxy;
 
-        assert_eq!(KylverShellManagerV1::interface().version, 2);
+        let iface = KylverShellManagerV1::interface();
+        assert_eq!(iface.version, 2);
+        assert_eq!(iface.requests[12].name, "quit_session");
+        assert_eq!(iface.requests[12].since, 2);
         let _assert_quit_session: fn(&KylverShellManagerV1) = KylverShellManagerV1::quit_session;
 
         assert_eq!(PanelRole::Bar as u32, 0);
@@ -245,7 +248,10 @@ mod tests {
         use super::server::kylver_shell_panel_v1::Request as PanelRequest;
         use wayland_server::Resource;
 
-        assert_eq!(KylverShellManagerV1::interface().version, 2);
+        let iface = KylverShellManagerV1::interface();
+        assert_eq!(iface.version, 2);
+        assert_eq!(iface.requests[12].name, "quit_session");
+        assert_eq!(iface.requests[12].since, 2);
 
         assert_eq!(PanelRole::Bar as u32, 0);
         assert_eq!(PanelRole::Notification as u32, 5);
