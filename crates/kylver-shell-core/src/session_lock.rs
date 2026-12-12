@@ -87,8 +87,16 @@ pub const MAX_WALLPAPER_DIM: u32 = 16_384;
 /// Maximum allocation budget for decoding a wallpaper image (256 MiB).
 pub const MAX_WALLPAPER_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 
-/// Maximum target output render dimension accepted for blurred wallpaper preparation.
+/// Maximum target output render dimension accepted for blurred wallpaper preparation and lock
+/// surface configures.
 pub const MAX_TARGET_RENDER_DIM: u32 = 16_384;
+
+/// Returns `true` if `ext_session_lock_surface_v1::Event::Configure` dimensions are non-zero and
+/// within [`MAX_TARGET_RENDER_DIM`].
+#[must_use]
+pub const fn is_valid_lock_configure_dimensions(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= MAX_TARGET_RENDER_DIM && height <= MAX_TARGET_RENDER_DIM
+}
 
 /// Maximum cached scaled/blurred wallpaper resolutions kept in memory per renderer.
 const MAX_WALLPAPER_CACHE_ENTRIES: usize = 8;
@@ -2050,8 +2058,11 @@ impl ShmFrameBuffer {
         width: u32,
         height: u32,
     ) -> Option<Self> {
-        let w = width.max(1);
-        let h = height.max(1);
+        if !is_valid_lock_configure_dimensions(width, height) {
+            return None;
+        }
+        let w = width;
+        let h = height;
         let stride = w.checked_mul(4)?;
         let byte_len = stride.checked_mul(h)? as usize;
         let size_i32 = i32::try_from(byte_len).ok()?;
@@ -2759,7 +2770,10 @@ impl WaylandLockState {
                     }
                 }
                 LockSurfaceBackend::Shm { .. } => {
-                    if let Some(shm) = self.shm.clone() {
+                    if let Some(shm) = self.shm.clone()
+                        && let Some(buf_idx) = slot.acquire_free_shm_buffer(&shm, qh, width, height)
+                        && let LockSurfaceBackend::Shm { buffers, .. } = &mut slot.backend
+                    {
                         let pixels = render_shm_fallback_xrgb8888(
                             width,
                             height,
@@ -2771,18 +2785,14 @@ impl WaylandLockState {
                             error_message.is_some(),
                             if is_primary { shake_x } else { 0.0 },
                         );
-                        if let Some(buf_idx) = slot.acquire_free_shm_buffer(&shm, qh, width, height)
-                            && let LockSurfaceBackend::Shm { buffers, .. } = &mut slot.backend
-                        {
-                            let buf = &mut buffers[buf_idx];
-                            if buf.write_pixels(&pixels) {
-                                buf.mark_busy();
-                                slot.surface.attach(Some(&buf.buffer), 0, 0);
-                                slot.surface
-                                    .damage_buffer(0, 0, width as i32, height as i32);
-                                slot.surface.commit();
-                                committed = true;
-                            }
+                        let buf = &mut buffers[buf_idx];
+                        if buf.write_pixels(&pixels) {
+                            buf.mark_busy();
+                            slot.surface.attach(Some(&buf.buffer), 0, 0);
+                            slot.surface
+                                .damage_buffer(0, 0, width as i32, height as i32);
+                            slot.surface.commit();
+                            committed = true;
                         }
                     }
                 }
@@ -3332,6 +3342,18 @@ impl Dispatch<WlKeyboard, ()> for WaylandLockState {
                     }
                 }
             }
+            wl_keyboard::Event::Enter { surface, .. } => {
+                if let Some(&output_id) = state.surface_id_to_output.get(&surface.id()) {
+                    let changed = state
+                        .shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .on_output_focused(output_id);
+                    if changed {
+                        state.repaint_all_surfaces(qh);
+                    }
+                }
+            }
             wl_keyboard::Event::Leave { .. } => {
                 state.cancel_key_repeat();
             }
@@ -3370,6 +3392,9 @@ impl Dispatch<WlKeyboard, ()> for WaylandLockState {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.repeat_rate = rate;
                 state.repeat_delay_ms = delay;
+                if rate <= 0 {
+                    state.cancel_key_repeat();
+                }
             }
             wl_keyboard::Event::Key {
                 key,
@@ -3548,21 +3573,29 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for WaylandLockState {
             height,
         } = event
         {
+            if !is_valid_lock_configure_dimensions(width, height) {
+                tracing::warn!(
+                    output_id = *output_id,
+                    serial,
+                    width,
+                    height,
+                    "ignoring invalid ext_session_lock_surface_v1 configure dimensions"
+                );
+                return;
+            }
             lock_surface.ack_configure(serial);
-            let w = width.max(1);
-            let h = height.max(1);
             if let Some(slot) = state.surfaces.get_mut(output_id) {
-                slot.configured_size = Some((w, h));
+                slot.configured_size = Some((width, height));
             }
             if let Some(out) = state.outputs.get_mut(output_id) {
-                out.width = w;
-                out.height = h;
+                out.width = width;
+                out.height = height;
                 let name = out.name.clone();
                 state
                     .shared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .on_output_added(*output_id, name, w, h);
+                    .on_output_added(*output_id, name, width, height);
             }
             state.render_and_commit_surface(*output_id, qh);
         }
@@ -3968,5 +4001,69 @@ mod tests {
 
         st.password_dot_count = 100;
         assert_eq!(st.displayed_dot_count(), MAX_DISPLAYED_PASSWORD_DOTS);
+    }
+
+    #[test]
+    fn configure_dimension_guard_rejects_zero_and_oversized_dimensions() {
+        assert!(!is_valid_lock_configure_dimensions(0, 0));
+        assert!(!is_valid_lock_configure_dimensions(0, 1080));
+        assert!(!is_valid_lock_configure_dimensions(1920, 0));
+        assert!(!is_valid_lock_configure_dimensions(
+            MAX_TARGET_RENDER_DIM + 1,
+            1080
+        ));
+        assert!(!is_valid_lock_configure_dimensions(
+            1920,
+            MAX_TARGET_RENDER_DIM + 1
+        ));
+
+        assert!(is_valid_lock_configure_dimensions(1, 1));
+        assert!(is_valid_lock_configure_dimensions(1920, 1080));
+        assert!(is_valid_lock_configure_dimensions(
+            MAX_TARGET_RENDER_DIM,
+            MAX_TARGET_RENDER_DIM
+        ));
+    }
+
+    #[test]
+    fn load_bounded_avatar_validates_image_video_and_size_caps() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // Missing file -> None.
+        assert!(load_bounded_avatar(&tmp.path().join("missing.png"), 64).is_none());
+
+        // Empty file -> None.
+        let empty = tmp.path().join("empty.png");
+        std::fs::write(&empty, b"").expect("write empty");
+        assert!(load_bounded_avatar(&empty, 64).is_none());
+
+        // Video extension -> skipped before decode.
+        let vid = tmp.path().join("face.mp4");
+        std::fs::write(&vid, b"fake video bytes").expect("write fake video");
+        assert!(load_bounded_avatar(&vid, 64).is_none());
+
+        // Oversized file (> MAX_AVATAR_FILE_BYTES) -> rejected via metadata check before decode.
+        let big = tmp.path().join("huge.png");
+        let f = File::create(&big).expect("create huge file");
+        f.set_len(MAX_AVATAR_FILE_BYTES + 1)
+            .expect("extend huge file");
+        drop(f);
+        assert!(load_bounded_avatar(&big, 64).is_none());
+
+        // Valid rectangular PNG -> center-cropped & resized to square target_px × target_px.
+        let png = tmp.path().join("face.png");
+        let img = ImageBuffer::from_fn(80, 40, |x, y| {
+            Rgba([(x * 3) as u8, (y * 6) as u8, 200, 255])
+        });
+        img.save(&png).expect("save avatar png");
+
+        // Invalid target sizes rejected.
+        assert!(load_bounded_avatar(&png, 0).is_none());
+        assert!(load_bounded_avatar(&png, 513).is_none());
+
+        let loaded = load_bounded_avatar(&png, 56).expect("valid avatar loads");
+        assert_eq!(loaded.width, 56);
+        assert_eq!(loaded.height, 56);
+        assert_eq!(loaded.rgba.len(), 56 * 56 * 4);
     }
 }

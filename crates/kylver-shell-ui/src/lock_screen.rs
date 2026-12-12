@@ -43,6 +43,16 @@ pub const AVATAR_SIZE_PX: f32 = 56.0;
 /// Minimum WCAG non-text / interactive component contrast ratio enforced on dark and light themes.
 pub const MIN_LOCK_CONTRAST_RATIO: f32 = 3.0;
 
+/// Diameter of each masked password dot in logical pixels (sized so 32 dots + caret fit inside
+/// the password field without colliding with the submit button).
+const PASSWORD_DOT_SIZE_PX: f32 = 6.0;
+
+/// Horizontal spacing between masked password dots in logical pixels.
+const PASSWORD_DOT_GAP_PX: f32 = 3.5;
+
+/// Width of the password input caret bar in logical pixels.
+const PASSWORD_CARET_WIDTH_PX: f32 = 2.0;
+
 /// Maximum displayed characters for the compact media track pill before ellipsizing.
 const MAX_MEDIA_LABEL_CHARS: usize = 40;
 
@@ -542,11 +552,15 @@ impl LockScreenView {
     }
 
     fn build_backdrop(state: &LockSurfaceState, pal: &LockScreenPalette) -> El {
+        // Always paint an opaque theme gradient base beneath any optional `pixels_fit` wallpaper
+        // layer so `kylver_rune_surface_v1` (where `ImageAtlas` pixel uploads are not yet
+        // transported) keeps full dark & light WCAG contrast instead of showing black under scrim.
         let mut layer = el()
             .key("lock-backdrop")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            .linear_gradient(PI, [(0.0, pal.gradient_top), (1.0, pal.gradient_bottom)])
             .on_press(|s: &mut LockSurfaceState| {
                 if s.pending_power_confirm.is_some() {
                     s.push_action(LockUiAction::DismissPowerConfirm);
@@ -569,9 +583,6 @@ impl LockScreenView {
                         .h_full()
                         .fill(pal.wallpaper_scrim),
                 );
-        } else {
-            layer =
-                layer.linear_gradient(PI, [(0.0, pal.gradient_top), (1.0, pal.gradient_bottom)]);
         }
 
         layer
@@ -765,7 +776,9 @@ impl LockScreenView {
             children.push(banner);
         }
 
-        let card_body = col().w_full().padding(20.0).gap(14.0).children(children);
+        // `panel_card_frame_with_effects` already applies `14.0 px` outer padding; adding `6.0 px`
+        // here yields a clean `20.0 px` total visual inset (`380.0 px` usable field width).
+        let card_body = col().w_full().padding(6.0).gap(14.0).children(children);
 
         let card = panel_card_frame_with_effects(
             "lock-auth-card",
@@ -797,29 +810,34 @@ impl LockScreenView {
         pstyle: PanelStyle,
     ) -> El {
         let avatar_radius = resolve_pill_radius(AVATAR_SIZE_PX * 0.5, pstyle.corner_radius);
-        let avatar_el = if let Some(px) = state.avatar_pixels.as_ref() {
-            el().key("lock-user-avatar-image")
-                .size(AVATAR_SIZE_PX, AVATAR_SIZE_PX)
-                .clip_rounded(avatar_radius)
-                .border(1.0, pal.pill_border)
-                .pixels_fit(px, SurfaceFit::Fill)
-        } else {
-            let initials_style = scale_text_style(
-                TextStyle::new(20.0, 600.0).family(Family::Mono).lh(24.0),
-                pstyle.font_scale,
+        let initials_style = scale_text_style(
+            TextStyle::new(20.0, 600.0).family(Family::Mono).lh(24.0),
+            pstyle.font_scale,
+        );
+        // Always paint the accent-tinted initials base underneath any optional `pixels_fit`
+        // avatar overlay so `kylver_rune_surface_v1` never renders an empty circle.
+        let mut avatar_el = el()
+            .key("lock-user-avatar-initials")
+            .size(AVATAR_SIZE_PX, AVATAR_SIZE_PX)
+            .radius(avatar_radius)
+            .fill(pal.avatar_bg)
+            .border(1.0, pal.submit_border)
+            .center()
+            .child(
+                text(state.user_initials())
+                    .font(initials_style)
+                    .color(pal.avatar_ink),
             );
-            el().key("lock-user-avatar-initials")
-                .size(AVATAR_SIZE_PX, AVATAR_SIZE_PX)
-                .radius(avatar_radius)
-                .fill(pal.avatar_bg)
-                .border(1.0, pal.submit_border)
-                .center()
-                .child(
-                    text(state.user_initials())
-                        .font(initials_style)
-                        .color(pal.avatar_ink),
-                )
-        };
+        if let Some(px) = state.avatar_pixels.as_ref() {
+            avatar_el = avatar_el.child(
+                el().key("lock-user-avatar-image")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .clip_rounded(avatar_radius)
+                    .pixels_fit(px, SurfaceFit::Fill),
+            );
+        }
 
         let name_style = scale_text_style(
             TextStyle::new(16.0, 600.0).family(Family::Sans).lh(21.0),
@@ -874,7 +892,18 @@ impl LockScreenView {
             pstyle.font_scale,
         );
 
-        let mut input_content = row().items_center().gap(5.0).grow(1.0);
+        let content_gap = if !state.verifying && dot_count > 0 {
+            PASSWORD_DOT_GAP_PX
+        } else {
+            6.0
+        };
+        let mut input_content = row()
+            .key("lock-password-content")
+            .items_center()
+            .gap(content_gap)
+            .grow(1.0)
+            .min_w(0.0)
+            .clip_rounded(0.0);
         if state.verifying {
             input_content = input_content
                 .child(icon_el(IconName::Clock, 15.0, pal.field_placeholder_ink))
@@ -887,7 +916,7 @@ impl LockScreenView {
             input_content = input_content
                 .child(
                     el().key("lock-password-caret")
-                        .w(2.0)
+                        .w(PASSWORD_CARET_WIDTH_PX)
                         .h(18.0)
                         .radius(1.0)
                         .fill(look.accent),
@@ -898,14 +927,17 @@ impl LockScreenView {
                         .color(pal.field_placeholder_ink),
                 );
         } else {
-            let dot_radius = resolve_pill_radius(3.5, pstyle.corner_radius);
+            let dot_radius = resolve_pill_radius(PASSWORD_DOT_SIZE_PX * 0.5, pstyle.corner_radius);
             for _ in 0..dot_count {
-                input_content =
-                    input_content.child(el().size(7.0, 7.0).radius(dot_radius).fill(pal.field_ink));
+                input_content = input_content.child(
+                    el().size(PASSWORD_DOT_SIZE_PX, PASSWORD_DOT_SIZE_PX)
+                        .radius(dot_radius)
+                        .fill(pal.field_ink),
+                );
             }
             input_content = input_content.child(
                 el().key("lock-password-caret")
-                    .w(2.0)
+                    .w(PASSWORD_CARET_WIDTH_PX)
                     .h(18.0)
                     .radius(1.0)
                     .fill(look.accent),
@@ -945,7 +977,7 @@ impl LockScreenView {
             .key("lock-password-field")
             .w_full()
             .h(PASSWORD_FIELD_HEIGHT)
-            .pl(14.0)
+            .pl(12.0)
             .pr(6.0)
             .items_center()
             .gap(8.0)
@@ -1240,5 +1272,178 @@ mod tests {
         );
         assert_eq!(truncate_label("Short", 40), "Short");
         assert_eq!(truncate_label("0123456789", 5), "0123…");
+    }
+
+    #[test]
+    fn wallpaper_and_avatar_preserve_opaque_gradient_and_initials_bases() {
+        use kylver_shell_core::RgbaImageBuffer;
+        use std::sync::Arc;
+
+        for slug in ["kylver-dark", "kylver-light"] {
+            let tokens = preset_by_name(slug).expect("preset");
+            let look = KylverLook::from_tokens(&tokens);
+            let pal = LockScreenPalette::from_look(&look);
+
+            // Even if `pixels_fit` renders transparent over `kylver_rune_surface_v1`, the scrim
+            // composited over the opaque gradient base must retain >= 3.0:1 WCAG contrast!
+            let fallback_scrim_bg = composite_srgb_over(pal.wallpaper_scrim, pal.gradient_top);
+            assert!(
+                linear_contrast_ratio(pal.hero_clock_ink, fallback_scrim_bg)
+                    >= MIN_LOCK_CONTRAST_RATIO,
+                "{slug}: hero clock contrast over scrim+gradient fell below 3.0:1"
+            );
+            assert!(
+                linear_contrast_ratio(pal.hero_date_ink, fallback_scrim_bg)
+                    >= MIN_LOCK_CONTRAST_RATIO,
+                "{slug}: hero date contrast over scrim+gradient fell below 3.0:1"
+            );
+
+            let mut state = sample_state(tokens, true);
+            let wp = Arc::new(RgbaImageBuffer {
+                width: 4,
+                height: 4,
+                rgba: vec![120; 4 * 4 * 4],
+            });
+            state.set_wallpaper(Some(wp));
+            let av = Arc::new(RgbaImageBuffer {
+                width: 4,
+                height: 4,
+                rgba: vec![200; 4 * 4 * 4],
+            });
+            state.avatar_pixels = Some(av.to_rune_pixels());
+            state.avatar = Some(av);
+
+            let mut rt = CpuPanelRuntime::new(
+                "test-opaque-bases",
+                state,
+                lock_screen_view,
+                (1280.0, 720.0),
+                1.0,
+            )
+            .expect("create runtime");
+            let meta = rt
+                .step_frame(0.016, PanelGlassSpec::default())
+                .expect("step")
+                .expect("meta");
+            assert!(meta.instance_count > 10);
+
+            // Verify both base elements and overlay elements exist in the laid-out tree.
+            assert!(rt.runtime().find("lock-backdrop").is_some());
+            assert!(rt.runtime().find("lock-wallpaper-image").is_some());
+            assert!(rt.runtime().find("lock-wallpaper-scrim").is_some());
+            assert!(rt.runtime().find("lock-user-avatar-initials").is_some());
+            assert!(rt.runtime().find("lock-user-avatar-image").is_some());
+        }
+    }
+
+    #[test]
+    fn max_32_password_dots_fit_inside_field_without_colliding_with_submit_button() {
+        // Exact layout budget: 420 card - 28 frame pad - 12 body pad = 380 field width;
+        // minus 12 pl - 6 pr - 8 gap - 32 submit button - 3 border = 319 px content budget.
+        let required_dots_width = (MAX_DISPLAYED_PASSWORD_DOTS as f32) * PASSWORD_DOT_SIZE_PX
+            + (MAX_DISPLAYED_PASSWORD_DOTS as f32) * PASSWORD_DOT_GAP_PX
+            + PASSWORD_CARET_WIDTH_PX;
+        assert!(
+            required_dots_width <= 319.0,
+            "32 dots + caret ({required_dots_width:.1} px) exceed 319 px field content width"
+        );
+
+        let mut state = sample_state(SemanticTokens::dark_default(), true);
+        state.password_dot_count = MAX_DISPLAYED_PASSWORD_DOTS;
+        let mut rt = CpuPanelRuntime::new(
+            "test-32-dots",
+            state,
+            lock_screen_view,
+            (1280.0, 720.0),
+            1.0,
+        )
+        .expect("create runtime");
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("step 32-dot frame");
+
+        let (caret_x, _) = rt
+            .runtime()
+            .find("lock-password-caret")
+            .expect("caret must be laid out");
+        let (submit_x, _) = rt
+            .runtime()
+            .find("lock-submit-button")
+            .expect("submit button must be laid out");
+        // Submit button is 32 px wide (left edge = submit_x - 16); caret center must remain
+        // strictly left of the submit button's left edge.
+        assert!(
+            caret_x + PASSWORD_CARET_WIDTH_PX * 0.5 < submit_x - 16.0,
+            "caret center ({caret_x:.1}) collided with submit button (center {submit_x:.1})"
+        );
+    }
+
+    #[test]
+    fn pointer_clicks_dispatch_submit_power_tap_and_backdrop_dismiss() {
+        use rune::PointerButton;
+
+        let mut state = sample_state(SemanticTokens::dark_default(), true);
+        state.password_dot_count = 4;
+        let mut rt =
+            CpuPanelRuntime::new("test-clicks", state, lock_screen_view, (1280.0, 720.0), 1.0)
+                .expect("create runtime");
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("initial layout");
+
+        let click_at = |rt: &mut CpuPanelRuntime<LockSurfaceState>, x: f32, y: f32| {
+            rt.pointer_move(x, y);
+            rt.pointer_button(x, y, PointerButton::Primary, true);
+            rt.pointer_button(x, y, PointerButton::Primary, false);
+            let _ = rt
+                .step_frame(0.016, PanelGlassSpec::default())
+                .expect("step after click");
+            rt.inspect_state(LockSurfaceState::drain_actions)
+        };
+
+        // 1. Clicking inline submit arrow queues SubmitPassword.
+        let (sx, sy) = rt
+            .runtime()
+            .find("lock-submit-button")
+            .expect("submit button laid out");
+        assert_eq!(
+            click_at(&mut rt, sx, sy),
+            vec![LockUiAction::SubmitPassword]
+        );
+
+        // 2. Clicking Reboot pill queues PowerTap(Reboot), then arming + clicking backdrop
+        //    queues DismissPowerConfirm.
+        let (rx, ry) = rt
+            .runtime()
+            .find("lock-power-reboot")
+            .expect("reboot pill laid out");
+        assert_eq!(
+            click_at(&mut rt, rx, ry),
+            vec![LockUiAction::PowerTap(LockPowerAction::Reboot)]
+        );
+
+        rt.update_state(|s, _| {
+            s.pending_power_confirm = Some(LockPowerAction::Reboot);
+            true
+        });
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("step armed state");
+
+        // Second tap on Reboot pill while armed also dispatches PowerTap(Reboot).
+        let (rx2, ry2) = rt
+            .runtime()
+            .find("lock-power-reboot")
+            .expect("armed reboot pill laid out");
+        assert_eq!(
+            click_at(&mut rt, rx2, ry2),
+            vec![LockUiAction::PowerTap(LockPowerAction::Reboot)]
+        );
+
+        // Clicking open backdrop area cancels armed confirmation.
+        assert_eq!(
+            click_at(&mut rt, 40.0, 40.0),
+            vec![LockUiAction::DismissPowerConfirm]
+        );
     }
 }

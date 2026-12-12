@@ -46,8 +46,8 @@ pub use session_lock::{
     MAX_TARGET_RENDER_DIM, MAX_WALLPAPER_DECODE_ALLOC, MAX_WALLPAPER_DIM, MAX_WALLPAPER_FILE_BYTES,
     NativeSessionLocker, POWER_CONFIRM_WINDOW, PowerConfirmState, PowerTapOutcome, RgbaImageBuffer,
     SHAKE_AMPLITUDE_PX, SHAKE_ANIMATION_DURATION, SessionLockError, WallpaperBackdrop,
-    current_hostname, default_lock_view, dispatch_logind_power_action, is_video_extension,
-    load_bounded_avatar,
+    current_hostname, default_lock_view, dispatch_logind_power_action,
+    is_valid_lock_configure_dimensions, is_video_extension, load_bounded_avatar,
 };
 pub use signals::{ReceivedSignal, ShutdownSignalWatcher, SignalTrigger};
 pub use surface::{
