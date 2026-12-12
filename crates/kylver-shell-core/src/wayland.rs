@@ -1350,6 +1350,23 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                     }
                 }
             }
+            kylver_shell_manager_v1::Event::DpmsChanged {
+                output_name,
+                powered,
+            } => {
+                tracing::debug!(
+                    output_name = %output_name,
+                    powered = powered != 0,
+                    "received kylver_shell_manager_v1.dpms_changed"
+                );
+            }
+            kylver_shell_manager_v1::Event::LockStateChanged { locked, secure } => {
+                tracing::debug!(
+                    locked = locked != 0,
+                    secure = secure != 0,
+                    "received kylver_shell_manager_v1.lock_state_changed"
+                );
+            }
             _ => {}
         }
     }

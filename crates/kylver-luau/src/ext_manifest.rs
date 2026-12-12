@@ -155,6 +155,9 @@ pub enum ExtensionCapability {
     /// Interact with XDG Desktop Portal ScreenCast source-picker requests.
     #[serde(rename = "portal", alias = "Portal")]
     Portal,
+    /// Query session lock status and request compositor-supervised session lock.
+    #[serde(rename = "lock", alias = "Lock")]
+    Lock,
 }
 
 impl ExtensionCapability {
@@ -189,6 +192,7 @@ impl ExtensionCapability {
             Self::Capture => "capture",
             Self::Polkit => "polkit",
             Self::Portal => "portal",
+            Self::Lock => "lock",
         }
     }
 }

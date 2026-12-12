@@ -1016,6 +1016,8 @@ export type CompositorSnapshot = {
 	outputs: { OutputSummary },
 	panels: { PanelSummary },
 	brightness_by_connector: { [string]: DisplayBrightnessInfo }?,
+	locked: boolean?,
+	dpms_on: boolean?,
 }
 
 export type ShellCompositorModule = {
@@ -1600,6 +1602,20 @@ export type ShellPortalModule = {
 	on_change: (cb: TopicCallback?) -> (),
 }
 
+export type LockStatus = {
+	locked: boolean,
+	dpms_on: boolean?,
+	phase: ("unlocked" | "locking" | "locked" | "locked-crashed" | string)?,
+}
+
+export type ShellLockModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	status: () -> LockStatus,
+	is_locked: () -> boolean,
+	lock: () -> boolean,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
 export type ShellModule = {
 	on: (topic: string, cb: TopicCallback?) -> (),
 	log: ShellLogModule,
@@ -1628,6 +1644,7 @@ export type ShellModule = {
 	bluetooth: ShellBluetoothModule,
 	polkit: ShellPolkitModule,
 	portal: ShellPortalModule,
+	lock: ShellLockModule,
 }
 
 declare ui: UiModule

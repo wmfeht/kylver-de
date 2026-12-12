@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use kylver_core::{LidCloseAction, PowerButtonAction};
 use kylver_tokens::{XdgEnv, kylver_data_file_candidates};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +48,16 @@ pub const MIN_SCROLLBAR_HOVER_WIDTH: u32 = 6;
 pub const MAX_SCROLLBAR_HOVER_WIDTH: u32 = 24;
 /// Maximum configurable idle timeout in seconds (24 hours).
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
+/// Default dimmed screen brightness percentage during idle dimming (`1..=100`).
+pub const DEFAULT_IDLE_DIM_PERCENT: u32 = 20;
+/// Minimum allowed idle dim brightness percentage (`1..=100`).
+pub const MIN_IDLE_DIM_PERCENT: u32 = 1;
+/// Maximum allowed idle dim brightness percentage (`1..=100`).
+pub const MAX_IDLE_DIM_PERCENT: u32 = 100;
+/// Default DPMS output power-off timeout in seconds (`0` disables).
+pub const DEFAULT_DPMS_SECS: u64 = 300;
+/// Default automatic system suspend timeout in seconds (`0` disables).
+pub const DEFAULT_SUSPEND_SECS: u64 = 0;
 
 /// `[general]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,27 +516,105 @@ impl ScrollbarsConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdleConfig {
-    /// Screensaver/dim timeout in seconds (`0` disables, clamped `0..=86400`).
+    /// Screensaver/dim timeout in seconds (`0` disables, clamped `0..=86400`; accepts `dim_secs`
+    /// alias).
+    #[serde(alias = "dim_secs")]
     pub screensaver_secs: u64,
-    /// Screen lock timeout in seconds (`0` disables, clamped `0..=86400`).
+    /// Target screen brightness percentage during idle dimming (`1..=100`, default `20`).
+    pub dim_percent: u32,
+    /// Display power-off (DPMS) timeout in seconds (`0` disables, clamped `0..=86400`, default
+    /// `300`).
+    pub dpms_secs: u64,
+    /// Screen lock timeout in seconds (`0` disables, clamped `0..=86400`, default `300`).
     pub lock_secs: u64,
+    /// Automatic system suspend timeout in seconds (`0` disables, clamped `0..=86400`, default
+    /// `0`).
+    pub suspend_secs: u64,
+    /// Restrict automatic idle suspend to battery power only (default `true`).
+    pub suspend_on_battery_only: bool,
 }
 
 impl Default for IdleConfig {
     fn default() -> Self {
         Self {
             screensaver_secs: DEFAULT_SCREENSAVER_SECS,
+            dim_percent: DEFAULT_IDLE_DIM_PERCENT,
+            dpms_secs: DEFAULT_DPMS_SECS,
             lock_secs: DEFAULT_LOCK_SECS,
+            suspend_secs: DEFAULT_SUSPEND_SECS,
+            suspend_on_battery_only: true,
         }
     }
 }
 
 impl IdleConfig {
-    /// Returns a normalized copy with timeouts clamped to `0..=86400` seconds.
+    /// Returns a normalized copy with timeouts clamped to `0..=86400` seconds and `dim_percent`
+    /// clamped to `1..=100`.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.screensaver_secs = self.screensaver_secs.min(MAX_IDLE_TIMEOUT_SECS);
+        self.dim_percent = self
+            .dim_percent
+            .clamp(MIN_IDLE_DIM_PERCENT, MAX_IDLE_DIM_PERCENT);
+        self.dpms_secs = self.dpms_secs.min(MAX_IDLE_TIMEOUT_SECS);
         self.lock_secs = self.lock_secs.min(MAX_IDLE_TIMEOUT_SECS);
+        self.suspend_secs = self.suspend_secs.min(MAX_IDLE_TIMEOUT_SECS);
+        self
+    }
+}
+
+/// `[lock]` section of `~/.config/kylver/shell.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockConfig {
+    /// Optional explicit Linux-PAM service name override (defaults to `None`, which auto-resolves
+    /// `kylver-lock` then `login`). Blank strings normalize to `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pam_service: Option<String>,
+    /// Lock the session automatically before system suspend (`PrepareForSleep`, default `true`).
+    pub lock_on_sleep: bool,
+    /// Lock the session immediately when returning from another Linux VT (default `false`).
+    pub lock_on_vt_return: bool,
+    /// Allow hardware media and brightness keys (`XF86Audio*`, `XF86MonBrightness*`) while locked
+    /// (default `true`).
+    pub allow_media_keys: bool,
+    /// Allow `Ctrl+Alt+F1..F12` VT switching while locked (default `true`).
+    pub allow_vt_switch_while_locked: bool,
+    /// Show the MPRIS now-playing media widget on the built-in lock screen (default `true`).
+    pub show_media_widget: bool,
+    /// Show suspend/reboot/shutdown action pills on the built-in lock screen (default `true`).
+    pub show_power_pills: bool,
+    /// Action triggered when a laptop lid is closed (default [`LidCloseAction::LockAndSuspend`]).
+    pub lid_close_action: LidCloseAction,
+    /// Action triggered when the hardware power button is pressed (default
+    /// [`PowerButtonAction::ShowPowerMenu`]).
+    pub power_button_action: PowerButtonAction,
+}
+
+impl Default for LockConfig {
+    fn default() -> Self {
+        Self {
+            pam_service: None,
+            lock_on_sleep: true,
+            lock_on_vt_return: false,
+            allow_media_keys: true,
+            allow_vt_switch_while_locked: true,
+            show_media_widget: true,
+            show_power_pills: true,
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            power_button_action: PowerButtonAction::ShowPowerMenu,
+        }
+    }
+}
+
+impl LockConfig {
+    /// Returns a normalized copy with `pam_service` trimmed and blank strings collapsed to `None`.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.pam_service = self
+            .pam_service
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         self
     }
 }
@@ -721,8 +810,10 @@ pub struct ShellConfig {
     pub scrollbars: ScrollbarsConfig,
     /// Native desktop notification daemon and toast configuration.
     pub notifications: NotificationsConfig,
-    /// Screensaver and lock timeout configuration.
+    /// Screensaver, dim, DPMS, lock, and suspend timeout configuration.
     pub idle: IdleConfig,
+    /// Session lock screen, PAM service, and hardware switch policy configuration.
+    pub lock: LockConfig,
     /// Luau shell extension enablement and per-extension setting overrides.
     pub extensions: ExtensionsConfig,
 }
@@ -879,6 +970,7 @@ impl ShellConfig {
             scrollbars: self.scrollbars.normalized(),
             notifications: self.notifications.clamped(),
             idle: self.idle.normalized(),
+            lock: self.lock.normalized(),
             extensions: self.extensions.normalized(),
         }
     }
@@ -1519,5 +1611,106 @@ lock_secs = 600
             .save_atomic(Path::new(SYSTEM_SHELL_CONFIG_PATH))
             .expect_err("save_atomic must refuse SYSTEM_SHELL_CONFIG_PATH");
         assert!(matches!(err, ServiceError::Config(_)));
+    }
+
+    #[test]
+    fn idle_and_lock_config_toml_round_trip_aliases_and_clamping() {
+        let defaults = ShellConfig::from_toml_str("").expect("empty toml parses");
+        assert_eq!(defaults.idle.screensaver_secs, DEFAULT_SCREENSAVER_SECS);
+        assert_eq!(defaults.idle.dim_percent, DEFAULT_IDLE_DIM_PERCENT);
+        assert_eq!(defaults.idle.dpms_secs, DEFAULT_DPMS_SECS);
+        assert_eq!(defaults.idle.lock_secs, DEFAULT_LOCK_SECS);
+        assert_eq!(defaults.idle.suspend_secs, DEFAULT_SUSPEND_SECS);
+        assert!(defaults.idle.suspend_on_battery_only);
+
+        assert_eq!(defaults.lock.pam_service, None);
+        assert!(defaults.lock.lock_on_sleep);
+        assert!(!defaults.lock.lock_on_vt_return);
+        assert!(defaults.lock.allow_media_keys);
+        assert!(defaults.lock.allow_vt_switch_while_locked);
+        assert!(defaults.lock.show_media_widget);
+        assert!(defaults.lock.show_power_pills);
+        assert_eq!(
+            defaults.lock.lid_close_action,
+            LidCloseAction::LockAndSuspend
+        );
+        assert_eq!(
+            defaults.lock.power_button_action,
+            PowerButtonAction::ShowPowerMenu
+        );
+
+        // Verify `dim_secs` alias, kebab-case & snake_case enum parsing, and value clamping.
+        let aliased = ShellConfig::from_toml_str(
+            r#"
+[idle]
+dim_secs = 90
+dim_percent = 0
+dpms_secs = 999999
+lock_secs = 420
+suspend_secs = 999999
+suspend_on_battery_only = false
+
+[lock]
+pam_service = "   "
+lock_on_sleep = false
+lock_on_vt_return = true
+allow_media_keys = false
+allow_vt_switch_while_locked = false
+show_media_widget = false
+show_power_pills = false
+lid_close_action = "disable_internal_panel"
+power_button_action = "lock"
+"#,
+        )
+        .expect("aliased idle & lock toml parses");
+
+        assert_eq!(aliased.idle.screensaver_secs, 90);
+        assert_eq!(aliased.idle.dim_percent, MIN_IDLE_DIM_PERCENT);
+        assert_eq!(aliased.idle.dpms_secs, MAX_IDLE_TIMEOUT_SECS);
+        assert_eq!(aliased.idle.lock_secs, 420);
+        assert_eq!(aliased.idle.suspend_secs, MAX_IDLE_TIMEOUT_SECS);
+        assert!(!aliased.idle.suspend_on_battery_only);
+
+        assert_eq!(aliased.lock.pam_service, None);
+        assert!(!aliased.lock.lock_on_sleep);
+        assert!(aliased.lock.lock_on_vt_return);
+        assert!(!aliased.lock.allow_media_keys);
+        assert!(!aliased.lock.allow_vt_switch_while_locked);
+        assert!(!aliased.lock.show_media_widget);
+        assert!(!aliased.lock.show_power_pills);
+        assert_eq!(
+            aliased.lock.lid_close_action,
+            LidCloseAction::DisableInternalPanel
+        );
+        assert_eq!(aliased.lock.power_button_action, PowerButtonAction::Lock);
+
+        // High dim_percent clamps to 100 and explicit pam_service trims whitespace & round-trips.
+        let custom = ShellConfig::from_toml_str(
+            r#"
+[idle]
+screensaver_secs = 120
+dim_percent = 250
+dpms_secs = 240
+lock_secs = 300
+suspend_secs = 1800
+suspend_on_battery_only = true
+
+[lock]
+pam_service = "  kylver-lock  "
+lid_close_action = "lock-only"
+power_button_action = "suspend"
+"#,
+        )
+        .expect("custom idle & lock toml parses");
+        assert_eq!(custom.idle.dim_percent, MAX_IDLE_DIM_PERCENT);
+        assert_eq!(custom.lock.pam_service.as_deref(), Some("kylver-lock"));
+        assert_eq!(custom.lock.lid_close_action, LidCloseAction::LockOnly);
+        assert_eq!(custom.lock.power_button_action, PowerButtonAction::Suspend);
+
+        let serialized = custom
+            .to_toml_string_pretty()
+            .expect("serialize shell.toml");
+        let reparsed = ShellConfig::from_toml_str(&serialized).expect("reparse shell.toml");
+        assert_eq!(reparsed, custom);
     }
 }

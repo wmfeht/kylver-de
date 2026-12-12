@@ -15,7 +15,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="3">
+  <interface name="kylver_shell_manager_v1" version="4">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -63,6 +63,16 @@
       <entry name="none" value="0" summary="panel never takes keyboard focus"/>
       <entry name="on_demand" value="1" summary="panel takes keyboard focus when clicked or focused"/>
       <entry name="exclusive" value="2" summary="panel holds exclusive keyboard grab while visible"/>
+    </enum>
+
+    <enum name="dpms_mode" since="4">
+      <description summary="requested display power management state">
+        Specifies whether display outputs should be powered off, powered on, or
+        toggled from their current DPMS state.
+      </description>
+      <entry name="off" value="0" summary="power display outputs off"/>
+      <entry name="on" value="1" summary="power display outputs on"/>
+      <entry name="toggle" value="2" summary="toggle current display output power state"/>
     </enum>
 
     <request name="create_panel">
@@ -185,6 +195,22 @@
       <arg name="mode" type="string" summary="scheduling mode name (off, manual, schedule, auto-solar), or empty to keep current"/>
     </request>
 
+    <request name="set_dpms" since="4">
+      <description summary="set or toggle display output DPMS power state">
+        Requests the compositor to power display outputs on, off, or toggle their
+        DPMS state. An empty `output_name` targets all connected outputs.
+      </description>
+      <arg name="mode" type="uint" enum="dpms_mode" summary="requested DPMS power mode"/>
+      <arg name="output_name" type="string" summary="target connector name, or empty for all outputs"/>
+    </request>
+
+    <request name="request_lock" since="4">
+      <description summary="request compositor-supervised session lock">
+        Asks the compositor to immediately lock the user session, censor outputs,
+        and ensure a session locker is active.
+      </description>
+    </request>
+
     <event name="state_snapshot">
       <description summary="push updated compositor state snapshot to the shell">
         Delivers a JSON-encoded `CompositorSnapshot` whenever workspace, layout,
@@ -267,6 +293,23 @@
         starts or stops, or a capture error occurs.
       </description>
       <arg name="event_json" type="string" summary="JSON-encoded CaptureEventPayload"/>
+    </event>
+
+    <event name="dpms_changed" since="4">
+      <description summary="notify the shell that an output DPMS power state changed">
+        Sent when a display output's DPMS power state transitions on or off.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="powered" type="uint" summary="non-zero when powered on, zero when powered off"/>
+    </event>
+
+    <event name="lock_state_changed" since="4">
+      <description summary="notify the shell of session lock and security readiness transitions">
+        Sent when the compositor session lock state or frame-commit security
+        readiness changes.
+      </description>
+      <arg name="locked" type="uint" summary="non-zero when the session is locked"/>
+      <arg name="secure" type="uint" summary="non-zero when lock surfaces are committed on all outputs"/>
     </event>
   </interface>
 

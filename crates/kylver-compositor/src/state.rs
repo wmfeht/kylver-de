@@ -1370,6 +1370,8 @@ impl KylverState {
             shell_supervisor_state: Some(self.shell_supervisor_status.as_str().to_owned()),
             shell_restart_count: Some(self.shell_restart_count),
             xwayland_restart_count: Some(self.xwayland_restart_count),
+            locked: self.core.is_locked(),
+            dpms_on: self.core.is_dpms_on(),
         }
     }
 
@@ -2787,6 +2789,23 @@ impl KylverState {
             }
             Effect::WorkspacesMigrated { .. } => {
                 self.sync_all_window_output_memberships();
+                self.needs_redraw = true;
+            }
+            Effect::LockSession => {
+                debug!("received Effect::LockSession (ext-session-lock-v1 wired in WP-02-2)");
+                self.needs_redraw = true;
+            }
+            Effect::RespawnBuiltInLocker => {
+                debug!(
+                    "received Effect::RespawnBuiltInLocker (locker supervisor wired in WP-02-8)"
+                );
+                self.needs_redraw = true;
+            }
+            Effect::ApplyDpms { powered } => {
+                debug!(
+                    powered,
+                    "received Effect::ApplyDpms (DRM DPMS hardware power control wired in WP-02-4)"
+                );
                 self.needs_redraw = true;
             }
         }
