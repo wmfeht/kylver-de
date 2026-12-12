@@ -148,6 +148,7 @@ use crate::{
     perf::PerfMonitor,
     rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
     shell_protocol::{ShellProtocolState, panel_layer_rank},
+    shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
     syncobj::{
         SyncobjInitStatus, build_vulkan_dmabuf_feedback, clear_surface_sync_points,
         evaluate_syncobj_readiness, snapshot_surface_sync_points,
@@ -328,6 +329,9 @@ pub struct ClientState {
     /// Whether this Wayland client is the privileged out-of-process `kylver-shell` daemon
     /// allowed to see and bind `kylver_shell_manager_v1`.
     pub is_trusted_shell: bool,
+    /// Verified peer PID when authenticated externally via `SO_PEERCRED` in
+    /// [`ShellOwnershipMode::ExternalSystemd`] mode.
+    pub trusted_shell_pid: Option<i32>,
 }
 
 impl ClientState {
@@ -337,6 +341,18 @@ impl ClientState {
         Self {
             compositor_state: CompositorClientState::default(),
             is_trusted_shell: true,
+            trusted_shell_pid: None,
+        }
+    }
+
+    /// Constructs a privileged [`ClientState`] for an externally authenticated
+    /// `kylver-shell.service` peer identified by `SO_PEERCRED`.
+    #[must_use]
+    pub fn trusted_external_shell(pid: i32) -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            is_trusted_shell: true,
+            trusted_shell_pid: Some(pid),
         }
     }
 }
@@ -350,6 +366,7 @@ impl ClientData for ClientState {
         if self.is_trusted_shell {
             warn!(
                 ?client_id,
+                trusted_shell_pid = ?self.trusted_shell_pid,
                 ?reason,
                 "trusted kylver-shell Wayland client disconnected"
             );
@@ -404,6 +421,14 @@ pub struct KylverState {
     pub theme_store: ThemeStore,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
+    /// Active shell ownership mode reported in [`CompositorSnapshot`].
+    pub shell_ownership_mode: ShellOwnershipMode,
+    /// Live shell supervisor state reported in [`CompositorSnapshot`].
+    pub shell_supervisor_status: SupervisorStatus,
+    /// Cumulative number of compositor-initiated `kylver-shell` restarts in this session.
+    pub shell_restart_count: u32,
+    /// Cumulative number of compositor-initiated XWayland restarts in this session.
+    pub xwayland_restart_count: u32,
     /// Unprivileged `kylver_rune_surface_v1` protocol server state for standalone GPU-free
     /// `xdg_toplevel` apps rendering via `memfd` Rune rings.
     pub rune_surfaces: RuneSurfaceState,
@@ -707,7 +732,7 @@ impl KylverState {
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
-            display_handle.create_global::<Self, KylverShellManagerV1, ()>(1, ());
+            display_handle.create_global::<Self, KylverShellManagerV1, ()>(2, ());
         let _rune_surface_manager_global =
             display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
@@ -810,6 +835,10 @@ impl KylverState {
             theme_watcher,
             theme_store,
             shell,
+            shell_ownership_mode: ShellOwnershipMode::Disabled,
+            shell_supervisor_status: SupervisorStatus::Disabled,
+            shell_restart_count: 0,
+            xwayland_restart_count: 0,
             rune_surfaces,
             capture,
             perf: PerfMonitor::new(),
@@ -1286,8 +1315,24 @@ impl KylverState {
             overview,
             compositor_fps: perf_snap.fps,
             compositor_cpu_tenths: perf_snap.cpu_tenths,
-            ..CompositorSnapshot::default()
+            shell_ownership_mode: Some(self.shell_ownership_mode.as_str().to_owned()),
+            shell_supervisor_state: Some(self.shell_supervisor_status.as_str().to_owned()),
+            shell_restart_count: Some(self.shell_restart_count),
+            xwayland_restart_count: Some(self.xwayland_restart_count),
         }
+    }
+
+    /// Synchronizes live [`crate::shell_supervisor::ShellSupervisor`] ownership mode, status, and
+    /// restart count into [`KylverState`] telemetry fields exposed by [`Self::compositor_snapshot`].
+    pub fn sync_shell_supervisor_telemetry(
+        &mut self,
+        mode: ShellOwnershipMode,
+        status: SupervisorStatus,
+        restart_count: u32,
+    ) {
+        self.shell_ownership_mode = mode;
+        self.shell_supervisor_status = status;
+        self.shell_restart_count = restart_count;
     }
 
     /// Returns structured summaries of all managed top-level windows across all workspaces.

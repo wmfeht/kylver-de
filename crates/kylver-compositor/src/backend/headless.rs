@@ -646,6 +646,7 @@ fn run_loop(
                                 binary_hint.as_deref(),
                                 &arg_refs,
                                 &data.state.socket_name,
+                                &[],
                             )
                             .map(|(_client, child)| child);
                             let _ = reply.send(res);
