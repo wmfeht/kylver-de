@@ -11,9 +11,9 @@ use std::{
 };
 
 use kylver_core::{
-    Action, CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, Effect, GesturePhase,
-    KeyChord, KeyModifiers, OutputId, OutputInsets, Rect, ResizeEdges, Size, SpringConfig,
-    SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
+    Action, CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, DpmsMode, Effect,
+    GesturePhase, KeyChord, KeyModifiers, OutputId, OutputInsets, Rect, ResizeEdges, Size,
+    SpringConfig, SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier};
 use kylver_luau::{
@@ -46,6 +46,7 @@ use smithay::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
             GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
             KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+            Switch, SwitchState, SwitchToggleEvent,
         },
         renderer::{
             sync::Fence,
@@ -53,11 +54,11 @@ use smithay::{
         },
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_drm_syncobj, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
-    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
-    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
-    delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_keyboard_grab,
-    delegate_xwayland_shell,
+    delegate_drm_syncobj, delegate_fractional_scale, delegate_idle_inhibit, delegate_output,
+    delegate_pointer_constraints, delegate_primary_selection, delegate_relative_pointer,
+    delegate_seat, delegate_shm, delegate_single_pixel_buffer, delegate_viewporter,
+    delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
         find_popup_root_surface, utils::under_from_surface_tree,
@@ -107,6 +108,7 @@ use smithay::{
         fractional_scale::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
+        idle_inhibit::IdleInhibitManagerState,
         output::{OutputHandler, OutputManagerState},
         pointer_constraints::{
             PointerConstraint, PointerConstraintsHandler, PointerConstraintsState,
@@ -147,6 +149,7 @@ use crate::{
     capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
+    idle::IdleTracker,
     monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig},
     night_light::NightLightManager,
     output_management::{self, OutputManagementState},
@@ -539,9 +542,22 @@ pub struct KylverState {
     pub relative_pointer_state: RelativePointerManagerState,
     /// `zwp_pointer_constraints_v1` global state (pointer lock & confinement for games).
     pub pointer_constraints_state: PointerConstraintsState,
+    /// `zwp_idle_inhibit_manager_v1` global state.
+    pub idle_inhibit_state: IdleInhibitManagerState,
+    /// Runtime `ext-idle-notify-v1` (v2) notification timers and reference-counted inhibiting
+    /// surfaces.
+    pub idle_tracker: IdleTracker,
     /// Runtime `ext-session-lock-v1` session tracker, per-output lock surfaces, and locked key
     /// policy.
     pub session_lock: SessionLockRuntime,
+    /// Optional connector name captured from `kylver_shell_manager_v1.set_dpms` while dispatching
+    /// `Action::SetDpms`.
+    pending_dpms_target_output: Option<String>,
+    /// Latest `(powered, optional_output_name)` DPMS transition emitted by `Effect::ApplyDpms` for
+    /// hardware/nested backends to consume.
+    pending_dpms_apply: Option<(bool, Option<String>)>,
+    /// Last `(locked, secure)` tuple broadcast via `kylver_shell_manager_v1.lock_state_changed`.
+    last_broadcast_lock_state: (bool, bool),
     /// `xwayland_shell_v1` global state associating X11 windows with `wl_surface`s.
     pub xwayland_shell_state: XWaylandShellState,
     /// `zwp_xwayland_keyboard_grab_manager_v1` global state (for X11 games / Steam).
@@ -781,12 +797,15 @@ impl KylverState {
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&display_handle);
+        crate::idle::register_idle_notify_global(&display_handle);
+        let idle_tracker = IdleTracker::new();
         crate::session_lock::register_session_lock_global(&display_handle);
         let session_lock = SessionLockRuntime::new();
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
-            display_handle.create_global::<Self, KylverShellManagerV1, ()>(3, ());
+            display_handle.create_global::<Self, KylverShellManagerV1, ()>(4, ());
         let _rune_surface_manager_global =
             display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
@@ -924,7 +943,12 @@ impl KylverState {
             cursor_shape_state,
             relative_pointer_state,
             pointer_constraints_state,
+            idle_inhibit_state,
+            idle_tracker,
             session_lock,
+            pending_dpms_target_output: None,
+            pending_dpms_apply: None,
+            last_broadcast_lock_state: (false, false),
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             xwm: None,
@@ -1244,6 +1268,8 @@ impl KylverState {
             self.sync_all_window_output_memberships();
             self.push_shell_state_snapshot();
         }
+        self.sync_lock_state_broadcast();
+        self.recompute_idle_inhibition(Instant::now());
         self.decorations_dirty = true;
         self.needs_redraw = true;
     }
@@ -1894,6 +1920,7 @@ impl KylverState {
             self.sync_shell_keyboard_focus();
             let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
             self.refresh_pointer_focus(time_ms);
+            self.recompute_idle_inhibition(Instant::now());
             self.push_shell_state_snapshot();
             self.needs_redraw = true;
         }
@@ -2124,12 +2151,129 @@ impl KylverState {
             return Some(win_id);
         }
         if let Some(popup) = self.popups.find_popup(&root)
-            && let Ok(toplevel_root) = find_popup_root_surface(&popup)
-            && let Some(&win_id) = self.surface_to_window.get(&toplevel_root.id())
+            && let Ok(mut toplevel_root) = find_popup_root_surface(&popup)
         {
-            return Some(win_id);
+            while let Some(parent) = get_parent(&toplevel_root) {
+                toplevel_root = parent;
+            }
+            if let Some(&win_id) = self.surface_to_window.get(&toplevel_root.id()) {
+                return Some(win_id);
+            }
         }
         None
+    }
+
+    /// Evaluates whether `surface` is currently visible on an active output for
+    /// `zwp_idle_inhibit_manager_v1` purposes.
+    ///
+    /// While the session is locked, background windows and desktop shell panels are censored and
+    /// never inhibit idle; only a live `ext_session_lock_surface_v1` that explicitly created an
+    /// inhibitor counts as visible.
+    #[must_use]
+    pub fn is_surface_visible_for_idle_inhibit(&self, surface: &WlSurface) -> bool {
+        if !surface.is_alive() {
+            return false;
+        }
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+
+        if self.core.is_locked() {
+            return self
+                .session_lock
+                .live_surfaces()
+                .any(|entry| entry.lock_surface.wl_surface().id() == root.id());
+        }
+
+        if let Some(win_id) = self.window_id_for_surface(&root) {
+            return self.core.window(win_id).is_some_and(|w| {
+                self.core.is_workspace_visible(w.workspace)
+                    && !w.desired_pose.hidden
+                    && w.desired_pose.opacity > 0.01
+            });
+        }
+
+        let panel_root = self
+            .popups
+            .find_popup(&root)
+            .and_then(|popup| find_popup_root_surface(&popup).ok())
+            .map(|mut r| {
+                while let Some(parent) = get_parent(&r) {
+                    r = parent;
+                }
+                r
+            })
+            .unwrap_or(root);
+
+        self.shell
+            .panel_for_surface(&panel_root)
+            .is_some_and(|panel| {
+                panel.visible
+                    && panel
+                        .output_id
+                        .is_none_or(|oid| self.outputs.get(oid).is_none_or(|out| out.enabled))
+            })
+    }
+
+    /// Prunes dead `zwp_idle_inhibit_manager_v1` surfaces, recomputes effective visibility across
+    /// active workspaces, visible shell panels, and active lock surfaces, and updates
+    /// [`Self::idle_tracker`] inhibition state at `now`.
+    pub fn recompute_idle_inhibition(&mut self, now: Instant) {
+        let _ = self.idle_tracker.prune_dead_inhibitors();
+        if self.idle_tracker.inhibitor_surface_count() == 0 && !self.idle_tracker.is_inhibited() {
+            return;
+        }
+        let any_visible = self
+            .idle_tracker
+            .inhibiting_surfaces()
+            .any(|surface| self.is_surface_visible_for_idle_inhibit(surface));
+        self.idle_tracker.set_inhibited(any_visible, now);
+    }
+
+    /// Records user input activity at `now`, resetting all `ext-idle-notify-v1` timers and
+    /// emitting `resumed` for any currently idled notifications.
+    pub fn notify_user_activity(&mut self, now: Instant) {
+        self.idle_tracker.notify_activity(now);
+    }
+
+    /// Returns the shortest remaining [`Duration`] until the next `ext-idle-notify-v1` deadline
+    /// at `now`, or `None` when no non-idled, uninhibited notifications are pending.
+    #[must_use]
+    pub fn next_idle_deadline(&self, now: Instant) -> Option<Duration> {
+        self.idle_tracker.next_deadline(now)
+    }
+
+    /// Reconciles `zwp_idle_inhibit_manager_v1` surface liveness/visibility and polls all
+    /// `ext-idle-notify-v1` timers at `now`, emitting `idled` events for expired deadlines.
+    pub fn poll_idle_notifications(&mut self, now: Instant) {
+        self.recompute_idle_inhibition(now);
+        let _ = self.idle_tracker.poll(now);
+    }
+
+    /// Dispatches a DPMS power request (from `kylver_shell_manager_v1.set_dpms` or control IPC)
+    /// targeting an optional connector name (`None` targets all connected outputs).
+    pub fn request_dpms(&mut self, mode: DpmsMode, target_output: Option<String>) {
+        self.pending_dpms_target_output = target_output;
+        self.dispatch(Action::SetDpms(mode));
+    }
+
+    /// Takes the latest pending `(powered, optional_output_name)` DPMS power state transition
+    /// emitted by [`Effect::ApplyDpms`] for hardware/nested backends to execute.
+    #[must_use]
+    pub fn take_pending_dpms_apply(&mut self) -> Option<(bool, Option<String>)> {
+        self.pending_dpms_apply.take()
+    }
+
+    /// Broadcasts `kylver_shell_manager_v1.lock_state_changed(locked, secure)` to v4+ shell
+    /// managers whenever `(self.core.is_locked(), self.is_session_lock_secure())` transitions.
+    pub(crate) fn sync_lock_state_broadcast(&mut self) {
+        let current = (self.core.is_locked(), self.is_session_lock_secure());
+        if current != self.last_broadcast_lock_state {
+            self.last_broadcast_lock_state = current;
+            self.shell
+                .broadcast_lock_state_changed(current.0, current.1);
+        }
     }
 
     /// Advances critically damped window pose and SSD decoration springs by elapsed frame time.
@@ -2841,9 +2985,29 @@ impl KylverState {
                 self.needs_redraw = true;
             }
             Effect::ApplyDpms { powered } => {
+                let target_output = self.pending_dpms_target_output.take();
+                self.pending_dpms_apply = Some((powered, target_output.clone()));
+                if let Some(ref output_name) = target_output {
+                    self.shell.broadcast_dpms_changed(output_name, powered);
+                } else {
+                    let output_names: Vec<String> = self
+                        .outputs
+                        .iter()
+                        .filter(|out| out.enabled)
+                        .map(|out| out.info.name.clone())
+                        .collect();
+                    if output_names.is_empty() {
+                        self.shell.broadcast_dpms_changed("", powered);
+                    } else {
+                        for output_name in output_names {
+                            self.shell.broadcast_dpms_changed(&output_name, powered);
+                        }
+                    }
+                }
                 debug!(
                     powered,
-                    "received Effect::ApplyDpms (DRM DPMS hardware power control wired in WP-02-4)"
+                    target_output = ?target_output,
+                    "applied Effect::ApplyDpms and broadcast v4 dpms_changed"
                 );
                 self.needs_redraw = true;
             }
@@ -4156,6 +4320,7 @@ impl KylverState {
         time_msec: u32,
         utime: u64,
     ) -> bool {
+        self.notify_user_activity(Instant::now());
         if self.core.is_overview_active() {
             let next = self.clamp_pointer(self.pointer_location + delta);
             self.handle_overview_pointer_motion(next, delta, time_msec);
@@ -4305,6 +4470,7 @@ impl KylverState {
 
     /// Applies a clamped pointer position to either an active grab or Wayland client pointer focus.
     pub fn apply_pointer_motion(&mut self, pos: Point<f64, Logical>, time_msec: u32) {
+        self.notify_user_activity(Instant::now());
         let prev = self.pointer_location;
         let pos = self.clamp_pointer(pos);
         let delta = pos - prev;
@@ -4586,6 +4752,9 @@ impl KylverState {
         const BTN_RIGHT: u32 = 0x111;
         const BTN_MIDDLE: u32 = 0x112;
 
+        if state == ButtonState::Pressed {
+            self.notify_user_activity(Instant::now());
+        }
         let serial = SERIAL_COUNTER.next_serial();
         if self.core.is_locked() {
             if state == ButtonState::Pressed
@@ -4792,6 +4961,9 @@ impl KylverState {
     /// Processes a raw XKB keycode press or release through the seat keyboard, VT switcher,
     /// overview keyboard interceptor, and Luau workflow keybind registry.
     pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
+        if key_state == KeyState::Pressed {
+            self.notify_user_activity(Instant::now());
+        }
         if self.core.is_locked() {
             let _ = self.poll_session_lock();
             self.sync_lock_keyboard_focus();
@@ -4956,6 +5128,7 @@ impl KylverState {
                 self.apply_pointer_button(event.button_code(), event.state(), event.time_msec());
             }
             InputEvent::PointerAxis { event } => {
+                self.notify_user_activity(Instant::now());
                 let source = event.source();
                 let horizontal_v120 = event.amount_v120(Axis::Horizontal);
                 let vertical_v120 = event.amount_v120(Axis::Vertical);
@@ -5036,6 +5209,7 @@ impl KylverState {
                 pointer.frame(self);
             }
             InputEvent::GestureSwipeBegin { event } => {
+                self.notify_user_activity(Instant::now());
                 if self.core.is_locked() {
                     self.active_swipe = None;
                     return;
@@ -5063,6 +5237,7 @@ impl KylverState {
                 }
             }
             InputEvent::GestureSwipeUpdate { event } => {
+                self.notify_user_activity(Instant::now());
                 if self.core.is_locked() {
                     self.active_swipe = None;
                     return;
@@ -5120,6 +5295,7 @@ impl KylverState {
                 }
             }
             InputEvent::GestureSwipeEnd { event } => {
+                self.notify_user_activity(Instant::now());
                 if self.core.is_locked() {
                     self.active_swipe = None;
                     return;
@@ -5156,6 +5332,27 @@ impl KylverState {
                     } else if swipe.accum_dy > 40.0 && overview_active {
                         self.dispatch(Action::CloseOverview { confirm: true });
                     }
+                }
+            }
+            InputEvent::GesturePinchBegin { .. }
+            | InputEvent::GesturePinchUpdate { .. }
+            | InputEvent::GesturePinchEnd { .. }
+            | InputEvent::GestureHoldBegin { .. }
+            | InputEvent::GestureHoldEnd { .. }
+            | InputEvent::TouchDown { .. }
+            | InputEvent::TouchMotion { .. }
+            | InputEvent::TouchUp { .. }
+            | InputEvent::TabletToolAxis { .. }
+            | InputEvent::TabletToolProximity { .. }
+            | InputEvent::TabletToolTip { .. }
+            | InputEvent::TabletToolButton { .. } => {
+                self.notify_user_activity(Instant::now());
+            }
+            InputEvent::SwitchToggle { event } => {
+                // Lid opened (`SwitchState::Off`) counts as user activity; lid closed
+                // (`SwitchState::On`) explicitly does NOT reset idle timers.
+                if event.switch() == Some(Switch::Lid) && event.state() == SwitchState::Off {
+                    self.notify_user_activity(Instant::now());
                 }
             }
             _ => {}
@@ -6454,6 +6651,7 @@ delegate_xdg_activation!(KylverState);
 delegate_cursor_shape!(KylverState);
 delegate_relative_pointer!(KylverState);
 delegate_pointer_constraints!(KylverState);
+delegate_idle_inhibit!(KylverState);
 delegate_xwayland_shell!(KylverState);
 delegate_xwayland_keyboard_grab!(KylverState);
 

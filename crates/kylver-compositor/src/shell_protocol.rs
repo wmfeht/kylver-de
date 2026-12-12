@@ -12,10 +12,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::Arc,
+    time::Instant,
 };
 
 use anyhow::Context;
-use kylver_core::{Action, OutputId, OutputInsets, WindowId};
+use kylver_core::{Action, DpmsMode, OutputId, OutputInsets, WindowId};
 use kylver_gpu::PanelId;
 use kylver_protocol::{
     ipc::{CaptureEventPayload, PanelSummary},
@@ -23,7 +24,8 @@ use kylver_protocol::{
     wayland::{
         server::{
             kylver_shell_manager_v1::{
-                self, Edge, KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+                self, DpmsMode as WireDpmsMode, Edge, KeyboardInteractivity, KylverShellManagerV1,
+                PanelLayer, PanelRole,
             },
             kylver_shell_panel_v1::{self, KylverShellPanelV1},
         },
@@ -551,6 +553,31 @@ impl ShellProtocolState {
         if let Ok(json) = serde_json::to_string(event) {
             for (_, manager) in &self.managers {
                 manager.capture_event(json.clone());
+            }
+        }
+    }
+
+    /// Broadcasts `kylver_shell_manager_v1.dpms_changed(output_name, powered)` to all live shell
+    /// managers bound at protocol version `>= 4`.
+    pub fn broadcast_dpms_changed(&mut self, output_name: &str, powered: bool) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let powered_u32 = u32::from(powered);
+        for (_, manager) in &self.managers {
+            if manager.version() >= 4 {
+                manager.dpms_changed(output_name.to_owned(), powered_u32);
+            }
+        }
+    }
+
+    /// Broadcasts `kylver_shell_manager_v1.lock_state_changed(locked, secure)` to all live shell
+    /// managers bound at protocol version `>= 4`.
+    pub fn broadcast_lock_state_changed(&mut self, locked: bool, secure: bool) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let locked_u32 = u32::from(locked);
+        let secure_u32 = u32::from(secure);
+        for (_, manager) in &self.managers {
+            if manager.version() >= 4 {
+                manager.lock_state_changed(locked_u32, secure_u32);
             }
         }
     }
@@ -1364,18 +1391,36 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 state.apply_shell_night_light(enabled != 0, temperature_k, &mode);
             }
             kylver_shell_manager_v1::Request::SetDpms { mode, output_name } => {
-                debug!(
+                let core_mode = match mode.into_result() {
+                    Ok(WireDpmsMode::Off) => DpmsMode::Off,
+                    Ok(WireDpmsMode::On) => DpmsMode::On,
+                    Ok(WireDpmsMode::Toggle) => DpmsMode::Toggle,
+                    _ => {
+                        warn!(
+                            client_id = ?client.id(),
+                            ?mode,
+                            output_name = %output_name,
+                            "ignoring kylver_shell_manager_v1.set_dpms with unknown mode"
+                        );
+                        return;
+                    }
+                };
+                info!(
                     client_id = ?client.id(),
-                    ?mode,
+                    mode = core_mode.as_str(),
                     output_name = %output_name,
-                    "received kylver_shell_manager_v1.set_dpms (deferred to WP-02-2/WP-02-4)"
+                    "trusted kylver-shell requested DPMS update via kylver_shell_manager_v1.set_dpms"
                 );
+                let target_output = (!output_name.trim().is_empty()).then_some(output_name);
+                state.request_dpms(core_mode, target_output);
             }
             kylver_shell_manager_v1::Request::RequestLock => {
-                debug!(
+                info!(
                     client_id = ?client.id(),
-                    "received kylver_shell_manager_v1.request_lock (deferred to WP-02-2)"
+                    already_locked = state.core.is_locked(),
+                    "trusted kylver-shell requested session lock via kylver_shell_manager_v1.request_lock"
                 );
+                state.dispatch(Action::LockSession);
             }
             kylver_shell_manager_v1::Request::Destroy => {
                 state.shell.remove_manager(resource);
@@ -1402,6 +1447,7 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
         state.sync_shell_exclusive_zone();
         state.sync_shell_keyboard_focus();
         state.refresh_pointer_focus(state.elapsed_ms());
+        state.recompute_idle_inhibition(Instant::now());
         state.needs_redraw = true;
     }
 }
@@ -1504,6 +1550,7 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                     let time_ms =
                         u32::try_from(state.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
                     state.refresh_pointer_focus(time_ms);
+                    state.recompute_idle_inhibition(Instant::now());
                     state.push_shell_state_snapshot();
                     state.needs_redraw = true;
                 }
@@ -1951,11 +1998,11 @@ mod tests {
 
         pump_shell_client(&mut display, &mut state, &conn, &mut queue, &mut client);
 
-        assert_eq!(client.advertised_manager_version, Some(3));
+        assert_eq!(client.advertised_manager_version, Some(4));
         let manager = client
             .manager
             .clone()
-            .expect("trusted client must bind kylver_shell_manager_v1 v3");
+            .expect("trusted client must bind kylver_shell_manager_v1");
         assert!(
             !client.snapshots.is_empty(),
             "initial bind must deliver a state_snapshot"
@@ -2457,5 +2504,603 @@ mod tests {
                 .and_then(|v| v.last()),
             Some(&(1440, 900, 120, "kylver-0".to_owned()))
         );
+    }
+
+    #[test]
+    fn manager_v4_set_dpms_request_lock_and_version_gated_broadcasts() {
+        use std::os::fd::AsFd;
+
+        use kylver_core::SessionLockPhase;
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::DpmsMode as ClientDpmsMode;
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use wayland_client::protocol::{
+            wl_buffer, wl_compositor, wl_output, wl_shm, wl_shm_pool, wl_surface,
+        };
+        use wayland_protocols::ext::session_lock::v1::client::{
+            ext_session_lock_manager_v1::{self, ExtSessionLockManagerV1},
+            ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
+            ext_session_lock_v1::{self, ExtSessionLockV1},
+        };
+
+        struct VersionedShellClient {
+            max_bind_version: u32,
+            advertised_version: Option<u32>,
+            manager: Option<ClientManager>,
+            dpms_events: Vec<(String, bool)>,
+            lock_events: Vec<(bool, bool)>,
+        }
+
+        impl VersionedShellClient {
+            fn new(max_bind_version: u32) -> Self {
+                Self {
+                    max_bind_version,
+                    advertised_version: None,
+                    manager: None,
+                    dpms_events: Vec::new(),
+                    lock_events: Vec::new(),
+                }
+            }
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for VersionedShellClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    state.advertised_version = Some(version);
+                    state.manager = Some(registry.bind::<ClientManager, _, _>(
+                        name,
+                        version.min(state.max_bind_version),
+                        qh,
+                        (),
+                    ));
+                }
+            }
+        }
+
+        impl Dispatch<ClientManager, ()> for VersionedShellClient {
+            fn event(
+                state: &mut Self,
+                _: &ClientManager,
+                event: ClientManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    ClientManagerEvent::DpmsChanged {
+                        output_name,
+                        powered,
+                    } => {
+                        state.dpms_events.push((output_name, powered != 0));
+                    }
+                    ClientManagerEvent::LockStateChanged { locked, secure } => {
+                        state.lock_events.push((locked != 0, secure != 0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct LockerClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
+            output: Option<wl_output::WlOutput>,
+            lock_mgr: Option<ExtSessionLockManagerV1>,
+            locked: bool,
+            configured: Option<(u32, u32, u32)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for LockerClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "wl_output" => {
+                            state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                        }
+                        "ext_session_lock_manager_v1" => {
+                            state.lock_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for LockerClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for LockerClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm::WlShm, ()> for LockerClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm::WlShm,
+                _: wl_shm::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm_pool::WlShmPool, ()> for LockerClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm_pool::WlShmPool,
+                _: wl_shm_pool::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for LockerClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_output::WlOutput, ()> for LockerClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_output::WlOutput,
+                _: wl_output::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtSessionLockManagerV1, ()> for LockerClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtSessionLockManagerV1,
+                _: ext_session_lock_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtSessionLockV1, ()> for LockerClient {
+            fn event(
+                state: &mut Self,
+                _: &ExtSessionLockV1,
+                event: ext_session_lock_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(event, ext_session_lock_v1::Event::Locked) {
+                    state.locked = true;
+                }
+            }
+        }
+        impl Dispatch<ExtSessionLockSurfaceV1, ()> for LockerClient {
+            fn event(
+                state: &mut Self,
+                surf: &ExtSessionLockSurfaceV1,
+                event: ext_session_lock_surface_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_session_lock_surface_v1::Event::Configure {
+                    serial,
+                    width,
+                    height,
+                } = event
+                {
+                    surf.ack_configure(serial);
+                    state.configured = Some((serial, width, height));
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shell-v4-test".to_owned(),
+            Size::new(640, 480),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (v3_srv, v3_cli) = UnixStream::pair().expect("v3 socket pair");
+        let _v3_handle = display
+            .handle()
+            .insert_client(v3_srv, Arc::new(ClientState::trusted_shell()))
+            .expect("insert v3 shell");
+        let v3_conn = Connection::from_socket(v3_cli).expect("connect v3 shell");
+        let mut v3_queue = v3_conn.new_event_queue::<VersionedShellClient>();
+        let v3_qh = v3_queue.handle();
+        let mut v3_client = VersionedShellClient::new(3);
+        let _v3_reg = v3_conn.display().get_registry(&v3_qh, ());
+
+        let (v4_srv, v4_cli) = UnixStream::pair().expect("v4 socket pair");
+        let _v4_handle = display
+            .handle()
+            .insert_client(v4_srv, Arc::new(ClientState::trusted_shell()))
+            .expect("insert v4 shell");
+        let v4_conn = Connection::from_socket(v4_cli).expect("connect v4 shell");
+        let mut v4_queue = v4_conn.new_event_queue::<VersionedShellClient>();
+        let v4_qh = v4_queue.handle();
+        let mut v4_client = VersionedShellClient::new(4);
+        let _v4_reg = v4_conn.display().get_registry(&v4_qh, ());
+
+        let pump_shells = |display: &mut Display<KylverState>,
+                           state: &mut KylverState,
+                           v3_conn: &Connection,
+                           v3_queue: &mut wayland_client::EventQueue<VersionedShellClient>,
+                           v3_client: &mut VersionedShellClient,
+                           v4_conn: &Connection,
+                           v4_queue: &mut wayland_client::EventQueue<VersionedShellClient>,
+                           v4_client: &mut VersionedShellClient| {
+            for _ in 0..4 {
+                let _ = v3_conn.flush();
+                let _ = v4_conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = v3_queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                v3_queue
+                    .dispatch_pending(v3_client)
+                    .expect("dispatch v3 client");
+                if let Some(guard) = v4_queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                v4_queue
+                    .dispatch_pending(v4_client)
+                    .expect("dispatch v4 client");
+            }
+        };
+
+        pump_shells(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+        );
+
+        assert_eq!(v3_client.advertised_version, Some(4));
+        assert_eq!(v4_client.advertised_version, Some(4));
+        let v4_mgr = v4_client.manager.clone().expect("v4 manager bound");
+
+        // 1. v4 set_dpms(Off, "DP-1") -> dispatches Action::SetDpms(Off), emits dpms_changed ONLY to v4.
+        assert!(state.core.is_dpms_on());
+        v4_mgr.set_dpms(ClientDpmsMode::Off, "DP-1".to_owned());
+        pump_shells(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+        );
+        assert!(!state.core.is_dpms_on());
+        assert_eq!(
+            state.take_pending_dpms_apply(),
+            Some((false, Some("DP-1".to_owned())))
+        );
+        assert_eq!(v4_client.dpms_events, vec![("DP-1".to_owned(), false)]);
+        assert!(
+            v3_client.dpms_events.is_empty(),
+            "v3 managers MUST NOT receive v4 dpms_changed events"
+        );
+
+        // 2. v4 set_dpms(Toggle, "") -> flips DPMS back on for all enabled outputs (`kylver-0`).
+        v4_mgr.set_dpms(ClientDpmsMode::Toggle, String::new());
+        pump_shells(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+        );
+        assert!(state.core.is_dpms_on());
+        assert_eq!(state.take_pending_dpms_apply(), Some((true, None)));
+        assert_eq!(
+            v4_client.dpms_events,
+            vec![("DP-1".to_owned(), false), ("kylver-0".to_owned(), true)]
+        );
+        assert!(v3_client.dpms_events.is_empty());
+
+        // 3. v4 request_lock() -> enters Locking and broadcasts lock_state_changed(true, false) ONLY to v4.
+        v4_mgr.request_lock();
+        pump_shells(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+        );
+        assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+        assert_eq!(v4_client.lock_events, vec![(true, false)]);
+        assert!(
+            v3_client.lock_events.is_empty(),
+            "v3 managers MUST NOT receive v4 lock_state_changed events"
+        );
+
+        // 4. Locker locks and commits a valid shm lock surface -> broadcasts (true, true);
+        //    unlock_and_destroy -> broadcasts (false, false).
+        let (lock_srv, lock_cli) = UnixStream::pair().expect("locker socket pair");
+        let _lock_handle = display
+            .handle()
+            .insert_client(lock_srv, Arc::new(ClientState::default()))
+            .expect("insert locker");
+        let lock_conn = Connection::from_socket(lock_cli).expect("connect locker");
+        let mut lock_queue = lock_conn.new_event_queue::<LockerClient>();
+        let lock_qh = lock_queue.handle();
+        let mut locker = LockerClient::default();
+        let _lock_reg = lock_conn.display().get_registry(&lock_qh, ());
+
+        let pump_all = |display: &mut Display<KylverState>,
+                        state: &mut KylverState,
+                        v3_conn: &Connection,
+                        v3_queue: &mut wayland_client::EventQueue<VersionedShellClient>,
+                        v3_client: &mut VersionedShellClient,
+                        v4_conn: &Connection,
+                        v4_queue: &mut wayland_client::EventQueue<VersionedShellClient>,
+                        v4_client: &mut VersionedShellClient,
+                        lock_conn: &Connection,
+                        lock_queue: &mut wayland_client::EventQueue<LockerClient>,
+                        locker: &mut LockerClient| {
+            for _ in 0..4 {
+                let _ = lock_conn.flush();
+                let _ = v3_conn.flush();
+                let _ = v4_conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = lock_queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                lock_queue
+                    .dispatch_pending(locker)
+                    .expect("dispatch locker");
+                if let Some(guard) = v3_queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                v3_queue.dispatch_pending(v3_client).expect("dispatch v3");
+                if let Some(guard) = v4_queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                v4_queue.dispatch_pending(v4_client).expect("dispatch v4");
+            }
+        };
+
+        pump_all(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+            &lock_conn,
+            &mut lock_queue,
+            &mut locker,
+        );
+
+        let lock_mgr = locker.lock_mgr.clone().expect("lock manager");
+        let compositor = locker.compositor.clone().expect("compositor");
+        let shm = locker.shm.clone().expect("shm");
+        let output = locker.output.clone().expect("output");
+
+        let lock = lock_mgr.lock(&lock_qh, ());
+        let lock_wl_surf = compositor.create_surface(&lock_qh, ());
+        let _lock_surf = lock.get_lock_surface(&lock_wl_surf, &output, &lock_qh, ());
+        pump_all(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+            &lock_conn,
+            &mut lock_queue,
+            &mut locker,
+        );
+        assert!(locker.locked);
+        let (_, w, h) = locker.configured.expect("lock surface configure");
+
+        let stride = (w * 4) as i32;
+        let byte_len = (w * h * 4) as usize;
+        let fd = memfd_create(c"kylver-lock-v4-test", MemfdFlags::CLOEXEC).expect("memfd");
+        let file = std::fs::File::from(fd);
+        file.set_len(byte_len as u64).expect("set_len");
+        let pool = shm.create_pool(file.as_fd(), byte_len as i32, &lock_qh, ());
+        let buf = pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+            &lock_qh,
+            (),
+        );
+        lock_wl_surf.attach(Some(&buf), 0, 0);
+        lock_wl_surf.commit();
+        pump_all(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+            &lock_conn,
+            &mut lock_queue,
+            &mut locker,
+        );
+
+        assert!(state.is_session_lock_secure());
+        assert_eq!(v4_client.lock_events, vec![(true, false), (true, true)]);
+        assert!(v3_client.lock_events.is_empty());
+
+        lock.unlock_and_destroy();
+        pump_all(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+            &lock_conn,
+            &mut lock_queue,
+            &mut locker,
+        );
+        assert!(!state.core.is_locked());
+        assert_eq!(
+            v4_client.lock_events,
+            vec![(true, false), (true, true), (false, false)]
+        );
+        assert!(v3_client.lock_events.is_empty());
+
+        // 5. Crash path: lock + commit -> drop locker connection -> poll_session_lock emits (true, false).
+        let lock2 = lock_mgr.lock(&lock_qh, ());
+        let lock2_surf_wl = compositor.create_surface(&lock_qh, ());
+        let _lock2_surf = lock2.get_lock_surface(&lock2_surf_wl, &output, &lock_qh, ());
+        pump_all(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+            &lock_conn,
+            &mut lock_queue,
+            &mut locker,
+        );
+        lock2_surf_wl.attach(Some(&buf), 0, 0);
+        lock2_surf_wl.commit();
+        pump_all(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+            &lock_conn,
+            &mut lock_queue,
+            &mut locker,
+        );
+        assert!(state.is_session_lock_secure());
+
+        drop(lock_queue);
+        drop(lock_conn);
+        pump_shells(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+        );
+        let _ = state.poll_session_lock();
+        pump_shells(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+        );
+        assert_eq!(
+            state.core.session_lock_phase(),
+            SessionLockPhase::LockedCrashed
+        );
+        assert_eq!(
+            v4_client.lock_events,
+            vec![
+                (true, false),
+                (true, true),
+                (false, false),
+                (true, false),
+                (true, true),
+                (true, false),
+            ]
+        );
+        assert!(v3_client.lock_events.is_empty());
     }
 }

@@ -11,6 +11,7 @@ pub mod dbus;
 pub mod edid;
 pub mod focus;
 pub mod gamma_control;
+pub mod idle;
 pub mod ipc;
 pub mod keyring;
 pub mod monitors;
