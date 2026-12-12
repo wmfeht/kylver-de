@@ -499,7 +499,14 @@ impl StartMenuState {
                     let pin_state_changed = self.launcher.pins.is_pinned(&ctx_menu.item_id)
                         != next_launcher.pins.is_pinned(&ctx_menu.item_id);
                     let pins_mutated = self.launcher.pins != next_launcher.pins;
+                    let recent_shifted = matches!(ctx_menu.origin, ContextMenuOrigin::MenuItem)
+                        && self.recent_expanded
+                        && matches!(self.mode, ViewMode::Home)
+                        && !self.is_searching()
+                        && self.menu_folder == "root"
+                        && self.launcher.recent_files != next_launcher.recent_files;
                     if pin_state_changed
+                        || recent_shifted
                         || (pins_mutated
                             && (matches!(ctx_menu.origin, ContextMenuOrigin::PinnedTile { .. })
                                 || self.is_searching()))
@@ -517,6 +524,8 @@ impl StartMenuState {
         }
 
         if changed {
+            let prev_search_rows = (self.is_searching() && self.context_menu.is_some())
+                .then(|| self.search_rows.clone());
             if self.menu_folder != "root"
                 && self.launcher.menu_tree.get(&self.menu_folder).is_none()
             {
@@ -525,6 +534,9 @@ impl StartMenuState {
                 self.context_menu = None;
             }
             self.rebuild_all();
+            if prev_search_rows.is_some_and(|prev| prev != self.search_rows) {
+                self.context_menu = None;
+            }
         }
         changed
     }
@@ -749,12 +761,38 @@ impl StartMenuState {
                     })
             }
             ContextMenuOrigin::MenuItem => {
-                self.launcher
+                let in_tree = self
+                    .launcher
                     .menu_tree
                     .get(&ctx.item_id)
                     .is_some_and(|entry| {
                         entry.label == ctx.label && entry.is_container() == ctx.is_container
-                    })
+                    });
+                if !in_tree {
+                    return false;
+                }
+                let matches_display_row = |row: &DisplayRow| {
+                    row.item_id == ctx.item_id
+                        && row.label == ctx.label
+                        && matches!(row.kind, MenuKind::Menu | MenuKind::Link) == ctx.is_container
+                        && !matches!(row.kind, MenuKind::Window | MenuKind::RecentFile)
+                };
+                if self.is_searching() {
+                    self.search_rows
+                        .iter()
+                        .any(|entry| matches_display_row(&entry.row))
+                } else {
+                    match &self.mode {
+                        ViewMode::Home => self.tree_rows.iter().any(|row| {
+                            matches!(row.row_kind, TreeRowKind::Menu)
+                                && row.item_id == ctx.item_id
+                                && row.label == ctx.label
+                                && row.is_folder == ctx.is_container
+                                && !matches!(row.kind, MenuKind::Window | MenuKind::RecentFile)
+                        }),
+                        ViewMode::Browse { .. } => self.browse_rows.iter().any(matches_display_row),
+                    }
+                }
             }
         }
     }
@@ -1753,6 +1791,7 @@ impl StartMenuState {
 
     /// Activates any item in [`MenuTree`] by its `item_id`.
     pub fn activate_item_by_id(&mut self, item_id: &str, tx: Option<&mut Tx>) {
+        self.context_menu = None;
         if item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
             return;
@@ -1760,7 +1799,6 @@ impl StartMenuState {
         let Some(entry) = self.launcher.menu_tree.get(item_id).cloned() else {
             return;
         };
-        self.context_menu = None;
         if entry.is_container() {
             let target = entry.open_target().to_owned();
             self.open_route(&target, tx);
