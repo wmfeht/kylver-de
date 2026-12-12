@@ -3,8 +3,9 @@
 
 use std::{
     collections::VecDeque,
+    io::Write,
     os::fd::{AsFd, OwnedFd},
-    process::Stdio,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -34,8 +35,11 @@ use smithay::{
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
-        X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
-        xwm::{Reorder, ResizeEdge, WmWindowProperty, WmWindowType, XwmId},
+        X11Surface, X11Wm, XWayland, XWaylandClientData, XWaylandEvent, XwmHandler,
+        xwm::{
+            Reorder, ResizeEdge, WmWindowProperty, WmWindowType, XwmId,
+            settings::Value as XSettingsValue,
+        },
     },
 };
 use tracing::{debug, info, warn};
@@ -46,6 +50,51 @@ use crate::{
     session::SessionEnvSync,
     state::KylverState,
 };
+
+/// Standard XSETTINGS unscaled DPI value (`96 DPI * 1024 = 98_304`).
+pub const XSETTINGS_UNSCALED_DPI: i32 = 98_304;
+
+/// Policy controlling how the compositor derives the XWayland client buffer scale factor and
+/// XSETTINGS DPI hints from active Wayland output scales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XWaylandScaleMode {
+    /// Rounds the maximum active output scale up to the next integer (`ceil(max_scale_120 / 120.0)`
+    /// clamped to `1.0..=4.0`) so X11 applications render crisp HiDPI assets on 1.25x-4.0x outputs.
+    #[default]
+    Auto,
+    /// Passes the exact fractional maximum output scale (`max_scale_120 / 120.0`, clamped to
+    /// `1.0..=4.0`) directly to XWayland.
+    Native,
+    /// Forces legacy `1.0x` unscaled XWayland rendering.
+    Unscaled,
+}
+
+/// Computes the effective XWayland client scale factor from the maximum active output
+/// `max_scale_120` (in 1/120th units) and the configured [`XWaylandScaleMode`].
+#[must_use]
+pub fn compute_xwayland_scale(max_scale_120: u32, mode: XWaylandScaleMode) -> f64 {
+    match mode {
+        XWaylandScaleMode::Unscaled => 1.0,
+        XWaylandScaleMode::Auto => (f64::from(max_scale_120.max(120)) / 120.0)
+            .ceil()
+            .clamp(1.0, 4.0),
+        XWaylandScaleMode::Native => (f64::from(max_scale_120.max(120)) / 120.0).clamp(1.0, 4.0),
+    }
+}
+
+/// Computes XSETTINGS DPI hints `(xft_dpi, gdk_window_scaling_factor, gdk_unscaled_dpi)` for an
+/// effective XWayland `scale` factor (clamped to `1.0..=4.0`; non-finite values default to `1.0`).
+#[must_use]
+pub fn xft_dpi_for_scale(scale: f64) -> (i32, i32, i32) {
+    let sanitized = if scale.is_finite() {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let xft_dpi = (96.0 * sanitized * 1024.0).round() as i32;
+    let gdk_scale = (sanitized.round() as i32).clamp(1, 4);
+    (xft_dpi, gdk_scale, XSETTINGS_UNSCALED_DPI)
+}
 
 /// Unified managed toplevel window backed by either native Wayland (`xdg_toplevel`) or XWayland
 /// (`X11Surface`).
@@ -508,9 +557,10 @@ impl XWaylandHost {
     }
 }
 
-fn apply_default_x11_cursor(wm: &mut X11Wm) {
+fn apply_scaled_x11_cursor(wm: &mut X11Wm, scale_120: u32) {
     let mut cursor_cache = CursorThemeCache::from_env();
-    let default_cursor = cursor_cache.get(smithay::input::pointer::CursorIcon::Default);
+    let default_cursor =
+        cursor_cache.get_scaled(smithay::input::pointer::CursorIcon::Default, scale_120);
     let cw = u16::try_from(default_cursor.width).unwrap_or(24);
     let ch = u16::try_from(default_cursor.height).unwrap_or(24);
     let hx = u16::try_from(default_cursor.hotspot_x.max(0)).unwrap_or(0);
@@ -520,8 +570,89 @@ fn apply_default_x11_cursor(wm: &mut X11Wm) {
         (cw, ch).into(),
         (hx, hy).into(),
     ) {
-        debug!(error = %err, "failed to set default XWayland root cursor");
+        debug!(error = %err, "failed to set scaled XWayland root cursor");
     }
+}
+
+/// Maximum duration allowed for a best-effort `xrdb -nocpp -merge` helper before terminating it.
+const XRDB_MERGE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Poll interval used while waiting for `xrdb -nocpp -merge` to exit within [`XRDB_MERGE_TIMEOUT`].
+const XRDB_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn publish_xft_dpi_async(x_display: String, dpi: i32) {
+    let payload = format!("Xft.dpi: {dpi}\n");
+    if let Err(err) = std::thread::Builder::new()
+        .name("kylver-xrdb".to_owned())
+        .spawn(move || {
+            let mut child = match Command::new("xrdb")
+                .args(["-nocpp", "-merge"])
+                .env("DISPLAY", &x_display)
+                .env_remove("WAYLAND_SOCKET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    debug!(error = %err, x_display = %x_display, "xrdb unavailable; skipped Xft.dpi merge");
+                    return;
+                }
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+            let deadline = Instant::now() + XRDB_MERGE_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_status)) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            warn!(
+                                x_display = %x_display,
+                                timeout_ms = XRDB_MERGE_TIMEOUT.as_millis(),
+                                "xrdb -nocpp -merge timed out; terminating stalled child"
+                            );
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(XRDB_POLL_INTERVAL);
+                    }
+                    Err(err) => {
+                        debug!(error = %err, x_display = %x_display, "failed polling xrdb child status");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        })
+    {
+        debug!(error = %err, "failed to spawn background xrdb helper thread");
+    }
+}
+
+fn target_xwayland_scale(state: &KylverState) -> f64 {
+    let max_scale_120 = state
+        .outputs
+        .iter()
+        .filter(|out| out.is_independent())
+        .map(|out| out.info.scale_120.max(60))
+        .max()
+        .unwrap_or(120);
+    compute_xwayland_scale(max_scale_120, state.xwayland_scale_mode)
+}
+
+fn x11_surface_bounds(surface: &X11Surface) -> Rect {
+    let geo = surface.geometry();
+    Rect::new(
+        geo.loc.x as f32,
+        geo.loc.y as f32,
+        geo.size.w.max(1) as f32,
+        geo.size.h.max(1) as f32,
+    )
 }
 
 fn spawn_xwayland_source(
@@ -547,6 +678,11 @@ fn spawn_xwayland_source(
     )
     .context("failed to spawn Xwayland (is xorg-xwayland installed?)")?;
 
+    let initial_scale = target_xwayland_scale(state);
+    if let Some(data) = client.get_data::<XWaylandClientData>() {
+        data.compositor_state.set_client_scale(initial_scale);
+    }
+
     let xwayland_client = client.clone();
     let token = loop_handle
         .insert_source(xwayland, move |event, (), state| match event {
@@ -556,12 +692,13 @@ fn spawn_xwayland_source(
             } => {
                 let display_str = format!(":{display_number}");
                 match X11Wm::start_wm(wm_handle.clone(), x11_socket, xwayland_client.clone()) {
-                    Ok(mut wm) => {
-                        apply_default_x11_cursor(&mut wm);
+                    Ok(wm) => {
                         state.xwm = Some(wm);
                         state.xwayland_display = Some(display_str.clone());
                         state.xwayland_client = Some(xwayland_client.clone());
                         state.xwayland_needs_restart = false;
+                        state.last_xwayland_xft_dpi = None;
+                        state.sync_xwayland_scale();
                         state.push_shell_state_snapshot();
                         if !state.headless_mode {
                             SessionEnvSync::new().publish_xwayland_display(&display_str);
@@ -576,6 +713,7 @@ fn spawn_xwayland_source(
                         state.xwm = None;
                         state.xwayland_display = None;
                         state.xwayland_client = None;
+                        state.last_xwayland_xft_dpi = None;
                         state.xwayland_needs_restart = true;
                         state.push_shell_state_snapshot();
                     }
@@ -586,6 +724,7 @@ fn spawn_xwayland_source(
                 state.xwm = None;
                 state.xwayland_display = None;
                 state.xwayland_client = None;
+                state.last_xwayland_xft_dpi = None;
                 state.xwayland_needs_restart = true;
                 state.push_shell_state_snapshot();
             }
@@ -601,7 +740,8 @@ impl XWaylandShellHandler for KylverState {
     }
 
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
-        self.enter_surface_on_focused_output(&wl_surface);
+        let bounds = x11_surface_bounds(&surface);
+        self.update_surface_outputs(&wl_surface, bounds);
         if let Some(&win_id) = self.x11_to_window.get(&surface.window_id()) {
             self.surface_to_window.insert(wl_surface.id(), win_id);
             self.sync_window_output_membership(win_id);
@@ -679,7 +819,8 @@ impl XwmHandler for KylverState {
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let x11_id = window.window_id();
         if let Some(wl) = window.wl_surface() {
-            self.enter_surface_on_focused_output(&wl);
+            let bounds = x11_surface_bounds(&window);
+            self.update_surface_outputs(&wl, bounds);
         }
         if !self
             .override_redirect_windows
@@ -726,6 +867,12 @@ impl XwmHandler for KylverState {
 
         if window.is_override_redirect() {
             let _ = window.configure(Rectangle::new((req_x, req_y).into(), (req_w, req_h).into()));
+            if let Some(wl) = window.wl_surface() {
+                self.update_surface_outputs(
+                    &wl,
+                    Rect::new(req_x as f32, req_y as f32, req_w as f32, req_h as f32),
+                );
+            }
             self.needs_redraw = true;
             return;
         }
@@ -792,10 +939,23 @@ impl XwmHandler for KylverState {
     fn configure_notify(
         &mut self,
         _xwm: XwmId,
-        _window: X11Surface,
-        _geometry: Rectangle<i32, Logical>,
+        window: X11Surface,
+        geometry: Rectangle<i32, Logical>,
         _above: Option<u32>,
     ) {
+        if window.is_override_redirect()
+            && let Some(wl) = window.wl_surface()
+        {
+            self.update_surface_outputs(
+                &wl,
+                Rect::new(
+                    geometry.loc.x as f32,
+                    geometry.loc.y as f32,
+                    geometry.size.w.max(1) as f32,
+                    geometry.size.h.max(1) as f32,
+                ),
+            );
+        }
         self.needs_redraw = true;
     }
 
@@ -952,6 +1112,7 @@ impl XwmHandler for KylverState {
         self.xwm = None;
         self.xwayland_display = None;
         self.xwayland_client = None;
+        self.last_xwayland_xft_dpi = None;
         self.xwayland_needs_restart = true;
         self.push_shell_state_snapshot();
         self.override_redirect_windows.clear();
@@ -969,6 +1130,67 @@ impl XwmHandler for KylverState {
 }
 
 impl KylverState {
+    /// Synchronizes XWayland client scaling (`CompositorClientState::set_client_scale`), XRandR
+    /// primary output, `XSETTINGS` (`Xft/DPI`, `Gdk/WindowScalingFactor`, `Gdk/UnscaledDPI`),
+    /// scaled X11 root cursor, and (when non-headless) X11 `RESOURCE_MANAGER` `Xft.dpi` from the
+    /// active non-mirrored enabled outputs and [`Self::xwayland_scale_mode`].
+    pub fn sync_xwayland_scale(&mut self) {
+        let scale = target_xwayland_scale(self);
+        let (xft_dpi, gdk_scale, gdk_unscaled_dpi) = xft_dpi_for_scale(scale);
+        let scale_120_for_cursor = (scale * 120.0).round().clamp(120.0, 480.0) as u32;
+
+        let mut client_scale_changed = false;
+        if let Some(ref client) = self.xwayland_client
+            && let Some(data) = client.get_data::<XWaylandClientData>()
+        {
+            let prev_scale = data.compositor_state.client_scale();
+            if (prev_scale - scale).abs() > f64::EPSILON {
+                data.compositor_state.set_client_scale(scale);
+                client_scale_changed = true;
+            }
+        }
+
+        if client_scale_changed {
+            for out in self.outputs.iter() {
+                out.wl_output.change_current_state(None, None, None, None);
+            }
+            self.sync_x11_geometries_force(true);
+        }
+
+        let primary_wl_output = self.primary_output().map(|out| out.wl_output.clone());
+        if let Some(xwm) = self.xwm.as_mut() {
+            if let Some(ref primary) = primary_wl_output
+                && let Err(err) = xwm.set_randr_primary_output(Some(primary))
+            {
+                debug!(error = %err, "failed to set XWayland XRandR primary output");
+            }
+            let settings = [
+                ("Xft/DPI".to_owned(), XSettingsValue::Integer(xft_dpi)),
+                (
+                    "Gdk/WindowScalingFactor".to_owned(),
+                    XSettingsValue::Integer(gdk_scale),
+                ),
+                (
+                    "Gdk/UnscaledDPI".to_owned(),
+                    XSettingsValue::Integer(gdk_unscaled_dpi),
+                ),
+            ];
+            if let Err(err) = xwm.set_xsettings(settings.into_iter()) {
+                debug!(error = %err, "failed to update XWayland XSETTINGS");
+            }
+            apply_scaled_x11_cursor(xwm, scale_120_for_cursor);
+        }
+
+        let resource_dpi = (96.0 * scale).round() as i32;
+        if !self.headless_mode
+            && let Some(display) = self.xwayland_display.clone()
+            && self.last_xwayland_xft_dpi != Some(resource_dpi)
+        {
+            self.last_xwayland_xft_dpi = Some(resource_dpi);
+            publish_xft_dpi_async(display, resource_dpi);
+        }
+    }
+
     fn register_managed_x11_window(&mut self, window: X11Surface) {
         let x11_id = window.window_id();
         if self.x11_to_window.contains_key(&x11_id) {
@@ -982,7 +1204,13 @@ impl KylverState {
         let class = window.class();
 
         if let Some(wl) = window.wl_surface() {
-            self.enter_surface_on_focused_output(&wl);
+            let bounds = Rect::new(
+                initial_geo.loc.x as f32,
+                initial_geo.loc.y as f32,
+                initial_geo.size.w.max(1) as f32,
+                initial_geo.size.h.max(1) as f32,
+            );
+            self.update_surface_outputs(&wl, bounds);
             self.surface_to_window.insert(wl.id(), id);
         }
 
@@ -1074,7 +1302,39 @@ impl KylverState {
     /// activation state with XWayland so Steam/X11 override-redirect menus spawn at the exact right
     /// screen coordinates.
     pub fn sync_x11_geometries(&self) {
+        self.sync_x11_geometries_force(false);
+    }
+
+    fn sync_x11_geometries_force(&self, force_all: bool) {
         let focused = self.core.focused_window();
+        if force_all {
+            for (&win_id, managed) in &self.windows {
+                let ManagedWindow::X11(x11) = managed else {
+                    continue;
+                };
+                let Some(win) = self.core.window(win_id) else {
+                    continue;
+                };
+                let insets = crate::ssd_input::desired_window_content_insets(
+                    self,
+                    win_id,
+                    kylver_ssd::SsdNegotiationPolicy::default(),
+                );
+                let content_rect = insets.content_rect(win.desired_pose.rect);
+                let rect = Rectangle::new(
+                    (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
+                    (
+                        (content_rect.width.round() as i32).max(1),
+                        (content_rect.height.round() as i32).max(1),
+                    )
+                        .into(),
+                );
+                let _ = x11.configure(rect);
+                let _ = x11.set_activated(focused == Some(win_id));
+            }
+            return;
+        }
+
         for win in self.core.windows_back_to_front() {
             let Some(ManagedWindow::X11(x11)) = self.windows.get(&win.id) else {
                 continue;
@@ -1470,5 +1730,63 @@ mod tests {
         assert_eq!(state.xwayland_restart_count, 0);
         assert_eq!(host.next_wakeup(Instant::now()), None);
         assert!(!state.xwayland_needs_restart);
+    }
+
+    #[test]
+    fn compute_xwayland_scale_respects_modes_and_clamping() {
+        use super::{XWaylandScaleMode, compute_xwayland_scale};
+
+        // Auto mode rounds fractional output scales up to the next integer within 1.0..=4.0.
+        assert!((compute_xwayland_scale(60, XWaylandScaleMode::Auto) - 1.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(120, XWaylandScaleMode::Auto) - 1.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(150, XWaylandScaleMode::Auto) - 2.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(180, XWaylandScaleMode::Auto) - 2.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(240, XWaylandScaleMode::Auto) - 2.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(300, XWaylandScaleMode::Auto) - 3.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(480, XWaylandScaleMode::Auto) - 4.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(720, XWaylandScaleMode::Auto) - 4.0).abs() < 1e-9);
+
+        // Native mode preserves exact fractional scale clamped to 1.0..=4.0.
+        assert!((compute_xwayland_scale(60, XWaylandScaleMode::Native) - 1.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(120, XWaylandScaleMode::Native) - 1.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(150, XWaylandScaleMode::Native) - 1.25).abs() < 1e-9);
+        assert!((compute_xwayland_scale(180, XWaylandScaleMode::Native) - 1.5).abs() < 1e-9);
+        assert!((compute_xwayland_scale(240, XWaylandScaleMode::Native) - 2.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(600, XWaylandScaleMode::Native) - 4.0).abs() < 1e-9);
+
+        // Unscaled mode always forces 1.0x.
+        assert!((compute_xwayland_scale(120, XWaylandScaleMode::Unscaled) - 1.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(240, XWaylandScaleMode::Unscaled) - 1.0).abs() < 1e-9);
+        assert!((compute_xwayland_scale(480, XWaylandScaleMode::Unscaled) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn xft_dpi_for_scale_computes_xsettings_values_and_sanitizes_bounds() {
+        use super::{XSETTINGS_UNSCALED_DPI, xft_dpi_for_scale};
+
+        assert_eq!(xft_dpi_for_scale(1.0), (98_304, 1, XSETTINGS_UNSCALED_DPI));
+        assert_eq!(
+            xft_dpi_for_scale(1.25),
+            (122_880, 1, XSETTINGS_UNSCALED_DPI)
+        );
+        assert_eq!(xft_dpi_for_scale(1.5), (147_456, 2, XSETTINGS_UNSCALED_DPI));
+        assert_eq!(xft_dpi_for_scale(2.0), (196_608, 2, XSETTINGS_UNSCALED_DPI));
+        assert_eq!(xft_dpi_for_scale(3.0), (294_912, 3, XSETTINGS_UNSCALED_DPI));
+        assert_eq!(xft_dpi_for_scale(4.0), (393_216, 4, XSETTINGS_UNSCALED_DPI));
+
+        // Clamping & non-finite safety.
+        assert_eq!(xft_dpi_for_scale(0.25), (98_304, 1, XSETTINGS_UNSCALED_DPI));
+        assert_eq!(
+            xft_dpi_for_scale(10.0),
+            (393_216, 4, XSETTINGS_UNSCALED_DPI)
+        );
+        assert_eq!(
+            xft_dpi_for_scale(f64::NAN),
+            (98_304, 1, XSETTINGS_UNSCALED_DPI)
+        );
+        assert_eq!(
+            xft_dpi_for_scale(f64::INFINITY),
+            (98_304, 1, XSETTINGS_UNSCALED_DPI)
+        );
     }
 }

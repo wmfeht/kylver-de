@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use kylver_gpu::OutputTransform;
 use smithay::input::pointer::CursorIcon;
 
 use crate::ssd_input::SsdCursorIcon;
@@ -41,13 +42,22 @@ pub const FALLBACK_CURSOR_WIDTH: i32 = 16;
 /// Built-in default pointer fallback height.
 pub const FALLBACK_CURSOR_HEIGHT: i32 = 22;
 
+/// Computes the physical target cursor pixel size for a logical `base_size` on an output with
+/// fractional scale `scale_120` (in 1/120th units), clamped to `16..=256`.
+#[must_use]
+pub fn scaled_cursor_size_px(base_size: u32, scale_120: u32) -> u32 {
+    ((f64::from(base_size) * f64::from(scale_120)) / 120.0)
+        .round()
+        .clamp(f64::from(MIN_CURSOR_SIZE), f64::from(MAX_XCURSOR_IMAGE_DIM)) as u32
+}
+
 /// Resolved cursor sprite ready for both KMS hardware cursor upload (premultiplied LE ARGB8888 /
 /// BGRA bytes) and `StageBSceneHost` software cursor compositing (premultiplied RGBA8 bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorSprite {
-    /// Logical width in pixels (`>= 1`).
+    /// Width in pixels (`>= 1`).
     pub width: u32,
-    /// Logical height in pixels (`>= 1`).
+    /// Height in pixels (`>= 1`).
     pub height: u32,
     /// Horizontal hotspot offset from the top-left corner in pixels.
     pub hotspot_x: i32,
@@ -109,6 +119,177 @@ impl CursorSprite {
             argb8888_premul,
         }
     }
+
+    /// Bilinearly resamples this sprite (in premultiplied alpha space so transparent edges never
+    /// bleed dark fringes) to `(target_width, target_height)` (clamped to `1..=256`) and scales
+    /// `(hotspot_x, hotspot_y)` proportionally.
+    #[must_use]
+    pub fn scaled_bilinear(&self, target_width: u32, target_height: u32) -> Self {
+        let src_w = self.width.max(1);
+        let src_h = self.height.max(1);
+        let dst_w = target_width.clamp(1, MAX_XCURSOR_IMAGE_DIM);
+        let dst_h = target_height.clamp(1, MAX_XCURSOR_IMAGE_DIM);
+        if dst_w == self.width && dst_h == self.height {
+            return self.clone();
+        }
+
+        let dst_len = (dst_w as usize)
+            .saturating_mul(dst_h as usize)
+            .saturating_mul(4);
+        let mut rgba8_premul = Vec::with_capacity(dst_len);
+        let mut argb8888_premul = Vec::with_capacity(dst_len);
+
+        let max_sx = f64::from(src_w - 1);
+        let max_sy = f64::from(src_h - 1);
+        let sample = |x: u32, y: u32| -> [f64; 4] {
+            let idx = ((y as usize) * (src_w as usize) + (x as usize)) * 4;
+            match self.rgba8_premul.get(idx..idx + 4) {
+                Some(px) => [
+                    f64::from(px[0]),
+                    f64::from(px[1]),
+                    f64::from(px[2]),
+                    f64::from(px[3]),
+                ],
+                None => [0.0; 4],
+            }
+        };
+
+        for dy in 0..dst_h {
+            let sy = ((f64::from(dy) + 0.5) * f64::from(src_h) / f64::from(dst_h) - 0.5)
+                .clamp(0.0, max_sy);
+            let y0 = sy.floor() as u32;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let fy = sy - f64::from(y0);
+            let inv_fy = 1.0 - fy;
+
+            for dx in 0..dst_w {
+                let sx = ((f64::from(dx) + 0.5) * f64::from(src_w) / f64::from(dst_w) - 0.5)
+                    .clamp(0.0, max_sx);
+                let x0 = sx.floor() as u32;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let fx = sx - f64::from(x0);
+                let inv_fx = 1.0 - fx;
+
+                let p00 = sample(x0, y0);
+                let p10 = sample(x1, y0);
+                let p01 = sample(x0, y1);
+                let p11 = sample(x1, y1);
+
+                let mut ch = [0_u8; 4];
+                for c in 0..4 {
+                    let top = p00[c] * inv_fx + p10[c] * fx;
+                    let bot = p01[c] * inv_fx + p11[c] * fx;
+                    ch[c] = (top * inv_fy + bot * fy).round().clamp(0.0, 255.0) as u8;
+                }
+                // Preserve premultiplied alpha invariant after rounding.
+                let a = ch[3];
+                let r = ch[0].min(a);
+                let g = ch[1].min(a);
+                let b = ch[2].min(a);
+                rgba8_premul.extend_from_slice(&[r, g, b, a]);
+                argb8888_premul.extend_from_slice(&[b, g, r, a]);
+            }
+        }
+
+        let scale_x = f64::from(dst_w) / f64::from(src_w);
+        let scale_y = f64::from(dst_h) / f64::from(src_h);
+        let max_hx = i32::try_from(dst_w).unwrap_or(1).saturating_sub(1);
+        let max_hy = i32::try_from(dst_h).unwrap_or(1).saturating_sub(1);
+        let hotspot_x = (f64::from(self.hotspot_x) * scale_x)
+            .round()
+            .clamp(0.0, f64::from(max_hx)) as i32;
+        let hotspot_y = (f64::from(self.hotspot_y) * scale_y)
+            .round()
+            .clamp(0.0, f64::from(max_hy)) as i32;
+
+        Self {
+            width: dst_w,
+            height: dst_h,
+            hotspot_x,
+            hotspot_y,
+            rgba8_premul,
+            argb8888_premul,
+        }
+    }
+
+    /// Rotates and/or flips this cursor sprite and remaps its `(hotspot_x, hotspot_y)` coordinates
+    /// according to the Wayland counter-clockwise [`OutputTransform`] convention, for KMS hardware
+    /// cursor planes that lack native rotation support.
+    #[must_use]
+    pub fn transformed(&self, transform: OutputTransform) -> Self {
+        if transform == OutputTransform::Normal {
+            return self.clone();
+        }
+        let w = self.width.max(1);
+        let h = self.height.max(1);
+        let (dst_w, dst_h) = if transform.swaps_axes() {
+            (h, w)
+        } else {
+            (w, h)
+        };
+
+        let dst_len = (dst_w as usize)
+            .saturating_mul(dst_h as usize)
+            .saturating_mul(4);
+        let mut rgba8_premul = vec![0_u8; dst_len];
+        let mut argb8888_premul = vec![0_u8; dst_len];
+
+        for sy in 0..h {
+            for sx in 0..w {
+                let (dx, dy) = map_pixel_coord(sx, sy, w, h, transform);
+                let src_idx = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
+                let dst_idx = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+                if let (Some(src_rgba), Some(dst_rgba)) = (
+                    self.rgba8_premul.get(src_idx..src_idx + 4),
+                    rgba8_premul.get_mut(dst_idx..dst_idx + 4),
+                ) {
+                    dst_rgba.copy_from_slice(src_rgba);
+                }
+                if let (Some(src_argb), Some(dst_argb)) = (
+                    self.argb8888_premul.get(src_idx..src_idx + 4),
+                    argb8888_premul.get_mut(dst_idx..dst_idx + 4),
+                ) {
+                    dst_argb.copy_from_slice(src_argb);
+                }
+            }
+        }
+
+        let clamped_hx = u32::try_from(
+            self.hotspot_x
+                .clamp(0, i32::try_from(w).unwrap_or(1).saturating_sub(1)),
+        )
+        .unwrap_or(0);
+        let clamped_hy = u32::try_from(
+            self.hotspot_y
+                .clamp(0, i32::try_from(h).unwrap_or(1).saturating_sub(1)),
+        )
+        .unwrap_or(0);
+        let (new_hx, new_hy) = map_pixel_coord(clamped_hx, clamped_hy, w, h, transform);
+
+        Self {
+            width: dst_w,
+            height: dst_h,
+            hotspot_x: i32::try_from(new_hx).unwrap_or(0),
+            hotspot_y: i32::try_from(new_hy).unwrap_or(0),
+            rgba8_premul,
+            argb8888_premul,
+        }
+    }
+}
+
+/// Maps logical pixel coordinate `(x, y)` inside a `(w, h)` sprite into physical buffer
+/// coordinates under Wayland counter-clockwise [`OutputTransform`].
+const fn map_pixel_coord(x: u32, y: u32, w: u32, h: u32, transform: OutputTransform) -> (u32, u32) {
+    match transform {
+        OutputTransform::Normal => (x, y),
+        OutputTransform::Rotate90 => (y, w - 1 - x),
+        OutputTransform::Rotate180 => (w - 1 - x, h - 1 - y),
+        OutputTransform::Rotate270 => (h - 1 - y, x),
+        OutputTransform::Flipped => (w - 1 - x, y),
+        OutputTransform::Flipped90 => (y, x),
+        OutputTransform::Flipped180 => (x, h - 1 - y),
+        OutputTransform::Flipped270 => (h - 1 - y, w - 1 - x),
+    }
 }
 
 /// Returns the effective cursor nominal size from `$XCURSOR_SIZE` (clamped to `16..=64`),
@@ -151,15 +332,15 @@ pub const fn ssd_cursor_to_cursor_icon(icon: SsdCursorIcon) -> CursorIcon {
     }
 }
 
-/// Lazy in-memory cache resolving Wayland [`CursorIcon`]s to system XCursor [`CursorSprite`]s
-/// with built-in crisp vector/pixel fallbacks.
+/// Lazy in-memory cache resolving Wayland [`CursorIcon`]s to scale-aware system XCursor
+/// [`CursorSprite`]s with built-in crisp vector/pixel fallbacks.
 #[derive(Debug)]
 pub struct CursorThemeCache {
     theme_name: String,
-    target_size: u32,
+    base_size: u32,
     search_dirs: Vec<PathBuf>,
     theme_chain: Vec<String>,
-    sprites: HashMap<CursorIcon, CursorSprite>,
+    sprites: HashMap<(CursorIcon, u32), CursorSprite>,
 }
 
 impl Default for CursorThemeCache {
@@ -179,25 +360,31 @@ impl CursorThemeCache {
         )
     }
 
-    /// Creates a [`CursorThemeCache`] with explicit theme name, nominal pixel size, and icon
-    /// search directories (deterministic for tests).
+    /// Creates a [`CursorThemeCache`] with explicit theme name, nominal logical pixel size, and
+    /// icon search directories (deterministic for tests).
     #[must_use]
-    pub fn new(theme_name: String, target_size: u32, search_dirs: Vec<PathBuf>) -> Self {
-        let clamped_size = target_size.clamp(MIN_CURSOR_SIZE, MAX_CURSOR_SIZE);
+    pub fn new(theme_name: String, base_size: u32, search_dirs: Vec<PathBuf>) -> Self {
+        let clamped_size = base_size.clamp(MIN_CURSOR_SIZE, MAX_CURSOR_SIZE);
         let theme_chain = resolve_theme_chain(&theme_name, &search_dirs);
         Self {
             theme_name,
-            target_size: clamped_size,
+            base_size: clamped_size,
             search_dirs,
             theme_chain,
             sprites: HashMap::new(),
         }
     }
 
-    /// Returns the resolved nominal cursor size in pixels.
+    /// Returns the resolved nominal logical cursor size in pixels (`base_size`).
     #[must_use]
     pub const fn target_size(&self) -> u32 {
-        self.target_size
+        self.base_size
+    }
+
+    /// Returns the configured base logical cursor size in pixels (at `1.0x` scale).
+    #[must_use]
+    pub const fn base_size(&self) -> u32 {
+        self.base_size
     }
 
     /// Returns the configured theme name.
@@ -206,20 +393,47 @@ impl CursorThemeCache {
         &self.theme_name
     }
 
-    /// Looks up (or lazily loads and caches) the [`CursorSprite`] for `icon`.
+    /// Looks up (or lazily loads and caches) the `1.0x` [`CursorSprite`] for `icon`.
     pub fn get(&mut self, icon: CursorIcon) -> &CursorSprite {
-        if !self.sprites.contains_key(&icon) {
-            let sprite = self
-                .load_from_system_themes(icon)
-                .unwrap_or_else(|| fallback_cursor_sprite(icon));
-            self.sprites.insert(icon, sprite);
-        }
-        self.sprites
-            .get(&icon)
-            .expect("sprite was just inserted into CursorThemeCache")
+        self.get_scaled(icon, 120)
     }
 
-    fn load_from_system_themes(&self, icon: CursorIcon) -> Option<CursorSprite> {
+    /// Looks up (or lazily loads, bilinearly scales if needed, and caches) the [`CursorSprite`]
+    /// for `icon` at fractional output scale `scale_120` (in 1/120th units, e.g. `120` = 1.0x,
+    /// `150` = 1.25x, `240` = 2.0x).
+    ///
+    /// Cache entries are keyed by `(icon, target_px)` where
+    /// `target_px = ((base_size * scale_120) / 120.0).round().clamp(16.0, 256.0) as u32`.
+    pub fn get_scaled(&mut self, icon: CursorIcon, scale_120: u32) -> &CursorSprite {
+        let target_px = scaled_cursor_size_px(self.base_size, scale_120);
+        let key = (icon, target_px);
+        if !self.sprites.contains_key(&key) {
+            let sprite = self
+                .load_from_system_themes(icon, target_px)
+                .unwrap_or_else(|| self.scaled_fallback_sprite(icon, target_px));
+            self.sprites.insert(key, sprite);
+        }
+        self.sprites
+            .entry(key)
+            .or_insert_with(|| fallback_cursor_sprite(icon))
+    }
+
+    fn scaled_fallback_sprite(&self, icon: CursorIcon, target_px: u32) -> CursorSprite {
+        let fallback = fallback_cursor_sprite(icon);
+        if target_px == self.base_size {
+            return fallback;
+        }
+        let ratio = f64::from(target_px) / f64::from(self.base_size.max(1));
+        let dst_w = (f64::from(fallback.width) * ratio)
+            .round()
+            .clamp(1.0, f64::from(MAX_XCURSOR_IMAGE_DIM)) as u32;
+        let dst_h = (f64::from(fallback.height) * ratio)
+            .round()
+            .clamp(1.0, f64::from(MAX_XCURSOR_IMAGE_DIM)) as u32;
+        fallback.scaled_bilinear(dst_w, dst_h)
+    }
+
+    fn load_from_system_themes(&self, icon: CursorIcon, target_px: u32) -> Option<CursorSprite> {
         let mut names: Vec<&str> = Vec::with_capacity(1 + icon.alt_names().len());
         names.push(icon.name());
         names.extend_from_slice(icon.alt_names());
@@ -233,9 +447,27 @@ impl CursorThemeCache {
                 for name in &names {
                     let path = cursors_dir.join(name);
                     if let Ok(bytes) = fs::read(&path)
-                        && let Some(sprite) = parse_xcursor_best_frame(&bytes, self.target_size)
+                        && let Some((sprite, nominal_size)) =
+                            parse_xcursor_best_frame_with_nominal(&bytes, target_px)
                     {
-                        return Some(sprite);
+                        if nominal_size == target_px {
+                            return Some(sprite);
+                        }
+                        let ref_nominal = if nominal_size > 0 {
+                            nominal_size
+                        } else {
+                            sprite.width.max(sprite.height).max(1)
+                        };
+                        let ratio = f64::from(target_px) / f64::from(ref_nominal);
+                        let dst_w = (f64::from(sprite.width) * ratio)
+                            .round()
+                            .clamp(1.0, f64::from(MAX_XCURSOR_IMAGE_DIM))
+                            as u32;
+                        let dst_h = (f64::from(sprite.height) * ratio)
+                            .round()
+                            .clamp(1.0, f64::from(MAX_XCURSOR_IMAGE_DIM))
+                            as u32;
+                        return Some(sprite.scaled_bilinear(dst_w, dst_h));
                     }
                 }
             }
@@ -331,6 +563,13 @@ fn read_theme_inherits(path: &Path) -> Option<Vec<String>> {
 /// is closest to `target_size` (preferring sizes `<= target_size` on exact distance ties).
 #[must_use]
 pub fn parse_xcursor_best_frame(data: &[u8], target_size: u32) -> Option<CursorSprite> {
+    parse_xcursor_best_frame_with_nominal(data, target_size).map(|(sprite, _)| sprite)
+}
+
+fn parse_xcursor_best_frame_with_nominal(
+    data: &[u8],
+    target_size: u32,
+) -> Option<(CursorSprite, u32)> {
     if data.len() < 16 || &data[0..4] != b"Xcur" {
         return None;
     }
@@ -366,7 +605,7 @@ pub fn parse_xcursor_best_frame(data: &[u8], target_size: u32) -> Option<CursorS
         }
     }
 
-    let (_, _, pos) = best_pos?;
+    let (_, best_nominal, pos) = best_pos?;
     // Image chunk header is 9 × u32 (36 bytes):
     // header_len, type, subtype, version, width, height, xhot, yhot, delay.
     if pos.checked_add(36)? > data.len() {
@@ -398,12 +637,15 @@ pub fn parse_xcursor_best_frame(data: &[u8], target_size: u32) -> Option<CursorS
 
     let clamped_xhot = xhot.clamp(0, i32::try_from(width).unwrap_or(1) - 1);
     let clamped_yhot = yhot.clamp(0, i32::try_from(height).unwrap_or(1) - 1);
-    Some(CursorSprite::from_argb8888_premul(
-        width,
-        height,
-        clamped_xhot,
-        clamped_yhot,
-        data[pixel_start..pixel_end].to_vec(),
+    Some((
+        CursorSprite::from_argb8888_premul(
+            width,
+            height,
+            clamped_xhot,
+            clamped_yhot,
+            data[pixel_start..pixel_end].to_vec(),
+        ),
+        best_nominal,
     ))
 }
 
@@ -741,5 +983,217 @@ mod tests {
         assert_eq!((sprite.width, sprite.height), (24, 24));
         assert_eq!((sprite.hotspot_x, sprite.hotspot_y), (7, 5));
         assert_eq!(&sprite.rgba8_premul[0..4], &[3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn scaled_cursor_size_px_rounds_and_clamps_correctly() {
+        assert_eq!(scaled_cursor_size_px(24, 120), 24);
+        assert_eq!(scaled_cursor_size_px(24, 150), 30);
+        assert_eq!(scaled_cursor_size_px(24, 180), 36);
+        assert_eq!(scaled_cursor_size_px(24, 240), 48);
+        assert_eq!(scaled_cursor_size_px(24, 360), 72);
+        assert_eq!(scaled_cursor_size_px(24, 60), 16); // clamped to min 16
+        assert_eq!(scaled_cursor_size_px(64, 600), 256); // clamped to max 256
+    }
+
+    #[test]
+    fn get_scaled_bilinear_upscales_missing_theme_size_and_scales_hotspot() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cursors_dir = tmp.path().join("Only24/cursors");
+        fs::create_dir_all(&cursors_dir).expect("mkdir cursors");
+        let bytes = build_synthetic_xcursor(&[SyntheticFrame {
+            nominal: 24,
+            w: 24,
+            h: 24,
+            xhot: 7,
+            yhot: 5,
+            bgra: [0x10, 0x20, 0x30, 0xff],
+        }]);
+        fs::write(cursors_dir.join("default"), bytes).expect("write default cursor");
+
+        let mut cache =
+            CursorThemeCache::new("Only24".to_owned(), 24, vec![tmp.path().to_path_buf()]);
+
+        // 1.0x hits exact 24px frame without scaling.
+        let s1 = cache.get_scaled(CursorIcon::Default, 120).clone();
+        assert_eq!((s1.width, s1.height), (24, 24));
+        assert_eq!((s1.hotspot_x, s1.hotspot_y), (7, 5));
+
+        // 1.5x (180/120 -> 36px) bilinearly scales the 24px frame and hotspot (7*1.5=10.5->11, 5*1.5=7.5->8).
+        let s15 = cache.get_scaled(CursorIcon::Default, 180).clone();
+        assert_eq!((s15.width, s15.height), (36, 36));
+        assert_eq!((s15.hotspot_x, s15.hotspot_y), (11, 8));
+        assert_eq!(s15.rgba8_premul.len(), 36 * 36 * 4);
+        assert_eq!(s15.argb8888_premul.len(), 36 * 36 * 4);
+        assert_eq!(&s15.rgba8_premul[0..4], &[0x30, 0x20, 0x10, 0xff]);
+        assert_eq!(&s15.argb8888_premul[0..4], &[0x10, 0x20, 0x30, 0xff]);
+
+        // 2.0x (240/120 -> 48px) doubles dimensions and hotspot exactly.
+        let s2 = cache.get_scaled(CursorIcon::Default, 240).clone();
+        assert_eq!((s2.width, s2.height), (48, 48));
+        assert_eq!((s2.hotspot_x, s2.hotspot_y), (14, 10));
+    }
+
+    #[test]
+    fn get_scaled_upscales_fallback_sprites_proportionally() {
+        let mut cache = CursorThemeCache::new("missing-theme".to_owned(), 24, Vec::new());
+
+        let ptr_1x = cache.get_scaled(CursorIcon::Pointer, 120).clone();
+        assert_eq!((ptr_1x.width, ptr_1x.height), (16, 18));
+        assert_eq!((ptr_1x.hotspot_x, ptr_1x.hotspot_y), (5, 1));
+
+        let ptr_2x = cache.get_scaled(CursorIcon::Pointer, 240).clone();
+        assert_eq!((ptr_2x.width, ptr_2x.height), (32, 36));
+        assert_eq!((ptr_2x.hotspot_x, ptr_2x.hotspot_y), (10, 2));
+
+        let def_2x = cache.get_scaled(CursorIcon::Default, 240).clone();
+        assert_eq!((def_2x.width, def_2x.height), (32, 44));
+        assert_eq!((def_2x.hotspot_x, def_2x.hotspot_y), (0, 0));
+    }
+
+    #[test]
+    fn scaled_bilinear_interpolates_premultiplied_alpha_without_bleed() {
+        // 2x1 sprite: left pixel opaque white (255,255,255,255), right pixel transparent (0,0,0,0).
+        let straight = [255_u8, 255, 255, 255, 0, 0, 0, 0];
+        let sprite = CursorSprite::from_straight_rgba8(2, 1, 1, 0, &straight);
+        let scaled = sprite.scaled_bilinear(4, 2);
+        assert_eq!((scaled.width, scaled.height), (4, 2));
+        // Every pixel must maintain premultiplied invariant (r, g, b <= a) and RGBA/ARGB consistency.
+        for (rgba, argb) in scaled
+            .rgba8_premul
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(scaled.argb8888_premul.as_chunks::<4>().0.iter())
+        {
+            assert!(rgba[0] <= rgba[3] && rgba[1] <= rgba[3] && rgba[2] <= rgba[3]);
+            assert_eq!([rgba[2], rgba[1], rgba[0], rgba[3]], *argb);
+        }
+        // Leftmost pixel stays opaque white, rightmost pixel stays fully transparent.
+        assert_eq!(&scaled.rgba8_premul[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&scaled.rgba8_premul[12..16], &[0, 0, 0, 0]);
+        // Interior pixels have smooth intermediate alpha > 0 and < 255.
+        let mid_alpha = scaled.rgba8_premul[7];
+        assert!(mid_alpha > 0 && mid_alpha < 255);
+    }
+
+    #[test]
+    fn cursor_sprite_transformed_covers_all_eight_wayland_ccw_transforms() {
+        // Build an asymmetric 4x3 sprite where every pixel `(x, y)` encodes `(x, y)` uniquely
+        // in RGBA = [x*50, y*70, x*10 + y*20, 255], with asymmetric hotspot `(1, 0)`.
+        let w = 4_u32;
+        let h = 3_u32;
+        let mut straight = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                straight.extend_from_slice(&[
+                    u8::try_from(x * 50).expect("r fits u8"),
+                    u8::try_from(y * 70).expect("g fits u8"),
+                    u8::try_from(x * 10 + y * 20).expect("b fits u8"),
+                    255,
+                ]);
+            }
+        }
+        let sprite = CursorSprite::from_straight_rgba8(w, h, 1, 0, &straight);
+        let pixel_at = |s: &CursorSprite, x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y as usize) * (s.width as usize) + (x as usize)) * 4;
+            [
+                s.rgba8_premul[idx],
+                s.rgba8_premul[idx + 1],
+                s.rgba8_premul[idx + 2],
+                s.rgba8_premul[idx + 3],
+            ]
+        };
+        let hotspot_pixel = pixel_at(&sprite, 1, 0);
+
+        // Expected dimensions and remapped hotspot for `(hx=1, hy=0)` on `(w=4, h=3)`:
+        // - Normal:     (4, 3), (1, 0)
+        // - Rotate90:   (3, 4), (y=0, w-1-x=2)       = (0, 2)
+        // - Rotate180:  (4, 3), (w-1-x=2, h-1-y=2)   = (2, 2)
+        // - Rotate270:  (3, 4), (h-1-y=2, x=1)       = (2, 1)
+        // - Flipped:    (4, 3), (w-1-x=2, y=0)       = (2, 0)
+        // - Flipped90:  (3, 4), (y=0, x=1)           = (0, 1)
+        // - Flipped180: (4, 3), (x=1, h-1-y=2)       = (1, 2)
+        // - Flipped270: (3, 4), (h-1-y=2, w-1-x=2)   = (2, 2)
+        let cases = [
+            (OutputTransform::Normal, (4, 3), (1, 0)),
+            (OutputTransform::Rotate90, (3, 4), (0, 2)),
+            (OutputTransform::Rotate180, (4, 3), (2, 2)),
+            (OutputTransform::Rotate270, (3, 4), (2, 1)),
+            (OutputTransform::Flipped, (4, 3), (2, 0)),
+            (OutputTransform::Flipped90, (3, 4), (0, 1)),
+            (OutputTransform::Flipped180, (4, 3), (1, 2)),
+            (OutputTransform::Flipped270, (3, 4), (2, 2)),
+        ];
+
+        for (transform, expected_size, expected_hotspot) in cases {
+            let t = sprite.transformed(transform);
+            assert_eq!(
+                (t.width, t.height),
+                expected_size,
+                "dimensions mismatch for {transform:?}"
+            );
+            assert_eq!(
+                (t.hotspot_x, t.hotspot_y),
+                expected_hotspot,
+                "hotspot mismatch for {transform:?}"
+            );
+            // The pixel located at the remapped hotspot MUST equal the original hotspot pixel.
+            let remapped_px = pixel_at(
+                &t,
+                u32::try_from(t.hotspot_x).expect("non-negative hx"),
+                u32::try_from(t.hotspot_y).expect("non-negative hy"),
+            );
+            assert_eq!(
+                remapped_px, hotspot_pixel,
+                "hotspot pixel content drifted under {transform:?}"
+            );
+            // Verify RGBA8 <-> ARGB8888 consistency on every pixel.
+            for (rgba, argb) in t
+                .rgba8_premul
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(t.argb8888_premul.as_chunks::<4>().0.iter())
+            {
+                assert_eq!([rgba[2], rgba[1], rgba[0], rgba[3]], *argb);
+            }
+        }
+
+        // Dihedral group identities (validating full pixel matrix + hotspot algebra):
+        let r90 = sprite.transformed(OutputTransform::Rotate90);
+        let r180 = sprite.transformed(OutputTransform::Rotate180);
+        let r270 = sprite.transformed(OutputTransform::Rotate270);
+        assert_eq!(r90.transformed(OutputTransform::Rotate90), r180);
+        assert_eq!(r180.transformed(OutputTransform::Rotate90), r270);
+        assert_eq!(r270.transformed(OutputTransform::Rotate90), sprite);
+        assert_eq!(r90.transformed(OutputTransform::Rotate270), sprite);
+        assert_eq!(r180.transformed(OutputTransform::Rotate180), sprite);
+
+        let flipped = sprite.transformed(OutputTransform::Flipped);
+        assert_eq!(
+            flipped.transformed(OutputTransform::Rotate90),
+            sprite.transformed(OutputTransform::Flipped90)
+        );
+        assert_eq!(
+            flipped.transformed(OutputTransform::Rotate180),
+            sprite.transformed(OutputTransform::Flipped180)
+        );
+        assert_eq!(
+            flipped.transformed(OutputTransform::Rotate270),
+            sprite.transformed(OutputTransform::Flipped270)
+        );
+        for flip in [
+            OutputTransform::Flipped,
+            OutputTransform::Flipped90,
+            OutputTransform::Flipped180,
+            OutputTransform::Flipped270,
+        ] {
+            assert_eq!(
+                sprite.transformed(flip).transformed(flip),
+                sprite,
+                "{flip:?} must be an involution"
+            );
+        }
     }
 }
