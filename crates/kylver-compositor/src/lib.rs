@@ -13,6 +13,7 @@ pub mod monitors;
 pub mod perf;
 pub mod rune_surface;
 pub mod shell_protocol;
+pub mod shell_supervisor;
 pub mod ssd_input;
 pub mod state;
 pub mod syncobj;
@@ -31,6 +32,9 @@ use tracing::{info, warn};
 
 pub use backend::headless::{
     HeadlessHandle, HeadlessPanelInfo, HeadlessRuneSurfaceInfo, HeadlessWindowPose, spawn_headless,
+};
+pub use shell_supervisor::{
+    ShellOwnershipMode, ShellSupervisor, SupervisorPolicy, SupervisorPollOutcome, SupervisorStatus,
 };
 
 /// Compositor execution backend.

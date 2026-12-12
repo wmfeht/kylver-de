@@ -30,7 +30,11 @@ use kylver_protocol::{
         unpack_u64,
     },
 };
-use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::{
+    fs::{MemfdFlags, memfd_create},
+    net::sockopt::socket_peercred,
+    process::{Uid, getuid},
+};
 use smithay::{
     output::Output,
     reexports::{
@@ -43,7 +47,10 @@ use smithay::{
 };
 use tracing::{debug, info, warn};
 
-use crate::state::{ClientState, KylverState};
+use crate::{
+    shell_supervisor::ShellOwnershipMode,
+    state::{ClientState, KylverState},
+};
 
 /// Maximum byte length accepted for a `kylver_shell_manager_v1.shell_reply_fd` payload (4 MiB).
 const MAX_SHELL_REPLY_BYTES: usize = 4 * 1024 * 1024;
@@ -572,6 +579,303 @@ impl ShellProtocolState {
     }
 }
 
+/// Verification policy used to authenticate an externally supervised `kylver-shell.service`
+/// connection accepted on `WAYLAND_DISPLAY` in [`ShellOwnershipMode::ExternalSystemd`] mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalShellTrustConfig {
+    /// Required Linux peer UID (must equal the compositor's own UID).
+    pub expected_uid: Uid,
+    /// Expected `kylver-shell` binary path (resolved & canonicalized for comparison against
+    /// `/proc/<pid>/exe`).
+    pub expected_exe: PathBuf,
+    /// Optional systemd user unit name (e.g. `"kylver-shell.service"`) checked in
+    /// `/proc/<pid>/cgroup`. Mismatches log a warning while UID + canonical executable equality
+    /// remains mandatory.
+    pub require_systemd_unit: Option<String>,
+}
+
+impl ExternalShellTrustConfig {
+    /// Builds an [`ExternalShellTrustConfig`] for the current user's UID and resolved
+    /// `kylver-shell` executable path.
+    ///
+    /// When `INVOCATION_ID` is present in the environment (running under `systemd --user`),
+    /// enables advisory `/proc/<pid>/cgroup` checking for `"kylver-shell.service"`.
+    #[must_use]
+    pub fn for_current_user(binary_hint: Option<&Path>) -> Self {
+        let require_systemd_unit = std::env::var_os("INVOCATION_ID")
+            .filter(|v| !v.is_empty())
+            .map(|_| "kylver-shell.service".to_owned());
+        Self {
+            expected_uid: getuid(),
+            expected_exe: resolve_shell_binary(binary_hint),
+            require_systemd_unit,
+        }
+    }
+}
+
+/// Structured reason an incoming Wayland peer was not granted trusted `kylver-shell` privileges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustRejectionReason {
+    /// Failed to query `SO_PEERCRED` on the accepted Unix domain socket.
+    PeerCredUnavailable,
+    /// Kernel reported a non-positive peer PID in `SO_PEERCRED`.
+    MissingPeerPid,
+    /// Peer UID did not match the compositor's expected UID.
+    UidMismatch {
+        /// Peer UID reported by `SO_PEERCRED`.
+        actual: u32,
+        /// Required UID configured on the compositor.
+        expected: u32,
+    },
+    /// Failed to read `/proc/<pid>/exe` for the connecting peer process.
+    ProcExeUnavailable {
+        /// Peer PID whose `/proc/<pid>/exe` symlink could not be read.
+        pid: i32,
+    },
+    /// Peer executable was replaced or unlinked on disk (`/proc/<pid>/exe` ends with ` (deleted)`).
+    DeletedExecutable {
+        /// Raw symlink target read from `/proc/<pid>/exe`.
+        exe: PathBuf,
+    },
+    /// Canonicalizing either the peer executable or expected `kylver-shell` path failed.
+    CanonicalizationFailed {
+        /// Path that failed canonicalization.
+        path: PathBuf,
+    },
+    /// Canonical peer executable did not match the canonical expected `kylver-shell` binary.
+    ExecutableMismatch {
+        /// Canonical peer executable path.
+        actual: PathBuf,
+        /// Canonical expected `kylver-shell` path.
+        expected: PathBuf,
+    },
+}
+
+/// Result of authenticating an externally connecting Wayland client against
+/// [`ExternalShellTrustConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustDecision {
+    /// Client matched peer UID and canonical `kylver-shell` executable identity.
+    TrustedShell {
+        /// Verified OS process ID from `SO_PEERCRED`.
+        pid: i32,
+        /// Canonical executable path verified against `expected_exe`.
+        exe: PathBuf,
+    },
+    /// Client did not satisfy external trusted-shell verification and remains unprivileged.
+    Untrusted {
+        /// Structured reason explaining why trust was not granted.
+        reason: TrustRejectionReason,
+    },
+}
+
+/// Pure identity verification helper comparing a peer's `SO_PEERCRED` UID and `/proc/<pid>/exe`
+/// symlink target against the canonical expected `kylver-shell` binary path.
+///
+/// Rejects UID mismatches, unlinked/upgraded binaries whose `/proc/<pid>/exe` target ends with
+/// `" (deleted)"`, unreadable/dangling paths, and any executable whose canonical path differs from
+/// `expected_exe_canon`.
+#[must_use]
+pub fn verify_peer_identity(
+    pid: i32,
+    uid: Uid,
+    expected_uid: Uid,
+    peer_exe_link: &Path,
+    expected_exe_canon: &Path,
+) -> TrustDecision {
+    if uid != expected_uid {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::UidMismatch {
+                actual: uid.as_raw(),
+                expected: expected_uid.as_raw(),
+            },
+        };
+    }
+
+    if is_deleted_proc_exe(peer_exe_link) {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::DeletedExecutable {
+                exe: peer_exe_link.to_path_buf(),
+            },
+        };
+    }
+
+    let Ok(peer_canon) = std::fs::canonicalize(peer_exe_link) else {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::CanonicalizationFailed {
+                path: peer_exe_link.to_path_buf(),
+            },
+        };
+    };
+
+    if peer_canon != expected_exe_canon {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::ExecutableMismatch {
+                actual: peer_canon,
+                expected: expected_exe_canon.to_path_buf(),
+            },
+        };
+    }
+
+    TrustDecision::TrustedShell {
+        pid,
+        exe: peer_canon,
+    }
+}
+
+/// Verifies whether an accepted Unix domain socket peer is the expected external
+/// `kylver-shell.service` process using safe `rustix::net::sockopt::socket_peercred`,
+/// `/proc/<pid>/exe` canonical path equality, and an advisory `/proc/<pid>/cgroup` unit check.
+#[must_use]
+pub fn verify_external_shell_peer(
+    stream: &UnixStream,
+    trust: &ExternalShellTrustConfig,
+) -> TrustDecision {
+    let Ok(ucred) = socket_peercred(stream) else {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::PeerCredUnavailable,
+        };
+    };
+
+    let pid = ucred.pid.as_raw_pid();
+    if pid <= 0 {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::MissingPeerPid,
+        };
+    }
+
+    if ucred.uid != trust.expected_uid {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::UidMismatch {
+                actual: ucred.uid.as_raw(),
+                expected: trust.expected_uid.as_raw(),
+            },
+        };
+    }
+
+    let Ok(expected_exe_canon) = canonicalize_expected_exe(&trust.expected_exe) else {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::CanonicalizationFailed {
+                path: trust.expected_exe.clone(),
+            },
+        };
+    };
+
+    let proc_exe_path = PathBuf::from(format!("/proc/{pid}/exe"));
+    let Ok(peer_exe_link) = std::fs::read_link(&proc_exe_path) else {
+        return TrustDecision::Untrusted {
+            reason: TrustRejectionReason::ProcExeUnavailable { pid },
+        };
+    };
+
+    let decision = verify_peer_identity(
+        pid,
+        ucred.uid,
+        trust.expected_uid,
+        &peer_exe_link,
+        &expected_exe_canon,
+    );
+
+    if let TrustDecision::TrustedShell { pid, .. } = &decision
+        && let Some(expected_unit) = trust.require_systemd_unit.as_deref()
+    {
+        let cgroup_path = PathBuf::from(format!("/proc/{pid}/cgroup"));
+        match std::fs::read_to_string(&cgroup_path) {
+            Ok(contents) if cgroup_mentions_unit(&contents, expected_unit) => {}
+            Ok(_) => {
+                warn!(
+                    pid,
+                    expected_unit,
+                    "external kylver-shell peer matched UID and binary but cgroup did not contain expected systemd unit"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    pid,
+                    expected_unit,
+                    error = %err,
+                    "failed to inspect /proc/<pid>/cgroup for external kylver-shell peer"
+                );
+            }
+        }
+    }
+
+    decision
+}
+
+/// Classifies an incoming Wayland client accepted on `WAYLAND_DISPLAY` according to the active
+/// [`ShellOwnershipMode`] and optional [`ExternalShellTrustConfig`].
+///
+/// - In [`ShellOwnershipMode::CompositorOwned`] and [`ShellOwnershipMode::Disabled`], regular
+///   `ListeningSocket` connections ALWAYS receive `ClientState::default()` (`is_trusted_shell =
+///   false`).
+/// - In [`ShellOwnershipMode::ExternalSystemd`], peers authenticated by
+///   [`verify_external_shell_peer`] receive [`ClientState::trusted_external_shell`]; all other
+///   clients receive `ClientState::default()`.
+#[must_use]
+pub fn classify_accepted_client(
+    stream: &UnixStream,
+    mode: ShellOwnershipMode,
+    trust: Option<&ExternalShellTrustConfig>,
+) -> ClientState {
+    if mode != ShellOwnershipMode::ExternalSystemd {
+        return ClientState::default();
+    }
+    let Some(trust) = trust else {
+        warn!(
+            "ExternalSystemd shell ownership active without ExternalShellTrustConfig; treating client as untrusted"
+        );
+        return ClientState::default();
+    };
+    match verify_external_shell_peer(stream, trust) {
+        TrustDecision::TrustedShell { pid, exe } => {
+            info!(
+                pid,
+                exe = %exe.display(),
+                "authenticated external kylver-shell peer via SO_PEERCRED"
+            );
+            ClientState::trusted_external_shell(pid)
+        }
+        TrustDecision::Untrusted { reason } => {
+            if let TrustRejectionReason::DeletedExecutable { ref exe } = reason {
+                warn!(
+                    exe = %exe.display(),
+                    "rejected external shell peer running a deleted/upgraded executable; restart kylver.service and kylver-shell.service"
+                );
+            } else {
+                debug!(?reason, "accepted regular (untrusted) Wayland client");
+            }
+            ClientState::default()
+        }
+    }
+}
+
+fn is_deleted_proc_exe(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)")
+}
+
+fn canonicalize_expected_exe(path: &Path) -> std::io::Result<PathBuf> {
+    if path.components().count() == 1
+        && let Some(path_env) = std::env::var_os("PATH")
+    {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(path);
+            if candidate.is_file() {
+                return std::fs::canonicalize(candidate);
+            }
+        }
+    }
+    std::fs::canonicalize(path)
+}
+
+fn cgroup_mentions_unit(cgroup_contents: &str, unit: &str) -> bool {
+    cgroup_contents.lines().any(|line| {
+        line.splitn(3, ':')
+            .nth(2)
+            .is_some_and(|path| path.split('/').any(|segment| segment == unit))
+    })
+}
+
 /// Spawns the trusted out-of-process `kylver-shell` binary connected via a pre-authenticated
 /// `UnixStream::pair()` (`WAYLAND_SOCKET`) with `ClientState::is_trusted_shell = true`.
 ///
@@ -586,12 +890,17 @@ pub fn spawn_trusted_shell(
     binary_hint: Option<&Path>,
     socket_name: &str,
 ) -> anyhow::Result<(Client, Child)> {
-    spawn_trusted_shell_with_args(display_handle, binary_hint, &[], socket_name)
+    spawn_trusted_shell_with_args(display_handle, binary_hint, &[], socket_name, &[])
 }
 
-/// Spawns the trusted out-of-process `kylver-shell` binary with explicit CLI arguments,
-/// connected via a pre-authenticated `UnixStream::pair()` (`WAYLAND_SOCKET`) with
-/// `ClientState::is_trusted_shell = true`.
+/// Spawns the trusted out-of-process `kylver-shell` binary with explicit CLI arguments and
+/// additional session environment variables, connected via a pre-authenticated
+/// `UnixStream::pair()` (`WAYLAND_SOCKET`) with `ClientState::is_trusted_shell = true`.
+///
+/// Entries in `extra_env` (such as `KYLVER_SOCKET`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`,
+/// or keyring variables) are passed directly to `Command::env` without mutating process-wide
+/// environment state. `WAYLAND_SOCKET` is always pinned to the newly created socket-pair descriptor
+/// and cannot be overridden by `extra_env`.
 ///
 /// # Errors
 /// Returns an error if creating the socket pair, clearing `FD_CLOEXEC`, spawning `kylver-shell`,
@@ -601,6 +910,7 @@ pub fn spawn_trusted_shell_with_args(
     binary_hint: Option<&Path>,
     args: &[&str],
     socket_name: &str,
+    extra_env: &[(String, String)],
 ) -> anyhow::Result<(Client, Child)> {
     let binary = resolve_shell_binary(binary_hint);
     let (parent, child_stream) =
@@ -620,6 +930,11 @@ pub fn spawn_trusted_shell_with_args(
         .env("XCURSOR_SIZE", xcursor_size)
         .env("XCURSOR_THEME", xcursor_theme)
         .env_remove("DISPLAY");
+    for (key, value) in extra_env {
+        if key != "WAYLAND_SOCKET" {
+            cmd.env(key, value);
+        }
+    }
 
     let mut child = cmd
         .spawn()
@@ -899,6 +1214,13 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
             kylver_shell_manager_v1::Request::CaptureRequest { action, args_json } => {
                 state.execute_capture_wire_request(&action, &args_json);
             }
+            kylver_shell_manager_v1::Request::QuitSession => {
+                info!(
+                    client_id = ?client.id(),
+                    "trusted kylver-shell requested session logout via kylver_shell_manager_v1.quit_session"
+                );
+                state.dispatch(Action::Quit);
+            }
             kylver_shell_manager_v1::Request::Destroy => {
                 state.shell.remove_manager(resource);
             }
@@ -1103,5 +1425,556 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
         panel_id: &PanelId,
     ) {
         state.remove_shell_panel(*panel_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        os::unix::{fs::symlink, net::UnixStream},
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    use kylver_core::Size;
+    use kylver_protocol::{
+        ipc::CompositorSnapshot,
+        wayland::client::kylver_shell_manager_v1::{
+            Event as ClientManagerEvent, KylverShellManagerV1 as ClientManager,
+        },
+    };
+    use rustix::process::{Uid, getuid};
+    use smithay::reexports::wayland_server::Display;
+    use tempfile::TempDir;
+    use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
+
+    use super::{
+        ExternalShellTrustConfig, TrustDecision, TrustRejectionReason, cgroup_mentions_unit,
+        classify_accepted_client, spawn_trusted_shell_with_args, verify_peer_identity,
+    };
+    use crate::{
+        shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
+        state::{ClientState, KylverState},
+    };
+
+    #[test]
+    fn verify_peer_identity_accepts_matching_uid_and_canonical_or_symlink_exe() {
+        let dir = TempDir::new().expect("create tempdir");
+        let shell_bin = dir.path().join("kylver-shell");
+        fs::write(&shell_bin, b"#!/bin/sh\n").expect("write dummy shell binary");
+        let shell_canon = fs::canonicalize(&shell_bin).expect("canonicalize shell binary");
+
+        let uid = Uid::from_raw(1000);
+        assert_eq!(
+            verify_peer_identity(4242, uid, uid, &shell_bin, &shell_canon),
+            TrustDecision::TrustedShell {
+                pid: 4242,
+                exe: shell_canon.clone(),
+            }
+        );
+
+        // Symlink resolving to the canonical binary must also be accepted (e.g. /bin -> /usr/bin).
+        let alias = dir.path().join("kylver-shell-link");
+        symlink(&shell_bin, &alias).expect("create symlink to shell binary");
+        assert_eq!(
+            verify_peer_identity(4243, uid, uid, &alias, &shell_canon),
+            TrustDecision::TrustedShell {
+                pid: 4243,
+                exe: shell_canon,
+            }
+        );
+    }
+
+    #[test]
+    fn verify_peer_identity_rejects_uid_exe_symlink_dangling_and_deleted_mismatches() {
+        let dir = TempDir::new().expect("create tempdir");
+        let shell_bin = dir.path().join("kylver-shell");
+        let other_bin = dir.path().join("other-client");
+        fs::write(&shell_bin, b"shell").expect("write shell binary");
+        fs::write(&other_bin, b"other").expect("write other binary");
+        let shell_canon = fs::canonicalize(&shell_bin).expect("canonicalize shell");
+        let other_canon = fs::canonicalize(&other_bin).expect("canonicalize other");
+
+        let expected_uid = Uid::from_raw(1000);
+        let wrong_uid = Uid::from_raw(1001);
+
+        // 1. Wrong UID rejected.
+        assert_eq!(
+            verify_peer_identity(100, wrong_uid, expected_uid, &shell_bin, &shell_canon),
+            TrustDecision::Untrusted {
+                reason: TrustRejectionReason::UidMismatch {
+                    actual: 1001,
+                    expected: 1000,
+                },
+            }
+        );
+
+        // 2. Wrong executable rejected.
+        assert_eq!(
+            verify_peer_identity(101, expected_uid, expected_uid, &other_bin, &shell_canon),
+            TrustDecision::Untrusted {
+                reason: TrustRejectionReason::ExecutableMismatch {
+                    actual: other_canon.clone(),
+                    expected: shell_canon.clone(),
+                },
+            }
+        );
+
+        // 3. Symlink pointing to wrong executable rejected.
+        let fake_link = dir.path().join("spoofed-kylver-shell");
+        symlink(&other_bin, &fake_link).expect("create spoofed symlink");
+        assert_eq!(
+            verify_peer_identity(102, expected_uid, expected_uid, &fake_link, &shell_canon),
+            TrustDecision::Untrusted {
+                reason: TrustRejectionReason::ExecutableMismatch {
+                    actual: other_canon,
+                    expected: shell_canon.clone(),
+                },
+            }
+        );
+
+        // 4. Dangling symlink rejected.
+        let dangling = dir.path().join("dangling-shell");
+        symlink(dir.path().join("missing-target"), &dangling).expect("create dangling symlink");
+        assert_eq!(
+            verify_peer_identity(103, expected_uid, expected_uid, &dangling, &shell_canon),
+            TrustDecision::Untrusted {
+                reason: TrustRejectionReason::CanonicalizationFailed { path: dangling },
+            }
+        );
+
+        // 5. Kernel ` (deleted)` proc exe link rejected (even if a file with that literal suffix
+        //    were somehow present on disk).
+        let deleted_synthetic = PathBuf::from(format!("{} (deleted)", shell_canon.display()));
+        assert_eq!(
+            verify_peer_identity(
+                104,
+                expected_uid,
+                expected_uid,
+                &deleted_synthetic,
+                &shell_canon
+            ),
+            TrustDecision::Untrusted {
+                reason: TrustRejectionReason::DeletedExecutable {
+                    exe: deleted_synthetic,
+                },
+            }
+        );
+
+        let literal_deleted = dir.path().join("kylver-shell (deleted)");
+        fs::write(&literal_deleted, b"deleted-suffix").expect("write literal deleted file");
+        assert_eq!(
+            verify_peer_identity(
+                105,
+                expected_uid,
+                expected_uid,
+                &literal_deleted,
+                &shell_canon
+            ),
+            TrustDecision::Untrusted {
+                reason: TrustRejectionReason::DeletedExecutable {
+                    exe: literal_deleted,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn cgroup_mentions_unit_matches_exact_systemd_unit_segment() {
+        let valid_v2 =
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/kylver-shell.service\n";
+        assert!(cgroup_mentions_unit(valid_v2, "kylver-shell.service"));
+
+        let valid_subgroup =
+            "0::/user.slice/user-1000.slice/user@1000.service/kylver-shell.service/worker\n";
+        assert!(cgroup_mentions_unit(valid_subgroup, "kylver-shell.service"));
+
+        let spoofed_prefix =
+            "0::/user.slice/user-1000.slice/user@1000.service/fake-kylver-shell.service\n";
+        assert!(!cgroup_mentions_unit(
+            spoofed_prefix,
+            "kylver-shell.service"
+        ));
+
+        let other_unit = "0::/user.slice/user-1000.slice/user@1000.service/foot.service\n";
+        assert!(!cgroup_mentions_unit(other_unit, "kylver-shell.service"));
+    }
+
+    #[test]
+    fn classify_accepted_client_enforces_ownership_mode_and_peercred() {
+        let current_exe = std::env::current_exe().expect("resolve current test executable");
+        let current_uid = getuid();
+        let current_pid = i32::try_from(std::process::id()).expect("current pid fits i32");
+
+        let matching_trust = ExternalShellTrustConfig {
+            expected_uid: current_uid,
+            expected_exe: current_exe.clone(),
+            require_systemd_unit: None,
+        };
+
+        let (server_sock, _client_sock) = UnixStream::pair().expect("create UnixStream pair");
+
+        // CompositorOwned and Disabled must NEVER trust connections accepted on WAYLAND_DISPLAY.
+        assert!(
+            !classify_accepted_client(
+                &server_sock,
+                ShellOwnershipMode::CompositorOwned,
+                Some(&matching_trust),
+            )
+            .is_trusted_shell
+        );
+        assert!(
+            !classify_accepted_client(
+                &server_sock,
+                ShellOwnershipMode::Disabled,
+                Some(&matching_trust),
+            )
+            .is_trusted_shell
+        );
+
+        // ExternalSystemd without trust config stays untrusted.
+        assert!(
+            !classify_accepted_client(&server_sock, ShellOwnershipMode::ExternalSystemd, None)
+                .is_trusted_shell
+        );
+
+        // ExternalSystemd with matching UID + canonical exe authenticates peer via SO_PEERCRED.
+        let trusted = classify_accepted_client(
+            &server_sock,
+            ShellOwnershipMode::ExternalSystemd,
+            Some(&matching_trust),
+        );
+        assert!(trusted.is_trusted_shell);
+        assert_eq!(trusted.trusted_shell_pid, Some(current_pid));
+
+        // ExternalSystemd rejects mismatched UID.
+        let wrong_uid = Uid::from_raw(current_uid.as_raw().wrapping_add(1));
+        let bad_uid_trust = ExternalShellTrustConfig {
+            expected_uid: wrong_uid,
+            expected_exe: current_exe,
+            require_systemd_unit: None,
+        };
+        assert!(
+            !classify_accepted_client(
+                &server_sock,
+                ShellOwnershipMode::ExternalSystemd,
+                Some(&bad_uid_trust),
+            )
+            .is_trusted_shell
+        );
+
+        // ExternalSystemd rejects mismatched executable.
+        let dir = TempDir::new().expect("create tempdir");
+        let different_exe = dir.path().join("not-this-test-binary");
+        fs::write(&different_exe, b"other").expect("write other file");
+        let bad_exe_trust = ExternalShellTrustConfig {
+            expected_uid: current_uid,
+            expected_exe: different_exe,
+            require_systemd_unit: None,
+        };
+        assert!(
+            !classify_accepted_client(
+                &server_sock,
+                ShellOwnershipMode::ExternalSystemd,
+                Some(&bad_exe_trust),
+            )
+            .is_trusted_shell
+        );
+    }
+
+    #[derive(Default)]
+    struct ShellProtocolTestClient {
+        advertised_manager_version: Option<u32>,
+        manager: Option<ClientManager>,
+        snapshots: Vec<String>,
+        theme_updates: usize,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ShellProtocolTestClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "kylver_shell_manager_v1"
+            {
+                state.advertised_manager_version = Some(version);
+                state.manager =
+                    Some(registry.bind::<ClientManager, _, _>(name, version.min(2), qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<ClientManager, ()> for ShellProtocolTestClient {
+        fn event(
+            state: &mut Self,
+            _: &ClientManager,
+            event: ClientManagerEvent,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                ClientManagerEvent::StateSnapshot { json_payload } => {
+                    state.snapshots.push(json_payload);
+                }
+                ClientManagerEvent::StateSnapshotFd { memfd, byte_size } => {
+                    let payload = super::read_shell_reply_memfd(memfd, byte_size)
+                        .expect("read state_snapshot_fd");
+                    state.snapshots.push(payload);
+                }
+                ClientManagerEvent::ThemeChanged { .. }
+                | ClientManagerEvent::ThemeChangedFd { .. } => {
+                    state.theme_updates += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn pump_shell_client(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        conn: &Connection,
+        queue: &mut wayland_client::EventQueue<ShellProtocolTestClient>,
+        client: &mut ShellProtocolTestClient,
+    ) {
+        for _ in 0..4 {
+            let _ = conn.flush();
+            display.dispatch_clients(state).expect("dispatch server");
+            display.flush_clients().expect("flush server");
+            if let Some(guard) = queue.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(client).expect("dispatch client");
+        }
+    }
+
+    #[test]
+    fn manager_v2_quit_session_dispatches_action_quit_and_populates_snapshot_telemetry() {
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shell-v2-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        state.sync_shell_supervisor_telemetry(
+            ShellOwnershipMode::CompositorOwned,
+            SupervisorStatus::Running { pid: 9999 },
+            2,
+        );
+        state.xwayland_restart_count = 1;
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<ShellProtocolTestClient>();
+        let qh = queue.handle();
+        let mut client = ShellProtocolTestClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        pump_shell_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert_eq!(client.advertised_manager_version, Some(2));
+        let manager = client
+            .manager
+            .clone()
+            .expect("trusted client must bind kylver_shell_manager_v1 v2");
+        assert!(
+            !client.snapshots.is_empty(),
+            "initial bind must deliver a state_snapshot"
+        );
+        assert!(
+            client.theme_updates >= 1,
+            "initial bind must deliver theme_changed"
+        );
+
+        let snap: CompositorSnapshot =
+            serde_json::from_str(&client.snapshots[0]).expect("parse CompositorSnapshot");
+        assert_eq!(
+            snap.shell_ownership_mode.as_deref(),
+            Some("compositor-owned")
+        );
+        assert_eq!(snap.shell_supervisor_state.as_deref(), Some("running"));
+        assert_eq!(snap.shell_restart_count, Some(2));
+        assert_eq!(snap.xwayland_restart_count, Some(1));
+
+        assert!(!state.should_quit);
+        manager.quit_session();
+        pump_shell_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            state.should_quit,
+            "kylver_shell_manager_v1.quit_session must dispatch Action::Quit"
+        );
+    }
+
+    #[test]
+    fn reconnecting_trusted_shell_prunes_dead_manager_and_receives_fresh_snapshot_and_theme() {
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shell-reconnect-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // 1. Connect first trusted shell and observe initial snapshot + theme.
+        {
+            let (server_sock, client_sock) = UnixStream::pair().expect("socket pair 1");
+            let _server_client = display
+                .handle()
+                .insert_client(
+                    server_sock,
+                    Arc::new(ClientState::trusted_external_shell(101)),
+                )
+                .expect("insert trusted client 1");
+
+            let conn = Connection::from_socket(client_sock).expect("connect client 1");
+            let mut queue = conn.new_event_queue::<ShellProtocolTestClient>();
+            let qh = queue.handle();
+            let mut client1 = ShellProtocolTestClient::default();
+            let _registry = conn.display().get_registry(&qh, ());
+
+            pump_shell_client(&mut display, &mut state, &conn, &mut queue, &mut client1);
+            assert!(client1.manager.is_some());
+            assert_eq!(client1.snapshots.len(), 1);
+            assert_eq!(client1.theme_updates, 1);
+            assert!(state.shell.is_connected());
+        }
+
+        // Dispatch disconnect of first shell.
+        display
+            .dispatch_clients(&mut state)
+            .expect("dispatch disconnect");
+        assert!(!state.shell.is_connected());
+
+        // 2. Connect second trusted shell (simulating `systemctl --user restart kylver-shell.service`).
+        let (server_sock2, client_sock2) = UnixStream::pair().expect("socket pair 2");
+        let _server_client2 = display
+            .handle()
+            .insert_client(
+                server_sock2,
+                Arc::new(ClientState::trusted_external_shell(202)),
+            )
+            .expect("insert trusted client 2");
+
+        let conn2 = Connection::from_socket(client_sock2).expect("connect client 2");
+        let mut queue2 = conn2.new_event_queue::<ShellProtocolTestClient>();
+        let qh2 = queue2.handle();
+        let mut client2 = ShellProtocolTestClient::default();
+        let _registry2 = conn2.display().get_registry(&qh2, ());
+
+        pump_shell_client(&mut display, &mut state, &conn2, &mut queue2, &mut client2);
+        assert!(client2.manager.is_some());
+        assert_eq!(
+            client2.snapshots.len(),
+            1,
+            "reconnected shell must immediately receive a fresh state_snapshot"
+        );
+        assert_eq!(
+            client2.theme_updates, 1,
+            "reconnected shell must immediately receive theme_changed"
+        );
+        assert!(state.shell.is_connected());
+    }
+
+    #[test]
+    fn untrusted_client_cannot_see_kylver_shell_manager_global() {
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shell-untrusted-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert untrusted client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect untrusted client");
+        let mut queue = conn.new_event_queue::<ShellProtocolTestClient>();
+        let qh = queue.handle();
+        let mut client = ShellProtocolTestClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        pump_shell_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.advertised_manager_version, None);
+        assert!(client.manager.is_none());
+    }
+
+    #[test]
+    fn spawn_trusted_shell_with_args_passes_extra_env_without_clobbering_wayland_socket() {
+        if !Path::new("/bin/sh").exists() {
+            return;
+        }
+        let dir = TempDir::new().expect("create tempdir");
+        let out_file = dir.path().join("env.txt");
+        let script = format!(
+            "printf 'DESKTOP=%s\\nSOCK=%s\\nWL=%s\\n' \"$XDG_CURRENT_DESKTOP\" \"$KYLVER_SOCKET\" \"$WAYLAND_SOCKET\" > '{}'",
+            out_file.display()
+        );
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let extra_env = vec![
+            ("XDG_CURRENT_DESKTOP".to_owned(), "kylver".to_owned()),
+            (
+                "KYLVER_SOCKET".to_owned(),
+                "/run/user/1000/kylver-wayland-1.sock".to_owned(),
+            ),
+            ("WAYLAND_SOCKET".to_owned(), "999999".to_owned()),
+        ];
+
+        let (_client, mut child) = spawn_trusted_shell_with_args(
+            &display.handle(),
+            Some(Path::new("/bin/sh")),
+            &["-c", &script],
+            "wayland-env-test",
+            &extra_env,
+        )
+        .expect("spawn trusted shell helper");
+
+        let status = child.wait().expect("wait helper");
+        assert!(status.success(), "helper script failed: {status}");
+
+        let contents = fs::read_to_string(&out_file).expect("read dumped env");
+        assert!(contents.contains("DESKTOP=kylver\n"), "got: {contents}");
+        assert!(
+            contents.contains("SOCK=/run/user/1000/kylver-wayland-1.sock\n"),
+            "got: {contents}"
+        );
+        assert!(
+            !contents.contains("WL=999999\n"),
+            "extra_env must never overwrite pre-authenticated WAYLAND_SOCKET: {contents}"
+        );
     }
 }
