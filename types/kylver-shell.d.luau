@@ -989,6 +989,19 @@ export type PanelSummary = {
 	visible: boolean,
 }
 
+export type BrightnessBackend =
+	{ kind: "sysfs", device: string }
+	| { kind: "ddc-ci", bus: number }
+	| { kind: "unavailable" }
+
+export type DisplayBrightnessInfo = {
+	connector: string?,
+	available: boolean,
+	percent: number,
+	device: string?,
+	backend: BrightnessBackend?,
+}
+
 export type CompositorSnapshot = {
 	wayland_display: string,
 	active_workspace: number,
@@ -1002,6 +1015,7 @@ export type CompositorSnapshot = {
 	windows: { WindowSummary },
 	outputs: { OutputSummary },
 	panels: { PanelSummary },
+	brightness_by_connector: { [string]: DisplayBrightnessInfo }?,
 }
 
 export type ShellCompositorModule = {
@@ -1018,6 +1032,17 @@ export type ShellCompositorModule = {
 	focus_window: (window_id: number) -> JsonValue,
 	close_window: (window_id: number) -> JsonValue,
 	toggle_float: (window_id: number) -> JsonValue,
+	brightness_get: (
+		connectorOrParams: (string | { connector: string?, monitor: string?, name: string? })?
+	) -> DisplayBrightnessInfo,
+	brightness_set: (
+		percentOrParams: number | { percent: number, connector: string?, monitor: string? },
+		connector: string?
+	) -> DisplayBrightnessInfo,
+	brightness_adjust: (
+		deltaOrParams: number | { delta: number, connector: string?, monitor: string? },
+		connector: string?
+	) -> DisplayBrightnessInfo,
 	on_event: (eventOrCb: string | TopicCallback?, cb: TopicCallback?) -> (),
 	on_change: (cb: TopicCallback?) -> (),
 }

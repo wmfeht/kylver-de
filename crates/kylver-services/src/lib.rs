@@ -34,6 +34,7 @@ pub mod thumbnails;
 pub mod tray;
 pub mod tz;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,7 +95,14 @@ pub use launcher::{
 };
 pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use monitor::{
-    BacklightStatus, adjust_backlight_percent, read_backlight_status, set_backlight_percent,
+    BacklightStatus, BrightnessBackend, DEFAULT_BRIGHTNESS_CACHE_TTL,
+    DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE, DEFAULT_BRIGHTNESS_WRITE_HOLDOFF, DEFAULT_DDCUTIL_TIMEOUT,
+    DdcDetectedDisplay, DdcError, DdcFuture, DdcTransport, DdcutilTransport, DisplayBrightnessInfo,
+    I2cDeviceAccess, InMemoryDdcTransport, MonitorBrightnessService, OutputDescriptor,
+    adjust_backlight_percent, discover_connector_i2c_buses, discover_connector_i2c_buses_in,
+    is_internal_connector, match_detected_display_bus, parse_ddcutil_detect_terse,
+    parse_ddcutil_getvcp_terse, probe_i2c_access, probe_i2c_access_in, read_backlight_status,
+    read_backlight_status_in, set_backlight_percent, set_backlight_percent_in,
 };
 pub use network::{
     ConnectivityState, NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot,
@@ -229,11 +237,13 @@ pub enum ServiceSlice {
     Notifications,
     /// Native compositor screenshot and screen recording status & recent captures.
     Capture,
+    /// Per-connector display brightness (sysfs backlight and external DDC/CI monitors).
+    Monitors,
 }
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Compositor,
         Self::Theme,
         Self::Clock,
@@ -250,6 +260,7 @@ impl ServiceSlice {
         Self::Clipboard,
         Self::Notifications,
         Self::Capture,
+        Self::Monitors,
     ];
 }
 
@@ -288,6 +299,8 @@ pub struct SliceRevisions {
     pub notifications: u64,
     /// Revision counter for [`ServiceSlice::Capture`].
     pub capture: u64,
+    /// Revision counter for [`ServiceSlice::Monitors`].
+    pub monitors: u64,
 }
 
 impl SliceRevisions {
@@ -311,6 +324,7 @@ impl SliceRevisions {
             clipboard: 1,
             notifications: 1,
             capture: 1,
+            monitors: 1,
         }
     }
 
@@ -333,6 +347,7 @@ impl SliceRevisions {
             ServiceSlice::Clipboard => &mut self.clipboard,
             ServiceSlice::Notifications => &mut self.notifications,
             ServiceSlice::Capture => &mut self.capture,
+            ServiceSlice::Monitors => &mut self.monitors,
         };
         *slot = slot.saturating_add(1);
     }
@@ -357,6 +372,7 @@ impl SliceRevisions {
             ServiceSlice::Clipboard => self.clipboard,
             ServiceSlice::Notifications => self.notifications,
             ServiceSlice::Capture => self.capture,
+            ServiceSlice::Monitors => self.monitors,
         }
     }
 
@@ -446,6 +462,8 @@ pub struct ShellSnapshot {
     pub notifications: NotificationSnapshot,
     /// Native compositor screen & video capture status and recent captures.
     pub capture: CaptureServiceSnapshot,
+    /// Per-connector display brightness state (sysfs backlights and external DDC/CI displays).
+    pub brightness_by_connector: BTreeMap<String, DisplayBrightnessInfo>,
     /// Per-slice monotonic revision counters.
     pub slices: SliceRevisions,
     /// Global monotonically increasing snapshot revision.
@@ -660,6 +678,7 @@ struct ServiceHubInner {
     fcitx5: Fcitx5Service,
     clipboard: ClipboardHistoryService,
     idle: IdleService,
+    monitors: MonitorBrightnessService,
     thumbnails: ThumbnailManager,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
@@ -676,6 +695,7 @@ impl ServiceHubInner {
         self.bluetooth.stop();
         self.idle.stop();
         self.fcitx5.stop();
+        self.monitors.stop();
         self.notifications.stop();
         self.clipboard.stop_watchers();
         self.thumbnails.shutdown();
@@ -904,11 +924,29 @@ impl ServiceHub {
         Self::with_paths(ServicePaths::offline())
     }
 
+    /// Creates a deterministic offline [`ServiceHub`] with an injected [`MonitorBrightnessService`]
+    /// (ideal for hermetic unit tests exercising per-connector sysfs/DDC brightness).
+    #[must_use]
+    pub fn offline_with_monitors(monitors: MonitorBrightnessService) -> Self {
+        Self::with_paths_and_monitors(ServicePaths::offline(), monitors)
+    }
+
     /// Creates a [`ServiceHub`] pinned to explicit [`ServicePaths`] (ideal for isolated tests or
     /// custom installations).
     #[must_use]
     pub fn with_paths(paths: ServicePaths) -> Self {
+        Self::with_paths_and_monitors(paths, MonitorBrightnessService::offline())
+    }
+
+    /// Creates a [`ServiceHub`] pinned to explicit [`ServicePaths`] and a preconfigured
+    /// [`MonitorBrightnessService`].
+    #[must_use]
+    pub fn with_paths_and_monitors(
+        paths: ServicePaths,
+        monitors: MonitorBrightnessService,
+    ) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
+        monitors.attach_runtime(handle.clone());
         let wallpaper_state_path = paths
             .state_dir
             .as_ref()
@@ -1068,6 +1106,7 @@ impl ServiceHub {
             clipboard: clipboard.list(),
             notifications: notifications.snapshot(),
             capture: CaptureServiceSnapshot::default(),
+            brightness_by_connector: monitors.snapshot(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -1087,6 +1126,7 @@ impl ServiceHub {
             fcitx5,
             clipboard,
             idle,
+            monitors,
             thumbnails,
             paths,
             running: Arc::new(AtomicBool::new(false)),
@@ -1096,8 +1136,8 @@ impl ServiceHub {
             tasks: Mutex::new(Vec::new()),
         });
 
-        // Wire direct in-process mutations on clipboard & notification services into
-        // ShellSnapshot using Weak references so ServiceHubInner can still drop cleanly.
+        // Wire direct in-process mutations on clipboard, notification, & monitor brightness
+        // services into ShellSnapshot using Weak references so ServiceHubInner can drop cleanly.
         {
             let weak = Arc::downgrade(&inner);
             inner.clipboard.subscribe(move |entries| {
@@ -1122,6 +1162,22 @@ impl ServiceHub {
                     hub_inner.mutate_slice(ServiceSlice::Notifications, |snap| {
                         if snap.notifications != next {
                             snap.notifications = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.monitors.subscribe(move |brightness_map| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = brightness_map.clone();
+                    hub_inner.mutate_slice(ServiceSlice::Monitors, |snap| {
+                        if snap.brightness_by_connector != next {
+                            snap.brightness_by_connector = next;
                             true
                         } else {
                             false
@@ -1235,6 +1291,80 @@ impl ServiceHub {
         &self.inner.idle
     }
 
+    /// Returns the per-connector monitor brightness service handle (sysfs backlight + DDC/CI).
+    #[must_use]
+    pub fn monitors(&self) -> &MonitorBrightnessService {
+        &self.inner.monitors
+    }
+
+    /// Returns the cached [`DisplayBrightnessInfo`] for `connector`, if known.
+    #[must_use]
+    pub fn brightness_for_connector(&self, connector: &str) -> Option<DisplayBrightnessInfo> {
+        self.inner.monitors.get_cached(connector)
+    }
+
+    /// Sets brightness for `connector` (`1..=100`), updating the reactive snapshot optimistically
+    /// and coalescing external DDC/CI writes on the connector's I2C bus worker.
+    ///
+    /// # Errors
+    /// Returns an error message if `connector` has no available brightness backend or a sysfs
+    /// write fails.
+    pub fn set_connector_brightness(
+        &self,
+        connector: &str,
+        percent: u32,
+    ) -> Result<DisplayBrightnessInfo, String> {
+        self.inner.monitors.set_brightness(connector, percent)
+    }
+
+    /// Adjusts brightness for `connector` relatively by `delta_percent` (clamped to `1..=100`).
+    ///
+    /// # Errors
+    /// Returns an error message if `connector` has no available brightness backend or updating
+    /// brightness fails.
+    pub fn adjust_connector_brightness(
+        &self,
+        connector: &str,
+        delta_percent: i32,
+    ) -> Result<DisplayBrightnessInfo, String> {
+        self.inner
+            .monitors
+            .adjust_brightness(connector, delta_percent)
+    }
+
+    /// Asynchronously refreshes brightness for `connector`, honoring the 1.5 s post-write holdoff
+    /// (and the 30 s cache TTL unless `force` is `true`).
+    pub async fn refresh_connector_brightness(
+        &self,
+        connector: &str,
+        force: bool,
+    ) -> Option<DisplayBrightnessInfo> {
+        self.inner
+            .monitors
+            .refresh_connector(connector, force)
+            .await
+    }
+
+    /// Asynchronously refreshes brightness for all tracked display connectors.
+    pub async fn refresh_all_monitor_brightness(
+        &self,
+        force: bool,
+    ) -> BTreeMap<String, DisplayBrightnessInfo> {
+        self.inner.monitors.refresh_all(force).await
+    }
+
+    /// Schedules a non-blocking background refresh of all tracked monitors on the hub's Tokio
+    /// runtime (no-op in offline mode).
+    pub fn request_monitor_brightness_refresh(&self, force: bool) {
+        if self.inner.monitors.is_offline() {
+            return;
+        }
+        let monitors = self.inner.monitors.clone();
+        drop(self.inner.runtime_handle.spawn(async move {
+            let _ = monitors.refresh_all(force).await;
+        }));
+    }
+
     /// Returns the bounded async image thumbnail manager handle.
     #[must_use]
     pub fn thumbnails(&self) -> &ThumbnailManager {
@@ -1271,16 +1401,19 @@ impl ServiceHub {
     }
 
     /// Updates compositor state from a `kylver_shell_v1.state_snapshot` payload, bumping
-    /// [`ServiceSlice::Compositor`] when compositor state changes and also bumping
-    /// [`ServiceSlice::Launcher`] when open windows change (notifying each matching subscriber
-    /// at most once).
+    /// [`ServiceSlice::Compositor`] when compositor state changes, bumping
+    /// [`ServiceSlice::Launcher`] when open windows change, and triggering per-connector
+    /// brightness discovery when `outputs` changes (notifying each matching subscriber at most
+    /// once).
     pub fn update_compositor_snapshot(&self, snapshot: CompositorSnapshot) {
         let next_capture = snapshot.capture.clone();
+        let next_outputs = snapshot.outputs.clone();
         let next = KylverCompositorSnapshot::from_protocol(snapshot);
         let fullscreen_active = next.open_windows().iter().any(|w| w.fullscreen);
         self.inner
             .notifications
             .set_fullscreen_active(fullscreen_active);
+        let mut outputs_changed = false;
         self.inner.mutate_slices(|snap| {
             let capture_changed = snap.capture.status != next_capture;
             let comp_changed = snap.compositor != next;
@@ -1289,6 +1422,7 @@ impl ServiceHub {
             }
             let mut changed = Vec::new();
             if comp_changed {
+                outputs_changed = snap.compositor.outputs() != next.outputs();
                 let next_windows: Vec<OpenWindowEntry> = next
                     .open_windows()
                     .iter()
@@ -1310,6 +1444,9 @@ impl ServiceHub {
             }
             changed
         });
+        if outputs_changed {
+            let _ = self.inner.monitors.on_outputs_changed(&next_outputs);
+        }
     }
 
     /// Records a [`CaptureEventPayload`] received from the compositor, updates recent capture
@@ -1704,6 +1841,7 @@ impl ServiceHub {
         let bluetooth = self.inner.bluetooth.snapshot();
         let clipboard = self.inner.clipboard.list();
         let notifications = self.inner.notifications.snapshot();
+        let brightness_by_connector = self.inner.monitors.snapshot();
 
         self.inner.mutate_slices(|snap| {
             let mut changed = Vec::new();
@@ -1746,6 +1884,10 @@ impl ServiceHub {
             if snap.notifications != notifications {
                 snap.notifications = notifications;
                 changed.push(ServiceSlice::Notifications);
+            }
+            if snap.brightness_by_connector != brightness_by_connector {
+                snap.brightness_by_connector = brightness_by_connector;
+                changed.push(ServiceSlice::Monitors);
             }
             changed
         });
@@ -2149,6 +2291,15 @@ impl ServiceHub {
 
         // 10. Clipboard history watchers (snapshot updates flow via subscribe()).
         self.inner.clipboard.start_watchers();
+
+        // 11. Per-connector sysfs & DDC/CI external monitor brightness (updates flow via
+        //     subscribe()).
+        let initial_outputs = self.snapshot().compositor.outputs().to_vec();
+        let monitor_task = self
+            .inner
+            .monitors
+            .start(&rt, Arc::clone(&running), initial_outputs);
+        self.record_task(monitor_task);
     }
 
     /// Stops all active background watchers, session services, and tasks cleanly without blocking.
@@ -2404,7 +2555,7 @@ mod tests {
 
     #[test]
     fn slice_revisions_covers_all_slice2_domains() {
-        assert_eq!(ServiceSlice::ALL.len(), 16);
+        assert_eq!(ServiceSlice::ALL.len(), 17);
         let initial = SliceRevisions::initial();
         for slice in ServiceSlice::ALL {
             assert_eq!(initial.get(slice), 1);
@@ -2422,11 +2573,12 @@ mod tests {
             ServiceSlice::Clipboard,
             ServiceSlice::Notifications,
             ServiceSlice::Capture,
+            ServiceSlice::Monitors,
         ] {
             next.bump(slice);
             assert_eq!(next.get(slice), 2);
         }
-        assert_eq!(next.changed_slices(&initial).len(), 11);
+        assert_eq!(next.changed_slices(&initial).len(), 12);
         assert!(!next.any_changed(
             &initial,
             &[
@@ -2610,5 +2762,128 @@ mod tests {
         );
         let user_written = fs::read_to_string(&user_cfg).expect("read user shell.toml");
         assert!(user_written.contains("position = \"left\""));
+    }
+
+    #[test]
+    fn service_hub_rediscovers_monitors_when_compositor_outputs_change() {
+        let drm_dir = tempfile::tempdir().expect("drm tempdir");
+        let bl_dir = tempfile::tempdir().expect("bl tempdir");
+        fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let intel_bl = bl_dir.path().join("intel_backlight");
+        fs::create_dir_all(&intel_bl).expect("mkdir backlight");
+        fs::write(intel_bl.join("brightness"), "800\n").expect("write brightness");
+        fs::write(intel_bl.join("max_brightness"), "1000\n").expect("write max_brightness");
+
+        let transport = Arc::new(InMemoryDdcTransport::new().with_bus(7, 65));
+        let monitors = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport.clone(),
+            DEFAULT_BRIGHTNESS_CACHE_TTL,
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+
+        let monitor_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&monitor_hits);
+        hub.subscribe_slices(&[ServiceSlice::Monitors], move |_| {
+            hits_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let internal_out = kylver_protocol::ipc::OutputSummary {
+            name: "eDP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            internal: true,
+            focused: true,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        };
+        let external_out = kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 2560,
+            height: 1440,
+            internal: false,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        };
+
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![internal_out.clone(), external_out],
+            ..CompositorSnapshot::default()
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let snap = hub.snapshot();
+            if snap
+                .brightness_by_connector
+                .get("DP-1")
+                .is_some_and(|b| b.available && b.percent == 65)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let snap = hub.snapshot();
+        assert!(monitor_hits.load(Ordering::Acquire) >= 1);
+        assert_eq!(
+            snap.brightness_by_connector.get("eDP-1"),
+            Some(&DisplayBrightnessInfo {
+                connector: "eDP-1".to_owned(),
+                available: true,
+                percent: 80,
+                backend: BrightnessBackend::Sysfs {
+                    device: "intel_backlight".to_owned(),
+                },
+            })
+        );
+        assert_eq!(
+            snap.brightness_by_connector.get("DP-1"),
+            Some(&DisplayBrightnessInfo {
+                connector: "DP-1".to_owned(),
+                available: true,
+                percent: 65,
+                backend: BrightnessBackend::DdcCi { bus: 7 },
+            })
+        );
+
+        let set_res = hub
+            .set_connector_brightness("DP-1", 42)
+            .expect("set DP-1 brightness");
+        assert_eq!(set_res.percent, 42);
+        assert_eq!(
+            hub.snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .map(|b| b.percent),
+            Some(42)
+        );
+
+        let write_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while transport.brightness_for_bus(7) != Some(42)
+            && std::time::Instant::now() < write_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.brightness_for_bus(7), Some(42));
+
+        // Removing DP-1 from CompositorSnapshot.outputs removes it from brightness_by_connector.
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![internal_out],
+            ..CompositorSnapshot::default()
+        });
+        let unplug_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while hub.snapshot().brightness_by_connector.contains_key("DP-1")
+            && std::time::Instant::now() < unplug_deadline
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!hub.snapshot().brightness_by_connector.contains_key("DP-1"));
+        assert!(hub.snapshot().brightness_by_connector.contains_key("eDP-1"));
+
+        hub.stop();
     }
 }
