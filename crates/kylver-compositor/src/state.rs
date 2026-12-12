@@ -116,7 +116,7 @@ use smithay::{
         },
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
-        security_context::SecurityContext,
+        security_context::{SecurityContext, SecurityContextListenerSource, SecurityContextState},
         selection::{
             SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
@@ -157,6 +157,7 @@ use crate::{
     output_registry::{ManagedOutput, OutputRegistry},
     perf::PerfMonitor,
     rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
+    security_context::can_view_privileged_desktop,
     session_lock::SessionLockRuntime,
     shell_protocol::{ShellPanelRecord, ShellProtocolState, panel_layer_rank},
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
@@ -276,8 +277,29 @@ pub fn resolve_settings_binary_with(
     SETTINGS_BIN_NAME.to_owned()
 }
 
+/// Maximum age accepted for an `xdg_activation_v1` token or its originating seat input serial.
+pub const MAX_ACTIVATION_TOKEN_AGE: Duration = Duration::from_secs(10);
+
+/// Maximum number of live `xdg_activation_v1` tokens retained concurrently so a malicious client
+/// cannot exhaust compositor memory via token spam.
+pub const MAX_ACTIVATION_TOKENS: usize = 128;
+
+/// Maximum number of recent seat input press serials retained for `xdg_activation_v1` validation.
+const MAX_RECENT_INPUT_SERIALS: usize = 32;
+
+/// Creation-time validation verdict stored in [`XdgActivationTokenData::user_data`] by
+/// [`XdgActivationHandler::token_created`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivationTokenVerdict {
+    /// `true` when the requesting client held valid activation authority at creation time (a
+    /// trusted non-sandboxed shell peer, or a currently focused client presenting a recent seat
+    /// input serial).
+    pub trusted: bool,
+}
+
 /// Resolves the single-instance Unix socket path for `kylver-settings`
-/// (`$XDG_RUNTIME_DIR/kylver-settings.sock`, falling back to `/tmp/kylver-settings.sock`).
+/// (`$XDG_RUNTIME_DIR/kylver-settings.sock`, falling back to
+/// `$TMPDIR/kylver-runtime-<uid>/kylver-settings.sock`).
 #[must_use]
 pub fn settings_socket_path() -> PathBuf {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -289,9 +311,21 @@ pub fn settings_socket_path() -> PathBuf {
 /// Deterministic helper backing [`settings_socket_path`] for isolated unit tests.
 #[must_use]
 pub fn settings_socket_path_with(xdg_runtime_dir: Option<&Path>) -> PathBuf {
-    match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+    settings_socket_path_with_uid(xdg_runtime_dir, rustix::process::geteuid().as_raw())
+}
+
+/// Deterministic helper backing [`settings_socket_path`] accepting an explicit effective UID for
+/// the private `0700` fallback runtime directory.
+#[must_use]
+pub fn settings_socket_path_with_uid(xdg_runtime_dir: Option<&Path>, uid: u32) -> PathBuf {
+    let non_empty = xdg_runtime_dir.filter(|p| {
+        p.to_str()
+            .map_or_else(|| !p.as_os_str().is_empty(), |s| !s.trim().is_empty())
+    });
+    match non_empty {
         Some(dir) => dir.join(SETTINGS_SOCKET_NAME),
-        None => PathBuf::from("/tmp").join(SETTINGS_SOCKET_NAME),
+        None => kylver_protocol::ipc::private_fallback_runtime_dir_with_uid(uid)
+            .join(SETTINGS_SOCKET_NAME),
     }
 }
 
@@ -581,6 +615,13 @@ pub struct KylverState {
     pub fractional_scale_state: FractionalScaleManagerState,
     /// `xdg_activation_v1` global state (focus/link activation across apps).
     pub xdg_activation_state: XdgActivationState,
+    /// Bounded ring buffer of recent seat input press serials (`(serial, timestamp)`) used to
+    /// validate `xdg_activation_v1` tokens created by regular/sandboxed clients.
+    recent_input_serials: VecDeque<(Serial, Instant)>,
+    /// `wp_security_context_v1` global state (gated to non-sandboxed clients).
+    pub security_context_state: SecurityContextState,
+    /// Queued `wp_security_context_v1` listener sources awaiting registration on the backend loop.
+    pending_security_contexts: Vec<(SecurityContextListenerSource, SecurityContext)>,
     /// `wp_cursor_shape_manager_v1` global state.
     pub cursor_shape_state: CursorShapeManagerState,
     /// `zwp_relative_pointer_manager_v1` global state (raw mouse deltas for FPS/3D games).
@@ -841,6 +882,8 @@ impl KylverState {
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&display_handle);
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&display_handle);
         let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
+        let security_context_state =
+            SecurityContextState::new::<Self, _>(&display_handle, can_view_privileged_desktop);
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
@@ -987,6 +1030,9 @@ impl KylverState {
             single_pixel_buffer_state,
             fractional_scale_state,
             xdg_activation_state,
+            recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),
+            security_context_state,
+            pending_security_contexts: Vec::new(),
             cursor_shape_state,
             relative_pointer_state,
             pointer_constraints_state,
@@ -1191,6 +1237,133 @@ impl KylverState {
     /// the active `calloop` event loop can register them and unblock transactions on signal.
     pub fn take_pending_syncobj_sources(&mut self) -> Vec<(Client, DrmSyncPointSource)> {
         std::mem::take(&mut self.pending_syncobj_sources)
+    }
+
+    /// Queues a `wp_security_context_v1` listener source created by a non-sandboxed Wayland client
+    /// for registration on the active backend event loop.
+    pub(crate) fn queue_security_context(
+        &mut self,
+        source: SecurityContextListenerSource,
+        context: SecurityContext,
+    ) {
+        self.pending_security_contexts.push((source, context));
+    }
+
+    /// Drains all queued `wp_security_context_v1` listener sources so the active backend (`drm`,
+    /// `nested`, or `headless`) can register them and accept sandboxed clients.
+    pub fn take_pending_security_contexts(
+        &mut self,
+    ) -> Vec<(SecurityContextListenerSource, SecurityContext)> {
+        std::mem::take(&mut self.pending_security_contexts)
+    }
+
+    /// Records a user-initiated input press serial (pointer button press, key press, or touch
+    /// down) into the bounded ring buffer checked by `xdg_activation_v1`.
+    pub(crate) fn record_input_serial(&mut self, serial: Serial, now: Instant) {
+        self.prune_expired_input_serials(now);
+        while self.recent_input_serials.len() >= MAX_RECENT_INPUT_SERIALS {
+            let _ = self.recent_input_serials.pop_front();
+        }
+        self.recent_input_serials.push_back((serial, now));
+    }
+
+    fn prune_expired_input_serials(&mut self, now: Instant) {
+        while let Some(&(_, ts)) = self.recent_input_serials.front() {
+            if now.saturating_duration_since(ts) > MAX_ACTIVATION_TOKEN_AGE {
+                let _ = self.recent_input_serials.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn is_recent_input_serial(&self, serial: Serial, now: Instant) -> bool {
+        self.recent_input_serials
+            .iter()
+            .rev()
+            .any(|&(recorded, ts)| {
+                recorded == serial && now.saturating_duration_since(ts) <= MAX_ACTIVATION_TOKEN_AGE
+            })
+    }
+
+    fn is_client_id_trusted_shell(&self, client_id: &ClientId) -> bool {
+        self.display_handle
+            .backend_handle()
+            .get_client_data(client_id.clone())
+            .ok()
+            .and_then(|data| {
+                (*data)
+                    .downcast_ref::<ClientState>()
+                    .map(|cs| cs.is_trusted_shell && !cs.is_sandboxed())
+            })
+            .unwrap_or(false)
+    }
+
+    fn is_requester_focused(&self, data: &XdgActivationTokenData) -> bool {
+        let kbd_focus_client = self
+            .keyboard
+            .current_focus()
+            .and_then(|focus| focus.wl_surface().and_then(|s| s.client()).map(|c| c.id()));
+        let ptr_focus_client = self
+            .pointer
+            .current_focus()
+            .and_then(|focus| focus.wl_surface().and_then(|s| s.client()).map(|c| c.id()));
+        let core_focus_client = self
+            .focused_window_target()
+            .and_then(|focus| focus.wl_surface().and_then(|s| s.client()).map(|c| c.id()));
+
+        let client_matches_focus = |cid: &ClientId| -> bool {
+            kbd_focus_client.as_ref() == Some(cid)
+                || ptr_focus_client.as_ref() == Some(cid)
+                || (kbd_focus_client.is_none()
+                    && ptr_focus_client.is_none()
+                    && core_focus_client.as_ref() == Some(cid))
+        };
+
+        if let Some(ref req_surface) = data.surface {
+            let Some(surf_client) = req_surface.client().map(|c| c.id()) else {
+                return false;
+            };
+            if data
+                .client_id
+                .as_ref()
+                .is_some_and(|cid| cid != &surf_client)
+            {
+                return false;
+            }
+            if let Some(&surf_win_id) = self.surface_to_window.get(&req_surface.id())
+                && self.core.focused_window() == Some(surf_win_id)
+            {
+                return true;
+            }
+            return client_matches_focus(&surf_client);
+        }
+
+        data.client_id.as_ref().is_some_and(client_matches_focus)
+    }
+
+    /// Mints a compositor-owned external `xdg_activation_v1` token (`client_id: None`) for newly
+    /// spawned processes so user-initiated app launches focus cleanly, while respecting
+    /// [`MAX_ACTIVATION_TOKENS`].
+    pub fn mint_external_activation_token(&mut self, app_id: Option<String>) -> String {
+        self.xdg_activation_state
+            .retain_tokens(|_, d| d.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE);
+        if self.xdg_activation_state.tokens().count() >= MAX_ACTIVATION_TOKENS {
+            let oldest = self
+                .xdg_activation_state
+                .tokens()
+                .min_by_key(|(_, d)| d.timestamp)
+                .map(|(tok, _)| tok.clone());
+            if let Some(evict) = oldest {
+                self.xdg_activation_state.remove_token(&evict);
+            }
+        }
+        let data = XdgActivationTokenData {
+            app_id,
+            ..XdgActivationTokenData::default()
+        };
+        let (token, _) = self.xdg_activation_state.create_external_token(data);
+        token.as_str().to_owned()
     }
 
     /// Returns a monotonic revision counter bumped whenever managed window membership,
@@ -2970,12 +3143,14 @@ impl KylverState {
                     xwayland_display = ?self.xwayland_display,
                     "executing SpawnProcess effect"
                 );
+                let activation_token = self.mint_external_activation_token(None);
                 let xcursor_size = crate::cursor_theme::effective_cursor_size().to_string();
                 let xcursor_theme = crate::cursor_theme::effective_cursor_theme_name();
                 let mut cmd = Command::new(&program);
                 cmd.args(&args)
                     .env("WAYLAND_DISPLAY", &self.socket_name)
                     .env("XDG_SESSION_TYPE", "wayland")
+                    .env("XDG_ACTIVATION_TOKEN", &activation_token)
                     .env("XCURSOR_SIZE", xcursor_size)
                     .env("XCURSOR_THEME", xcursor_theme)
                     .env_remove("WAYLAND_SOCKET");
@@ -4853,6 +5028,9 @@ impl KylverState {
             pointer.frame(self);
             return;
         }
+        if state == ButtonState::Pressed {
+            self.record_input_serial(serial, Instant::now());
+        }
 
         let px = self.pointer_location.x as f32;
         let py = self.pointer_location.y as f32;
@@ -5189,6 +5367,14 @@ impl KylverState {
         if key_state == KeyState::Pressed && !suppress_idle_wake {
             self.notify_user_activity(Instant::now());
         }
+        if key_state == KeyState::Pressed
+            && !self.core.is_locked()
+            && !cancel_dnd
+            && overview_close_window.is_none()
+            && intercepted_actions.is_none()
+        {
+            self.record_input_serial(serial, Instant::now());
+        }
 
         if cancel_dnd {
             self.cancel_dnd(serial, time);
@@ -5444,12 +5630,19 @@ impl KylverState {
                     }
                 }
             }
+            InputEvent::TouchDown { .. } => {
+                let now = Instant::now();
+                self.notify_user_activity(now);
+                if !self.core.is_locked() {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    self.record_input_serial(serial, now);
+                }
+            }
             InputEvent::GesturePinchBegin { .. }
             | InputEvent::GesturePinchUpdate { .. }
             | InputEvent::GesturePinchEnd { .. }
             | InputEvent::GestureHoldBegin { .. }
             | InputEvent::GestureHoldEnd { .. }
-            | InputEvent::TouchDown { .. }
             | InputEvent::TouchMotion { .. }
             | InputEvent::TouchUp { .. }
             | InputEvent::TabletToolAxis { .. }
@@ -6555,16 +6748,99 @@ impl XdgActivationHandler for KylverState {
         &mut self.xdg_activation_state
     }
 
+    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        let now = Instant::now();
+        self.xdg_activation_state
+            .retain_tokens(|_, d| d.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE);
+        self.prune_expired_input_serials(now);
+
+        let is_trusted_shell = data
+            .client_id
+            .as_ref()
+            .is_some_and(|cid| self.is_client_id_trusted_shell(cid));
+
+        if self.xdg_activation_state.tokens().count() >= MAX_ACTIVATION_TOKENS {
+            if is_trusted_shell {
+                let oldest_untrusted = self
+                    .xdg_activation_state
+                    .tokens()
+                    .filter(|(_, d)| {
+                        d.client_id.is_some()
+                            && !d
+                                .user_data
+                                .get::<ActivationTokenVerdict>()
+                                .is_some_and(|v| v.trusted)
+                    })
+                    .min_by_key(|(_, d)| d.timestamp)
+                    .map(|(tok, _)| tok.clone());
+                if let Some(evict) = oldest_untrusted {
+                    self.xdg_activation_state.remove_token(&evict);
+                } else {
+                    debug!(
+                        cap = MAX_ACTIVATION_TOKENS,
+                        "rejecting xdg_activation_v1 token: pool at capacity"
+                    );
+                    return false;
+                }
+            } else {
+                debug!(
+                    client_id = ?data.client_id,
+                    cap = MAX_ACTIVATION_TOKENS,
+                    "rejecting xdg_activation_v1 token: pool at capacity"
+                );
+                return false;
+            }
+        }
+
+        let trusted = if is_trusted_shell {
+            true
+        } else {
+            let serial_valid = data.serial.as_ref().is_some_and(|(serial, seat_res)| {
+                Seat::<Self>::from_resource(seat_res).is_some_and(|s| s == self.seat)
+                    && self.is_recent_input_serial(*serial, now)
+            });
+            serial_valid && self.is_requester_focused(&data)
+        };
+
+        data.user_data
+            .insert_if_missing_threadsafe(|| ActivationTokenVerdict { trusted });
+        true
+    }
+
     fn request_activation(
         &mut self,
-        _token: XdgActivationToken,
-        _token_data: XdgActivationTokenData,
+        token: XdgActivationToken,
+        token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
+        // Always consume single-use tokens immediately so replays are impossible.
+        self.xdg_activation_state.remove_token(&token);
+
         if self.core.is_locked() {
+            debug!(
+                surface_id = ?surface.id(),
+                "ignoring xdg_activation_v1 request while session is locked"
+            );
             return;
         }
-        if let Some(&id) = self.surface_to_window.get(&surface.id()) {
+
+        let Some(&id) = self.surface_to_window.get(&surface.id()) else {
+            debug!(
+                surface_id = ?surface.id(),
+                "ignoring xdg_activation_v1 request for unmanaged surface"
+            );
+            return;
+        };
+
+        let age = token_data.timestamp.elapsed();
+        let fresh = age <= MAX_ACTIVATION_TOKEN_AGE;
+        let verdict_trusted = token_data
+            .user_data
+            .get::<ActivationTokenVerdict>()
+            .is_some_and(|v| v.trusted);
+        let is_external = token_data.client_id.is_none();
+
+        if fresh && (is_external || verdict_trusted) {
             if let Some(win) = self.core.window(id) {
                 let ws = win.workspace;
                 if ws != self.core.active_workspace() {
@@ -6572,6 +6848,22 @@ impl XdgActivationHandler for KylverState {
                 }
             }
             self.dispatch(Action::FocusWindow { id });
+        } else {
+            let reason = if !fresh {
+                "stale-token"
+            } else if token_data.serial.is_none() {
+                "missing-serial"
+            } else {
+                "untrusted-or-unfocused-requester"
+            };
+            debug!(
+                window_id = id.0,
+                reason,
+                age_ms = age.as_millis(),
+                client_id = ?token_data.client_id,
+                "rejecting xdg_activation_v1 focus steal; marking target window urgent"
+            );
+            self.dispatch(Action::SetUrgent { id, urgent: true });
         }
     }
 }
@@ -8914,6 +9206,722 @@ mod tests {
                 .find(|w| w.id == w1.0)
                 .expect("w1")
                 .urgent
+        );
+    }
+
+    #[test]
+    fn settings_socket_path_uses_private_uid_fallback_when_runtime_dir_unset_or_blank() {
+        let explicit = Path::new("/run/user/1000");
+        assert_eq!(
+            settings_socket_path_with_uid(Some(explicit), 1000),
+            explicit.join(SETTINGS_SOCKET_NAME)
+        );
+
+        let fallback = settings_socket_path_with_uid(None, 4242);
+        let expected_fallback = kylver_protocol::ipc::private_fallback_runtime_dir_with_uid(4242)
+            .join(SETTINGS_SOCKET_NAME);
+        assert_eq!(fallback, expected_fallback);
+        assert_ne!(fallback, PathBuf::from("/tmp").join(SETTINGS_SOCKET_NAME));
+        assert!(
+            fallback
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|name| name == "kylver-runtime-4242"),
+            "fallback socket must live inside private kylver-runtime-<uid> directory: {}",
+            fallback.display()
+        );
+
+        // Whitespace-only XDG_RUNTIME_DIR also falls back to private per-UID directory.
+        assert_eq!(
+            settings_socket_path_with_uid(Some(Path::new("   ")), 4242),
+            expected_fallback
+        );
+        assert_eq!(
+            settings_socket_path_with(None),
+            kylver_protocol::ipc::private_fallback_runtime_dir().join(SETTINGS_SOCKET_NAME)
+        );
+    }
+
+    #[test]
+    fn input_serial_ring_bounds_capacity_and_spawn_mints_external_activation_token() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-serial-ring".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        // Pointer release must NOT record an activation serial; pointer press MUST.
+        state.apply_pointer_button(0x110, ButtonState::Released, 1);
+        assert!(
+            state.recent_input_serials.is_empty(),
+            "button release must not record an activation serial"
+        );
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 2);
+        assert_eq!(state.recent_input_serials.len(), 1);
+
+        // Pushing more than MAX_RECENT_INPUT_SERIALS evicts oldest entries.
+        let now = Instant::now();
+        let mut recorded = Vec::new();
+        for _ in 0..(MAX_RECENT_INPUT_SERIALS + 8) {
+            let s = SERIAL_COUNTER.next_serial();
+            state.record_input_serial(s, now);
+            recorded.push(s);
+        }
+        assert_eq!(state.recent_input_serials.len(), MAX_RECENT_INPUT_SERIALS);
+        assert!(!state.is_recent_input_serial(recorded[0], now));
+        assert!(state.is_recent_input_serial(*recorded.last().expect("last"), now));
+
+        // Expired serials older than MAX_ACTIVATION_TOKEN_AGE are rejected.
+        let expired_serial = SERIAL_COUNTER.next_serial();
+        let stale_ts = Instant::now()
+            .checked_sub(MAX_ACTIVATION_TOKEN_AGE + Duration::from_secs(1))
+            .expect("stale instant");
+        state.recent_input_serials.clear();
+        state
+            .recent_input_serials
+            .push_back((expired_serial, stale_ts));
+        assert!(!state.is_recent_input_serial(expired_serial, Instant::now()));
+
+        // Effect::SpawnProcess mints an external activation token (`client_id: None`).
+        assert_eq!(state.xdg_activation_state.tokens().count(), 0);
+        state.dispatch(Action::Spawn {
+            program: "/bin/true".to_owned(),
+            args: Vec::new(),
+        });
+        assert_eq!(state.xdg_activation_state.tokens().count(), 1);
+        let (_, token_data) = state
+            .xdg_activation_state
+            .tokens()
+            .next()
+            .expect("spawned external token");
+        assert!(
+            token_data.client_id.is_none(),
+            "SpawnProcess activation token must be compositor-external (client_id: None)"
+        );
+    }
+
+    #[test]
+    fn xdg_activation_hardening_enforces_serial_focus_staleness_single_use_and_token_cap() {
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_compositor::{self, WlCompositor},
+                wl_registry::{self, WlRegistry},
+                wl_seat::{self, WlSeat},
+                wl_surface::{self, WlSurface as ClientWlSurface},
+            },
+        };
+        use wayland_protocols::xdg::{
+            activation::v1::client::{
+                xdg_activation_token_v1::{self, XdgActivationTokenV1},
+                xdg_activation_v1::{self, XdgActivationV1},
+            },
+            shell::client::{
+                xdg_surface::{self, XdgSurface},
+                xdg_toplevel::{self, XdgToplevel},
+                xdg_wm_base::{self, XdgWmBase},
+            },
+        };
+
+        #[derive(Default)]
+        struct ActClient {
+            compositor: Option<WlCompositor>,
+            wm_base: Option<XdgWmBase>,
+            seat: Option<WlSeat>,
+            activation: Option<XdgActivationV1>,
+            tokens: Vec<String>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for ActClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind::<XdgWmBase, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_seat" => {
+                            state.seat =
+                                Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
+                        }
+                        "xdg_activation_v1" => {
+                            state.activation = Some(registry.bind::<XdgActivationV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for ActClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ClientWlSurface, ()> for ActClient {
+            fn event(
+                _: &mut Self,
+                _: &ClientWlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for ActClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for ActClient {
+            fn event(
+                _: &mut Self,
+                xdg_surface: &XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surface.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for ActClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for ActClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSeat,
+                _: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgActivationV1, ()> for ActClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgActivationV1,
+                _: xdg_activation_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgActivationTokenV1, ()> for ActClient {
+            fn event(
+                state: &mut Self,
+                _: &XdgActivationTokenV1,
+                event: xdg_activation_token_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_activation_token_v1::Event::Done { token } = event {
+                    state.tokens.push(token);
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-xdg-activation-hardened".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let connect_client = |dh: &mut DisplayHandle,
+                              display: &mut Display<KylverState>,
+                              state: &mut KylverState,
+                              cs: ClientState| {
+            let (srv, cli) = UnixStream::pair().expect("pair");
+            let _server_client = dh.insert_client(srv, Arc::new(cs)).expect("insert client");
+            let conn = Connection::from_socket(cli).expect("client conn");
+            let mut q = conn.new_event_queue::<ActClient>();
+            let qh = q.handle();
+            let mut c = ActClient::default();
+            let _reg = conn.display().get_registry(&qh, ());
+            conn.flush().expect("flush");
+            for _ in 0..4 {
+                display.dispatch_clients(state).expect("dispatch");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = q.prepare_read() {
+                    let _ = guard.read();
+                }
+                q.dispatch_pending(&mut c).expect("dispatch client");
+                let _ = conn.flush();
+            }
+            (conn, q, c)
+        };
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    clients: &mut [(
+            &Connection,
+            &mut wayland_client::EventQueue<ActClient>,
+            &mut ActClient,
+        )]| {
+            for _ in 0..4 {
+                for (conn, _, _) in clients.iter() {
+                    let _ = conn.flush();
+                }
+                display.dispatch_clients(state).expect("dispatch");
+                display.flush_clients().expect("flush server");
+                for (conn, q, c) in clients.iter_mut() {
+                    if let Some(guard) = q.prepare_read() {
+                        let _ = guard.read();
+                    }
+                    q.dispatch_pending(*c).expect("dispatch client");
+                    let _ = conn.flush();
+                }
+            }
+        };
+
+        // Connect Client A (regular, window 1 on ws 1), Client B (regular, window 2 on ws 2),
+        // and Trusted Shell client.
+        let (conn_a, mut q_a, mut c_a) =
+            connect_client(&mut dh, &mut display, &mut state, ClientState::default());
+        let (conn_b, mut q_b, mut c_b) =
+            connect_client(&mut dh, &mut display, &mut state, ClientState::default());
+        let (conn_sh, mut q_sh, mut c_sh) = connect_client(
+            &mut dh,
+            &mut display,
+            &mut state,
+            ClientState::trusted_shell(),
+        );
+
+        // Create window 1 on workspace 1 (Client A).
+        let qh_a = q_a.handle();
+        let surf_a = c_a
+            .compositor
+            .as_ref()
+            .expect("comp A")
+            .create_surface(&qh_a, ());
+        let xdg_a = c_a
+            .wm_base
+            .as_ref()
+            .expect("wm A")
+            .get_xdg_surface(&surf_a, &qh_a, ());
+        let _top_a = xdg_a.get_toplevel(&qh_a, ());
+        surf_a.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_a, &mut q_a, &mut c_a)],
+        );
+        let w1 = state.core.focused_window().expect("w1 mapped & focused");
+        assert_eq!(state.core.active_workspace(), 1);
+
+        // Switch to workspace 2 and create window 2 (Client B).
+        state.dispatch(Action::SwitchWorkspace(2));
+        let qh_b = q_b.handle();
+        let surf_b = c_b
+            .compositor
+            .as_ref()
+            .expect("comp B")
+            .create_surface(&qh_b, ());
+        let xdg_b = c_b
+            .wm_base
+            .as_ref()
+            .expect("wm B")
+            .get_xdg_surface(&surf_b, &qh_b, ());
+        let _top_b = xdg_b.get_toplevel(&qh_b, ());
+        surf_b.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        let w2 = state.core.focused_window().expect("w2 mapped & focused");
+        assert_ne!(w1, w2);
+        assert_eq!(state.core.window(w2).expect("w2").workspace, 2);
+
+        // Return to workspace 1 so w1 (Client A) is focused and w2 (Client B) is on hidden ws 2.
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::FocusWindow { id: w1 });
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1));
+
+        let qh_sh = q_sh.handle();
+
+        // 1. REJECT (missing serial): Client B requests token without serial -> marks w2 urgent,
+        //    does NOT switch workspace or steal focus.
+        let tok_missing = c_b
+            .activation
+            .as_ref()
+            .expect("act B")
+            .get_activation_token(&qh_b, ());
+        tok_missing.set_surface(&surf_b);
+        tok_missing.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        let tok_str = c_b.tokens.pop().expect("token done");
+        let verdict = state
+            .xdg_activation_state
+            .data_for_token(&XdgActivationToken::from(tok_str.clone()))
+            .and_then(|d| d.user_data.get::<ActivationTokenVerdict>())
+            .copied();
+        assert_eq!(verdict, Some(ActivationTokenVerdict { trusted: false }));
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(tok_str.clone(), &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1));
+        assert!(state.core.window(w2).expect("w2").urgent);
+        // Token must have been consumed (single-use).
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(tok_str))
+                .is_none()
+        );
+
+        // Clear urgency for next case.
+        state.dispatch(Action::SetUrgent {
+            id: w2,
+            urgent: false,
+        });
+
+        // 2. REJECT (bogus serial from focused Client A): marks w2 urgent, no focus steal.
+        let tok_bogus = c_a
+            .activation
+            .as_ref()
+            .expect("act A")
+            .get_activation_token(&qh_a, ());
+        tok_bogus.set_serial(999_999, c_a.seat.as_ref().expect("seat A"));
+        tok_bogus.set_surface(&surf_a);
+        tok_bogus.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_a, &mut q_a, &mut c_a)],
+        );
+        let bogus_str = c_a.tokens.pop().expect("bogus token");
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(bogus_str, &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1));
+        assert!(state.core.window(w2).expect("w2").urgent);
+        state.dispatch(Action::SetUrgent {
+            id: w2,
+            urgent: false,
+        });
+
+        // 3. REJECT (unfocused Client B presenting a valid recent seat input serial):
+        //    must be rejected -> urgent, no focus steal.
+        let fresh_serial = SERIAL_COUNTER.next_serial();
+        state.record_input_serial(fresh_serial, Instant::now());
+        let tok_unfocused = c_b
+            .activation
+            .as_ref()
+            .expect("act B")
+            .get_activation_token(&qh_b, ());
+        tok_unfocused.set_serial(u32::from(fresh_serial), c_b.seat.as_ref().expect("seat B"));
+        tok_unfocused.set_surface(&surf_b);
+        tok_unfocused.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        let unfoc_str = c_b.tokens.pop().expect("unfocused token");
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(unfoc_str, &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1));
+        assert!(state.core.window(w2).expect("w2").urgent);
+        state.dispatch(Action::SetUrgent {
+            id: w2,
+            urgent: false,
+        });
+
+        // 4. ACCEPT (focused Client A presenting a valid recent seat input serial):
+        //    switches to ws 2 and focuses w2!
+        let tok_valid = c_a
+            .activation
+            .as_ref()
+            .expect("act A")
+            .get_activation_token(&qh_a, ());
+        tok_valid.set_serial(u32::from(fresh_serial), c_a.seat.as_ref().expect("seat A"));
+        tok_valid.set_surface(&surf_a);
+        tok_valid.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_a, &mut q_a, &mut c_a)],
+        );
+        let valid_str = c_a.tokens.pop().expect("valid token");
+        let valid_verdict = state
+            .xdg_activation_state
+            .data_for_token(&XdgActivationToken::from(valid_str.clone()))
+            .and_then(|d| d.user_data.get::<ActivationTokenVerdict>())
+            .copied();
+        assert_eq!(
+            valid_verdict,
+            Some(ActivationTokenVerdict { trusted: true })
+        );
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(valid_str.clone(), &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 2);
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        // 5. SINGLE-USE REPLAY: switch back to ws 1 and replay `valid_str` -> ignored!
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::FocusWindow { id: w1 });
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(valid_str, &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1));
+        assert!(!state.core.window(w2).expect("w2").urgent);
+
+        // 6. ACCEPT (trusted shell without serial): switches to ws 2 and focuses w2!
+        let tok_shell = c_sh
+            .activation
+            .as_ref()
+            .expect("act shell")
+            .get_activation_token(&qh_sh, ());
+        tok_shell.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_sh, &mut q_sh, &mut c_sh)],
+        );
+        let shell_str = c_sh.tokens.pop().expect("shell token");
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(shell_str, &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 2);
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        // 7. ACCEPT (compositor external token via `mint_external_activation_token`):
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::FocusWindow { id: w1 });
+        let ext_token = state.mint_external_activation_token(Some("org.example.App".to_owned()));
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(ext_token, &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 2);
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        // 8. REJECT (stale token older than MAX_ACTIVATION_TOKEN_AGE): marks w2 urgent!
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::FocusWindow { id: w1 });
+        let stale_data = XdgActivationTokenData {
+            timestamp: Instant::now()
+                .checked_sub(MAX_ACTIVATION_TOKEN_AGE + Duration::from_secs(2))
+                .expect("stale timestamp"),
+            ..XdgActivationTokenData::default()
+        };
+        let stale_tok = state
+            .xdg_activation_state
+            .create_external_token(stale_data)
+            .0
+            .as_str()
+            .to_owned();
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(stale_tok, &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1));
+        assert!(state.core.window(w2).expect("w2").urgent);
+        state.dispatch(Action::SetUrgent {
+            id: w2,
+            urgent: false,
+        });
+
+        // 9. SESSION LOCK RESPECT: external token while locked must NOT switch workspace or focus.
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        let lock_ext_tok = state.mint_external_activation_token(None);
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(lock_ext_tok.clone(), &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), None);
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(lock_ext_tok))
+                .is_none(),
+            "token used while locked must still be consumed"
+        );
+        state.dispatch(Action::SessionUnlocked);
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1));
+
+        // 10. TOKEN CAP (`MAX_ACTIVATION_TOKENS = 128`): spamming client cannot exceed cap,
+        //     and trusted shell can still mint by evicting oldest untrusted token.
+        state.xdg_activation_state.retain_tokens(|_, _| false);
+        for _ in 0..(MAX_ACTIVATION_TOKENS + 10) {
+            let tok = c_b
+                .activation
+                .as_ref()
+                .expect("act B")
+                .get_activation_token(&qh_b, ());
+            tok.commit();
+        }
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(
+            state.xdg_activation_state.tokens().count(),
+            MAX_ACTIVATION_TOKENS,
+            "regular client token spam must be capped at MAX_ACTIVATION_TOKENS"
+        );
+
+        let tok_shell_at_cap = c_sh
+            .activation
+            .as_ref()
+            .expect("act shell")
+            .get_activation_token(&qh_sh, ());
+        tok_shell_at_cap.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_sh, &mut q_sh, &mut c_sh)],
+        );
+        let shell_cap_str = c_sh.tokens.pop().expect("shell token at cap");
+        assert_eq!(
+            state.xdg_activation_state.tokens().count(),
+            MAX_ACTIVATION_TOKENS
+        );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(shell_cap_str))
+                .is_some(),
+            "trusted shell token must evict oldest untrusted token when pool is saturated"
         );
     }
 }

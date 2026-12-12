@@ -19,7 +19,7 @@ use smithay::{
     backend::input::{ButtonState, KeyState, Keycode},
     reexports::{
         calloop::{
-            EventLoop, Interest, Mode, PostAction, channel,
+            EventLoop, Interest, LoopHandle, Mode, PostAction, channel,
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
@@ -35,6 +35,7 @@ use crate::{
     build_session_env,
     ipc::{IpcServer, resolve_control_socket_path},
     poll_shell_supervisor,
+    security_context::accept_sandboxed_client,
     session::SessionEnvSync,
     shell_protocol::{
         ExternalShellTrustConfig, classify_accepted_client, panel_layer_name, panel_role_name,
@@ -984,6 +985,7 @@ fn run_loop(
             data.display
                 .dispatch_clients(&mut data.state)
                 .context("Wayland client dispatch failed")?;
+            register_pending_security_contexts(&event_loop.handle(), &mut data.state);
             data.state.poll_idle_notifications(Instant::now());
             data.state.ack_headless_shell_frames();
             if !data.state.core.is_locked() {
@@ -1026,6 +1028,26 @@ fn run_loop(
 
     info!(wayland_display = %ready.socket_name, "kylver headless compositor stopped");
     loop_result
+}
+
+fn register_pending_security_contexts(
+    loop_handle: &LoopHandle<'static, LoopData>,
+    state: &mut KylverState,
+) {
+    for (source, context) in state.take_pending_security_contexts() {
+        let cb_context = context.clone();
+        if let Err(err) = loop_handle.insert_source(source, move |stream, &mut (), data| {
+            let _ = accept_sandboxed_client(&data.display.handle(), stream, &cb_context);
+        }) {
+            warn!(
+                sandbox_engine = ?context.sandbox_engine,
+                app_id = ?context.app_id,
+                instance_id = ?context.instance_id,
+                error = %err,
+                "failed to insert wp_security_context_v1 listener source into headless calloop"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2603,3 +2603,744 @@ fn subsurface_inherits_enter_leave_scale_and_remove_output_prunes_and_resyncs_sc
         .stop()
         .expect("clean subsurface and remove_output shutdown");
 }
+
+#[test]
+fn security_context_isolates_sandboxed_client_from_privileged_globals() {
+    use std::os::unix::net::UnixListener;
+
+    use wayland_protocols::wp::security_context::v1::client::{
+        wp_security_context_manager_v1::{self, WpSecurityContextManagerV1},
+        wp_security_context_v1::{self, WpSecurityContextV1},
+    };
+
+    #[derive(Default)]
+    struct SecClient {
+        globals: HashSet<String>,
+        security_ctx_mgr: Option<WpSecurityContextManagerV1>,
+        compositor: Option<wl_compositor::WlCompositor>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        configured: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for SecClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wp_security_context_manager_v1" => {
+                        state.security_ctx_mgr =
+                            Some(registry.bind::<WpSecurityContextManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                    }
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ));
+                    }
+                    _ => {}
+                }
+                state.globals.insert(interface);
+            }
+        }
+    }
+    impl Dispatch<WpSecurityContextManagerV1, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &WpSecurityContextManagerV1,
+            _: wp_security_context_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<WpSecurityContextV1, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &WpSecurityContextV1,
+            _: wp_security_context_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for SecClient {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+                state.configured = true;
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let harness = TestHarness::start(Size::new(1280, 720));
+
+    // 1. Regular non-sandboxed client sees privileged desktop globals & wp_security_context_manager_v1,
+    //    but NOT kylver_shell_manager_v1.
+    let reg_stream =
+        UnixStream::connect(harness.handle.socket_path()).expect("connect regular client");
+    let reg_conn = Connection::from_socket(reg_stream).expect("regular Wayland conn");
+    let mut reg_queue = reg_conn.new_event_queue::<SecClient>();
+    let reg_qh = reg_queue.handle();
+    let _reg_registry = reg_conn.display().get_registry(&reg_qh, ());
+    let mut reg_client = SecClient::default();
+    reg_queue
+        .roundtrip(&mut reg_client)
+        .expect("regular client roundtrip");
+
+    assert!(
+        reg_client
+            .globals
+            .contains("wp_security_context_manager_v1")
+    );
+    assert!(reg_client.globals.contains("zwlr_screencopy_manager_v1"));
+    assert!(reg_client.globals.contains("zwlr_output_manager_v1"));
+    assert!(reg_client.globals.contains("zwlr_gamma_control_manager_v1"));
+    assert!(reg_client.globals.contains("ext_session_lock_manager_v1"));
+    assert!(!reg_client.globals.contains("kylver_shell_manager_v1"));
+
+    // 2. Trusted shell client sees BOTH kylver_shell_manager_v1 and wp_security_context_manager_v1.
+    let shell_cli = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let shell_conn = Connection::from_socket(shell_cli).expect("trusted shell conn");
+    let mut shell_queue = shell_conn.new_event_queue::<SecClient>();
+    let shell_qh = shell_queue.handle();
+    let _shell_registry = shell_conn.display().get_registry(&shell_qh, ());
+    let mut shell_client = SecClient::default();
+    shell_queue
+        .roundtrip(&mut shell_client)
+        .expect("trusted shell roundtrip");
+    assert!(shell_client.globals.contains("kylver_shell_manager_v1"));
+    assert!(
+        shell_client
+            .globals
+            .contains("wp_security_context_manager_v1")
+    );
+
+    // 3. Regular client creates a wp_security_context_v1 listener socket for a sandboxed app.
+    let sbx_sock_path = harness._tmp.path().join("sandbox-flatpak.sock");
+    let sbx_listener = UnixListener::bind(&sbx_sock_path).expect("bind sandbox listener");
+    let (close_read, close_write) = UnixStream::pair().expect("close_fd pair");
+
+    let mgr = reg_client
+        .security_ctx_mgr
+        .as_ref()
+        .expect("wp_security_context_manager_v1 bound");
+    let sec_ctx = mgr.create_listener(sbx_listener.as_fd(), close_read.as_fd(), &reg_qh, ());
+    sec_ctx.set_sandbox_engine("flatpak".to_owned());
+    sec_ctx.set_app_id("org.example.SandboxedApp".to_owned());
+    sec_ctx.set_instance_id("inst-1".to_owned());
+    sec_ctx.commit();
+    sec_ctx.destroy();
+    reg_queue
+        .roundtrip(&mut reg_client)
+        .expect("commit security context roundtrip");
+    // Drop our copy of the listener & read end; compositor now owns the duplicated fds.
+    drop(sbx_listener);
+    drop(close_read);
+
+    // 4. Sandboxed client connects through the security-context socket and enumerates globals.
+    let sbx_stream = UnixStream::connect(&sbx_sock_path).expect("connect sandboxed client");
+    let sbx_conn = Connection::from_socket(sbx_stream).expect("sandboxed Wayland conn");
+    let mut sbx_queue = sbx_conn.new_event_queue::<SecClient>();
+    let sbx_qh = sbx_queue.handle();
+    let _sbx_registry = sbx_conn.display().get_registry(&sbx_qh, ());
+    let mut sbx_client = SecClient::default();
+    sbx_queue
+        .roundtrip(&mut sbx_client)
+        .expect("sandboxed client registry roundtrip");
+
+    // Privileged globals MUST be hidden from sandboxed clients.
+    for forbidden in [
+        "wp_security_context_manager_v1",
+        "kylver_shell_manager_v1",
+        "zwlr_screencopy_manager_v1",
+        "zwlr_output_manager_v1",
+        "zwlr_gamma_control_manager_v1",
+        "ext_session_lock_manager_v1",
+    ] {
+        assert!(
+            !sbx_client.globals.contains(forbidden),
+            "sandboxed client must NOT see privileged global {forbidden}, saw: {:?}",
+            sbx_client.globals
+        );
+    }
+
+    // Standard unprivileged desktop globals MUST remain visible.
+    for allowed in [
+        "wl_compositor",
+        "xdg_wm_base",
+        "xdg_activation_v1",
+        "wl_data_device_manager",
+        "kylver_rune_surface_manager_v1",
+    ] {
+        assert!(
+            sbx_client.globals.contains(allowed),
+            "sandboxed client must still see standard global {allowed}"
+        );
+    }
+
+    // Sandboxed client can map a normal xdg_toplevel window cleanly.
+    let surface = sbx_client
+        .compositor
+        .as_ref()
+        .expect("sandbox wl_compositor")
+        .create_surface(&sbx_qh, ());
+    let xdg_surface = sbx_client
+        .wm_base
+        .as_ref()
+        .expect("sandbox xdg_wm_base")
+        .get_xdg_surface(&surface, &sbx_qh, ());
+    let toplevel = xdg_surface.get_toplevel(&sbx_qh, ());
+    surface.commit();
+    sbx_queue
+        .roundtrip(&mut sbx_client)
+        .expect("sandbox xdg_toplevel configure roundtrip");
+    assert!(
+        sbx_client.configured,
+        "sandboxed client xdg_toplevel must receive configure"
+    );
+
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    drop(close_write);
+    let _ = sbx_queue.roundtrip(&mut sbx_client);
+    harness
+        .handle
+        .stop()
+        .expect("clean security context shutdown");
+}
+
+#[test]
+fn headless_xdg_activation_rejects_untrusted_focus_steal_and_accepts_clicked_client() {
+    use wayland_protocols::xdg::activation::v1::client::{
+        xdg_activation_token_v1::{self, XdgActivationTokenV1},
+        xdg_activation_v1::{self, XdgActivationV1},
+    };
+
+    #[derive(Default)]
+    struct ActivationClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        activation: Option<XdgActivationV1>,
+        last_button_press_serial: Option<u32>,
+        tokens: Vec<String>,
+        configured: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                    }
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ));
+                    }
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
+                            name,
+                            version.min(7),
+                            qh,
+                            (),
+                        ));
+                    }
+                    "xdg_activation_v1" => {
+                        state.activation = Some(registry.bind::<XdgActivationV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+                state.configured = true;
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            event: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = event
+                && caps.contains(wl_seat::Capability::Pointer)
+                && state.pointer.is_none()
+            {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Button {
+                serial,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } = event
+            {
+                state.last_button_press_serial = Some(serial);
+            }
+        }
+    }
+    impl Dispatch<XdgActivationV1, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &XdgActivationV1,
+            _: xdg_activation_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<XdgActivationTokenV1, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            _: &XdgActivationTokenV1,
+            event: xdg_activation_token_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_activation_token_v1::Event::Done { token } = event {
+                state.tokens.push(token);
+            }
+        }
+    }
+
+    let connect_act = |handle: &HeadlessHandle| {
+        let stream = UnixStream::connect(handle.socket_path()).expect("connect headless");
+        let conn = Connection::from_socket(stream).expect("conn");
+        let mut queue = conn.new_event_queue::<ActivationClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = ActivationClient::default();
+        queue.roundtrip(&mut client).expect("registry roundtrip");
+        queue.roundtrip(&mut client).expect("seat caps roundtrip");
+        (conn, queue, client)
+    };
+
+    let map_window = |queue: &mut EventQueue<ActivationClient>, client: &mut ActivationClient| {
+        let qh = queue.handle();
+        let comp = client.compositor.as_ref().expect("wl_compositor");
+        let shm = client.shm.clone().expect("wl_shm");
+        let wm_base = client.wm_base.as_ref().expect("xdg_wm_base");
+        let surface = comp.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        queue.roundtrip(client).expect("initial configure");
+        assert!(client.configured);
+
+        let fd = rustix::fs::memfd_create("kylver-act-buf", MemfdFlags::CLOEXEC).expect("memfd");
+        let mut memfd = File::from(fd);
+        let stride = 4 * 4;
+        memfd
+            .write_all(&vec![0xff_u8; (stride * 4) as usize])
+            .expect("write shm");
+        let pool = shm.create_pool(memfd.as_fd(), stride * 4, &qh, ());
+        let buffer = pool.create_buffer(0, 4, 4, stride, wl_shm::Format::Argb8888, &qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        queue.roundtrip(client).expect("commit buffer");
+        (surface, xdg_surface, toplevel, pool, buffer, memfd)
+    };
+
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn_a, mut q_a, mut c_a) = connect_act(&harness.handle);
+    let (_conn_b, mut q_b, mut c_b) = connect_act(&harness.handle);
+
+    let (surf_a, _xdg_a, _top_a, _pool_a, _buf_a, _fd_a) = map_window(&mut q_a, &mut c_a);
+    let snap_a = harness.handle.compositor_snapshot().expect("snapshot A");
+    let win_a = snap_a.focused_window_id.expect("win A focused");
+    assert_eq!(snap_a.active_workspace, 1);
+
+    // Switch to workspace 2 and map window B.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+2").expect("Mod+2"))
+        .expect("switch to ws 2");
+    let (surf_b, _xdg_b, _top_b, _pool_b, _buf_b, _fd_b) = map_window(&mut q_b, &mut c_b);
+    let snap_b = harness.handle.compositor_snapshot().expect("snapshot B");
+    let win_b = snap_b.focused_window_id.expect("win B focused");
+    assert_ne!(win_a, win_b);
+    assert_eq!(snap_b.active_workspace, 2);
+
+    // Return to workspace 1 (win A focused).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+1").expect("Mod+1"))
+        .expect("switch back to ws 1");
+    let snap_ws1 = harness.handle.compositor_snapshot().expect("snapshot ws 1");
+    assert_eq!(snap_ws1.active_workspace, 1);
+    assert_eq!(snap_ws1.focused_window_id, Some(win_a));
+
+    // 1. Unfocused Client B tries to steal focus without serial -> rejected, win B marked urgent!
+    let qh_b = q_b.handle();
+    let bad_tok = c_b
+        .activation
+        .as_ref()
+        .expect("act B")
+        .get_activation_token(&qh_b, ());
+    bad_tok.set_surface(&surf_b);
+    bad_tok.commit();
+    q_b.roundtrip(&mut c_b).expect("bad token roundtrip");
+    let bad_str = c_b.tokens.pop().expect("bad token done");
+    c_b.activation
+        .as_ref()
+        .expect("act B")
+        .activate(bad_str, &surf_b);
+    q_b.roundtrip(&mut c_b).expect("bad activate roundtrip");
+
+    let snap_rejected = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot rejected");
+    assert_eq!(snap_rejected.active_workspace, 1);
+    assert_eq!(snap_rejected.focused_window_id, Some(win_a));
+    assert!(
+        snap_rejected
+            .windows
+            .iter()
+            .find(|w| w.id == win_b)
+            .expect("win B in snapshot")
+            .urgent,
+        "rejected xdg_activation_v1 must mark target window urgent"
+    );
+    assert!(
+        snap_rejected
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == 2)
+            .expect("ws 2 in snapshot")
+            .urgent,
+        "workspace holding urgent window must report urgent"
+    );
+
+    // 2. Click window A so Client A receives a real recent seat pointer-press serial.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let pose_a = loop {
+        let poses = harness.handle.window_poses().expect("window poses");
+        if let Some(p) = poses.into_iter().find(|p| p.id == WindowId(win_a))
+            && p.visual.opacity > 0.5
+        {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for win A");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let cx = f64::from(pose_a.visual.rect.x + pose_a.visual.rect.width * 0.5);
+    let cy = f64::from(pose_a.visual.rect.y + pose_a.visual.rect.height * 0.5);
+    harness
+        .handle
+        .send_pointer_motion(cx, cy)
+        .expect("pointer onto win A");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click win A");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release win A");
+
+    let click_deadline = Instant::now() + Duration::from_secs(2);
+    let press_serial = loop {
+        q_a.roundtrip(&mut c_a)
+            .expect("roundtrip A for button serial");
+        if let Some(serial) = c_a.last_button_press_serial {
+            break serial;
+        }
+        assert!(
+            Instant::now() < click_deadline,
+            "timed out waiting for wl_pointer.button press serial on Client A"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Focused Client A mints a token with the real press serial and passes it to Client B.
+    let qh_a = q_a.handle();
+    let good_tok = c_a
+        .activation
+        .as_ref()
+        .expect("act A")
+        .get_activation_token(&qh_a, ());
+    good_tok.set_serial(press_serial, c_a.seat.as_ref().expect("seat A"));
+    good_tok.set_surface(&surf_a);
+    good_tok.commit();
+    q_a.roundtrip(&mut c_a).expect("good token roundtrip");
+    let good_str = c_a.tokens.pop().expect("good token done");
+
+    c_b.activation
+        .as_ref()
+        .expect("act B")
+        .activate(good_str.clone(), &surf_b);
+    q_b.roundtrip(&mut c_b).expect("good activate roundtrip");
+
+    let snap_accepted = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot accepted");
+    assert_eq!(snap_accepted.active_workspace, 2);
+    assert_eq!(snap_accepted.focused_window_id, Some(win_b));
+    assert!(
+        !snap_accepted
+            .windows
+            .iter()
+            .find(|w| w.id == win_b)
+            .expect("win B")
+            .urgent,
+        "accepted activation must focus win B and clear urgency"
+    );
+
+    // 3. Single-use replay: switch back to ws 1 and replay `good_str` -> ignored!
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+1").expect("Mod+1"))
+        .expect("switch to ws 1");
+    c_b.activation
+        .as_ref()
+        .expect("act B")
+        .activate(good_str, &surf_b);
+    q_b.roundtrip(&mut c_b).expect("replay roundtrip");
+    let snap_replay = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot replay");
+    assert_eq!(snap_replay.active_workspace, 1);
+    assert_eq!(snap_replay.focused_window_id, Some(win_a));
+
+    harness
+        .handle
+        .stop()
+        .expect("clean xdg_activation shutdown");
+}

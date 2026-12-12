@@ -518,6 +518,10 @@ impl GlobalDispatch<ExtSessionLockManagerV1, ()> for KylverState {
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        crate::security_context::can_view_privileged_desktop(&client)
+    }
 }
 
 impl Dispatch<ExtSessionLockManagerV1, ()> for KylverState {

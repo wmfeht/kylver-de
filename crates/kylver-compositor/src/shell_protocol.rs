@@ -1199,9 +1199,7 @@ impl GlobalDispatch<KylverShellManagerV1, ()> for KylverState {
     }
 
     fn can_view(client: Client, _global_data: &()) -> bool {
-        client
-            .get_data::<ClientState>()
-            .is_some_and(|data| data.is_trusted_shell)
+        crate::security_context::can_view_trusted_shell(&client)
     }
 }
 

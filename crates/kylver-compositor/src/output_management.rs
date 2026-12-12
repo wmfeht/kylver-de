@@ -1146,6 +1146,10 @@ impl GlobalDispatch<ZwlrOutputManagerV1, ()> for KylverState {
             },
         );
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        crate::security_context::can_view_privileged_desktop(&client)
+    }
 }
 
 impl Dispatch<ZwlrOutputManagerV1, OutputManagerId> for KylverState {
