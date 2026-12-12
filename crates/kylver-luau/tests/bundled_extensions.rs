@@ -427,6 +427,16 @@ impl HostBridge for RealisticMockHostBridge {
             (ServiceDomain::Compositor, "brightness_set" | "brightness_adjust") => {
                 Ok(json!({ "available": true, "percent": 80, "device": "intel_backlight" }))
             }
+            (ServiceDomain::Compositor, "night_light_get") => Ok(json!({
+                "enabled": false,
+                "active": false,
+                "mode": "off",
+                "effective_kelvin": 6500,
+                "target_night_kelvin": 4000,
+                "hardware_ctm_active": false,
+                "yielded_outputs": []
+            })),
+            (ServiceDomain::Compositor, "night_light_set") => Ok(json!({ "ok": true })),
             (ServiceDomain::Theme, "text_size") => Ok(json!(13.0)),
             (ServiceDomain::Theme, "set_text_size") => Ok(json!({ "ok": true, "base_size": 14.0 })),
             (ServiceDomain::Compositor, "workspaces") => {
@@ -810,7 +820,19 @@ fn collect_texts<'a>(node: &'a ViewNode, out: &mut Vec<&'a str>) {
             out.push(lbl.as_str());
         }
         ViewNode::Button { label, .. } => out.push(label.as_str()),
-        ViewNode::Toggle { label, .. } => out.push(label.as_str()),
+        ViewNode::Toggle {
+            label, description, ..
+        } => {
+            out.push(label.as_str());
+            if let Some(desc) = description {
+                out.push(desc.as_str());
+            }
+        }
+        ViewNode::Segmented { options, .. } => {
+            for opt in options {
+                out.push(opt.label.as_str());
+            }
+        }
         ViewNode::PanelHero {
             title,
             subtitle,
@@ -1622,6 +1644,7 @@ fn perf_and_monitor_bundled_extensions_render_and_dispatch_actions() {
     collect_texts(&monitor_panel, &mut panel_texts);
     for expected in [
         "Studio Display DP-1",
+        "Night Light",
         "Scale",
         "Resolution",
         "Refresh Rate",
@@ -1633,7 +1656,8 @@ fn perf_and_monitor_bundled_extensions_render_and_dispatch_actions() {
         );
     }
 
-    // 3. Actions forward cleanly to shell.compositor.set_monitor and shell.theme.set_text_size.
+    // 3. Actions forward cleanly to shell.compositor.set_monitor, night_light_set, brightness_set,
+    //    and shell.theme.set_text_size.
     mgr.on_action(
         "kylver.monitor",
         "set_scale",
@@ -1642,11 +1666,52 @@ fn perf_and_monitor_bundled_extensions_render_and_dispatch_actions() {
     .expect("set_scale action");
     mgr.on_action("kylver.monitor", "text_size_commit", json!({ "value": 5 }))
         .expect("text_size_commit action");
+    mgr.on_action(
+        "kylver.monitor",
+        "brightness_commit",
+        json!({ "value": 64 }),
+    )
+    .expect("brightness_commit action");
+    mgr.on_action(
+        "kylver.monitor",
+        "night_light_toggle",
+        json!({ "checked": true }),
+    )
+    .expect("night_light_toggle action");
+    mgr.on_action(
+        "kylver.monitor",
+        "night_light_temp_commit",
+        json!({ "value": 3400 }),
+    )
+    .expect("night_light_temp_commit action");
 
     let state = bridge.lock_state();
     assert!(state.service_calls.iter().any(|(ext, dom, method, _)| {
         ext == "kylver.monitor" && *dom == ServiceDomain::Compositor && method == "set_monitor"
     }));
+    assert!(
+        state
+            .service_calls
+            .iter()
+            .any(|(ext, dom, method, params)| {
+                ext == "kylver.monitor"
+                    && *dom == ServiceDomain::Compositor
+                    && method == "brightness_set"
+                    && *params == json!([64, "DP-1"])
+            })
+    );
+    assert!(
+        state
+            .service_calls
+            .iter()
+            .any(|(ext, dom, method, params)| {
+                ext == "kylver.monitor"
+                    && *dom == ServiceDomain::Compositor
+                    && method == "night_light_set"
+                    && params.get("enabled") == Some(&json!(true))
+                    && params.get("temperature_k") == Some(&json!(3400))
+            })
+    );
     assert!(state.service_calls.iter().any(|(ext, dom, method, _)| {
         ext == "kylver.monitor" && *dom == ServiceDomain::Theme && method == "set_text_size"
     }));
@@ -1717,5 +1782,207 @@ fn audio_and_monitor_wheel_actions_follow_positive_up_convention() {
         deltas,
         vec![5, -5],
         "monitor bar_wheel UP must emit +5 and DOWN must emit -5, got {deltas:?}"
+    );
+}
+
+#[test]
+fn monitor_extension_multi_output_ddc_brightness_night_light_and_head_toggles() {
+    let bridge = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    // Push a 3-output CompositorSnapshot with mixed sysfs, DDC/CI, and unavailable brightness,
+    // plus active Auto Solar Night Light yielded on DP-1.
+    let multi_snap = json!({
+        "outputs": [
+            {
+                "name": "eDP-1",
+                "description": "Built-in Laptop",
+                "internal": true,
+                "focused": true,
+                "enabled": true,
+                "width": 2880,
+                "height": 1800,
+                "refresh_mhz": 120000,
+                "scale_120": 180,
+                "x": 0,
+                "y": 0,
+                "transform": 0,
+                "gamma_controlled": false
+            },
+            {
+                "name": "DP-1",
+                "description": "External 4K DDC",
+                "internal": false,
+                "focused": false,
+                "enabled": true,
+                "width": 3840,
+                "height": 2160,
+                "refresh_mhz": 144000,
+                "scale_120": 150,
+                "x": 1920,
+                "y": 0,
+                "transform": 0,
+                "gamma_controlled": true
+            },
+            {
+                "name": "HDMI-A-1",
+                "description": "Projector No-DDC",
+                "internal": false,
+                "focused": false,
+                "enabled": true,
+                "width": 1920,
+                "height": 1080,
+                "refresh_mhz": 60000,
+                "scale_120": 120,
+                "x": 4480,
+                "y": 0,
+                "transform": 0,
+                "gamma_controlled": false
+            }
+        ],
+        "brightness_by_connector": {
+            "eDP-1": { "connector": "eDP-1", "available": true, "percent": 82, "backend": { "kind": "sysfs", "device": "intel_backlight" } },
+            "DP-1": { "connector": "DP-1", "available": true, "percent": 55, "backend": { "kind": "ddc-ci", "bus": 7 } },
+            "HDMI-A-1": { "connector": "HDMI-A-1", "available": false, "percent": 100, "backend": { "kind": "unavailable" } }
+        },
+        "night_light": {
+            "enabled": true,
+            "active": true,
+            "mode": "auto-solar",
+            "effective_kelvin": 3600,
+            "target_night_kelvin": 3600,
+            "hardware_ctm_active": true,
+            "yielded_outputs": ["DP-1"]
+        }
+    });
+    let _ = mgr.deliver_event("compositor.changed", multi_snap.clone());
+
+    let panel_ctx = PanelCtx {
+        panel_id: Some("kylver.monitor".to_owned()),
+        monitor_name: "eDP-1".to_owned(),
+        width: 340.0,
+        max_height: 760.0,
+        font_scale: 1.0,
+        reduce_motion: false,
+    };
+
+    // 1. Select eDP-1 (previous mock snapshot had DP-1 selected) and verify sysfs Brightness,
+    //    Night Light Auto Solar, Display Enabled, and Mirror/Extend.
+    mgr.on_action("kylver.monitor", "select_monitor", json!({ "index": 1 }))
+        .expect("select eDP-1");
+    let _ = mgr.deliver_event("compositor.changed", multi_snap.clone());
+    let edp_panel = mgr
+        .render_panel("kylver.monitor", &panel_ctx)
+        .expect("eDP-1 panel");
+    let mut edp_texts = Vec::new();
+    collect_texts(&edp_panel, &mut edp_texts);
+    assert!(
+        edp_texts.contains(&"Brightness"),
+        "eDP-1 panel must show sysfs Brightness, got {edp_texts:?}"
+    );
+    assert!(edp_texts.contains(&"82%"));
+    assert!(edp_texts.contains(&"Warmth · Auto Solar"));
+    assert!(edp_texts.contains(&"3600K"));
+    assert!(edp_texts.contains(&"Display Enabled"));
+    assert!(edp_texts.contains(&"Mirror"));
+    assert!(edp_texts.contains(&"Extend"));
+
+    // 2. Select DP-1 (re-push snapshot brightness so mock brightness_get doesn't clobber DDC/CI tag).
+    mgr.on_action("kylver.monitor", "select_monitor", json!({ "index": 2 }))
+        .expect("select DP-1");
+    let _ = mgr.deliver_event("compositor.changed", multi_snap.clone());
+    let dp_panel = mgr
+        .render_panel("kylver.monitor", &panel_ctx)
+        .expect("DP-1 panel");
+    let mut dp_texts = Vec::new();
+    collect_texts(&dp_panel, &mut dp_texts);
+    assert!(
+        dp_texts.contains(&"Brightness · DDC/CI"),
+        "external DDC/CI monitor must display DDC/CI brightness header, got {dp_texts:?}"
+    );
+    assert!(
+        dp_texts
+            .iter()
+            .any(|t| t.contains("Yielded to gamma client")),
+        "gamma-controlled DP-1 must note yielded Night Light status, got {dp_texts:?}"
+    );
+
+    // Brightness slider on DP-1 targets connector DP-1 specifically.
+    mgr.on_action(
+        "kylver.monitor",
+        "brightness_commit",
+        json!({ "value": 42 }),
+    )
+    .expect("DP-1 brightness_commit");
+    // Head enable toggle on DP-1 sends `enabled: false` via set_monitor.
+    mgr.on_action(
+        "kylver.monitor",
+        "set_monitor_enabled",
+        json!({ "checked": false }),
+    )
+    .expect("DP-1 disable");
+    // Mirror mode sends `mirror_of` via set_monitor (restore 3-output snapshot after mock outputs() refresh).
+    let _ = mgr.deliver_event("compositor.changed", multi_snap.clone());
+    mgr.on_action(
+        "kylver.monitor",
+        "set_mirror_mode",
+        json!({ "value": "mirror" }),
+    )
+    .expect("mirror mode");
+
+    // 3. Restore 3-output snapshot, select HDMI-A-1 (unavailable brightness) -> slider is hidden cleanly.
+    let _ = mgr.deliver_event("compositor.changed", multi_snap.clone());
+    mgr.on_action("kylver.monitor", "select_monitor", json!({ "index": 3 }))
+        .expect("select HDMI-A-1");
+    let _ = mgr.deliver_event("compositor.changed", multi_snap);
+    let hdmi_panel = mgr
+        .render_panel("kylver.monitor", &panel_ctx)
+        .expect("HDMI-A-1 panel");
+    let mut hdmi_texts = Vec::new();
+    collect_texts(&hdmi_panel, &mut hdmi_texts);
+    assert!(
+        !hdmi_texts.iter().any(|t| t.starts_with("Brightness")),
+        "unavailable brightness output must hide Brightness slider, got {hdmi_texts:?}"
+    );
+
+    let state = bridge.lock_state();
+    assert!(
+        state
+            .service_calls
+            .iter()
+            .any(|(ext, dom, method, params)| {
+                ext == "kylver.monitor"
+                    && *dom == ServiceDomain::Compositor
+                    && method == "brightness_set"
+                    && *params == json!([42, "DP-1"])
+            })
+    );
+    assert!(
+        state
+            .service_calls
+            .iter()
+            .any(|(ext, dom, method, params)| {
+                ext == "kylver.monitor"
+                    && *dom == ServiceDomain::Compositor
+                    && method == "set_monitor"
+                    && params.get("name") == Some(&json!("DP-1"))
+                    && params.get("enabled") == Some(&json!(false))
+            })
+    );
+    assert!(
+        state
+            .service_calls
+            .iter()
+            .any(|(ext, dom, method, params)| {
+                ext == "kylver.monitor"
+                    && *dom == ServiceDomain::Compositor
+                    && method == "set_monitor"
+                    && params.get("mirror_of") == Some(&json!("eDP-1"))
+            })
     );
 }

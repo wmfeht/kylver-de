@@ -6,6 +6,22 @@ local LayoutMap = require("layout_map")
 type MonitorInfo = LayoutMap.MonitorInfo
 type MonitorMode = LayoutMap.MonitorMode
 
+export type ConnectorBrightness = {
+	available: boolean,
+	percent: number,
+	backend_kind: string?,
+}
+
+export type NightLightState = {
+	enabled: boolean,
+	active: boolean,
+	mode: string,
+	effective_kelvin: number,
+	target_night_kelvin: number,
+	hardware_ctm_active: boolean,
+	yielded_outputs: { string },
+}
+
 export type MonitorState = {
 	config: { [string]: any },
 	monitors: { MonitorInfo },
@@ -13,6 +29,8 @@ export type MonitorState = {
 	text_size_px: number,
 	brightness_available: boolean,
 	brightness_percent: number,
+	brightness_by_connector: { [string]: ConnectorBrightness },
+	night_light: NightLightState,
 	mirror: boolean,
 	rotate_menu_open: boolean,
 	panel_open: boolean,
@@ -28,6 +46,7 @@ Panel.TEXT_SIZE_STOPS = { 9, 10, 11, 12, 14, 16, 20 }
 local SCALE_CANDIDATES: { { label: string, value: number, scale_120: number, num: number, den: number } } = {
 	{ label = "1", value = 1.0, scale_120 = 120, num = 1, den = 1 },
 	{ label = "1.25", value = 1.25, scale_120 = 150, num = 5, den = 4 },
+	{ label = "1.5", value = 1.5, scale_120 = 180, num = 3, den = 2 },
 	{ label = "1.6", value = 1.6, scale_120 = 192, num = 8, den = 5 },
 	{ label = "2", value = 2.0, scale_120 = 240, num = 2, den = 1 },
 	{ label = "3", value = 3.0, scale_120 = 360, num = 3, den = 1 },
@@ -359,11 +378,12 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		local switcher_w = (inner_width - switcher_gap * (#state.monitors - 1)) / #state.monitors
 		local switcher_btns: { any } = {}
 		for i, m in ipairs(state.monitors) do
+			local suffix = if m.enabled == false then " (Off)" else ""
 			table.insert(
 				switcher_btns,
 				ui.button({
 					key = "select_monitor:" .. m.name,
-					label = string.format("%d · %s", i, m.name),
+					label = string.format("%d · %s%s", i, m.name, suffix),
 					icon = if m.internal then "󰌢" else "󰍹",
 					variant = "pill",
 					width = switcher_w,
@@ -380,18 +400,19 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		)
 	end
 
-	-- Brightness slider (shown only when a backlight device is available)
-	if state.brightness_available then
-		local bright_val = math.clamp(math.floor((state.brightness_percent or 100) + 0.5), 1, 100)
+	-- Per-monitor Brightness slider (internal sysfs or external DDC/CI; hidden when unavailable)
+	if mon.brightness_available == true then
+		local bright_val = math.clamp(math.floor((mon.brightness or 100) + 0.5), 1, 100)
+		local bright_title = if mon.brightness_backend == "ddc-ci" then "Brightness · DDC/CI" else "Brightness"
 		table.insert(
 			children,
-			ui.col({ key = "brightness_section", width = inner_width, gap = 4 }, {
+			ui.col({ key = "brightness_section:" .. mon.name, width = inner_width, gap = 4 }, {
 				ui.row({ width = inner_width, align = "center", justify = "space-between" }, {
-					ui.text("Brightness", { font_size = 11, font_weight = "medium" }),
+					ui.text(bright_title, { font_size = 11, font_weight = "medium" }),
 					ui.text(string.format("%d%%", bright_val), { font_size = 11, color = "text.muted" }),
 				}),
 				ui.slider({
-					key = "brightness_slider",
+					key = "brightness_slider:" .. mon.name,
 					width = inner_width,
 					min = 1,
 					max = 100,
@@ -401,6 +422,83 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 					on_commit = "brightness_commit",
 				}),
 			})
+		)
+	end
+
+	-- Native Night Light toggle & color temperature slider (1700K..6500K, 4000K default warm)
+	do
+		local nl = state.night_light
+		local target_k = math.clamp(math.floor((nl.target_night_kelvin or 4000) + 0.5), 1700, 6500)
+		local eff_k = math.clamp(math.floor((nl.effective_kelvin or 6500) + 0.5), 1700, 6500)
+		local is_yielded = mon.gamma_controlled == true
+		if not is_yielded and type(nl.yielded_outputs) == "table" then
+			for _, out_name in ipairs(nl.yielded_outputs) do
+				if out_name == mon.name then
+					is_yielded = true
+					break
+				end
+			end
+		end
+
+		local mode_tag = if nl.mode == "auto-solar"
+			then "Auto Solar"
+			elseif nl.mode == "schedule" then "Scheduled"
+			elseif nl.enabled then "Warm"
+			else "Off"
+		local nl_desc = if is_yielded
+			then string.format("%s · Yielded to gamma client", mode_tag)
+			elseif nl.active then string.format("%s · %dK", mode_tag, eff_k)
+			elseif nl.enabled and (nl.mode == "auto-solar" or nl.mode == "schedule") then string.format(
+				"%s · Standby",
+				mode_tag
+			)
+			else "Off · 6500K"
+
+		local nl_children: { any } = {
+			ui.toggle({
+				key = "night_light_toggle",
+				width = inner_width,
+				label = "Night Light",
+				description = nl_desc,
+				checked = nl.enabled,
+				on_change = "night_light_toggle",
+			}),
+			ui.row({ width = inner_width, align = "center", justify = "space-between" }, {
+				ui.text(
+					if nl.mode == "auto-solar" then "Warmth · Auto Solar" else "Warmth",
+					{ font_size = 11, font_weight = "medium", color = "text.muted" }
+				),
+				ui.text(string.format("%dK", target_k), {
+					key = "night_light_temp_value",
+					font_size = 11,
+					color = if nl.active then "accent.fg" else "text.muted",
+				}),
+			}),
+			ui.slider({
+				key = "night_light_temp_slider",
+				width = inner_width,
+				min = 1700,
+				max = 6500,
+				step = 100,
+				value = target_k,
+				unit = "K",
+				on_change = "night_light_temp_change",
+				on_commit = "night_light_temp_commit",
+			}),
+		}
+
+		table.insert(
+			children,
+			ui.col({
+				key = "night_light_section",
+				width = inner_width,
+				padding = { v = 6, h = 8 },
+				gap = 4,
+				bg = "surface.raised",
+				border_color = if nl.active then "accent" else "border.muted",
+				border_width = 1,
+				radius = 6,
+			}, nl_children)
 		)
 	end
 
@@ -538,8 +636,34 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		table.insert(children, ui.row({ key = "refresh_pills", width = inner_width, gap = hz_gap }, hz_btns))
 	end
 
-	-- Mirror / Extend segmented control (multi-monitor)
+	-- Head Enable toggle & Mirror / Extend segmented control (multi-monitor)
 	if #state.monitors > 1 then
+		local enabled_independent = 0
+		for _, m in ipairs(state.monitors) do
+			if m.enabled ~= false and (m.mirror_of == nil or m.mirror_of == "") then
+				enabled_independent += 1
+			end
+		end
+		local can_toggle_head = (mon.enabled == false)
+			or (mon.mirror_of ~= nil and mon.mirror_of ~= "")
+			or (enabled_independent > 1)
+		local head_desc = if mon.enabled == false
+			then "Output head is disabled"
+			elseif not can_toggle_head then "Primary active display"
+			else "Active in desktop layout"
+
+		table.insert(
+			children,
+			ui.toggle({
+				key = "monitor_enabled:" .. mon.name,
+				width = inner_width,
+				label = "Display Enabled",
+				description = head_desc,
+				checked = (mon.enabled ~= false),
+				disabled = not can_toggle_head,
+				on_change = "set_monitor_enabled",
+			})
+		)
 		table.insert(
 			children,
 			ui.segmented({

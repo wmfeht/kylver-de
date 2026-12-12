@@ -167,6 +167,7 @@ trait HostTransport {
     fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str);
     fn capture_request(&self, action: &str, args_json: &str);
     fn quit_session(&self) -> bool;
+    fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool;
 }
 
 impl HostTransport for WaylandShellState {
@@ -244,6 +245,10 @@ impl HostTransport for WaylandShellState {
 
     fn quit_session(&self) -> bool {
         WaylandShellState::quit_session(self)
+    }
+
+    fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool {
+        WaylandShellState::set_night_light(self, enabled, temperature_k, mode)
     }
 }
 
@@ -1980,6 +1985,13 @@ impl<T: HostTransport> HostRuntime<T> {
             ShellAction::CaptureRequest { action, args_json } => {
                 self.wayland.capture_request(&action, &args_json);
             }
+            ShellAction::SetNightLight {
+                enabled,
+                temperature_k,
+                mode,
+            } => {
+                let _ = self.wayland.set_night_light(enabled, temperature_k, &mode);
+            }
             ShellAction::RequestRedraw => {
                 self.refresh_visible_panels();
             }
@@ -3184,6 +3196,7 @@ mod tests {
         visibilities: Vec<(String, bool)>,
         shell_replies: Vec<(u32, bool, String)>,
         quit_session_calls: usize,
+        night_light_calls: Vec<(bool, u32, String)>,
     }
 
     struct MockPanelHandle {
@@ -3334,6 +3347,15 @@ mod tests {
                 .expect("records lock")
                 .quit_session_calls += 1;
             self.quit_session_supported
+        }
+
+        fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool {
+            self.records
+                .lock()
+                .expect("records lock")
+                .night_light_calls
+                .push((enabled, temperature_k, mode.to_owned()));
+            true
         }
     }
 
@@ -4234,6 +4256,20 @@ kinds = ["service"]
         );
         assert!(!host_local.session_quit_requested);
         assert!(host_local.should_quit);
+    }
+
+    #[test]
+    fn host_runtime_set_night_light_forwards_to_transport() {
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+        host.handle_action(ShellAction::SetNightLight {
+            enabled: true,
+            temperature_k: 3400,
+            mode: "manual".to_owned(),
+        });
+        assert_eq!(
+            records.lock().expect("records lock").night_light_calls,
+            vec![(true, 3400, "manual".to_owned())]
+        );
     }
 
     #[test]

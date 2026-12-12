@@ -1786,6 +1786,8 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "brightness_get",
             "brightness_set",
             "brightness_adjust",
+            "night_light_get",
+            "night_light_set",
         ],
         "compositor.changed",
     )?;
