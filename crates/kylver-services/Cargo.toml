@@ -18,6 +18,7 @@ image.workspace = true
 kylver-core.workspace = true
 kylver-protocol = { workspace = true, features = ["client"] }
 kylver-tokens.workspace = true
+libc.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,6 +28,7 @@ toml.workspace = true
 tracing.workspace = true
 ureq.workspace = true
 zbus.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
