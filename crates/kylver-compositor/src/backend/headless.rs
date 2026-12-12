@@ -13,8 +13,8 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{KeyChord, WindowId, WindowPose};
-use kylver_protocol::ipc::CompositorSnapshot;
+use kylver_core::{KeyChord, OutputId, WindowId, WindowPose};
+use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary};
 use smithay::{
     backend::input::{ButtonState, KeyState, Keycode},
     reexports::{
@@ -127,6 +127,19 @@ enum HeadlessControl {
     QueryWindowCommittedSize {
         id: WindowId,
         reply: mpsc::Sender<Option<kylver_core::Size>>,
+    },
+    AddVirtualOutput {
+        info: OutputSummary,
+        reply: mpsc::Sender<OutputId>,
+    },
+    RemoveVirtualOutput {
+        id: OutputId,
+        reply: mpsc::Sender<bool>,
+    },
+    ReconfigureOutput {
+        id: OutputId,
+        info: OutputSummary,
+        reply: mpsc::Sender<anyhow::Result<OutputSummary>>,
     },
     Stop,
 }
@@ -352,6 +365,67 @@ impl HeadlessHandle {
         self.control_tx
             .send(HeadlessControl::PointerButton(button, state))
             .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
+    }
+
+    /// Adds a virtual display output to the running headless compositor, publishing a new
+    /// `wl_output` global and updating [`crate::output_registry::OutputRegistry`] and
+    /// `kylver-core` identically to DRM hotplug.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn add_virtual_output(&self, info: OutputSummary) -> anyhow::Result<OutputId> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::AddVirtualOutput {
+                info,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before adding virtual output")
+    }
+
+    /// Removes virtual output `id` from the running headless compositor, tearing down its
+    /// `wl_output` global, migrating workspaces/windows, closing pinned shell panels, and
+    /// re-anchoring unpinned panels onto the newly focused output.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn remove_virtual_output(&self, id: OutputId) -> anyhow::Result<bool> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::RemoveVirtualOutput {
+                id,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before removing virtual output")
+    }
+
+    /// Reconfigures an existing virtual output `id` (mode, fractional scale, position, rotation,
+    /// mirroring, or enabled state) in the running headless compositor.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has exited or validation fails.
+    pub fn reconfigure_output(
+        &self,
+        id: OutputId,
+        info: OutputSummary,
+    ) -> anyhow::Result<OutputSummary> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(HeadlessControl::ReconfigureOutput {
+                id,
+                info,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))?;
+        reply_rx
+            .recv()
+            .context("headless compositor exited before reconfiguring virtual output")?
     }
 
     /// Signals the headless compositor loop to stop and waits for its thread to finish.
@@ -734,6 +808,21 @@ fn run_loop(
                         let size = data.state.core.window(id).map(|w| w.committed_size);
                         let _ = reply.send(size);
                     }
+                    channel::Event::Msg(HeadlessControl::AddVirtualOutput { info, reply }) => {
+                        let id = data.state.add_output(info);
+                        let _ = reply.send(id);
+                    }
+                    channel::Event::Msg(HeadlessControl::RemoveVirtualOutput { id, reply }) => {
+                        let removed = data.state.remove_output(id).is_some();
+                        let _ = reply.send(removed);
+                    }
+                    channel::Event::Msg(HeadlessControl::ReconfigureOutput { id, info, reply }) => {
+                        let res = data
+                            .state
+                            .reconfigure_output(id, info)
+                            .map_err(|err| anyhow::anyhow!(err));
+                        let _ = reply.send(res);
+                    }
                     channel::Event::Msg(HeadlessControl::Stop) | channel::Event::Closed => {
                         data.state.should_quit = true;
                     }
@@ -930,4 +1019,626 @@ fn run_loop(
 
     info!(wayland_display = %ready.socket_name, "kylver headless compositor stopped");
     loop_result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use kylver_core::Size;
+    use kylver_protocol::{
+        ipc::{ControlRequest, MonitorCommand, send_request},
+        wayland::client::{
+            kylver_shell_manager_v1::{
+                Event as ShellMgrEvent, KylverShellManagerV1 as ShellMgr, PanelLayer as ShellLayer,
+                PanelRole as ShellRole,
+            },
+            kylver_shell_panel_v1::{Event as ShellPanelEvent, KylverShellPanelV1 as ShellPanel},
+        },
+    };
+    use tempfile::TempDir;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle, WEnum,
+        protocol::{wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_surface},
+    };
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    use super::*;
+    use crate::BackendKind;
+
+    #[derive(Default)]
+    struct MultiOutClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        outputs: HashMap<u32, wl_output::WlOutput>,
+        output_names: HashMap<u32, String>,
+        removed_globals: Vec<u32>,
+        button_presses: usize,
+        last_configure_serial: Option<u32>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for MultiOutClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } => match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                    }
+                    "wl_output" => {
+                        let out: wl_output::WlOutput =
+                            registry.bind(name, version.min(4), qh, name);
+                        state.outputs.insert(name, out);
+                    }
+                    _ => {}
+                },
+                wl_registry::Event::GlobalRemove { name } => {
+                    state.outputs.remove(&name);
+                    state.output_names.remove(&name);
+                    state.removed_globals.push(name);
+                }
+                _ => {}
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for MultiOutClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for MultiOutClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_output::WlOutput, u32> for MultiOutClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_output::WlOutput,
+            event: wl_output::Event,
+            &global_name: &u32,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Name { name } = event {
+                state.output_names.insert(global_name, name);
+            }
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for MultiOutClient {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            event: wl_seat::Event,
+            (): &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities { .. } = event
+                && state.pointer.is_none()
+            {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for MultiOutClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Button {
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } = event
+            {
+                state.button_presses += 1;
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for MultiOutClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for MultiOutClient {
+        fn event(
+            state: &mut Self,
+            xdg_surf: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surf.ack_configure(serial);
+                state.last_configure_serial = Some(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for MultiOutClient {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    #[derive(Default)]
+    struct TrustedShellClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        manager: Option<ShellMgr>,
+        outputs: HashMap<u32, wl_output::WlOutput>,
+        output_names: HashMap<u32, String>,
+        closed_panels: Vec<String>,
+        panel_configures: HashMap<String, Vec<(u32, u32, u32, String)>>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for TrustedShellClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "kylver_shell_manager_v1" => {
+                        state.manager = Some(registry.bind(name, version.min(3), qh, ()));
+                    }
+                    "wl_output" => {
+                        let out: wl_output::WlOutput =
+                            registry.bind(name, version.min(4), qh, name);
+                        state.outputs.insert(name, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for TrustedShellClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for TrustedShellClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_output::WlOutput, u32> for TrustedShellClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_output::WlOutput,
+            event: wl_output::Event,
+            &global_name: &u32,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Name { name } = event {
+                state.output_names.insert(global_name, name);
+            }
+        }
+    }
+    impl Dispatch<ShellMgr, ()> for TrustedShellClient {
+        fn event(
+            _: &mut Self,
+            _: &ShellMgr,
+            _: ShellMgrEvent,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<ShellPanel, String> for TrustedShellClient {
+        fn event(
+            state: &mut Self,
+            _: &ShellPanel,
+            event: ShellPanelEvent,
+            key: &String,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                ShellPanelEvent::Configure {
+                    width,
+                    height,
+                    scale_120,
+                    output_name,
+                } => {
+                    state
+                        .panel_configures
+                        .entry(key.clone())
+                        .or_default()
+                        .push((width, height, scale_120, output_name));
+                }
+                ShellPanelEvent::Closed => {
+                    state.closed_panels.push(key.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn headless_multi_output_globals_independent_workspaces_cross_output_clicks_and_migration() {
+        let tmp = TempDir::new().expect("tempdir");
+        let wayland_sock = tmp.path().join("kylver-multi.sock");
+        let control_sock = tmp.path().join("kylver-multi-ctl.sock");
+        let config = CompositorConfig {
+            backend: BackendKind::Headless,
+            socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
+            initial_size: Size::new(1280, 720),
+            control_socket: Some(control_sock.clone()),
+            user_theme_path: Some(tmp.path().join("theme.toml")),
+            ..CompositorConfig::default()
+        };
+        let handle = spawn_headless(config).expect("spawn headless");
+
+        // Add a second virtual output right of kylver-0 at x=1280 with 1.5x scale (1920x1080 -> 1280x720).
+        let out2_id = handle
+            .add_virtual_output(OutputSummary {
+                name: "DP-2".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 120_000,
+                scale_120: 180,
+                x: 1280,
+                y: 0,
+                ..OutputSummary::default()
+            })
+            .expect("add DP-2");
+        assert_eq!(out2_id, OutputId(2));
+
+        // Snapshot reports both outputs in deterministic (x, y, name) order with distinct workspaces.
+        let snap = handle.compositor_snapshot().expect("snapshot");
+        assert_eq!(snap.outputs.len(), 2);
+        assert_eq!(snap.outputs[0].name, "kylver-0");
+        assert_eq!(snap.outputs[0].active_workspace, 1);
+        assert_eq!(snap.outputs[1].name, "DP-2");
+        assert_eq!(snap.outputs[1].active_workspace, 2);
+
+        // Connect a Wayland app client and verify two distinct wl_output globals.
+        let stream = UnixStream::connect(handle.socket_path()).expect("connect client");
+        let conn = Connection::from_socket(stream).expect("conn");
+        let mut queue = conn.new_event_queue::<MultiOutClient>();
+        let qh = queue.handle();
+        let mut client = MultiOutClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        queue.roundtrip(&mut client).expect("roundtrip 1");
+        queue.roundtrip(&mut client).expect("roundtrip 2");
+        assert_eq!(client.outputs.len(), 2);
+        let names: Vec<&str> = client.output_names.values().map(String::as_str).collect();
+        assert!(names.contains(&"kylver-0") && names.contains(&"DP-2"));
+
+        // Create window 1 on kylver-0 (workspace 1).
+        let comp = client.compositor.clone().expect("compositor");
+        let wm = client.wm_base.clone().expect("wm_base");
+        let s1 = comp.create_surface(&qh, ());
+        let xs1 = wm.get_xdg_surface(&s1, &qh, ());
+        let _t1 = xs1.get_toplevel(&qh, ());
+        s1.commit();
+        queue.roundtrip(&mut client).expect("map w1");
+        let snap1 = handle.compositor_snapshot().expect("snap1");
+        assert_eq!(snap1.windows.len(), 1);
+        let w1_id = WindowId(snap1.windows[0].id);
+        assert_eq!(snap1.windows[0].workspace_id, 1);
+
+        // Move pointer onto DP-2 (global x=1600, y=360) -> focuses DP-2 (workspace 2).
+        handle
+            .send_pointer_motion(1600.0, 360.0)
+            .expect("move to DP-2");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let s = handle.compositor_snapshot().expect("snap focus");
+            if s.active_workspace == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            handle
+                .compositor_snapshot()
+                .expect("snap ws2")
+                .active_workspace,
+            2
+        );
+
+        // Create window 2 on DP-2 (workspace 2).
+        let s2 = comp.create_surface(&qh, ());
+        let xs2 = wm.get_xdg_surface(&s2, &qh, ());
+        let _t2 = xs2.get_toplevel(&qh, ());
+        s2.commit();
+        queue.roundtrip(&mut client).expect("map w2");
+        let snap2 = handle.compositor_snapshot().expect("snap2");
+        assert_eq!(snap2.windows.len(), 2);
+        let w2 = snap2
+            .windows
+            .iter()
+            .find(|w| w.id != w1_id.0)
+            .expect("w2 summary");
+        let w2_id = WindowId(w2.id);
+        assert_eq!(w2.workspace_id, 2);
+
+        // Click window 1 on output 1, then click window 2 on output 2.
+        handle.send_pointer_motion(300.0, 300.0).expect("move w1");
+        handle.send_pointer_button(0x110, true).expect("press w1");
+        handle
+            .send_pointer_button(0x110, false)
+            .expect("release w1");
+        queue.roundtrip(&mut client).expect("click w1 roundtrip");
+        assert_eq!(
+            handle.pointer_target_window().expect("target w1"),
+            Some(w1_id)
+        );
+        assert_eq!(
+            handle
+                .compositor_snapshot()
+                .expect("focus w1")
+                .focused_window_id,
+            Some(w1_id.0)
+        );
+
+        handle.send_pointer_motion(1600.0, 300.0).expect("move w2");
+        handle.send_pointer_button(0x110, true).expect("press w2");
+        handle
+            .send_pointer_button(0x110, false)
+            .expect("release w2");
+        queue.roundtrip(&mut client).expect("click w2 roundtrip");
+        assert_eq!(
+            handle.pointer_target_window().expect("target w2"),
+            Some(w2_id)
+        );
+        assert_eq!(
+            handle
+                .compositor_snapshot()
+                .expect("focus w2")
+                .focused_window_id,
+            Some(w2_id.0)
+        );
+        assert!(
+            client.button_presses >= 2,
+            "client must receive pointer clicks across both outputs"
+        );
+
+        // Connect a trusted shell client and mount a panel pinned to DP-2 + an unpinned panel.
+        let shell_stream = handle.connect_trusted_shell().expect("trusted shell");
+        let shell_conn = Connection::from_socket(shell_stream).expect("shell conn");
+        let mut shell_queue = shell_conn.new_event_queue::<TrustedShellClient>();
+        let sqh = shell_queue.handle();
+        let mut shell_client = TrustedShellClient::default();
+        let _sreg = shell_conn.display().get_registry(&sqh, ());
+        shell_queue
+            .roundtrip(&mut shell_client)
+            .expect("shell rt 1");
+        shell_queue
+            .roundtrip(&mut shell_client)
+            .expect("shell rt 2");
+
+        let dp2_wl_out = shell_client
+            .outputs
+            .iter()
+            .find(|(gid, _)| shell_client.output_names.get(gid).map(String::as_str) == Some("DP-2"))
+            .map(|(_, o)| o.clone())
+            .expect("DP-2 wl_output");
+        let scomp = shell_client.compositor.clone().expect("shell comp");
+        let smgr = shell_client.manager.clone().expect("shell mgr");
+
+        let ps_dp2 = scomp.create_surface(&sqh, ());
+        let _p_dp2 = smgr.create_panel(
+            &ps_dp2,
+            Some(&dp2_wl_out),
+            ShellRole::Bar,
+            ShellLayer::Bar,
+            "bar:DP-2".to_owned(),
+            &sqh,
+            "bar:DP-2".to_owned(),
+        );
+        let ps_unpinned = scomp.create_surface(&sqh, ());
+        let _p_unpinned = smgr.create_panel(
+            &ps_unpinned,
+            None,
+            ShellRole::Launcher,
+            ShellLayer::Overlay,
+            "launcher".to_owned(),
+            &sqh,
+            "launcher".to_owned(),
+        );
+        shell_queue
+            .roundtrip(&mut shell_client)
+            .expect("panel create rt");
+
+        // Verify IPC MonitorCommand::{List, Set} can address DP-2 and refuses disabling the last active head.
+        let list_resp = send_request(
+            &control_sock,
+            &ControlRequest::Monitor {
+                command: MonitorCommand::List,
+            },
+        )
+        .expect("monitor list");
+        assert!(matches!(
+            list_resp,
+            kylver_protocol::ipc::ControlResponse::Ok { .. }
+        ));
+
+        // Disable DP-2 via IPC succeeds because kylver-0 remains active.
+        let disable_dp2 = send_request(
+            &control_sock,
+            &ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-2".to_owned(),
+                    width: None,
+                    height: None,
+                    refresh_mhz: None,
+                    scale_120: None,
+                    transform: None,
+                    x: None,
+                    y: None,
+                    mirror_of: None,
+                    enabled: Some(false),
+                },
+            },
+        )
+        .expect("disable DP-2");
+        assert!(
+            matches!(
+                disable_dp2,
+                kylver_protocol::ipc::ControlResponse::Ok { .. }
+            ),
+            "disabling secondary head must succeed: {disable_dp2:?}"
+        );
+
+        // Refusing to disable kylver-0 while DP-2 is disabled (last active head).
+        let disable_last = send_request(
+            &control_sock,
+            &ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "kylver-0".to_owned(),
+                    width: None,
+                    height: None,
+                    refresh_mhz: None,
+                    scale_120: None,
+                    transform: None,
+                    x: None,
+                    y: None,
+                    mirror_of: None,
+                    enabled: Some(false),
+                },
+            },
+        )
+        .expect("disable last head");
+        assert!(
+            matches!(
+                disable_last,
+                kylver_protocol::ipc::ControlResponse::Err { .. }
+            ),
+            "disabling the last active head must be refused"
+        );
+
+        // Re-enable DP-2 via reconfigure_output, then remove DP-2 and verify migration + panel close.
+        let _ = handle
+            .reconfigure_output(
+                out2_id,
+                OutputSummary {
+                    name: "DP-2".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 120_000,
+                    scale_120: 180,
+                    x: 1280,
+                    y: 0,
+                    enabled: true,
+                    ..OutputSummary::default()
+                },
+            )
+            .expect("re-enable DP-2");
+
+        assert!(
+            handle.remove_virtual_output(out2_id).expect("remove DP-2"),
+            "DP-2 removal must return true"
+        );
+        queue.roundtrip(&mut client).expect("client post-remove rt");
+        shell_queue
+            .roundtrip(&mut shell_client)
+            .expect("shell post-remove rt");
+
+        assert_eq!(
+            client.outputs.len(),
+            1,
+            "client must have 1 remaining wl_output"
+        );
+        assert!(
+            shell_client.closed_panels.contains(&"bar:DP-2".to_owned()),
+            "pinned panel on removed DP-2 must receive closed"
+        );
+        assert!(
+            !shell_client.closed_panels.contains(&"launcher".to_owned()),
+            "unpinned launcher must remain alive and re-anchored to kylver-0"
+        );
+        assert_eq!(
+            shell_client
+                .panel_configures
+                .get("launcher")
+                .and_then(|v| v.last())
+                .map(|(_, _, _, name)| name.as_str()),
+            Some("kylver-0")
+        );
+
+        // Both windows remain alive on kylver-0 after DP-2 removal.
+        let post_snap = handle.compositor_snapshot().expect("post-remove snap");
+        assert_eq!(post_snap.outputs.len(), 1);
+        assert_eq!(post_snap.outputs[0].name, "kylver-0");
+        assert_eq!(post_snap.windows.len(), 2);
+
+        handle.stop().expect("stop headless");
+    }
 }

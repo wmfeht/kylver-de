@@ -1024,25 +1024,40 @@ fn handle_wallpaper_command(state: &mut KylverState, command: WallpaperCommand) 
 fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> ControlResponse {
     match command {
         MonitorCommand::List => {
-            let outputs = vec![state.output_info.clone()];
+            let outputs = state.ordered_output_summaries();
             match serde_json::to_value(&outputs) {
                 Ok(data) => ControlResponse::ok_data("monitors", data),
                 Err(err) => ControlResponse::err(format!("failed to serialize monitors: {err}")),
             }
         }
         MonitorCommand::Get { name } => {
-            if let Some(ref requested) = name
+            let outputs = state.ordered_output_summaries();
+            let target = if let Some(ref requested) = name
                 && !requested.trim().is_empty()
-                && requested.trim() != state.output_info.name
             {
-                return ControlResponse::err(format!(
-                    "unknown monitor `{}` (connected: {})",
-                    requested.trim(),
-                    state.output_info.name
-                ));
-            }
-            match serde_json::to_value(&state.output_info) {
-                Ok(data) => ControlResponse::ok_data(state.output_info.name.clone(), data),
+                let trimmed = requested.trim();
+                match outputs.into_iter().find(|out| out.name == trimmed) {
+                    Some(found) => found,
+                    None => {
+                        return ControlResponse::err(format!(
+                            "unknown monitor `{trimmed}` (connected: {})",
+                            state.outputs.connected_names().join(", ")
+                        ));
+                    }
+                }
+            } else {
+                match outputs
+                    .iter()
+                    .find(|out| out.focused)
+                    .or_else(|| outputs.first())
+                    .cloned()
+                {
+                    Some(found) => found,
+                    None => return ControlResponse::err("no connected monitors"),
+                }
+            };
+            match serde_json::to_value(&target) {
+                Ok(data) => ControlResponse::ok_data(target.name, data),
                 Err(err) => ControlResponse::err(format!("failed to serialize monitor: {err}")),
             }
         }
@@ -1056,7 +1071,7 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             x,
             y,
             mirror_of,
-            enabled: _,
+            enabled,
         } => match state.apply_monitor_set(
             &name,
             width,
@@ -1067,17 +1082,23 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             x,
             y,
             mirror_of,
+            enabled,
         ) {
             Ok(updated) => match serde_json::to_value(&updated) {
                 Ok(data) => ControlResponse::ok_data(
                     format!(
-                        "Monitor {} set to {}x{}@{:.2}Hz (scale {:.2}x, rot {}°)",
+                        "Monitor {} set to {}x{}@{:.2}Hz (scale {:.2}x, rot {}°, {})",
                         updated.name,
                         updated.width,
                         updated.height,
                         f64::from(updated.refresh_mhz) / 1000.0,
                         f64::from(updated.scale_120) / 120.0,
                         u16::from(updated.transform % 4) * 90,
+                        if updated.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
                     ),
                     data,
                 ),

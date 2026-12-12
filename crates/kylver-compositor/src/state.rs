@@ -12,8 +12,8 @@ use std::{
 
 use kylver_core::{
     Action, CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, Effect, GesturePhase,
-    KeyChord, KeyModifiers, Rect, ResizeEdges, Size, SpringConfig, SpringReconciler,
-    WindowDecorationContext, WindowId, WindowPose,
+    KeyChord, KeyModifiers, OutputId, OutputInsets, Rect, ResizeEdges, Size, SpringConfig,
+    SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier};
 use kylver_luau::{
@@ -69,7 +69,7 @@ use smithay::{
             RelativeMotionEvent,
         },
     },
-    output::{Mode as OutputMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel},
+    output::Output,
     reexports::{
         calloop::LoopHandle,
         wayland_protocols::xdg::{
@@ -86,7 +86,7 @@ use smithay::{
             },
         },
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -141,13 +141,11 @@ use tracing::{debug, info, warn};
 use crate::{
     capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
-    monitors::{
-        MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, is_internal_connector,
-        logical_output_size, transform_from_quarter_turns,
-    },
+    monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig},
+    output_registry::{ManagedOutput, OutputRegistry},
     perf::PerfMonitor,
     rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
-    shell_protocol::{ShellProtocolState, panel_layer_rank},
+    shell_protocol::{ShellPanelRecord, ShellProtocolState, panel_layer_rank},
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
     syncobj::{
         SyncobjInitStatus, build_vulkan_dmabuf_feedback, clear_surface_sync_points,
@@ -441,10 +439,8 @@ pub struct KylverState {
     pub perf: PerfMonitor,
     /// Persisted `~/.config/kylver/monitors.toml` display configuration store.
     pub monitor_store: MonitorConfigStore,
-    /// Rich primary output metadata (physical modes, scale, transform, EDID dimensions).
-    pub output_info: OutputSummary,
-    /// Queued live output reconfiguration awaiting backend application (`drm` / `nested`).
-    pending_output_change: Option<PendingOutputChange>,
+    /// Multi-output registry owning all connected Smithay `wl_output` globals and logical geometry.
+    pub outputs: OutputRegistry,
     /// Whether this compositor instance is running in `--backend headless` (no Vulkan/GPU context).
     pub headless_mode: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
@@ -528,8 +524,6 @@ pub struct KylverState {
     pub dnd_active: bool,
     /// Active drag-and-drop preview icon surface (if supplied by the drag source client).
     pub dnd_icon: Option<DndIcon>,
-    /// Primary virtual or nested output.
-    pub output: Output,
     /// Map of managed [`WindowId`] to either a Wayland `xdg_toplevel` or X11 `X11Surface`.
     pub windows: HashMap<WindowId, ManagedWindow>,
     /// Reverse lookup from `wl_surface` [`ObjectId`] to [`WindowId`].
@@ -754,46 +748,10 @@ impl KylverState {
             .map_err(|err| anyhow::anyhow!("failed to initialize xkb keyboard: {err}"))?;
         let pointer = seat.add_pointer();
 
-        let output = Output::new(
-            "kylver-0".to_owned(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "Kylver".to_owned(),
-                model: "Virtual".to_owned(),
-            },
-        );
-        let mode = OutputMode {
-            size: (initial_size.width.max(1), initial_size.height.max(1)).into(),
-            refresh: 60_000,
-        };
-        output.change_current_state(
-            Some(mode),
-            Some(Transform::Normal),
-            None,
-            Some((0, 0).into()),
-        );
-        output.set_preferred(mode);
-        let _output_global = output.create_global::<Self>(&display_handle);
-
-        let terminal_cmd =
-            std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
-
-        let mut core = CoreState::new(initial_size);
-        let available_layouts = layout_registry.ordered_layout_ids();
-        let default_layout = layout_registry.active_id().to_owned();
-        let _ = kylver_core::reduce(
-            &mut core,
-            Action::SetAvailableLayouts {
-                layouts: available_layouts,
-                default_layout,
-            },
-        );
-
         let initial_w = u32::try_from(initial_size.width.max(1)).unwrap_or(1);
         let initial_h = u32::try_from(initial_size.height.max(1)).unwrap_or(1);
-        let output_info = OutputSummary {
-            name: output.name(),
+        let initial_output_info = OutputSummary {
+            name: "kylver-0".to_owned(),
             width: initial_w,
             height: initial_h,
             refresh_mhz: 60_000,
@@ -816,6 +774,27 @@ impl KylverState {
             }],
             ..OutputSummary::default()
         };
+
+        let mut outputs = OutputRegistry::new();
+        let primary_id = outputs.register_output(&display_handle, initial_output_info);
+
+        let terminal_cmd =
+            std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
+
+        let mut core = CoreState::new(initial_size);
+        if let Some(primary) = outputs.get(primary_id) {
+            let core_spec = primary.to_core_state(1, 1, OutputInsets::default());
+            let _ = kylver_core::reduce(&mut core, Action::OutputUpdated(core_spec));
+        }
+        let available_layouts = layout_registry.ordered_layout_ids();
+        let default_layout = layout_registry.active_id().to_owned();
+        let _ = kylver_core::reduce(
+            &mut core,
+            Action::SetAvailableLayouts {
+                layouts: available_layouts,
+                default_layout,
+            },
+        );
 
         let now = Instant::now();
         let spring_config = SpringConfig {
@@ -851,8 +830,7 @@ impl KylverState {
             capture,
             perf: PerfMonitor::new(),
             monitor_store: MonitorConfigStore::load_default(),
-            output_info,
-            pending_output_change: None,
+            outputs,
             headless_mode: false,
             state_revision: 1,
             default_top_inset: 0,
@@ -893,7 +871,6 @@ impl KylverState {
             cursor_status: CursorImageStatus::default_named(),
             dnd_active: false,
             dnd_icon: None,
-            output,
             windows: HashMap::new(),
             surface_to_window: HashMap::new(),
             x11_to_window: HashMap::new(),
@@ -1194,6 +1171,7 @@ impl KylverState {
             .reconcile_with_animations(&self.core, 0.0, animations_enabled);
         self.sync_x11_geometries();
         if should_broadcast {
+            self.sync_all_window_output_memberships();
             self.push_shell_state_snapshot();
         }
         self.decorations_dirty = true;
@@ -1290,7 +1268,7 @@ impl KylverState {
             })
             .collect();
 
-        let outputs = vec![self.output_info.clone()];
+        let outputs = self.ordered_output_summaries();
         let perf_snap = self.perf.snapshot();
         let overview = if self.core.is_overview_active() {
             let ov = self.core.overview();
@@ -1831,16 +1809,41 @@ impl KylverState {
         }
     }
 
-    /// Recomputes the compositor top inset from visible `kylver-shell` panels declaring a top
-    /// exclusive zone (or restores [`Self::default_top_inset`] when no shell panels are mounted).
+    /// Recomputes per-output exclusive zone insets from visible `kylver-shell` panels (or restores
+    /// [`Self::default_top_inset`] when no shell panels are mounted) and dispatches
+    /// [`Action::SetOutputInsets`] for every output whose insets changed.
     pub fn sync_shell_exclusive_zone(&mut self) {
-        let target_inset = if self.shell.has_mounted_panels() {
-            self.shell.top_exclusive_inset()
-        } else {
-            self.default_top_inset
-        };
-        if self.core.top_inset() != target_inset {
-            self.dispatch(Action::SetTopInset(target_inset));
+        let output_ids: Vec<OutputId> = self.core.outputs().keys().copied().collect();
+        if output_ids.is_empty() {
+            let target_inset = if self.shell.has_mounted_panels() {
+                self.shell.top_exclusive_inset()
+            } else {
+                self.default_top_inset
+            };
+            if self.core.top_inset() != target_inset {
+                self.dispatch(Action::SetTopInset(target_inset));
+            }
+            return;
+        }
+
+        let focused = self.core.focused_output();
+        let has_panels = self.shell.has_mounted_panels();
+        for output_id in output_ids {
+            let insets = if has_panels {
+                self.shell.exclusive_insets_for_output(output_id, focused)
+            } else {
+                OutputInsets::new(self.default_top_inset, 0, 0, 0)
+            };
+            if self
+                .core
+                .output(output_id)
+                .is_some_and(|out| out.insets != insets)
+            {
+                self.dispatch(Action::SetOutputInsets {
+                    output: output_id,
+                    insets,
+                });
+            }
         }
     }
 
@@ -1906,8 +1909,19 @@ impl KylverState {
         }
     }
 
+    /// Resolves the [`ManagedOutput`] hosting `panel` (its pinned output if set, otherwise the
+    /// currently focused or primary output).
+    #[must_use]
+    pub fn panel_output(&self, panel: &ShellPanelRecord) -> Option<&ManagedOutput> {
+        panel
+            .output_id
+            .and_then(|id| self.outputs.get(id))
+            .or_else(|| self.focused_output())
+            .or_else(|| self.primary_output())
+    }
+
     /// Hit-tests visible `kylver-shell` panels front-to-back (`Overlay` → `Top` → `Bar` →
-    /// `Bottom` → `Background`) at the current logical pointer position.
+    /// `Bottom` → `Background`) at the current global logical pointer position.
     #[must_use]
     pub fn shell_panel_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
         self.shell_panel_under_pointer_in_layers(0, 4)
@@ -1920,7 +1934,6 @@ impl KylverState {
     ) -> Option<(FocusTarget, Point<f64, Logical>)> {
         let px = self.pointer_location.x;
         let py = self.pointer_location.y;
-        let has_fullscreen = self.core.has_active_fullscreen();
 
         for panel in self.shell.visible_panels_front_to_back() {
             if panel.role == PanelRole::Hud {
@@ -1930,12 +1943,29 @@ impl KylverState {
             if rank < min_rank || rank > max_rank {
                 continue;
             }
+            let (out_x, out_y, has_fullscreen) = if let Some(out) = self.panel_output(panel) {
+                if !out.is_independent() {
+                    continue;
+                }
+                (
+                    f64::from(out.logical_rect.x),
+                    f64::from(out.logical_rect.y),
+                    self.core.has_fullscreen_on_output(out.id),
+                )
+            } else {
+                (0.0, 0.0, self.core.has_active_fullscreen())
+            };
             if has_fullscreen && panel.layer != PanelLayer::Overlay {
                 continue;
             }
-            if panel.geometry.contains(px, py) {
-                let origin: Point<f64, Logical> =
-                    (f64::from(panel.geometry.x), f64::from(panel.geometry.y)).into();
+            let local_px = px - out_x;
+            let local_py = py - out_y;
+            if panel.geometry.contains(local_px, local_py) {
+                let origin: Point<f64, Logical> = (
+                    out_x + f64::from(panel.geometry.x),
+                    out_y + f64::from(panel.geometry.y),
+                )
+                    .into();
                 return Some((FocusTarget::ShellPanel(panel.surface.clone()), origin));
             }
         }
@@ -1973,7 +2003,7 @@ impl KylverState {
         std::mem::replace(&mut self.inactive_sync_commit, false)
     }
 
-    /// Returns `true` if `win_id` is currently visible on the active output (on the active
+    /// Returns `true` if `win_id` is currently visible on any enabled output (on an active
     /// workspace, in overview mode, or during a workspace slide transition).
     #[must_use]
     pub fn is_window_visible(&self, win_id: WindowId) -> bool {
@@ -1982,7 +2012,7 @@ impl KylverState {
         }
         self.core
             .window(win_id)
-            .is_some_and(|w| w.workspace == self.core.active_workspace())
+            .is_some_and(|w| self.core.is_workspace_visible(w.workspace))
     }
 
     /// Resolves the managed [`WindowId`] owning `surface`, walking subsurface parents and
@@ -2118,10 +2148,17 @@ impl KylverState {
         if let Some(hit) = self.reconciler.window_at(px, py) {
             return Some(hit);
         }
-        if !self.reconciler.is_workspace_sliding()
-            && self.reconciler.visible_windows(&self.core).is_empty()
-        {
-            return self.core.window_at(px, py);
+        if let Some(hit) = self.core.window_at(px, py) {
+            let on_non_focused_ws = self
+                .core
+                .window(hit.0)
+                .is_some_and(|w| w.workspace != self.core.active_workspace());
+            if on_non_focused_ws
+                || (!self.reconciler.is_workspace_sliding()
+                    && self.reconciler.visible_windows(&self.core).is_empty())
+            {
+                return Some(hit);
+            }
         }
         None
     }
@@ -2677,7 +2714,18 @@ impl KylverState {
                     fps: 60,
                 });
             }
-            Effect::OutputFocusChanged { .. } | Effect::WorkspacesMigrated { .. } => {}
+            Effect::OutputFocusChanged { output } => {
+                let _ = self
+                    .reconciler
+                    .reconcile_with_animations(&self.core, 0.0, false);
+                self.reanchor_unpinned_panels_to(output);
+                self.sync_shell_exclusive_zone();
+                self.needs_redraw = true;
+            }
+            Effect::WorkspacesMigrated { .. } => {
+                self.sync_all_window_output_memberships();
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -2767,55 +2815,236 @@ impl KylverState {
         true
     }
 
-    /// Updates output geometry and runs [`Action::OutputResized`].
+    /// Returns the primary managed display output, if any output is registered.
+    #[must_use]
+    pub fn primary_output(&self) -> Option<&ManagedOutput> {
+        self.outputs.primary_output()
+    }
+
+    /// Returns the [`OutputSummary`] of the primary display output, if any output is registered.
+    #[must_use]
+    pub fn primary_output_info(&self) -> Option<&OutputSummary> {
+        self.outputs.primary_output().map(|out| &out.info)
+    }
+
+    /// Returns the currently focused managed output (falling back to [`Self::primary_output`]).
+    #[must_use]
+    pub fn focused_output(&self) -> Option<&ManagedOutput> {
+        self.outputs
+            .get(self.core.focused_output())
+            .filter(|out| out.is_independent())
+            .or_else(|| self.outputs.primary_output())
+    }
+
+    /// Returns the independent enabled output whose global logical rectangle contains `pt`.
+    #[must_use]
+    pub fn output_at_point(&self, pt: Point<f64, Logical>) -> Option<&ManagedOutput> {
+        self.outputs.output_at_point(pt)
+    }
+
+    /// Returns [`OutputSummary`] entries for all connected outputs sorted deterministically by
+    /// `(x, y, name)` with live `focused` and `active_workspace` fields populated.
+    #[must_use]
+    pub fn ordered_output_summaries(&self) -> Vec<OutputSummary> {
+        self.outputs
+            .ordered_summaries(self.core.focused_output(), &self.core)
+    }
+
+    /// Registers a new output (e.g. DRM hotplug or headless virtual output), synchronizes it into
+    /// [`Self::core`] via [`Action::OutputAdded`], and refreshes snapshots and surface membership.
+    pub fn add_output(&mut self, info: OutputSummary) -> OutputId {
+        let id = self.outputs.register_output(&self.display_handle, info);
+        if let Some(managed) = self.outputs.get(id) {
+            let core_spec = managed.to_core_state(1, 1, OutputInsets::default());
+            self.dispatch(Action::OutputAdded(core_spec));
+        }
+        self.sync_shell_exclusive_zone();
+        self.sync_all_window_output_memberships();
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        id
+    }
+
+    /// Removes output `id`, emits `wl_surface::leave` for surfaces on it, removes its `wl_output`
+    /// global, migrates workspaces/windows in [`Self::core`], closes pinned shell panels, and
+    /// re-anchors unpinned panels onto the newly focused output.
+    pub fn remove_output(&mut self, id: OutputId) -> Option<ManagedOutput> {
+        if let Some(managed) = self.outputs.get(id) {
+            let wl_output = managed.wl_output.clone();
+            self.leave_all_surfaces_on_output(&wl_output);
+        }
+
+        let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
+
+        for other_id in unmirrored {
+            self.sync_output_to_core(other_id);
+        }
+        self.dispatch(Action::OutputRemoved { id });
+
+        let closed_panels = self.shell.close_panels_for_output(id);
+        let new_focused = self.core.focused_output();
+        self.reanchor_unpinned_panels_to(new_focused);
+
+        self.pointer_location = self.clamp_pointer(self.pointer_location);
+        self.sync_all_window_output_memberships();
+        self.sync_shell_exclusive_zone();
+        if !closed_panels.is_empty() {
+            self.sync_shell_keyboard_focus();
+        }
+        let time_ms = self.elapsed_ms();
+        self.refresh_pointer_focus(time_ms);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        Some(removed)
+    }
+
+    /// Applies an updated [`OutputSummary`] to existing output `id`, updating its `wl_output`
+    /// global, [`Self::core`] state, per-output shell panels, pointer clamp, and snapshots.
+    ///
+    /// # Errors
+    /// Returns a validation error if `id` is unknown, `mirror_of` is invalid/cyclic, or disabling
+    /// `id` would leave zero independent enabled outputs.
+    pub fn reconfigure_output(
+        &mut self,
+        id: OutputId,
+        info: OutputSummary,
+    ) -> Result<OutputSummary, String> {
+        let was_enabled = self.outputs.get(id).is_some_and(|out| out.enabled);
+        let old_wl_output = self.outputs.get(id).map(|out| out.wl_output.clone());
+        let old_name = self.outputs.get(id).map(|out| out.info.name.clone());
+
+        let (updated_summary, logical, scale_120, enabled, name_changed, unmirrored) = {
+            let (managed, unmirrored) =
+                self.outputs.update_output(&self.display_handle, id, info)?;
+            let name_changed = old_name.as_deref() != Some(managed.info.name.as_str());
+            (
+                managed.info.clone(),
+                managed.logical_size(),
+                managed.info.scale_120.max(60),
+                managed.enabled,
+                name_changed,
+                unmirrored,
+            )
+        };
+
+        if let Some(old_out) = old_wl_output
+            && ((was_enabled && !enabled) || name_changed)
+        {
+            self.leave_all_surfaces_on_output(&old_out);
+        }
+
+        if self.primary_output().is_some_and(|p| p.id == id) {
+            self.last_output_refresh_mhz =
+                i32::try_from(updated_summary.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        }
+
+        self.sync_output_to_core(id);
+        for other_id in unmirrored {
+            self.sync_output_to_core(other_id);
+            if let Some((other_logical, other_scale, other_name)) = self
+                .outputs
+                .get(other_id)
+                .filter(|out| out.enabled)
+                .map(|out| {
+                    (
+                        out.logical_size(),
+                        out.info.scale_120.max(60),
+                        out.info.name.clone(),
+                    )
+                })
+            {
+                let include_unpinned = other_id == self.core.focused_output();
+                self.shell.configure_panels_for_output(
+                    other_id,
+                    u32::try_from(other_logical.width.max(1)).unwrap_or(1),
+                    u32::try_from(other_logical.height.max(1)).unwrap_or(1),
+                    other_scale,
+                    &other_name,
+                    include_unpinned,
+                );
+            }
+        }
+
+        if !enabled {
+            let _ = self.shell.close_panels_for_output(id);
+            let new_focused = self.core.focused_output();
+            self.reanchor_unpinned_panels_to(new_focused);
+            self.sync_shell_keyboard_focus();
+        } else {
+            let include_unpinned = id == self.core.focused_output();
+            self.shell.configure_panels_for_output(
+                id,
+                u32::try_from(logical.width.max(1)).unwrap_or(1),
+                u32::try_from(logical.height.max(1)).unwrap_or(1),
+                scale_120,
+                &updated_summary.name,
+                include_unpinned,
+            );
+        }
+
+        self.pointer_location = self.clamp_pointer(self.pointer_location);
+        self.sync_all_window_output_memberships();
+        self.sync_shell_exclusive_zone();
+        let time_ms = self.elapsed_ms();
+        self.refresh_pointer_focus(time_ms);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+
+        Ok(self
+            .ordered_output_summaries()
+            .into_iter()
+            .find(|o| o.name == updated_summary.name)
+            .unwrap_or(updated_summary))
+    }
+
+    /// Updates primary output geometry and runs layout/panel synchronization.
     pub fn resize_output(&mut self, size: Size) {
         self.resize_output_with_refresh(size, 60_000);
     }
 
-    /// Updates output geometry with an explicit refresh rate in millihertz (e.g. `120_000` for
-    /// 120 Hz) and runs [`Action::OutputResized`].
+    /// Updates primary output geometry with an explicit refresh rate in millihertz (e.g. `120_000`
+    /// for 120 Hz) and updates Wayland, shell panels, and [`Self::core`].
     pub fn resize_output_with_refresh(&mut self, size: Size, refresh_mhz: i32) {
         let clamped = Size::new(size.width.max(1), size.height.max(1));
         let refresh = refresh_mhz.max(1_000);
         self.last_output_refresh_mhz = refresh;
-        self.output_info.width = u32::try_from(clamped.width).unwrap_or(1);
-        self.output_info.height = u32::try_from(clamped.height).unwrap_or(1);
-        self.output_info.refresh_mhz = u32::try_from(refresh).unwrap_or(60_000);
-        self.apply_output_info_to_wayland();
+        let Some(primary_id) = self.primary_output().map(|o| o.id) else {
+            self.dispatch(Action::OutputResized(clamped));
+            return;
+        };
+        let Some(mut next) = self.outputs.get(primary_id).map(|o| o.info.clone()) else {
+            return;
+        };
+        next.width = u32::try_from(clamped.width).unwrap_or(1);
+        next.height = u32::try_from(clamped.height).unwrap_or(1);
+        next.refresh_mhz = u32::try_from(refresh).unwrap_or(60_000);
+        if let Err(err) = self.reconfigure_output(primary_id, next) {
+            warn!(error = %err, "failed to resize primary output");
+        }
     }
 
     /// Populates rich primary display metadata (connector name, EDID physical size, supported
     /// modes, fractional scale, and rotation) from the active backend (`drm` / `nested`).
     pub fn configure_primary_output(&mut self, mut info: OutputSummary) {
-        if info.scale_120 == 0 {
-            info.scale_120 = 120;
+        info.enabled = true;
+        if let Some(primary_id) = self.primary_output().map(|o| o.id) {
+            if let Err(err) = self.reconfigure_output(primary_id, info) {
+                warn!(error = %err, "failed to configure primary output");
+            }
+        } else {
+            let _ = self.add_output(info);
         }
-        info.transform %= 4;
-        info.focused = true;
-        if info.description.trim().is_empty() {
-            info.description = if !info.make.is_empty() && !info.model.is_empty() {
-                format!("{} {}", info.make, info.model)
-            } else if !info.model.is_empty() {
-                info.model.clone()
-            } else {
-                info.name.clone()
-            };
-        }
-        if !info.internal {
-            info.internal = is_internal_connector(&info.name);
-        }
-        self.last_output_refresh_mhz = i32::try_from(info.refresh_mhz.max(1_000)).unwrap_or(60_000);
-        self.output_info = info;
-        self.apply_output_info_to_wayland();
-        self.push_shell_state_snapshot();
     }
 
-    /// Applies a `MonitorCommand::Set` update to the active output, persists it to
+    /// Applies a `MonitorCommand::Set` update to any connected output (by connector `name`, or
+    /// the focused/primary output when `name` is empty), persists it to
     /// `~/.config/kylver/monitors.toml`, updates Wayland/shell logical geometry, and queues a
     /// [`PendingOutputChange`] for the active hardware backend.
     ///
     /// # Errors
-    /// Returns an error string if the target connector name is unknown or parameters are invalid.
+    /// Returns an error string if the target connector name is unknown, `mirror_of` is invalid or
+    /// cyclic, `enabled == Some(false)` would disable the last active output, or parameters are
+    /// out of range.
     #[expect(
         clippy::too_many_arguments,
         reason = "maps MonitorCommand::Set fields directly without intermediate wrapper boilerplate"
@@ -2831,16 +3060,32 @@ impl KylverState {
         x: Option<i32>,
         y: Option<i32>,
         mirror_of: Option<String>,
+        enabled: Option<bool>,
     ) -> Result<OutputSummary, String> {
         let trimmed = name.trim();
-        if !trimmed.is_empty() && trimmed != self.output_info.name {
-            return Err(format!(
-                "unknown monitor `{trimmed}` (connected: {})",
-                self.output_info.name
-            ));
-        }
+        let target_id = if trimmed.is_empty() {
+            self.focused_output()
+                .or_else(|| self.primary_output())
+                .map(|out| out.id)
+                .ok_or_else(|| "no connected monitors".to_owned())?
+        } else {
+            self.outputs
+                .output_by_name(trimmed)
+                .map(|out| out.id)
+                .ok_or_else(|| {
+                    format!(
+                        "unknown monitor `{trimmed}` (connected: {})",
+                        self.outputs.connected_names().join(", ")
+                    )
+                })?
+        };
 
-        let mut next = self.output_info.clone();
+        let mut next = self
+            .outputs
+            .get(target_id)
+            .map(|out| out.info.clone())
+            .ok_or_else(|| format!("unknown monitor `{trimmed}`"))?;
+
         if let Some(w) = width {
             if w == 0 {
                 return Err("monitor width must be > 0".to_owned());
@@ -2896,80 +3141,229 @@ impl KylverState {
                 Some(trimmed_m.to_owned())
             };
         }
+        if let Some(en) = enabled {
+            next.enabled = en;
+        }
 
-        self.output_info = next.clone();
-        self.last_output_refresh_mhz = i32::try_from(next.refresh_mhz.max(1_000)).unwrap_or(60_000);
-        self.apply_output_info_to_wayland();
+        let updated = self.reconfigure_output(target_id, next)?;
 
-        self.pending_output_change = Some(PendingOutputChange {
-            name: next.name.clone(),
-            width: next.width,
-            height: next.height,
-            refresh_mhz: next.refresh_mhz,
-            scale_120: next.scale_120,
-            transform: next.transform,
-            x: next.x,
-            y: next.y,
-        });
+        if let Some(managed) = self.outputs.get_mut(target_id) {
+            managed.pending_change = Some(PendingOutputChange {
+                name: updated.name.clone(),
+                width: updated.width,
+                height: updated.height,
+                refresh_mhz: updated.refresh_mhz,
+                scale_120: updated.scale_120,
+                transform: updated.transform,
+                x: updated.x,
+                y: updated.y,
+                enabled: updated.enabled,
+                mirror_of: updated.mirror_of.clone(),
+            });
+        }
 
         let saved = SavedMonitorConfig {
-            name: next.name.clone(),
-            width: Some(next.width),
-            height: Some(next.height),
-            refresh_mhz: Some(next.refresh_mhz),
-            scale_120: Some(next.scale_120),
-            transform: Some(next.transform),
-            x: Some(next.x),
-            y: Some(next.y),
-            mirror_of: next.mirror_of.clone(),
+            name: updated.name.clone(),
+            width: Some(updated.width),
+            height: Some(updated.height),
+            refresh_mhz: Some(updated.refresh_mhz),
+            scale_120: Some(updated.scale_120),
+            transform: Some(updated.transform),
+            x: Some(updated.x),
+            y: Some(updated.y),
+            mirror_of: updated.mirror_of.clone(),
+            enabled: Some(updated.enabled),
+            serial: (!updated.serial.trim().is_empty()).then(|| updated.serial.clone()),
         };
         if let Err(err) = self.monitor_store.upsert_and_save(saved) {
             warn!(error = %err, "failed to persist monitors.toml");
         }
 
-        self.push_shell_state_snapshot();
-        self.needs_redraw = true;
-        Ok(next)
+        Ok(updated)
     }
 
     /// Consumes a queued live output reconfiguration request for the active backend.
     #[must_use]
     pub fn take_pending_output_change(&mut self) -> Option<PendingOutputChange> {
-        self.pending_output_change.take()
+        self.outputs.take_pending_change()
     }
 
-    fn apply_output_info_to_wayland(&mut self) {
-        let phys_w = i32::try_from(self.output_info.width.max(1)).unwrap_or(1);
-        let phys_h = i32::try_from(self.output_info.height.max(1)).unwrap_or(1);
-        let refresh = i32::try_from(self.output_info.refresh_mhz.max(1_000)).unwrap_or(60_000);
-        let scale_120 = self.output_info.scale_120.max(60);
-        let scale_f64 = f64::from(scale_120) / 120.0;
-        let transform = transform_from_quarter_turns(self.output_info.transform);
-        let mode = OutputMode {
-            size: (phys_w, phys_h).into(),
-            refresh,
+    fn sync_output_to_core(&mut self, id: OutputId) {
+        let Some(managed) = self.outputs.get(id) else {
+            return;
         };
-        self.output.change_current_state(
-            Some(mode),
-            Some(transform),
-            Some(OutputScale::Fractional(scale_f64)),
-            Some((self.output_info.x, self.output_info.y).into()),
-        );
-        self.output.set_preferred(mode);
+        let (active_ws, prev_ws, insets) =
+            self.core
+                .output(id)
+                .map_or((1, 1, OutputInsets::default()), |existing| {
+                    (
+                        existing.active_workspace,
+                        existing.prev_workspace,
+                        existing.insets,
+                    )
+                });
+        let core_spec = managed.to_core_state(active_ws, prev_ws, insets);
+        self.dispatch(Action::OutputUpdated(core_spec));
+    }
 
-        let logical = logical_output_size(
-            self.output_info.width,
-            self.output_info.height,
-            scale_120,
-            self.output_info.transform,
-        );
-        self.shell.configure_all_panels(
-            u32::try_from(logical.width.max(1)).unwrap_or(1),
-            u32::try_from(logical.height.max(1)).unwrap_or(1),
-            scale_120,
-            &self.output_info.name,
-        );
-        self.dispatch(Action::OutputResized(logical));
+    fn reanchor_unpinned_panels_to(&mut self, target_id: OutputId) {
+        let Some((target_wl, width, height, scale_120, name)) = self
+            .outputs
+            .get(target_id)
+            .filter(|out| out.is_independent())
+            .or_else(|| self.primary_output())
+            .map(|out| {
+                let logical = out.logical_size();
+                (
+                    out.wl_output.clone(),
+                    u32::try_from(logical.width.max(1)).unwrap_or(1),
+                    u32::try_from(logical.height.max(1)).unwrap_or(1),
+                    out.info.scale_120.max(60),
+                    out.info.name.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        let all_wl: Vec<Output> = self
+            .outputs
+            .iter()
+            .map(|out| out.wl_output.clone())
+            .collect();
+        let all_refs: Vec<&Output> = all_wl.iter().collect();
+        self.shell
+            .reanchor_unpinned_panels(&target_wl, width, height, scale_120, &name, &all_refs);
+    }
+
+    /// Sends `wl_output::enter` for `surface` (and its subsurfaces) on the currently focused (or
+    /// primary) output.
+    pub(crate) fn enter_surface_on_focused_output(&self, surface: &WlSurface) {
+        if let Some(target) = self.focused_output() {
+            enter_surface_tree_on_output(surface, &target.wl_output);
+        }
+    }
+
+    /// Synchronizes `wl_output::enter` / `wl_output::leave` events for window `id`, its
+    /// subsurfaces, and its `xdg_popup` children based on its global logical bounds and owning
+    /// output.
+    pub fn sync_window_output_membership(&self, id: WindowId) {
+        let Some(window) = self.windows.get(&id) else {
+            return;
+        };
+        let Some(wl) = window.wl_surface() else {
+            return;
+        };
+        let owner_id = self.core.output_for_window(id);
+        let win_rect = self.core.window(id).map(|w| w.desired_pose.rect);
+
+        let mut entered_ids: Vec<OutputId> = self
+            .outputs
+            .iter()
+            .filter(|out| {
+                out.is_independent() && win_rect.is_some_and(|r| rects_overlap(r, out.logical_rect))
+            })
+            .map(|out| out.id)
+            .collect();
+        if entered_ids.is_empty()
+            && let Some(oid) = owner_id
+            && self
+                .outputs
+                .get(oid)
+                .is_some_and(ManagedOutput::is_independent)
+        {
+            entered_ids.push(oid);
+        }
+
+        let popups: Vec<WlSurface> = if window.as_wayland().is_some() {
+            PopupManager::popups_for_surface(&wl)
+                .map(|(popup, _)| popup.wl_surface().clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for out in self.outputs.iter() {
+            if entered_ids.contains(&out.id) {
+                enter_surface_tree_on_output(&wl, &out.wl_output);
+                for popup_wl in &popups {
+                    enter_surface_tree_on_output(popup_wl, &out.wl_output);
+                }
+            } else {
+                leave_surface_tree_on_output(&wl, &out.wl_output);
+                for popup_wl in &popups {
+                    leave_surface_tree_on_output(popup_wl, &out.wl_output);
+                }
+            }
+        }
+    }
+
+    /// Synchronizes `wl_output::enter` / `wl_output::leave` membership for every managed window,
+    /// its subsurfaces, popups, and any active DnD preview icon.
+    pub fn sync_all_window_output_memberships(&self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.sync_window_output_membership(id);
+        }
+        self.sync_dnd_icon_output_membership();
+    }
+
+    fn sync_dnd_icon_output_membership(&self) {
+        let Some(ref icon) = self.dnd_icon else {
+            return;
+        };
+        let target_id = self
+            .outputs
+            .output_at_point(self.pointer_location)
+            .or_else(|| self.focused_output())
+            .map(|out| out.id);
+        for out in self.outputs.iter() {
+            if Some(out.id) == target_id {
+                enter_surface_tree_on_output(&icon.surface, &out.wl_output);
+            } else {
+                leave_surface_tree_on_output(&icon.surface, &out.wl_output);
+            }
+        }
+    }
+
+    fn leave_all_surfaces_on_output(&self, wl_output: &Output) {
+        for window in self.windows.values() {
+            if let Some(wl) = window.wl_surface() {
+                leave_surface_tree_on_output(&wl, wl_output);
+                if window.as_wayland().is_some() {
+                    for (popup, _) in PopupManager::popups_for_surface(&wl) {
+                        leave_surface_tree_on_output(popup.wl_surface(), wl_output);
+                    }
+                }
+            }
+        }
+        for or_win in &self.override_redirect_windows {
+            if let Some(wl) = or_win.wl_surface() {
+                leave_surface_tree_on_output(&wl, wl_output);
+            }
+        }
+        if let Some(ref icon) = self.dnd_icon {
+            leave_surface_tree_on_output(&icon.surface, wl_output);
+        }
+        for panel in self.shell.panels() {
+            wl_output.leave(&panel.surface);
+        }
+    }
+
+    fn sync_pointer_output_focus(&mut self, pos: Point<f64, Logical>) {
+        if self.dnd_icon.is_some() {
+            self.sync_dnd_icon_output_membership();
+        }
+        if self.core.is_overview_active()
+            || self.core.active_grab().is_some()
+            || self.pointer.is_grabbed()
+        {
+            return;
+        }
+        if let Some(hovered_id) = self.outputs.output_at_point(pos).map(|out| out.id)
+            && hovered_id != self.core.focused_output()
+        {
+            self.dispatch(Action::FocusOutput { id: hovered_id });
+        }
     }
 
     /// Consumes a pending virtual terminal switch target (`1..=12`) triggered via `Ctrl+Alt+F1..F12`.
@@ -2978,9 +3372,15 @@ impl KylverState {
         self.pending_vt_switch.take()
     }
 
-    /// Clamps a logical pointer position to the current primary output bounds.
+    /// Clamps a global logical pointer position onto the union of non-mirrored enabled outputs,
+    /// sliding smoothly along monitor edges rather than teleporting across gaps.
     #[must_use]
     pub fn clamp_pointer(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        if self.outputs.independent_output_count() > 0 {
+            return self
+                .outputs
+                .clamp_pointer_to_outputs(pos, self.pointer_location);
+        }
         let out_size = self.core.output_size();
         let max_x = f64::from((out_size.width - 1).max(0));
         let max_y = f64::from((out_size.height - 1).max(0));
@@ -3088,8 +3488,15 @@ impl KylverState {
             ));
         }
         if let Some(panel) = self.shell.panel_for_surface(surface) {
+            let (out_x, out_y) = self.panel_output(panel).map_or((0.0, 0.0), |out| {
+                (f64::from(out.logical_rect.x), f64::from(out.logical_rect.y))
+            });
             return Some(Rectangle::new(
-                (f64::from(panel.geometry.x), f64::from(panel.geometry.y)).into(),
+                (
+                    out_x + f64::from(panel.geometry.x),
+                    out_y + f64::from(panel.geometry.y),
+                )
+                    .into(),
                 (
                     f64::from(panel.geometry.width.max(1)),
                     f64::from(panel.geometry.height.max(1)),
@@ -3250,6 +3657,7 @@ impl KylverState {
             self.dispatch(Action::UpdateGrab {
                 pointer: (next.x as f32, next.y as f32),
             });
+            self.sync_all_window_output_memberships();
             return true;
         }
 
@@ -3352,10 +3760,11 @@ impl KylverState {
             }
         }
 
-        // Unconstrained motion: move pointer, deliver both normal + relative motion, and activate
-        // any pending pointer constraint on the surface under the cursor.
+        // Unconstrained motion: move pointer, update focused output on crossing, deliver both
+        // normal + relative motion, and activate any pending pointer constraint on the surface.
         let next = self.clamp_pointer(self.pointer_location + delta);
         self.pointer_location = next;
+        self.sync_pointer_output_focus(next);
         let under_hit = self.surface_under_pointer_with_window();
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
         let under = under_hit.map(|(target, origin, _)| (target, origin));
@@ -3397,6 +3806,7 @@ impl KylverState {
             self.dispatch(Action::UpdateGrab {
                 pointer: (pos.x as f32, pos.y as f32),
             });
+            self.sync_all_window_output_memberships();
             return;
         }
 
@@ -3407,6 +3817,7 @@ impl KylverState {
         }
 
         self.pointer_location = pos;
+        self.sync_pointer_output_focus(pos);
         let serial = SERIAL_COUNTER.next_serial();
         let under_hit = self.surface_under_pointer_with_window();
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
@@ -3696,12 +4107,16 @@ impl KylverState {
 
         if state == ButtonState::Released && self.core.active_grab().is_some() {
             self.dispatch(Action::EndGrab);
+            self.sync_all_window_output_memberships();
             return;
         }
 
         // When an xdg_popup or DnD grab is active, deliver button events directly to Smithay's
         // grab without starting window move/resize grabs or stealing focus mid-drag.
         if !self.pointer.is_grabbed() {
+            if state == ButtonState::Pressed {
+                self.sync_pointer_output_focus(self.pointer_location);
+            }
             let has_top_panel = self
                 .shell_panel_under_pointer_in_layers(
                     panel_layer_rank(PanelLayer::Bar),
@@ -3917,8 +4332,16 @@ impl KylverState {
                 );
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let out_size = self.core.output_size();
-                let pos = event.position_transformed((out_size.width, out_size.height).into());
+                let pos: Point<f64, Logical> =
+                    if let Some(bounds) = self.outputs.independent_bounding_rect() {
+                        let span_w = (bounds.width.round() as i32).max(1);
+                        let span_h = (bounds.height.round() as i32).max(1);
+                        let rel = event.position_transformed((span_w, span_h).into());
+                        (f64::from(bounds.x) + rel.x, f64::from(bounds.y) + rel.y).into()
+                    } else {
+                        let out_size = self.core.output_size();
+                        event.position_transformed((out_size.width, out_size.height).into())
+                    };
                 self.apply_pointer_motion(pos, event.time_msec());
             }
             InputEvent::PointerButton { event } => {
@@ -4126,7 +4549,7 @@ impl KylverState {
     ) -> Option<(&'a WindowPose, f32)> {
         if let Some(visual) = self.reconciler.visual_pose_ref(w.id) {
             Some(visual)
-        } else if !sliding {
+        } else if !sliding || w.workspace != self.core.active_workspace() {
             Some((&w.desired_pose, 0.0))
         } else {
             None
@@ -4142,7 +4565,7 @@ impl KylverState {
         &self,
     ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
         // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows
-        //    (Top is skipped while a fullscreen window covers the output).
+        //    (Top is skipped while a fullscreen window covers that output).
         if let Some((target, origin)) = self.shell_panel_under_pointer_in_layers(
             panel_layer_rank(PanelLayer::Top),
             panel_layer_rank(PanelLayer::Overlay),
@@ -4165,18 +4588,17 @@ impl KylverState {
 
         let px = self.pointer_location.x;
         let py = self.pointer_location.y;
-        let active_ws = self.core.active_workspace();
         let sliding = self.reconciler.is_workspace_sliding();
 
-        // 4. Find the topmost visible managed window on the active workspace containing `(px, py)`
-        //    in a single zero-clone, zero-allocation pass (ordering by highest `(z_index, id)`),
-        //    then resolve subsurfaces via Smithay's `under_from_surface_tree`.
+        // 4. Find the topmost visible managed window across all enabled outputs containing
+        //    global logical `(px, py)` in a single zero-clone, zero-allocation pass (ordering by
+        //    highest `(z_index, id)`), then resolve subsurfaces via `under_from_surface_tree`.
         let mut best: Option<(i32, WindowId, f32, f32, f32)> = None;
         for &win_id in self.core.window_order() {
             let Some(w) = self.core.window(win_id) else {
                 continue;
             };
-            if w.workspace != active_ws {
+            if !self.core.is_workspace_visible(w.workspace) {
                 continue;
             }
             let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
@@ -4296,16 +4718,15 @@ impl KylverState {
             }
         }
 
-        // 2. Check native Wayland xdg_popup trees front-to-back without cloning `WindowPose`
-        //    (zero heap allocation in the common case when no popups are active).
-        let active_ws = self.core.active_workspace();
+        // 2. Check native Wayland xdg_popup trees across all visible outputs front-to-back
+        //    without cloning `WindowPose` (zero heap allocation when no popups are active).
         let sliding = self.reconciler.is_workspace_sliding();
         let mut popup_parents: Vec<(i32, WindowId, f32, f32)> = Vec::new();
         for &win_id in self.core.window_order() {
             let Some(w) = self.core.window(win_id) else {
                 continue;
             };
-            if w.workspace != active_ws {
+            if !self.core.is_workspace_visible(w.workspace) {
                 continue;
             }
             let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id) else {
@@ -4392,22 +4813,78 @@ impl KylverState {
     fn unconstrain_popup(&self, surface: &PopupSurface, positioner: PositionerState) {
         let popup = PopupKind::Xdg(surface.clone());
         let parent_origin = self.popup_parent_toplevel_origin(&popup);
-        let out = self.core.output_size();
-        let top = if self.core.has_active_fullscreen() {
-            0
+
+        let parent_output_id = find_popup_root_surface(&popup)
+            .ok()
+            .and_then(|root| self.surface_to_window.get(&root.id()).copied())
+            .and_then(|win_id| self.core.output_for_window(win_id))
+            .unwrap_or_else(|| self.core.focused_output());
+
+        let target = if let Some(out_core) = self.core.output(parent_output_id) {
+            let bounds = if self.core.has_fullscreen_on_output(parent_output_id) {
+                out_core.logical_rect
+            } else {
+                out_core.usable_global_rect()
+            };
+            Rectangle::new(
+                (
+                    bounds.x.round() as i32 - parent_origin.x,
+                    bounds.y.round() as i32 - parent_origin.y,
+                )
+                    .into(),
+                (
+                    (bounds.width.round() as i32).max(1),
+                    (bounds.height.round() as i32).max(1),
+                )
+                    .into(),
+            )
         } else {
-            self.core.top_inset()
+            let out = self.core.output_size();
+            let top = if self.core.has_active_fullscreen() {
+                0
+            } else {
+                self.core.top_inset()
+            };
+            Rectangle::new(
+                (-parent_origin.x, top - parent_origin.y).into(),
+                (out.width.max(1), (out.height - top).max(1)).into(),
+            )
         };
-        let target = Rectangle::new(
-            (-parent_origin.x, top - parent_origin.y).into(),
-            (out.width.max(1), (out.height - top).max(1)).into(),
-        );
+
         let unconstrained = positioner.get_unconstrained_geometry(target);
         surface.with_pending_state(|state| {
             state.geometry = unconstrained;
             state.positioner = positioner;
         });
     }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    let ax1 = a.x + a.width.max(0.0);
+    let ay1 = a.y + a.height.max(0.0);
+    let bx1 = b.x + b.width.max(0.0);
+    let by1 = b.y + b.height.max(0.0);
+    a.x < bx1 && ax1 > b.x && a.y < by1 && ay1 > b.y
+}
+
+fn enter_surface_tree_on_output(surface: &WlSurface, output: &Output) {
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |surf, _, &()| output.enter(surf),
+        |_, _, &()| true,
+    );
+}
+
+fn leave_surface_tree_on_output(surface: &WlSurface, output: &Output) {
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |surf, _, &()| output.leave(surf),
+        |_, _, &()| true,
+    );
 }
 
 fn surface_tree_has_frame_callbacks(surface: &WlSurface) -> bool {
@@ -4658,6 +5135,12 @@ impl CompositorHandler for KylverState {
             warn!(error = %err, "failed to send initial xdg_popup configure on commit");
         }
 
+        if get_parent(surface).is_some()
+            && let Some(win_id) = self.window_id_for_surface(surface)
+        {
+            self.sync_window_output_membership(win_id);
+        }
+
         let Some(&win_id) = self.surface_to_window.get(&surface.id()) else {
             return;
         };
@@ -4717,21 +5200,35 @@ impl CompositorHandler for KylverState {
                     win_id,
                     kylver_ssd::SsdNegotiationPolicy::default(),
                 );
-                let out = self.core.output_size();
-                let top = self.core.top_inset();
-                let max_w = (out.width as f32).max(1.0);
-                let max_h = ((out.height - top).max(1)) as f32;
+                let usable = self
+                    .core
+                    .output_for_window(win_id)
+                    .and_then(|oid| self.core.output(oid))
+                    .map(kylver_core::OutputCoreState::usable_global_rect)
+                    .unwrap_or_else(|| {
+                        let out = self.core.output_size();
+                        let top = self.core.top_inset();
+                        Rect::new(
+                            0.0,
+                            top as f32,
+                            (out.width as f32).max(1.0),
+                            ((out.height - top).max(1)) as f32,
+                        )
+                    });
+                let max_w = usable.width.max(1.0);
+                let max_h = usable.height.max(1.0);
                 let target_outer_w = (min_w as f32 + insets.left + insets.right).min(max_w);
                 let target_outer_h = (min_h as f32 + insets.top + insets.bottom).min(max_h);
                 let cur_rect = win.desired_pose.rect;
                 if (cur_rect.width - target_outer_w).abs() > 0.5
                     || (cur_rect.height - target_outer_h).abs() > 0.5
                 {
-                    let x = cur_rect.x.clamp(0.0, (max_w - target_outer_w).max(0.0));
-                    let y = cur_rect.y.clamp(
-                        top as f32,
-                        (out.height as f32 - target_outer_h).max(top as f32),
-                    );
+                    let min_x = usable.x;
+                    let max_x = (usable.x + max_w - target_outer_w).max(min_x);
+                    let min_y = usable.y;
+                    let max_y = (usable.y + max_h - target_outer_h).max(min_y);
+                    let x = cur_rect.x.clamp(min_x, max_x);
+                    let y = cur_rect.y.clamp(min_y, max_y);
                     self.dispatch(Action::SetFloatingRect {
                         id: win_id,
                         rect: Rect::new(x, y, target_outer_w, target_outer_h),
@@ -4790,11 +5287,12 @@ impl XdgShellHandler for KylverState {
         let id = self.core.allocate_window_id();
         let wl_surface = surface.wl_surface().clone();
         let wl_id = wl_surface.id();
-        self.output.enter(&wl_surface);
+        self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, ManagedWindow::Wayland(surface));
         self.surface_to_window.insert(wl_id, id);
         info!(?id, "new xdg_toplevel");
         self.dispatch(Action::WindowAdded { id });
+        self.sync_window_output_membership(id);
         let _ = self.sync_window_metadata(id);
     }
 
@@ -4811,10 +5309,24 @@ impl XdgShellHandler for KylverState {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-        self.output.enter(surface.wl_surface());
+        let popup_kind = PopupKind::Xdg(surface.clone());
+        let parent_win = find_popup_root_surface(&popup_kind)
+            .ok()
+            .and_then(|root| self.surface_to_window.get(&root.id()).copied());
+        if let Some(win_id) = parent_win
+            && let Some(out_id) = self.core.output_for_window(win_id)
+            && let Some(out) = self.outputs.get(out_id)
+        {
+            enter_surface_tree_on_output(surface.wl_surface(), &out.wl_output);
+        } else {
+            self.enter_surface_on_focused_output(surface.wl_surface());
+        }
         self.unconstrain_popup(&surface, positioner);
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
+        if let Err(err) = self.popups.track_popup(popup_kind) {
             warn!(error = %err, "failed to track xdg_popup");
+        }
+        if let Some(win_id) = parent_win {
+            self.sync_window_output_membership(win_id);
         }
         if let Err(err) = surface.send_configure() {
             warn!(error = %err, "failed to configure xdg_popup");
@@ -5127,13 +5639,11 @@ impl ClientDndGrabHandler for KylverState {
     ) {
         self.deactivate_pointer_constraint();
         self.dnd_active = true;
-        self.dnd_icon = icon.map(|surface| {
-            self.output.enter(&surface);
-            DndIcon {
-                surface,
-                offset: (0, 0).into(),
-            }
+        self.dnd_icon = icon.map(|surface| DndIcon {
+            surface,
+            offset: (0, 0).into(),
         });
+        self.sync_dnd_icon_output_membership();
         self.needs_redraw = true;
         debug!(
             has_icon = self.dnd_icon.is_some(),
