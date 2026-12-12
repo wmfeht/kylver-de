@@ -33,6 +33,7 @@ export type KylverActions = {
 	next_wallpaper: () -> ActionSpec,
 	open_capture_overlay: (mode: string?) -> ActionSpec,
 	toggle_recording: () -> ActionSpec,
+	lock_session: () -> ActionSpec,
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,

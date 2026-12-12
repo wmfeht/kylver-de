@@ -32,6 +32,7 @@ type KylverActions = {
 	next_wallpaper: () -> ActionSpec,
 	open_capture_overlay: (mode: string?) -> ActionSpec,
 	toggle_recording: () -> ActionSpec,
+	lock_session: () -> ActionSpec,
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,
@@ -273,6 +274,12 @@ function Keybinds.setup(kylver: KylverApi)
 			return { kylver.action.move_to_workspace(ws) }
 		end)
 	end
+	kylver.bind(kylver.chord("session_lock", "Mod+Escape"), function(_ctx)
+		return { kylver.action.lock_session() }
+	end)
+	kylver.bind("XF86ScreenSaver", function(_ctx)
+		return { kylver.action.lock_session() }
+	end)
 	kylver.bind(kylver.chord("session_quit", "Mod+Shift+E"), function(_ctx)
 		return { kylver.action.quit() }
 	end)

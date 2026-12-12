@@ -438,14 +438,16 @@ impl WorkflowRegistry {
 }
 
 fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Action>> {
-    if !chord.modifiers.mod_key
-        && !chord.modifiers.ctrl
-        && !chord.modifiers.shift
-        && chord.key == "print"
-    {
-        return Some(vec![Action::OpenCaptureOverlay {
-            mode: Some("screenshot".to_owned()),
-        }]);
+    if !chord.modifiers.mod_key && !chord.modifiers.ctrl && !chord.modifiers.shift {
+        match chord.key.as_str() {
+            "print" => {
+                return Some(vec![Action::OpenCaptureOverlay {
+                    mode: Some("screenshot".to_owned()),
+                }]);
+            }
+            "xf86screensaver" => return Some(vec![Action::LockSession]),
+            _ => {}
+        }
     }
     if !chord.modifiers.mod_key || chord.modifiers.ctrl {
         return None;
@@ -481,6 +483,7 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (false, "space") => Some(vec![Action::ToggleLauncher]),
         (false, "comma") => Some(vec![Action::OpenSettings { page: None }]),
         (false, "o") => Some(vec![Action::ToggleOverview]),
+        (false, "escape") => Some(vec![Action::LockSession]),
         (true, "e") => Some(vec![Action::Quit]),
         _ => None,
     }
@@ -490,7 +493,7 @@ fn required_capability(action: &Action) -> Capability {
     match action {
         Action::ResizeFocused { .. } | Action::ResizeMaster { .. } => Capability::WindowResize,
         Action::Spawn { .. } | Action::OpenSettings { .. } => Capability::ProcessSpawn,
-        Action::Quit => Capability::SessionControl,
+        Action::Quit | Action::LockSession => Capability::SessionControl,
         _ => Capability::WindowManage,
     }
 }
@@ -611,6 +614,10 @@ fn build_kylver_api(
     action_tbl.set(
         "toggle_recording",
         lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_recording"))?,
+    )?;
+    action_tbl.set(
+        "lock_session",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "lock_session"))?,
     )?;
     action_tbl.set(
         "quit",
@@ -814,6 +821,7 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
             Ok(Action::OpenCaptureOverlay { mode })
         }
         "toggle_recording" => Ok(Action::ToggleScreenRecording),
+        "lock_session" => Ok(Action::LockSession),
         "quit" => Ok(Action::Quit),
         "resize_focused" => {
             let dx = read_finite_f32(tbl, "dx", 0.0)?;
@@ -899,6 +907,18 @@ fn read_finite_f32(table: &Table, key: &str, fallback: f32) -> mlua::Result<f32>
 mod tests {
     use super::*;
 
+    fn sample_ctx() -> WorkflowContext {
+        WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: None,
+            window_count: 0,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: "kylver.master".to_owned(),
+            overview_active: false,
+        }
+    }
+
     #[test]
     fn default_roots_with_follows_xdg_data_dirs_and_override_precedence() {
         let env = kylver_tokens::XdgEnv {
@@ -927,6 +947,106 @@ mod tests {
                 PathBuf::from("/cli/workflows"),
                 PathBuf::from("/home/alice/.config/kylver/workflows"),
             ]
+        );
+    }
+
+    #[test]
+    fn lock_session_action_binds_mod_escape_and_xf86screensaver_and_enforces_capability() {
+        let ctx = sample_ctx();
+
+        // 1. Default bundled `workflows/keybinds` plugin binds Mod+Escape and XF86ScreenSaver.
+        let workspace_workflows =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
+        let plugin = LuauWorkflowPlugin::load_dir(&workspace_workflows)
+            .expect("load bundled workflows/keybinds");
+
+        let mod_escape = KeyChord::parse("Mod+Escape").expect("parse Mod+Escape");
+        let screensaver = KeyChord::parse("XF86ScreenSaver").expect("parse XF86ScreenSaver");
+        assert_eq!(
+            plugin
+                .trigger(&mod_escape, &ctx)
+                .expect("trigger Mod+Escape"),
+            Some(vec![Action::LockSession])
+        );
+        assert_eq!(
+            plugin
+                .trigger(&screensaver, &ctx)
+                .expect("trigger XF86ScreenSaver"),
+            Some(vec![Action::LockSession])
+        );
+
+        // 2. `session_lock` is overridable via `KeybindOverrides` (`keybinds.toml`).
+        let overrides = KeybindOverrides {
+            resize_step_px: None,
+            bindings: BTreeMap::from([("session_lock".to_owned(), "Mod+Ctrl+X".to_owned())]),
+        };
+        let rebound = LuauWorkflowPlugin::load_dir_with_overrides(&workspace_workflows, &overrides)
+            .expect("load bundled workflows/keybinds with override");
+        let custom_chord = KeyChord::parse("Mod+Ctrl+X").expect("parse Mod+Ctrl+X");
+        assert_eq!(
+            rebound
+                .trigger(&mod_escape, &ctx)
+                .expect("old chord unbound"),
+            None
+        );
+        assert_eq!(
+            rebound
+                .trigger(&custom_chord, &ctx)
+                .expect("trigger overridden lock chord"),
+            Some(vec![Action::LockSession])
+        );
+
+        // 3. Fallback keybinds without plugins also map Mod+Escape and XF86ScreenSaver.
+        let empty_registry = WorkflowRegistry::discover(Vec::new());
+        assert_eq!(
+            empty_registry.dispatch_key(&mod_escape, &ctx),
+            Some(vec![Action::LockSession])
+        );
+        assert_eq!(
+            empty_registry.dispatch_key(&screensaver, &ctx),
+            Some(vec![Action::LockSession])
+        );
+
+        // 4. A workflow without `session.control` capability is denied `kylver.action.lock_session()`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("manifest.toml"),
+            r#"
+id = "test.unprivileged_lock"
+name = "Unprivileged Lock"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            tmp.path().join("init.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Escape", function(_ctx)
+        return { kylver.action.lock_session() }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+        let unpriv = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load unprivileged plugin");
+        let err = unpriv
+            .trigger(&mod_escape, &ctx)
+            .expect_err("lock_session must require session.control capability");
+        assert!(
+            matches!(
+                err,
+                LuauError::CapabilityDenied {
+                    capability: "session.control",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
         );
     }
 }
