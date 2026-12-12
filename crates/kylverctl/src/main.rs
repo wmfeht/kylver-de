@@ -1,6 +1,7 @@
 //! Thin binary entrypoint for `kylverctl`, the native Rust control CLI for `kylver-de`.
 
 mod cli;
+mod doctor;
 mod format;
 
 use std::io::{self, Write};
@@ -9,8 +10,11 @@ use std::process::ExitCode;
 use clap::Parser;
 use kylver_protocol::ipc::send_request;
 
-use crate::cli::Cli;
-use crate::format::{format_error_response, format_response, format_transport_error};
+use crate::cli::{Cli, Command};
+use crate::doctor::{DoctorContext, run_doctor};
+use crate::format::{
+    format_doctor_report, format_error_response, format_response, format_transport_error,
+};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -19,11 +23,19 @@ fn main() -> ExitCode {
     execute(&cli, &mut stdout, &mut stderr)
 }
 
-/// Executes a parsed [`Cli`] invocation against the resolved compositor Unix socket and writes
-/// formatted output to `out` or error details to `err`.
+/// Executes a parsed [`Cli`] invocation (locally for `doctor`, or over the resolved compositor
+/// Unix socket for IPC subcommands) and writes formatted output to `out` or error details to `err`.
 fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
+    if let Command::Doctor { strict } = &cli.command {
+        let ctx = DoctorContext::from_env(cli.socket.clone());
+        return execute_doctor(&ctx, *strict, cli.json, out, err);
+    }
+
     let socket_path = cli.socket_path();
-    let request = cli.to_request();
+    let Some(request) = cli.to_request() else {
+        let _ = writeln!(err, "error: subcommand does not dispatch over IPC");
+        return ExitCode::FAILURE;
+    };
 
     let response = match send_request(&socket_path, &request) {
         Ok(response) => response,
@@ -53,6 +65,32 @@ fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Runs `kylverctl doctor` against an injected [`DoctorContext`], writes formatted output to `out`,
+/// and enforces the strict exit-code policy.
+fn execute_doctor(
+    ctx: &DoctorContext,
+    strict: bool,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> ExitCode {
+    let report = run_doctor(ctx);
+    let rendered = match format_doctor_report(&report, json) {
+        Ok(rendered) => rendered,
+        Err(format_err) => {
+            let _ = writeln!(err, "error: {format_err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(write_err) = writeln!(out, "{rendered}") {
+        let _ = writeln!(err, "error: failed to write output: {write_err}");
+        return ExitCode::FAILURE;
+    }
+
+    report.exit_code(strict)
 }
 
 #[cfg(test)]
@@ -513,5 +551,184 @@ mod tests {
         assert_eq!(out.trim(), "Workflows reloaded");
 
         server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn mock_socket_shell_restart_round_trip() {
+        let external_err = ControlResponse::err(
+            "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`",
+        );
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::ShellRestart,
+                ControlResponse::ok("kylver-shell restarted"),
+            ),
+            (
+                ControlRequest::ShellRestart,
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::ShellRestart,
+                ControlResponse::ok("kylver-shell restarted"),
+            ),
+            (ControlRequest::ShellRestart, external_err.clone()),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["shell", "restart"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "kylver-shell restarted");
+
+        let (code, out, err) = run_cli(&sock_path, &["shell", "restart"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Shell restarted");
+
+        let (code, out, err) = run_cli(&sock_path, &["shell", "restart", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid shell restart JSON");
+        assert_eq!(parsed, ControlResponse::ok("kylver-shell restarted"));
+
+        let (code, out, err) = run_cli(&sock_path, &["shell", "restart"]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty());
+        assert!(err.contains("systemctl --user restart kylver-shell.service"));
+
+        server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn execute_doctor_strict_and_json_round_trip() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        use kylver_tokens::paths::XdgEnv;
+
+        let root = TempDir::new().expect("create tempdir");
+        let base = root.path();
+
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        for bin in [
+            "kylver",
+            "kylver-shell",
+            "kylver-settings",
+            "kylverctl",
+            "Xwayland",
+            "wl-copy",
+            "wl-paste",
+            "ffmpeg",
+            "dbus-update-activation-environment",
+            "systemctl",
+            "gnome-keyring-daemon",
+        ] {
+            let p = bin_dir.join(bin);
+            fs::write(&p, "#!/bin/sh\n").expect("write bin");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod bin");
+        }
+
+        let runtime_dir = base.join("runtime");
+        fs::create_dir_all(&runtime_dir).expect("mkdir runtime");
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 runtime");
+
+        let dri_dir = base.join("dri");
+        fs::create_dir_all(&dri_dir).expect("mkdir dri");
+        fs::write(dri_dir.join("card0"), b"").expect("card0");
+        fs::write(dri_dir.join("renderD128"), b"").expect("renderD128");
+
+        let icd_dir = base.join("icd");
+        fs::create_dir_all(&icd_dir).expect("mkdir icd");
+        fs::write(icd_dir.join("test.json"), r#"{"ICD":{}}"#).expect("icd");
+
+        let seats_dir = base.join("seats");
+        fs::create_dir_all(&seats_dir).expect("mkdir seats");
+
+        let data_share = base.join("share");
+        let kylver_share = data_share.join("kylver");
+        fs::create_dir_all(kylver_share.join("extensions/kylver.clock")).expect("ext");
+        fs::create_dir_all(kylver_share.join("layouts/master")).expect("master");
+        fs::create_dir_all(kylver_share.join("decorations/default")).expect("default");
+        fs::create_dir_all(kylver_share.join("workflows/keybinds")).expect("keybinds");
+        fs::create_dir_all(kylver_share.join("types")).expect("types");
+        fs::write(kylver_share.join("types/kylver-shell.d.luau"), "-- defs\n").expect("luau");
+
+        let ws_dir = data_share.join("wayland-sessions");
+        fs::create_dir_all(&ws_dir).expect("ws_dir");
+        fs::write(ws_dir.join("kylver.desktop"), "[Desktop Entry]\n").expect("desktop");
+
+        let cfg = base.join("config");
+        let systemd_dir = cfg.join("systemd/user");
+        fs::create_dir_all(&systemd_dir).expect("systemd");
+        fs::write(systemd_dir.join("kylver-session.target"), "[Unit]\n").expect("target");
+        fs::write(
+            systemd_dir.join("kylver.service"),
+            "[Service]\nExecStart=/usr/bin/kylver --external-shell\n",
+        )
+        .expect("kylver.service");
+        fs::write(
+            systemd_dir.join("kylver-shell.service"),
+            "[Unit]\nConflicts=mako.service\n[Service]\nEnvironment=MALLOC_ARENA_MAX=2\n",
+        )
+        .expect("kylver-shell.service");
+
+        let dbus_dir = base.join("dbus");
+        fs::create_dir_all(&dbus_dir).expect("dbus");
+        fs::write(
+            dbus_dir.join("org.kylver.Notifications.service"),
+            "[D-BUS Service]\nName=org.freedesktop.Notifications\n",
+        )
+        .expect("notif dbus");
+
+        // Offline socket -> overall Warn: succeeds when !strict, fails when strict.
+        let ctx = DoctorContext {
+            path_dirs: vec![bin_dir],
+            xdg_runtime_dir: Some(runtime_dir.clone()),
+            wayland_display: None,
+            display: None,
+            kylver_socket_env: None,
+            socket_path: runtime_dir.join("offline.sock"),
+            xdg_current_desktop: None,
+            xdg_session_type: None,
+            dbus_session_bus_address: Some("unix:path=/run/user/1000/bus".to_owned()),
+            dri_dir,
+            vulkan_icd_dirs: vec![icd_dir],
+            vk_icd_filenames: None,
+            systemd_seats_dir: seats_dir,
+            seatd_socket_path: base.join("no-seatd.sock"),
+            libseat_backend: None,
+            xdg_env: XdgEnv {
+                home: Some(base.to_path_buf()),
+                xdg_config_home: Some(cfg),
+                xdg_data_dirs: Some(data_share.to_string_lossy().into_owned()),
+                ..XdgEnv::default()
+            },
+            wayland_sessions_dirs: vec![ws_dir],
+            systemd_user_dirs: vec![systemd_dir],
+            dbus_service_dirs: vec![dbus_dir],
+            include_dev_tree: false,
+        };
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code_normal = execute_doctor(&ctx, false, false, &mut out, &mut err);
+        assert_eq!(code_normal, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let text = String::from_utf8(out).expect("utf8 doctor human");
+        assert!(text.contains("Kylver Doctor: WARN"));
+
+        let mut out_strict = Vec::new();
+        let mut err_strict = Vec::new();
+        let code_strict = execute_doctor(&ctx, true, true, &mut out_strict, &mut err_strict);
+        assert_eq!(code_strict, ExitCode::FAILURE);
+        assert!(err_strict.is_empty());
+        let json_val: serde_json::Value =
+            serde_json::from_slice(&out_strict).expect("valid doctor json");
+        assert_eq!(json_val["overall"], "warn");
+        assert!(json_val["checks"].is_array());
     }
 }
