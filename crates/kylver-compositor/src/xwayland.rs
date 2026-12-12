@@ -574,14 +574,21 @@ fn apply_scaled_x11_cursor(wm: &mut X11Wm, scale_120: u32) {
     }
 }
 
+/// Maximum duration allowed for a best-effort `xrdb -nocpp -merge` helper before terminating it.
+const XRDB_MERGE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Poll interval used while waiting for `xrdb -nocpp -merge` to exit within [`XRDB_MERGE_TIMEOUT`].
+const XRDB_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 fn publish_xft_dpi_async(x_display: String, dpi: i32) {
     let payload = format!("Xft.dpi: {dpi}\n");
     if let Err(err) = std::thread::Builder::new()
         .name("kylver-xrdb".to_owned())
         .spawn(move || {
             let mut child = match Command::new("xrdb")
-                .arg("-merge")
+                .args(["-nocpp", "-merge"])
                 .env("DISPLAY", &x_display)
+                .env_remove("WAYLAND_SOCKET")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -596,11 +603,46 @@ fn publish_xft_dpi_async(x_display: String, dpi: i32) {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(payload.as_bytes());
             }
-            let _ = child.wait();
+            let deadline = Instant::now() + XRDB_MERGE_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_status)) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            warn!(
+                                x_display = %x_display,
+                                timeout_ms = XRDB_MERGE_TIMEOUT.as_millis(),
+                                "xrdb -nocpp -merge timed out; terminating stalled child"
+                            );
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(XRDB_POLL_INTERVAL);
+                    }
+                    Err(err) => {
+                        debug!(error = %err, x_display = %x_display, "failed polling xrdb child status");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
         })
     {
         debug!(error = %err, "failed to spawn background xrdb helper thread");
     }
+}
+
+fn target_xwayland_scale(state: &KylverState) -> f64 {
+    let max_scale_120 = state
+        .outputs
+        .iter()
+        .filter(|out| out.is_independent())
+        .map(|out| out.info.scale_120.max(60))
+        .max()
+        .unwrap_or(120);
+    compute_xwayland_scale(max_scale_120, state.xwayland_scale_mode)
 }
 
 fn x11_surface_bounds(surface: &X11Surface) -> Rect {
@@ -635,6 +677,11 @@ fn spawn_xwayland_source(
         |_| (),
     )
     .context("failed to spawn Xwayland (is xorg-xwayland installed?)")?;
+
+    let initial_scale = target_xwayland_scale(state);
+    if let Some(data) = client.get_data::<XWaylandClientData>() {
+        data.compositor_state.set_client_scale(initial_scale);
+    }
 
     let xwayland_client = client.clone();
     let token = loop_handle
@@ -1088,21 +1135,26 @@ impl KylverState {
     /// scaled X11 root cursor, and (when non-headless) X11 `RESOURCE_MANAGER` `Xft.dpi` from the
     /// active non-mirrored enabled outputs and [`Self::xwayland_scale_mode`].
     pub fn sync_xwayland_scale(&mut self) {
-        let max_scale_120 = self
-            .outputs
-            .iter()
-            .filter(|out| out.is_independent())
-            .map(|out| out.info.scale_120.max(60))
-            .max()
-            .unwrap_or(120);
-        let scale = compute_xwayland_scale(max_scale_120, self.xwayland_scale_mode);
+        let scale = target_xwayland_scale(self);
         let (xft_dpi, gdk_scale, gdk_unscaled_dpi) = xft_dpi_for_scale(scale);
         let scale_120_for_cursor = (scale * 120.0).round().clamp(120.0, 480.0) as u32;
 
+        let mut client_scale_changed = false;
         if let Some(ref client) = self.xwayland_client
             && let Some(data) = client.get_data::<XWaylandClientData>()
         {
-            data.compositor_state.set_client_scale(scale);
+            let prev_scale = data.compositor_state.client_scale();
+            if (prev_scale - scale).abs() > f64::EPSILON {
+                data.compositor_state.set_client_scale(scale);
+                client_scale_changed = true;
+            }
+        }
+
+        if client_scale_changed {
+            for out in self.outputs.iter() {
+                out.wl_output.change_current_state(None, None, None, None);
+            }
+            self.sync_x11_geometries_force(true);
         }
 
         let primary_wl_output = self.primary_output().map(|out| out.wl_output.clone());
@@ -1250,7 +1302,39 @@ impl KylverState {
     /// activation state with XWayland so Steam/X11 override-redirect menus spawn at the exact right
     /// screen coordinates.
     pub fn sync_x11_geometries(&self) {
+        self.sync_x11_geometries_force(false);
+    }
+
+    fn sync_x11_geometries_force(&self, force_all: bool) {
         let focused = self.core.focused_window();
+        if force_all {
+            for (&win_id, managed) in &self.windows {
+                let ManagedWindow::X11(x11) = managed else {
+                    continue;
+                };
+                let Some(win) = self.core.window(win_id) else {
+                    continue;
+                };
+                let insets = crate::ssd_input::desired_window_content_insets(
+                    self,
+                    win_id,
+                    kylver_ssd::SsdNegotiationPolicy::default(),
+                );
+                let content_rect = insets.content_rect(win.desired_pose.rect);
+                let rect = Rectangle::new(
+                    (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
+                    (
+                        (content_rect.width.round() as i32).max(1),
+                        (content_rect.height.round() as i32).max(1),
+                    )
+                        .into(),
+                );
+                let _ = x11.configure(rect);
+                let _ = x11.set_activated(focused == Some(win_id));
+            }
+            return;
+        }
+
         for win in self.core.windows_back_to_front() {
             let Some(ManagedWindow::X11(x11)) = self.windows.get(&win.id) else {
                 continue;
