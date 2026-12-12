@@ -1921,6 +1921,8 @@ mod tests {
                     focused: true,
                     floating,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [12, 42, 700, 846],
                 },
                 WindowSummary {
@@ -1931,6 +1933,8 @@ mod tests {
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [724, 42, 704, 846],
                 },
             ],

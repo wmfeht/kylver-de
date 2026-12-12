@@ -684,6 +684,8 @@ mod tests {
             focused: true,
             floating: false,
             fullscreen: false,
+            maximized: false,
+            urgent: false,
             geometry: [0, 0, 800, 600],
         };
         let entry = OpenWindowEntry::from(&summary);

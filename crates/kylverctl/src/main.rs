@@ -175,6 +175,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [12, 42, 1896, 1026],
             }],
             outputs: vec![OutputSummary {

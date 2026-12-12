@@ -1413,6 +1413,8 @@ mod tests {
             focused: false,
             floating: false,
             fullscreen: false,
+            maximized: false,
+            urgent: false,
             geometry: [0, 0, 800, 600],
         }];
         assert_eq!(
