@@ -31,12 +31,238 @@ use crate::client_import::{
     SinglePixelTextureCache,
 };
 use crate::device::VulkanHostContext;
+use crate::direct_scanout::OutputTransform;
 use crate::error::GpuError;
 use crate::format_table::ClientFormatInfo;
 use crate::panel_host::{MemfdPanelHost, PanelId};
 
 /// WGSL source for the unified textured + solid-fill scene compositor shader.
 pub const SCENE_WGSL: &str = include_str!("shaders/scene.wgsl");
+
+/// WGSL source for the lightweight fullscreen post-composite 3×3 RGB [`ColorMatrixPass`] shader
+/// (Night Light / color-temperature fallback when hardware DRM CRTC `CTM` is unavailable).
+pub const COLOR_MATRIX_WGSL: &str = r#"
+struct ColorMatrixUniforms {
+    row0: vec4<f32>,
+    row1: vec4<f32>,
+    row2: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> cm: ColorMatrixUniforms;
+
+@group(1) @binding(0)
+var src_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var src_sampler: sampler;
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_color_matrix(@builtin(vertex_index) vid: u32) -> VertexOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let pos = positions[vid];
+    var out: VertexOut;
+    out.clip_pos = vec4<f32>(pos, 0.0, 1.0);
+    out.uv = vec2<f32>((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_color_matrix(in: VertexOut) -> @location(0) vec4<f32> {
+    let sampled = textureSample(src_tex, src_sampler, in.uv);
+    let limit = clamp(sampled.a, 0.0, 1.0);
+    let mapped = vec3<f32>(
+        dot(cm.row0.xyz, sampled.rgb),
+        dot(cm.row1.xyz, sampled.rgb),
+        dot(cm.row2.xyz, sampled.rgb),
+    );
+    return vec4<f32>(clamp(mapped, vec3<f32>(0.0), vec3<f32>(limit)), limit);
+}
+"#;
+
+/// Tolerance used by [`is_identity_color_matrix`] to skip redundant color-matrix passes.
+const COLOR_MATRIX_IDENTITY_EPSILON: f32 = 1e-6;
+
+/// Exact 3×3 row-major RGB identity matrix.
+const IDENTITY_COLOR_MATRIX: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+/// Returns `true` when `matrix` is finite and matches the 3×3 identity matrix within `1e-6` on
+/// every element (allowing [`SceneCompositor`] and [`ColorMatrixPass`] to execute zero extra
+/// passes).
+#[must_use]
+pub fn is_identity_color_matrix(matrix: [f32; 9]) -> bool {
+    matrix
+        .iter()
+        .zip(IDENTITY_COLOR_MATRIX.iter())
+        .all(|(&val, &id)| val.is_finite() && (val - id).abs() <= COLOR_MATRIX_IDENTITY_EPSILON)
+}
+
+/// Uniform payload for [`ColorMatrixPass`] storing a 3×3 row-major RGB matrix padded to three
+/// 16-byte `vec4<f32>` rows (48 bytes total, strict 16-byte WGSL uniform alignment).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct ColorMatrixUniforms {
+    /// Matrix row 0: `[m00, m01, m02, 0.0]` (`R_out = dot(row0.xyz, rgb)`).
+    pub row0: [f32; 4],
+    /// Matrix row 1: `[m10, m11, m12, 0.0]` (`G_out = dot(row1.xyz, rgb)`).
+    pub row1: [f32; 4],
+    /// Matrix row 2: `[m20, m21, m22, 0.0]` (`B_out = dot(row2.xyz, rgb)`).
+    pub row2: [f32; 4],
+}
+
+const _: () = {
+    assert!(size_of::<ColorMatrixUniforms>() == 48);
+    assert!(size_of::<ColorMatrixUniforms>().is_multiple_of(16));
+};
+
+impl ColorMatrixUniforms {
+    /// Packs a row-major 3×3 RGB matrix `[r_r, r_g, r_b, g_r, g_g, g_b, b_r, b_g, b_b]` into
+    /// 16-byte aligned uniform rows. Falls back to the exact identity matrix if any element is
+    /// non-finite (`NaN` or `±Inf`).
+    #[must_use]
+    pub fn from_row_major(matrix: [f32; 9]) -> Self {
+        let m = if matrix.iter().all(|v| v.is_finite()) {
+            matrix
+        } else {
+            IDENTITY_COLOR_MATRIX
+        };
+        Self {
+            row0: [m[0], m[1], m[2], 0.0],
+            row1: [m[3], m[4], m[5], 0.0],
+            row2: [m[6], m[7], m[8], 0.0],
+        }
+    }
+}
+
+/// Precomputed logical-to-physical NDC projection basis for [`SceneCompositor`].
+///
+/// Maps any output-local logical coordinate `(lx, ly)` into physical `wgpu` NDC via two fused
+/// multiply-adds: `ndc = ndc_origin + lx * ndc_x_axis + ly * ndc_y_axis`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputNdcBasis {
+    /// NDC delta per +1 logical X unit.
+    pub ndc_x_axis: [f32; 2],
+    /// NDC delta per +1 logical Y unit.
+    pub ndc_y_axis: [f32; 2],
+    /// Physical NDC coordinate corresponding to logical origin `(0, 0)`.
+    pub ndc_origin: [f32; 2],
+    /// Sanitized logical output dimensions `[width, height]` used to construct this basis.
+    pub effective_logical_size: [f32; 2],
+    /// Sanitized fractional output scale factor clamped to `[0.5, 4.0]` (or `1.0` when the
+    /// supplied scale is non-finite or non-positive).
+    pub effective_output_scale: f32,
+}
+
+impl OutputNdcBasis {
+    /// Evaluates the physical `wgpu` NDC coordinate `[ndc_x, ndc_y]` for output-local logical
+    /// point `(lx, ly)`.
+    #[must_use]
+    pub fn project_logical_point(&self, lx: f32, ly: f32) -> [f32; 2] {
+        [
+            self.ndc_origin[0] + lx * self.ndc_x_axis[0] + ly * self.ndc_y_axis[0],
+            self.ndc_origin[1] + lx * self.ndc_x_axis[1] + ly * self.ndc_y_axis[1],
+        ]
+    }
+}
+
+/// Computes the [`OutputNdcBasis`] mapping output-local logical coordinates (`0..logical_size`)
+/// onto the physical `(output_width, output_height)` framebuffer under `output_scale` and all 8
+/// Wayland `wl_output::Transform` (counter-clockwise) [`OutputTransform`] orientations.
+///
+/// When either component of `logical_size` is non-positive or non-finite, derives logical
+/// dimensions from `(output_width, output_height)` divided by `output_scale` (swapping axes for
+/// `90°`/`270°` transforms).
+#[must_use]
+pub fn compute_output_ndc_basis(
+    output_width: u32,
+    output_height: u32,
+    logical_size: [f32; 2],
+    output_scale: f32,
+    transform: OutputTransform,
+) -> OutputNdcBasis {
+    let effective_output_scale = if output_scale.is_finite() && output_scale > 0.0 {
+        output_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+
+    let (lw, lh) = if logical_size[0].is_finite()
+        && logical_size[0] > 0.0
+        && logical_size[1].is_finite()
+        && logical_size[1] > 0.0
+    {
+        (logical_size[0], logical_size[1])
+    } else {
+        let pw = (output_width.max(1) as f32) / effective_output_scale;
+        let ph = (output_height.max(1) as f32) / effective_output_scale;
+        if transform.swaps_axes() {
+            (ph.max(1.0), pw.max(1.0))
+        } else {
+            (pw.max(1.0), ph.max(1.0))
+        }
+    };
+
+    let dx = 2.0 / lw.max(1.0);
+    let dy = 2.0 / lh.max(1.0);
+
+    let (ndc_origin, ndc_x_axis, ndc_y_axis) = match transform {
+        OutputTransform::Normal => ([-1.0, 1.0], [dx, 0.0], [0.0, -dy]),
+        OutputTransform::Rotate90 => ([-1.0, -1.0], [0.0, dx], [dy, 0.0]),
+        OutputTransform::Rotate180 => ([1.0, -1.0], [-dx, 0.0], [0.0, dy]),
+        OutputTransform::Rotate270 => ([1.0, 1.0], [0.0, -dx], [-dy, 0.0]),
+        OutputTransform::Flipped => ([1.0, 1.0], [-dx, 0.0], [0.0, -dy]),
+        OutputTransform::Flipped90 => ([-1.0, 1.0], [0.0, -dx], [dy, 0.0]),
+        OutputTransform::Flipped180 => ([-1.0, -1.0], [dx, 0.0], [0.0, dy]),
+        OutputTransform::Flipped270 => ([1.0, -1.0], [0.0, dx], [-dy, 0.0]),
+    };
+
+    OutputNdcBasis {
+        ndc_x_axis,
+        ndc_y_axis,
+        ndc_origin,
+        effective_logical_size: [lw, lh],
+        effective_output_scale,
+    }
+}
+
+/// Computes the HiDPI physical pixel dimensions `ceil(logical_dim * output_scale)` for an
+/// offscreen SSD or decoration texture, clamped cleanly to `1..=max_texture_dim`.
+#[must_use]
+pub fn hidpi_ssd_surface_size(
+    logical_width: f32,
+    logical_height: f32,
+    output_scale: f32,
+    max_texture_dim: u32,
+) -> (u32, u32) {
+    let scale = if output_scale.is_finite() && output_scale > 0.0 {
+        output_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let cap = max_texture_dim.max(1);
+    let clamp_dim = |logical: f32| -> u32 {
+        let scaled = logical * scale;
+        if !scaled.is_finite() || scaled <= 1.0 {
+            return 1;
+        }
+        let rounded = scaled.ceil();
+        if rounded >= cap as f32 {
+            cap
+        } else {
+            (rounded as u32).max(1)
+        }
+    };
+    (clamp_dim(logical_width), clamp_dim(logical_height))
+}
 
 /// Shader flag: draw `solid_color` (straight RGBA premultiplied in fragment shader) instead of
 /// sampling the bound texture.
@@ -56,7 +282,9 @@ const INITIAL_UNIFORM_SLAB_CAPACITY: usize = 64;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct QuadUniforms {
-    output_size: [f32; 2],
+    ndc_x_axis: [f32; 2],
+    ndc_y_axis: [f32; 2],
+    ndc_origin: [f32; 2],
     rect_origin: [f32; 2],
     rect_size: [f32; 2],
     anchor_px: [f32; 2],
@@ -67,14 +295,14 @@ struct QuadUniforms {
     uv_origin: [f32; 2],
     uv_size: [f32; 2],
     solid_color: [f32; 4],
+    output_scale: f32,
     flags: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 }
 
 const _: () = {
-    assert!(size_of::<QuadUniforms>() == 96);
+    assert!(size_of::<QuadUniforms>() == 112);
     assert!(size_of::<QuadUniforms>().is_multiple_of(16));
 };
 
@@ -240,15 +468,68 @@ pub enum SceneItem<'a> {
 /// Complete back-to-front scene description for one compositor render pass.
 #[derive(Debug, Clone, Copy)]
 pub struct SceneFrame<'a> {
-    /// Output render target width in pixels.
+    /// Physical output render target width in pixels.
     pub output_width: u32,
-    /// Output render target height in pixels.
+    /// Physical output render target height in pixels.
     pub output_height: u32,
+    /// Output logical dimensions `[width, height]` after output transform (e.g. `[1280.0, 720.0]`
+    /// for a `1920×1080` target at `1.5×` scale). When either component is `<= 0.0` or non-finite,
+    /// derived automatically from `(output_width, output_height)`, `output_scale`, and
+    /// `output_transform`.
+    pub logical_size: [f32; 2],
+    /// Fractional or integer output scale factor (`scale_120 / 120.0`, e.g. `1.0`, `1.25`, `1.5`,
+    /// `2.0`). Clamped to `0.5..=4.0` (defaults to `1.0` when non-positive or non-finite).
+    pub output_scale: f32,
+    /// Active physical output orientation transform covering all 8 `wl_output::Transform` variants.
+    pub output_transform: OutputTransform,
+    /// Optional 3×3 row-major RGB color transformation matrix applied as a post-composite
+    /// [`ColorMatrixPass`] when hardware CRTC `CTM` is unavailable. `None` or an identity matrix
+    /// executes `0` extra passes and `0` extra shader work.
+    pub color_matrix: Option<[f32; 9]>,
     /// Output clear color in straight RGBA `[r, g, b, a]` (used when opening the render pass with
     /// [`SceneLoadOp::Clear`]).
     pub clear_color: [f32; 4],
     /// Back-to-front ordered scene items to composite.
     pub items: &'a [SceneItem<'a>],
+}
+
+impl Default for SceneFrame<'_> {
+    fn default() -> Self {
+        Self {
+            output_width: 0,
+            output_height: 0,
+            logical_size: [0.0, 0.0],
+            output_scale: 1.0,
+            output_transform: OutputTransform::Normal,
+            color_matrix: None,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &[],
+        }
+    }
+}
+
+impl<'a> SceneFrame<'a> {
+    /// Creates an unscaled, unrotated [`SceneFrame`] with `logical_size = [output_width,
+    /// output_height]`, `output_scale = 1.0`, `output_transform = OutputTransform::Normal`, and
+    /// `color_matrix = None`.
+    #[must_use]
+    pub const fn new(
+        output_width: u32,
+        output_height: u32,
+        clear_color: [f32; 4],
+        items: &'a [SceneItem<'a>],
+    ) -> Self {
+        Self {
+            output_width,
+            output_height,
+            logical_size: [output_width as f32, output_height as f32],
+            output_scale: 1.0,
+            output_transform: OutputTransform::Normal,
+            color_matrix: None,
+            clear_color,
+            items,
+        }
+    }
 }
 
 /// Load operation for a [`SceneCompositor::encode_pass`] render pass.
@@ -323,6 +604,9 @@ pub struct SceneCompositorStats {
     /// Number of Rune SSD offscreen passes rasterized in the current/last frame (`0` when SSD
     /// instances and sizes are unchanged).
     pub ssd_renders_last_frame: usize,
+    /// Number of post-composite [`ColorMatrixPass`] passes executed in the current/last frame
+    /// (`0` whenever `color_matrix` is `None` or identity).
+    pub color_matrix_passes_last_frame: usize,
     /// Total number of cached texture bind groups currently resident.
     pub cached_bind_groups: usize,
     /// Current dynamic uniform slab capacity in draw slots.
@@ -597,6 +881,7 @@ impl SsdGpuHost {
         ctx: &VulkanHostContext,
         encoder: &mut wgpu::CommandEncoder,
         item: &SsdDrawItem<'_>,
+        output_scale: f32,
         atlas: &mut Atlas,
     ) -> Result<(u64, bool), GpuError> {
         // Guard against duplicate `WindowId` entries in the same `CommandEncoder`: calling
@@ -607,8 +892,13 @@ impl SsdGpuHost {
             return Ok((slot.generation, false));
         }
 
-        let width = sanitize_surface_dim(item.pose.rect.width, ctx.device());
-        let height = sanitize_surface_dim(item.pose.rect.height, ctx.device());
+        let max_dim = ctx.device().limits().max_texture_dimension_2d.max(1);
+        let (width, height) = hidpi_ssd_surface_size(
+            item.pose.rect.width,
+            item.pose.rect.height,
+            output_scale,
+            max_dim,
+        );
 
         let slot = match self.surfaces.entry(item.window_id) {
             Entry::Occupied(mut occupied) => {
@@ -972,11 +1262,342 @@ impl GpuState {
     }
 }
 
+/// Initial number of dynamic uniform slots pre-allocated by [`ColorMatrixPass`].
+const INITIAL_COLOR_MATRIX_SLOTS: usize = 16;
+
+/// Lightweight fullscreen post-composite 3×3 RGB color transformation pass used when hardware DRM
+/// CRTC `CTM` is unavailable (Night Light / color-temperature shader fallback).
+///
+/// Applying the 3×3 matrix as a final post-composite pass guarantees that windows, decorations,
+/// shell panels, and frosted-glass blurred backdrops are color-corrected identically to hardware
+/// CRTC `CTM`. When `matrix` is identity (checked via [`is_identity_color_matrix`]), [`Self::encode`]
+/// executes **zero** render passes.
+pub struct ColorMatrixPass {
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pipeline_layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    uniform_bgl: wgpu::BindGroupLayout,
+    texture_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    uniform_stride: u64,
+    uniform_capacity: usize,
+    slot_cursor: usize,
+}
+
+impl fmt::Debug for ColorMatrixPass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColorMatrixPass")
+            .field("pipelines", &self.pipelines.len())
+            .field("uniform_capacity", &self.uniform_capacity)
+            .field("slot_cursor", &self.slot_cursor)
+            .finish()
+    }
+}
+
+impl ColorMatrixPass {
+    /// Creates a new [`ColorMatrixPass`] on `ctx`'s shared Vulkan/`wgpu` device.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
+    pub fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let device = ctx.device();
+        let min_align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(1));
+        let uniform_stride = align_up(size_of::<ColorMatrixUniforms>() as u64, min_align);
+        let uniform_capacity = INITIAL_COLOR_MATRIX_SLOTS;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kylver-color-matrix-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(COLOR_MATRIX_WGSL.into()),
+        });
+
+        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kylver-color-matrix-uniform-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(size_of::<ColorMatrixUniforms>() as u64),
+                },
+                count: None,
+            }],
+        });
+
+        let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kylver-color-matrix-texture-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kylver-color-matrix-pipeline-layout"),
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl)],
+            immediate_size: 0,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kylver-color-matrix-nearest-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let (uniform_buffer, uniform_bind_group) =
+            Self::create_uniform_slab(device, &uniform_bgl, uniform_stride, uniform_capacity);
+
+        Ok(Self {
+            pipelines: HashMap::new(),
+            pipeline_layout,
+            shader,
+            uniform_bgl,
+            texture_bgl,
+            sampler,
+            uniform_buffer,
+            uniform_bind_group,
+            uniform_stride,
+            uniform_capacity,
+            slot_cursor: 0,
+        })
+    }
+
+    fn create_uniform_slab(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        stride: u64,
+        capacity: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let total_bytes = stride.saturating_mul((capacity as u64).max(1));
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kylver-color-matrix-uniform-slab"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kylver-color-matrix-uniform-bg"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<ColorMatrixUniforms>() as u64),
+                }),
+            }],
+        });
+        (buffer, bind_group)
+    }
+
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.pipelines.contains_key(&format) {
+            return;
+        }
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kylver-color-matrix-pipeline"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs_color_matrix"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some("fs_color_matrix"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.insert(format, pipeline);
+    }
+
+    /// Resets the dynamic uniform slot cursor at the start of a new frame.
+    pub fn begin_frame(&mut self) {
+        self.slot_cursor = 0;
+    }
+
+    /// Encodes a fullscreen post-composite 3×3 RGB color-matrix pass from `source_view` into
+    /// `target_view`.
+    ///
+    /// Returns `Ok(false)` and records **zero** GPU passes when `is_identity_color_matrix(matrix)`
+    /// is `true`; otherwise records one fullscreen render pass and returns `Ok(true)`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`, or
+    /// [`GpuError::ShaderCompile`] if dynamic uniform offsets overflow `u32`.
+    pub fn encode(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        source_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        matrix: [f32; 9],
+    ) -> Result<bool, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        if is_identity_color_matrix(matrix) {
+            return Ok(false);
+        }
+
+        let device = ctx.device();
+        let queue = ctx.queue();
+        self.ensure_pipeline(device, target_format);
+
+        if self.slot_cursor >= self.uniform_capacity {
+            let next_cap = self
+                .uniform_capacity
+                .saturating_mul(2)
+                .max(INITIAL_COLOR_MATRIX_SLOTS);
+            let (buf, bg) =
+                Self::create_uniform_slab(device, &self.uniform_bgl, self.uniform_stride, next_cap);
+            self.uniform_buffer = buf;
+            self.uniform_bind_group = bg;
+            self.uniform_capacity = next_cap;
+            self.slot_cursor = 0;
+        }
+
+        let slot = self.slot_cursor;
+        self.slot_cursor = self.slot_cursor.saturating_add(1);
+        let byte_offset = (slot as u64).saturating_mul(self.uniform_stride);
+        let dynamic_offset = u32::try_from(byte_offset).map_err(|_| {
+            GpuError::ShaderCompile("color matrix uniform buffer offset overflowed u32".to_owned())
+        })?;
+
+        let uniforms = ColorMatrixUniforms::from_row_major(matrix);
+        queue.write_buffer(
+            &self.uniform_buffer,
+            byte_offset,
+            bytemuck::bytes_of(&uniforms),
+        );
+
+        let tex_bg =
+            create_texture_bind_group(device, &self.texture_bgl, source_view, &self.sampler);
+        let Some(pipeline) = self.pipelines.get(&target_format) else {
+            return Err(GpuError::ShaderCompile(format!(
+                "color matrix pipeline missing for format {target_format:?}"
+            )));
+        };
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kylver-color-matrix-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.uniform_bind_group, &[dynamic_offset]);
+        pass.set_bind_group(1, &tex_bg, &[]);
+        pass.draw(0..3, 0..1);
+        Ok(true)
+    }
+
+    /// Rebuilds all GPU resources for [`ColorMatrixPass`] after `GPU_LOST`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
+    pub fn reset_for_gpu_lost(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {
+        *self = Self::new(ctx)?;
+        Ok(())
+    }
+}
+
+/// Lazily allocated offscreen render target used by [`SceneCompositor`] only when a single-pass
+/// [`SceneFrame`] requests a non-identity `color_matrix`.
+struct ColorMatrixScratch {
+    // Field order is load-bearing: `view` MUST drop before `_texture`.
+    view: wgpu::TextureView,
+    _texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+}
+
+impl ColorMatrixScratch {
+    fn new(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-scene-color-matrix-scratch"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            view,
+            _texture: texture,
+            width,
+            height,
+            format,
+        }
+    }
+
+    fn matches(&self, width: u32, height: u32, format: wgpu::TextureFormat) -> bool {
+        self.width == width && self.height == height && self.format == format
+    }
+}
+
 /// Single-pass `wgpu` scene compositor with pre-allocated dynamic uniform slab, cached texture
-/// bind groups, lazy per-format pipeline cache, and integrated Rune SSD rendering.
+/// bind groups, lazy per-format pipeline cache, integrated Rune SSD rendering, and optional
+/// post-composite [`ColorMatrixPass`].
 pub struct SceneCompositor {
     gpu: GpuState,
     ssd: SsdGpuHost,
+    color_matrix_pass: Option<ColorMatrixPass>,
+    color_matrix_scratch: Option<ColorMatrixScratch>,
     uniform_staging: Vec<u8>,
     prepared_draws: Vec<PreparedDraw>,
     slot_cursor: usize,
@@ -991,6 +1612,7 @@ impl fmt::Debug for SceneCompositor {
             .field("uniform_capacity", &self.gpu.uniform_capacity)
             .field("cached_bind_groups", &self.gpu.cached_bind_groups.len())
             .field("ssd_surfaces", &self.ssd.surfaces.len())
+            .field("has_color_matrix_pass", &self.color_matrix_pass.is_some())
             .field("frame_index", &self.frame_index)
             .field("stats", &self.stats)
             .finish()
@@ -1011,6 +1633,8 @@ impl SceneCompositor {
         Ok(Self {
             gpu,
             ssd: SsdGpuHost::new(),
+            color_matrix_pass: None,
+            color_matrix_scratch: None,
             uniform_staging: Vec::with_capacity(initial_cap * initial_stride),
             prepared_draws: Vec::with_capacity(initial_cap),
             slot_cursor: 0,
@@ -1040,6 +1664,9 @@ impl SceneCompositor {
         self.frame_index = self.frame_index.wrapping_add(1);
         self.slot_cursor = 0;
         self.ssd.begin_frame();
+        if let Some(cm) = self.color_matrix_pass.as_mut() {
+            cm.begin_frame();
+        }
         self.stats = SceneCompositorStats {
             cached_bind_groups: self.gpu.cached_bind_groups.len(),
             uniform_slab_capacity: self.gpu.uniform_capacity,
@@ -1047,8 +1674,52 @@ impl SceneCompositor {
         };
     }
 
+    /// Encodes an optional post-composite 3×3 RGB [`ColorMatrixPass`] from `source_view` onto
+    /// `target_view` inside `encoder`, lazily initializing [`ColorMatrixPass`] only when `matrix`
+    /// is non-identity.
+    ///
+    /// Returns `Ok(false)` with **zero** GPU passes and **zero** shader allocations when
+    /// `is_identity_color_matrix(matrix)` is `true`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] or [`GpuError::ShaderCompile`].
+    pub fn encode_color_matrix_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        source_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        matrix: [f32; 9],
+    ) -> Result<bool, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        if is_identity_color_matrix(matrix) {
+            return Ok(false);
+        }
+        let pass = match self.color_matrix_pass.as_mut() {
+            Some(existing) => existing,
+            None => self.color_matrix_pass.insert(ColorMatrixPass::new(ctx)?),
+        };
+        let encoded = pass.encode(
+            ctx,
+            encoder,
+            source_view,
+            target_view,
+            target_format,
+            matrix,
+        )?;
+        if encoded {
+            self.stats.color_matrix_passes_last_frame =
+                self.stats.color_matrix_passes_last_frame.saturating_add(1);
+        }
+        Ok(encoded)
+    }
+
     /// Encodes a complete single-pass scene (including any dirty [`SceneItem::SsdOverlay`] Rune
-    /// passes) into `encoder`, clearing `target_view` to `frame.clear_color`.
+    /// passes and optional post-composite [`ColorMatrixPass`] when `frame.color_matrix` is
+    /// non-identity) into `encoder`, clearing `target_view` to `frame.clear_color`.
     ///
     /// Does **not** submit `encoder` to the GPU queue so callers can combine dirty
     /// [`MemfdPanelHost`] updates, capture copies, and explicit-sync barriers into **one**
@@ -1084,6 +1755,12 @@ impl SceneCompositor {
     /// `CommandEncoder` (e.g. before and after `WP-B6` backdrop blur) never overwrite each other's
     /// uniforms.
     ///
+    /// When `load_op == SceneLoadOp::Clear` and `frame.color_matrix` is `Some(m)` with
+    /// `!is_identity_color_matrix(m)`, renders into an internal pooled scratch texture and appends
+    /// a post-composite [`ColorMatrixPass`] onto `target_view` in the same `CommandEncoder`.
+    /// Multi-pass callers (with backdrop blur between passes) should pass `color_matrix: None` to
+    /// intermediate passes and call [`Self::encode_color_matrix_pass`] once at the end of the frame.
+    ///
     /// # Errors
     /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()`, [`GpuError::InvalidDimensions`] if
     /// `frame.output_width == 0 || frame.output_height == 0`, or [`GpuError::RendererInit`] if
@@ -1112,9 +1789,93 @@ impl SceneCompositor {
             });
         }
 
+        let active_ctm = match (load_op, frame.color_matrix) {
+            (SceneLoadOp::Clear, Some(matrix)) if !is_identity_color_matrix(matrix) => Some(matrix),
+            _ => None,
+        };
+
+        if let Some(matrix) = active_ctm {
+            let scratch = self.take_or_create_color_scratch(
+                ctx.device(),
+                frame.output_width,
+                frame.output_height,
+                target_format,
+            );
+            let scene_res = self.encode_pass_direct(
+                ctx,
+                encoder,
+                &scratch.view,
+                target_format,
+                frame,
+                resources,
+                SceneLoadOp::Clear,
+            );
+            let ctm_res = match scene_res {
+                Ok(()) => self.encode_color_matrix_pass(
+                    ctx,
+                    encoder,
+                    &scratch.view,
+                    target_view,
+                    target_format,
+                    matrix,
+                ),
+                Err(err) => Err(err),
+            };
+            // Always restore the pooled scratch texture before propagating errors.
+            self.color_matrix_scratch = Some(scratch);
+            let _ = ctm_res?;
+            return Ok(());
+        }
+
+        self.encode_pass_direct(
+            ctx,
+            encoder,
+            target_view,
+            target_format,
+            frame,
+            resources,
+            load_op,
+        )
+    }
+
+    fn take_or_create_color_scratch(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> ColorMatrixScratch {
+        if let Some(existing) = self.color_matrix_scratch.take()
+            && existing.matches(width, height, format)
+        {
+            return existing;
+        }
+        ColorMatrixScratch::new(device, width, height, format)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal direct render-pass encoder mirroring encode_pass parameters"
+    )]
+    fn encode_pass_direct(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        frame: &SceneFrame<'_>,
+        resources: &mut SceneResources<'_>,
+        load_op: SceneLoadOp,
+    ) -> Result<(), GpuError> {
         let device = ctx.device();
         let queue = ctx.queue();
-        let output_size = [frame.output_width as f32, frame.output_height as f32];
+        let basis = compute_output_ndc_basis(
+            frame.output_width,
+            frame.output_height,
+            frame.logical_size,
+            frame.output_scale,
+            frame.output_transform,
+        );
 
         self.gpu.ensure_pipeline(device, target_format);
 
@@ -1132,8 +1893,13 @@ impl SceneCompositor {
                 continue;
             }
             if let Some(atlas) = resources.ssd_atlas.as_deref_mut() {
-                let (_gen, rendered) =
-                    self.ssd.prepare_and_encode(ctx, encoder, ssd_item, atlas)?;
+                let (_gen, rendered) = self.ssd.prepare_and_encode(
+                    ctx,
+                    encoder,
+                    ssd_item,
+                    basis.effective_output_scale,
+                    atlas,
+                )?;
                 if rendered {
                     self.stats.ssd_renders_last_frame += 1;
                 }
@@ -1162,7 +1928,9 @@ impl SceneCompositor {
                         continue;
                     }
                     let uniforms = QuadUniforms {
-                        output_size,
+                        ndc_x_axis: basis.ndc_x_axis,
+                        ndc_y_axis: basis.ndc_y_axis,
+                        ndc_origin: basis.ndc_origin,
                         rect_origin: [pose.rect.x, pose.rect.y],
                         rect_size: [pose.rect.width, pose.rect.height],
                         anchor_px: [
@@ -1176,10 +1944,10 @@ impl SceneCompositor {
                         uv_origin: [0.0, 0.0],
                         uv_size: [1.0, 1.0],
                         solid_color: *color,
+                        output_scale: basis.effective_output_scale,
                         flags: FLAG_SOLID_COLOR,
                         _pad0: 0,
                         _pad1: 0,
-                        _pad2: 0,
                     };
                     let slot_index = self.prepared_draws.len();
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
@@ -1216,7 +1984,9 @@ impl SceneCompositor {
 
                     let combined_flags = quad.flags.to_bitmask() | fmt_flags.to_bitmask();
                     let uniforms = QuadUniforms {
-                        output_size,
+                        ndc_x_axis: basis.ndc_x_axis,
+                        ndc_y_axis: basis.ndc_y_axis,
+                        ndc_origin: basis.ndc_origin,
                         rect_origin: [quad.pose.rect.x, quad.pose.rect.y],
                         rect_size: [quad.pose.rect.width, quad.pose.rect.height],
                         anchor_px: [
@@ -1230,10 +2000,10 @@ impl SceneCompositor {
                         uv_origin: [quad.uv_rect.x, quad.uv_rect.y],
                         uv_size: [quad.uv_rect.width, quad.uv_rect.height],
                         solid_color: [0.0; 4],
+                        output_scale: basis.effective_output_scale,
                         flags: combined_flags,
                         _pad0: 0,
                         _pad1: 0,
-                        _pad2: 0,
                     };
                     let slot_index = self.prepared_draws.len();
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
@@ -1261,7 +2031,9 @@ impl SceneCompositor {
                         self.stats.bind_groups_created_last_frame += 1;
                     }
                     let uniforms = QuadUniforms {
-                        output_size,
+                        ndc_x_axis: basis.ndc_x_axis,
+                        ndc_y_axis: basis.ndc_y_axis,
+                        ndc_origin: basis.ndc_origin,
                         rect_origin: [ssd_item.pose.rect.x, ssd_item.pose.rect.y],
                         rect_size: [ssd_item.pose.rect.width, ssd_item.pose.rect.height],
                         anchor_px: [
@@ -1275,10 +2047,10 @@ impl SceneCompositor {
                         uv_origin: [0.0, 0.0],
                         uv_size: [1.0, 1.0],
                         solid_color: [0.0; 4],
+                        output_scale: basis.effective_output_scale,
                         flags: 0,
                         _pad0: 0,
                         _pad1: 0,
-                        _pad2: 0,
                     };
                     let slot_index = self.prepared_draws.len();
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
@@ -1428,8 +2200,8 @@ impl SceneCompositor {
     }
 
     /// Rebuilds all GPU resources (pipelines, shader module, uniform slab, sampler, dummy texture,
-    /// cached bind groups, and SSD surfaces) against a freshly recreated [`VulkanHostContext`]
-    /// after `GPU_LOST`.
+    /// cached bind groups, SSD surfaces, and optional [`ColorMatrixPass`]) against a freshly
+    /// recreated [`VulkanHostContext`] after `GPU_LOST`.
     ///
     /// # Errors
     /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
@@ -1437,6 +2209,10 @@ impl SceneCompositor {
         let next_gpu = GpuState::new(ctx)?;
         self.gpu = next_gpu;
         self.ssd.reset();
+        self.color_matrix_scratch = None;
+        if let Some(cm) = self.color_matrix_pass.as_mut() {
+            cm.reset_for_gpu_lost(ctx)?;
+        }
         self.slot_cursor = 0;
         self.stats = SceneCompositorStats {
             uniform_slab_capacity: self.gpu.uniform_capacity,
@@ -1773,19 +2549,6 @@ fn pose_is_drawable(pose: &WindowPose, opacity_override: Option<f32>) -> bool {
         && opacity > 0.0
 }
 
-fn sanitize_surface_dim(dim: f32, device: &wgpu::Device) -> u32 {
-    let max_dim = device.limits().max_texture_dimension_2d.max(1);
-    if !dim.is_finite() || dim <= 1.0 {
-        return 1;
-    }
-    let rounded = dim.ceil();
-    if rounded >= max_dim as f32 {
-        max_dim
-    } else {
-        (rounded as u32).max(1)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::f32::consts::FRAC_PI_2;
@@ -1900,6 +2663,7 @@ mod tests {
             output_height: 200,
             clear_color: [0.0, 0.0, 0.0, 0.0],
             items: &items,
+            ..SceneFrame::default()
         };
         let ext = [(
             1_u64,
@@ -1966,6 +2730,7 @@ mod tests {
             output_height: 120,
             clear_color: [0.0, 0.0, 0.0, 0.0],
             items: &sharp_items,
+            ..SceneFrame::default()
         };
         let sharp_rgba = compositor
             .render_offscreen_rgba(&ctx, &sharp_frame, &mut resources)
@@ -1988,6 +2753,7 @@ mod tests {
             output_height: 120,
             clear_color: [0.0, 0.0, 0.0, 0.0],
             items: &rounded_items,
+            ..SceneFrame::default()
         };
         let rounded_rgba = compositor
             .render_offscreen_rgba(&ctx, &rounded_frame, &mut resources)
@@ -2055,6 +2821,7 @@ mod tests {
             output_height: 120,
             clear_color: [0.0, 0.0, 0.0, 0.0],
             items: &pill_items,
+            ..SceneFrame::default()
         };
         let pill_rgba = compositor
             .render_offscreen_rgba(&ctx, &pill_frame, &mut resources)
@@ -2153,6 +2920,7 @@ mod tests {
             output_height: 20,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items,
+            ..SceneFrame::default()
         };
         let ext = [
             (
@@ -2236,6 +3004,7 @@ mod tests {
             output_height: 40,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items,
+            ..SceneFrame::default()
         };
         let ext = [
             (
@@ -2446,6 +3215,7 @@ mod tests {
             output_height: out_h,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items,
+            ..SceneFrame::default()
         };
         let mut resources = SceneResources {
             panels: Some(&panel_host),
@@ -2664,6 +3434,7 @@ mod tests {
             output_height: 80,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items,
+            ..SceneFrame::default()
         };
 
         // Frame 1: both distinct SSD overlays rasterize in ONE CommandEncoder with zero
@@ -2924,12 +3695,14 @@ mod tests {
             output_height: 32,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &base_items,
+            ..SceneFrame::default()
         };
         let overlay_frame = SceneFrame {
             output_width: 64,
             output_height: 32,
             clear_color: [0.0, 0.0, 0.0, 0.0],
             items: &overlay_items,
+            ..SceneFrame::default()
         };
 
         let mut encoder = ctx
@@ -3001,6 +3774,7 @@ mod tests {
             output_height: 32,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items,
+            ..SceneFrame::default()
         };
         let mut resources = SceneResources::default();
         let _ = compositor
@@ -3048,6 +3822,7 @@ mod tests {
                 output_height: 16,
                 clear_color: [0.0, 0.0, 0.0, 1.0],
                 items: &single_item,
+                ..SceneFrame::default()
             };
             compositor
                 .encode_scene_pass(
@@ -3231,6 +4006,7 @@ mod tests {
             output_height: panel_h,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items,
+            ..SceneFrame::default()
         };
         let mut resources = SceneResources {
             panels: Some(&panel_host),
@@ -3268,6 +4044,7 @@ mod tests {
             output_height: 16,
             clear_color: [1.0, 0.5, 0.0, 0.5],
             items: &[],
+            ..SceneFrame::default()
         };
         let mut empty_res = SceneResources::default();
         let cleared = compositor
@@ -3334,12 +4111,14 @@ mod tests {
             output_height: 32,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &pass1_items,
+            ..SceneFrame::default()
         };
         let pass2_frame = SceneFrame {
             output_width: 40,
             output_height: 32,
             clear_color: [0.0, 0.0, 0.0, 0.0],
             items: &pass2_items,
+            ..SceneFrame::default()
         };
 
         let mut encoder = ctx
@@ -3454,6 +4233,7 @@ mod tests {
             output_height: 64,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items_1,
+            ..SceneFrame::default()
         };
         let mut res = SceneResources {
             ssd_atlas: Some(&mut rt.text.atlas),
@@ -3558,6 +4338,7 @@ mod tests {
             output_height: 16,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             items: &items_all,
+            ..SceneFrame::default()
         };
         let mut res = SceneResources {
             single_pixel: Some(&single_pixel),
@@ -3607,5 +4388,424 @@ mod tests {
             .expect("render c3 after prune");
         assert_eq!(compositor.stats().bind_groups_created_last_frame, 0);
         assert_eq!(pixel_at(&rgba_3, 64, 36, 8), c3);
+    }
+
+    #[test]
+    fn output_ndc_basis_maps_all_eight_orientations_and_fractional_scales() {
+        use super::compute_output_ndc_basis;
+        use crate::direct_scanout::OutputTransform;
+
+        // Converts wgpu NDC `[nx, ny]` back to normalized physical `[px/pw, py/ph]` in `[0, 1]`.
+        let ndc_to_phys_norm =
+            |ndc: [f32; 2]| -> (f32, f32) { ((ndc[0] + 1.0) * 0.5, (1.0 - ndc[1]) * 0.5) };
+        let assert_close = |actual: (f32, f32), expected: (f32, f32), label: &str| {
+            assert!(
+                (actual.0 - expected.0).abs() < 1e-5 && (actual.1 - expected.1).abs() < 1e-5,
+                "{label}: expected {expected:?}, got {actual:?}"
+            );
+        };
+
+        // Check corner mapping of logical top-left (0, 0), top-right (lw, 0), bottom-left (0, lh)
+        // for all 8 Wayland CCW wl_output::Transform orientations at fractional scale 1.5 on a
+        // 1920x1080 physical target.
+        let cases = &[
+            (
+                OutputTransform::Normal,
+                [1280.0, 720.0],
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (0.0, 1.0),
+            ),
+            (
+                OutputTransform::Rotate90,
+                [720.0, 1280.0],
+                (0.0, 1.0),
+                (0.0, 0.0),
+                (1.0, 1.0),
+            ),
+            (
+                OutputTransform::Rotate180,
+                [1280.0, 720.0],
+                (1.0, 1.0),
+                (0.0, 1.0),
+                (1.0, 0.0),
+            ),
+            (
+                OutputTransform::Rotate270,
+                [720.0, 1280.0],
+                (1.0, 0.0),
+                (1.0, 1.0),
+                (0.0, 0.0),
+            ),
+            (
+                OutputTransform::Flipped,
+                [1280.0, 720.0],
+                (1.0, 0.0),
+                (0.0, 0.0),
+                (1.0, 1.0),
+            ),
+            (
+                OutputTransform::Flipped90,
+                [720.0, 1280.0],
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (1.0, 0.0),
+            ),
+            (
+                OutputTransform::Flipped180,
+                [1280.0, 720.0],
+                (0.0, 1.0),
+                (1.0, 1.0),
+                (0.0, 0.0),
+            ),
+            (
+                OutputTransform::Flipped270,
+                [720.0, 1280.0],
+                (1.0, 1.0),
+                (1.0, 0.0),
+                (0.0, 1.0),
+            ),
+        ];
+
+        for &(transform, logical, exp_tl, exp_tr, exp_bl) in cases {
+            let basis = compute_output_ndc_basis(1920, 1080, logical, 1.5, transform);
+            assert!((basis.effective_output_scale - 1.5).abs() < 1e-6);
+            assert_close(
+                ndc_to_phys_norm(basis.project_logical_point(0.0, 0.0)),
+                exp_tl,
+                &format!("{transform:?} TL"),
+            );
+            assert_close(
+                ndc_to_phys_norm(basis.project_logical_point(logical[0], 0.0)),
+                exp_tr,
+                &format!("{transform:?} TR"),
+            );
+            assert_close(
+                ndc_to_phys_norm(basis.project_logical_point(0.0, logical[1])),
+                exp_bl,
+                &format!("{transform:?} BL"),
+            );
+
+            // Derived logical_size when [0.0, 0.0] matches explicit logical dimensions.
+            let derived = compute_output_ndc_basis(1920, 1080, [0.0, 0.0], 1.5, transform);
+            assert_close(
+                (
+                    derived.effective_logical_size[0],
+                    derived.effective_logical_size[1],
+                ),
+                (logical[0], logical[1]),
+                &format!("{transform:?} derived logical size"),
+            );
+        }
+
+        // Clamping of fractional scales into 0.5..=4.0 and invalid scale fallback to 1.0.
+        assert!(
+            (compute_output_ndc_basis(1920, 1080, [0.0, 0.0], 0.25, OutputTransform::Normal)
+                .effective_output_scale
+                - 0.5)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (compute_output_ndc_basis(1920, 1080, [0.0, 0.0], 8.0, OutputTransform::Normal)
+                .effective_output_scale
+                - 4.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (compute_output_ndc_basis(1920, 1080, [0.0, 0.0], f32::NAN, OutputTransform::Normal)
+                .effective_output_scale
+                - 1.0)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn color_matrix_uniforms_packing_identity_and_hidpi_ssd_surface_size() {
+        use std::mem::size_of;
+
+        use super::{
+            ColorMatrixUniforms, IDENTITY_COLOR_MATRIX, hidpi_ssd_surface_size,
+            is_identity_color_matrix,
+        };
+
+        assert_eq!(size_of::<ColorMatrixUniforms>(), 48);
+        assert!(is_identity_color_matrix(IDENTITY_COLOR_MATRIX));
+        assert!(!is_identity_color_matrix([
+            1.0, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.62,
+        ]));
+        assert!(!is_identity_color_matrix([
+            f32::NAN,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ]));
+
+        let packed =
+            ColorMatrixUniforms::from_row_major([1.0, 0.1, 0.2, 0.3, 0.8, 0.4, 0.5, 0.6, 0.7]);
+        assert_eq!(packed.row0, [1.0, 0.1, 0.2, 0.0]);
+        assert_eq!(packed.row1, [0.3, 0.8, 0.4, 0.0]);
+        assert_eq!(packed.row2, [0.5, 0.6, 0.7, 0.0]);
+
+        // Non-finite input sanitizes cleanly to exact identity rows.
+        let sanitized = ColorMatrixUniforms::from_row_major([
+            1.0,
+            0.0,
+            f32::INFINITY,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ]);
+        assert_eq!(sanitized.row0, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(sanitized.row1, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(sanitized.row2, [0.0, 0.0, 1.0, 0.0]);
+
+        // HiDPI SSD surface sizing rounds up via ceil(logical_dim * scale).
+        assert_eq!(hidpi_ssd_surface_size(100.0, 35.0, 1.5, 8192), (150, 53));
+        assert_eq!(hidpi_ssd_surface_size(101.0, 33.0, 1.25, 8192), (127, 42));
+        assert_eq!(
+            hidpi_ssd_surface_size(5000.0, 100.0, 2.0, 4096),
+            (4096, 200)
+        );
+        assert_eq!(hidpi_ssd_surface_size(0.0, -5.0, 2.0, 4096), (1, 1));
+    }
+
+    #[test]
+    fn fractional_scale_1_5x_composites_quads_and_crisp_sdf_corners_at_exact_physical_coords() {
+        use crate::direct_scanout::OutputTransform;
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        // 1920x1080 physical target at 1.5x fractional scale -> 1280x720 logical space.
+        let phys_w = 1920_u32;
+        let phys_h = 1080_u32;
+        let logical_size = [1280.0_f32, 720.0_f32];
+        let scale = 1.5_f32;
+
+        // Logical quad at (100, 80, 200, 120) with 20px logical corner radius (= 30px physical):
+        // Physical bounds: x in [150, 450), y in [120, 300).
+        let items = [SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(100.0, 80.0, 200.0, 120.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 20.0,
+            color: [0.0, 1.0, 0.0, 1.0],
+        }];
+        let frame = SceneFrame {
+            output_width: phys_w,
+            output_height: phys_h,
+            logical_size,
+            output_scale: scale,
+            output_transform: OutputTransform::Normal,
+            color_matrix: None,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &items,
+        };
+        let mut res = SceneResources::default();
+        let rgba = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut res)
+            .expect("render 1920x1080 @ 1.5x");
+
+        assert_eq!(compositor.stats().color_matrix_passes_last_frame, 0);
+
+        // Center of physical rect (300, 210) must be solid green.
+        assert_eq!(pixel_at(&rgba, phys_w, 300, 210), [0, 255, 0, 255]);
+        // Just inside left/top straight edges away from corner arc: (152, 210), (300, 122).
+        assert_eq!(pixel_at(&rgba, phys_w, 152, 210), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&rgba, phys_w, 300, 122), [0, 255, 0, 255]);
+        // Just outside left/right/top/bottom edges: (148, 210), (452, 210), (300, 118), (300, 302).
+        assert_eq!(pixel_at(&rgba, phys_w, 148, 210), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&rgba, phys_w, 452, 210), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&rgba, phys_w, 300, 118), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&rgba, phys_w, 300, 302), [0, 0, 0, 255]);
+
+        // Rounded corner check: top-left bounding corner (151, 121) is outside the 30px physical
+        // corner radius arc (distance from arc center (180, 150) is ~41px > 30px) -> black!
+        assert_eq!(pixel_at(&rgba, phys_w, 151, 121), [0, 0, 0, 255]);
+        // Arc interior (165, 135): distance from (180, 150) is ~21.2px < 30px -> solid green!
+        assert_eq!(pixel_at(&rgba, phys_w, 165, 135), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn output_transforms_rotate_90_180_270_and_flipped_map_top_left_quadrant_to_expected_corners() {
+        use crate::direct_scanout::OutputTransform;
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        // 96 x 64 physical framebuffer at 1.0x scale.
+        // Draw a bright red marker in the top-left logical quadrant `[0..24, 0..16]`.
+        let phys_w = 96_u32;
+        let phys_h = 64_u32;
+        let items = [SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(0.0, 0.0, 24.0, 16.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+        }];
+
+        // Expected physical sample inside the red 24x16 marker (chosen near the long 24px edge so
+        // axis-swapped vs unswapped orientations at the same corner are uniquely distinguished)
+        // and an opposite corner sample (black) for all 8 Wayland CCW OutputTransform orientations.
+        let cases = &[
+            // Normal: px in [0, 24], py in [0, 16]
+            (OutputTransform::Normal, [96.0, 64.0], (20, 8), (8, 20)),
+            // Rotate90 (CCW): px in [0, 16], py in [40, 64]
+            (OutputTransform::Rotate90, [64.0, 96.0], (8, 44), (20, 56)),
+            // Rotate180: px in [72, 96], py in [48, 64]
+            (OutputTransform::Rotate180, [96.0, 64.0], (76, 56), (88, 44)),
+            // Rotate270 (CCW): px in [80, 96], py in [0, 24]
+            (OutputTransform::Rotate270, [64.0, 96.0], (88, 20), (76, 8)),
+            // Flipped: px in [72, 96], py in [0, 16]
+            (OutputTransform::Flipped, [96.0, 64.0], (76, 8), (88, 20)),
+            // Flipped90 (CCW): px in [0, 16], py in [0, 24]
+            (OutputTransform::Flipped90, [64.0, 96.0], (8, 20), (20, 8)),
+            // Flipped180: px in [0, 24], py in [48, 64]
+            (OutputTransform::Flipped180, [96.0, 64.0], (20, 56), (8, 44)),
+            // Flipped270 (CCW): px in [80, 96], py in [40, 64]
+            (
+                OutputTransform::Flipped270,
+                [64.0, 96.0],
+                (88, 44),
+                (76, 56),
+            ),
+        ];
+
+        for &(transform, logical_size, red_px, black_px) in cases {
+            let frame = SceneFrame {
+                output_width: phys_w,
+                output_height: phys_h,
+                logical_size,
+                output_scale: 1.0,
+                output_transform: transform,
+                color_matrix: None,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+                items: &items,
+            };
+            let mut res = SceneResources::default();
+            let rgba = compositor
+                .render_offscreen_rgba(&ctx, &frame, &mut res)
+                .expect("render transformed orientation");
+            assert_eq!(
+                pixel_at(&rgba, phys_w, red_px.0, red_px.1),
+                [255, 0, 0, 255],
+                "{transform:?}: expected red marker at {red_px:?}"
+            );
+            assert_eq!(
+                pixel_at(&rgba, phys_w, black_px.0, black_px.1),
+                [0, 0, 0, 255],
+                "{transform:?}: expected black background at {black_px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn color_matrix_pass_attenuates_3400k_identically_and_none_or_identity_is_zero_pass_bit_exact()
+    {
+        use super::IDENTITY_COLOR_MATRIX;
+        use crate::direct_scanout::OutputTransform;
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        let items = [SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(4.0, 4.0, 24.0, 24.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        }];
+
+        // 1. Baseline with color_matrix = None: 0 extra passes.
+        let base_frame = SceneFrame {
+            output_width: 32,
+            output_height: 32,
+            logical_size: [32.0, 32.0],
+            output_scale: 1.0,
+            output_transform: OutputTransform::Normal,
+            color_matrix: None,
+            clear_color: [0.2, 0.4, 0.8, 1.0],
+            items: &items,
+        };
+        let mut res = SceneResources::default();
+        let baseline = compositor
+            .render_offscreen_rgba(&ctx, &base_frame, &mut res)
+            .expect("render baseline");
+        assert_eq!(compositor.stats().color_matrix_passes_last_frame, 0);
+        assert_eq!(pixel_at(&baseline, 32, 16, 16), [255, 255, 255, 255]);
+
+        // 2. Identity color_matrix = Some(IDENTITY): 0 extra passes and bit-exact pixels.
+        let id_frame = SceneFrame {
+            color_matrix: Some(IDENTITY_COLOR_MATRIX),
+            ..base_frame
+        };
+        let identity_out = compositor
+            .render_offscreen_rgba(&ctx, &id_frame, &mut res)
+            .expect("render identity matrix");
+        assert_eq!(compositor.stats().color_matrix_passes_last_frame, 0);
+        assert_eq!(
+            identity_out, baseline,
+            "identity color_matrix must leave pixels bit-exact"
+        );
+
+        // 3. Warm Night Light (~3400K Tanner Helland blackbody gains: R=1.0, G≈0.752, B≈0.486).
+        let g_gain = 0.752_f32;
+        let b_gain = 0.486_f32;
+        let warm_3400k = [1.0, 0.0, 0.0, 0.0, g_gain, 0.0, 0.0, 0.0, b_gain];
+        let warm_frame = SceneFrame {
+            color_matrix: Some(warm_3400k),
+            ..base_frame
+        };
+        let warm_out = compositor
+            .render_offscreen_rgba(&ctx, &warm_frame, &mut res)
+            .expect("render warm 3400K");
+        assert_eq!(compositor.stats().color_matrix_passes_last_frame, 1);
+
+        let white_warm = pixel_at(&warm_out, 32, 16, 16);
+        let exp_g = (255.0 * g_gain).round() as i32;
+        let exp_b = (255.0 * b_gain).round() as i32;
+        assert_eq!(white_warm[0], 255);
+        assert!(
+            (i32::from(white_warm[1]) - exp_g).abs() <= 1,
+            "expected warm green ~{exp_g}, got {}",
+            white_warm[1]
+        );
+        assert!(
+            (i32::from(white_warm[2]) - exp_b).abs() <= 1,
+            "expected warm blue ~{exp_b}, got {}",
+            white_warm[2]
+        );
+        assert_eq!(white_warm[3], 255);
+
+        // Background clear color (0.2, 0.4, 0.8) must ALSO be color-corrected by the post-composite
+        // pass, matching hardware DRM CRTC CTM behavior.
+        let bg_warm = pixel_at(&warm_out, 32, 1, 1);
+        let exp_bg_b = (0.8 * b_gain * 255.0).round() as i32;
+        assert!(
+            (i32::from(bg_warm[2]) - exp_bg_b).abs() <= 2,
+            "expected warm background blue ~{exp_bg_b}, got {}",
+            bg_warm[2]
+        );
     }
 }

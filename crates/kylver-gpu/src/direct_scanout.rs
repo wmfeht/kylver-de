@@ -75,6 +75,30 @@ pub enum OutputTransform {
     Flipped270,
 }
 
+impl OutputTransform {
+    /// Returns `true` when this transform swaps horizontal and vertical axes (`90°` or `270°`
+    /// rotations, with or without horizontal flip).
+    #[must_use]
+    pub const fn swaps_axes(self) -> bool {
+        matches!(
+            self,
+            Self::Rotate90 | Self::Rotate270 | Self::Flipped90 | Self::Flipped270
+        )
+    }
+
+    /// Converts a quarter-turn integer (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°; reduced
+    /// modulo 4) into the corresponding unflipped [`OutputTransform`].
+    #[must_use]
+    pub const fn from_quarter_turns(turns: u8) -> Self {
+        match turns % 4 {
+            1 => Self::Rotate90,
+            2 => Self::Rotate180,
+            3 => Self::Rotate270,
+            _ => Self::Normal,
+        }
+    }
+}
+
 /// Per-output KMS primary plane and hardware scanout capabilities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputScanoutCaps {
@@ -868,7 +892,8 @@ fn evaluate_primary_candidate(
         return Err(DirectScanoutFallbackReason::NoCandidate);
     };
 
-    if !covers_output_exact(candidate.rect, caps.output_size) {
+    if !covers_output_exact_for_scale(candidate.rect, caps.output_size, caps.scale, caps.transform)
+    {
         return Err(DirectScanoutFallbackReason::NotFullscreen);
     }
 
@@ -1057,21 +1082,58 @@ fn augment_overlay_match(
     false
 }
 
+/// Returns the maximum positional/dimensional deviation (in physical pixels) tolerated for exact
+/// fullscreen output coverage at `output_scale`.
+///
+/// For integer scales (`1.0`, `2.0`, `3.0`, …) or invalid scales, returns the strict half-pixel
+/// tolerance (`0.5 px`). For fractional scales (e.g. `1.25`, `1.5`, `1.75`), integer logical
+/// window dimensions (`round(physical / scale)`) mapped back into physical space via
+/// `logical * scale` can legitimately differ from the physical mode by up to `0.5 * scale` px
+/// while a `wp_viewport` client presents a native physical buffer; expanding the dimension
+/// tolerance to `max(0.5, 0.5 * scale + 1e-3)` accepts exact rounded fullscreen geometries while
+/// still rejecting surfaces that are at least 1 logical pixel short.
+#[must_use]
+pub fn fullscreen_tolerance_for_scale(output_scale: f32) -> f32 {
+    if !output_scale.is_finite() || output_scale <= 0.0 {
+        return FULLSCREEN_TOLERANCE_PX;
+    }
+    let is_integer_scale = (output_scale - output_scale.round()).abs() < TRANSFORM_EPSILON;
+    if is_integer_scale {
+        FULLSCREEN_TOLERANCE_PX
+    } else {
+        (0.5 * output_scale + 1e-3).max(FULLSCREEN_TOLERANCE_PX)
+    }
+}
+
 /// Returns `true` if `rect` matches `(0, 0, output_size.width, output_size.height)` within
-/// [`FULLSCREEN_TOLERANCE_PX`] across origin, dimensions, and right/bottom edges. Non-finite
+/// [`FULLSCREEN_TOLERANCE_PX`] at origin for [`OutputTransform::Normal`] (or
+/// [`fullscreen_tolerance_for_scale`] at origin for rotated/flipped transforms, where `pw - scaled`
+/// can shift origin by up to `0.5 * scale` px on rounded fractional modes) and
+/// [`fullscreen_tolerance_for_scale`] across dimensions and right/bottom edges. Non-finite
 /// coordinates or non-positive outputs always return `false`.
-fn covers_output_exact(rect: Rect, output_size: Size) -> bool {
+fn covers_output_exact_for_scale(
+    rect: Rect,
+    output_size: Size,
+    output_scale: f32,
+    transform: OutputTransform,
+) -> bool {
     if output_size.width <= 0 || output_size.height <= 0 {
         return false;
     }
     let out_w = output_size.width as f32;
     let out_h = output_size.height as f32;
-    rect.x.abs() < FULLSCREEN_TOLERANCE_PX
-        && rect.y.abs() < FULLSCREEN_TOLERANCE_PX
-        && (rect.width - out_w).abs() < FULLSCREEN_TOLERANCE_PX
-        && (rect.height - out_h).abs() < FULLSCREEN_TOLERANCE_PX
-        && (rect.x + rect.width - out_w).abs() < FULLSCREEN_TOLERANCE_PX
-        && (rect.y + rect.height - out_h).abs() < FULLSCREEN_TOLERANCE_PX
+    let size_tol = fullscreen_tolerance_for_scale(output_scale);
+    let origin_tol = if transform == OutputTransform::Normal {
+        FULLSCREEN_TOLERANCE_PX
+    } else {
+        size_tol
+    };
+    rect.x.abs() < origin_tol
+        && rect.y.abs() < origin_tol
+        && (rect.width - out_w).abs() < size_tol
+        && (rect.height - out_h).abs() < size_tol
+        && (rect.x + rect.width - out_w).abs() < size_tol
+        && (rect.y + rect.height - out_h).abs() < size_tol
 }
 
 /// Returns `true` if all four components of `rect` are finite.
@@ -2526,5 +2588,199 @@ mod tests {
         assert_eq!(stats.scanout_frames, 1);
         assert_eq!(stats.multi_plane_overlay_frames, 1);
         assert_eq!(stats.composite_frames, 2);
+    }
+
+    #[test]
+    fn direct_scanout_fractional_scale_tolerance_accepts_rounded_wp_viewport_and_rejects_short() {
+        // 2560x1440 @ 1.5x -> logical 1707x960 -> scaled back to physical 2560.5x1440.0.
+        let mut caps = sample_caps();
+        caps.output_size = Size::new(2560, 1440);
+        caps.scale = 1.5;
+
+        let mut exact_rounded = fullscreen_game_candidate();
+        exact_rounded.rect = Rect::new(0.0, 0.0, 1707.0 * 1.5, 960.0 * 1.5);
+        assert!(
+            evaluate_direct_scanout(&caps, &[exact_rounded], &[]).is_direct_scanout(),
+            "2560x1440 @ 1.5x rounded logical fullscreen (2560.5x1440) must pass Direct Scanout"
+        );
+
+        // One logical pixel narrower (1706 * 1.5 = 2559.0, delta = 1.0 > 0.751) must fail.
+        let mut one_logical_px_short = fullscreen_game_candidate();
+        one_logical_px_short.rect = Rect::new(0.0, 0.0, 1706.0 * 1.5, 960.0 * 1.5);
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[one_logical_px_short], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+
+        // 3840x2160 @ 1.75x -> logical 2194x1234 -> 3839.5x2159.5 (delta = 0.5 < 0.876).
+        caps.output_size = Size::new(3840, 2160);
+        caps.scale = 1.75;
+        let mut uhd_175 = fullscreen_game_candidate();
+        uhd_175.rect = Rect::new(0.0, 0.0, 2194.0 * 1.75, 1234.0 * 1.75);
+        assert!(
+            evaluate_direct_scanout(&caps, &[uhd_175], &[]).is_direct_scanout(),
+            "3840x2160 @ 1.75x rounded logical fullscreen must pass Direct Scanout"
+        );
+
+        // 1366x768 @ 1.25x -> logical 1093x614 -> 1366.25x767.5 (delta <= 0.5 < 0.626).
+        caps.output_size = Size::new(1366, 768);
+        caps.scale = 1.25;
+        let mut hd_125 = fullscreen_game_candidate();
+        hd_125.rect = Rect::new(0.0, 0.0, 1093.0 * 1.25, 614.0 * 1.25);
+        assert!(
+            evaluate_direct_scanout(&caps, &[hd_125], &[]).is_direct_scanout(),
+            "1366x768 @ 1.25x rounded logical fullscreen must pass Direct Scanout"
+        );
+
+        // Integer scale 2.0x must still enforce strict 0.5px tolerance (1919.5 fails).
+        let mut int_caps = sample_caps();
+        int_caps.scale = 2.0;
+        let mut half_px_short = fullscreen_game_candidate();
+        half_px_short.rect = Rect::new(0.0, 0.0, 1919.5, 1080.0);
+        assert_eq!(
+            evaluate_direct_scanout(&int_caps, &[half_px_short], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+    }
+
+    #[test]
+    fn direct_scanout_checks_ctm_override_and_all_eight_output_transforms() {
+        let all_transforms = [
+            OutputTransform::Normal,
+            OutputTransform::Rotate90,
+            OutputTransform::Rotate180,
+            OutputTransform::Rotate270,
+            OutputTransform::Flipped,
+            OutputTransform::Flipped90,
+            OutputTransform::Flipped180,
+            OutputTransform::Flipped270,
+        ];
+
+        for transform in all_transforms {
+            let mut caps = sample_caps();
+            caps.scale = 1.5;
+            caps.transform = transform;
+            let mut cand = fullscreen_game_candidate();
+            cand.buffer_transform = transform;
+            assert!(
+                evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[])
+                    .is_direct_scanout(),
+                "matching transform {transform:?} at 1.5x scale must allow Direct Scanout"
+            );
+
+            // Software CTM override forces compositing even when scale/transform match.
+            caps.has_ctm_color_override = true;
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[cand], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::ColorTransformRequiresComposite),
+                "has_ctm_color_override must force Composite for {transform:?}"
+            );
+        }
+
+        assert!(!OutputTransform::Normal.swaps_axes());
+        assert!(OutputTransform::Rotate90.swaps_axes());
+        assert!(!OutputTransform::Rotate180.swaps_axes());
+        assert!(OutputTransform::Rotate270.swaps_axes());
+        assert!(!OutputTransform::Flipped.swaps_axes());
+        assert!(OutputTransform::Flipped90.swaps_axes());
+        assert!(!OutputTransform::Flipped180.swaps_axes());
+        assert!(OutputTransform::Flipped270.swaps_axes());
+
+        assert_eq!(
+            OutputTransform::from_quarter_turns(0),
+            OutputTransform::Normal
+        );
+        assert_eq!(
+            OutputTransform::from_quarter_turns(1),
+            OutputTransform::Rotate90
+        );
+        assert_eq!(
+            OutputTransform::from_quarter_turns(2),
+            OutputTransform::Rotate180
+        );
+        assert_eq!(
+            OutputTransform::from_quarter_turns(3),
+            OutputTransform::Rotate270
+        );
+        assert_eq!(
+            OutputTransform::from_quarter_turns(5),
+            OutputTransform::Rotate90
+        );
+    }
+
+    #[test]
+    fn direct_scanout_rotated_and_flipped_fractional_outputs_promote_exact_and_reject_offset() {
+        let modes = [
+            // (phys_w, phys_h, scale, logical_w, logical_h)
+            (2560_i32, 1440_i32, 1.5_f32),
+            (3840_i32, 2160_i32, 1.75_f32),
+            (1366_i32, 768_i32, 1.25_f32),
+        ];
+        let transforms = [
+            OutputTransform::Rotate90,
+            OutputTransform::Rotate180,
+            OutputTransform::Rotate270,
+            OutputTransform::Flipped,
+            OutputTransform::Flipped90,
+            OutputTransform::Flipped180,
+            OutputTransform::Flipped270,
+        ];
+
+        for (pw, ph, scale) in modes {
+            for transform in transforms {
+                let (lw, lh) = if transform.swaps_axes() {
+                    (((ph as f32) / scale).round(), ((pw as f32) / scale).round())
+                } else {
+                    (((pw as f32) / scale).round(), ((ph as f32) / scale).round())
+                };
+                let sw = lw * scale;
+                let sh = lh * scale;
+                let pw_f = pw as f32;
+                let ph_f = ph as f32;
+
+                // Map logical fullscreen (0, 0, lw, lh) using Wayland CCW transform.
+                let phys_rect = match transform {
+                    OutputTransform::Normal => Rect::new(0.0, 0.0, sw, sh),
+                    OutputTransform::Rotate90 => Rect::new(0.0, ph_f - sw, sh, sw),
+                    OutputTransform::Rotate180 => Rect::new(pw_f - sw, ph_f - sh, sw, sh),
+                    OutputTransform::Rotate270 => Rect::new(pw_f - sh, 0.0, sh, sw),
+                    OutputTransform::Flipped => Rect::new(pw_f - sw, 0.0, sw, sh),
+                    OutputTransform::Flipped90 => Rect::new(0.0, 0.0, sh, sw),
+                    OutputTransform::Flipped180 => Rect::new(0.0, ph_f - sh, sw, sh),
+                    OutputTransform::Flipped270 => Rect::new(pw_f - sh, ph_f - sw, sh, sw),
+                };
+
+                let mut caps = sample_caps();
+                caps.output_size = Size::new(pw, ph);
+                caps.scale = scale;
+                caps.transform = transform;
+
+                let mut cand = fullscreen_game_candidate();
+                cand.rect = phys_rect;
+                cand.buffer_transform = transform;
+                assert!(
+                    evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[])
+                        .is_direct_scanout(),
+                    "{pw}x{ph}@{scale}x {transform:?}: rounded fullscreen {phys_rect:?} must promote"
+                );
+
+                // Shifting origin by 1 logical pixel (= scale physical pixels) must be rejected.
+                let mut shifted_x = cand.clone();
+                shifted_x.rect.x += scale;
+                assert_eq!(
+                    evaluate_direct_scanout(&caps, &[shifted_x], &[]).fallback_reason(),
+                    Some(DirectScanoutFallbackReason::NotFullscreen),
+                    "{pw}x{ph}@{scale}x {transform:?}: 1-logical-px x offset must fail"
+                );
+
+                let mut shifted_y = cand;
+                shifted_y.rect.y += scale;
+                assert_eq!(
+                    evaluate_direct_scanout(&caps, &[shifted_y], &[]).fallback_reason(),
+                    Some(DirectScanoutFallbackReason::NotFullscreen),
+                    "{pw}x{ph}@{scale}x {transform:?}: 1-logical-px y offset must fail"
+                );
+            }
+        }
     }
 }
