@@ -52,9 +52,10 @@ impl Cli {
         self.socket.clone().unwrap_or_else(default_socket_path)
     }
 
-    /// Converts the parsed CLI subcommand into a wire [`ControlRequest`].
+    /// Converts the parsed CLI subcommand into a wire [`ControlRequest`], returning `None` for
+    /// local-only subcommands such as [`Command::Doctor`].
     #[must_use]
-    pub fn to_request(&self) -> ControlRequest {
+    pub fn to_request(&self) -> Option<ControlRequest> {
         self.command.to_request()
     }
 }
@@ -168,13 +169,21 @@ pub enum Command {
 
     /// Ask the compositor session to shut down cleanly.
     Quit,
+
+    /// Run local environment, asset, packaging, hardware, and live compositor diagnostics.
+    Doctor {
+        /// Treat warnings as failures (exit non-zero on `warn` as well as `fail`).
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
 }
 
 impl Command {
-    /// Translates this CLI subcommand into a protocol [`ControlRequest`].
+    /// Translates this CLI subcommand into a protocol [`ControlRequest`], returning `None` for
+    /// local-only commands handled directly by `kylverctl` (such as [`Self::Doctor`]).
     #[must_use]
-    pub fn to_request(&self) -> ControlRequest {
-        match self {
+    pub fn to_request(&self) -> Option<ControlRequest> {
+        Some(match self {
             Self::Ping => ControlRequest::Ping,
             Self::Status => ControlRequest::Status,
             Self::Workspace { id } => ControlRequest::SwitchWorkspace { id: *id },
@@ -192,7 +201,8 @@ impl Command {
             Self::Workflow { command } => command.to_request(),
             Self::Capture { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
-        }
+            Self::Doctor { .. } => return None,
+        })
     }
 }
 
@@ -816,6 +826,9 @@ pub enum ShellSubcommand {
 
     /// Ask `kylver-shell` to reload its configuration and extensions.
     Reload,
+
+    /// Reset any open shell supervisor circuit breaker and respawn `kylver-shell`.
+    Restart,
 }
 
 impl ShellSubcommand {
@@ -837,6 +850,7 @@ impl ShellSubcommand {
                 args: args.clone(),
             },
             Self::Reload => ControlRequest::ShellReload,
+            Self::Restart => ControlRequest::ShellRestart,
         }
     }
 }
@@ -1245,37 +1259,56 @@ mod tests {
         let ping = parse(&["ping"]).expect("ping");
         assert!(!ping.json);
         assert_eq!(ping.socket, None);
-        assert_eq!(ping.to_request(), ControlRequest::Ping);
+        assert_eq!(
+            ping.to_request().expect("ipc request"),
+            ControlRequest::Ping
+        );
 
         let status = parse(&["status", "--json"]).expect("status --json");
         assert!(status.json);
-        assert_eq!(status.to_request(), ControlRequest::Status);
+        assert_eq!(
+            status.to_request().expect("ipc request"),
+            ControlRequest::Status
+        );
 
         let status_leading =
             parse(&["--json", "--socket", "/tmp/k.sock", "status"]).expect("leading global flags");
         assert!(status_leading.json);
         assert_eq!(status_leading.socket, Some(PathBuf::from("/tmp/k.sock")));
         assert_eq!(status_leading.socket_path(), PathBuf::from("/tmp/k.sock"));
-        assert_eq!(status_leading.to_request(), ControlRequest::Status);
+        assert_eq!(
+            status_leading.to_request().expect("ipc request"),
+            ControlRequest::Status
+        );
 
         let ws = parse(&["workspace", "3", "--socket", "/run/test.sock"]).expect("workspace 3");
         assert_eq!(ws.socket, Some(PathBuf::from("/run/test.sock")));
-        assert_eq!(ws.to_request(), ControlRequest::SwitchWorkspace { id: 3 });
+        assert_eq!(
+            ws.to_request().expect("ipc request"),
+            ControlRequest::SwitchWorkspace { id: 3 }
+        );
 
         let quit = parse(&["quit"]).expect("quit");
-        assert_eq!(quit.to_request(), ControlRequest::Quit);
+        assert_eq!(
+            quit.to_request().expect("ipc request"),
+            ControlRequest::Quit
+        );
     }
 
     #[test]
     fn parses_all_layout_subcommands() {
         assert_eq!(
-            parse(&["layout", "get"]).expect("layout get").to_request(),
+            parse(&["layout", "get"])
+                .expect("layout get")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutGet
         );
         assert_eq!(
             parse(&["layout", "set", "dwindle"])
                 .expect("layout set")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutSet {
                 id: "dwindle".to_owned()
             }
@@ -1283,19 +1316,22 @@ mod tests {
         assert_eq!(
             parse(&["layout", "cycle"])
                 .expect("layout cycle")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutCycle
         );
         assert_eq!(
             parse(&["layout", "list"])
                 .expect("layout list")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutList
         );
         assert_eq!(
             parse(&["layout", "cmd", "maximize_column"])
                 .expect("layout cmd no args")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutCommand {
                 command: "maximize_column".to_owned(),
                 args: BTreeMap::new(),
@@ -1317,7 +1353,8 @@ mod tests {
                 "target=up",
             ])
             .expect("layout cmd typed args")
-            .to_request(),
+            .to_request()
+            .expect("ipc request"),
             ControlRequest::LayoutCommand {
                 command: "set_column_width".to_owned(),
                 args: BTreeMap::from([
@@ -1340,7 +1377,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "toggle"])
                 .expect("overview toggle")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::Toggle,
             }
@@ -1348,7 +1386,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "open"])
                 .expect("overview open")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::Open,
             }
@@ -1356,7 +1395,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "close"])
                 .expect("overview close")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::Close { confirm: true },
             }
@@ -1364,7 +1404,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "close", "--cancel"])
                 .expect("overview close --cancel")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::Close { confirm: false },
             }
@@ -1372,7 +1413,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "filter", "firefox"])
                 .expect("overview filter firefox")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::SetFilter {
                     query: "firefox".to_owned(),
@@ -1382,7 +1424,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "filter", "code oss"])
                 .expect("overview filter multi-word")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::SetFilter {
                     query: "code oss".to_owned(),
@@ -1392,7 +1435,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "filter", ""])
                 .expect("overview filter empty")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::SetFilter {
                     query: String::new(),
@@ -1402,7 +1446,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "filter"])
                 .expect("overview filter omitted")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::SetFilter {
                     query: String::new(),
@@ -1416,37 +1461,43 @@ mod tests {
         assert_eq!(
             parse(&["window", "list"])
                 .expect("window list")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowList
         );
         assert_eq!(
             parse(&["window", "focus", "42"])
                 .expect("window focus")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowFocus { id: 42 }
         );
         assert_eq!(
             parse(&["window", "close"])
                 .expect("window close focused")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowClose { id: None }
         );
         assert_eq!(
             parse(&["window", "close", "99"])
                 .expect("window close id")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowClose { id: Some(99) }
         );
         assert_eq!(
             parse(&["window", "float"])
                 .expect("window float focused")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowToggleFloat { id: None }
         );
         assert_eq!(
             parse(&["window", "float", "7"])
                 .expect("window float id")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowToggleFloat { id: Some(7) }
         );
     }
@@ -1456,7 +1507,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "toggle"])
                 .expect("launcher toggle")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Toggle,
                 route: None,
@@ -1466,7 +1518,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "toggle", "apps"])
                 .expect("launcher toggle route")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Toggle,
                 route: Some("apps".to_owned()),
@@ -1476,7 +1529,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "show"])
                 .expect("launcher show")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Show,
                 route: None,
@@ -1486,7 +1540,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "show", "windows"])
                 .expect("launcher show route")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Show,
                 route: Some("windows".to_owned()),
@@ -1496,7 +1551,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "close"])
                 .expect("launcher close")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Close,
                 route: None,
@@ -1506,7 +1562,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "refresh"])
                 .expect("launcher refresh")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Refresh,
                 route: None,
@@ -1516,7 +1573,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "pin", "org.mozilla.firefox"])
                 .expect("launcher pin")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Pin,
                 route: None,
@@ -1526,7 +1584,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "unpin", "org.mozilla.firefox"])
                 .expect("launcher unpin")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Unpin,
                 route: None,
@@ -1535,19 +1594,28 @@ mod tests {
         );
 
         assert_eq!(
-            parse(&["bar", "show"]).expect("bar show").to_request(),
+            parse(&["bar", "show"])
+                .expect("bar show")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Bar {
                 action: BarAction::Show,
             }
         );
         assert_eq!(
-            parse(&["bar", "hide"]).expect("bar hide").to_request(),
+            parse(&["bar", "hide"])
+                .expect("bar hide")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Bar {
                 action: BarAction::Hide,
             }
         );
         assert_eq!(
-            parse(&["bar", "toggle"]).expect("bar toggle").to_request(),
+            parse(&["bar", "toggle"])
+                .expect("bar toggle")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Bar {
                 action: BarAction::Toggle,
             }
@@ -1557,13 +1625,19 @@ mod tests {
     #[test]
     fn parses_all_theme_subcommands_and_roundness_bounds() {
         assert_eq!(
-            parse(&["theme", "get"]).expect("theme get").to_request(),
+            parse(&["theme", "get"])
+                .expect("theme get")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Theme {
                 command: ThemeCommand::Get,
             }
         );
         assert_eq!(
-            parse(&["theme", "list"]).expect("theme list").to_request(),
+            parse(&["theme", "list"])
+                .expect("theme list")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Theme {
                 command: ThemeCommand::List,
             }
@@ -1571,7 +1645,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "get"])
                 .expect("wallpaper get")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::Get,
             }
@@ -1579,7 +1654,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "list", "--all"])
                 .expect("wallpaper list --all")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::List { all: true },
             }
@@ -1587,7 +1663,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "set", "/tmp/wall.png", "--fit", "contain"])
                 .expect("wallpaper set")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::Set {
                     path: "/tmp/wall.png".to_owned(),
@@ -1598,7 +1675,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "next"])
                 .expect("wallpaper next")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::Next,
             }
@@ -1606,7 +1684,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "picker"])
                 .expect("wallpaper picker")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::Picker,
             }
@@ -1614,7 +1693,8 @@ mod tests {
         assert_eq!(
             parse(&["monitor", "list"])
                 .expect("monitor list")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Monitor {
                 command: MonitorCommand::List,
             }
@@ -1622,7 +1702,8 @@ mod tests {
         assert_eq!(
             parse(&["monitor", "get", "DP-1"])
                 .expect("monitor get")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Monitor {
                 command: MonitorCommand::Get {
                     name: Some("DP-1".to_owned()),
@@ -1650,7 +1731,8 @@ mod tests {
                 "0",
             ])
             .expect("monitor set")
-            .to_request(),
+            .to_request()
+            .expect("ipc request"),
             ControlRequest::Monitor {
                 command: MonitorCommand::Set {
                     name: "DP-1".to_owned(),
@@ -1668,7 +1750,8 @@ mod tests {
         assert_eq!(
             parse(&["theme", "reload"])
                 .expect("theme reload")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Theme {
                 command: ThemeCommand::Reload,
             }
@@ -1676,7 +1759,8 @@ mod tests {
         assert_eq!(
             parse(&["theme", "set", "tokyo-night"])
                 .expect("theme set")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Theme {
                 command: ThemeCommand::Set {
                     name: "tokyo-night".to_owned(),
@@ -1695,7 +1779,7 @@ mod tests {
         ] {
             let parsed = parse(&["theme", "roundness", raw]).expect("valid roundness");
             assert_eq!(
-                parsed.to_request(),
+                parsed.to_request().expect("ipc request"),
                 ControlRequest::Theme {
                     command: ThemeCommand::Roundness {
                         percent: expected_percent,
@@ -1727,13 +1811,17 @@ mod tests {
     #[test]
     fn parses_all_shell_subcommands() {
         assert_eq!(
-            parse(&["shell", "list"]).expect("shell list").to_request(),
+            parse(&["shell", "list"])
+                .expect("shell list")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellList
         );
         assert_eq!(
             parse(&["shell", "show", "bar:DP-1"])
                 .expect("shell show")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellShow {
                 id: "bar:DP-1".to_owned(),
             }
@@ -1741,7 +1829,8 @@ mod tests {
         assert_eq!(
             parse(&["shell", "hide", "bar:DP-1"])
                 .expect("shell hide")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellHide {
                 id: "bar:DP-1".to_owned(),
             }
@@ -1749,7 +1838,8 @@ mod tests {
         assert_eq!(
             parse(&["shell", "toggle", "launcher"])
                 .expect("shell toggle")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellToggle {
                 id: "launcher".to_owned(),
             }
@@ -1757,7 +1847,8 @@ mod tests {
         assert_eq!(
             parse(&["shell", "dispatch", "launcher", "toggle"])
                 .expect("shell dispatch no args")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellDispatch {
                 target: "launcher".to_owned(),
                 action: "toggle".to_owned(),
@@ -1770,7 +1861,7 @@ mod tests {
         .expect("shell dispatch with args and trailing --json");
         assert!(dispatch_with_args.json);
         assert_eq!(
-            dispatch_with_args.to_request(),
+            dispatch_with_args.to_request().expect("ipc request"),
             ControlRequest::ShellDispatch {
                 target: "launcher".to_owned(),
                 action: "open".to_owned(),
@@ -1780,9 +1871,33 @@ mod tests {
         assert_eq!(
             parse(&["shell", "reload"])
                 .expect("shell reload")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellReload
         );
+        assert_eq!(
+            parse(&["shell", "restart"])
+                .expect("shell restart")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::ShellRestart
+        );
+    }
+
+    #[test]
+    fn parses_doctor_subcommand_flags() {
+        let bare = parse(&["doctor"]).expect("doctor");
+        assert!(!bare.json);
+        assert_eq!(bare.socket, None);
+        assert_eq!(bare.command, Command::Doctor { strict: false });
+        assert_eq!(bare.to_request(), None);
+
+        let strict_json = parse(&["doctor", "--strict", "--json", "--socket", "/tmp/k.sock"])
+            .expect("doctor --strict --json");
+        assert!(strict_json.json);
+        assert_eq!(strict_json.socket, Some(PathBuf::from("/tmp/k.sock")));
+        assert_eq!(strict_json.command, Command::Doctor { strict: true });
+        assert_eq!(strict_json.to_request(), None);
     }
 
     #[test]
@@ -1790,7 +1905,8 @@ mod tests {
         assert_eq!(
             parse(&["capture", "overlay", "--mode", "video"])
                 .expect("capture overlay")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::Overlay {
                     mode: Some(CaptureOverlayMode::Video),
@@ -1809,7 +1925,8 @@ mod tests {
                 "/tmp/out.png",
             ])
             .expect("capture screenshot region")
-            .to_request(),
+            .to_request()
+            .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::Screenshot {
                     target: CaptureTarget::Region {
@@ -1829,7 +1946,8 @@ mod tests {
                 "capture", "record", "start", "--window", "42", "--audio", "both", "--fps", "30",
             ])
             .expect("capture record start")
-            .to_request(),
+            .to_request()
+            .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::RecordStart {
                     target: CaptureTarget::Window { id: 42 },
@@ -1843,7 +1961,8 @@ mod tests {
         assert_eq!(
             parse(&["capture", "record", "stop"])
                 .expect("capture record stop")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::RecordStop,
             }
@@ -1851,19 +1970,24 @@ mod tests {
         assert_eq!(
             parse(&["capture", "status"])
                 .expect("capture status")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::Status,
             }
         );
         assert_eq!(
-            parse(&["settings"]).expect("settings bare").to_request(),
+            parse(&["settings"])
+                .expect("settings bare")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Settings { page: None }
         );
         assert_eq!(
             parse(&["settings", "notifications"])
                 .expect("settings notifications")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Settings {
                 page: Some("notifications".to_owned()),
             }
@@ -1871,7 +1995,8 @@ mod tests {
         assert_eq!(
             parse(&["workflow", "reload"])
                 .expect("workflow reload")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WorkflowReload
         );
     }

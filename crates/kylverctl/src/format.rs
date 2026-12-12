@@ -11,6 +11,8 @@ use kylver_protocol::ipc::{
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
 
+use crate::doctor::{CheckStatus, DoctorReport};
+
 /// Formats a [`ControlResponse`] for stdout according to the requested output mode.
 ///
 /// When `json` is `true`, the full [`ControlResponse`] is pretty-printed as JSON. Otherwise a
@@ -97,6 +99,66 @@ pub fn format_transport_error(err: &IpcError, json: bool) -> String {
         return format_error_response(&payload, true);
     }
     format!("error: {err}")
+}
+
+/// Formats a [`DoctorReport`] for stdout as either pretty-printed JSON or grouped human diagnostics.
+///
+/// # Errors
+/// Returns an error if JSON serialization fails.
+pub fn format_doctor_report(report: &DoctorReport, json: bool) -> Result<String> {
+    if json {
+        return report.to_json_pretty();
+    }
+
+    let mut pass_count = 0_usize;
+    let mut warn_count = 0_usize;
+    let mut fail_count = 0_usize;
+    for check in &report.checks {
+        match check.status {
+            CheckStatus::Pass => pass_count += 1,
+            CheckStatus::Warn => warn_count += 1,
+            CheckStatus::Fail => fail_count += 1,
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Kylver Doctor: {} ({pass_count} pass, {warn_count} warn, {fail_count} fail)",
+        report.overall.label()
+    );
+
+    let mut current_category: Option<&str> = None;
+    for check in &report.checks {
+        if current_category != Some(check.category) {
+            current_category = Some(check.category);
+            let _ = writeln!(out);
+            let _ = writeln!(out, "[{}]", check.category);
+        }
+
+        let _ = writeln!(
+            out,
+            "  {}  {:<32}  {}",
+            check.status.label(),
+            check.id,
+            check.summary
+        );
+
+        if check.status != CheckStatus::Pass {
+            if let Some(ref detail) = check.detail
+                && !detail.trim().is_empty()
+            {
+                let _ = writeln!(out, "        detail: {}", detail.trim());
+            }
+            if let Some(ref remediation) = check.remediation
+                && !remediation.trim().is_empty()
+            {
+                let _ = writeln!(out, "        fix:    {}", remediation.trim());
+            }
+        }
+    }
+
+    Ok(out.trim_end().to_owned())
 }
 
 fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
@@ -1478,6 +1540,63 @@ mod tests {
             format_response(&ControlRequest::WorkflowReload, &empty_ok, false)
                 .expect("workflow reload"),
             "Workflows reloaded"
+        );
+        assert_eq!(
+            format_response(&ControlRequest::ShellRestart, &empty_ok, false)
+                .expect("shell restart default"),
+            "Shell restarted"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::ShellRestart,
+                &ControlResponse::ok("kylver-shell restarted"),
+                false
+            )
+            .expect("shell restart server message"),
+            "kylver-shell restarted"
+        );
+    }
+
+    #[test]
+    fn formats_doctor_report_human_and_json() {
+        use crate::doctor::DoctorCheck;
+
+        let report = DoctorReport::from_checks(vec![
+            DoctorCheck {
+                id: "binaries.required",
+                category: "binaries",
+                status: CheckStatus::Pass,
+                summary: "All 4 required Kylver binaries found and executable".to_owned(),
+                detail: Some("kylver=/usr/bin/kylver".to_owned()),
+                remediation: None,
+            },
+            DoctorCheck {
+                id: "systemd_dbus.compositor_service",
+                category: "systemd_dbus",
+                status: CheckStatus::Warn,
+                summary: "kylver.service omits --external-shell".to_owned(),
+                detail: Some("double-spawn risk".to_owned()),
+                remediation: Some("Add --external-shell to ExecStart=".to_owned()),
+            },
+        ]);
+
+        let human = format_doctor_report(&report, false).expect("human doctor report");
+        assert!(human.contains("Kylver Doctor: WARN (1 pass, 1 warn, 0 fail)"));
+        assert!(human.contains("[binaries]"));
+        assert!(human.contains("PASS  binaries.required"));
+        assert!(human.contains("[systemd_dbus]"));
+        assert!(human.contains("WARN  systemd_dbus.compositor_service"));
+        assert!(human.contains("detail: double-spawn risk"));
+        assert!(human.contains("fix:    Add --external-shell to ExecStart="));
+
+        let json_out = format_doctor_report(&report, true).expect("json doctor report");
+        let parsed: Value = serde_json::from_str(&json_out).expect("valid doctor json");
+        assert_eq!(parsed["overall"], "warn");
+        assert_eq!(parsed["checks"][0]["status"], "pass");
+        assert_eq!(parsed["checks"][1]["status"], "warn");
+        assert_eq!(
+            parsed["checks"][1]["remediation"],
+            "Add --external-shell to ExecStart="
         );
     }
 }
