@@ -459,6 +459,169 @@ return {
     }
 
     #[test]
+    fn bundled_keybinds_aliases_do_not_clobber_user_rebinds() {
+        use std::collections::BTreeMap;
+
+        let workflows_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let master_ctx = WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 2,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+            overview_active: false,
+        };
+        let scroll_ctx = WorkflowContext {
+            active_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+            ..master_ctx.clone()
+        };
+
+        // 1. Default configuration (no overrides): all hardcoded aliases work as expected.
+        let default_registry = WorkflowRegistry::discover(vec![workflows_root.clone()]);
+        for chord in ["Mod+Prior", "Mod+Page_Up", "Mod+U"] {
+            assert_eq!(
+                default_registry.dispatch_key(&KeyChord::parse(chord).expect("parse"), &master_ctx),
+                Some(vec![kylver_core::Action::FocusWorkspaceDelta(-1)]),
+                "default alias {chord} should focus previous workspace"
+            );
+        }
+        for chord in ["Mod+Next", "Mod+Page_Down", "Mod+I"] {
+            assert_eq!(
+                default_registry.dispatch_key(&KeyChord::parse(chord).expect("parse"), &master_ctx),
+                Some(vec![kylver_core::Action::FocusWorkspaceDelta(1)]),
+                "default alias {chord} should focus next workspace"
+            );
+        }
+        assert_eq!(
+            default_registry.dispatch_key(&KeyChord::parse("Mod+V").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::ToggleFocusedFloating])
+        );
+        assert_eq!(
+            default_registry.dispatch_key(&KeyChord::parse("Mod+1").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::SwitchWorkspace(1)])
+        );
+
+        // 2. Rebinding workspace_up/down away and claiming hardcoded alias chords (including
+        // non-canonical casing/modifier spelling) must NEVER be clobbered by keybinds.luau aliases.
+        let overrides = KeybindOverrides {
+            resize_step_px: None,
+            bindings: BTreeMap::from([
+                ("workspace_up".to_owned(), "Mod+F1".to_owned()),
+                ("workspace_down".to_owned(), "Mod+F2".to_owned()),
+                // Normalized alias spelling `super+page_up` matches `Mod+Page_Up`.
+                ("launcher_toggle".to_owned(), "super+page_up".to_owned()),
+                ("window_close".to_owned(), "Mod+Page_Down".to_owned()),
+                ("overview_toggle".to_owned(), "Mod+U".to_owned()),
+                ("settings_open".to_owned(), "Mod+I".to_owned()),
+                ("terminal_open".to_owned(), "Mod+V".to_owned()),
+                ("wallpaper_picker".to_owned(), "Mod+H".to_owned()),
+                ("wallpaper_next".to_owned(), "Mod+R".to_owned()),
+                ("capture_record_toggle".to_owned(), "Mod+1".to_owned()),
+                ("session_quit".to_owned(), "Mod+Ctrl+Page_Up".to_owned()),
+            ]),
+        };
+        let registry =
+            WorkflowRegistry::discover_with_overrides(vec![workflows_root.clone()], overrides);
+
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+F1").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::FocusWorkspaceDelta(-1)])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+F2").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::FocusWorkspaceDelta(1)])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+Prior").expect("parse"), &master_ctx),
+            None
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+Next").expect("parse"), &master_ctx),
+            None
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+Page_Up").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::ToggleLauncher])
+        );
+        assert_eq!(
+            registry.dispatch_key(
+                &KeyChord::parse("Mod+Page_Down").expect("parse"),
+                &master_ctx
+            ),
+            Some(vec![kylver_core::Action::CloseFocused])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+U").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::ToggleOverview])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+I").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::OpenSettings { page: None }])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+V").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::Spawn {
+                program: "foot".to_owned(),
+                args: Vec::new(),
+            }])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+H").expect("parse"), &scroll_ctx),
+            Some(vec![kylver_core::Action::OpenWallpaperPicker])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+R").expect("parse"), &scroll_ctx),
+            Some(vec![kylver_core::Action::NextWallpaper])
+        );
+        assert_eq!(
+            registry.dispatch_key(&KeyChord::parse("Mod+1").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::ToggleScreenRecording])
+        );
+        assert_eq!(
+            registry.dispatch_key(
+                &KeyChord::parse("Mod+Ctrl+Page_Up").expect("parse"),
+                &scroll_ctx
+            ),
+            Some(vec![kylver_core::Action::Quit])
+        );
+
+        // 3. Partial rebind: claiming Mod+Page_Up leaves unclaimed aliases (Mod+U, Mod+Page_Down,
+        // Mod+I, Mod+2) intact.
+        let partial_overrides = KeybindOverrides {
+            resize_step_px: None,
+            bindings: BTreeMap::from([("launcher_toggle".to_owned(), "Mod+Page_Up".to_owned())]),
+        };
+        let partial_registry =
+            WorkflowRegistry::discover_with_overrides(vec![workflows_root], partial_overrides);
+        assert_eq!(
+            partial_registry
+                .dispatch_key(&KeyChord::parse("Mod+Page_Up").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::ToggleLauncher])
+        );
+        assert_eq!(
+            partial_registry
+                .dispatch_key(&KeyChord::parse("Mod+Prior").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::FocusWorkspaceDelta(-1)])
+        );
+        assert_eq!(
+            partial_registry.dispatch_key(&KeyChord::parse("Mod+U").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::FocusWorkspaceDelta(-1)])
+        );
+        assert_eq!(
+            partial_registry.dispatch_key(
+                &KeyChord::parse("Mod+Page_Down").expect("parse"),
+                &master_ctx
+            ),
+            Some(vec![kylver_core::Action::FocusWorkspaceDelta(1)])
+        );
+        assert_eq!(
+            partial_registry.dispatch_key(&KeyChord::parse("Mod+2").expect("parse"), &master_ctx),
+            Some(vec![kylver_core::Action::SwitchWorkspace(2)])
+        );
+    }
+
+    #[test]
     fn workflow_denies_undeclared_capabilities() {
         let tmp = TempDir::new().expect("tempdir");
         let dir = tmp.path().join("restricted");
