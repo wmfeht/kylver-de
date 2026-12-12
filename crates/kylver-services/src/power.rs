@@ -189,7 +189,7 @@ impl BatteryUsageHistory {
         let data = if self
             .samples
             .iter()
-            .all(|s| s.percentage.is_finite() && s.energy_rate_w.is_finite())
+            .all(|s| (0.0..=100.0).contains(&s.percentage) && s.energy_rate_w.is_finite())
         {
             serde_json::to_vec_pretty(self)?
         } else {
@@ -1154,6 +1154,42 @@ mod tests {
         assert!((reloaded.samples[0].energy_rate_w - 0.0).abs() < 1e-6);
         assert!((reloaded.samples[1].percentage - 100.0).abs() < 1e-6);
         assert!((reloaded.samples[1].energy_rate_w - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn save_atomic_clamps_directly_inserted_out_of_range_finite_percentages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let h1: u64 = (1_700_100_000 / SECONDS_PER_HOUR) * SECONDS_PER_HOUR;
+
+        let history = BatteryUsageHistory {
+            samples: vec![
+                BatteryUsageSample {
+                    timestamp_secs: h1,
+                    percentage: -10.0,
+                    charging: false,
+                    energy_rate_w: 8.5,
+                },
+                BatteryUsageSample {
+                    timestamp_secs: h1 + 60,
+                    percentage: 120.0,
+                    charging: true,
+                    energy_rate_w: 19.0,
+                },
+            ],
+        };
+
+        history
+            .save_atomic(&usage_path)
+            .expect("save clamped finite samples");
+        let raw = fs::read_to_string(&usage_path).expect("read persisted json");
+        let persisted: BatteryUsageHistory =
+            serde_json::from_str(&raw).expect("parse persisted json directly");
+        assert_eq!(persisted.samples.len(), 2);
+        assert!((persisted.samples[0].percentage - 0.0).abs() < 1e-6);
+        assert!((persisted.samples[0].energy_rate_w - 8.5).abs() < 1e-6);
+        assert!((persisted.samples[1].percentage - 100.0).abs() < 1e-6);
+        assert!((persisted.samples[1].energy_rate_w - 19.0).abs() < 1e-6);
     }
 
     #[test]
