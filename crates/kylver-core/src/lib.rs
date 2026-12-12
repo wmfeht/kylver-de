@@ -656,6 +656,7 @@ pub struct CompositorState {
     snap_tiled_springs: bool,
     drop_preview: Option<Rect>,
     overview: OverviewState,
+    overview_saved_decorations: BTreeMap<WindowId, DecorationStyle>,
 }
 
 impl CompositorState {
@@ -684,6 +685,7 @@ impl CompositorState {
             snap_tiled_springs: false,
             drop_preview: None,
             overview: OverviewState::default(),
+            overview_saved_decorations: BTreeMap::new(),
         }
     }
 
@@ -1544,6 +1546,7 @@ pub fn reduce_with_layout(
                 state.order.retain(|w| *w != id);
                 state.last_tiled_focus.retain(|_, w| *w != id);
                 state.last_floating_focus.retain(|_, w| *w != id);
+                state.overview_saved_decorations.remove(&id);
                 if state.grabbed_window() == Some(id) {
                     state.active_grab = None;
                     state.drag_plugin_handled = false;
@@ -1588,6 +1591,7 @@ pub fn reduce_with_layout(
                         state.overview.items.clear();
                         state.overview.cards.clear();
                         state.overview.manual_pan = false;
+                        restore_overview_saved_decorations(state);
                     }
                 }
                 layout_dirty = true;
@@ -2799,6 +2803,7 @@ fn open_overview_internal(
     state.drag_plugin_handled = false;
     state.snap_tiled_springs = false;
     state.drop_preview = None;
+    state.overview_saved_decorations.clear();
     state.overview.active = true;
     state.overview.workspace = ws;
     state.overview.origin_workspace = ws;
@@ -2813,6 +2818,14 @@ fn open_overview_internal(
         .filter(|id| state.overview.items.contains(id))
         .or_else(|| state.overview.items.first().copied());
     *layout_dirty = true;
+}
+
+fn restore_overview_saved_decorations(state: &mut CompositorState) {
+    for (id, decorations) in std::mem::take(&mut state.overview_saved_decorations) {
+        if let Some(win) = state.windows.get_mut(&id) {
+            win.desired_pose.decorations = decorations;
+        }
+    }
 }
 
 fn close_overview_internal(
@@ -2839,6 +2852,7 @@ fn close_overview_internal(
     state.overview.manual_pan = false;
     state.overview.filter_query.clear();
     state.overview.cards.clear();
+    restore_overview_saved_decorations(state);
 
     if state.active_workspace != target_ws {
         switch_workspace_internal(state, target_ws, false, layout, effects, layout_dirty);
@@ -3055,6 +3069,10 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
         state.overview.cards = ov.cards;
         for (id, pose) in ov.poses {
             if let Some(win) = state.windows.get_mut(&id) {
+                state
+                    .overview_saved_decorations
+                    .entry(id)
+                    .or_insert(win.desired_pose.decorations);
                 win.desired_pose = pose;
             }
         }
@@ -5200,6 +5218,177 @@ mod tests {
             id: w2,
             size: w2_size,
             activated: true,
+            tiled: true,
+            fullscreen: false,
+        }));
+    }
+
+    #[test]
+    fn overview_confirm_and_auto_exit_restore_off_workspace_floating_decorations() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: Rect::new(120.0, 90.0, 640.0, 420.0),
+            },
+        );
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(!state.window(w1).expect("w1").configured_tiled);
+
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+
+        // Open overview on ws 1, switch to ws 2, and confirm: w1 must restore FloatingTitlebar
+        // before/with deactivation so compositor SSD insets do not spuriously resize the client.
+        let open_fx = reduce(&mut state, Action::OpenOverview);
+        assert!(
+            !open_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::TilingBorder
+        );
+        let ws_fx = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert!(
+            !ws_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let confirm_fx = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert!(!state.is_overview_active());
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(confirm_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: false,
+            fullscreen: false,
+        }));
+
+        // Return to ws 1, re-open overview, switch to ws 2, and auto-exit overview by removing w2.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert!(state.window(w1).expect("w1").activated);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        let remove_fx = reduce(&mut state, Action::WindowRemoved { id: w2 });
+        assert!(!state.is_overview_active());
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(remove_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: false,
+            fullscreen: false,
+        }));
+    }
+
+    #[test]
+    fn overview_confirm_restores_off_workspace_tab_strip_decorations() {
+        struct TabStripLayout;
+
+        impl LayoutEngine for TabStripLayout {
+            fn compute(
+                &mut self,
+                input: &LayoutInput,
+            ) -> Result<BTreeMap<WindowId, WindowPose>, String> {
+                let mut poses = BTreeMap::new();
+                for w in &input.windows {
+                    poses.insert(
+                        w.id,
+                        WindowPose {
+                            rect: Rect::new(
+                                12.0,
+                                12.0,
+                                (input.output_size.width - 24).max(1) as f32,
+                                (input.output_size.height - 24).max(1) as f32,
+                            ),
+                            decorations: DecorationStyle::TabStrip,
+                            ..WindowPose::default()
+                        },
+                    );
+                }
+                Ok(poses)
+            }
+        }
+
+        let mut engine = TabStripLayout;
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::TabStrip
+        );
+
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::TabStrip
+        );
+
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OverviewSwitchWorkspaceDelta(1),
+            Some(&mut engine),
+        );
+        let confirm_fx = reduce_with_layout(
+            &mut state,
+            Action::CloseOverview { confirm: true },
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::TabStrip
+        );
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(confirm_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
             tiled: true,
             fullscreen: false,
         }));
