@@ -22,7 +22,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use kylver_core::{Action, DecorationStyle, OutputId, Rect, Size, WindowId, WindowPose};
+use kylver_core::{Action, DecorationStyle, DpmsMode, OutputId, Rect, Size, WindowId, WindowPose};
 use kylver_gpu::{
     AcquireSyncHandle, BackdropBlurPipeline, ClientBufferId, DRM_FORMAT_ABGR8888,
     DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_INVALID,
@@ -54,7 +54,10 @@ use smithay::{
             exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter},
             gbm::{GbmFramebuffer, framebuffer_from_dmabuf},
         },
-        input::{ButtonState, InputEvent, PointerButtonEvent},
+        input::{
+            ButtonState, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent,
+            Switch, SwitchState, SwitchToggleEvent,
+        },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::utils::{Buffer as RendererBuffer, with_renderer_surface_state},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
@@ -109,6 +112,11 @@ use crate::{
     ctm::{ColorTransformMatrix, DrmCtmController},
     cursor_theme::{CursorThemeCache, ssd_cursor_to_cursor_icon},
     dbus::DbusBridge,
+    dpms::{
+        DpmsController, DrmConnectorDpms, DrmLockPowerPolicy, InputWakeKind, LidCloseOutcome,
+        OutputPowerState, classify_evdev_key_wake, evaluate_lid_close_policy,
+        has_external_connected_display,
+    },
     edid::{ParsedEdid, parse_edid},
     gamma_control::{GammaLut, MAX_GAMMA_LUT_SIZE, PendingGammaUpdate},
     ipc::{IpcServer, resolve_control_socket_path},
@@ -1727,6 +1735,7 @@ struct DrmOutputSlot {
     hw_cursor: DrmHardwareCursor,
     ctm: DrmCtmController,
     gamma: DrmGammaController,
+    dpms_prop: DrmConnectorDpms,
     supports_in_fence: bool,
     scanout_config: ScanoutFormatSelection,
     gbm_swapchain: Swapchain<GbmAllocator<DrmDeviceFd>>,
@@ -1737,6 +1746,7 @@ struct DrmOutputSlot {
     current_frame: Option<PresentedFrame>,
     pending_frame: Option<PresentedFrame>,
     vblank_pending: bool,
+    dpms_off: bool,
     needs_redraw: bool,
     first_frame: bool,
     last_frame_direct_scanout: bool,
@@ -1750,6 +1760,12 @@ struct DrmOutputSlot {
 }
 
 impl DrmOutputSlot {
+    /// Returns `true` when this output slot is both logically enabled and powered on (not sleeping
+    /// in DPMS off).
+    const fn is_active(&self) -> bool {
+        self.enabled && !self.dpms_off
+    }
+
     fn physical_size_u32(&self) -> (u32, u32) {
         (
             u32::try_from(self.physical_size.width.max(1)).unwrap_or(1),
@@ -1806,6 +1822,9 @@ struct DrmRuntime {
     drm_fd: DrmDeviceFd,
     ipc_server: Option<IpcServer>,
     dbus_bridge: DbusBridge,
+    dpms: DpmsController,
+    lock_policy: DrmLockPowerPolicy,
+    last_core_dpms_on: bool,
     consumed_ssd_buttons: HashSet<u32>,
     session_active: bool,
     last_inactive_frame_cb: Instant,
@@ -1814,7 +1833,7 @@ struct DrmRuntime {
 impl DrmRuntime {
     fn mark_all_enabled_outputs_dirty(&mut self) {
         for slot in self.outputs.values_mut() {
-            if slot.enabled {
+            if slot.is_active() {
                 slot.needs_redraw = true;
             }
         }
@@ -2227,6 +2246,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.libinput_context.suspend();
                 rt.drm.pause();
                 rt.session_active = false;
+                rt.dpms.clear_wake_key_swallow();
                 rt.consumed_ssd_buttons.clear();
                 rt.overlay_fb_cache.clear();
                 rt.state.shell.flush_frame_dones();
@@ -2243,7 +2263,28 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     warn!(error = %err, "failed to reactivate DRM device");
                 }
                 rt.session_active = true;
+                rt.dpms.clear_wake_key_swallow();
+                if should_lock_on_vt_return(
+                    rt.lock_policy.lock_on_vt_return,
+                    rt.state.core.is_locked(),
+                ) {
+                    info!("lock_on_vt_return enabled; locking session on VT activation before presenting");
+                    rt.state.dispatch(Action::LockSession);
+                }
+                if !rt.state.core.is_dpms_on() {
+                    rt.state.dispatch(Action::SetDpms(DpmsMode::On));
+                }
+                rt.last_core_dpms_on = rt.state.core.is_dpms_on();
                 reconcile_drm_outputs(rt, true);
+
+                let now = Instant::now();
+                let keep_internal_clamshell_off = rt.dpms.is_lid_closed()
+                    && has_external_connected_display(
+                        rt.outputs
+                            .values()
+                            .filter(|s| s.enabled)
+                            .map(|s| s.name.as_str()),
+                    );
 
                 rt.consumed_ssd_buttons.clear();
                 rt.client_fb_cache.clear();
@@ -2276,12 +2317,33 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
                     if slot.enabled {
-                        slot.hw_cursor.reinitialize();
-                        let active_lut = rt.state.gamma_control.active_lut(output_id).cloned();
-                        slot.gamma
-                            .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
-                        slot.needs_redraw = true;
-                        slot.first_frame = true;
+                        if keep_internal_clamshell_off && is_internal_connector(&slot.name) {
+                            let _ = slot.drm_surface.clear();
+                            let _ = slot.dpms_prop.set_power(
+                                &rt.drm,
+                                slot.connector,
+                                OutputPowerState::Off,
+                            );
+                            slot.dpms_off = true;
+                            slot.needs_redraw = false;
+                            rt.dpms
+                                .mark_output_state(&slot.name, OutputPowerState::Off, now);
+                        } else {
+                            let _ = slot.dpms_prop.set_power(
+                                &rt.drm,
+                                slot.connector,
+                                OutputPowerState::On,
+                            );
+                            slot.dpms_off = false;
+                            slot.hw_cursor.reinitialize();
+                            let active_lut = rt.state.gamma_control.active_lut(output_id).cloned();
+                            slot.gamma
+                                .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
+                            slot.needs_redraw = true;
+                            slot.first_frame = true;
+                            rt.dpms
+                                .mark_output_state(&slot.name, OutputPowerState::On, now);
+                        }
                     }
                 }
                 flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
@@ -2488,6 +2550,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         );
     }
 
+    let lock_policy = DrmLockPowerPolicy::load_default();
+    let mut dpms = DpmsController::with_wake_grace(lock_policy.wake_grace);
+    for slot in outputs.values() {
+        dpms.register_output(&slot.name, OutputPowerState::On);
+    }
+    let last_core_dpms_on = state.core.is_dpms_on();
+
     let mut rt = DrmRuntime {
         state,
         display_handle: display.handle(),
@@ -2511,6 +2580,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         drm_fd,
         ipc_server,
         dbus_bridge,
+        dpms,
+        lock_policy,
+        last_core_dpms_on,
         consumed_ssd_buttons: HashSet::new(),
         session_active: true,
         last_inactive_frame_cb: Instant::now(),
@@ -2538,14 +2610,16 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 || rt.state.capture.has_work_due()
                 || rt.scene.capture_readback.in_flight_count() > 0;
             let shell_has_commits = rt.state.shell.has_pending_commits();
+            let mut any_active_output = false;
             let mut any_ready_work = false;
-            let mut any_render_work = global_scene_work;
+            let mut any_render_work = false;
             let mut any_vblank_pending = false;
 
             for slot in rt.outputs.values() {
-                if !slot.enabled {
+                if !slot.is_active() {
                     continue;
                 }
+                any_active_output = true;
                 if slot.vblank_pending {
                     any_vblank_pending = true;
                 }
@@ -2565,8 +2639,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 || rt.state.rune_surfaces.any_wants_next_frame()
                 || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
                 || !rt.pending_release_syncs.is_empty();
-            let base_timeout = if !rt.session_active {
-                Duration::from_millis(500)
+            let base_timeout = if !rt.session_active || !any_active_output {
+                if has_async_wait {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(500)
+                }
             } else if any_ready_work {
                 Duration::ZERO
             } else if has_async_wait {
@@ -2576,7 +2654,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             } else {
                 Duration::from_millis(250)
             };
-            let mut wait_timeout = if rt.session_active {
+            let mut wait_timeout = if rt.session_active && any_active_output {
                 match rt.state.capture.next_recording_wait() {
                     Some(rec_wait) => base_timeout.min(rec_wait),
                     None => base_timeout,
@@ -2585,9 +2663,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 base_timeout
             };
 
-            if rt.session_active {
+            if rt.session_active && any_active_output {
                 for (&output_id, slot) in &rt.outputs {
-                    if !slot.enabled || slot.vblank_pending {
+                    if !slot.is_active() || slot.vblank_pending {
                         continue;
                     }
                     if has_visible_pending_frame_callbacks_for_output(&rt.state, output_id) {
@@ -2682,6 +2760,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
             if rt.session_active {
+                sync_drm_dpms_from_core(&mut rt);
                 sync_drm_gamma_and_night_light(&mut rt);
             }
             if !rt.pending_release_syncs.is_empty() {
@@ -2703,10 +2782,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
 
-            let has_enabled_output = rt.outputs.values().any(|s| s.enabled);
-            if rt.session_active && has_enabled_output {
-                let any_slot_not_pending =
-                    rt.outputs.values().any(|s| s.enabled && !s.vblank_pending);
+            let has_active_output = rt.outputs.values().any(DrmOutputSlot::is_active);
+            if rt.session_active && has_active_output {
+                let any_slot_not_pending = rt
+                    .outputs
+                    .values()
+                    .any(|s| s.is_active() && !s.vblank_pending);
                 if any_slot_not_pending {
                     animating = rt.state.tick_animations();
                     if rt.state.take_needs_redraw() {
@@ -2726,7 +2807,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         .outputs
                         .values()
                         .filter(|slot| {
-                            if !slot.enabled || slot.vblank_pending {
+                            if !slot.is_active() || slot.vblank_pending {
                                 return false;
                             }
                             let pending_panel_render = shell_pending
@@ -2759,7 +2840,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         let any_hw_cursor_active = rt
                             .outputs
                             .values()
-                            .any(|s| s.enabled && s.hw_cursor.is_active());
+                            .any(|s| s.is_active() && s.hw_cursor.is_active());
                         rt.state.process_wgpu_captures(
                             &mut rt.scene,
                             &mut rt.panel_host,
@@ -2771,8 +2852,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
                 // Pace empty-damage visible Wayland client `wl_surface.frame` callbacks per output
                 // at each output's native refresh rate so mixed-refresh monitors never stall.
-                let any_vblank_still_pending =
-                    rt.outputs.values().any(|s| s.enabled && s.vblank_pending);
+                let any_vblank_still_pending = rt
+                    .outputs
+                    .values()
+                    .any(|s| s.is_active() && s.vblank_pending);
                 if !any_vblank_still_pending {
                     rt.state.shell.flush_frame_dones();
                     rt.state.rune_surfaces.flush_frame_dones();
@@ -2780,7 +2863,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 let idle_output_ids: Vec<(OutputId, Option<OutputId>)> = rt
                     .outputs
                     .values()
-                    .filter(|s| s.enabled && !s.vblank_pending)
+                    .filter(|s| s.is_active() && !s.vblank_pending)
                     .map(|s| (s.output_id, s.mirror_of))
                     .collect();
                 for (output_id, mirror_source) in idle_output_ids {
@@ -2815,9 +2898,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     rt.last_inactive_frame_cb = Instant::now();
                 }
             } else {
-                // While switched away to another VT or while all physical outputs are temporarily
-                // unplugged (e.g. KVM switch), never leave `kylver-shell` or explicit-sync Wayland
-                // clients blocked on pending commits or release timeline points.
+                // While switched away to another VT, while all physical outputs are sleeping in
+                // DPMS off, or while unplugged (e.g. KVM switch), never leave `kylver-shell` or
+                // explicit-sync Wayland clients blocked on pending commits or release timeline points.
                 signal_all_surface_explicit_sync_points(&rt.state);
                 rt.state.ack_headless_shell_frames();
                 rt.state.shell.flush_frame_dones();
@@ -3007,6 +3090,7 @@ fn create_drm_output_slot(
     );
     let ctm = DrmCtmController::probe(drm, crtc_handle);
     let gamma = DrmGammaController::probe(drm, crtc_handle);
+    let dpms_prop = DrmConnectorDpms::probe(drm, disc.connector);
     let supports_in_fence = query_primary_plane_in_fence_support(&drm_surface);
     let scanout_config = negotiate_scanout_format(
         &primary_plane_formats,
@@ -3047,6 +3131,7 @@ fn create_drm_output_slot(
         hw_cursor,
         ctm,
         gamma,
+        dpms_prop,
         supports_in_fence,
         scanout_config,
         gbm_swapchain,
@@ -3057,6 +3142,7 @@ fn create_drm_output_slot(
         current_frame: None,
         pending_frame: None,
         vblank_pending: false,
+        dpms_off: false,
         needs_redraw: true,
         first_frame: true,
         last_frame_direct_scanout: false,
@@ -3167,6 +3253,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.hw_cursor.release();
             slot.ctm.reset(&rt.drm, slot.crtc);
             slot.gamma.reset(&rt.drm, slot.crtc);
+            rt.dpms.unregister_output(&slot.name);
             rt.crtc_to_output.remove(&slot.crtc);
             drop(slot);
             flush_overlay_frame_dones(&rt.state, overlay_dones);
@@ -3313,6 +3400,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.hw_cursor.release();
             slot.ctm.reset(&rt.drm, slot.crtc);
             slot.gamma.reset(&rt.drm, slot.crtc);
+            rt.dpms.unregister_output(&slot.name);
             rt.crtc_to_output.remove(&slot.crtc);
             drop(slot);
             flush_overlay_frame_dones(&rt.state, overlay_dones);
@@ -3323,7 +3411,11 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
     for slot_id in rescue_disabled_slots {
         let mut gamma_size = 0_u32;
         if let Some(slot) = rt.outputs.get_mut(&slot_id) {
+            let _ = slot
+                .dpms_prop
+                .set_power(&rt.drm, slot.connector, OutputPowerState::On);
             slot.enabled = true;
+            slot.dpms_off = false;
             slot.hw_cursor.reinitialize();
             slot.current_frame = None;
             slot.pending_frame = None;
@@ -3543,11 +3635,21 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
         }
     }
 
-    // 5. Refresh mirror targets, output management, XWayland scale, pointer clamp, cursors, color,
-    //    and shell snapshots.
+    // 5. Refresh mirror targets, DPMS output registration, output management, XWayland scale,
+    //    pointer clamp, cursors, color, and shell snapshots.
     for (&output_id, slot) in &mut rt.outputs {
         slot.mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
         if slot.enabled {
+            let power_state = if slot.dpms_off {
+                OutputPowerState::Off
+            } else {
+                OutputPowerState::On
+            };
+            rt.dpms.register_output(&slot.name, power_state);
+        } else {
+            rt.dpms.unregister_output(&slot.name);
+        }
+        if slot.is_active() {
             slot.needs_redraw = true;
             slot.last_night_light_sync = None;
         }
@@ -3560,9 +3662,299 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
     rt.state.push_shell_state_snapshot();
 }
 
-/// Synchronizes hardware cursor planes across all DRM output slots so ONLY the single enabled
-/// independent output containing `rt.state.pointer_location` activates its hardware cursor plane
-/// while every other output cleanly hides its cursor plane.
+/// Pure policy check returning `true` when `SessionEvent::ActivateSession` must lock the session
+/// before presenting an unlocked frame.
+const fn should_lock_on_vt_return(lock_on_vt_return: bool, is_locked: bool) -> bool {
+    lock_on_vt_return && !is_locked
+}
+
+/// Classifies a Smithay [`InputEvent`] into its [`InputWakeKind`] and optional keyboard tuple
+/// `(raw_xkb_keycode, key_state, is_printable)` for DPMS wake and locked wake-keystroke hygiene.
+///
+/// Only `KeyState::Pressed` and `ButtonState::Pressed` classify as wake-triggering input;
+/// `Released` events classify as [`InputWakeKind::Other`] so releasing a key/button held when
+/// DPMS engaged never wakes sleeping displays, while still returning keyboard key info so
+/// suppressed wake-key releases are matched cleanly.
+fn classify_drm_input_wake<B: InputBackend>(
+    event: &InputEvent<B>,
+    non_shift_mod_held: bool,
+) -> (InputWakeKind, Option<(u32, KeyState, bool)>) {
+    match event {
+        InputEvent::Keyboard { event } => {
+            let raw_keycode = event.key_code().raw();
+            let evdev = raw_keycode.saturating_sub(8);
+            let key_state = event.state();
+            let (evdev_kind, is_printable) = classify_evdev_key_wake(evdev, non_shift_mod_held);
+            let wake_kind = match key_state {
+                KeyState::Pressed => evdev_kind,
+                KeyState::Released => InputWakeKind::Other,
+            };
+            (wake_kind, Some((raw_keycode, key_state, is_printable)))
+        }
+        InputEvent::PointerButton { event } => match event.state() {
+            ButtonState::Pressed => (InputWakeKind::Pointer, None),
+            ButtonState::Released => (InputWakeKind::Other, None),
+        },
+        InputEvent::PointerMotion { .. }
+        | InputEvent::PointerMotionAbsolute { .. }
+        | InputEvent::PointerAxis { .. }
+        | InputEvent::GestureSwipeBegin { .. }
+        | InputEvent::GestureSwipeUpdate { .. }
+        | InputEvent::GestureSwipeEnd { .. }
+        | InputEvent::GesturePinchBegin { .. }
+        | InputEvent::GesturePinchUpdate { .. }
+        | InputEvent::GesturePinchEnd { .. }
+        | InputEvent::GestureHoldBegin { .. }
+        | InputEvent::GestureHoldEnd { .. } => (InputWakeKind::Pointer, None),
+        InputEvent::TouchDown { .. }
+        | InputEvent::TouchMotion { .. }
+        | InputEvent::TouchUp { .. }
+        | InputEvent::TouchCancel { .. }
+        | InputEvent::TouchFrame { .. } => (InputWakeKind::Touch, None),
+        InputEvent::TabletToolAxis { .. }
+        | InputEvent::TabletToolProximity { .. }
+        | InputEvent::TabletToolTip { .. }
+        | InputEvent::TabletToolButton { .. } => (InputWakeKind::Tablet, None),
+        InputEvent::SwitchToggle { event } => match (event.switch(), event.state()) {
+            (Some(Switch::Lid), SwitchState::On) => (InputWakeKind::LidClose, None),
+            (Some(Switch::Lid), SwitchState::Off) => (InputWakeKind::LidOpen, None),
+            _ => (InputWakeKind::Other, None),
+        },
+        InputEvent::DeviceAdded { .. }
+        | InputEvent::DeviceRemoved { .. }
+        | InputEvent::Special { .. } => (InputWakeKind::Other, None),
+    }
+}
+
+/// Powers off matching enabled [`DrmOutputSlot`]s (`On -> Off`) by releasing hardware cursor
+/// planes, flushing pending overlay/shell/rune `frame_done` acknowledgements, clearing
+/// pending/current frames, calling `drm_surface.clear()` (CRTC `ACTIVE=0`) + best-effort
+/// connector `"DPMS"` = `3`, and marking `slot.dpms_off = true`.
+///
+/// When `internal_only` is `true`, only internal panels (`eDP-*`/`LVDS-*`/`DSI-*`) are powered
+/// off (clamshell mode) while external outputs remain active.
+fn power_off_drm_slots(rt: &mut DrmRuntime, internal_only: bool, now: Instant) -> bool {
+    let mut pending_overlay_dones = Vec::new();
+    let mut powered_off_any = false;
+
+    for (&output_id, slot) in &mut rt.outputs {
+        if !slot.enabled || slot.dpms_off {
+            continue;
+        }
+        if internal_only && !is_internal_connector(&slot.name) {
+            continue;
+        }
+
+        slot.hw_cursor.release();
+        pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
+        slot.current_frame = None;
+        slot.pending_frame = None;
+        slot.active_overlay_planes.clear();
+        slot.last_frame_direct_scanout = false;
+        if let Err(err) = slot.drm_surface.clear() {
+            warn!(
+                ?output_id,
+                connector = %slot.name,
+                error = %err,
+                "failed to clear DRM surface while powering output off for DPMS"
+            );
+        }
+        if let Err(err) = slot
+            .dpms_prop
+            .set_power(&rt.drm, slot.connector, OutputPowerState::Off)
+        {
+            debug!(
+                ?output_id,
+                connector = %slot.name,
+                error = %err,
+                "best-effort DRM connector DPMS=Off property update failed"
+            );
+        }
+        slot.dpms_off = true;
+        slot.vblank_pending = false;
+        slot.needs_redraw = false;
+        rt.dpms
+            .mark_output_state(&slot.name, OutputPowerState::Off, now);
+        powered_off_any = true;
+        info!(
+            ?output_id,
+            connector = %slot.name,
+            internal_only,
+            "powered off DRM output slot via DPMS"
+        );
+    }
+
+    if powered_off_any {
+        flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
+        rt.overlay_fb_cache.clear();
+        rt.state.shell.flush_frame_dones();
+        rt.state.rune_surfaces.flush_frame_dones();
+        if !rt.outputs.values().any(DrmOutputSlot::is_active) {
+            signal_all_surface_explicit_sync_points(&rt.state);
+            rt.state.ack_headless_shell_frames();
+        }
+        sync_all_hw_cursors(rt);
+    }
+
+    powered_off_any
+}
+
+/// Wakes sleeping enabled [`DrmOutputSlot`]s (`Off -> On`), setting connector `"DPMS"` = `0`
+/// best-effort, resetting `drm_surface` state, reinitializing `hw_cursor`, restoring CTM/gamma
+/// state, and scheduling an immediate first-frame commit (`first_frame = true`, `needs_redraw =
+/// true`).
+///
+/// When `wake_kind` is `Some(kind)`, respects clamshell lid suppression via
+/// [`DpmsController::connector_eligible_for_wake`] and arms first-wake keystroke swallowing if
+/// locked. When `None` (explicit `Action::SetDpms(DpmsMode::On)`), wakes all sleeping enabled
+/// outputs.
+fn wake_drm_slots(rt: &mut DrmRuntime, wake_kind: Option<InputWakeKind>, now: Instant) -> bool {
+    let mut woke_any = false;
+
+    for (&output_id, slot) in &mut rt.outputs {
+        if !slot.enabled || !slot.dpms_off {
+            continue;
+        }
+        if let Some(kind) = wake_kind
+            && !rt.dpms.connector_eligible_for_wake(&slot.name, kind)
+        {
+            continue;
+        }
+
+        if let Err(err) = slot
+            .dpms_prop
+            .set_power(&rt.drm, slot.connector, OutputPowerState::On)
+        {
+            debug!(
+                ?output_id,
+                connector = %slot.name,
+                error = %err,
+                "best-effort DRM connector DPMS=On property update failed"
+            );
+        }
+        if let Err(err) = slot.drm_surface.reset_state() {
+            warn!(
+                ?output_id,
+                connector = %slot.name,
+                error = %err,
+                "failed to reset DRM surface state during DPMS wake"
+            );
+        }
+        slot.dpms_off = false;
+        slot.vblank_pending = false;
+        slot.current_frame = None;
+        slot.pending_frame = None;
+        slot.active_overlay_planes.clear();
+        slot.last_frame_direct_scanout = false;
+        slot.hw_cursor.reinitialize();
+        slot.ctm.reset(&rt.drm, slot.crtc);
+        let active_lut = rt.state.gamma_control.active_lut(output_id).cloned();
+        slot.gamma
+            .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
+        slot.last_night_light_sync = None;
+        slot.first_frame = true;
+        slot.needs_redraw = true;
+        rt.dpms
+            .mark_output_state(&slot.name, OutputPowerState::On, now);
+        woke_any = true;
+        info!(
+            ?output_id,
+            connector = %slot.name,
+            ?wake_kind,
+            "woke DRM output slot from DPMS off"
+        );
+    }
+
+    if woke_any {
+        if wake_kind.is_some() {
+            rt.dpms.record_wake(now, rt.state.core.is_locked());
+        } else {
+            rt.dpms.clear_wake_key_swallow();
+        }
+        sync_all_hw_cursors(rt);
+        sync_drm_gamma_and_night_light(rt);
+    }
+
+    woke_any
+}
+
+/// Synchronizes hardware DRM output DPMS state whenever `rt.state.core.is_dpms_on()` changed
+/// (e.g. from IPC, idle automation, or `kylver_shell_v1`).
+fn sync_drm_dpms_from_core(rt: &mut DrmRuntime) {
+    let core_dpms_on = rt.state.core.is_dpms_on();
+    if core_dpms_on == rt.last_core_dpms_on {
+        return;
+    }
+    rt.last_core_dpms_on = core_dpms_on;
+    let now = Instant::now();
+    if core_dpms_on {
+        let _ = wake_drm_slots(rt, None, now);
+    } else {
+        let _ = power_off_drm_slots(rt, false, now);
+    }
+}
+
+/// Applies the configured laptop lid-switch policy on `Switch::Lid` (`On` = closed, `Off` = open).
+fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, now: Instant) {
+    rt.dpms.set_lid_closed(lid_closed);
+    if !lid_closed {
+        info!("laptop lid opened; waking sleeping DRM outputs");
+        let _ = wake_drm_slots(rt, Some(InputWakeKind::LidOpen), now);
+        if !rt.state.core.is_dpms_on() {
+            rt.state.dispatch(Action::SetDpms(DpmsMode::On));
+            rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+        }
+        rt.mark_all_enabled_outputs_dirty();
+        return;
+    }
+
+    let has_external = has_external_connected_display(
+        rt.outputs
+            .values()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.as_str()),
+    );
+    let outcome = evaluate_lid_close_policy(rt.lock_policy.lid_close_action, has_external);
+    info!(
+        configured = rt.lock_policy.lid_close_action.as_str(),
+        has_external,
+        ?outcome,
+        "laptop lid closed; applying lid-close power policy"
+    );
+
+    match outcome {
+        LidCloseOutcome::DisableInternalPanel => {
+            let _ = power_off_drm_slots(rt, true, now);
+        }
+        LidCloseOutcome::LockOnly => {
+            if !rt.state.core.is_locked() {
+                rt.state.dispatch(Action::LockSession);
+            }
+            let _ = power_off_drm_slots(rt, true, now);
+            if !rt.outputs.values().any(DrmOutputSlot::is_active) && rt.state.core.is_dpms_on() {
+                rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+                rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+            }
+            rt.mark_all_enabled_outputs_dirty();
+        }
+        LidCloseOutcome::LockAndSuspend => {
+            if !rt.state.core.is_locked() {
+                rt.state.dispatch(Action::LockSession);
+            }
+            let _ = power_off_drm_slots(rt, false, now);
+            if rt.state.core.is_dpms_on() {
+                rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+                rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+            }
+            debug!("lid-close LockAndSuspend requested (logind Suspend bridge wired in WP-02-5)");
+        }
+        LidCloseOutcome::Ignore => {}
+    }
+}
+
+/// Synchronizes hardware cursor planes across all DRM output slots so ONLY the single enabled,
+/// powered-on independent output containing `rt.state.pointer_location` activates its hardware
+/// cursor plane while every other output cleanly hides its cursor plane.
 fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
     let ssd_icon = rt.scene.ssd_hover.cursor_icon();
     let descriptors: Vec<(OutputId, Rect, bool, bool)> = rt
@@ -3572,7 +3964,7 @@ fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
             (
                 slot.output_id,
                 slot.logical_rect(&rt.state),
-                slot.enabled,
+                slot.is_active(),
                 slot.mirror_of.is_some(),
             )
         })
@@ -3580,7 +3972,7 @@ fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
     let owner_id = select_cursor_owner_output(&descriptors, rt.state.pointer_location);
 
     for slot in rt.outputs.values_mut() {
-        if !slot.enabled {
+        if !slot.is_active() {
             slot.hw_cursor.hide();
             continue;
         }
@@ -3603,6 +3995,52 @@ fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
 
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
     const BTN_LEFT: u32 = 0x110;
+
+    let now = Instant::now();
+    if let InputEvent::SwitchToggle { ref event } = event
+        && SwitchToggleEvent::switch(event) == Some(Switch::Lid)
+    {
+        handle_lid_switch_toggle(rt, SwitchToggleEvent::state(event) == SwitchState::On, now);
+        return;
+    }
+
+    let non_shift_mod_held =
+        rt.state.modifiers.ctrl || rt.state.modifiers.alt || rt.state.modifiers.logo;
+    let (wake_kind, key_info) = classify_drm_input_wake(&event, non_shift_mod_held);
+
+    // Swallow the matching release of a previously swallowed locked wake keystroke.
+    if let Some((raw_keycode, KeyState::Released, _)) = key_info
+        && rt.dpms.take_swallowed_wake_keycode(raw_keycode)
+    {
+        return;
+    }
+
+    // Wake sleeping wake-eligible outputs on qualifying user input.
+    if rt.dpms.should_wake_on_input(wake_kind) {
+        let woke = wake_drm_slots(rt, Some(wake_kind), now);
+        if woke && !rt.state.core.is_dpms_on() {
+            rt.state.dispatch(Action::SetDpms(DpmsMode::On));
+            rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+        }
+    }
+
+    // When waking while locked, consume the very first wake keystroke (unless an explicit
+    // printable character arrived at or after `dpms_wake_grace`).
+    if let Some((raw_keycode, KeyState::Pressed, is_printable)) = key_info
+        && rt.dpms.has_pending_wake_key_swallow()
+        && rt.dpms.evaluate_wake_key_press(
+            rt.state.core.is_locked(),
+            is_printable,
+            now,
+            raw_keycode,
+        )
+    {
+        debug!(
+            raw_keycode,
+            is_printable, "swallowed first DPMS wake keystroke while session locked"
+        );
+        return;
+    }
 
     if let InputEvent::PointerButton { ref event } = event {
         let button = event.button_code();
@@ -3719,7 +4157,7 @@ fn sync_drm_gamma_and_night_light(rt: &mut DrmRuntime) {
         let Some(slot) = rt.outputs.get_mut(&output_id) else {
             continue;
         };
-        if !slot.enabled {
+        if !slot.is_active() {
             continue;
         }
 
@@ -3991,7 +4429,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
     let Some(mut slot) = rt.outputs.remove(&output_id) else {
         return;
     };
-    if !slot.enabled {
+    if !slot.is_active() {
         rt.outputs.insert(output_id, slot);
         return;
     }
@@ -7194,10 +7632,15 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                     "failed to clear/power off DRM surface while disabling output slot"
                 );
             }
+            let _ = slot
+                .dpms_prop
+                .set_power(&rt.drm, slot.connector, OutputPowerState::Off);
             slot.enabled = false;
+            slot.dpms_off = false;
             slot.mirror_of = None;
             slot.needs_redraw = false;
             slot.last_night_light_sync = None;
+            rt.dpms.unregister_output(&slot.name);
             clear_overlay_cache = true;
             info!(
                 output_id = ?target_id,
@@ -7207,12 +7650,17 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             );
         } else {
             if enable_crtc {
+                let _ = slot
+                    .dpms_prop
+                    .set_power(&rt.drm, slot.connector, OutputPowerState::On);
                 slot.enabled = true;
+                slot.dpms_off = false;
                 slot.hw_cursor.reinitialize();
                 slot.first_frame = true;
                 slot.vblank_pending = false;
                 slot.current_frame = None;
                 slot.pending_frame = None;
+                rt.dpms.register_output(&slot.name, OutputPowerState::On);
             }
 
             let target_mode = find_matching_drm_mode(
@@ -7287,7 +7735,9 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             }
 
             slot.last_night_light_sync = None;
-            slot.needs_redraw = true;
+            if slot.is_active() {
+                slot.needs_redraw = true;
+            }
         }
     }
 
@@ -7324,7 +7774,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         let registry_mirror = rt.state.outputs.get(slot_id).and_then(|m| m.mirror_of);
         if slot.mirror_of != registry_mirror {
             slot.mirror_of = registry_mirror;
-            if slot.enabled {
+            if slot.is_active() {
                 slot.needs_redraw = true;
             }
         }
@@ -9251,5 +9701,226 @@ mod tests {
                 reason: DirectScanoutFallbackReason::SessionLocked,
             }
         );
+    }
+
+    #[test]
+    fn drm_input_wake_classification_and_vt_return_lock_policy() {
+        use std::path::PathBuf;
+
+        use smithay::backend::input::{
+            ButtonState, Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState,
+            KeyboardKeyEvent, Keycode, PointerButtonEvent, Switch, SwitchState, SwitchToggleEvent,
+            UnusedEvent,
+        };
+
+        use super::{classify_drm_input_wake, should_lock_on_vt_return};
+        use crate::dpms::{InputWakeKind, should_wake_on_input};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        struct TestDev;
+        impl Device for TestDev {
+            fn id(&self) -> String {
+                "test-dev".to_owned()
+            }
+            fn name(&self) -> String {
+                "test-dev".to_owned()
+            }
+            fn has_capability(&self, _: DeviceCapability) -> bool {
+                true
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        struct TestBackend;
+        struct TestKeyEv {
+            raw: u32,
+            state: KeyState,
+        }
+        impl Event<TestBackend> for TestKeyEv {
+            fn time(&self) -> u64 {
+                0
+            }
+            fn device(&self) -> TestDev {
+                TestDev
+            }
+        }
+        impl KeyboardKeyEvent<TestBackend> for TestKeyEv {
+            fn key_code(&self) -> Keycode {
+                Keycode::from(self.raw)
+            }
+            fn state(&self) -> KeyState {
+                self.state
+            }
+            fn count(&self) -> u32 {
+                1
+            }
+        }
+
+        struct TestBtnEv {
+            button: u32,
+            state: ButtonState,
+        }
+        impl Event<TestBackend> for TestBtnEv {
+            fn time(&self) -> u64 {
+                0
+            }
+            fn device(&self) -> TestDev {
+                TestDev
+            }
+        }
+        impl PointerButtonEvent<TestBackend> for TestBtnEv {
+            fn button_code(&self) -> u32 {
+                self.button
+            }
+            fn state(&self) -> ButtonState {
+                self.state
+            }
+        }
+
+        struct TestSwitchEv {
+            switch: Option<Switch>,
+            state: SwitchState,
+        }
+        impl Event<TestBackend> for TestSwitchEv {
+            fn time(&self) -> u64 {
+                0
+            }
+            fn device(&self) -> TestDev {
+                TestDev
+            }
+        }
+        impl SwitchToggleEvent<TestBackend> for TestSwitchEv {
+            fn switch(&self) -> Option<Switch> {
+                self.switch
+            }
+            fn state(&self) -> SwitchState {
+                self.state
+            }
+        }
+
+        impl InputBackend for TestBackend {
+            type Device = TestDev;
+            type KeyboardKeyEvent = TestKeyEv;
+            type PointerAxisEvent = UnusedEvent;
+            type PointerButtonEvent = TestBtnEv;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = UnusedEvent;
+            type GestureSwipeUpdateEvent = UnusedEvent;
+            type GestureSwipeEndEvent = UnusedEvent;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = TestSwitchEv;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        // Lid close never wakes; lid open always wakes.
+        let lid_close = InputEvent::<TestBackend>::SwitchToggle {
+            event: TestSwitchEv {
+                switch: Some(Switch::Lid),
+                state: SwitchState::On,
+            },
+        };
+        let (kind, key_info) = classify_drm_input_wake(&lid_close, false);
+        assert_eq!(kind, InputWakeKind::LidClose);
+        assert!(key_info.is_none());
+        assert!(!should_wake_on_input(kind));
+
+        let lid_open = InputEvent::<TestBackend>::SwitchToggle {
+            event: TestSwitchEv {
+                switch: Some(Switch::Lid),
+                state: SwitchState::Off,
+            },
+        };
+        let (kind, _) = classify_drm_input_wake(&lid_open, false);
+        assert_eq!(kind, InputWakeKind::LidOpen);
+        assert!(should_wake_on_input(kind));
+
+        // Printable 'a' (evdev 30 => XKB 38) wakes on Pressed and is marked printable unless
+        // Ctrl/Alt/Logo held; Released NEVER wakes DPMS while still returning key info so
+        // suppressed wake-key releases match cleanly.
+        let key_a_press = InputEvent::<TestBackend>::Keyboard {
+            event: TestKeyEv {
+                raw: 38,
+                state: KeyState::Pressed,
+            },
+        };
+        assert_eq!(
+            classify_drm_input_wake(&key_a_press, false),
+            (InputWakeKind::Keyboard, Some((38, KeyState::Pressed, true)))
+        );
+        assert_eq!(
+            classify_drm_input_wake(&key_a_press, true),
+            (
+                InputWakeKind::Keyboard,
+                Some((38, KeyState::Pressed, false))
+            )
+        );
+
+        let key_a_release = InputEvent::<TestBackend>::Keyboard {
+            event: TestKeyEv {
+                raw: 38,
+                state: KeyState::Released,
+            },
+        };
+        let (rel_kind, rel_info) = classify_drm_input_wake(&key_a_release, false);
+        assert_eq!(rel_kind, InputWakeKind::Other);
+        assert!(!should_wake_on_input(rel_kind));
+        assert_eq!(rel_info, Some((38, KeyState::Released, true)));
+
+        // Pointer button press wakes; pointer button release NEVER wakes DPMS.
+        let btn_press = InputEvent::<TestBackend>::PointerButton {
+            event: TestBtnEv {
+                button: 0x110,
+                state: ButtonState::Pressed,
+            },
+        };
+        assert_eq!(
+            classify_drm_input_wake(&btn_press, false),
+            (InputWakeKind::Pointer, None)
+        );
+        let btn_release = InputEvent::<TestBackend>::PointerButton {
+            event: TestBtnEv {
+                button: 0x110,
+                state: ButtonState::Released,
+            },
+        };
+        let (btn_rel_kind, _) = classify_drm_input_wake(&btn_release, false);
+        assert_eq!(btn_rel_kind, InputWakeKind::Other);
+        assert!(!should_wake_on_input(btn_rel_kind));
+
+        // Hardware KEY_POWER (evdev 116 => XKB 124) must never wake DPMS.
+        let key_power = InputEvent::<TestBackend>::Keyboard {
+            event: TestKeyEv {
+                raw: 124,
+                state: KeyState::Pressed,
+            },
+        };
+        let (power_kind, _) = classify_drm_input_wake(&key_power, false);
+        assert_eq!(power_kind, InputWakeKind::PowerOffKey);
+        assert!(!should_wake_on_input(power_kind));
+
+        // VT-return lock policy triggers only when enabled and currently unlocked.
+        assert!(should_lock_on_vt_return(true, false));
+        assert!(!should_lock_on_vt_return(true, true));
+        assert!(!should_lock_on_vt_return(false, false));
+        assert!(!should_lock_on_vt_return(false, true));
     }
 }

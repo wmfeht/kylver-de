@@ -8,6 +8,7 @@ pub mod capture;
 pub mod ctm;
 pub mod cursor_theme;
 pub mod dbus;
+pub mod dpms;
 pub mod edid;
 pub mod focus;
 pub mod gamma_control;

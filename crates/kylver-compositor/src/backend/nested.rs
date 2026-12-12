@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, Rect, Size};
+use kylver_core::{Action, DpmsMode, Rect, Size};
 use kylver_gpu::{GpuError, MemfdPanelHost, OutputTransform, VulkanHostContext};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::SsdNegotiationPolicy;
@@ -49,6 +49,10 @@ use crate::{
     backend::scene::{OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost},
     build_session_env,
     dbus::DbusBridge,
+    dpms::{
+        DpmsController, InputWakeKind, OutputPowerState, classify_evdev_key_wake,
+        should_wake_on_input,
+    },
     ipc::{IpcServer, resolve_control_socket_path},
     monitors::logical_output_size,
     poll_shell_supervisor,
@@ -351,6 +355,42 @@ pub struct NestedEventOutcome {
     /// `true` when the event (press or matching release) was consumed by in-compositor SSD chrome
     /// rather than forwarded to a Wayland/X11 client surface.
     pub ssd_consumed: bool,
+    /// `true` when this input event woke the nested backend out of simulated DPMS off.
+    pub dpms_woken: bool,
+    /// `true` when this key press or matching release was swallowed by locked DPMS wake-key
+    /// hygiene rather than forwarded to clients.
+    pub wake_key_swallowed: bool,
+}
+
+/// Pure render plan for simulated DPMS parity in the nested `winit` backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestedDpmsRenderAction {
+    /// DPMS is powered on: run normal Stage B scene compositing when dirty.
+    RenderScene,
+    /// DPMS is powered off and the solid-black standby frame has not yet been presented (or needs
+    /// repaint after resize/expose): clear the swapchain to opaque black without compositing.
+    RenderBlackClear,
+    /// DPMS is powered off and the solid-black frame is already displayed: pause all scene
+    /// redraws until wake-on-input or a forced resize/expose repaint.
+    PauseRedraw,
+}
+
+/// Computes the deterministic nested backend render action from `dpms_on`, whether the solid-black
+/// DPMS standby frame has already been presented (`black_presented`), and whether a resize/expose
+/// requires repainting the black standby surface (`force_repaint`).
+#[must_use]
+pub const fn plan_nested_dpms_render(
+    dpms_on: bool,
+    black_presented: bool,
+    force_repaint: bool,
+) -> NestedDpmsRenderAction {
+    if dpms_on {
+        NestedDpmsRenderAction::RenderScene
+    } else if !black_presented || force_repaint {
+        NestedDpmsRenderAction::RenderBlackClear
+    } else {
+        NestedDpmsRenderAction::PauseRedraw
+    }
 }
 
 /// Tracks pointer button codes consumed on press by in-compositor SSD chrome so their matching
@@ -1013,12 +1053,40 @@ pub fn build_nested_output_render_spec(
 /// [`SsdButtonTracker`], routing SSD hover updates and pointer chrome actions while keeping
 /// press/release pairs symmetric and respecting active grabs, `Mod+Drag`, popups, and obstructing
 /// shell panels.
+///
+/// For stateful DPMS wake-keystroke grace and matching key-release suppression across multiple
+/// events, use [`apply_nested_event_with_dpms`].
 pub fn apply_nested_event(
     event: NestedEvent,
     state: &mut KylverState,
     ssd_hover: &mut SsdHoverState,
     ssd_buttons: &mut SsdButtonTracker,
     ssd_policy: SsdNegotiationPolicy,
+) -> NestedEventOutcome {
+    let mut dpms = DpmsController::new();
+    apply_nested_event_with_dpms(
+        event,
+        state,
+        ssd_hover,
+        ssd_buttons,
+        ssd_policy,
+        &mut dpms,
+        Instant::now(),
+    )
+}
+
+/// Applies a translated [`NestedEvent`] using a persistent [`DpmsController`] and monotonic
+/// timestamp `now`, mirroring the bare-metal DRM backend's DPMS wake-on-input, non-waking
+/// `KeyState::Released`/`ButtonState::Released` handling, locked `150 ms` wake-keystroke grace,
+/// and matching wake-key release suppression.
+pub fn apply_nested_event_with_dpms(
+    event: NestedEvent,
+    state: &mut KylverState,
+    ssd_hover: &mut SsdHoverState,
+    ssd_buttons: &mut SsdButtonTracker,
+    ssd_policy: SsdNegotiationPolicy,
+    dpms: &mut DpmsController,
+    now: Instant,
 ) -> NestedEventOutcome {
     let mut outcome = NestedEventOutcome::default();
 
@@ -1047,6 +1115,7 @@ pub fn apply_nested_event(
         NestedEvent::FocusChanged(focused) => {
             if !focused {
                 ssd_buttons.clear();
+                dpms.clear_wake_key_swallow();
                 if ssd_hover.clear() {
                     outcome.needs_redraw = true;
                     outcome.ssd_cursor_icon = Some(SsdCursorIcon::Default);
@@ -1054,6 +1123,92 @@ pub fn apply_nested_event(
             }
         }
         NestedEvent::Input(input) => {
+            let non_shift_mod = state.modifiers.ctrl || state.modifiers.alt || state.modifiers.logo;
+            let (wake_kind, key_info, is_release) = match &input {
+                InputEvent::Keyboard { event } => {
+                    let raw_keycode = event.key_code().raw();
+                    let key_state = event.state();
+                    let (evdev_kind, is_printable) =
+                        classify_evdev_key_wake(event.scancode(), non_shift_mod);
+                    let wake_kind = match key_state {
+                        KeyState::Pressed => evdev_kind,
+                        KeyState::Released => InputWakeKind::Other,
+                    };
+                    (
+                        wake_kind,
+                        Some((raw_keycode, key_state, is_printable)),
+                        key_state == KeyState::Released,
+                    )
+                }
+                InputEvent::PointerButton { event } => {
+                    let btn_state = event.state();
+                    let wake_kind = match btn_state {
+                        ButtonState::Pressed => InputWakeKind::Pointer,
+                        ButtonState::Released => InputWakeKind::Other,
+                    };
+                    (wake_kind, None, btn_state == ButtonState::Released)
+                }
+                InputEvent::PointerMotionAbsolute { .. } | InputEvent::PointerAxis { .. } => {
+                    (InputWakeKind::Pointer, None, false)
+                }
+                _ => (InputWakeKind::Other, None, false),
+            };
+
+            // Swallow the matching `KeyState::Released` of a previously swallowed locked wake key.
+            if let Some((raw_keycode, KeyState::Released, _)) = key_info
+                && dpms.take_swallowed_wake_keycode(raw_keycode)
+            {
+                outcome.wake_key_swallowed = true;
+                return outcome;
+            }
+
+            if !state.core.is_dpms_on() {
+                if should_wake_on_input(wake_kind) {
+                    state.dispatch(Action::SetDpms(DpmsMode::On));
+                    let _ = dpms.apply_mode(DpmsMode::On, now);
+                    dpms.record_wake(now, state.core.is_locked());
+                    outcome.dpms_woken = true;
+                    outcome.needs_redraw = true;
+                } else {
+                    // Never wake DPMS on `KeyState::Released`, `ButtonState::Released`, or
+                    // non-wake hardware keys (`KEY_POWER`). Still forward non-swallowed releases
+                    // so held modifiers/buttons release cleanly without triggering a redraw.
+                    if is_release {
+                        if let InputEvent::PointerButton { event } = input {
+                            let button_code = event.button_code();
+                            if ssd_buttons.take_consumed(button_code) {
+                                outcome.ssd_consumed = true;
+                                if state.core.active_grab().is_some() {
+                                    state.dispatch(Action::EndGrab);
+                                }
+                            } else {
+                                state.handle_input_event::<NestedInputBackend>(
+                                    InputEvent::PointerButton { event },
+                                );
+                            }
+                        } else {
+                            state.handle_input_event::<NestedInputBackend>(input);
+                        }
+                    }
+                    return outcome;
+                }
+            }
+
+            // When waking while locked, consume the very first wake keystroke (unless an explicit
+            // printable character arrived at or after `dpms_wake_grace`).
+            if let Some((raw_keycode, KeyState::Pressed, is_printable)) = key_info
+                && dpms.has_pending_wake_key_swallow()
+                && dpms.evaluate_wake_key_press(
+                    state.core.is_locked(),
+                    is_printable,
+                    now,
+                    raw_keycode,
+                )
+            {
+                outcome.wake_key_swallowed = true;
+                return outcome;
+            }
+
             outcome.needs_redraw = true;
             match input {
                 InputEvent::PointerMotionAbsolute { .. } => {
@@ -1677,7 +1832,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut ssd_buttons = SsdButtonTracker::new();
     let mut pending_events = Vec::with_capacity(32);
     let mut surface_recovery = SurfaceRecoveryState::new();
+    let mut dpms = DpmsController::new();
+    if let Some(primary) = state.primary_output() {
+        dpms.register_output(&primary.info.name, OutputPowerState::On);
+    }
+    let mut last_core_dpms_on = state.core.is_dpms_on();
     let mut needs_redraw = true;
+    let mut dpms_black_presented = false;
+    let mut dpms_force_black_repaint = false;
 
     if let Some(sig) = signal_watcher.drain_signal() {
         info!(
@@ -1712,22 +1874,36 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             let ssd_policy = scene.ssd_negotiation();
             for event in pending_events.drain(..) {
-                let outcome = apply_nested_event(
+                let is_expose = matches!(event, NestedEvent::RedrawRequested);
+                let outcome = apply_nested_event_with_dpms(
                     event,
                     &mut state,
                     &mut scene.ssd_hover,
                     &mut ssd_buttons,
                     ssd_policy,
+                    &mut dpms,
+                    Instant::now(),
                 );
+                if outcome.dpms_woken {
+                    last_core_dpms_on = state.core.is_dpms_on();
+                }
                 if outcome.needs_redraw {
                     needs_redraw = true;
                 }
                 if let Some((w, h)) = outcome.resized {
                     surface_host.resize(panel_host.context(), w, h);
+                    if !state.core.is_dpms_on() {
+                        dpms_force_black_repaint = true;
+                    }
                 } else if outcome.scale_120_changed.is_some() {
                     let (w, h) =
                         sync_nested_window_dimensions(&window, &mut state, &mut input_adapter);
                     surface_host.resize(panel_host.context(), w, h);
+                    if !state.core.is_dpms_on() {
+                        dpms_force_black_repaint = true;
+                    }
+                } else if is_expose && !state.core.is_dpms_on() {
+                    dpms_force_black_repaint = true;
                 }
                 if let Some(icon) = outcome.ssd_cursor_icon {
                     window.set_cursor(map_ssd_cursor_icon(icon));
@@ -1818,28 +1994,52 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 needs_redraw = true;
             }
 
-            let animating = state.tick_animations();
-            if state.take_needs_redraw() {
+            let dpms_on = state.core.is_dpms_on();
+            if dpms_on != last_core_dpms_on {
+                last_core_dpms_on = dpms_on;
+                let mode = if dpms_on { DpmsMode::On } else { DpmsMode::Off };
+                let _ = dpms.apply_mode(mode, Instant::now());
+                if dpms_on {
+                    dpms.clear_wake_key_swallow();
+                }
+            }
+            if dpms_on && dpms_black_presented {
+                dpms_black_presented = false;
+                dpms_force_black_repaint = false;
                 needs_redraw = true;
             }
 
-            let deco_updated = scene.sync_window_decorations(
-                panel_host.context(),
-                panel_host.context_generation(),
-                &mut state,
-            );
-            let wallpaper_updated = scene.sync_wallpaper(&state);
+            let dpms_action =
+                plan_nested_dpms_render(dpms_on, dpms_black_presented, dpms_force_black_repaint);
 
-            let should_render = needs_redraw
-                || animating
-                || state.night_light.is_toggle_ramping()
-                || deco_updated
-                || wallpaper_updated
-                || state.shell.has_pending_commits()
-                || state.shell.any_wants_next_frame()
-                || state.rune_surfaces.has_pending_commits()
-                || state.rune_surfaces.any_wants_next_frame()
-                || scene.has_active_crossfades();
+            let (should_render, render_dpms_black_only) = match dpms_action {
+                NestedDpmsRenderAction::RenderScene => {
+                    let animating = state.tick_animations();
+                    if state.take_needs_redraw() {
+                        needs_redraw = true;
+                    }
+                    let deco_updated = scene.sync_window_decorations(
+                        panel_host.context(),
+                        panel_host.context_generation(),
+                        &mut state,
+                    );
+                    let wallpaper_updated = scene.sync_wallpaper(&state);
+
+                    let dirty = needs_redraw
+                        || animating
+                        || state.night_light.is_toggle_ramping()
+                        || deco_updated
+                        || wallpaper_updated
+                        || state.shell.has_pending_commits()
+                        || state.shell.any_wants_next_frame()
+                        || state.rune_surfaces.has_pending_commits()
+                        || state.rune_surfaces.any_wants_next_frame()
+                        || scene.has_active_crossfades();
+                    (dirty, false)
+                }
+                NestedDpmsRenderAction::RenderBlackClear => (true, true),
+                NestedDpmsRenderAction::PauseRedraw => (false, false),
+            };
 
             let mut trigger_gpu_lost = panel_host.gpu_lost();
             let mut ran_captures = false;
@@ -1921,76 +2121,144 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     let frame_view = frame
                         .texture
                         .create_view(&wgpu::TextureViewDescriptor::default());
-                    let target_spec = build_nested_output_render_spec(&state, surface_host.size());
-                    let render_res = scene.render_output_frame_into_view(
-                        &mut state,
-                        &mut panel_host,
-                        &frame_view,
-                        Some(&frame.texture),
-                        surface_host.format(),
-                        target_spec,
-                        StageBRenderOptions {
-                            include_cursor: false,
-                            exclude_capture_ui: false,
-                            only_window: None,
-                            target_source_key: None,
-                        },
-                    );
-                    drop(frame_view);
 
-                    match render_res {
-                        Ok(_report) => {
-                            // Reuse the rendered swapchain texture directly when `COPY_SRC` is
-                            // supported (before `present()` consumes `frame`).
-                            state.process_wgpu_captures(
-                                &mut scene,
-                                &mut panel_host,
-                                Some((&frame.texture, surface_host.format(), surface_host.size())),
-                                false,
-                            );
-                            ran_captures = true;
+                    if render_dpms_black_only {
+                        let mut encoder = panel_host.context().device().create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor {
+                                label: Some("kylver-nested-dpms-black-clear"),
+                            },
+                        );
+                        {
+                            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("kylver-nested-dpms-black-pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &frame_view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                        }
+                        panel_host
+                            .context()
+                            .queue()
+                            .submit(std::iter::once(encoder.finish()));
+                        drop(frame_view);
 
-                            if panel_host.gpu_lost() {
-                                drop(frame);
-                                trigger_gpu_lost = true;
-                            } else {
-                                window.pre_present_notify();
-                                panel_host.context().queue().present(frame);
-                                panel_host.advance_frame();
-                                let _ = panel_host.reclaim_idle_renderers(120);
-                                state.record_presented_frame();
-                                state.send_frame_callbacks();
-                                state.shell.flush_frame_dones();
-                                state.rune_surfaces.flush_frame_dones();
-                                if suboptimal {
-                                    let (w, h) = sync_nested_window_dimensions(
-                                        &window,
-                                        &mut state,
-                                        &mut input_adapter,
-                                    );
-                                    surface_host.reconfigure_with_size(panel_host.context(), w, h);
-                                    surface_recovery.record_reconfigured();
-                                    needs_redraw = true;
-                                } else {
-                                    needs_redraw = false;
-                                }
+                        if panel_host.gpu_lost() {
+                            drop(frame);
+                            trigger_gpu_lost = true;
+                        } else {
+                            window.pre_present_notify();
+                            panel_host.context().queue().present(frame);
+                            dpms_black_presented = true;
+                            dpms_force_black_repaint = false;
+                            needs_redraw = false;
+                            state.ack_headless_shell_frames();
+                            state.shell.flush_frame_dones();
+                            state.rune_surfaces.flush_frame_dones();
+                            if suboptimal {
+                                let (w, h) = sync_nested_window_dimensions(
+                                    &window,
+                                    &mut state,
+                                    &mut input_adapter,
+                                );
+                                surface_host.reconfigure_with_size(panel_host.context(), w, h);
+                                surface_recovery.record_reconfigured();
+                                dpms_force_black_repaint = true;
                             }
                         }
-                        Err(GpuError::DeviceLost) => {
-                            drop(frame);
-                            warn!("Stage B nested render returned GpuError::DeviceLost");
-                            trigger_gpu_lost = true;
-                        }
-                        Err(err) => {
-                            drop(frame);
-                            warn!(error = %err, "Stage B nested frame render failed");
-                            if panel_host.gpu_lost() {
+                    } else {
+                        let target_spec =
+                            build_nested_output_render_spec(&state, surface_host.size());
+                        let render_res = scene.render_output_frame_into_view(
+                            &mut state,
+                            &mut panel_host,
+                            &frame_view,
+                            Some(&frame.texture),
+                            surface_host.format(),
+                            target_spec,
+                            StageBRenderOptions {
+                                include_cursor: false,
+                                exclude_capture_ui: false,
+                                only_window: None,
+                                target_source_key: None,
+                            },
+                        );
+                        drop(frame_view);
+
+                        match render_res {
+                            Ok(_report) => {
+                                // Reuse the rendered swapchain texture directly when `COPY_SRC` is
+                                // supported (before `present()` consumes `frame`).
+                                state.process_wgpu_captures(
+                                    &mut scene,
+                                    &mut panel_host,
+                                    Some((
+                                        &frame.texture,
+                                        surface_host.format(),
+                                        surface_host.size(),
+                                    )),
+                                    false,
+                                );
+                                ran_captures = true;
+
+                                if panel_host.gpu_lost() {
+                                    drop(frame);
+                                    trigger_gpu_lost = true;
+                                } else {
+                                    window.pre_present_notify();
+                                    panel_host.context().queue().present(frame);
+                                    panel_host.advance_frame();
+                                    let _ = panel_host.reclaim_idle_renderers(120);
+                                    state.record_presented_frame();
+                                    state.send_frame_callbacks();
+                                    state.shell.flush_frame_dones();
+                                    state.rune_surfaces.flush_frame_dones();
+                                    if suboptimal {
+                                        let (w, h) = sync_nested_window_dimensions(
+                                            &window,
+                                            &mut state,
+                                            &mut input_adapter,
+                                        );
+                                        surface_host.reconfigure_with_size(
+                                            panel_host.context(),
+                                            w,
+                                            h,
+                                        );
+                                        surface_recovery.record_reconfigured();
+                                        needs_redraw = true;
+                                    } else {
+                                        needs_redraw = false;
+                                    }
+                                }
+                            }
+                            Err(GpuError::DeviceLost) => {
+                                drop(frame);
+                                warn!("Stage B nested render returned GpuError::DeviceLost");
                                 trigger_gpu_lost = true;
+                            }
+                            Err(err) => {
+                                drop(frame);
+                                warn!(error = %err, "Stage B nested frame render failed");
+                                if panel_host.gpu_lost() {
+                                    trigger_gpu_lost = true;
+                                }
                             }
                         }
                     }
                 }
             } else {
+                if !dpms_on {
+                    state.ack_headless_shell_frames();
+                }
                 state.shell.flush_frame_dones();
                 state.rune_surfaces.flush_frame_dones();
             }
@@ -3332,5 +3600,321 @@ mod tests {
         assert_eq!(transient.physical_size, (1500, 900));
         assert_eq!(transient.transform, OutputTransform::Rotate90);
         assert_eq!(transient.logical_rect, Rect::new(0.0, 0.0, 600.0, 1000.0));
+    }
+
+    #[test]
+    fn nested_dpms_render_plan_presents_black_once_then_pauses_until_wake() {
+        // Powered on -> render normal Stage B scene.
+        assert_eq!(
+            plan_nested_dpms_render(true, false, false),
+            NestedDpmsRenderAction::RenderScene
+        );
+        assert_eq!(
+            plan_nested_dpms_render(true, true, false),
+            NestedDpmsRenderAction::RenderScene
+        );
+
+        // Powered off before first black frame -> clear swapchain to solid black.
+        assert_eq!(
+            plan_nested_dpms_render(false, false, false),
+            NestedDpmsRenderAction::RenderBlackClear
+        );
+
+        // Powered off after black frame presented -> pause scene redraws completely.
+        assert_eq!(
+            plan_nested_dpms_render(false, true, false),
+            NestedDpmsRenderAction::PauseRedraw
+        );
+
+        // Resize or expose while powered off -> re-clear solid black, never render scene.
+        assert_eq!(
+            plan_nested_dpms_render(false, true, true),
+            NestedDpmsRenderAction::RenderBlackClear
+        );
+    }
+
+    #[test]
+    fn nested_dpms_off_wakes_on_qualifying_input_and_ignores_power_key() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-nested-dpms-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        let mut adapter = NestedInputAdapter::new(1280, 720, false);
+        let mut ssd_hover = SsdHoverState::default();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let ssd_policy = SsdNegotiationPolicy::default();
+
+        // Enter simulated DPMS off.
+        state.dispatch(Action::SetDpms(DpmsMode::Off));
+        assert!(!state.core.is_dpms_on());
+
+        // Hardware KEY_POWER (evdev 116) must NOT wake DPMS.
+        let power_ev = NestedEvent::Input(InputEvent::Keyboard {
+            event: NestedKeyboardEvent {
+                time_us: 100,
+                scancode: 116,
+                count: 1,
+                state: KeyState::Pressed,
+            },
+        });
+        let power_outcome = apply_nested_event(
+            power_ev,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+        );
+        assert!(!power_outcome.dpms_woken);
+        assert!(!state.core.is_dpms_on());
+
+        // Pointer motion wakes DPMS cleanly back to On and marks redraw.
+        let pointer_ev = adapter.translate_cursor_moved(PhysicalPosition::new(320.0, 240.0), 200);
+        let pointer_outcome = apply_nested_event(
+            pointer_ev,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+        );
+        assert!(pointer_outcome.dpms_woken);
+        assert!(pointer_outcome.needs_redraw);
+        assert!(state.core.is_dpms_on());
+
+        // While locked + DPMS off, a key press wakes DPMS and is swallowed along with its
+        // matching release via `DpmsController`, while subsequent keys pass through.
+        let mut dpms = DpmsController::new();
+        let t0 = Instant::now();
+        state.dispatch(Action::LockSession);
+        state.dispatch(Action::SetDpms(DpmsMode::Off));
+        let _ = dpms.apply_mode(DpmsMode::Off, t0);
+        assert!(state.core.is_locked());
+        assert!(!state.core.is_dpms_on());
+
+        let key_press = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyA),
+                ElementState::Pressed,
+                false,
+                false,
+                300,
+            )
+            .expect("translate KeyA press");
+        let press_outcome = apply_nested_event_with_dpms(
+            key_press,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0,
+        );
+        assert!(press_outcome.dpms_woken);
+        assert!(press_outcome.needs_redraw);
+        assert!(press_outcome.wake_key_swallowed);
+        assert!(state.core.is_dpms_on());
+
+        // Matching release of the swallowed wake key MUST also be swallowed.
+        let key_release = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyA),
+                ElementState::Released,
+                false,
+                false,
+                310,
+            )
+            .expect("translate KeyA release");
+        let release_outcome = apply_nested_event_with_dpms(
+            key_release,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(10),
+        );
+        assert!(!release_outcome.dpms_woken);
+        assert!(release_outcome.wake_key_swallowed);
+
+        // Subsequent key press + release passes through cleanly (not swallowed).
+        let next_press = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyB),
+                ElementState::Pressed,
+                false,
+                false,
+                320,
+            )
+            .expect("translate KeyB press");
+        let next_press_outcome = apply_nested_event_with_dpms(
+            next_press,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(!next_press_outcome.wake_key_swallowed);
+        assert!(next_press_outcome.needs_redraw);
+
+        let next_release = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyB),
+                ElementState::Released,
+                false,
+                false,
+                330,
+            )
+            .expect("translate KeyB release");
+        let next_release_outcome = apply_nested_event_with_dpms(
+            next_release,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(30),
+        );
+        assert!(!next_release_outcome.wake_key_swallowed);
+    }
+
+    #[test]
+    fn nested_dpms_key_and_button_releases_never_wake_and_release_modifiers_cleanly() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-nested-dpms-release-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        let mut adapter = NestedInputAdapter::new(1280, 720, false);
+        let mut ssd_hover = SsdHoverState::default();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let ssd_policy = SsdNegotiationPolicy::default();
+        let mut dpms = DpmsController::new();
+        let t0 = Instant::now();
+
+        // Press Left Alt while awake so `state.modifiers.alt == true`.
+        let alt_press = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::AltLeft),
+                ElementState::Pressed,
+                false,
+                false,
+                100,
+            )
+            .expect("translate AltLeft press");
+        let _ = apply_nested_event_with_dpms(
+            alt_press,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0,
+        );
+        assert!(state.modifiers.alt);
+
+        // Engage simulated DPMS off while Alt is still physically held.
+        state.dispatch(Action::SetDpms(DpmsMode::Off));
+        let _ = dpms.apply_mode(DpmsMode::Off, t0);
+        assert!(!state.core.is_dpms_on());
+
+        // Releasing Alt while DPMS is off must NOT wake DPMS and must NOT trigger a redraw,
+        // yet MUST release the held Alt modifier in `KylverState`.
+        let alt_release = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::AltLeft),
+                ElementState::Released,
+                false,
+                false,
+                200,
+            )
+            .expect("translate AltLeft release");
+        let alt_rel_outcome = apply_nested_event_with_dpms(
+            alt_release,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(10),
+        );
+        assert!(!alt_rel_outcome.dpms_woken);
+        assert!(!alt_rel_outcome.needs_redraw);
+        assert!(!state.core.is_dpms_on());
+        assert!(
+            !state.modifiers.alt,
+            "non-swallowed KeyState::Released while DPMS off must still clear held modifiers"
+        );
+
+        // Pointer button release while DPMS is off must likewise NOT wake DPMS or request redraw.
+        let btn_release =
+            adapter.translate_mouse_button(MouseButton::Left, ElementState::Released, 250);
+        let btn_rel_outcome = apply_nested_event_with_dpms(
+            btn_release,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(!btn_rel_outcome.dpms_woken);
+        assert!(!btn_rel_outcome.needs_redraw);
+        assert!(!state.core.is_dpms_on());
+
+        // Pointer wake while locked arms the 150 ms grace window: printable key at +200 ms passes
+        // through without being swallowed.
+        state.dispatch(Action::LockSession);
+        let wake_move = adapter.translate_cursor_moved(PhysicalPosition::new(100.0, 100.0), 300);
+        let t_wake = t0 + Duration::from_millis(50);
+        let wake_outcome = apply_nested_event_with_dpms(
+            wake_move,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t_wake,
+        );
+        assert!(wake_outcome.dpms_woken);
+        assert!(state.core.is_dpms_on());
+        assert!(dpms.has_pending_wake_key_swallow());
+
+        let after_grace_press = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyA),
+                ElementState::Pressed,
+                false,
+                false,
+                500,
+            )
+            .expect("translate KeyA after grace");
+        let after_grace_outcome = apply_nested_event_with_dpms(
+            after_grace_press,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t_wake + Duration::from_millis(200),
+        );
+        assert!(
+            !after_grace_outcome.wake_key_swallowed,
+            "explicit printable character after 150 ms grace must pass through"
+        );
+        assert!(after_grace_outcome.needs_redraw);
     }
 }

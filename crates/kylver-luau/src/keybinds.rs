@@ -208,6 +208,13 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         default_chord: "Mod+Next",
     },
     KeybindSpec {
+        id: "session_lock",
+        category: KeybindCategory::WorkspacesSession,
+        label: "Lock Session",
+        description: "Lock the active Kylver desktop session.",
+        default_chord: "Mod+Escape",
+    },
+    KeybindSpec {
         id: "session_quit",
         category: KeybindCategory::WorkspacesSession,
         label: "Quit Session",
@@ -440,6 +447,7 @@ fn format_key_name(canonical: &str) -> String {
         "bracketright" => "BracketRight".to_owned(),
         "home" => "Home".to_owned(),
         "end" => "End".to_owned(),
+        "xf86screensaver" => "XF86ScreenSaver".to_owned(),
         other
             if other.starts_with('f')
                 && other.len() >= 2
