@@ -14,6 +14,9 @@ use kylver_compositor::{
     BackendKind, CompositorConfig, HeadlessHandle, HeadlessWindowPose, spawn_headless,
 };
 use kylver_core::{DEFAULT_OVERVIEW_LABEL_GAP, KeyChord, Size, WindowId};
+use kylver_protocol::ipc::{
+    ControlRequest, ControlResponse, MonitorCommand, OutputSummary, send_request,
+};
 use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine};
 use kylver_tokens::SemanticTokens;
 use rustix::fs::MemfdFlags;
@@ -26,9 +29,12 @@ use wayland_client::{
         wl_surface,
     },
 };
-use wayland_protocols::xdg::{
-    decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
-    shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
+use wayland_protocols::{
+    wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+    xdg::{
+        decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
+        shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
+    },
 };
 
 struct TestHarness {
@@ -44,6 +50,7 @@ impl TestHarness {
     fn start_with_layout(size: Size, active_layout: Option<&str>) -> Self {
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
         let sock = tmp.path().join("kylver-test.sock");
+        let control = tmp.path().join("kylver-control.sock");
         let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
         let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
         let config = CompositorConfig {
@@ -54,6 +61,7 @@ impl TestHarness {
             workflows_dir: Some(workflows_dir),
             active_layout: active_layout.map(ToOwned::to_owned),
             user_theme_path: Some(tmp.path().join("theme.toml")),
+            control_socket: Some(control),
             ..CompositorConfig::default()
         };
         let handle = spawn_headless(config).expect("spawn headless compositor");
@@ -95,6 +103,25 @@ struct PopupEvents {
     dismissed: bool,
 }
 
+/// Client-side identity for surfaces whose `wl_surface.enter` / scale events this test records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SurfaceTrack {
+    Toplevel,
+    Cursor,
+    DndIcon,
+}
+
+#[derive(Debug, Default, Clone)]
+struct SurfaceFeedback {
+    enter_count: usize,
+    leave_count: usize,
+    /// `wl_surface.enter` named the `wl_output` this client bound.
+    entered_known_output: bool,
+    buffer_scales: Vec<i32>,
+    /// `wp_fractional_scale_v1.preferred_scale` values, in 1/120ths (`120` = 1.0).
+    fractional_scales: Vec<u32>,
+}
+
 #[derive(Default)]
 struct TestClient {
     globals: HashSet<String>,
@@ -106,6 +133,15 @@ struct TestClient {
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pointer: Option<wl_pointer::WlPointer>,
     data_device: Option<wl_data_device::WlDataDevice>,
+    output: Option<wl_output::WlOutput>,
+    output_name: Option<String>,
+    output_scales: Vec<i32>,
+    compositor_global_version: u32,
+    /// `wl_compositor` version actually bound, which is the `wl_surface` version.
+    bound_surface_version: u32,
+    fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    last_enter_serial: Option<u32>,
+    surface_feedback: HashMap<SurfaceTrack, SurfaceFeedback>,
     last_button_press_serial: Option<u32>,
     dnd_offers: Vec<String>,
     active_offer: Option<wl_data_offer::WlDataOffer>,
@@ -142,7 +178,7 @@ impl ManagedTestWindow {
             .as_ref()
             .expect("zxdg_decoration_manager_v1 bound");
 
-        let surface = compositor.create_surface(qh, ());
+        let surface = compositor.create_surface(qh, SurfaceTrack::Toplevel);
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, tag);
         let toplevel = xdg_surface.get_toplevel(qh, tag);
         let decoration = deco_mgr.get_toplevel_decoration(&toplevel, qh, tag);
@@ -226,6 +262,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
             state.globals.insert(interface.clone());
             match interface.as_str() {
                 "wl_compositor" => {
+                    state.compositor_global_version = version;
+                    state.bound_surface_version = version.min(6);
                     state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
                         name,
                         version.min(6),
@@ -270,8 +308,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                     );
                 }
                 "wl_output" => {
-                    let _ =
-                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                    state.output = Some(registry.bind::<wl_output::WlOutput, _, _>(
+                        name,
+                        version.min(4),
+                        qh,
+                        (),
+                    ));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale = Some(registry.bind::<
+                        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+                        _,
+                        _,
+                    >(
+                        name, version.min(1), qh, ()
+                    ));
                 }
                 _ => {}
             }
@@ -374,8 +425,8 @@ wayland_client::delegate_noop!(TestClient: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(TestClient: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(TestClient: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(TestClient: ignore wl_seat::WlSeat);
-wayland_client::delegate_noop!(TestClient: ignore wl_output::WlOutput);
 wayland_client::delegate_noop!(TestClient: ignore wl_data_device_manager::WlDataDeviceManager);
+wayland_client::delegate_noop!(TestClient: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 wayland_client::delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 
 impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
@@ -387,13 +438,84 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Button {
-            serial,
-            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
-            ..
-        } = event
-        {
-            state.last_button_press_serial = Some(serial);
+        match event {
+            wl_pointer::Event::Enter { serial, .. } => {
+                state.last_enter_serial = Some(serial);
+            }
+            wl_pointer::Event::Button {
+                serial,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                state.last_button_press_serial = Some(serial);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_output::Event::Scale { factor } => state.output_scales.push(factor),
+            wl_output::Event::Name { name } => state.output_name = Some(name),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, SurfaceTrack> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        track: &SurfaceTrack,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let known_output = state.output.clone();
+        let feedback = state.surface_feedback.entry(*track).or_default();
+        match event {
+            wl_surface::Event::Enter { output } => {
+                feedback.enter_count += 1;
+                if known_output.is_some_and(|known| known == output) {
+                    feedback.entered_known_output = true;
+                }
+            }
+            wl_surface::Event::Leave { .. } => {
+                feedback.leave_count += 1;
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                feedback.buffer_scales.push(factor);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, SurfaceTrack> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        track: &SurfaceTrack,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state
+                .surface_feedback
+                .entry(*track)
+                .or_default()
+                .fractional_scales
+                .push(scale);
         }
     }
 }
@@ -1748,6 +1870,316 @@ fn headless_wayland_roundtrips_wake_immediately_without_poll_timeout() {
     );
 
     w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+/// Restores `~/.config/kylver/monitors.toml` after the scale IPC, which persists the change.
+struct MonitorsFileRestore {
+    path: Option<std::path::PathBuf>,
+    previous: Option<Vec<u8>>,
+}
+
+impl MonitorsFileRestore {
+    fn capture() -> Self {
+        let path = kylver_compositor::monitors::MonitorConfigStore::default_config_path();
+        let previous = path.as_ref().and_then(|p| std::fs::read(p).ok());
+        Self { path, previous }
+    }
+}
+
+impl Drop for MonitorsFileRestore {
+    fn drop(&mut self) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        match self.previous.as_deref() {
+            Some(bytes) => {
+                let _ = std::fs::write(path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(path.with_extension("toml.tmp"));
+            }
+        }
+    }
+}
+
+struct HeldSurface {
+    surface: wl_surface::WlSurface,
+    _pool: wl_shm_pool::WlShmPool,
+    _buffer: wl_buffer::WlBuffer,
+    _memfd: File,
+}
+
+fn commit_tracked_surface(
+    state: &TestClient,
+    qh: &QueueHandle<TestClient>,
+    track: SurfaceTrack,
+) -> HeldSurface {
+    let compositor = state.compositor.as_ref().expect("wl_compositor");
+    let shm = state.shm.as_ref().expect("wl_shm");
+    let surface = compositor.create_surface(qh, track);
+    let fd = rustix::fs::memfd_create("kylver-tracked-buf", MemfdFlags::CLOEXEC).expect("memfd");
+    let mut memfd = File::from(fd);
+    let stride = 4 * 4;
+    let bytes = vec![0xff_u8; (stride * 4) as usize];
+    memfd.write_all(&bytes).expect("shm pixels");
+    let pool = shm.create_pool(memfd.as_fd(), stride * 4, qh, ());
+    let buffer = pool.create_buffer(0, 4, 4, stride, wl_shm::Format::Argb8888, qh, ());
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    HeldSurface {
+        surface,
+        _pool: pool,
+        _buffer: buffer,
+        _memfd: memfd,
+    }
+}
+
+fn expect_ipc_ok(path: &Path, request: &ControlRequest) -> (String, Option<serde_json::Value>) {
+    match send_request(path, request).expect("control IPC roundtrip") {
+        ControlResponse::Ok { message, data } => (message.unwrap_or_default(), data),
+        ControlResponse::Err { message } => panic!("control IPC error: {message}"),
+    }
+}
+
+fn pump_for(queue: &mut EventQueue<TestClient>, state: &mut TestClient, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        queue.roundtrip(state).expect("Wayland roundtrip");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn feedback_summary(feedback: &SurfaceFeedback) -> String {
+    format!(
+        "enter_count={} entered_known_output={} leave_count={} preferred_buffer_scale={:?} fractional_scale={:?}",
+        feedback.enter_count,
+        feedback.entered_known_output,
+        feedback.leave_count,
+        feedback.buffer_scales,
+        feedback.fractional_scales,
+    )
+}
+
+/// Reproduces niri-wm/niri#16 (fixed upstream in niri@382c049b5a): a client cursor surface
+/// must receive `wl_surface.enter` for the output it is shown on, and on `wl_surface` v6
+/// `preferred_buffer_scale` equal to that output's integer scale. The DnD icon path is the
+/// comparison: `ClientDndGrabHandler::started` already calls `output.enter`.
+#[test]
+fn niri_16_cursor_surface_enter_and_preferred_buffer_scale() {
+    let _monitors_restore = MonitorsFileRestore::capture();
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let control = harness
+        .handle
+        .control_socket_path()
+        .expect("headless control socket")
+        .to_path_buf();
+
+    let (_get_msg, get_data) = expect_ipc_ok(
+        &control,
+        &ControlRequest::Monitor {
+            command: MonitorCommand::Get { name: None },
+        },
+    );
+    let current: OutputSummary =
+        serde_json::from_value(get_data.expect("monitor get payload")).expect("OutputSummary");
+    let (set_msg, set_data) = expect_ipc_ok(
+        &control,
+        &ControlRequest::Monitor {
+            command: MonitorCommand::Set {
+                name: current.name.clone(),
+                width: None,
+                height: None,
+                refresh_mhz: None,
+                scale_120: Some(240),
+                transform: None,
+                x: None,
+                y: None,
+                mirror_of: None,
+            },
+        },
+    );
+    let updated: OutputSummary =
+        serde_json::from_value(set_data.expect("monitor set payload")).expect("updated output");
+    assert_eq!(
+        updated.scale_120, 240,
+        "kylverctl monitor set --scale 2 must persist scale_120=240 ({set_msg})"
+    );
+
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+    // Binding `wl_output` is queued while the registry roundtrip is dispatching, so the
+    // initial geometry/scale/name events arrive on the following roundtrip.
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after wl_output bind");
+    assert!(
+        state.output.is_some(),
+        "client must keep wl_output bound so output.enter can be delivered"
+    );
+    assert_eq!(
+        state.output_scales.last().copied(),
+        Some(2),
+        "wl_output.scale must advertise integer scale 2 after monitor set (name={:?} scales={:?})",
+        state.output_name,
+        state.output_scales,
+    );
+
+    state.pointer = Some(state.seat.as_ref().expect("wl_seat").get_pointer(&qh, ()));
+    state.data_device = Some(
+        state
+            .data_device_manager
+            .as_ref()
+            .expect("wl_data_device_manager")
+            .get_data_device(state.seat.as_ref().expect("wl_seat"), &qh, ()),
+    );
+
+    let window = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    window.ack_and_attach(&mut state);
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after toplevel attach");
+    // Let the tiling pose settle so the pointer lands inside the window rect.
+    std::thread::sleep(Duration::from_millis(300));
+    queue.roundtrip(&mut state).expect("roundtrip after settle");
+
+    let configured = state.windows.get(&1).and_then(|w| w.last_size);
+    // Single tiled window on a 1000×600 output at scale 2 is ~476×276 at the 12px outer gap.
+    // Fall back to the output center if configure has not arrived.
+    let (px, py) = match configured {
+        Some((w, h)) => (12.0 + f64::from(w) / 2.0, 12.0 + f64::from(h) / 2.0),
+        None => (250.0, 150.0),
+    };
+    harness
+        .handle
+        .send_pointer_motion(px, py)
+        .expect("move pointer over toplevel");
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.last_enter_serial.is_some()
+    });
+    let enter_serial = state
+        .last_enter_serial
+        .expect("wl_pointer.enter serial over the toplevel");
+    let pointer_target = harness.handle.pointer_target_window().ok().flatten();
+
+    let cursor = commit_tracked_surface(&state, &qh, SurfaceTrack::Cursor);
+    state.pointer.as_ref().expect("wl_pointer").set_cursor(
+        enter_serial,
+        Some(&cursor.surface),
+        0,
+        0,
+    );
+    // Flush `set_cursor` before any further pointer motion so the enter serial still matches.
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after set_cursor");
+    pump_for(&mut queue, &mut state, Duration::from_millis(200));
+    // A later motion covers an enter that is deferred until the next refresh.
+    harness
+        .handle
+        .send_pointer_motion(px + 4.0, py + 2.0)
+        .expect("nudge pointer after set_cursor");
+    pump_for(&mut queue, &mut state, Duration::from_millis(300));
+
+    // DnD icon comparison: `ClientDndGrabHandler::started` calls `output.enter`.
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("press left button");
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.last_button_press_serial.is_some()
+    });
+    let press_serial = state.last_button_press_serial.expect("button press serial");
+    let source = state
+        .data_device_manager
+        .as_ref()
+        .expect("wl_data_device_manager")
+        .create_data_source(&qh, ());
+    source.offer("text/plain".to_owned());
+    source.set_actions(wl_data_device_manager::DndAction::Copy);
+    let dnd_icon = commit_tracked_surface(&state, &qh, SurfaceTrack::DndIcon);
+    state
+        .data_device
+        .as_ref()
+        .expect("wl_data_device")
+        .start_drag(
+            Some(&source),
+            &window.surface,
+            Some(&dnd_icon.surface),
+            press_serial,
+        );
+    pump_for(&mut queue, &mut state, Duration::from_millis(400));
+
+    let fractional = state.fractional_scale.clone().expect(
+        "wp_fractional_scale_manager_v1 must be advertised so the always-1.0 scale can be checked",
+    );
+    let _fs_toplevel =
+        fractional.get_fractional_scale(&window.surface, &qh, SurfaceTrack::Toplevel);
+    let _fs_cursor = fractional.get_fractional_scale(&cursor.surface, &qh, SurfaceTrack::Cursor);
+    let _fs_dnd = fractional.get_fractional_scale(&dnd_icon.surface, &qh, SurfaceTrack::DndIcon);
+    pump_for(&mut queue, &mut state, Duration::from_millis(300));
+
+    let empty = SurfaceFeedback::default();
+    let toplevel_fb = state
+        .surface_feedback
+        .get(&SurfaceTrack::Toplevel)
+        .unwrap_or(&empty);
+    let cursor_fb = state
+        .surface_feedback
+        .get(&SurfaceTrack::Cursor)
+        .cloned()
+        .unwrap_or_default();
+    let dnd_fb = state
+        .surface_feedback
+        .get(&SurfaceTrack::DndIcon)
+        .cloned()
+        .unwrap_or_default();
+    let toplevel_summary = feedback_summary(toplevel_fb);
+    let report = format!(
+        "connector={} scale_120={} wl_output.scale={:?} wl_output.name={:?} wl_compositor_global_version={} bound_wl_surface_version={} configured={configured:?} pointer=({px},{py}) pointer_window={pointer_target:?} toplevel[{toplevel_summary}] cursor[{}] dnd[{}]",
+        updated.name,
+        updated.scale_120,
+        state.output_scales,
+        state.output_name,
+        state.compositor_global_version,
+        state.bound_surface_version,
+        feedback_summary(&cursor_fb),
+        feedback_summary(&dnd_fb),
+    );
+    eprintln!("niri#16 observation: {report}");
+
+    assert!(
+        toplevel_fb.entered_known_output,
+        "positive control: toplevel must receive wl_surface.enter (state.rs XdgShellHandler::new_toplevel). {report}"
+    );
+    assert!(
+        dnd_fb.entered_known_output,
+        "DnD icon must receive wl_surface.enter (state.rs ClientDndGrabHandler::started). {report}"
+    );
+    assert!(
+        cursor_fb.entered_known_output,
+        "cursor surface must receive wl_surface.enter(output) after wl_pointer.set_cursor (niri#16). {report}"
+    );
+    if state.bound_surface_version >= 6 {
+        assert_eq!(
+            cursor_fb.buffer_scales.last().copied(),
+            Some(2),
+            "wl_surface v6 preferred_buffer_scale must be 2 at output scale 2. {report}"
+        );
+        assert_eq!(
+            dnd_fb.buffer_scales.last().copied(),
+            Some(2),
+            "DnD icon wl_surface v6 preferred_buffer_scale must be 2 at output scale 2. {report}"
+        );
+    }
+
+    source.destroy();
+    window.destroy();
     let _ = w1_cleanup_noop(&mut queue, &mut state);
     harness.handle.stop().expect("clean headless shutdown");
 }
