@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 use kylver_protocol::ipc::OutputSummary;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
 const SYSFS_BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 const SYSFS_DRM_ROOT: &str = "/sys/class/drm";
@@ -250,7 +251,10 @@ pub fn adjust_backlight_percent(delta_percent: i32) -> Result<BacklightStatus, S
     if !current.available {
         return Err("no backlight device available".to_owned());
     }
-    let next = (i32::try_from(current.percent).unwrap_or(100) + delta_percent).clamp(1, 100);
+    let next = i32::try_from(current.percent)
+        .unwrap_or(100)
+        .saturating_add(delta_percent)
+        .clamp(1, 100);
     set_backlight_percent(u32::try_from(next).unwrap_or(1))
 }
 
@@ -772,7 +776,7 @@ impl DdcutilTransport {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.warn_once(
@@ -793,22 +797,53 @@ impl DdcutilTransport {
             }
         };
 
-        let output = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
-                return Err(DdcError::CommandFailed(format!(
-                    "failed waiting for ddcutil: {err}"
-                )));
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let mut stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf).await;
             }
-            Err(_) => {
-                let timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
-                return Err(DdcError::Timeout { bus, timeout_ms });
+            buf
+        });
+        let mut stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf).await;
             }
+            buf
+        });
+
+        let wait_and_drain = async {
+            let status = child.wait().await?;
+            let stdout_bytes = (&mut stdout_task).await.unwrap_or_default();
+            let stderr_bytes = (&mut stderr_task).await.unwrap_or_default();
+            Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
+        let (status, stdout_bytes, stderr_bytes) =
+            match tokio::time::timeout(self.timeout, wait_and_drain).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    let _ = child.kill().await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Err(DdcError::CommandFailed(format!(
+                        "failed waiting for ddcutil: {err}"
+                    )));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    let timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
+                    return Err(DdcError::Timeout { bus, timeout_ms });
+                }
+            };
+
+        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        if !status.success() {
             let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
             if combined_lower.contains("permission denied")
                 || combined_lower.contains("eacces")
@@ -826,8 +861,7 @@ impl DdcutilTransport {
                 stderr.trim().to_owned()
             };
             return Err(DdcError::CommandFailed(format!(
-                "ddcutil exited with {}: {detail}",
-                output.status
+                "ddcutil exited with {status}: {detail}"
             )));
         }
 
@@ -919,6 +953,7 @@ struct InMemoryDdcState {
     set_calls: Vec<(u32, u32)>,
     get_delay: Duration,
     set_delay: Duration,
+    detect_delay: Duration,
     active_per_bus: BTreeMap<u32, usize>,
     max_concurrent_per_bus: BTreeMap<u32, usize>,
     forced_error: Option<DdcError>,
@@ -965,6 +1000,16 @@ impl InMemoryDdcTransport {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_delay = delay;
+        self
+    }
+
+    /// Configures artificial latency applied to each [`Self::detect_displays`] call.
+    #[must_use]
+    pub fn with_detect_delay(self, delay: Duration) -> Self {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detect_delay = delay;
         self
     }
 
@@ -1019,7 +1064,8 @@ impl InMemoryDdcTransport {
             .clone()
     }
 
-    /// Returns the highest simultaneous in-flight write count observed on `bus`.
+    /// Returns the highest simultaneous in-flight I2C command count (reads + writes) observed on
+    /// `bus`.
     #[must_use]
     pub fn max_concurrent_for_bus(&self, bus: u32) -> usize {
         self.state
@@ -1040,19 +1086,29 @@ impl DdcTransport for InMemoryDdcTransport {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let active = guard.active_per_bus.entry(bus).or_insert(0);
+                *active += 1;
+                let current_active = *active;
+                let peak = guard.max_concurrent_per_bus.entry(bus).or_insert(0);
+                if current_active > *peak {
+                    *peak = current_active;
+                }
                 guard.get_calls.push(bus);
                 (guard.get_delay, guard.forced_error.clone())
             };
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            if let Some(err) = forced_error {
-                return Err(err);
-            }
-            let guard = self
+            let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(active) = guard.active_per_bus.get_mut(&bus) {
+                *active = active.saturating_sub(1);
+            }
+            if let Some(err) = forced_error {
+                return Err(err);
+            }
             guard
                 .buses
                 .get(&bus)
@@ -1099,6 +1155,15 @@ impl DdcTransport for InMemoryDdcTransport {
 
     fn detect_displays(&self) -> DdcFuture<'_, Result<Vec<DdcDetectedDisplay>, DdcError>> {
         Box::pin(async move {
+            let delay = {
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .detect_delay
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let guard = self
                 .state
                 .lock()
@@ -1128,6 +1193,8 @@ struct ServiceState {
     entries: BTreeMap<String, ConnectorEntry>,
     outputs: Vec<OutputDescriptor>,
     connector_set: BTreeSet<String>,
+    pending_connector_set: Option<BTreeSet<String>>,
+    discovery_task: Option<tokio::task::JoinHandle<()>>,
     discovered: bool,
     drm_root: PathBuf,
     backlight_root: PathBuf,
@@ -1138,13 +1205,16 @@ struct ServiceState {
     offline: bool,
     runtime_handle: Option<tokio::runtime::Handle>,
     workers: BTreeMap<u32, BusWorker>,
+    bus_locks: BTreeMap<u32, Arc<AsyncMutex<()>>>,
     subscribers: Vec<BrightnessSubscriber>,
 }
 
 struct MonitorBrightnessServiceInner {
     state: Mutex<ServiceState>,
     write_gen: AtomicU64,
+    discovery_gen: AtomicU64,
     active: AtomicBool,
+    stop_notify: Notify,
 }
 
 impl MonitorBrightnessServiceInner {
@@ -1181,16 +1251,34 @@ impl MonitorBrightnessServiceInner {
 
     fn stop_all_workers(&self) {
         self.active.store(false, Ordering::Release);
-        let workers = {
+        self.stop_notify.notify_waiters();
+        let (workers, discovery_task) = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut guard.workers)
+            guard.pending_connector_set = None;
+            guard.bus_locks.clear();
+            (
+                std::mem::take(&mut guard.workers),
+                guard.discovery_task.take(),
+            )
         };
+        if let Some(task) = discovery_task {
+            task.abort();
+        }
         for (_, worker) in workers {
             worker.handle.abort();
         }
+    }
+
+    fn bus_lock_locked(guard: &mut ServiceState, bus: u32) -> Arc<AsyncMutex<()>> {
+        Arc::clone(
+            guard
+                .bus_locks
+                .entry(bus)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
     }
 
     fn prune_unused_workers_locked(guard: &mut ServiceState) {
@@ -1213,6 +1301,7 @@ impl MonitorBrightnessServiceInner {
                 worker.handle.abort();
             }
         }
+        guard.bus_locks.retain(|bus, _| active_buses.contains(bus));
     }
 }
 
@@ -1262,6 +1351,8 @@ impl MonitorBrightnessService {
                     entries: BTreeMap::new(),
                     outputs: Vec::new(),
                     connector_set: BTreeSet::new(),
+                    pending_connector_set: None,
+                    discovery_task: None,
                     discovered: false,
                     drm_root: PathBuf::new(),
                     backlight_root: PathBuf::new(),
@@ -1272,10 +1363,13 @@ impl MonitorBrightnessService {
                     offline: true,
                     runtime_handle: None,
                     workers: BTreeMap::new(),
+                    bus_locks: BTreeMap::new(),
                     subscribers: Vec::new(),
                 }),
                 write_gen: AtomicU64::new(0),
+                discovery_gen: AtomicU64::new(0),
                 active: AtomicBool::new(false),
+                stop_notify: Notify::new(),
             }),
         }
     }
@@ -1313,6 +1407,8 @@ impl MonitorBrightnessService {
                     entries: BTreeMap::new(),
                     outputs: Vec::new(),
                     connector_set: BTreeSet::new(),
+                    pending_connector_set: None,
+                    discovery_task: None,
                     discovered: false,
                     drm_root,
                     backlight_root,
@@ -1323,10 +1419,13 @@ impl MonitorBrightnessService {
                     offline: false,
                     runtime_handle,
                     workers: BTreeMap::new(),
+                    bus_locks: BTreeMap::new(),
                     subscribers: Vec::new(),
                 }),
                 write_gen: AtomicU64::new(0),
+                discovery_gen: AtomicU64::new(0),
                 active: AtomicBool::new(true),
+                stop_notify: Notify::new(),
             }),
         }
     }
@@ -1447,7 +1546,19 @@ impl MonitorBrightnessService {
                 let _ = service.discover_and_refresh(&initial_outputs).await;
             }
             while running.load(Ordering::Acquire) && service.inner.active.load(Ordering::Acquire) {
-                tokio::time::sleep(refresh_interval).await;
+                let stop_fut = service.inner.stop_notify.notified();
+                tokio::pin!(stop_fut);
+                stop_fut.as_mut().enable();
+                if !running.load(Ordering::Acquire) || !service.inner.active.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(refresh_interval) => {}
+                    () = &mut stop_fut => {
+                        break;
+                    }
+                }
                 if !running.load(Ordering::Acquire) || !service.inner.active.load(Ordering::Acquire)
                 {
                     break;
@@ -1464,10 +1575,14 @@ impl MonitorBrightnessService {
 
     /// Notifies the service that `CompositorSnapshot.outputs` changed.
     ///
-    /// When connectors are added or removed (and the service is not offline), triggers
-    /// non-blocking asynchronous re-discovery on the attached Tokio runtime. Returns `true` if
-    /// connector membership changed and re-discovery was scheduled.
+    /// When connectors are added or removed (and the service is active and not offline), triggers
+    /// non-blocking asynchronous re-discovery on the attached Tokio runtime, aborting any stale
+    /// in-flight discovery task so out-of-order completions can never overwrite newer topology.
+    /// Returns `true` if connector membership changed and re-discovery was scheduled.
     pub fn on_outputs_changed(&self, outputs: &[OutputSummary]) -> bool {
+        if !self.inner.active.load(Ordering::Acquire) {
+            return false;
+        }
         let descriptors: Vec<OutputDescriptor> = outputs
             .iter()
             .filter(|o| !o.name.trim().is_empty())
@@ -1475,36 +1590,51 @@ impl MonitorBrightnessService {
             .collect();
         let next_set: BTreeSet<String> = descriptors.iter().map(|d| d.connector.clone()).collect();
 
-        let (should_spawn, rt_opt) = {
+        let prev_task = {
             let mut guard = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.offline {
+            if guard.offline || !self.inner.active.load(Ordering::Acquire) {
                 return false;
             }
-            if guard.discovered && guard.connector_set == next_set {
+            if guard.pending_connector_set.as_ref() == Some(&next_set) {
                 guard.outputs = descriptors;
                 return false;
             }
-            guard.outputs = descriptors;
-            let rt = guard
+            if guard.pending_connector_set.is_none()
+                && guard.discovered
+                && guard.connector_set == next_set
+            {
+                guard.outputs = descriptors;
+                return false;
+            }
+            guard.outputs = descriptors.clone();
+            let Some(rt) = guard
                 .runtime_handle
                 .clone()
-                .or_else(|| tokio::runtime::Handle::try_current().ok());
-            (true, rt)
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+            else {
+                return false;
+            };
+            let generation = self.inner.discovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            guard.pending_connector_set = Some(next_set);
+            let prev = guard.discovery_task.take();
+            let service = self.clone();
+            let handle = rt.spawn(async move {
+                let _ = service
+                    .discover_and_refresh_descriptors_with_gen(&descriptors, generation)
+                    .await;
+            });
+            guard.discovery_task = Some(handle);
+            prev
         };
 
-        if should_spawn && let Some(rt) = rt_opt {
-            let owned_outputs = outputs.to_vec();
-            let service = self.clone();
-            drop(rt.spawn(async move {
-                let _ = service.discover_and_refresh(&owned_outputs).await;
-            }));
-            return true;
+        if let Some(prev) = prev_task {
+            prev.abort();
         }
-        false
+        true
     }
 
     /// Discovers sysfs backlight and DDC/CI I2C bus bindings for `outputs` and refreshes any
@@ -1527,6 +1657,36 @@ impl MonitorBrightnessService {
         &self,
         descriptors: &[OutputDescriptor],
     ) -> BTreeMap<String, DisplayBrightnessInfo> {
+        let next_set: BTreeSet<String> = descriptors.iter().map(|d| d.connector.clone()).collect();
+        let (generation, prev_task) = {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.offline || !self.inner.active.load(Ordering::Acquire) {
+                return guard
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.info.clone()))
+                    .collect();
+            }
+            let generation = self.inner.discovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            guard.pending_connector_set = Some(next_set);
+            (generation, guard.discovery_task.take())
+        };
+        if let Some(prev) = prev_task {
+            prev.abort();
+        }
+        self.discover_and_refresh_descriptors_with_gen(descriptors, generation)
+            .await
+    }
+
+    async fn discover_and_refresh_descriptors_with_gen(
+        &self,
+        descriptors: &[OutputDescriptor],
+        expected_gen: u64,
+    ) -> BTreeMap<String, DisplayBrightnessInfo> {
         let (offline, drm_root, backlight_root, transport) = {
             let guard = self
                 .inner
@@ -1541,7 +1701,10 @@ impl MonitorBrightnessService {
             )
         };
 
-        if offline {
+        if offline
+            || !self.inner.active.load(Ordering::Acquire)
+            || self.inner.discovery_gen.load(Ordering::Acquire) != expected_gen
+        {
             return self.snapshot();
         }
 
@@ -1602,110 +1765,124 @@ impl MonitorBrightnessService {
         let mut to_refresh_ddc: Vec<String> = Vec::new();
         let mut changed = false;
 
-        {
+        let committed = {
             let mut guard = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.outputs = descriptors.to_vec();
-            guard.connector_set = next_connectors.clone();
-            guard.discovered = true;
+            if guard.offline
+                || !self.inner.active.load(Ordering::Acquire)
+                || self.inner.discovery_gen.load(Ordering::Acquire) != expected_gen
+            {
+                false
+            } else {
+                guard.outputs = descriptors.to_vec();
+                guard.connector_set = next_connectors.clone();
+                guard.pending_connector_set = None;
+                guard.discovered = true;
 
-            // Remove disconnected outputs.
-            let removed: Vec<String> = guard
-                .entries
-                .keys()
-                .filter(|k| !next_connectors.contains(*k))
-                .cloned()
-                .collect();
-            for key in removed {
-                guard.entries.remove(&key);
-                changed = true;
-            }
+                // Remove disconnected outputs.
+                let removed: Vec<String> = guard
+                    .entries
+                    .keys()
+                    .filter(|k| !next_connectors.contains(*k))
+                    .cloned()
+                    .collect();
+                for key in removed {
+                    guard.entries.remove(&key);
+                    changed = true;
+                }
 
-            let holdoff = guard.write_holdoff;
-            let ttl = guard.cache_ttl;
+                let holdoff = guard.write_holdoff;
+                let ttl = guard.cache_ttl;
 
-            for (desc, backend, sysfs_pct) in initial_bindings {
-                let conn = desc.connector;
-                match guard.entries.get_mut(&conn) {
-                    Some(existing) => {
-                        let in_holdoff = existing
-                            .last_write_at
-                            .is_some_and(|w| now.saturating_duration_since(w) < holdoff);
-                        let backend_changed = existing.info.backend != backend;
-                        if backend_changed {
-                            existing.info.backend = backend.clone();
-                            changed = true;
-                        }
-                        match backend {
-                            BrightnessBackend::Sysfs { .. } => {
-                                if !in_holdoff && let Some(pct) = sysfs_pct {
-                                    if !existing.info.available || existing.info.percent != pct {
-                                        existing.info.available = true;
-                                        existing.info.percent = pct;
+                for (desc, backend, sysfs_pct) in initial_bindings {
+                    let conn = desc.connector;
+                    match guard.entries.get_mut(&conn) {
+                        Some(existing) => {
+                            let in_holdoff = existing
+                                .last_write_at
+                                .is_some_and(|w| now.saturating_duration_since(w) < holdoff);
+                            let backend_changed = existing.info.backend != backend;
+                            if backend_changed {
+                                existing.info.backend = backend.clone();
+                                changed = true;
+                            }
+                            match backend {
+                                BrightnessBackend::Sysfs { .. } => {
+                                    if !in_holdoff && let Some(pct) = sysfs_pct {
+                                        if !existing.info.available || existing.info.percent != pct
+                                        {
+                                            existing.info.available = true;
+                                            existing.info.percent = pct;
+                                            changed = true;
+                                        }
+                                        existing.last_refreshed = Some(now);
+                                    }
+                                }
+                                BrightnessBackend::DdcCi { .. } => {
+                                    let stale = existing
+                                        .last_refreshed
+                                        .is_none_or(|t| now.saturating_duration_since(t) >= ttl);
+                                    if !in_holdoff && (backend_changed || stale) {
+                                        to_refresh_ddc.push(conn);
+                                    }
+                                }
+                                BrightnessBackend::Unavailable => {
+                                    if existing.info.available || existing.info.percent != 100 {
+                                        existing.info.available = false;
+                                        existing.info.percent = 100;
                                         changed = true;
                                     }
                                     existing.last_refreshed = Some(now);
                                 }
                             }
-                            BrightnessBackend::DdcCi { .. } => {
-                                let stale = existing
-                                    .last_refreshed
-                                    .is_none_or(|t| now.saturating_duration_since(t) >= ttl);
-                                if !in_holdoff && (backend_changed || stale) {
-                                    to_refresh_ddc.push(conn);
-                                }
-                            }
-                            BrightnessBackend::Unavailable => {
-                                if existing.info.available || existing.info.percent != 100 {
-                                    existing.info.available = false;
-                                    existing.info.percent = 100;
-                                    changed = true;
-                                }
-                                existing.last_refreshed = Some(now);
-                            }
                         }
-                    }
-                    None => {
-                        let entry = match backend {
-                            BrightnessBackend::Sysfs { device } => ConnectorEntry {
-                                info: DisplayBrightnessInfo {
-                                    connector: conn.clone(),
-                                    available: true,
-                                    percent: sysfs_pct.unwrap_or(100),
-                                    backend: BrightnessBackend::Sysfs { device },
-                                },
-                                last_refreshed: Some(now),
-                                last_write_at: None,
-                            },
-                            BrightnessBackend::DdcCi { bus } => {
-                                to_refresh_ddc.push(conn.clone());
-                                ConnectorEntry {
+                        None => {
+                            let entry = match backend {
+                                BrightnessBackend::Sysfs { device } => ConnectorEntry {
                                     info: DisplayBrightnessInfo {
                                         connector: conn.clone(),
-                                        available: false,
-                                        percent: 100,
-                                        backend: BrightnessBackend::DdcCi { bus },
+                                        available: true,
+                                        percent: sysfs_pct.unwrap_or(100),
+                                        backend: BrightnessBackend::Sysfs { device },
                                     },
-                                    last_refreshed: None,
+                                    last_refreshed: Some(now),
                                     last_write_at: None,
+                                },
+                                BrightnessBackend::DdcCi { bus } => {
+                                    to_refresh_ddc.push(conn.clone());
+                                    ConnectorEntry {
+                                        info: DisplayBrightnessInfo {
+                                            connector: conn.clone(),
+                                            available: false,
+                                            percent: 100,
+                                            backend: BrightnessBackend::DdcCi { bus },
+                                        },
+                                        last_refreshed: None,
+                                        last_write_at: None,
+                                    }
                                 }
-                            }
-                            BrightnessBackend::Unavailable => ConnectorEntry {
-                                info: DisplayBrightnessInfo::unavailable(conn.clone()),
-                                last_refreshed: Some(now),
-                                last_write_at: None,
-                            },
-                        };
-                        guard.entries.insert(conn, entry);
-                        changed = true;
+                                BrightnessBackend::Unavailable => ConnectorEntry {
+                                    info: DisplayBrightnessInfo::unavailable(conn.clone()),
+                                    last_refreshed: Some(now),
+                                    last_write_at: None,
+                                },
+                            };
+                            guard.entries.insert(conn, entry);
+                            changed = true;
+                        }
                     }
                 }
-            }
 
-            MonitorBrightnessServiceInner::prune_unused_workers_locked(&mut guard);
+                MonitorBrightnessServiceInner::prune_unused_workers_locked(&mut guard);
+                true
+            }
+        };
+
+        if !committed {
+            return self.snapshot();
         }
 
         if changed {
@@ -1714,6 +1891,11 @@ impl MonitorBrightnessService {
 
         // 3. Perform initial/stale DDC/CI readbacks outside the mutex.
         for conn in to_refresh_ddc {
+            if !self.inner.active.load(Ordering::Acquire)
+                || self.inner.discovery_gen.load(Ordering::Acquire) != expected_gen
+            {
+                break;
+            }
             let _ = self.refresh_connector(&conn, false).await;
         }
 
@@ -1762,44 +1944,55 @@ impl MonitorBrightnessService {
             DdcCi {
                 bus: u32,
                 transport: Arc<dyn DdcTransport>,
+                bus_lock: Arc<AsyncMutex<()>>,
                 started_at: Instant,
             },
         }
 
         let now = Instant::now();
         let plan = {
-            let guard = self
+            let mut guard = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let offline = guard.offline;
+            let write_holdoff = guard.write_holdoff;
+            let cache_ttl = guard.cache_ttl;
+            let backlight_root = guard.backlight_root.clone();
+            let transport = Arc::clone(&guard.transport);
             let entry = guard.entries.get(connector)?;
-            if guard.offline {
+            if offline {
                 return Some(entry.info.clone());
             }
             if entry
                 .last_write_at
-                .is_some_and(|w| now.saturating_duration_since(w) < guard.write_holdoff)
+                .is_some_and(|w| now.saturating_duration_since(w) < write_holdoff)
             {
                 return Some(entry.info.clone());
             }
             if !force
                 && entry
                     .last_refreshed
-                    .is_some_and(|t| now.saturating_duration_since(t) < guard.cache_ttl)
+                    .is_some_and(|t| now.saturating_duration_since(t) < cache_ttl)
             {
                 return Some(entry.info.clone());
             }
             match &entry.info.backend {
                 BrightnessBackend::Sysfs { device } => RefreshPlan::Sysfs {
-                    backlight_root: guard.backlight_root.clone(),
+                    backlight_root,
                     device: device.clone(),
                 },
-                BrightnessBackend::DdcCi { bus } => RefreshPlan::DdcCi {
-                    bus: *bus,
-                    transport: Arc::clone(&guard.transport),
-                    started_at: now,
-                },
+                BrightnessBackend::DdcCi { bus } => {
+                    let bus = *bus;
+                    let bus_lock = MonitorBrightnessServiceInner::bus_lock_locked(&mut guard, bus);
+                    RefreshPlan::DdcCi {
+                        bus,
+                        transport,
+                        bus_lock,
+                        started_at: now,
+                    }
+                }
                 BrightnessBackend::Unavailable => RefreshPlan::Cached(entry.info.clone()),
             }
         };
@@ -1851,9 +2044,36 @@ impl MonitorBrightnessService {
             RefreshPlan::DdcCi {
                 bus,
                 transport,
+                bus_lock,
                 started_at,
             } => {
+                let _bus_guard = bus_lock.lock().await;
+
+                // Re-check write holdoff & connector binding after acquiring the per-bus I2C
+                // lock so refreshes queued behind a write skip without touching I2C.
+                {
+                    let guard = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let entry = guard.entries.get(connector)?;
+                    let recheck_at = Instant::now();
+                    if guard.offline
+                        || !self.inner.active.load(Ordering::Acquire)
+                        || entry.info.backend != (BrightnessBackend::DdcCi { bus })
+                        || entry.last_write_at.is_some_and(|w| {
+                            w >= started_at
+                                || recheck_at.saturating_duration_since(w) < guard.write_holdoff
+                        })
+                    {
+                        return Some(entry.info.clone());
+                    }
+                }
+
                 let read_result = transport.get_brightness(bus).await;
+                drop(_bus_guard);
+
                 let done_at = Instant::now();
                 let (result, changed) = {
                     let mut guard = self
@@ -2042,7 +2262,10 @@ impl MonitorBrightnessService {
                 "brightness control unavailable for connector `{connector}`"
             ));
         }
-        let next = (i32::try_from(current.percent).unwrap_or(100) + delta_percent).clamp(1, 100);
+        let next = i32::try_from(current.percent)
+            .unwrap_or(100)
+            .saturating_add(delta_percent)
+            .clamp(1, 100);
         self.set_brightness(connector, u32::try_from(next).unwrap_or(1))
     }
 
@@ -2076,6 +2299,7 @@ impl MonitorBrightnessService {
         let (tx, mut rx) = watch::channel(Some((generation, percent)));
         let transport = Arc::clone(&guard.transport);
         let debounce = guard.write_debounce;
+        let bus_lock = MonitorBrightnessServiceInner::bus_lock_locked(guard, bus);
         let weak_inner: Weak<MonitorBrightnessServiceInner> = Arc::downgrade(inner);
 
         let handle = rt.spawn(async move {
@@ -2106,12 +2330,17 @@ impl MonitorBrightnessService {
                     }
                 }
 
+                // Serialize all DDC/CI reads and writes on the same physical I2C bus and coalesce
+                // any slider updates that arrived while waiting on an in-flight read.
+                let _bus_guard = bus_lock.lock().await;
                 let pending = *rx.borrow_and_update();
                 let Some((_gen, target_percent)) = pending else {
                     continue;
                 };
 
                 let write_res = transport.set_brightness(bus, target_percent).await;
+                drop(_bus_guard);
+
                 let Some(service_inner) = weak_inner.upgrade() else {
                     break;
                 };
@@ -2650,5 +2879,203 @@ Display 2
         assert_eq!(access.device_count, 1);
         assert_eq!(access.accessible_count, 1);
         assert!(access.hint.is_none());
+    }
+
+    #[tokio::test]
+    async fn ddcutil_transport_kills_and_reaps_timed_out_child_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("script tempdir");
+        let script = dir.path().join("slow-ddcutil.sh");
+        fs::write(&script, "#!/bin/sh\nexec sleep 10\n").expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+        let transport = DdcutilTransport::with_program(&script, Duration::from_millis(60));
+        let started = Instant::now();
+        let err = transport
+            .get_brightness(7)
+            .await
+            .expect_err("slow ddcutil must time out");
+        assert_eq!(
+            err,
+            DdcError::Timeout {
+                bus: 7,
+                timeout_ms: 60,
+            }
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout + kill + reap must complete promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_out_of_order_discovery_cannot_overwrite_newer_topology() {
+        let drm_dir = TempDir::new().expect("drm tempdir");
+        let bl_dir = TempDir::new().expect("bl tempdir");
+
+        let intel_bl = bl_dir.path().join("intel_backlight");
+        fs::create_dir_all(&intel_bl).expect("mkdir backlight");
+        fs::write(intel_bl.join("brightness"), "700\n").expect("write brightness");
+        fs::write(intel_bl.join("max_brightness"), "1000\n").expect("write max_brightness");
+
+        // Slow fallback `detect_displays()` for HDMI-A-1 (no sysfs link).
+        let transport = Arc::new(
+            InMemoryDdcTransport::new()
+                .with_bus(9, 55)
+                .with_detect_delay(Duration::from_millis(140))
+                .with_detected(vec![DdcDetectedDisplay {
+                    display_number: 1,
+                    bus: 9,
+                    connector: Some("HDMI-A-1".to_owned()),
+                    manufacturer: None,
+                    model: None,
+                    serial: None,
+                }]),
+        );
+        let service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport,
+            DEFAULT_BRIGHTNESS_CACHE_TTL,
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            Some(tokio::runtime::Handle::current()),
+        );
+
+        let ext = sample_output("HDMI-A-1", false);
+        let internal = sample_output("eDP-1", true);
+
+        // Start an older discovery directly so it enters the 140ms `detect_displays().await`
+        // (cannot be aborted by `on_outputs_changed`, exercising the `discovery_gen` commit guard).
+        let stale_service = service.clone();
+        let stale_handle =
+            tokio::spawn(async move { stale_service.discover_and_refresh(&[ext]).await });
+
+        // Wait briefly so the older discovery is suspended inside `detect_displays().await`.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Newer hotplug/unplug topology arrives via `on_outputs_changed` -> only eDP-1 remains.
+        assert!(service.on_outputs_changed(&[internal]));
+
+        // Wait for both the newer discovery and the stale discovery to complete.
+        let _ = stale_handle.await.expect("stale task join");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let snap = service.snapshot();
+        assert!(
+            snap.contains_key("eDP-1"),
+            "newer topology connector eDP-1 must be present: {snap:?}"
+        );
+        assert!(
+            !snap.contains_key("HDMI-A-1"),
+            "stale out-of-order discovery must not overwrite newer topology: {snap:?}"
+        );
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn overlapping_refresh_and_write_on_same_bus_never_exceeds_single_in_flight_command() {
+        let drm_dir = TempDir::new().expect("drm tempdir");
+        let bl_dir = TempDir::new().expect("bl tempdir");
+        fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let transport = Arc::new(
+            InMemoryDdcTransport::new()
+                .with_bus(7, 80)
+                .with_get_delay(Duration::from_millis(70))
+                .with_set_delay(Duration::from_millis(70)),
+        );
+        let service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport.clone(),
+            DEFAULT_BRIGHTNESS_CACHE_TTL,
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(10),
+            Some(tokio::runtime::Handle::current()),
+        );
+        let _ = service
+            .discover_and_refresh(&[sample_output("DP-1", false)])
+            .await;
+
+        // Start a forced readback on bus 7 (holds bus lock for 70ms).
+        let refresh_svc = service.clone();
+        let refresh_task =
+            tokio::spawn(async move { refresh_svc.refresh_connector("DP-1", true).await });
+
+        // While the readback is in flight, enqueue writes on the same bus (debounce 10ms < 70ms).
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _ = service.set_brightness("DP-1", 50).expect("set 50");
+        let _ = service.set_brightness("DP-1", 40).expect("set 40");
+
+        let _ = refresh_task.await.expect("refresh task join");
+        tokio::time::sleep(Duration::from_millis(180)).await;
+
+        assert_eq!(
+            transport.max_concurrent_for_bus(7),
+            1,
+            "reads and writes on the same physical I2C bus must never overlap"
+        );
+        assert_eq!(transport.brightness_for_bus(7), Some(40));
+        assert_eq!(
+            service.get_cached("DP-1").map(|info| info.percent),
+            Some(40)
+        );
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_wakes_background_refresh_loop_immediately_and_saturates_extreme_delta() {
+        let drm_dir = TempDir::new().expect("drm tempdir");
+        let bl_dir = TempDir::new().expect("bl tempdir");
+        fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let transport = Arc::new(InMemoryDdcTransport::new().with_bus(7, 50));
+        let service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport,
+            Duration::from_secs(30),
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            Some(tokio::runtime::Handle::current()),
+        );
+        let running = Arc::new(AtomicBool::new(true));
+        let handle = service.start(
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&running),
+            vec![sample_output("DP-1", false)],
+        );
+
+        // Wait until initial discovery completes and loop enters the 30s sleep.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while service.get_cached("DP-1").is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            service
+                .adjust_brightness("DP-1", i32::MAX)
+                .expect("saturating +MAX")
+                .percent,
+            100
+        );
+        assert_eq!(
+            service
+                .adjust_brightness("DP-1", i32::MIN)
+                .expect("saturating -MIN")
+                .percent,
+            1
+        );
+
+        // Stopping must wake the 30s sleep immediately instead of lingering.
+        let stop_started = Instant::now();
+        service.stop();
+        tokio::time::timeout(Duration::from_millis(300), handle)
+            .await
+            .expect("background refresh loop must exit promptly on stop()")
+            .expect("loop task join");
+        assert!(stop_started.elapsed() < Duration::from_millis(300));
     }
 }

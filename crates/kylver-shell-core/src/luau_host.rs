@@ -1020,6 +1020,13 @@ impl RealHostBridge {
                     return serialize_json(any_avail);
                 }
 
+                if self.offline_io_sandbox {
+                    return serialize_json(&kylver_services::BacklightStatus {
+                        available: false,
+                        percent: 100,
+                        device: None,
+                    });
+                }
                 let status = kylver_services::read_backlight_status();
                 serialize_json(&status)
             }
@@ -1085,6 +1092,11 @@ impl RealHostBridge {
                     return serialize_json(&updated);
                 }
 
+                if self.offline_io_sandbox {
+                    return Err(HostError::OperationFailed(
+                        "backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
                 let status = kylver_services::set_backlight_percent(pct)
                     .map_err(HostError::OperationFailed)?;
                 serialize_json(&status)
@@ -1149,6 +1161,11 @@ impl RealHostBridge {
                     return serialize_json(&updated);
                 }
 
+                if self.offline_io_sandbox {
+                    return Err(HostError::OperationFailed(
+                        "backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
                 let status = kylver_services::adjust_backlight_percent(delta)
                     .map_err(HostError::OperationFailed)?;
                 serialize_json(&status)
@@ -5215,6 +5232,46 @@ return M
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(transport.brightness_for_bus(7), Some(45));
+
+        // Offline sandbox fallback (empty brightness_by_connector) stays 100% hermetic.
+        let offline_hub = ServiceHub::offline();
+        let offline_bridge = RealHostBridge::new(
+            offline_hub.clone(),
+            ShellDispatcher::noop(),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        )
+        .with_offline_io_sandbox(true);
+        let offline_get = offline_bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                Value::Null,
+            )
+            .expect("offline brightness_get");
+        assert_eq!(offline_get["available"], json!(false));
+        assert_eq!(offline_get["percent"], json!(100));
+        assert!(
+            offline_bridge
+                .service_call(
+                    "kylver.monitor",
+                    ServiceDomain::Compositor,
+                    "brightness_set",
+                    json!(50),
+                )
+                .is_err()
+        );
+        assert!(
+            offline_bridge
+                .service_call(
+                    "kylver.monitor",
+                    ServiceDomain::Compositor,
+                    "brightness_adjust",
+                    json!(5),
+                )
+                .is_err()
+        );
+        offline_hub.stop();
 
         hub.stop();
     }
