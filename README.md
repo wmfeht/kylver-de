@@ -82,6 +82,39 @@ See [docs/architecture/](docs/architecture/README.md) for detailed design docume
 - [ADR-001: Process Boundary, In-Compositor SSD, and `kylver_shell_v1`](docs/architecture/adr-001-shell-boundary-and-protocol.md)
 - [Embedding Rune Out-of-Process in a Smithay Compositor: Findings & Optimization Roadmap](docs/architecture/poc-rune-out-of-process.md)
 
+## Session Lifecycle & Shell Ownership
+
+`kylver` supports two active shell ownership modes (plus `--no-shell` for headless/testing runs):
+
+| Mode | Trigger | How `kylver-shell` Connects & Recovers |
+| --- | --- | --- |
+| **`CompositorOwned`** (default) | `kylver`, `mise run dev`, `kylver --session --no-systemd` | The compositor spawns `kylver-shell` directly over a pre-authenticated `WAYLAND_SOCKET` pair and supervises crashes with bounded exponential backoff (`250ms` → `4s`, resetting after `30s` healthy uptime) and a `5`-crash / `60s` circuit breaker. Recover manually with `kylverctl shell restart`. |
+| **`ExternalSystemd`** | `kylver --external-shell` (used by `systemd/kylver.service`) | `systemd --user` owns `kylver-shell.service` alongside `kylver.service` under `kylver-session.target`. The compositor never spawns a shell child and authenticates incoming connections on `WAYLAND_DISPLAY` via `SO_PEERCRED` (matching UID + canonical `/proc/<pid>/exe`). Restart via `systemctl --user restart kylver-shell.service`. |
+
+### Login Entrypoint (`kylver --session`)
+
+`kylver --session` (invoked by `wayland-sessions/kylver.desktop` for GDM / SDDM / greetd or directly from a Linux TTY) bootstraps a complete login session:
+
+- When `systemd --user` and `kylver.service` are available, it imports login environment variables, starts `kylver-session.target`, and waits cleanly until session logout (`SIGTERM` / `kylver_shell_manager_v1.quit_session`).
+- When `systemd --user` is unavailable or `--no-systemd` is passed, it falls back seamlessly to standalone in-process `CompositorOwned` supervision with optional native XDG autostart (`--no-autostart` to disable) and `gnome-keyring-daemon` unlocking (`--no-keyring` to disable).
+
+## Diagnostics & Installation
+
+```bash
+# Run environment, asset, packaging, hardware/seat, systemd/D-Bus, and live IPC diagnostics
+kylverctl doctor           # human-readable report (--json for machine output, --strict to fail on warnings)
+
+# Manually reset the crash-loop circuit breaker and restart a compositor-owned kylver-shell
+kylverctl shell restart
+
+# Build and install locally into ~/.local and ~/.config/systemd/user (pure-Rust crates/xtask)
+mise run install-local     # supports --dry-run, --skip-build, --enable-systemd
+mise run uninstall-local   # reversible uninstall (--purge-config also removes ~/.config/kylver)
+
+# Stage an FHS distribution install (e.g. Arch PKGBUILD $pkgdir)
+mise run install-destdir -- --destdir /tmp/kylver-stage --prefix /usr
+```
+
 ## Development
 
 Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
@@ -106,6 +139,6 @@ mise run test
 mise run deny
 mise run typos
 
-# Build all release binaries (kylver, kylver-shell, kylverctl)
+# Build all release binaries (kylver, kylver-shell, kylver-settings, kylverctl)
 mise run build
 ```
