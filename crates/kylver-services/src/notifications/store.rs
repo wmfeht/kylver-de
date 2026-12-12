@@ -842,6 +842,8 @@ impl NotificationStore {
                 }
             }
             self.history_dirty = true;
+        } else {
+            let _ = self.remove_history(id);
         }
 
         let mut evicted_ids = Vec::new();
