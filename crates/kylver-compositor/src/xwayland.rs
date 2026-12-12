@@ -2,16 +2,17 @@
 //! Wayland ↔ X11 clipboard bridge for Steam, Proton/DXVK games, and legacy X11 apps.
 
 use std::{
+    collections::VecDeque,
     os::fd::{AsFd, OwnedFd},
-    process::{Command, Stdio},
-    time::Duration,
+    process::Stdio,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
 use kylver_core::{Action, Rect, ResizeEdges, WindowId};
 use smithay::{
     reexports::{
-        calloop::EventLoop,
+        calloop::{EventLoop, RegistrationToken},
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
     utils::{Logical, Rectangle, SERIAL_COUNTER},
@@ -42,6 +43,7 @@ use tracing::{debug, info, warn};
 use crate::{
     cursor_theme::{CursorThemeCache, effective_cursor_size, effective_cursor_theme_name},
     focus::FocusTarget,
+    session::SessionEnvSync,
     state::KylverState,
 };
 
@@ -84,89 +86,325 @@ impl ManagedWindow {
     }
 }
 
-/// Hosts the `Xwayland` child process and its Smithay [`X11Wm`] on a dedicated `calloop` event
-/// loop whose readiness fd can be embedded cleanly into both `drm` (`epoll_wait`) and `nested`
-/// (`winit`) backends.
+/// Bounded exponential-backoff and sliding-window circuit-breaker policy governing automatic
+/// `Xwayland` crash recovery in [`XWaylandSupervisor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XWaylandRestartPolicy {
+    /// Backoff delay before the first restart attempt (`500ms` by default).
+    pub initial_backoff: Duration,
+    /// Upper bound on exponential restart backoff (`8s` by default).
+    pub max_backoff: Duration,
+    /// Continuous healthy runtime required after readiness before the consecutive failure streak
+    /// resets (`30s` by default).
+    pub healthy_reset_window: Duration,
+    /// Maximum restarts allowed within [`Self::crash_window`] before the circuit breaker opens
+    /// (`5` by default). Set to `0` to disable circuit-breaker tripping.
+    pub max_restarts_in_window: usize,
+    /// Sliding time window used to count recent restarts for circuit-breaker tripping (`60s` by
+    /// default).
+    pub crash_window: Duration,
+}
+
+impl Default for XWaylandRestartPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(8),
+            healthy_reset_window: Duration::from_secs(30),
+            max_restarts_in_window: 5,
+            crash_window: Duration::from_secs(60),
+        }
+    }
+}
+
+impl XWaylandRestartPolicy {
+    /// Computes the bounded exponential backoff delay for 1-based restart `attempt`.
+    ///
+    /// With default settings this produces `500ms`, `1s`, `2s`, `4s`, `8s`, `8s`, ...
+    #[must_use]
+    pub fn backoff_for_attempt(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(30);
+        let factor = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial_backoff
+            .saturating_mul(factor)
+            .min(self.max_backoff)
+    }
+}
+
+/// Live lifecycle status tracked by [`XWaylandSupervisor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XWaylandSupervisorStatus {
+    /// `Xwayland` was spawned and is awaiting `XWaylandEvent::Ready` / `X11Wm` startup.
+    Starting,
+    /// `Xwayland` and [`X11Wm`] are active and serving X11 clients.
+    Running,
+    /// Previous `Xwayland` instance exited unexpectedly; waiting until `restart_at` to respawn.
+    BackoffPending {
+        /// 1-based consecutive failure attempt number for the current backoff streak.
+        attempt: u32,
+        /// Monotonic timestamp when the respawn becomes due.
+        restart_at: Instant,
+    },
+    /// Crash-loop circuit breaker opened after reaching the sliding-window restart cap;
+    /// automatic respawns are halted.
+    CircuitOpen {
+        /// Number of restarts already recorded within [`XWaylandRestartPolicy::crash_window`].
+        restarts_in_window: usize,
+    },
+    /// Intentional compositor shutdown is in progress; automatic restarts are permanently
+    /// suppressed.
+    Shutdown,
+}
+
+/// Outcome returned by [`XWaylandSupervisor::record_failure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XWaylandRestartDecision {
+    /// A respawn has been scheduled after the computed exponential `backoff`.
+    Scheduled {
+        /// 1-based consecutive failure attempt number for the current backoff streak.
+        attempt: u32,
+        /// Backoff delay before respawning `Xwayland`.
+        backoff: Duration,
+        /// Monotonic timestamp when the respawn becomes due.
+        restart_at: Instant,
+    },
+    /// The sliding-window restart cap has been reached and automatic restarts are halted.
+    CircuitOpened {
+        /// Number of restarts already recorded within [`XWaylandRestartPolicy::crash_window`].
+        restarts_in_window: usize,
+    },
+    /// Restart scheduling was suppressed because [`XWaylandSupervisor::shutdown`] was called.
+    Suppressed,
+}
+
+/// Clock-injected bounded crash-recovery state machine for [`XWaylandHost`].
+#[derive(Debug, Clone)]
+pub struct XWaylandSupervisor {
+    policy: XWaylandRestartPolicy,
+    status: XWaylandSupervisorStatus,
+    ready_at: Option<Instant>,
+    consecutive_failures: u32,
+    recent_restarts: VecDeque<Instant>,
+    restart_count: u32,
+    shutting_down: bool,
+}
+
+impl Default for XWaylandSupervisor {
+    fn default() -> Self {
+        Self::new(XWaylandRestartPolicy::default())
+    }
+}
+
+impl XWaylandSupervisor {
+    /// Creates a new [`XWaylandSupervisor`] in [`XWaylandSupervisorStatus::Starting`] with the
+    /// given `policy`.
+    #[must_use]
+    pub fn new(policy: XWaylandRestartPolicy) -> Self {
+        Self {
+            policy,
+            status: XWaylandSupervisorStatus::Starting,
+            ready_at: None,
+            consecutive_failures: 0,
+            recent_restarts: VecDeque::new(),
+            restart_count: 0,
+            shutting_down: false,
+        }
+    }
+
+    /// Returns the active [`XWaylandRestartPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> XWaylandRestartPolicy {
+        self.policy
+    }
+
+    /// Returns the current [`XWaylandSupervisorStatus`].
+    #[must_use]
+    pub const fn status(&self) -> XWaylandSupervisorStatus {
+        self.status
+    }
+
+    /// Returns `true` once [`Self::shutdown`] has been called.
+    #[must_use]
+    pub const fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
+    /// Returns the cumulative number of `Xwayland` respawns recorded by this supervisor.
+    #[must_use]
+    pub const fn restart_count(&self) -> u32 {
+        self.restart_count
+    }
+
+    /// Marks the currently spawned `Xwayland` instance as ready and serving [`X11Wm`] at `now`.
+    pub fn note_ready(&mut self, now: Instant) {
+        if self.shutting_down {
+            return;
+        }
+        self.ready_at = Some(now);
+        self.status = XWaylandSupervisorStatus::Running;
+    }
+
+    /// Updates healthy-uptime bookkeeping while `Xwayland` is running, resetting the consecutive
+    /// failure streak once continuous uptime reaches
+    /// [`XWaylandRestartPolicy::healthy_reset_window`].
+    pub fn note_healthy_tick(&mut self, now: Instant) {
+        if self.shutting_down {
+            return;
+        }
+        if let Some(ready_at) = self.ready_at
+            && now.saturating_duration_since(ready_at) >= self.policy.healthy_reset_window
+        {
+            self.consecutive_failures = 0;
+        }
+    }
+
+    /// Records an unexpected `Xwayland` startup error, X11WM disconnect, or failed respawn at
+    /// `now` and decides whether to schedule a backed-off restart or open the circuit breaker.
+    pub fn record_failure(&mut self, now: Instant) -> XWaylandRestartDecision {
+        if self.shutting_down {
+            self.status = XWaylandSupervisorStatus::Shutdown;
+            return XWaylandRestartDecision::Suppressed;
+        }
+
+        if let XWaylandSupervisorStatus::CircuitOpen { restarts_in_window } = self.status {
+            return XWaylandRestartDecision::CircuitOpened { restarts_in_window };
+        }
+
+        if let Some(ready_at) = self.ready_at.take()
+            && now.saturating_duration_since(ready_at) >= self.policy.healthy_reset_window
+        {
+            self.consecutive_failures = 0;
+        }
+
+        while let Some(&oldest) = self.recent_restarts.front() {
+            if now.saturating_duration_since(oldest) >= self.policy.crash_window {
+                let _ = self.recent_restarts.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let restarts_in_window = self.recent_restarts.len();
+        if self.policy.max_restarts_in_window > 0
+            && restarts_in_window >= self.policy.max_restarts_in_window
+        {
+            self.status = XWaylandSupervisorStatus::CircuitOpen { restarts_in_window };
+            warn!(
+                restarts_in_window,
+                window_secs = self.policy.crash_window.as_secs(),
+                "XWayland crash-loop circuit breaker opened; automatic restarts halted"
+            );
+            return XWaylandRestartDecision::CircuitOpened { restarts_in_window };
+        }
+
+        self.recent_restarts.push_back(now);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let attempt = self.consecutive_failures;
+        let backoff = self.policy.backoff_for_attempt(attempt);
+        let restart_at = now.checked_add(backoff).unwrap_or(now);
+        self.status = XWaylandSupervisorStatus::BackoffPending {
+            attempt,
+            restart_at,
+        };
+        info!(
+            attempt,
+            backoff_ms = backoff.as_millis(),
+            restarts_in_window = self.recent_restarts.len(),
+            "scheduled supervised XWayland restart"
+        );
+        XWaylandRestartDecision::Scheduled {
+            attempt,
+            backoff,
+            restart_at,
+        }
+    }
+
+    /// Returns `true` when a scheduled restart backoff timer has elapsed at `now`.
+    #[must_use]
+    pub fn is_restart_due(&self, now: Instant) -> bool {
+        if self.shutting_down {
+            return false;
+        }
+        matches!(
+            self.status,
+            XWaylandSupervisorStatus::BackoffPending { restart_at, .. } if now >= restart_at
+        )
+    }
+
+    /// Marks that a replacement `Xwayland` instance has been spawned and is awaiting readiness.
+    pub fn note_respawned(&mut self, _now: Instant) {
+        if self.shutting_down {
+            return;
+        }
+        self.ready_at = None;
+        self.restart_count = self.restart_count.saturating_add(1);
+        self.status = XWaylandSupervisorStatus::Starting;
+    }
+
+    /// Returns the remaining duration until the next scheduled restart wakeup, or `None` when no
+    /// backoff timer is pending.
+    #[must_use]
+    pub fn next_wakeup(&self, now: Instant) -> Option<Duration> {
+        if self.shutting_down {
+            return None;
+        }
+        match self.status {
+            XWaylandSupervisorStatus::BackoffPending { restart_at, .. } => {
+                Some(restart_at.saturating_duration_since(now))
+            }
+            _ => None,
+        }
+    }
+
+    /// Marks the supervisor as shutting down, canceling any pending backoff timer and suppressing
+    /// all future restarts.
+    pub fn shutdown(&mut self) {
+        self.shutting_down = true;
+        self.ready_at = None;
+        self.status = XWaylandSupervisorStatus::Shutdown;
+    }
+}
+
+/// Hosts the `Xwayland` child process, its Smithay [`X11Wm`], and bounded crash-recovery
+/// supervision on a dedicated `calloop` event loop whose readiness fd can be embedded cleanly
+/// into both `drm` (`epoll_wait`) and `nested` (`winit`) backends.
 pub struct XWaylandHost {
     event_loop: EventLoop<'static, KylverState>,
+    source_token: Option<RegistrationToken>,
+    supervisor: XWaylandSupervisor,
 }
 
 impl XWaylandHost {
-    /// Spawns `Xwayland` and registers its readiness handler to bring up [`X11Wm`] automatically.
+    /// Spawns `Xwayland` with the default [`XWaylandRestartPolicy`] and registers its readiness
+    /// handler to bring up [`X11Wm`] automatically.
     ///
     /// # Errors
     /// Returns an error if `Xwayland` is not installed/executable or the calloop registration fails.
     pub fn start(state: &mut KylverState) -> anyhow::Result<Self> {
+        Self::start_with_policy(state, XWaylandRestartPolicy::default())
+    }
+
+    /// Spawns `Xwayland` with an explicit [`XWaylandRestartPolicy`] and registers its readiness
+    /// handler to bring up [`X11Wm`] automatically.
+    ///
+    /// # Errors
+    /// Returns an error if `Xwayland` is not installed/executable or the calloop registration fails.
+    pub fn start_with_policy(
+        state: &mut KylverState,
+        policy: XWaylandRestartPolicy,
+    ) -> anyhow::Result<Self> {
         let event_loop: EventLoop<'static, KylverState> =
             EventLoop::try_new().context("failed to create XWayland calloop EventLoop")?;
-        let loop_handle = event_loop.handle();
-        let wm_handle = event_loop.handle();
         state.xwayland_loop_handle = Some(event_loop.handle());
+        state.xwayland_needs_restart = false;
 
-        let xcursor_size = effective_cursor_size().to_string();
-        let xcursor_theme = effective_cursor_theme_name();
-        let (xwayland, client) = XWayland::spawn(
-            &state.display_handle,
-            None,
-            [
-                ("XCURSOR_SIZE", xcursor_size.as_str()),
-                ("XCURSOR_THEME", xcursor_theme.as_str()),
-            ],
-            true,
-            Stdio::null(),
-            Stdio::null(),
-            |_| (),
-        )
-        .context("failed to spawn Xwayland (is xorg-xwayland installed?)")?;
+        let token = spawn_xwayland_source(&event_loop, state)?;
 
-        let xwayland_client = client.clone();
-        loop_handle
-            .insert_source(xwayland, move |event, (), state| match event {
-                XWaylandEvent::Ready {
-                    x11_socket,
-                    display_number,
-                } => {
-                    let display_str = format!(":{display_number}");
-                    match X11Wm::start_wm(wm_handle.clone(), x11_socket, xwayland_client.clone()) {
-                        Ok(mut wm) => {
-                            let mut cursor_cache = CursorThemeCache::from_env();
-                            let default_cursor =
-                                cursor_cache.get(smithay::input::pointer::CursorIcon::Default);
-                            let cw = u16::try_from(default_cursor.width).unwrap_or(24);
-                            let ch = u16::try_from(default_cursor.height).unwrap_or(24);
-                            let hx = u16::try_from(default_cursor.hotspot_x.max(0)).unwrap_or(0);
-                            let hy = u16::try_from(default_cursor.hotspot_y.max(0)).unwrap_or(0);
-                            if let Err(err) = wm.set_cursor(
-                                &default_cursor.argb8888_premul,
-                                (cw, ch).into(),
-                                (hx, hy).into(),
-                            ) {
-                                debug!(error = %err, "failed to set default XWayland root cursor");
-                            }
-                            state.xwm = Some(wm);
-                            state.xwayland_display = Some(display_str.clone());
-                            state.xwayland_client = Some(xwayland_client.clone());
-                            state.push_shell_state_snapshot();
-                            if !state.headless_mode {
-                                sync_activation_environment(&state.socket_name, &display_str);
-                            }
-                            info!(
-                                display = %display_str,
-                                "XWayland ready (Steam and X11 apps enabled)"
-                            );
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "failed to start Smithay X11Wm");
-                        }
-                    }
-                }
-                XWaylandEvent::Error => {
-                    warn!("XWayland server exited unexpectedly during startup");
-                }
-            })
-            .map_err(|err| anyhow::anyhow!("failed to insert XWayland event source: {err}"))?;
-
-        Ok(Self { event_loop })
+        Ok(Self {
+            event_loop,
+            source_token: Some(token),
+            supervisor: XWaylandSupervisor::new(policy),
+        })
     }
 
     /// Clones the underlying `epoll` file descriptor for zero-CPU readiness polling in `drm.rs`.
@@ -180,12 +418,181 @@ impl XWaylandHost {
             .context("failed to clone XWayland calloop poll fd")
     }
 
-    /// Drains all pending XWayland / X11WM events without blocking.
+    /// Returns a read-only view of the bounded [`XWaylandSupervisor`] state machine.
+    #[must_use]
+    pub const fn supervisor(&self) -> &XWaylandSupervisor {
+        &self.supervisor
+    }
+
+    /// Returns the remaining duration until the next scheduled XWayland restart attempt, or `None`
+    /// when no restart backoff is pending.
+    #[must_use]
+    pub fn next_wakeup(&self, now: Instant) -> Option<Duration> {
+        self.supervisor.next_wakeup(now)
+    }
+
+    /// Marks the XWayland host as shutting down so intentional teardown never schedules a restart,
+    /// and detaches the active XWayland event source.
+    pub fn shutdown(&mut self, state: &mut KylverState) {
+        self.supervisor.shutdown();
+        state.xwayland_needs_restart = false;
+        if let Some(token) = self.source_token.take() {
+            self.event_loop.handle().remove(token);
+        }
+        let _ = self.event_loop.dispatch(Some(Duration::ZERO), state);
+        state.xwayland_needs_restart = false;
+    }
+
+    /// Drains all pending XWayland / X11WM events without blocking and drives bounded crash
+    /// recovery whenever a scheduled restart becomes due.
     pub fn dispatch(&mut self, state: &mut KylverState) {
         if let Err(err) = self.event_loop.dispatch(Some(Duration::ZERO), state) {
             warn!(error = %err, "XWayland event loop dispatch error");
         }
+
+        if self.supervisor.is_shutting_down() {
+            state.xwayland_needs_restart = false;
+            return;
+        }
+
+        let now = Instant::now();
+
+        if state.xwm.is_some() && !state.xwayland_needs_restart {
+            match self.supervisor.status() {
+                XWaylandSupervisorStatus::Starting => self.supervisor.note_ready(now),
+                XWaylandSupervisorStatus::Running => self.supervisor.note_healthy_tick(now),
+                XWaylandSupervisorStatus::BackoffPending { .. }
+                | XWaylandSupervisorStatus::CircuitOpen { .. }
+                | XWaylandSupervisorStatus::Shutdown => {}
+            }
+        }
+
+        let needs_restart = std::mem::take(&mut state.xwayland_needs_restart);
+        if needs_restart
+            && matches!(
+                self.supervisor.status(),
+                XWaylandSupervisorStatus::Starting | XWaylandSupervisorStatus::Running
+            )
+        {
+            self.detach_active_source(state);
+            let _ = self.supervisor.record_failure(now);
+        }
+
+        if self.supervisor.is_restart_due(now) {
+            self.detach_active_source(state);
+            match spawn_xwayland_source(&self.event_loop, state) {
+                Ok(token) => {
+                    self.source_token = Some(token);
+                    self.supervisor.note_respawned(now);
+                    state.xwayland_restart_count = state.xwayland_restart_count.saturating_add(1);
+                    state.push_shell_state_snapshot();
+                    info!(
+                        restart_count = state.xwayland_restart_count,
+                        "respawned XWayland server"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to respawn XWayland server");
+                    let _ = self.supervisor.record_failure(now);
+                }
+            }
+        }
     }
+
+    fn detach_active_source(&mut self, state: &mut KylverState) {
+        if let Some(token) = self.source_token.take() {
+            self.event_loop.handle().remove(token);
+            let _ = self.event_loop.dispatch(Some(Duration::ZERO), state);
+            state.xwayland_needs_restart = false;
+        }
+    }
+}
+
+fn apply_default_x11_cursor(wm: &mut X11Wm) {
+    let mut cursor_cache = CursorThemeCache::from_env();
+    let default_cursor = cursor_cache.get(smithay::input::pointer::CursorIcon::Default);
+    let cw = u16::try_from(default_cursor.width).unwrap_or(24);
+    let ch = u16::try_from(default_cursor.height).unwrap_or(24);
+    let hx = u16::try_from(default_cursor.hotspot_x.max(0)).unwrap_or(0);
+    let hy = u16::try_from(default_cursor.hotspot_y.max(0)).unwrap_or(0);
+    if let Err(err) = wm.set_cursor(
+        &default_cursor.argb8888_premul,
+        (cw, ch).into(),
+        (hx, hy).into(),
+    ) {
+        debug!(error = %err, "failed to set default XWayland root cursor");
+    }
+}
+
+fn spawn_xwayland_source(
+    event_loop: &EventLoop<'static, KylverState>,
+    state: &KylverState,
+) -> anyhow::Result<RegistrationToken> {
+    let loop_handle = event_loop.handle();
+    let wm_handle = event_loop.handle();
+
+    let xcursor_size = effective_cursor_size().to_string();
+    let xcursor_theme = effective_cursor_theme_name();
+    let (xwayland, client) = XWayland::spawn(
+        &state.display_handle,
+        None,
+        [
+            ("XCURSOR_SIZE", xcursor_size.as_str()),
+            ("XCURSOR_THEME", xcursor_theme.as_str()),
+        ],
+        true,
+        Stdio::null(),
+        Stdio::null(),
+        |_| (),
+    )
+    .context("failed to spawn Xwayland (is xorg-xwayland installed?)")?;
+
+    let xwayland_client = client.clone();
+    let token = loop_handle
+        .insert_source(xwayland, move |event, (), state| match event {
+            XWaylandEvent::Ready {
+                x11_socket,
+                display_number,
+            } => {
+                let display_str = format!(":{display_number}");
+                match X11Wm::start_wm(wm_handle.clone(), x11_socket, xwayland_client.clone()) {
+                    Ok(mut wm) => {
+                        apply_default_x11_cursor(&mut wm);
+                        state.xwm = Some(wm);
+                        state.xwayland_display = Some(display_str.clone());
+                        state.xwayland_client = Some(xwayland_client.clone());
+                        state.xwayland_needs_restart = false;
+                        state.push_shell_state_snapshot();
+                        if !state.headless_mode {
+                            SessionEnvSync::new().publish_xwayland_display(&display_str);
+                        }
+                        info!(
+                            display = %display_str,
+                            "XWayland ready (Steam and X11 apps enabled)"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to start Smithay X11Wm");
+                        state.xwm = None;
+                        state.xwayland_display = None;
+                        state.xwayland_client = None;
+                        state.xwayland_needs_restart = true;
+                        state.push_shell_state_snapshot();
+                    }
+                }
+            }
+            XWaylandEvent::Error => {
+                warn!("XWayland server exited unexpectedly during startup");
+                state.xwm = None;
+                state.xwayland_display = None;
+                state.xwayland_client = None;
+                state.xwayland_needs_restart = true;
+                state.push_shell_state_snapshot();
+            }
+        })
+        .map_err(|err| anyhow::anyhow!("failed to insert XWayland event source: {err}"))?;
+
+    Ok(token)
 }
 
 impl XWaylandShellHandler for KylverState {
@@ -544,6 +951,7 @@ impl XwmHandler for KylverState {
         self.xwm = None;
         self.xwayland_display = None;
         self.xwayland_client = None;
+        self.xwayland_needs_restart = true;
         self.push_shell_state_snapshot();
         self.override_redirect_windows.clear();
         let x11_ids: Vec<WindowId> = self.x11_to_window.values().copied().collect();
@@ -726,30 +1134,339 @@ pub fn should_auto_float_x11(window: &X11Surface) -> bool {
     false
 }
 
-/// Best-effort propagation of `WAYLAND_DISPLAY` and `DISPLAY` to the user's D-Bus and `systemd
-/// --user` activation environments once XWayland is ready, so D-Bus-activated helpers, Steam,
-/// and Electron/X11 services launched outside direct compositor children inherit Kylver's XWayland
-/// display.
-fn sync_activation_environment(wayland_display: &str, xwayland_display: &str) {
-    let xcursor_size = effective_cursor_size().to_string();
-    let xcursor_theme = effective_cursor_theme_name();
-    let _ = Command::new("dbus-update-activation-environment")
-        .args([
-            "--systemd",
-            "WAYLAND_DISPLAY",
-            "DISPLAY",
-            "XDG_SESSION_TYPE",
-            "XCURSOR_SIZE",
-            "XCURSOR_THEME",
-        ])
-        .env("WAYLAND_DISPLAY", wayland_display)
-        .env("DISPLAY", xwayland_display)
-        .env("XDG_SESSION_TYPE", "wayland")
-        .env("XCURSOR_SIZE", &xcursor_size)
-        .env("XCURSOR_THEME", &xcursor_theme)
-        .env_remove("WAYLAND_SOCKET")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{
+        XWaylandRestartDecision, XWaylandRestartPolicy, XWaylandSupervisor,
+        XWaylandSupervisorStatus,
+    };
+
+    #[test]
+    fn restart_policy_defaults_and_bounded_exponential_backoff() {
+        let policy = XWaylandRestartPolicy::default();
+        assert_eq!(policy.initial_backoff, Duration::from_millis(500));
+        assert_eq!(policy.max_backoff, Duration::from_secs(8));
+        assert_eq!(policy.healthy_reset_window, Duration::from_secs(30));
+        assert_eq!(policy.max_restarts_in_window, 5);
+        assert_eq!(policy.crash_window, Duration::from_secs(60));
+
+        assert_eq!(policy.backoff_for_attempt(0), Duration::from_millis(500));
+        assert_eq!(policy.backoff_for_attempt(1), Duration::from_millis(500));
+        assert_eq!(policy.backoff_for_attempt(2), Duration::from_secs(1));
+        assert_eq!(policy.backoff_for_attempt(3), Duration::from_secs(2));
+        assert_eq!(policy.backoff_for_attempt(4), Duration::from_secs(4));
+        assert_eq!(policy.backoff_for_attempt(5), Duration::from_secs(8));
+        assert_eq!(policy.backoff_for_attempt(6), Duration::from_secs(8));
+        assert_eq!(policy.backoff_for_attempt(u32::MAX), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn supervisor_exponential_backoff_and_healthy_uptime_reset() {
+        let policy = XWaylandRestartPolicy {
+            max_restarts_in_window: 0,
+            ..XWaylandRestartPolicy::default()
+        };
+        let mut sup = XWaylandSupervisor::new(policy);
+        assert_eq!(sup.status(), XWaylandSupervisorStatus::Starting);
+        assert_eq!(sup.restart_count(), 0);
+        assert!(!sup.is_shutting_down());
+
+        let t0 = Instant::now();
+        let mut now = t0;
+
+        let expected = [
+            (1_u32, Duration::from_millis(500)),
+            (2, Duration::from_secs(1)),
+            (3, Duration::from_secs(2)),
+            (4, Duration::from_secs(4)),
+            (5, Duration::from_secs(8)),
+            (6, Duration::from_secs(8)),
+        ];
+
+        for (idx, (attempt, expected_backoff)) in expected.into_iter().enumerate() {
+            sup.note_ready(now);
+            assert_eq!(sup.status(), XWaylandSupervisorStatus::Running);
+            assert_eq!(sup.next_wakeup(now), None);
+
+            // Crash well before the 30s healthy reset threshold (29s on last iteration).
+            let uptime = if idx + 1 == expected.len() {
+                Duration::from_secs(29)
+            } else {
+                Duration::from_secs(1)
+            };
+            now += uptime;
+
+            let decision = sup.record_failure(now);
+            let expected_restart_at = now + expected_backoff;
+            assert_eq!(
+                decision,
+                XWaylandRestartDecision::Scheduled {
+                    attempt,
+                    backoff: expected_backoff,
+                    restart_at: expected_restart_at,
+                }
+            );
+            assert_eq!(
+                sup.status(),
+                XWaylandSupervisorStatus::BackoffPending {
+                    attempt,
+                    restart_at: expected_restart_at,
+                }
+            );
+            assert_eq!(sup.next_wakeup(now), Some(expected_backoff));
+            assert!(!sup.is_restart_due(now));
+
+            let half = expected_backoff / 2;
+            assert_eq!(sup.next_wakeup(now + half), Some(expected_backoff - half));
+            assert!(!sup.is_restart_due(now + half));
+
+            now = expected_restart_at;
+            assert_eq!(sup.next_wakeup(now), Some(Duration::ZERO));
+            assert!(sup.is_restart_due(now));
+
+            sup.note_respawned(now);
+            assert_eq!(sup.status(), XWaylandSupervisorStatus::Starting);
+            assert_eq!(sup.restart_count(), attempt);
+            assert_eq!(sup.next_wakeup(now), None);
+        }
+
+        // Run healthy for >= 30s (exact boundary), then crash: backoff must reset to 500ms.
+        sup.note_ready(now);
+        now += Duration::from_secs(30);
+        let reset_decision = sup.record_failure(now);
+        assert_eq!(
+            reset_decision,
+            XWaylandRestartDecision::Scheduled {
+                attempt: 1,
+                backoff: Duration::from_millis(500),
+                restart_at: now + Duration::from_millis(500),
+            }
+        );
+
+        // Verify `note_healthy_tick` also resets the failure streak once >= 30s elapsed.
+        now += Duration::from_millis(500);
+        sup.note_respawned(now);
+        sup.note_ready(now);
+        now += Duration::from_secs(1);
+        assert!(matches!(
+            sup.record_failure(now),
+            XWaylandRestartDecision::Scheduled { attempt: 2, .. }
+        ));
+        now += Duration::from_secs(1);
+        sup.note_respawned(now);
+        sup.note_ready(now);
+        sup.note_healthy_tick(now + Duration::from_secs(31));
+        now += Duration::from_secs(31);
+        assert_eq!(
+            sup.record_failure(now),
+            XWaylandRestartDecision::Scheduled {
+                attempt: 1,
+                backoff: Duration::from_millis(500),
+                restart_at: now + Duration::from_millis(500),
+            }
+        );
+    }
+
+    #[test]
+    fn supervisor_circuit_breaker_caps_at_five_restarts_per_60s_window() {
+        let policy = XWaylandRestartPolicy::default();
+        let mut sup = XWaylandSupervisor::new(policy);
+        let t0 = Instant::now();
+        let mut now = t0;
+
+        let expected_backoffs = [
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+        ];
+
+        for (idx, expected_backoff) in expected_backoffs.into_iter().enumerate() {
+            let attempt = u32::try_from(idx + 1).expect("small attempt index");
+            sup.note_ready(now);
+            now += Duration::from_secs(1);
+            assert_eq!(
+                sup.record_failure(now),
+                XWaylandRestartDecision::Scheduled {
+                    attempt,
+                    backoff: expected_backoff,
+                    restart_at: now + expected_backoff,
+                }
+            );
+            now += expected_backoff;
+            assert!(sup.is_restart_due(now));
+            sup.note_respawned(now);
+        }
+        assert_eq!(sup.restart_count(), 5);
+
+        // 6th failure inside the 60s window trips the circuit breaker (cap = 5 restarts / 60s).
+        sup.note_ready(now);
+        now += Duration::from_secs(1);
+        assert_eq!(
+            sup.record_failure(now),
+            XWaylandRestartDecision::CircuitOpened {
+                restarts_in_window: 5,
+            }
+        );
+        assert_eq!(
+            sup.status(),
+            XWaylandSupervisorStatus::CircuitOpen {
+                restarts_in_window: 5,
+            }
+        );
+        assert_eq!(sup.next_wakeup(now), None);
+        assert!(!sup.is_restart_due(now + Duration::from_secs(300)));
+
+        // Circuit breaker remains latched on subsequent failure reports even past 60s.
+        assert_eq!(
+            sup.record_failure(now + Duration::from_secs(120)),
+            XWaylandRestartDecision::CircuitOpened {
+                restarts_in_window: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn supervisor_sliding_window_expiry_allows_restart_after_60s() {
+        let mut sup = XWaylandSupervisor::default();
+        let t0 = Instant::now();
+
+        // Record 5 restarts at t0 + 0s, 2s, 5s, 10s, 20s (at cap, not yet tripped).
+        let failure_offsets = [0_u64, 2, 5, 10, 20];
+        for (idx, offset) in failure_offsets.into_iter().enumerate() {
+            let at = t0 + Duration::from_secs(offset);
+            let decision = sup.record_failure(at);
+            assert!(
+                matches!(decision, XWaylandRestartDecision::Scheduled { attempt, .. } if attempt == u32::try_from(idx + 1).expect("small index")),
+                "failure {idx} must schedule restart, got {decision:?}"
+            );
+            let respawn_at = match decision {
+                XWaylandRestartDecision::Scheduled { restart_at, .. } => restart_at,
+                other => panic!("expected Scheduled decision, got {other:?}"),
+            };
+            sup.note_respawned(respawn_at);
+        }
+
+        // Become ready at t0 + 40s, then crash at t0 + 60s:
+        // - uptime is 20s (< 30s healthy reset), so consecutive backoff stays capped at 8s (attempt 6)
+        // - oldest restart (at t0) is now 60s old (>= crash_window), so it is pruned (4 remain < 5)
+        sup.note_ready(t0 + Duration::from_secs(40));
+        let crash_after_expiry = t0 + Duration::from_secs(60);
+        assert_eq!(
+            sup.record_failure(crash_after_expiry),
+            XWaylandRestartDecision::Scheduled {
+                attempt: 6,
+                backoff: Duration::from_secs(8),
+                restart_at: crash_after_expiry + Duration::from_secs(8),
+            }
+        );
+
+        // Respawn and run healthy past both healthy_reset_window (30s) and all earlier 60s entries.
+        let respawn_at = crash_after_expiry + Duration::from_secs(8);
+        sup.note_respawned(respawn_at);
+        sup.note_ready(respawn_at);
+        let later_crash = respawn_at + Duration::from_secs(65);
+        assert_eq!(
+            sup.record_failure(later_crash),
+            XWaylandRestartDecision::Scheduled {
+                attempt: 1,
+                backoff: Duration::from_millis(500),
+                restart_at: later_crash + Duration::from_millis(500),
+            }
+        );
+    }
+
+    #[test]
+    fn supervisor_shutdown_suppresses_restarts_and_cancels_pending_backoff() {
+        let mut sup = XWaylandSupervisor::default();
+        let t0 = Instant::now();
+
+        let scheduled = sup.record_failure(t0);
+        assert!(matches!(
+            scheduled,
+            XWaylandRestartDecision::Scheduled { attempt: 1, .. }
+        ));
+        assert_eq!(sup.next_wakeup(t0), Some(Duration::from_millis(500)));
+
+        // Intentional shutdown immediately cancels pending backoff and suppresses future failures.
+        sup.shutdown();
+        assert!(sup.is_shutting_down());
+        assert_eq!(sup.status(), XWaylandSupervisorStatus::Shutdown);
+        assert_eq!(sup.next_wakeup(t0), None);
+        assert!(!sup.is_restart_due(t0 + Duration::from_secs(10)));
+
+        assert_eq!(
+            sup.record_failure(t0 + Duration::from_secs(1)),
+            XWaylandRestartDecision::Suppressed
+        );
+        assert_eq!(sup.next_wakeup(t0 + Duration::from_secs(1)), None);
+        assert!(!sup.is_restart_due(t0 + Duration::from_secs(10)));
+
+        // Late readiness or respawn notifications after shutdown remain inert.
+        sup.note_ready(t0 + Duration::from_secs(2));
+        sup.note_respawned(t0 + Duration::from_secs(2));
+        assert_eq!(sup.status(), XWaylandSupervisorStatus::Shutdown);
+        assert_eq!(sup.restart_count(), 0);
+    }
+
+    #[test]
+    fn xwayland_host_shutdown_never_schedules_restart_when_xwayland_is_installed() {
+        use kylver_core::Size;
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::{state::KylverState, xwayland::XWaylandHost};
+
+        if !std::path::Path::new("/usr/bin/Xwayland").exists() {
+            return;
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-xwayland-shutdown-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+
+        let mut host = XWaylandHost::start(&mut state).expect("spawn XWaylandHost");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && state.xwayland_display.is_none() {
+            display
+                .dispatch_clients(&mut state)
+                .expect("dispatch Wayland clients");
+            host.dispatch(&mut state);
+            display.flush_clients().expect("flush Wayland clients");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            host.supervisor().status(),
+            XWaylandSupervisorStatus::Running
+        );
+        assert_eq!(host.next_wakeup(Instant::now()), None);
+
+        host.shutdown(&mut state);
+        assert!(host.supervisor().is_shutting_down());
+        assert_eq!(
+            host.supervisor().status(),
+            XWaylandSupervisorStatus::Shutdown
+        );
+        assert_eq!(host.next_wakeup(Instant::now()), None);
+        assert!(!state.xwayland_needs_restart);
+
+        // Even if a disconnect signal arrives after shutdown, dispatch must never restart.
+        state.xwayland_needs_restart = true;
+        host.dispatch(&mut state);
+        assert_eq!(state.xwayland_restart_count, 0);
+        assert_eq!(host.next_wakeup(Instant::now()), None);
+        assert!(!state.xwayland_needs_restart);
+    }
 }
