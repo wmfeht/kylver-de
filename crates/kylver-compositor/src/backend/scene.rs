@@ -16,8 +16,8 @@ use std::{
 };
 
 use kylver_core::{
-    Anchor, DecorationStyle, GradientKind, OVERVIEW_FILTER_HUD_INSET, Rect, Size, TabStripSpec,
-    WindowId, WindowPose,
+    Anchor, DecorationStyle, GradientKind, OVERVIEW_FILTER_HUD_INSET, OutputId, Rect, Size,
+    TabStripSpec, WindowId, WindowPose,
 };
 use kylver_gpu::{
     AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, CaptureCropRect,
@@ -30,6 +30,7 @@ use kylver_gpu::{
     SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat,
     ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
     encode_foreign_queue_acquire, encode_foreign_queue_release, evaluate_direct_scanout,
+    is_identity_color_matrix,
 };
 use kylver_protocol::{
     shm_ring::PanelGlassSpec,
@@ -158,6 +159,135 @@ impl StageBRenderOptions {
 impl Default for StageBRenderOptions {
     fn default() -> Self {
         Self::display()
+    }
+}
+
+/// Per-output physical/logical geometry, orientation, mirroring, and optional software CTM color
+/// matrix passed to [`StageBSceneHost::render_output_frame_into_view`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputRenderTargetSpec {
+    /// Stable monotonic output identifier in [`kylver_core::CompositorState`].
+    pub output_id: OutputId,
+    /// Global logical bounding rectangle `(x, y, logical_w, logical_h)` of this output.
+    pub logical_rect: Rect,
+    /// Native physical render target dimensions `(width, height)` in pixels.
+    pub physical_size: (u32, u32),
+    /// Fractional or integer output scale factor (`scale_120 / 120.0`, e.g. `1.0`, `1.25`, `1.5`,
+    /// `2.0`).
+    pub scale: f32,
+    /// Active physical output orientation transform.
+    pub transform: OutputTransform,
+    /// Optional source output being mirrored onto this output (`None` for independent outputs).
+    pub mirror_source: Option<OutputId>,
+    /// Optional 3×3 row-major RGB color transformation matrix (Night Light shader fallback when
+    /// hardware CRTC `CTM` is unavailable). `None` or identity executes zero extra passes.
+    pub color_matrix: Option<[f32; 9]>,
+}
+
+impl OutputRenderTargetSpec {
+    /// Builds a default unscaled, unrotated `1.0×` target spec for `output_id` at global origin
+    /// `(0, 0)` with logical dimensions equal to `physical_size`.
+    #[must_use]
+    pub const fn unscaled(output_id: OutputId, physical_size: (u32, u32)) -> Self {
+        Self {
+            output_id,
+            logical_rect: Rect::new(0.0, 0.0, physical_size.0 as f32, physical_size.1 as f32),
+            physical_size,
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            mirror_source: None,
+            color_matrix: None,
+        }
+    }
+
+    /// Returns the sanitized fractional output scale clamped to `0.5..=4.0` (falling back to
+    /// `1.0` when non-positive or non-finite).
+    #[must_use]
+    pub fn effective_scale(&self) -> f32 {
+        if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns sanitized output-local logical dimensions `[width, height]`, deriving from
+    /// [`Self::physical_size`], [`Self::scale`], and [`Self::transform`] when [`Self::logical_rect`]
+    /// has non-positive or non-finite dimensions.
+    #[must_use]
+    pub fn effective_logical_size(&self) -> [f32; 2] {
+        if self.logical_rect.width.is_finite()
+            && self.logical_rect.width > 0.0
+            && self.logical_rect.height.is_finite()
+            && self.logical_rect.height > 0.0
+        {
+            return [self.logical_rect.width, self.logical_rect.height];
+        }
+        let scale = self.effective_scale();
+        let pw = (self.physical_size.0.max(1) as f32) / scale;
+        let ph = (self.physical_size.1.max(1) as f32) / scale;
+        if self.transform.swaps_axes() {
+            [ph.max(1.0), pw.max(1.0)]
+        } else {
+            [pw.max(1.0), ph.max(1.0)]
+        }
+    }
+}
+
+/// Aspect-preserving destination viewport inside a mirror target's output-local logical space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MirrorLetterboxTransform {
+    /// Uniform scale factor mapping source logical coordinates into target logical coordinates.
+    pub scale: f32,
+    /// Horizontal centering offset in target logical pixels (`> 0` when pillarboxing).
+    pub offset_x: f32,
+    /// Vertical centering offset in target logical pixels (`> 0` when letterboxing).
+    pub offset_y: f32,
+    /// Destination logical rectangle `(offset_x, offset_y, src_w * scale, src_h * scale)` inside
+    /// the mirror target.
+    pub dst_rect: Rect,
+}
+
+/// Computes an aspect-preserving letterbox/pillarbox destination viewport mapping a source output
+/// of logical dimensions `source_logical` onto a mirror target of logical dimensions
+/// `target_logical`.
+#[must_use]
+pub fn compute_mirror_letterbox_viewport(
+    source_logical: [f32; 2],
+    target_logical: [f32; 2],
+) -> MirrorLetterboxTransform {
+    let sw = if source_logical[0].is_finite() && source_logical[0] > 0.0 {
+        source_logical[0]
+    } else {
+        1.0
+    };
+    let sh = if source_logical[1].is_finite() && source_logical[1] > 0.0 {
+        source_logical[1]
+    } else {
+        1.0
+    };
+    let tw = if target_logical[0].is_finite() && target_logical[0] > 0.0 {
+        target_logical[0]
+    } else {
+        sw
+    };
+    let th = if target_logical[1].is_finite() && target_logical[1] > 0.0 {
+        target_logical[1]
+    } else {
+        sh
+    };
+
+    let scale = (tw / sw).min(th / sh);
+    let dst_w = sw * scale;
+    let dst_h = sh * scale;
+    let offset_x = ((tw - dst_w) * 0.5).max(0.0);
+    let offset_y = ((th - dst_h) * 0.5).max(0.0);
+
+    MirrorLetterboxTransform {
+        scale,
+        offset_x,
+        offset_y,
+        dst_rect: Rect::new(offset_x, offset_y, dst_w, dst_h),
     }
 }
 
@@ -1389,12 +1519,52 @@ impl StageBSceneHost {
         state: &KylverState,
         caps: &OutputScanoutCaps,
     ) -> DirectScanoutDecision {
+        let output_id = state.core.focused_output();
+        let logical_rect = state
+            .core
+            .output(output_id)
+            .map(|o| o.logical_rect)
+            .unwrap_or_else(|| {
+                let scale = if caps.scale.is_finite() && caps.scale > 0.0 {
+                    caps.scale
+                } else {
+                    1.0
+                };
+                let w = (caps.output_size.width.max(1) as f32) / scale;
+                let h = (caps.output_size.height.max(1) as f32) / scale;
+                if caps.transform.swaps_axes() {
+                    Rect::new(0.0, 0.0, h, w)
+                } else {
+                    Rect::new(0.0, 0.0, w, h)
+                }
+            });
+        self.evaluate_output_scanout_for_output(state, output_id, logical_rect, caps)
+    }
+
+    /// Evaluates whether output `output_id` (occupying global logical rectangle `logical_rect`)
+    /// can engage zero-copy Direct Scanout on this frame, mapping output-local candidates and
+    /// overlay blockers through `caps.scale` and `caps.transform` and honoring
+    /// `caps.has_ctm_color_override`.
+    pub fn evaluate_output_scanout_for_output(
+        &mut self,
+        state: &KylverState,
+        output_id: OutputId,
+        logical_rect: Rect,
+        caps: &OutputScanoutCaps,
+    ) -> DirectScanoutDecision {
         self.scanout_candidates_scratch.clear();
         self.scanout_blockers_scratch.clear();
         self.scanout_ordered_scratch.clear();
 
-        let has_fullscreen = state.core.has_active_fullscreen();
-        let phys_scale = caps.scale.max(0.05);
+        let core_output = state.core.output(output_id);
+        let multi_output = state.core.outputs().len() > 1;
+        let has_fullscreen = if core_output.is_some() {
+            state.core.has_fullscreen_on_output(output_id)
+        } else {
+            state.core.has_active_fullscreen()
+        };
+        let origin_x = logical_rect.x;
+        let origin_y = logical_rect.y;
 
         // 1. Capture & global interactive drag/crossfade blockers.
         if state.capture.has_work_due() || state.capture.is_recording() {
@@ -1421,9 +1591,13 @@ impl StageBSceneHost {
             });
         }
 
-        // 2. Obstructing visible shell panels (layers above managed windows), scaled into physical
-        //    output coordinates to match `caps.output_size`.
+        // 2. Obstructing visible shell panels (layers above managed windows), transformed into
+        //    physical output coordinates to match `caps.output_size`, `caps.scale`, and
+        //    `caps.transform`.
         for panel in state.shell.visible_panels_front_to_back() {
+            if !panel_belongs_to_output(panel, state, output_id, core_output, multi_output) {
+                continue;
+            }
             let hidden_by_fullscreen =
                 has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
             let behind_windows = matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom);
@@ -1443,7 +1617,7 @@ impl StageBSceneHost {
             };
             self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind,
-                rect: scale_rect(panel_geometry_rect(panel), phys_scale),
+                rect: logical_to_physical_scanout_rect(panel_geometry_rect(panel), caps),
                 visible: panel.visible,
                 blur_px: panel.last_glass.blur_px,
                 opacity_u8: panel.last_glass.opacity_u8,
@@ -1457,17 +1631,15 @@ impl StageBSceneHost {
             }
             let geo = or_win.geometry();
             if geo.size.w > 0 && geo.size.h > 0 {
+                let local_rect = Rect::new(
+                    geo.loc.x as f32 - origin_x,
+                    geo.loc.y as f32 - origin_y,
+                    geo.size.w as f32,
+                    geo.size.h as f32,
+                );
                 self.scanout_blockers_scratch.push(OverlayBlocker {
                     kind: OverlayBlockerKind::ShellPanel,
-                    rect: scale_rect(
-                        Rect::new(
-                            geo.loc.x as f32,
-                            geo.loc.y as f32,
-                            geo.size.w as f32,
-                            geo.size.h as f32,
-                        ),
-                        phys_scale,
-                    ),
+                    rect: logical_to_physical_scanout_rect(local_rect, caps),
                     visible: true,
                     blur_px: 0,
                     opacity_u8: u8::MAX,
@@ -1481,26 +1653,30 @@ impl StageBSceneHost {
             && (state.is_pointer_locked()
                 || matches!(state.cursor_status, CursorImageStatus::Hidden));
         if !cursor_hidden {
+            let local_cursor = Rect::new(
+                state.pointer_location.x as f32 - origin_x,
+                state.pointer_location.y as f32 - origin_y,
+                CURSOR_WIDTH as f32,
+                CURSOR_HEIGHT as f32,
+            );
             self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind: OverlayBlockerKind::SoftwareCursor,
-                rect: scale_rect(
-                    Rect::new(
-                        state.pointer_location.x as f32,
-                        state.pointer_location.y as f32,
-                        CURSOR_WIDTH as f32,
-                        CURSOR_HEIGHT as f32,
-                    ),
-                    phys_scale,
-                ),
+                rect: logical_to_physical_scanout_rect(local_cursor, caps),
                 visible: true,
                 blur_px: 0,
                 opacity_u8: u8::MAX,
             });
         }
 
-        // 5. Managed client window candidates in back-to-front stacking order.
+        // 5. Managed client window candidates on `output_id`'s active workspace in back-to-front
+        //    stacking order.
+        let output_windows = if core_output.is_some() {
+            state.core.windows_back_to_front_on_output(output_id)
+        } else {
+            state.core.windows_back_to_front()
+        };
         self.scanout_ordered_scratch
-            .extend(state.core.windows_back_to_front().into_iter().map(|win| {
+            .extend(output_windows.into_iter().map(|win| {
                 let pose = state
                     .visual_pose(win.id)
                     .unwrap_or_else(|| win.desired_pose.clone());
@@ -1552,7 +1728,13 @@ impl StageBSceneHost {
                         || (dp.rect.height - pose.rect.height).abs() > 0.5
                 });
 
-            let phys_rect = scale_rect(pose.rect, phys_scale);
+            let local_rect = Rect::new(
+                pose.rect.x - origin_x,
+                pose.rect.y - origin_y,
+                pose.rect.width,
+                pose.rect.height,
+            );
+            let phys_rect = logical_to_physical_scanout_rect(local_rect, caps);
             let requires_explicit_sync = crate::syncobj::surface_sync_points(&wl_surface)
                 .acquire_point
                 .is_some();
@@ -1656,16 +1838,129 @@ impl StageBSceneHost {
         pre_submit_cmd: Option<wgpu::CommandBuffer>,
         post_submit_cmd: Option<wgpu::CommandBuffer>,
     ) -> Result<StageBFrameReport, GpuError> {
+        let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), output_size);
+        self.render_output_frame_into_view_with_cmds(
+            state,
+            panel_host,
+            target_view,
+            target_texture,
+            target_format,
+            spec,
+            options,
+            pre_submit_cmd,
+            post_submit_cmd,
+        )
+    }
+
+    /// Encodes and submits a complete per-output Stage B compositor frame into `target_view` in
+    /// **one** `wgpu::Queue::submit` batch according to `spec` (output workspace filtering,
+    /// global-to-local logical origin subtraction, fractional scaling, all 8 `OutputTransform`
+    /// orientations, aspect-preserving `mirror_source` letterboxing/pillarboxing, HiDPI SSD
+    /// rasterization, rotated/scaled backdrop blur, and optional post-composite CTM color
+    /// correction).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or any encoding/renderer
+    /// initialization error from [`MemfdPanelHost`], [`SceneCompositor`], or
+    /// [`BackdropBlurPipeline`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the per-output Stage B presentation contract threading state, panel host, target view/texture/format, output target spec, and options"
+    )]
+    pub fn render_output_frame_into_view(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        spec: OutputRenderTargetSpec,
+        options: StageBRenderOptions,
+    ) -> Result<StageBFrameReport, GpuError> {
+        self.render_output_frame_into_view_with_cmds(
+            state,
+            panel_host,
+            target_view,
+            target_texture,
+            target_format,
+            spec,
+            options,
+            None,
+            None,
+        )
+    }
+
+    /// Encodes and submits a complete per-output Stage B compositor frame into `target_view` along
+    /// with optional caller-provided `pre_submit_cmd` / `post_submit_cmd` command buffers in
+    /// **one** `wgpu::Queue::submit` call.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or any encoding/renderer
+    /// initialization error from [`MemfdPanelHost`], [`SceneCompositor`], or
+    /// [`BackdropBlurPipeline`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the per-output Stage B single-submit presentation contract with optional pre/post barrier command buffers"
+    )]
+    pub fn render_output_frame_into_view_with_cmds(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        spec: OutputRenderTargetSpec,
+        options: StageBRenderOptions,
+        pre_submit_cmd: Option<wgpu::CommandBuffer>,
+        post_submit_cmd: Option<wgpu::CommandBuffer>,
+    ) -> Result<StageBFrameReport, GpuError> {
         if panel_host.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
-        let (out_w, out_h) = output_size;
+        let (out_w, out_h) = spec.physical_size;
         if out_w == 0 || out_h == 0 {
             return Err(GpuError::InvalidDimensions {
                 width: out_w,
                 height: out_h,
             });
         }
+
+        let effective_scale = spec.effective_scale();
+        let target_logical = spec.effective_logical_size();
+        let scene_output_id = spec.mirror_source.unwrap_or(spec.output_id);
+        let core_output_snap = state.core.output(scene_output_id).cloned();
+        let multi_output = state.core.outputs().len() > 1;
+
+        let source_logical_rect = if spec.mirror_source.is_some() {
+            core_output_snap
+                .as_ref()
+                .map(|o| o.logical_rect)
+                .unwrap_or(Rect::new(
+                    spec.logical_rect.x,
+                    spec.logical_rect.y,
+                    target_logical[0],
+                    target_logical[1],
+                ))
+        } else {
+            Rect::new(
+                spec.logical_rect.x,
+                spec.logical_rect.y,
+                target_logical[0],
+                target_logical[1],
+            )
+        };
+        let src_origin_x = source_logical_rect.x;
+        let src_origin_y = source_logical_rect.y;
+        let src_logical_w = source_logical_rect.width.max(1.0);
+        let src_logical_h = source_logical_rect.height.max(1.0);
+        let src_logical_size = [src_logical_w, src_logical_h];
+
+        let mirror_letterbox = spec
+            .mirror_source
+            .map(|_| compute_mirror_letterbox_viewport(src_logical_size, target_logical));
+        let active_color_matrix = spec
+            .color_matrix
+            .filter(|&matrix| !is_identity_color_matrix(matrix));
 
         let now = Instant::now();
         let theme_snapshot = state.theme_store.snapshot();
@@ -1735,6 +2030,25 @@ impl StageBSceneHost {
         let panel_host_ref: &MemfdPanelHost = &*panel_host;
         let ctx = panel_host_ref.context();
 
+        let max_tex_dim = ctx.device().limits().max_texture_dimension_2d.max(1);
+        let (scene_phys_size, scene_scale, scene_transform) =
+            if let Some(letterbox) = mirror_letterbox {
+                let mir_w = (letterbox.dst_rect.width * effective_scale)
+                    .ceil()
+                    .clamp(1.0, max_tex_dim as f32) as u32;
+                let mir_h = (letterbox.dst_rect.height * effective_scale)
+                    .ceil()
+                    .clamp(1.0, max_tex_dim as f32) as u32;
+                let mir_scale = ((mir_w as f32) / src_logical_w).clamp(0.5, 4.0);
+                ((mir_w, mir_h), mir_scale, OutputTransform::Normal)
+            } else {
+                ((out_w, out_h), effective_scale, spec.transform)
+            };
+
+        // Render `kylver-ssd` floating titlebars / tab strips at HiDPI `ceil(logical * scale)`
+        // physical resolution matching `SceneCompositor`'s offscreen SSD surface dimensions.
+        self.ssd_builder.set_scale(scene_scale);
+
         // 1b. Sync Luau window decorations, overview window labels, Niri tab strips, and overview
         //     filter/empty-state HUDs into Stage B `InternalTexture` surfaces on `ctx`.
         let _ = self.sync_window_decorations(ctx, panel_host_ref.context_generation(), state);
@@ -1768,11 +2082,18 @@ impl StageBSceneHost {
             self.active_dmabuf_set_scratch.clear();
         }
 
-        // 3. Collect ordered visible windows back-to-front (including overview cards and outgoing
-        //    workspace-slide windows) and pre-sync Stage B `SsdSceneBuilder` chrome for floating
-        //    titlebars / tab strips (or fallback borders when Luau decoration overlay is absent).
-        collect_visible_windows_into(
+        // 3. Collect ordered visible windows for `scene_output_id`'s active workspace back-to-front
+        //    (subtracting global logical origin `(src_origin_x, src_origin_y)` into output-local
+        //    logical coordinates) and pre-sync Stage B `SsdSceneBuilder` chrome.
+        let target_workspace = core_output_snap
+            .as_ref()
+            .map(|o| o.active_workspace)
+            .unwrap_or_else(|| state.core.active_workspace());
+        collect_visible_windows_for_output_into(
             state,
+            scene_output_id,
+            target_workspace,
+            (src_origin_x, src_origin_y),
             options.only_window,
             &mut self.ordered_windows_scratch,
             &mut self.seen_windows_scratch,
@@ -1782,6 +2103,14 @@ impl StageBSceneHost {
         self.ssd_instance_scratch.clear();
         let mut window_ssd_specs = std::mem::take(&mut self.window_ssd_specs_scratch);
         window_ssd_specs.clear();
+
+        let has_fullscreen = if core_output_snap.is_some() {
+            state.core.has_fullscreen_on_output(scene_output_id)
+        } else {
+            state.core.has_active_fullscreen()
+        };
+        let overview_active = state.core.is_overview_active()
+            && (!multi_output || state.core.overview().workspace == target_workspace);
 
         let (clear_color, drop_preview_color, pad_color, ssd_metrics, panel_specs) = {
             let Some((_, ref tokens, ssd_metrics)) = self.cached_theme else {
@@ -1834,14 +2163,20 @@ impl StageBSceneHost {
                 window_ssd_specs.insert(win_id, (spec, pending_draw));
             }
 
-            // 4. Inspect visible shell panels per layer (back-to-front) and check if any panel needs
-            //    frosted-glass backdrop blur.
-            let has_fullscreen = state.core.has_active_fullscreen();
-            let panel_specs = collect_visible_panel_draws(
+            // 4. Inspect visible shell panels belonging to `scene_output_id` per layer
+            //    (back-to-front) and check if any panel needs frosted-glass backdrop blur.
+            let logical_panel_bounds = (
+                src_logical_w.round().max(1.0) as u32,
+                src_logical_h.round().max(1.0) as u32,
+            );
+            let panel_specs = collect_visible_panel_draws_for_output(
                 state,
                 panel_host_ref,
                 tokens,
-                output_size,
+                logical_panel_bounds,
+                scene_output_id,
+                core_output_snap.as_ref(),
+                multi_output,
                 isolating_window,
                 has_fullscreen,
                 options.exclude_capture_ui,
@@ -1873,17 +2208,22 @@ impl StageBSceneHost {
             )
         };
 
-        let has_fullscreen = state.core.has_active_fullscreen();
-        let overview_active = state.core.is_overview_active();
         let any_panel_wants_blur = panel_specs.iter().any(|p| p.blur_region.blur_px > 0);
         let target_supports_sampling = target_texture
             .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
-        let use_intermediate = any_panel_wants_blur && !target_supports_sampling;
+        let use_intermediate = mirror_letterbox.is_some()
+            || active_color_matrix.is_some()
+            || (any_panel_wants_blur && !target_supports_sampling);
 
         // Move the pooled intermediate target out of `self` temporarily so `&mut self` calls
         // (`active_crossfade`, `compositor.encode_pass`) never conflict with `&active_view`.
         let taken_intermediate = if use_intermediate {
-            Some(self.take_or_create_intermediate_target(ctx, out_w, out_h, target_format))
+            Some(self.take_or_create_intermediate_target(
+                ctx,
+                scene_phys_size.0,
+                scene_phys_size.1,
+                target_format,
+            ))
         } else {
             None
         };
@@ -1900,7 +2240,7 @@ impl StageBSceneHost {
 
         let mut scene_passes_encoded = 0_usize;
         let mut total_blur_stats = BlurPassStats {
-            output_pixels: u64::from(out_w) * u64::from(out_h),
+            output_pixels: u64::from(scene_phys_size.0) * u64::from(scene_phys_size.1),
             ..BlurPassStats::default()
         };
         let mut has_cleared_target = false;
@@ -1943,8 +2283,14 @@ impl StageBSceneHost {
                         SceneLoadOp::Clear
                     };
                     let frame = SceneFrame {
-                        output_width: out_w,
-                        output_height: out_h,
+                        output_width: scene_phys_size.0,
+                        output_height: scene_phys_size.1,
+                        logical_size: src_logical_size,
+                        output_scale: scene_scale,
+                        output_transform: scene_transform,
+                        // Color matrix runs ONCE as a post-composite pass at the end of the frame
+                        // so both windows and blurred backdrops are corrected without double-apply.
+                        color_matrix: None,
                         clear_color,
                         items: &pending_items,
                     };
@@ -1989,14 +2335,17 @@ impl StageBSceneHost {
                             && panel.blur_region.shadow_color[3] > 0.0);
                     if needs_backdrop {
                         flush_scene_items!(true);
-                        match self.backdrop_blur.encode_region_backdrop_cached(
+                        match self.backdrop_blur.encode_region_backdrop_transformed(
                             ctx,
                             &mut encoder,
                             active_view,
                             blur_source_key,
                             active_view,
                             target_format,
-                            output_size,
+                            scene_phys_size,
+                            src_logical_size,
+                            scene_scale,
+                            scene_transform,
                             &panel.blur_region,
                         ) {
                             Ok(stats) => total_blur_stats.accumulate(stats),
@@ -2027,7 +2376,7 @@ impl StageBSceneHost {
         // Layer 0: Compositor-native desktop wallpaper + crossfade behind everything.
         for &(buf_id, alpha) in &wallpaper_draws {
             let mut quad = SceneQuad::new(screen_pose(
-                Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
+                Rect::new(0.0, 0.0, src_logical_w, src_logical_h),
                 alpha,
             ));
             quad.flags.straight_alpha = true;
@@ -2045,32 +2394,40 @@ impl StageBSceneHost {
         // Background / Bottom shell panels.
         if overview_active && !isolating_window {
             pending_items.push(SceneItem::SolidRect {
-                pose: screen_pose(Rect::new(0.0, 0.0, out_w as f32, out_h as f32), 1.0),
+                pose: screen_pose(Rect::new(0.0, 0.0, src_logical_w, src_logical_h), 1.0),
                 corner_radius_px: 0.0,
                 color: OVERVIEW_SCRIM_COLOR,
             });
         }
 
-        // Optional scroll-drag drop-zone preview (emitted above lower-z tiled windows and right
-        // behind the grabbed window).
+        // Optional scroll-drag drop-zone preview (translated into output-local logical space).
         let drop_preview_rect = if !isolating_window && !overview_active {
-            state.core.drop_preview()
+            state.core.drop_preview().and_then(|r| {
+                let local = Rect::new(r.x - src_origin_x, r.y - src_origin_y, r.width, r.height);
+                let intersects = local.x < src_logical_w
+                    && local.x + local.width > 0.0
+                    && local.y < src_logical_h
+                    && local.y + local.height > 0.0;
+                intersects.then_some(local)
+            })
         } else {
             None
         };
         let grabbed_id = state.core.grabbed_window();
         let mut drop_preview_emitted = false;
 
-        let out_h_f = out_h as f32;
-        let top_inset = state.core.top_inset().max(0);
+        let top_inset = core_output_snap
+            .as_ref()
+            .map_or_else(|| state.core.top_inset(), |o| o.insets.top)
+            .max(0);
         let is_workspace_sliding = state.reconciler.is_workspace_sliding();
         let viewport_clip =
             if is_workspace_sliding && top_inset > 0 && !has_fullscreen && !isolating_window {
                 Some(Rect::new(
                     0.0,
                     top_inset as f32,
-                    out_w as f32,
-                    (out_h as f32 - top_inset as f32).max(1.0),
+                    src_logical_w,
+                    (src_logical_h - top_inset as f32).max(1.0),
                 ))
             } else {
                 None
@@ -2092,7 +2449,7 @@ impl StageBSceneHost {
             } else {
                 0.0
             };
-            if vis_y_f + vis_h_f + label_pad < 0.0 || vis_y_f > out_h_f {
+            if vis_y_f + vis_h_f + label_pad < 0.0 || vis_y_f > src_logical_h {
                 continue;
             }
             let visual_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
@@ -2403,7 +2760,7 @@ impl StageBSceneHost {
                 let bw = bar_w.max(1) as f32;
                 let bh = bar_h.max(1) as f32;
                 let bar_rect = Rect::new(
-                    (out_w as f32 - bw) * 0.5,
+                    (src_logical_w - bw) * 0.5,
                     (top_inset + OVERVIEW_FILTER_BAR_TOP_MARGIN) as f32,
                     bw,
                     bh,
@@ -2431,9 +2788,9 @@ impl StageBSceneHost {
                     0.0
                 };
                 let stage_top = top_inset as f32 + top_hud_inset;
-                let stage_h = (out_h as f32 - stage_top).max(eh);
+                let stage_h = (src_logical_h - stage_top).max(eh);
                 let empty_rect = Rect::new(
-                    (out_w as f32 - ew) * 0.5,
+                    (src_logical_w - ew) * 0.5,
                     stage_top + (stage_h - eh) * 0.5,
                     ew,
                     eh,
@@ -2488,8 +2845,10 @@ impl StageBSceneHost {
             }
         }
 
-        // Layer 6: XWayland override-redirect windows (menus, tooltips, dropdowns; suppressed in
-        // overview so overview cards remain unobstructed).
+        // Layer 6: XWayland override-redirect windows (menus, tooltips, dropdowns; translated into
+        // output-local logical coordinates and suppressed in overview).
+        let origin_ix = src_origin_x.round() as i32;
+        let origin_iy = src_origin_y.round() as i32;
         if !isolating_window && !overview_active {
             for or_win in &state.override_redirect_windows {
                 if !or_win.alive() {
@@ -2499,10 +2858,27 @@ impl StageBSceneHost {
                     continue;
                 };
                 let geo = or_win.geometry();
+                let local_x = geo.loc.x - origin_ix;
+                let local_y = geo.loc.y - origin_iy;
+                if multi_output {
+                    let or_rect = Rect::new(
+                        local_x as f32,
+                        local_y as f32,
+                        geo.size.w.max(1) as f32,
+                        geo.size.h.max(1) as f32,
+                    );
+                    if or_rect.x >= src_logical_w
+                        || or_rect.x + or_rect.width <= 0.0
+                        || or_rect.y >= src_logical_h
+                        || or_rect.y + or_rect.height <= 0.0
+                    {
+                        continue;
+                    }
+                }
                 push_surface_tree_items(
                     &mut pending_items,
                     &wl_surface,
-                    (geo.loc.x, geo.loc.y),
+                    (local_x, local_y),
                     1.0,
                     &synced,
                 );
@@ -2513,12 +2889,23 @@ impl StageBSceneHost {
         emit_panel_layer!(PanelLayer::Top);
         emit_panel_layer!(PanelLayer::Overlay);
 
+        let local_pointer = Point::<f64, Logical>::from((
+            state.pointer_location.x - f64::from(src_origin_x),
+            state.pointer_location.y - f64::from(src_origin_y),
+        ));
+        let pointer_on_output = !multi_output
+            || (local_pointer.x >= -64.0
+                && local_pointer.y >= -64.0
+                && local_pointer.x <= f64::from(src_logical_w) + 64.0
+                && local_pointer.y <= f64::from(src_logical_h) + 64.0);
+
         // Layer 9: Drag-and-drop preview icon beneath pointer cursor.
-        if let Some(ref dnd_icon) = state.dnd_icon
+        if pointer_on_output
+            && let Some(ref dnd_icon) = state.dnd_icon
             && dnd_icon.surface.alive()
         {
-            let icon_x = state.pointer_location.x.round() as i32 + dnd_icon.offset.x;
-            let icon_y = state.pointer_location.y.round() as i32 + dnd_icon.offset.y;
+            let icon_x = local_pointer.x.round() as i32 + dnd_icon.offset.x;
+            let icon_y = local_pointer.y.round() as i32 + dnd_icon.offset.y;
             push_surface_tree_items(
                 &mut pending_items,
                 &dnd_icon.surface,
@@ -2529,7 +2916,9 @@ impl StageBSceneHost {
         }
 
         // Layer 10: Pointer cursor on top.
-        if let Some((cursor_w, cursor_h, cursor_hx, cursor_hy)) = software_cursor_metrics {
+        if pointer_on_output
+            && let Some((cursor_w, cursor_h, cursor_hx, cursor_hy)) = software_cursor_metrics
+        {
             let force_default_cursor =
                 state.shell.has_visible_overlay_or_launcher() || overview_active;
             let ssd_override =
@@ -2548,8 +2937,8 @@ impl StageBSceneHost {
                             .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
                             .unwrap_or_default()
                     });
-                    let cx = state.pointer_location.x.round() as i32 - hotspot.x;
-                    let cy = state.pointer_location.y.round() as i32 - hotspot.y;
+                    let cx = local_pointer.x.round() as i32 - hotspot.x;
+                    let cy = local_pointer.y.round() as i32 - hotspot.y;
                     let before = pending_items.len();
                     push_surface_tree_items(
                         &mut pending_items,
@@ -2561,7 +2950,7 @@ impl StageBSceneHost {
                     if pending_items.len() == before {
                         push_software_cursor_item(
                             &mut pending_items,
-                            state.pointer_location,
+                            local_pointer,
                             (cursor_w, cursor_h),
                             (cursor_hx, cursor_hy),
                         );
@@ -2570,7 +2959,7 @@ impl StageBSceneHost {
                 _ => {
                     push_software_cursor_item(
                         &mut pending_items,
-                        state.pointer_location,
+                        local_pointer,
                         (cursor_w, cursor_h),
                         (cursor_hx, cursor_hy),
                     );
@@ -2582,50 +2971,97 @@ impl StageBSceneHost {
         flush_scene_items!(true);
         let _ = has_cleared_target;
 
-        // Return reusable scratch buffers to `self` before the optional intermediate blit so
-        // every error exit path (`blit_res?`) leaves scratch buffers restored consistently.
+        // Return reusable scratch buffers to `self` before the optional intermediate blit / CTM
+        // pass so every error exit path leaves scratch buffers restored consistently.
         self.ordered_windows_scratch = ordered_windows;
         self.window_ssd_specs_scratch = window_ssd_specs;
         self.active_fades_scratch = active_fades;
 
-        // If we rendered into an intermediate blur-capable texture, blit it cleanly onto
-        // `target_view` inside the exact same `CommandEncoder` (still 1 queue submit!).
+        // Finalize intermediate target onto `target_view` inside the exact same `CommandEncoder`
+        // (still 1 queue submit!):
+        // - Mirror target: aspect-preserving letterbox/pillarbox blit with target transform + CTM.
+        // - Non-mirror with active CTM: single fullscreen `ColorMatrixPass` (blits & grades both
+        //   windows and blurred backdrops identically to hardware CRTC `CTM`).
+        // - Non-mirror blur intermediate without CTM: 1:1 physical blit onto `target_view`.
         if let Some(inter) = taken_intermediate {
-            let blit_item = [SceneItem::TexturedQuad {
-                texture: SceneTextureKey::ExternalView(INTERMEDIATE_SCENE_VIEW_ID),
-                quad: SceneQuad::new(screen_pose(
-                    Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
-                    1.0,
-                )),
-            }];
-            let blit_frame = SceneFrame {
-                output_width: out_w,
-                output_height: out_h,
-                clear_color,
-                items: &blit_item,
+            let final_res = if let Some(letterbox) = mirror_letterbox {
+                let blit_item = [SceneItem::TexturedQuad {
+                    texture: SceneTextureKey::ExternalView(INTERMEDIATE_SCENE_VIEW_ID),
+                    quad: SceneQuad::new(screen_pose(letterbox.dst_rect, 1.0)),
+                }];
+                let blit_frame = SceneFrame {
+                    output_width: out_w,
+                    output_height: out_h,
+                    logical_size: target_logical,
+                    output_scale: effective_scale,
+                    output_transform: spec.transform,
+                    color_matrix: active_color_matrix,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    items: &blit_item,
+                };
+                let external = [(
+                    INTERMEDIATE_SCENE_VIEW_ID,
+                    ExternalTextureRef {
+                        view: &inter.view,
+                        generation: inter.generation,
+                    },
+                )];
+                let mut resources = SceneResources {
+                    external_views: &external,
+                    ..SceneResources::default()
+                };
+                self.compositor.encode_pass(
+                    ctx,
+                    &mut encoder,
+                    target_view,
+                    target_format,
+                    &blit_frame,
+                    &mut resources,
+                    SceneLoadOp::Clear,
+                )
+            } else if let Some(ctm) = active_color_matrix {
+                self.compositor
+                    .encode_color_matrix_pass(
+                        ctx,
+                        &mut encoder,
+                        &inter.view,
+                        target_view,
+                        target_format,
+                        ctm,
+                    )
+                    .map(|_| ())
+            } else {
+                let blit_item = [SceneItem::TexturedQuad {
+                    texture: SceneTextureKey::ExternalView(INTERMEDIATE_SCENE_VIEW_ID),
+                    quad: SceneQuad::new(screen_pose(
+                        Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
+                        1.0,
+                    )),
+                }];
+                let blit_frame = SceneFrame::new(out_w, out_h, clear_color, &blit_item);
+                let external = [(
+                    INTERMEDIATE_SCENE_VIEW_ID,
+                    ExternalTextureRef {
+                        view: &inter.view,
+                        generation: inter.generation,
+                    },
+                )];
+                let mut resources = SceneResources {
+                    external_views: &external,
+                    ..SceneResources::default()
+                };
+                self.compositor.encode_pass(
+                    ctx,
+                    &mut encoder,
+                    target_view,
+                    target_format,
+                    &blit_frame,
+                    &mut resources,
+                    SceneLoadOp::Clear,
+                )
             };
-            let external = [(
-                INTERMEDIATE_SCENE_VIEW_ID,
-                ExternalTextureRef {
-                    view: &inter.view,
-                    generation: inter.generation,
-                },
-            )];
-            let mut resources = SceneResources {
-                external_views: &external,
-                ..SceneResources::default()
-            };
-            let blit_res = self.compositor.encode_pass(
-                ctx,
-                &mut encoder,
-                target_view,
-                target_format,
-                &blit_frame,
-                &mut resources,
-                SceneLoadOp::Clear,
-            );
             self.intermediate_target = Some(inter);
-            blit_res?;
+            final_res?;
             scene_passes_encoded += 1;
         }
 
@@ -3580,11 +4016,34 @@ struct PanelDrawSpec {
     blur_region: BackdropBlurRegion,
 }
 
-fn collect_visible_panel_draws(
+fn panel_belongs_to_output(
+    panel: &ShellPanelRecord,
+    state: &KylverState,
+    output_id: OutputId,
+    core_output: Option<&kylver_core::OutputCoreState>,
+    multi_output: bool,
+) -> bool {
+    if !multi_output {
+        return true;
+    }
+    match panel.output_name.as_deref() {
+        Some(pname) => core_output.is_some_and(|out| out.name == pname),
+        None => state.core.focused_output() == output_id,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-output panel draw collection takes state, host, theme tokens, logical bounds, output metadata, and filtering flags"
+)]
+fn collect_visible_panel_draws_for_output(
     state: &KylverState,
     panel_host: &MemfdPanelHost,
     tokens: &SemanticTokens,
-    output_size: (u32, u32),
+    logical_output_size: (u32, u32),
+    output_id: OutputId,
+    core_output: Option<&kylver_core::OutputCoreState>,
+    multi_output: bool,
     isolating_window: bool,
     has_fullscreen: bool,
     exclude_capture_ui: bool,
@@ -3599,6 +4058,9 @@ fn collect_visible_panel_draws(
 
     let mut out = Vec::with_capacity(panels_btf.len());
     for panel in panels_btf {
+        if !panel_belongs_to_output(panel, state, output_id, core_output, multi_output) {
+            continue;
+        }
         if has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top) {
             continue;
         }
@@ -3626,9 +4088,9 @@ fn collect_visible_panel_draws(
         };
 
         let is_full_width_bar =
-            panel.role == PanelRole::Bar && panel.geometry.width >= output_size.0;
-        let is_fullscreen_panel =
-            panel.geometry.width >= output_size.0 && panel.geometry.height >= output_size.1;
+            panel.role == PanelRole::Bar && panel.geometry.width >= logical_output_size.0;
+        let is_fullscreen_panel = panel.geometry.width >= logical_output_size.0
+            && panel.geometry.height >= logical_output_size.1;
 
         let corner_radius_px = if is_full_width_bar || is_fullscreen_panel {
             0.0
@@ -3764,6 +4226,61 @@ const fn scale_rect(rect: Rect, scale: f32) -> Rect {
     )
 }
 
+/// Maps an output-local logical rectangle into physical output pixels according to `caps.scale`
+/// and `caps.transform` while preserving exact `logical * scale` extents for fractional-scale
+/// Direct Scanout tolerance verification.
+fn logical_to_physical_scanout_rect(local_rect: Rect, caps: &OutputScanoutCaps) -> Rect {
+    let scale = if caps.scale.is_finite() && caps.scale > 0.0 {
+        caps.scale
+    } else {
+        1.0
+    };
+    let scaled = scale_rect(local_rect, scale);
+    let pw = caps.output_size.width.max(0) as f32;
+    let ph = caps.output_size.height.max(0) as f32;
+
+    match caps.transform {
+        OutputTransform::Normal => scaled,
+        OutputTransform::Rotate90 => Rect::new(
+            pw - scaled.y - scaled.height,
+            scaled.x,
+            scaled.height,
+            scaled.width,
+        ),
+        OutputTransform::Rotate180 => Rect::new(
+            pw - scaled.x - scaled.width,
+            ph - scaled.y - scaled.height,
+            scaled.width,
+            scaled.height,
+        ),
+        OutputTransform::Rotate270 => Rect::new(
+            scaled.y,
+            ph - scaled.x - scaled.width,
+            scaled.height,
+            scaled.width,
+        ),
+        OutputTransform::Flipped => Rect::new(
+            pw - scaled.x - scaled.width,
+            scaled.y,
+            scaled.width,
+            scaled.height,
+        ),
+        OutputTransform::Flipped90 => Rect::new(
+            pw - scaled.y - scaled.height,
+            ph - scaled.x - scaled.width,
+            scaled.height,
+            scaled.width,
+        ),
+        OutputTransform::Flipped180 => Rect::new(
+            scaled.x,
+            ph - scaled.y - scaled.height,
+            scaled.width,
+            scaled.height,
+        ),
+        OutputTransform::Flipped270 => Rect::new(scaled.y, scaled.x, scaled.height, scaled.width),
+    }
+}
+
 struct OrderedVisibleWindow {
     id: WindowId,
     pose: WindowPose,
@@ -3773,14 +4290,24 @@ struct OrderedVisibleWindow {
     in_overview: bool,
 }
 
-fn collect_visible_windows_into(
+fn translate_pose_by_origin(mut pose: WindowPose, origin: (f32, f32)) -> WindowPose {
+    pose.rect.x -= origin.0;
+    pose.rect.y -= origin.1;
+    pose
+}
+
+fn collect_visible_windows_for_output_into(
     state: &KylverState,
+    output_id: OutputId,
+    target_workspace: u32,
+    logical_origin: (f32, f32),
     only_window: Option<WindowId>,
     out: &mut Vec<OrderedVisibleWindow>,
     seen: &mut HashSet<WindowId>,
 ) {
     out.clear();
     seen.clear();
+    let multi_output = state.core.outputs().len() > 1;
     for entry in state.reconciler.visible_windows(&state.core) {
         if only_window.is_some_and(|target| entry.id != target) {
             continue;
@@ -3791,10 +4318,17 @@ fn collect_visible_windows_into(
         let Some(win) = state.core.window(entry.id) else {
             continue;
         };
+        if multi_output {
+            let matches_workspace = win.workspace == target_workspace
+                || (entry.outgoing && state.core.workspace_output(win.workspace) == output_id);
+            if !matches_workspace {
+                continue;
+            }
+        }
         seen.insert(entry.id);
         out.push(OrderedVisibleWindow {
             id: entry.id,
-            pose: entry.pose,
+            pose: translate_pose_by_origin(entry.pose, logical_origin),
             committed_size: win.committed_size,
             fullscreen: win.fullscreen,
             outgoing: entry.outgoing,
@@ -3804,8 +4338,14 @@ fn collect_visible_windows_into(
 
     // Fallback for freshly added windows in tests before `tick_animations` populates `reconciler`.
     if !state.reconciler.is_workspace_sliding() {
-        let in_overview = state.core.is_overview_active();
-        for win in state.core.windows_back_to_front() {
+        let in_overview = state.core.is_overview_active()
+            && (!multi_output || state.core.overview().workspace == target_workspace);
+        let fallback_windows = if multi_output {
+            state.core.windows_back_to_front_on_output(output_id)
+        } else {
+            state.core.windows_back_to_front()
+        };
+        for win in fallback_windows {
             if seen.contains(&win.id) || only_window.is_some_and(|target| win.id != target) {
                 continue;
             }
@@ -3817,7 +4357,7 @@ fn collect_visible_windows_into(
             }
             out.push(OrderedVisibleWindow {
                 id: win.id,
-                pose,
+                pose: translate_pose_by_origin(pose, logical_origin),
                 committed_size: win.committed_size,
                 fullscreen: win.fullscreen,
                 outgoing: false,
@@ -7638,5 +8178,175 @@ mod tests {
         .expect("hit bubble outside grandchild");
         assert_eq!(hit_bubble, collected[2].0);
         assert_eq!(hit_bubble_loc, Point::from((240, 60)));
+    }
+
+    #[test]
+    fn mirror_letterbox_viewport_preserves_aspect_ratio_across_letterbox_pillarbox_and_equal() {
+        use super::compute_mirror_letterbox_viewport;
+
+        // 1. Identical aspect ratio (16:9 -> 16:9 scaled up): zero bars.
+        let equal = compute_mirror_letterbox_viewport([1920.0, 1080.0], [2560.0, 1440.0]);
+        assert!((equal.scale - (2560.0 / 1920.0)).abs() < 1e-4);
+        assert!(equal.offset_x.abs() < 1e-4);
+        assert!(equal.offset_y.abs() < 1e-4);
+        assert!((equal.dst_rect.width - 2560.0).abs() < 1e-3);
+        assert!((equal.dst_rect.height - 1440.0).abs() < 1e-3);
+
+        // 2. Ultrawide source (2560x1080) onto 16:9 target (1920x1080): top/bottom letterboxing.
+        let letterbox = compute_mirror_letterbox_viewport([2560.0, 1080.0], [1920.0, 1080.0]);
+        assert!((letterbox.scale - 0.75).abs() < 1e-4);
+        assert!(letterbox.offset_x.abs() < 1e-4);
+        assert!((letterbox.offset_y - 135.0).abs() < 1e-3);
+        assert!((letterbox.dst_rect.width - 1920.0).abs() < 1e-3);
+        assert!((letterbox.dst_rect.height - 810.0).abs() < 1e-3);
+
+        // 3. 4:3 source (1024x768) onto 16:9 target (1920x1080): left/right pillarboxing.
+        let pillarbox = compute_mirror_letterbox_viewport([1024.0, 768.0], [1920.0, 1080.0]);
+        assert!((pillarbox.scale - 1.40625).abs() < 1e-4);
+        assert!((pillarbox.offset_x - 240.0).abs() < 1e-3);
+        assert!(pillarbox.offset_y.abs() < 1e-4);
+        assert!((pillarbox.dst_rect.width - 1440.0).abs() < 1e-3);
+        assert!((pillarbox.dst_rect.height - 1080.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn output_render_target_spec_and_logical_to_physical_scanout_rect_cover_scale_and_transforms() {
+        use super::{OutputRenderTargetSpec, logical_to_physical_scanout_rect};
+
+        let spec = OutputRenderTargetSpec {
+            output_id: OutputId(2),
+            logical_rect: Rect::new(1920.0, 0.0, 0.0, 0.0),
+            physical_size: (1920, 1080),
+            scale: 1.5,
+            transform: OutputTransform::Rotate90,
+            mirror_source: None,
+            color_matrix: None,
+        };
+        assert!((spec.effective_scale() - 1.5).abs() < 1e-6);
+        let derived = spec.effective_logical_size();
+        assert!((derived[0] - 720.0).abs() < 1e-3);
+        assert!((derived[1] - 1280.0).abs() < 1e-3);
+
+        // Fullscreen logical rect (0, 0, 720, 1280) on Rotate90 @ 1.5x -> physical (0, 0, 1920, 1080).
+        let caps = OutputScanoutCaps {
+            output_size: Size::new(1920, 1080),
+            scale: 1.5,
+            transform: OutputTransform::Rotate90,
+            primary_plane_formats: Vec::new(),
+            supports_explicit_sync: true,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+        };
+        let phys_full = logical_to_physical_scanout_rect(Rect::new(0.0, 0.0, 720.0, 1280.0), &caps);
+        assert!((phys_full.x - 0.0).abs() < 1e-3);
+        assert!((phys_full.y - 0.0).abs() < 1e-3);
+        assert!((phys_full.width - 1920.0).abs() < 1e-3);
+        assert!((phys_full.height - 1080.0).abs() < 1e-3);
+
+        // Non-fullscreen logical rect (0, 0, 720, 640) maps to right half [960..1920, 0..1080].
+        let phys_half = logical_to_physical_scanout_rect(Rect::new(0.0, 0.0, 720.0, 640.0), &caps);
+        assert!((phys_half.x - 960.0).abs() < 1e-3);
+        assert!((phys_half.y - 0.0).abs() < 1e-3);
+        assert!((phys_half.width - 960.0).abs() < 1e-3);
+        assert!((phys_half.height - 1080.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn render_output_frame_applies_color_matrix_and_mirror_pillarbox_bars() {
+        use super::OutputRenderTargetSpec;
+        use crate::ctm::ColorTransformMatrix;
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        // Clear target uses theme surface.base; override it to bright white so CTM & mirror bars
+        // are clearly observable.
+        let mut white_tokens = SemanticTokens::dark_default();
+        white_tokens.surface.base = Rgba::from_rgb8(255, 255, 255);
+        white_tokens.wallpaper = None;
+
+        let display = Display::<KylverState>::new().expect("display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-wp032-mirror-ctm-test".to_owned(),
+            Size::new(64, 48),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(white_tokens),
+        )
+        .expect("init KylverState");
+
+        let (target, target_view) = create_offscreen_target(
+            panel_host.context(),
+            96,
+            48,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+
+        // Mirror 4:3 source OutputId::DEFAULT (64x48) onto wider 2:1 target (96x48) with 3400K CTM.
+        // Expected pillarbox viewport: dst_rect = (16, 0, 64, 48), leaving black bars at x < 16
+        // and x >= 80, and warm 3400K-tinted white inside x in [16..80).
+        let ctm_3400 = ColorTransformMatrix::from_kelvin(3400);
+        let ctm_f32: [f32; 9] = ctm_3400.matrix.map(|v| v as f32);
+        let mirror_spec = OutputRenderTargetSpec {
+            output_id: OutputId(2),
+            logical_rect: Rect::new(64.0, 0.0, 96.0, 48.0),
+            physical_size: (96, 48),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            mirror_source: Some(OutputId::DEFAULT),
+            color_matrix: Some(ctm_f32),
+        };
+        let mut opts = StageBRenderOptions::display();
+        opts.include_cursor = false;
+
+        let report = host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &target_view,
+                Some(&target),
+                wgpu::TextureFormat::Rgba8Unorm,
+                mirror_spec,
+                opts,
+            )
+            .expect("render mirrored + CTM output frame");
+        assert_eq!(report.compositor_stats.color_matrix_passes_last_frame, 1);
+
+        let rgba = readback_texture_rgba(panel_host.context(), &target, 96, 48)
+            .expect("readback mirror frame");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 96 + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Left & right pillarbox bars must be opaque black.
+        assert_eq!(
+            px(4, 24),
+            [0, 0, 0, 255],
+            "left pillarbox bar must be black"
+        );
+        assert_eq!(
+            px(90, 24),
+            [0, 0, 0, 255],
+            "right pillarbox bar must be black"
+        );
+
+        // Center pixel inside mirrored 64x48 viewport must match ColorTransformMatrix::from_kelvin(3400).
+        let center = px(48, 24);
+        let exp_r = (ctm_3400.matrix[0] * 255.0).round() as i32;
+        let exp_g = (ctm_3400.matrix[4] * 255.0).round() as i32;
+        let exp_b = (ctm_3400.matrix[8] * 255.0).round() as i32;
+        assert!((i32::from(center[0]) - exp_r).abs() <= 2);
+        assert!((i32::from(center[1]) - exp_g).abs() <= 2);
+        assert!((i32::from(center[2]) - exp_b).abs() <= 2);
+        assert_eq!(center[3], 255);
     }
 }

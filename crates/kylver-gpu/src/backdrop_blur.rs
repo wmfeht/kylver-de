@@ -19,6 +19,7 @@ use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_tokens::{Rgba, SurfaceEffectsTokens, TransparencyTokens};
 
 use crate::device::VulkanHostContext;
+use crate::direct_scanout::OutputTransform;
 use crate::error::GpuError;
 
 /// Maximum Gaussian blur radius in output pixels supported by [`BackdropBlurPipeline`].
@@ -138,6 +139,67 @@ impl BackdropBlurRegion {
             ],
         }
     }
+
+    /// Maps a logical-space [`BackdropBlurRegion`] into physical render-target coordinates for an
+    /// output with logical dimensions `logical_size`, physical pixel target `phys_size`,
+    /// fractional scale `output_scale`, and orientation `transform`.
+    ///
+    /// Transforms [`Self::rect`] via [`logical_rect_to_physical_transformed`], scales
+    /// [`Self::corner_radius_px`], [`Self::blur_px`], and [`Self::shadow_radius_px`] by
+    /// `output_scale`, and rotates/flips [`Self::shadow_offset`] into physical target space so
+    /// frosted-glass panels and drop shadows align pixel-for-pixel with [`crate::SceneCompositor`]
+    /// across all 8 [`OutputTransform`] orientations and fractional scales.
+    #[must_use]
+    pub fn to_physical_transformed(
+        self,
+        logical_size: [f32; 2],
+        phys_size: (u32, u32),
+        output_scale: f32,
+        transform: OutputTransform,
+    ) -> Self {
+        let scale = sanitize_output_scale(output_scale);
+        let rect = logical_rect_to_physical_transformed(
+            self.rect,
+            logical_size,
+            phys_size,
+            scale,
+            transform,
+        );
+        let corner_radius_px = if self.corner_radius_px.is_finite() && self.corner_radius_px > 0.0 {
+            self.corner_radius_px * scale
+        } else {
+            0.0
+        };
+        let blur_px = if self.blur_px == 0 {
+            0
+        } else {
+            ((self.blur_px as f32) * scale)
+                .round()
+                .clamp(1.0, MAX_BLUR_RADIUS_PX as f32) as u32
+        };
+        let shadow_radius_px = if self.shadow_radius_px.is_finite() && self.shadow_radius_px > 0.0 {
+            (self.shadow_radius_px * scale).clamp(0.0, MAX_SHADOW_RADIUS_PX)
+        } else {
+            0.0
+        };
+        let shadow_offset = transform_logical_offset_to_physical(
+            self.shadow_offset,
+            logical_size,
+            phys_size,
+            scale,
+            transform,
+        );
+        Self {
+            rect,
+            corner_radius_px,
+            blur_px,
+            opacity_u8: self.opacity_u8,
+            tint_rgba: self.tint_rgba,
+            shadow_radius_px,
+            shadow_offset,
+            shadow_color: self.shadow_color,
+        }
+    }
 }
 
 /// Telemetry and pixel-coverage statistics returned by [`BackdropBlurPipeline`].
@@ -232,6 +294,136 @@ pub fn compute_scissor_rect(
     }
 
     Some([x0, y0, x1 - x0, y1 - y0])
+}
+
+fn sanitize_output_scale(output_scale: f32) -> f32 {
+    if output_scale.is_finite() && output_scale > 0.0 {
+        output_scale
+    } else {
+        1.0
+    }
+}
+
+fn resolve_logical_size(
+    logical_size: [f32; 2],
+    phys_size: (u32, u32),
+    output_scale: f32,
+    transform: OutputTransform,
+) -> (f32, f32) {
+    if logical_size[0].is_finite()
+        && logical_size[0] > 0.0
+        && logical_size[1].is_finite()
+        && logical_size[1] > 0.0
+    {
+        return (logical_size[0], logical_size[1]);
+    }
+    let scale = sanitize_output_scale(output_scale);
+    let pw = (phys_size.0.max(1) as f32) / scale;
+    let ph = (phys_size.1.max(1) as f32) / scale;
+    if transform.swaps_axes() {
+        (ph.max(1.0), pw.max(1.0))
+    } else {
+        (pw.max(1.0), ph.max(1.0))
+    }
+}
+
+/// Maps an axis-aligned rectangle `rect` from output-local logical coordinates (`0..logical_size`)
+/// into physical framebuffer coordinates (`0..phys_size`) under `output_scale` and `transform`.
+///
+/// Uses the exact same orientation convention as [`crate::SceneCompositor`] and Wayland
+/// `wl_output::Transform` across all 8 [`OutputTransform`] variants (`Normal`, `Rotate90`,
+/// `Rotate180`, `Rotate270`, `Flipped*`) so [`BackdropBlurPipeline`] scissor bounds and SDF
+/// regions align subpixel-accurately with composited panels at any fractional scale.
+///
+/// Returns an empty zero-sized [`Rect`] if `phys_size` has a zero dimension or `rect` is
+/// non-finite or non-positive.
+#[must_use]
+pub fn logical_rect_to_physical_transformed(
+    rect: Rect,
+    logical_size: [f32; 2],
+    phys_size: (u32, u32),
+    output_scale: f32,
+    transform: OutputTransform,
+) -> Rect {
+    if phys_size.0 == 0
+        || phys_size.1 == 0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return Rect::default();
+    }
+
+    let (lw, lh) = resolve_logical_size(logical_size, phys_size, output_scale, transform);
+    let pw = phys_size.0 as f32;
+    let ph = phys_size.1 as f32;
+
+    let sx0 = rect.x / lw;
+    let sx1 = (rect.x + rect.width) / lw;
+    let sy0 = rect.y / lh;
+    let sy1 = (rect.y + rect.height) / lh;
+
+    let (px0, px1, py0, py1) = match transform {
+        OutputTransform::Normal => (sx0 * pw, sx1 * pw, sy0 * ph, sy1 * ph),
+        OutputTransform::Rotate90 => ((1.0 - sy1) * pw, (1.0 - sy0) * pw, sx0 * ph, sx1 * ph),
+        OutputTransform::Rotate180 => (
+            (1.0 - sx1) * pw,
+            (1.0 - sx0) * pw,
+            (1.0 - sy1) * ph,
+            (1.0 - sy0) * ph,
+        ),
+        OutputTransform::Rotate270 => (sy0 * pw, sy1 * pw, (1.0 - sx1) * ph, (1.0 - sx0) * ph),
+        OutputTransform::Flipped => ((1.0 - sx1) * pw, (1.0 - sx0) * pw, sy0 * ph, sy1 * ph),
+        OutputTransform::Flipped90 => (
+            (1.0 - sy1) * pw,
+            (1.0 - sy0) * pw,
+            (1.0 - sx1) * ph,
+            (1.0 - sx0) * ph,
+        ),
+        OutputTransform::Flipped180 => (sx0 * pw, sx1 * pw, (1.0 - sy1) * ph, (1.0 - sy0) * ph),
+        OutputTransform::Flipped270 => (sy0 * pw, sy1 * pw, sx0 * ph, sx1 * ph),
+    };
+
+    Rect::new(px0, py0, (px1 - px0).max(0.0), (py1 - py0).max(0.0))
+}
+
+fn transform_logical_offset_to_physical(
+    offset: [f32; 2],
+    logical_size: [f32; 2],
+    phys_size: (u32, u32),
+    output_scale: f32,
+    transform: OutputTransform,
+) -> [f32; 2] {
+    if phys_size.0 == 0 || phys_size.1 == 0 {
+        return [0.0, 0.0];
+    }
+    let dx = if offset[0].is_finite() {
+        offset[0]
+    } else {
+        0.0
+    };
+    let dy = if offset[1].is_finite() {
+        offset[1]
+    } else {
+        0.0
+    };
+    let (lw, lh) = resolve_logical_size(logical_size, phys_size, output_scale, transform);
+    let pw = phys_size.0 as f32;
+    let ph = phys_size.1 as f32;
+
+    match transform {
+        OutputTransform::Normal => [dx * (pw / lw), dy * (ph / lh)],
+        OutputTransform::Rotate90 => [-dy * (pw / lh), dx * (ph / lw)],
+        OutputTransform::Rotate180 => [-dx * (pw / lw), -dy * (ph / lh)],
+        OutputTransform::Rotate270 => [dy * (pw / lh), -dx * (ph / lw)],
+        OutputTransform::Flipped => [-dx * (pw / lw), dy * (ph / lh)],
+        OutputTransform::Flipped90 => [-dy * (pw / lh), -dx * (ph / lw)],
+        OutputTransform::Flipped180 => [dx * (pw / lw), -dy * (ph / lh)],
+        OutputTransform::Flipped270 => [dy * (pw / lh), dx * (ph / lw)],
+    }
 }
 
 #[repr(C)]
@@ -1303,6 +1495,114 @@ impl BackdropBlurPipeline {
                 target_view,
                 target_format,
                 output_size,
+                region,
+            )?;
+            total.accumulate(region_stats);
+        }
+        Ok(total)
+    }
+
+    /// Encodes scissor-clipped frosted-glass backdrop blur and/or drop shadow for a logical-space
+    /// `region` on an output with logical dimensions `logical_size`, physical pixel target
+    /// `output_size`, fractional `output_scale`, and orientation `output_transform`.
+    ///
+    /// Transforms region bounds, corner radius, blur halo radius, drop-shadow offset/spread, and
+    /// `set_scissor_rect` clamping into physical rotated/scaled target space via
+    /// [`BackdropBlurRegion::to_physical_transformed`].
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] or [`GpuError::InvalidDimensions`] under the same
+    /// conditions as [`Self::encode_region_backdrop_cached`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends encode_region_backdrop_cached with output logical size, fractional scale, and orientation transform"
+    )]
+    pub fn encode_region_backdrop_transformed(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_source_view: &wgpu::TextureView,
+        scene_source_key: Option<(u64, u64)>,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        output_size: (u32, u32),
+        logical_size: [f32; 2],
+        output_scale: f32,
+        output_transform: OutputTransform,
+        region: &BackdropBlurRegion,
+    ) -> Result<BlurPassStats, GpuError> {
+        let phys_region = region.to_physical_transformed(
+            logical_size,
+            output_size,
+            output_scale,
+            output_transform,
+        );
+        self.encode_region_backdrop_cached(
+            ctx,
+            encoder,
+            scene_source_view,
+            scene_source_key,
+            target_view,
+            target_format,
+            output_size,
+            &phys_region,
+        )
+    }
+
+    /// Encodes backdrop blur and/or drop shadows for all logical-space `regions` in order under
+    /// `logical_size`, `output_scale`, and `output_transform`, returning aggregated
+    /// [`BlurPassStats`].
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] or [`GpuError::InvalidDimensions`] under the same
+    /// conditions as [`Self::encode_regions_backdrop_cached`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends encode_regions_backdrop_cached with output logical size, fractional scale, and orientation transform"
+    )]
+    pub fn encode_regions_backdrop_transformed(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_source_view: &wgpu::TextureView,
+        scene_source_key: Option<(u64, u64)>,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        output_size: (u32, u32),
+        logical_size: [f32; 2],
+        output_scale: f32,
+        output_transform: OutputTransform,
+        regions: &[BackdropBlurRegion],
+    ) -> Result<BlurPassStats, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let (out_w, out_h) = output_size;
+        if out_w == 0 || out_h == 0 {
+            return Err(GpuError::InvalidDimensions {
+                width: out_w,
+                height: out_h,
+            });
+        }
+
+        let mut total = BlurPassStats {
+            blur_passes_executed: 0,
+            shadow_passes_executed: 0,
+            total_blur_pixels: 0,
+            output_pixels: u64::from(out_w) * u64::from(out_h),
+        };
+        for region in regions {
+            let region_stats = self.encode_region_backdrop_transformed(
+                ctx,
+                encoder,
+                scene_source_view,
+                scene_source_key,
+                target_view,
+                target_format,
+                output_size,
+                logical_size,
+                output_scale,
+                output_transform,
                 region,
             )?;
             total.accumulate(region_stats);
@@ -2799,5 +3099,279 @@ mod tests {
             center[0] > 200 && center[1] < 60,
             "re-inserted source 1 must render bright red backdrop, got {center:?}"
         );
+    }
+
+    #[test]
+    fn logical_rect_to_physical_transformed_maps_all_eight_orientations_and_fractional_scales() {
+        use super::logical_rect_to_physical_transformed;
+        use crate::direct_scanout::OutputTransform;
+
+        let phys = (1920_u32, 1080_u32);
+        let scale = 1.5_f32;
+        // Unswapped logical: 1280 x 720; swapped (90/270): 720 x 1280.
+        let unswapped_logical = [1280.0_f32, 720.0_f32];
+        let swapped_logical = [720.0_f32, 1280.0_f32];
+
+        // Non-symmetric panel in logical space so every rotation/flip produces a unique physical rect.
+        let rect_unswapped = Rect::new(40.0, 20.0, 200.0, 60.0);
+        let rect_swapped = Rect::new(40.0, 20.0, 200.0, 60.0);
+
+        let assert_rect_close = |actual: Rect, expected: Rect, label: &str| {
+            assert!(
+                (actual.x - expected.x).abs() < 1e-3
+                    && (actual.y - expected.y).abs() < 1e-3
+                    && (actual.width - expected.width).abs() < 1e-3
+                    && (actual.height - expected.height).abs() < 1e-3,
+                "{label}: expected {expected:?}, got {actual:?}"
+            );
+        };
+
+        // Normal: (40*1.5, 20*1.5, 200*1.5, 60*1.5) = (60, 30, 300, 90)
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_unswapped,
+                unswapped_logical,
+                phys,
+                scale,
+                OutputTransform::Normal,
+            ),
+            Rect::new(60.0, 30.0, 300.0, 90.0),
+            "Normal",
+        );
+
+        // Rotate90: px = 1920 - y*1.5, py = x*1.5 -> x in [1920-120, 1920-30] = [1800, 1890], y in [60, 360]
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_swapped,
+                swapped_logical,
+                phys,
+                scale,
+                OutputTransform::Rotate90,
+            ),
+            Rect::new(1800.0, 60.0, 90.0, 300.0),
+            "Rotate90",
+        );
+
+        // Rotate180: px = 1920 - x*1.5 -> [1560, 1860], py = 1080 - y*1.5 -> [960, 1050]
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_unswapped,
+                unswapped_logical,
+                phys,
+                scale,
+                OutputTransform::Rotate180,
+            ),
+            Rect::new(1560.0, 960.0, 300.0, 90.0),
+            "Rotate180",
+        );
+
+        // Rotate270: px = y*1.5 -> [30, 120], py = 1080 - x*1.5 -> [720, 1020]
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_swapped,
+                swapped_logical,
+                phys,
+                scale,
+                OutputTransform::Rotate270,
+            ),
+            Rect::new(30.0, 720.0, 90.0, 300.0),
+            "Rotate270",
+        );
+
+        // Flipped: px = 1920 - x*1.5 -> [1560, 1860], py = y*1.5 -> [30, 120]
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_unswapped,
+                unswapped_logical,
+                phys,
+                scale,
+                OutputTransform::Flipped,
+            ),
+            Rect::new(1560.0, 30.0, 300.0, 90.0),
+            "Flipped",
+        );
+
+        // Flipped90: px = 1920 - y*1.5 -> [1800, 1890], py = 1080 - x*1.5 -> [720, 1020]
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_swapped,
+                swapped_logical,
+                phys,
+                scale,
+                OutputTransform::Flipped90,
+            ),
+            Rect::new(1800.0, 720.0, 90.0, 300.0),
+            "Flipped90",
+        );
+
+        // Flipped180: px = x*1.5 -> [60, 360], py = 1080 - y*1.5 -> [960, 1050]
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_unswapped,
+                unswapped_logical,
+                phys,
+                scale,
+                OutputTransform::Flipped180,
+            ),
+            Rect::new(60.0, 960.0, 300.0, 90.0),
+            "Flipped180",
+        );
+
+        // Flipped270: px = y*1.5 -> [30, 120], py = x*1.5 -> [60, 360]
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_swapped,
+                swapped_logical,
+                phys,
+                scale,
+                OutputTransform::Flipped270,
+            ),
+            Rect::new(30.0, 60.0, 90.0, 300.0),
+            "Flipped270",
+        );
+
+        // Non-exact fractional rounding (2560x1440 @ 1.5x -> logical 1707x960): fullscreen panel
+        // covers exact physical [0..2560, 0..1440] with zero gap.
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                Rect::new(0.0, 0.0, 1707.0, 960.0),
+                [1707.0, 960.0],
+                (2560, 1440),
+                1.5,
+                OutputTransform::Normal,
+            ),
+            Rect::new(0.0, 0.0, 2560.0, 1440.0),
+            "2560x1440@1.5x fullscreen",
+        );
+
+        // Zero logical_size fallback derives logical size from phys_size / scale / transform.
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                rect_swapped,
+                [0.0, 0.0],
+                phys,
+                scale,
+                OutputTransform::Rotate90,
+            ),
+            Rect::new(1800.0, 60.0, 90.0, 300.0),
+            "Rotate90 derived logical_size",
+        );
+
+        // Shadow offset, corner radius, blur radius, and shadow spread transform consistently.
+        let logical_region = BackdropBlurRegion {
+            rect: rect_swapped,
+            corner_radius_px: 8.0,
+            blur_px: 10,
+            opacity_u8: 200,
+            tint_rgba: [0.1, 0.2, 0.3, 0.25],
+            shadow_radius_px: 12.0,
+            shadow_offset: [2.0, 6.0],
+            shadow_color: [0.0, 0.0, 0.0, 0.4],
+        };
+        let phys_region = logical_region.to_physical_transformed(
+            swapped_logical,
+            phys,
+            scale,
+            OutputTransform::Rotate90,
+        );
+        assert_rect_close(
+            phys_region.rect,
+            Rect::new(1800.0, 60.0, 90.0, 300.0),
+            "region rect",
+        );
+        assert!((phys_region.corner_radius_px - 12.0).abs() < 1e-3);
+        assert_eq!(phys_region.blur_px, 15);
+        assert!((phys_region.shadow_radius_px - 18.0).abs() < 1e-3);
+        assert!((phys_region.shadow_offset[0] - (-9.0)).abs() < 1e-3);
+        assert!((phys_region.shadow_offset[1] - 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn backdrop_blur_transformed_blurs_strictly_inside_rotated_scaled_panel_region() {
+        use crate::direct_scanout::OutputTransform;
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+
+        // Physical target: 192 x 120 @ scale 1.5, Rotate90 -> logical portrait 80 x 128.
+        let phys_w = 192_u32;
+        let phys_h = 120_u32;
+        let logical_size = [80.0_f32, 128.0_f32];
+        let scale = 1.5_f32;
+
+        // High-contrast 4px vertical stripes in physical framebuffer space (alternating 0 and 255).
+        let stripes = make_vertical_stripe_rgba(phys_w, phys_h, 4);
+        let (scene_tex, scene_view) = create_scene_texture(&ctx, phys_w, phys_h, &stripes);
+
+        // Logical panel at top-left of portrait space: (8, 8, 40, 32).
+        // Under Rotate90 @ 1.5x:
+        //   px in [192 - 40*1.5, 192 - 8*1.5] = [132, 180] (width 48)
+        //   py in [8*1.5, 48*1.5] = [12, 72] (height 60)
+        let logical_panel = BackdropBlurRegion {
+            rect: Rect::new(8.0, 8.0, 40.0, 32.0),
+            corner_radius_px: 0.0,
+            blur_px: 10,
+            opacity_u8: 0,
+            tint_rgba: [0.0, 0.0, 0.0, 0.0],
+            shadow_radius_px: 0.0,
+            shadow_offset: [0.0, 0.0],
+            shadow_color: [0.0, 0.0, 0.0, 0.0],
+        };
+
+        let mut pipeline = BackdropBlurPipeline::new();
+        pipeline.begin_frame();
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-rotated-scaled-blur"),
+            });
+        let stats = pipeline
+            .encode_region_backdrop_transformed(
+                &ctx,
+                &mut encoder,
+                &scene_view,
+                None,
+                &scene_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (phys_w, phys_h),
+                logical_size,
+                scale,
+                OutputTransform::Rotate90,
+                &logical_panel,
+            )
+            .expect("encode rotated/scaled backdrop blur");
+        ctx.queue().submit(Some(encoder.finish()));
+        assert_eq!(stats.blur_passes_executed, 2);
+
+        let mut readback = AsyncCaptureReadback::new();
+        let captured = readback
+            .read_region_sync(
+                &ctx,
+                &scene_tex,
+                wgpu::TextureFormat::Rgba8Unorm,
+                (phys_w, phys_h),
+                CaptureCropRect::full(phys_w, phys_h),
+            )
+            .expect("readback rotated/scaled blur");
+
+        // Inside the physical transformed region [132..180, 12..72], high-contrast 0/255 stripes
+        // must be blurred to intermediate gray values.
+        let inside = pixel_at(&captured.rgba, phys_w, 156, 42);
+        assert!(
+            inside[0] > 40 && inside[0] < 215,
+            "pixel inside Rotate90@1.5x panel must be blurred gray, got {inside:?}"
+        );
+
+        // Outside the physical transformed region (including logical (8, 8) unrotated area [12, 12]
+        // and bottom-left [20, 100]), pixels must remain bit-exact crisp stripes (0 or 255).
+        for &(ox, oy) in &[(12_u32, 12_u32), (20, 100), (100, 42), (156, 95)] {
+            let outside = pixel_at(&captured.rgba, phys_w, ox, oy);
+            let orig = pixel_at(&stripes, phys_w, ox, oy);
+            assert_eq!(
+                outside, orig,
+                "pixel ({ox}, {oy}) outside transformed Rotate90@1.5x region must stay untouched"
+            );
+        }
     }
 }

@@ -20,7 +20,7 @@ pub mod scanout_target;
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
 pub use backdrop_blur::{
     BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, MAX_BLUR_RADIUS_PX,
-    MAX_SHADOW_RADIUS_PX, compute_scissor_rect,
+    MAX_SHADOW_RADIUS_PX, compute_scissor_rect, logical_rect_to_physical_transformed,
 };
 pub use capture_readback::{
     AsyncCaptureReadback, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
@@ -34,8 +34,10 @@ pub use client_import::{
     record_foreign_queue_release,
 };
 pub use compositor::{
-    ExternalTextureRef, SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
-    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,
+    COLOR_MATRIX_WGSL, ColorMatrixPass, ColorMatrixUniforms, ExternalTextureRef, OutputNdcBasis,
+    SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp,
+    SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,
+    compute_output_ndc_basis, hidpi_ssd_surface_size, is_identity_color_matrix,
     readback_texture_rgba,
 };
 pub use decoration_host::{DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId};
@@ -48,6 +50,7 @@ pub use direct_scanout::{
     OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
     OverlayPromotionCandidate, ScanoutCandidateSurface, ScanoutFormatModifier,
     evaluate_direct_scanout, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
+    fullscreen_tolerance_for_scale,
 };
 pub use dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,

@@ -859,6 +859,7 @@ fn bench_suite_3_scene_compositor(rows: &mut Vec<BenchRow>) {
         output_height: out_h,
         clear_color: [0.06, 0.07, 0.10, 1.0],
         items: &items,
+        ..SceneFrame::default()
     };
 
     let ctx_ref = panel_host.context();
