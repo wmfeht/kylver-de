@@ -710,6 +710,7 @@ impl LogindBridge {
                     self.coordinator.mark_armed();
                 }
                 LogindEvent::Disconnected => {
+                    self.session_path = None;
                     self.coordinator.mark_offline();
                 }
                 LogindEvent::Lock => {
@@ -968,7 +969,7 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
         }
     };
 
-    let manager_builder = match zbus::proxy::Builder::new(&conn)
+    let manager_builder = match zbus::proxy::Builder::<Proxy<'static>>::new(&conn)
         .destination(LOGIND_BUS_NAME)
         .and_then(|b| b.path(LOGIND_MANAGER_PATH))
         .and_then(|b| b.interface(LOGIND_MANAGER_INTERFACE))
@@ -981,20 +982,20 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
         }
     };
 
-    let manager = match tokio::time::timeout(LOGIND_CONNECT_TIMEOUT, manager_builder.build()).await
-    {
-        Ok(Ok(proxy)) => proxy,
-        Ok(Err(err)) => {
-            debug!(error = %err, "failed to build logind Manager proxy; continuing offline");
-            ctx.startup_settled.store(true, Ordering::Release);
-            return;
-        }
-        Err(_) => {
-            warn!("timed out building logind Manager proxy; continuing offline");
-            ctx.startup_settled.store(true, Ordering::Release);
-            return;
-        }
-    };
+    let manager: Proxy<'static> =
+        match tokio::time::timeout(LOGIND_CONNECT_TIMEOUT, manager_builder.build()).await {
+            Ok(Ok(proxy)) => proxy,
+            Ok(Err(err)) => {
+                debug!(error = %err, "failed to build logind Manager proxy; continuing offline");
+                ctx.startup_settled.store(true, Ordering::Release);
+                return;
+            }
+            Err(_) => {
+                warn!("timed out building logind Manager proxy; continuing offline");
+                ctx.startup_settled.store(true, Ordering::Release);
+                return;
+            }
+        };
 
     let mut sleep_inhibitor: Option<OwnedFd> = tokio::select! {
         () = wait_for_shutdown(&mut ctx.shutdown_rx) => {
@@ -1218,8 +1219,21 @@ async fn subscribe_session_lock_signals(
     (lock_stream, unlock_stream)
 }
 
+fn spawn_power_rpc(manager: &Proxy<'static>, method: &'static str) {
+    let manager = manager.clone();
+    tokio::spawn(async move {
+        if let Err(err) = manager.call::<_, _, ()>(method, &(true,)).await {
+            warn!(
+                method,
+                error = %err,
+                "org.freedesktop.login1.Manager power RPC failed"
+            );
+        }
+    });
+}
+
 async fn handle_logind_control(
-    manager: &Proxy<'_>,
+    manager: &Proxy<'static>,
     ctrl: LogindControl,
     sleep_inhibitor: &mut Option<OwnedFd>,
     hw_inhibitor: &mut Option<OwnedFd>,
@@ -1247,8 +1261,9 @@ async fn handle_logind_control(
             }
         }
         LogindControl::UpdateHardwareInhibitor(what) => {
-            *hw_inhibitor = None;
             if let Some(what_str) = what {
+                // Acquire the replacement inhibitor FD before dropping the previous one so
+                // lid/power switches are never briefly uninhibited during config updates.
                 match acquire_inhibitor(manager, what_str, HARDWARE_INHIBIT_WHY, "block").await {
                     Ok(fd) => {
                         *hw_inhibitor = Some(fd);
@@ -1261,27 +1276,17 @@ async fn handle_logind_control(
                         warn!(
                             what = what_str,
                             error = %err,
-                            "failed to update hardware switch block inhibitor"
+                            "failed to update hardware switch block inhibitor; retaining previous inhibitor"
                         );
                     }
                 }
+            } else {
+                *hw_inhibitor = None;
             }
         }
-        LogindControl::Suspend => {
-            if let Err(err) = manager.call::<_, _, ()>("Suspend", &(true,)).await {
-                warn!(error = %err, "org.freedesktop.login1.Manager.Suspend(true) failed");
-            }
-        }
-        LogindControl::Reboot => {
-            if let Err(err) = manager.call::<_, _, ()>("Reboot", &(true,)).await {
-                warn!(error = %err, "org.freedesktop.login1.Manager.Reboot(true) failed");
-            }
-        }
-        LogindControl::PowerOff => {
-            if let Err(err) = manager.call::<_, _, ()>("PowerOff", &(true,)).await {
-                warn!(error = %err, "org.freedesktop.login1.Manager.PowerOff(true) failed");
-            }
-        }
+        LogindControl::Suspend => spawn_power_rpc(manager, "Suspend"),
+        LogindControl::Reboot => spawn_power_rpc(manager, "Reboot"),
+        LogindControl::PowerOff => spawn_power_rpc(manager, "PowerOff"),
     }
 }
 
@@ -1987,6 +1992,16 @@ power_button_action = "lock"
             control_rx.try_recv().ok(),
             Some(LogindControl::ReleaseSleepInhibitor)
         );
+
+        // 6. Disconnected clears cached session_path and transitions coordinator to Offline.
+        assert_eq!(bridge.session_path(), Some(LOGIND_SESSION_AUTO_PATH));
+        event_tx
+            .send(LogindEvent::Disconnected)
+            .expect("send Disconnected");
+        let out_disc = bridge.poll(&mut state, false, t3 + DEFAULT_SLEEP_LOCK_TIMEOUT);
+        assert!(out_disc.handled_any);
+        assert_eq!(bridge.session_path(), None);
+        assert_eq!(bridge.sleep_state(), SleepInhibitState::Offline);
     }
 
     #[test]

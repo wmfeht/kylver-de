@@ -3478,6 +3478,61 @@ mod tests {
                 "destroying a finished ExtSessionLockV1 after admin unlock must not post InvalidDestroy"
             );
             assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+            // Recovery from `SessionLockPhase::Locking` (before any locker acquires the lock):
+            state.dispatch(Action::LockSession);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+            assert_eq!(state.keyboard.current_focus(), None);
+            state.needs_redraw = false;
+            assert!(state.admin_unlock_from_logind());
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+            assert!(state.needs_redraw);
+            assert!(matches!(
+                state.keyboard.current_focus(),
+                Some(FocusTarget::Wayland(_))
+            ));
+
+            // Recovery from `SessionLockPhase::LockedCrashed` (after an active locker dies
+            // without issuing `unlock_and_destroy`):
+            let (srv_l2, cli_l2) = UnixStream::pair().expect("locker 2 pair");
+            display
+                .handle()
+                .insert_client(srv_l2, Arc::new(ClientState::default()))
+                .expect("insert locker 2");
+            let l2_conn = Connection::from_socket(cli_l2).expect("locker 2 conn");
+            let mut l2_queue = l2_conn.new_event_queue::<TestLockerClient>();
+            let l2_qh = l2_queue.handle();
+            let _l2_reg = l2_conn.display().get_registry(&l2_qh, ());
+            let mut l2 = TestLockerClient::default();
+            pump_pair(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
+            let l2_mgr = l2.lock_manager.clone().expect("locker 2 lock manager");
+            let _l2_lock = l2_mgr.lock(&l2_qh, ());
+            pump_pair(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+
+            // Drop locker 2 without `unlock_and_destroy` -> transitions to LockedCrashed.
+            drop(_l2_lock);
+            drop(l2_mgr);
+            drop(_l2_reg);
+            drop(l2_queue);
+            drop(l2_conn);
+            let _ = display.dispatch_clients(&mut state);
+            let _ = state.poll_session_lock();
+            assert_eq!(
+                state.core.session_lock_phase(),
+                SessionLockPhase::LockedCrashed
+            );
+            assert_eq!(state.keyboard.current_focus(), None);
+
+            state.needs_redraw = false;
+            assert!(state.admin_unlock_from_logind());
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+            assert!(state.session_lock.active.is_none());
+            assert!(state.needs_redraw);
+            assert!(matches!(
+                state.keyboard.current_focus(),
+                Some(FocusTarget::Wayland(_))
+            ));
         }
     }
 }
