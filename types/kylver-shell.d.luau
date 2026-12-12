@@ -1490,6 +1490,116 @@ export type ShellBluetoothModule = {
 	on_change: (cb: TopicCallback?) -> (),
 }
 
+export type PolkitIdentity = {
+	kind: string,
+	uid: number?,
+	username: string,
+}
+
+export type PolkitPromptKind =
+	{ kind: "polkit" }
+	| { kind: "drive-unlock", device: string, label: string }
+
+export type PolkitPromptStatus =
+	{ state: "awaiting-input" }
+	| { state: "authenticating" }
+	| { state: "error", message: string }
+
+export type PolkitPrompt = {
+	cookie: string,
+	kind: PolkitPromptKind,
+	action_id: string,
+	message: string,
+	icon_name: string,
+	details: { [string]: string }?,
+	identities: { PolkitIdentity },
+	selected_identity: string,
+	status: PolkitPromptStatus,
+	prompt_text: string?,
+	echo_on: boolean,
+}
+
+export type PolkitSnapshot = {
+	registered: boolean,
+	active: PolkitPrompt?,
+	queue: { PolkitPrompt },
+}
+
+export type PolkitSubmitOutcome = {
+	ok: boolean,
+	outcome: "succeeded" | "failed" | "cancelled" | string,
+	error: string?,
+}
+
+export type ShellPolkitModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	snapshot: () -> PolkitSnapshot,
+	state: () -> PolkitSnapshot,
+	status: () -> PolkitSnapshot,
+	active: () -> PolkitPrompt?,
+	queue: () -> { PolkitPrompt },
+	respond: (
+		cookieOrPayload: string | JsonObject,
+		usernameOrPassword: string?,
+		password: string?
+	) -> PolkitSubmitOutcome,
+	submit: (
+		cookieOrPayload: string | JsonObject,
+		usernameOrPassword: string?,
+		password: string?
+	) -> PolkitSubmitOutcome,
+	cancel: (cookie: string?) -> boolean,
+	select_identity: (cookieOrUsername: string, username: string?) -> boolean,
+	unlock_drive: (device: string, label: string?) -> string,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type PortalSourceKind = "monitor" | "window"
+
+export type PortalCandidate = {
+	id: string,
+	kind: PortalSourceKind,
+	title: string,
+	subtitle: string,
+	app_id: string?,
+	width: number,
+	height: number,
+	thumbnail_path: string?,
+}
+
+export type PortalPickerRequest = {
+	request_id: string,
+	app_id: string,
+	allow_monitors: boolean,
+	allow_windows: boolean,
+	multiple: boolean,
+	allow_persist: boolean,
+	cursor_mode: number,
+	candidates: { PortalCandidate },
+}
+
+export type PortalPickerSnapshot = {
+	active: PortalPickerRequest?,
+	queue_len: number,
+}
+
+export type ShellPortalModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	snapshot: () -> PortalPickerSnapshot,
+	active: () -> PortalPickerRequest?,
+	confirm: (
+		requestIdOrPayload: string | {
+			request_id: string,
+			selected_ids: { string },
+			persist: boolean?,
+		},
+		selected_ids: { string }?,
+		persist: boolean?
+	) -> boolean,
+	cancel: (request_id: string?) -> boolean,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
 export type ShellModule = {
 	on: (topic: string, cb: TopicCallback?) -> (),
 	log: ShellLogModule,
@@ -1516,6 +1626,8 @@ export type ShellModule = {
 	idle: ShellIdleModule,
 	fcitx5: ShellFcitx5Module,
 	bluetooth: ShellBluetoothModule,
+	polkit: ShellPolkitModule,
+	portal: ShellPortalModule,
 }
 
 declare ui: UiModule

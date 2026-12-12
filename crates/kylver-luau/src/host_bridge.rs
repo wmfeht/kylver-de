@@ -383,6 +383,10 @@ pub enum ServiceDomain {
     Notifications,
     /// Native compositor screenshot and screen recording capture.
     Capture,
+    /// Native PolicyKit1 authentication agent and LUKS drive unlock prompts.
+    Polkit,
+    /// XDG Desktop Portal interactive ScreenCast source-picker service.
+    Portal,
 }
 
 impl ServiceDomain {
@@ -406,6 +410,8 @@ impl ServiceDomain {
             Self::Clipboard => ExtensionCapability::Clipboard,
             Self::Notifications => ExtensionCapability::Notifications,
             Self::Capture => ExtensionCapability::Capture,
+            Self::Polkit => ExtensionCapability::Polkit,
+            Self::Portal => ExtensionCapability::Portal,
         }
     }
 
@@ -927,6 +933,32 @@ pub trait HostBridge: Send + Sync + 'static {
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
         self.service_call(ext_id, ServiceDomain::Capture, method, params)
+    }
+
+    /// Invokes a method on [`ServiceDomain::Polkit`].
+    ///
+    /// # Errors
+    /// Returns [`HostError`] if the call fails or is unsupported.
+    fn polkit_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Polkit, method, params)
+    }
+
+    /// Invokes a method on [`ServiceDomain::Portal`].
+    ///
+    /// # Errors
+    /// Returns [`HostError`] if the call fails or is unsupported.
+    fn portal_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Portal, method, params)
     }
 
     /// Returns native notification daemon status (`owned_dbus`, `owner_name`, `dnd`,

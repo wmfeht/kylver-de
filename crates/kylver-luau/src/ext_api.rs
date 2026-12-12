@@ -271,6 +271,10 @@ pub(crate) fn required_capability_for_topic(topic: &str) -> Option<ExtensionCapa
         Some(ExtensionCapability::Bluetooth)
     } else if matches_ns("clipboard") {
         Some(ExtensionCapability::Clipboard)
+    } else if matches_ns("polkit") {
+        Some(ExtensionCapability::Polkit)
+    } else if matches_ns("portal") {
+        Some(ExtensionCapability::Portal)
     } else if matches_ns("osd") {
         Some(ExtensionCapability::Ui)
     } else if matches_ns("fs") {
@@ -413,6 +417,8 @@ pub(crate) fn register_shell_module_with_runtime(
     shell.set("fcitx5", build_fcitx5_table(lua, &ctx)?)?;
     shell.set("bluetooth", build_bluetooth_table(lua, &ctx)?)?;
     shell.set("capture", build_capture_table(lua, &ctx)?)?;
+    shell.set("polkit", build_polkit_table(lua, &ctx)?)?;
+    shell.set("portal", build_portal_table(lua, &ctx)?)?;
 
     Ok(shell)
 }
@@ -1680,6 +1686,8 @@ fn invoke_service(
                 ctx.host.notifications_call(&ctx.ext_id, method, params)
             }
             ServiceDomain::Capture => ctx.host.capture_call(&ctx.ext_id, method, params),
+            ServiceDomain::Polkit => ctx.host.polkit_call(&ctx.ext_id, method, params),
+            ServiceDomain::Portal => ctx.host.portal_call(&ctx.ext_id, method, params),
         })
         .map_err(host_err)?;
     to_lua_json(lua, &res)
@@ -2424,5 +2432,36 @@ fn build_bluetooth_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "set_trusted",
         ],
         "bluetooth.changed",
+    )
+}
+
+fn build_polkit_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Polkit,
+        &[
+            "snapshot",
+            "state",
+            "status",
+            "active",
+            "queue",
+            "respond",
+            "submit",
+            "cancel",
+            "select_identity",
+            "unlock_drive",
+        ],
+        "polkit.changed",
+    )
+}
+
+fn build_portal_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Portal,
+        &["snapshot", "active", "confirm", "cancel"],
+        "portal.changed",
     )
 }

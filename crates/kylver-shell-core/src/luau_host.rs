@@ -2980,6 +2980,10 @@ impl HostBridge for RealHostBridge {
             ServiceDomain::Clipboard => self.handle_clipboard_call(method, params),
             ServiceDomain::Notifications => self.handle_notifications_call(ext_id, method, params),
             ServiceDomain::Capture => self.handle_capture_call(method, params),
+            ServiceDomain::Polkit | ServiceDomain::Portal => Err(HostError::Unsupported(format!(
+                "service.{}.{method}",
+                domain.as_str()
+            ))),
         }
     }
 
@@ -3667,6 +3671,8 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
         })),
         ServiceDomain::Notifications => serialize_json(&snap.notifications),
         ServiceDomain::Capture => serialize_json(&snap.capture),
+        ServiceDomain::Polkit => serialize_json(&snap.polkit),
+        ServiceDomain::Portal => serialize_json(&snap.portal_picker),
     }
 }
 
