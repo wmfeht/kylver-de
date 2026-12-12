@@ -19,6 +19,7 @@ use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
 };
 use kylver_protocol::wayland::client::kylver_shell_panel_v1::{self, KylverShellPanelV1};
 use kylver_protocol::wayland::pack_u64;
+use kylver_services::IdleNotificationKind;
 use rune::{Key, KeyEvent, KeyModifierState, Mods, PointerButton};
 use thiserror::Error;
 use wayland_client::backend::ObjectId;
@@ -26,10 +27,14 @@ use wayland_client::protocol::{
     wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::ext::idle_notify::v1::client::{
+    ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::{self, ExtIdleNotifierV1},
+};
 use xkbcommon::xkb;
 
 use crate::surface::{
-    BarEdge, KeyboardMode, OutputChangeEvent, OutputInfo, PanelRole, SurfaceLayer,
+    BarEdge, DpmsMode, KeyboardMode, OutputChangeEvent, OutputInfo, PanelRole, SurfaceLayer,
     bar_edge_to_protocol,
 };
 
@@ -167,6 +172,27 @@ pub enum WaylandEvent {
     },
     /// Compositor emitted a capture lifecycle event (screenshot saved, recording started/stopped, error).
     CaptureEvent(CaptureEventPayload),
+    /// Compositor notified that an output DPMS power state transitioned on or off (`v4`).
+    DpmsChanged {
+        /// Wayland output connector name.
+        output_name: String,
+        /// `true` when powered on, `false` when powered off.
+        powered: bool,
+    },
+    /// Compositor notified of session lock and frame-commit security readiness changes (`v4`).
+    LockStateChanged {
+        /// `true` when the session is locked.
+        locked: bool,
+        /// `true` when lock surfaces are committed on all outputs.
+        secure: bool,
+    },
+    /// `ext-idle-notify-v1` reported an idle or resumed transition for a registered stage.
+    IdleChanged {
+        /// Idle stage that fired.
+        kind: IdleNotificationKind,
+        /// `true` on `idled`, `false` on `resumed`.
+        idled: bool,
+    },
     /// Compositor configured a panel's output dimensions, scale, and connector name.
     PanelConfigure {
         /// Stable panel identifier.
@@ -518,6 +544,10 @@ pub struct WaylandShellState {
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    idle_notifier: Option<ExtIdleNotifierV1>,
+    idle_notifier_global: Option<u32>,
+    idle_notifications: HashMap<IdleNotificationKind, (u64, ExtIdleNotificationV1)>,
+    next_idle_generation: u64,
     outputs: BTreeMap<u32, OutputRecord>,
     xkb: XkbState,
     repeat_info: KeyRepeatInfo,
@@ -529,6 +559,15 @@ pub struct WaylandShellState {
     keyboard_focus: Option<ObjectId>,
     events: VecDeque<WaylandEvent>,
     surface_to_panel: HashMap<ObjectId, String>,
+}
+
+impl Drop for WaylandShellState {
+    fn drop(&mut self) {
+        self.clear_all_idle_timeouts();
+        if let Some(notifier) = self.idle_notifier.take() {
+            notifier.destroy();
+        }
+    }
 }
 
 impl WaylandShellState {
@@ -543,6 +582,10 @@ impl WaylandShellState {
             seat: None,
             pointer: None,
             keyboard: None,
+            idle_notifier: None,
+            idle_notifier_global: None,
+            idle_notifications: HashMap::new(),
+            next_idle_generation: 1,
             outputs: BTreeMap::new(),
             xkb: XkbState::new(),
             repeat_info: KeyRepeatInfo::default(),
@@ -809,6 +852,101 @@ impl WaylandShellState {
             }
         }
     }
+
+    /// Requests the compositor to update display output DPMS power state via
+    /// `kylver_shell_manager_v1.set_dpms` (protocol v4).
+    ///
+    /// Returns `true` when the request was queued on a bound v4+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v4.
+    #[must_use]
+    pub fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 4 && self.manager_version >= 4 => {
+                manager.set_dpms(mode.to_protocol(), output_name.unwrap_or("").to_owned());
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v4; cannot send set_dpms"
+                );
+                false
+            }
+            None => {
+                tracing::warn!("kylver_shell_manager_v1 is not bound; cannot send set_dpms");
+                false
+            }
+        }
+    }
+
+    /// Requests compositor-supervised session lock via `kylver_shell_manager_v1.request_lock`
+    /// (protocol v4).
+    ///
+    /// Returns `true` when the request was queued on a bound v4+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v4.
+    #[must_use]
+    pub fn request_lock(&self) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 4 && self.manager_version >= 4 => {
+                manager.request_lock();
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v4; cannot send request_lock"
+                );
+                false
+            }
+            None => {
+                tracing::warn!("kylver_shell_manager_v1 is not bound; cannot send request_lock");
+                false
+            }
+        }
+    }
+
+    /// Returns `true` when both `ext_idle_notifier_v1` and `wl_seat` are bound and ready to arm
+    /// idle timeout notifications.
+    #[must_use]
+    pub fn has_idle_notifier(&self) -> bool {
+        self.idle_notifier.is_some() && self.seat.is_some()
+    }
+
+    /// Registers (or re-arms) an `ext-idle-notify-v1` idle timeout for `kind` at `timeout_ms`,
+    /// destroying any previous notification object for `kind` cleanly first.
+    ///
+    /// Passing `timeout_ms == 0` clears any existing notification for `kind` and returns `false`.
+    /// Returns `true` when a new `ext_idle_notification_v1` object was created.
+    pub fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
+        self.clear_idle_timeout(kind);
+        if timeout_ms == 0 {
+            return false;
+        }
+        let (Some(notifier), Some(seat)) = (self.idle_notifier.as_ref(), self.seat.as_ref()) else {
+            return false;
+        };
+        let generation = self.next_idle_generation;
+        self.next_idle_generation = self.next_idle_generation.wrapping_add(1).max(1);
+        let notification =
+            notifier.get_idle_notification(timeout_ms, seat, &self.qh, (kind, generation));
+        self.idle_notifications
+            .insert(kind, (generation, notification));
+        true
+    }
+
+    /// Destroys and removes any active `ext_idle_notification_v1` object for `kind`.
+    pub fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
+        if let Some((_, old)) = self.idle_notifications.remove(&kind) {
+            old.destroy();
+        }
+    }
+
+    /// Destroys and clears all active `ext_idle_notification_v1` notification objects.
+    pub fn clear_all_idle_timeouts(&mut self) {
+        for (_, (_, old)) in self.idle_notifications.drain() {
+            old.destroy();
+        }
+    }
 }
 
 /// Connected `kylver_shell_v1` Wayland client ready to be inserted into a `calloop` event loop.
@@ -850,8 +988,8 @@ impl WaylandShellClient {
         let _registry = display.get_registry(&qh, ());
 
         // Roundtrip 1 discovers registry globals (`wl_compositor`, `wl_seat`, `wl_output`,
-        // `kylver_shell_manager_v1`); roundtrip 2 receives initial output modes/names and seat
-        // capabilities.
+        // `kylver_shell_manager_v1`, `ext_idle_notifier_v1`); roundtrip 2 receives initial output
+        // modes/names and seat capabilities.
         event_queue.roundtrip(&mut state)?;
         event_queue.roundtrip(&mut state)?;
         state.require_globals()?;
@@ -861,6 +999,28 @@ impl WaylandShellClient {
             event_queue,
             state,
         })
+    }
+
+    /// Registers (or re-arms) an `ext-idle-notify-v1` idle timeout for `kind` at `timeout_ms`.
+    pub fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
+        self.state.register_idle_timeout(kind, timeout_ms)
+    }
+
+    /// Destroys and clears any active `ext-idle-notify-v1` notification for `kind`.
+    pub fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
+        self.state.clear_idle_timeout(kind);
+    }
+
+    /// Requests display output DPMS power state via `kylver_shell_manager_v1.set_dpms` (v4).
+    #[must_use]
+    pub fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool {
+        self.state.set_dpms(mode, output_name)
+    }
+
+    /// Requests compositor-supervised session lock via `kylver_shell_manager_v1.request_lock` (v4).
+    #[must_use]
+    pub fn request_lock(&self) -> bool {
+        self.state.request_lock()
     }
 
     /// Splits this client into its `(Connection, EventQueue, WaylandShellState)` components so
@@ -905,15 +1065,28 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandShellState {
                     state.outputs.insert(name, OutputRecord::new(output, name));
                 }
                 "kylver_shell_manager_v1" if state.manager.is_none() => {
-                    let bound_version = version.min(3);
+                    let bound_version = version.min(4);
                     let manager =
                         registry.bind::<KylverShellManagerV1, _, _>(name, bound_version, qh, ());
                     state.manager_version = manager.version();
                     state.manager = Some(manager);
                 }
+                "ext_idle_notifier_v1" if state.idle_notifier.is_none() => {
+                    let notifier =
+                        registry.bind::<ExtIdleNotifierV1, _, _>(name, version.min(2), qh, ());
+                    state.idle_notifier = Some(notifier);
+                    state.idle_notifier_global = Some(name);
+                }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.idle_notifier_global == Some(name) {
+                    state.idle_notifier_global = None;
+                    state.clear_all_idle_timeouts();
+                    if let Some(notifier) = state.idle_notifier.take() {
+                        notifier.destroy();
+                    }
+                }
                 if let Some(removed) = state.outputs.remove(&name) {
                     let connector_name = removed
                         .connector_name
@@ -1380,18 +1553,61 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                 output_name,
                 powered,
             } => {
-                tracing::debug!(
-                    output_name = %output_name,
-                    powered = powered != 0,
-                    "received kylver_shell_manager_v1.dpms_changed"
-                );
+                state.events.push_back(WaylandEvent::DpmsChanged {
+                    output_name,
+                    powered: powered != 0,
+                });
             }
             kylver_shell_manager_v1::Event::LockStateChanged { locked, secure } => {
-                tracing::debug!(
-                    locked = locked != 0,
-                    secure = secure != 0,
-                    "received kylver_shell_manager_v1.lock_state_changed"
-                );
+                state.events.push_back(WaylandEvent::LockStateChanged {
+                    locked: locked != 0,
+                    secure: secure != 0,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtIdleNotifierV1, ()> for WaylandShellState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotifierV1,
+        _event: ext_idle_notifier_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, (IdleNotificationKind, u64)> for WaylandShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        data: &(IdleNotificationKind, u64),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let (kind, generation) = *data;
+        let is_current = state
+            .idle_notifications
+            .get(&kind)
+            .is_some_and(|(active_gen, _)| *active_gen == generation);
+        if !is_current {
+            return;
+        }
+        match event {
+            ext_idle_notification_v1::Event::Idled => {
+                state
+                    .events
+                    .push_back(WaylandEvent::IdleChanged { kind, idled: true });
+            }
+            ext_idle_notification_v1::Event::Resumed => {
+                state
+                    .events
+                    .push_back(WaylandEvent::IdleChanged { kind, idled: false });
             }
             _ => {}
         }
@@ -1653,17 +1869,32 @@ mod tests {
             !state.set_night_light(true, 4000, "manual"),
             "set_night_light must return false when kylver_shell_manager_v1 is unbound"
         );
+        assert!(
+            !state.set_dpms(DpmsMode::Off, None),
+            "set_dpms must return false when kylver_shell_manager_v1 is unbound"
+        );
+        assert!(
+            !state.request_lock(),
+            "request_lock must return false when kylver_shell_manager_v1 is unbound"
+        );
     }
 
     #[test]
     fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
         use std::os::unix::net::UnixStream;
 
-        for (advertised_version, expected_bound, expected_quit_session, expected_night_light) in [
-            (1_u32, 1_u32, false, false),
-            (2, 2, true, false),
-            (3, 3, true, true),
-            (4, 3, true, true),
+        for (
+            advertised_version,
+            expected_bound,
+            expected_quit_session,
+            expected_night_light,
+            expected_v4,
+        ) in [
+            (1_u32, 1_u32, false, false, false),
+            (2, 2, true, false, false),
+            (3, 3, true, true, false),
+            (4, 4, true, true, true),
+            (5, 4, true, true, true),
         ] {
             let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
             let conn = Connection::from_socket(client_sock).expect("wayland connection");
@@ -1700,6 +1931,97 @@ mod tests {
                 expected_night_light,
                 "advertised version {advertised_version} should return set_night_light={expected_night_light}"
             );
+            assert_eq!(
+                state.set_dpms(DpmsMode::Off, None),
+                expected_v4,
+                "advertised version {advertised_version} should return set_dpms={expected_v4}"
+            );
+            assert_eq!(
+                state.request_lock(),
+                expected_v4,
+                "advertised version {advertised_version} should return request_lock={expected_v4}"
+            );
         }
+    }
+
+    #[test]
+    fn ext_idle_notifier_binds_rearms_and_filters_stale_generation_events() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = WaylandShellState::new(qh.clone());
+        let registry = conn.display().get_registry(&qh, ());
+
+        // Before seat + ext_idle_notifier_v1 are bound, registration returns false.
+        assert!(!state.has_idle_notifier());
+        assert!(!state.register_idle_timeout(IdleNotificationKind::Dim, 10_000));
+
+        // Bind wl_seat and ext_idle_notifier_v1 (v3 advertised clamps to v2).
+        <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut state,
+            &registry,
+            wl_registry::Event::Global {
+                name: 10,
+                interface: "wl_seat".to_owned(),
+                version: 7,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut state,
+            &registry,
+            wl_registry::Event::Global {
+                name: 11,
+                interface: "ext_idle_notifier_v1".to_owned(),
+                version: 3,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.has_idle_notifier());
+        assert!(state.register_idle_timeout(IdleNotificationKind::Dim, 60_000));
+        let first_gen = state.idle_notifications[&IdleNotificationKind::Dim].0;
+
+        // Re-arming advances generation; stale events from `first_gen` must be ignored.
+        assert!(state.register_idle_timeout(IdleNotificationKind::Dim, 120_000));
+        let (second_gen, proxy) = state.idle_notifications[&IdleNotificationKind::Dim].clone();
+        assert!(second_gen > first_gen);
+
+        <WaylandShellState as Dispatch<ExtIdleNotificationV1, (IdleNotificationKind, u64)>>::event(
+            &mut state,
+            &proxy,
+            ext_idle_notification_v1::Event::Idled,
+            &(IdleNotificationKind::Dim, first_gen),
+            &conn,
+            &qh,
+        );
+        assert!(
+            state.drain_events().is_empty(),
+            "stale notification generation must be ignored"
+        );
+
+        <WaylandShellState as Dispatch<ExtIdleNotificationV1, (IdleNotificationKind, u64)>>::event(
+            &mut state,
+            &proxy,
+            ext_idle_notification_v1::Event::Idled,
+            &(IdleNotificationKind::Dim, second_gen),
+            &conn,
+            &qh,
+        );
+        let events = state.drain_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            WaylandEvent::IdleChanged {
+                kind: IdleNotificationKind::Dim,
+                idled: true
+            }
+        ));
     }
 }

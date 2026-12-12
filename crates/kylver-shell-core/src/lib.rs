@@ -4,6 +4,7 @@
 
 pub mod cutout;
 pub mod host;
+pub mod idle_daemon;
 pub mod luau_host;
 pub mod overlay_host;
 pub mod panel_runtime;
@@ -14,6 +15,11 @@ pub mod wayland;
 
 pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
 pub use host::{BarDriverFactory, DEFAULT_LAUNCHER_PANEL_ID, ShellHost, ShellHostError};
+pub use idle_daemon::{
+    BacklightController, BacklightDimmer, IdleCommandSink, IdleDaemon, IdleTimerSink,
+    LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE, LOGIND_OBJECT_PATH, LOGIND_SUSPEND_TIMEOUT,
+    SysfsBacklightController, is_power_on_battery, suspend_via_logind,
+};
 pub use luau_host::{
     ActiveModal, ActiveModalState, EXTENSION_EVENT_SLICES, ExtensionEventGuard,
     ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
@@ -52,9 +58,10 @@ pub use session_lock::{
 pub use signals::{ReceivedSignal, ShutdownSignalWatcher, SignalTrigger};
 pub use surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, ComponentHost,
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent, OutputInfo,
-    PanelDriver, PanelRole, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext,
-    SurfaceLayer, SurfacePlacement, SurfaceSpec, bar_edge_to_protocol, parse_bar_edge,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent,
+    OutputInfo, PanelDriver, PanelRole, ShellAction, ShellComponent, ShellDispatcher,
+    SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, bar_edge_to_protocol,
+    parse_bar_edge,
 };
 pub use wayland::{
     KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
