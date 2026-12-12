@@ -514,6 +514,7 @@ pub struct WaylandShellState {
     qh: QueueHandle<Self>,
     compositor: Option<wl_compositor::WlCompositor>,
     manager: Option<KylverShellManagerV1>,
+    manager_version: u32,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -538,6 +539,7 @@ impl WaylandShellState {
             qh,
             compositor: None,
             manager: None,
+            manager_version: 0,
             seat: None,
             pointer: None,
             keyboard: None,
@@ -559,6 +561,12 @@ impl WaylandShellState {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.compositor.is_some() && self.manager.is_some()
+    }
+
+    /// Returns the negotiated `kylver_shell_manager_v1` protocol version, or `0` if unbound.
+    #[must_use]
+    pub const fn manager_version(&self) -> u32 {
+        self.manager_version
     }
 
     /// Verifies that required globals (`wl_compositor`, `kylver_shell_manager_v1`) are bound.
@@ -749,6 +757,32 @@ impl WaylandShellState {
             manager.capture_request(action.to_owned(), args_json.to_owned());
         }
     }
+
+    /// Requests the compositor to terminate the user desktop session cleanly via
+    /// `kylver_shell_manager_v1.quit_session` (protocol v2).
+    ///
+    /// Returns `true` when the request was queued on a bound v2+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated at protocol v1.
+    #[must_use]
+    pub fn quit_session(&self) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 2 && self.manager_version >= 2 => {
+                manager.quit_session();
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v2; cannot send quit_session"
+                );
+                false
+            }
+            None => {
+                tracing::warn!("kylver_shell_manager_v1 is not bound; cannot send quit_session");
+                false
+            }
+        }
+    }
 }
 
 /// Connected `kylver_shell_v1` Wayland client ready to be inserted into a `calloop` event loop.
@@ -845,8 +879,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandShellState {
                     state.outputs.insert(name, OutputRecord::new(output, name));
                 }
                 "kylver_shell_manager_v1" if state.manager.is_none() => {
+                    let bound_version = version.min(2);
                     let manager =
-                        registry.bind::<KylverShellManagerV1, _, _>(name, version.min(1), qh, ());
+                        registry.bind::<KylverShellManagerV1, _, _>(name, bound_version, qh, ());
+                    state.manager_version = manager.version();
                     state.manager = Some(manager);
                 }
                 _ => {}
@@ -1553,6 +1589,22 @@ mod tests {
             tmp.stream_position().expect("read offset"),
             sentinel_offset,
             "pread must not mutate the compositor's shared open file description offset"
+        );
+    }
+
+    #[test]
+    fn quit_session_returns_false_when_manager_is_unbound() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let state = WaylandShellState::new(queue.handle());
+
+        assert_eq!(state.manager_version(), 0);
+        assert!(
+            !state.quit_session(),
+            "quit_session must return false when kylver_shell_manager_v1 is unbound"
         );
     }
 }

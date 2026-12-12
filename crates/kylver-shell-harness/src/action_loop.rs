@@ -404,7 +404,8 @@ impl HarnessActionLoop {
             | ShellAction::CaptureRequest { .. }
             | ShellAction::OpenSettings(_)
             | ShellAction::RequestRedraw
-            | ShellAction::Quit => {}
+            | ShellAction::Quit
+            | ShellAction::QuitSession => {}
         }
     }
 
@@ -485,5 +486,6 @@ fn action_to_json(action: &ShellAction) -> Value {
         }
         ShellAction::RequestRedraw => json!({ "kind": "RequestRedraw" }),
         ShellAction::Quit => json!({ "kind": "Quit" }),
+        ShellAction::QuitSession => json!({ "kind": "QuitSession" }),
     }
 }

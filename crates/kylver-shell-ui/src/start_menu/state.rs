@@ -1746,7 +1746,7 @@ impl StartMenuState {
         match action {
             PowerActionKind::Logout => {
                 self.dismiss(tx);
-                self.queue_action(ShellAction::Quit);
+                self.queue_action(ShellAction::QuitSession);
             }
             PowerActionKind::Lock => {
                 self.queue_action(ShellAction::LaunchApp {

@@ -652,7 +652,7 @@ mod tests {
             vec![ShellAction::HidePanel(START_MENU_ID.to_owned())]
         );
 
-        // Power route & Logout action dispatches Quit.
+        // Power route & Logout action dispatches QuitSession.
         let _ = panel
             .on_command("show", &["power".to_owned()], &dispatcher)
             .expect("show power");
@@ -675,7 +675,26 @@ mod tests {
             .inspect_state(|s| s.drain_actions(&dispatcher));
         assert_eq!(
             drain_rx(&rx),
-            vec![ShellAction::HideLauncher, ShellAction::Quit]
+            vec![ShellAction::HideLauncher, ShellAction::QuitSession]
+        );
+    }
+
+    #[test]
+    fn footer_logout_power_action_dismisses_and_emits_quit_session() {
+        let mut state = StartMenuState::new(
+            KylverLook::default(),
+            fixture_launcher(),
+            LauncherConfig::default(),
+        );
+        state.on_show();
+        assert!(state.visible);
+
+        state.trigger_power_action(kylver_services::launcher::PowerActionKind::Logout, None);
+
+        assert!(!state.visible);
+        assert_eq!(
+            state.take_actions(),
+            vec![ShellAction::HideLauncher, ShellAction::QuitSession]
         );
     }
 

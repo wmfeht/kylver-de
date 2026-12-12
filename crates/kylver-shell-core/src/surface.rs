@@ -709,8 +709,12 @@ pub enum ShellAction {
     },
     /// Request an immediate redraw of mounted visible surfaces (e.g. after Luau state or timer updates).
     RequestRedraw,
-    /// Gracefully shut down the `kylver-shell` daemon.
+    /// Gracefully shut down only the `kylver-shell` daemon process.
     Quit,
+    /// Request the compositor to end the user desktop session cleanly (`kylver_shell_manager_v1`
+    /// v2 `quit_session`), falling back to exiting `kylver-shell` when connected to a v1
+    /// compositor.
+    QuitSession,
 }
 
 /// Thread-safe handle allowing any component event handler to queue [`ShellAction`]s back to
