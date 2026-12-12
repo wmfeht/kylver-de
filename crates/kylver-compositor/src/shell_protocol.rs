@@ -1363,6 +1363,20 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 );
                 state.apply_shell_night_light(enabled != 0, temperature_k, &mode);
             }
+            kylver_shell_manager_v1::Request::SetDpms { mode, output_name } => {
+                debug!(
+                    client_id = ?client.id(),
+                    ?mode,
+                    output_name = %output_name,
+                    "received kylver_shell_manager_v1.set_dpms (deferred to WP-02-2/WP-02-4)"
+                );
+            }
+            kylver_shell_manager_v1::Request::RequestLock => {
+                debug!(
+                    client_id = ?client.id(),
+                    "received kylver_shell_manager_v1.request_lock (deferred to WP-02-2)"
+                );
+            }
             kylver_shell_manager_v1::Request::Destroy => {
                 state.shell.remove_manager(resource);
             }

@@ -18,11 +18,11 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, LayoutValue, WindowId};
+use kylver_core::{Action, DpmsMode, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
-    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, MonitorCommand,
-    NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand, bind_listener,
-    socket_path_for_display,
+    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, DpmsAction, LockAction,
+    MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
+    bind_listener, socket_path_for_display,
 };
 use kylver_tokens::WallpaperFit;
 use serde_json::json;
@@ -766,6 +766,69 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
         },
         ControlRequest::NightLight { command } => {
             DispatchOutcome::Immediate(handle_night_light_command(state, command))
+        }
+        ControlRequest::Lock { action } => {
+            let resp = match action {
+                LockAction::Lock => {
+                    state.dispatch(Action::LockSession);
+                    ControlResponse::ok_data(
+                        "session lock requested",
+                        json!({
+                            "locked": state.core.is_locked(),
+                            "phase": state.core.session_lock_phase().as_str(),
+                        }),
+                    )
+                }
+                LockAction::Status => ControlResponse::ok_data(
+                    "lock-status",
+                    json!({
+                        "locked": state.core.is_locked(),
+                        "phase": state.core.session_lock_phase().as_str(),
+                        "dpms_on": state.core.is_dpms_on(),
+                    }),
+                ),
+                LockAction::Wake => {
+                    state.dispatch(Action::SetDpms(DpmsMode::On));
+                    ControlResponse::ok_data(
+                        "displays woken",
+                        json!({
+                            "locked": state.core.is_locked(),
+                            "dpms_on": state.core.is_dpms_on(),
+                        }),
+                    )
+                }
+            };
+            DispatchOutcome::Immediate(resp)
+        }
+        ControlRequest::Dpms { action, output } => {
+            let resp = match action {
+                DpmsAction::On => {
+                    state.dispatch(Action::SetDpms(DpmsMode::On));
+                    ControlResponse::ok_data(
+                        "dpms on",
+                        json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
+                    )
+                }
+                DpmsAction::Off => {
+                    state.dispatch(Action::SetDpms(DpmsMode::Off));
+                    ControlResponse::ok_data(
+                        "dpms off",
+                        json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
+                    )
+                }
+                DpmsAction::Toggle => {
+                    state.dispatch(Action::SetDpms(DpmsMode::Toggle));
+                    ControlResponse::ok_data(
+                        "dpms toggled",
+                        json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
+                    )
+                }
+                DpmsAction::Status => ControlResponse::ok_data(
+                    "dpms-status",
+                    json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
+                ),
+            };
+            DispatchOutcome::Immediate(resp)
         }
         ControlRequest::Quit => {
             state.dispatch(Action::Quit);

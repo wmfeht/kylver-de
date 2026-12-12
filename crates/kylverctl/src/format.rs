@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureStatusSnapshot, CompositorSnapshot, ControlRequest,
-    ControlResponse, DecorationCommand, IpcError, LauncherAction, MonitorCommand,
-    NightLightCommand, NightLightSnapshot, OutputSummary, OverviewAction, PanelSummary,
-    ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
+    ControlResponse, DecorationCommand, DpmsAction, IpcError, LauncherAction, LockAction,
+    MonitorCommand, NightLightCommand, NightLightSnapshot, OutputSummary, OverviewAction,
+    PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
@@ -875,6 +875,17 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             CaptureAction::RecordStop => "Recording stopped".to_owned(),
             CaptureAction::RecordToggle { .. } => "Toggled screen recording".to_owned(),
             CaptureAction::Status => "Capture status ok".to_owned(),
+        },
+        ControlRequest::Lock { action } => match action {
+            LockAction::Lock => "Session lock requested".to_owned(),
+            LockAction::Status => "Session lock status ok".to_owned(),
+            LockAction::Wake => "Displays woken".to_owned(),
+        },
+        ControlRequest::Dpms { action, .. } => match action {
+            DpmsAction::On => "Displays powered on".to_owned(),
+            DpmsAction::Off => "Displays powered off".to_owned(),
+            DpmsAction::Toggle => "Display power toggled".to_owned(),
+            DpmsAction::Status => "DPMS status ok".to_owned(),
         },
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }

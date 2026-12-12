@@ -387,6 +387,8 @@ pub enum ServiceDomain {
     Polkit,
     /// XDG Desktop Portal interactive ScreenCast source-picker service.
     Portal,
+    /// Session lock status query and lock initiation (never exposes PAM or passwords).
+    Lock,
 }
 
 impl ServiceDomain {
@@ -412,6 +414,7 @@ impl ServiceDomain {
             Self::Capture => ExtensionCapability::Capture,
             Self::Polkit => ExtensionCapability::Polkit,
             Self::Portal => ExtensionCapability::Portal,
+            Self::Lock => ExtensionCapability::Lock,
         }
     }
 
@@ -959,6 +962,19 @@ pub trait HostBridge: Send + Sync + 'static {
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
         self.service_call(ext_id, ServiceDomain::Portal, method, params)
+    }
+
+    /// Invokes a method on [`ServiceDomain::Lock`].
+    ///
+    /// # Errors
+    /// Returns [`HostError`] if the call fails or is unsupported.
+    fn lock_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Lock, method, params)
     }
 
     /// Returns native notification daemon status (`owned_dbus`, `owner_name`, `dnd`,

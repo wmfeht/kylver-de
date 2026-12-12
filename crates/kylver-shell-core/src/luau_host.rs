@@ -3311,6 +3311,17 @@ impl HostBridge for RealHostBridge {
             ServiceDomain::Capture => self.handle_capture_call(method, params),
             ServiceDomain::Polkit => self.handle_polkit_call(method, params),
             ServiceDomain::Portal => self.handle_portal_call(method, params),
+            ServiceDomain::Lock => match method {
+                "status" => {
+                    let raw = self.hub.snapshot().compositor;
+                    Ok(json!({
+                        "locked": raw.raw().locked,
+                        "dpms_on": raw.raw().dpms_on,
+                    }))
+                }
+                "is_locked" => Ok(json!(self.hub.snapshot().compositor.raw().locked)),
+                _ => Err(HostError::Unsupported(format!("lock.{method}"))),
+            },
         }
     }
 
@@ -4001,6 +4012,10 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
         ServiceDomain::Capture => serialize_json(&snap.capture),
         ServiceDomain::Polkit => serialize_json(&snap.polkit),
         ServiceDomain::Portal => serialize_json(&snap.portal_picker),
+        ServiceDomain::Lock => Ok(json!({
+            "locked": snap.compositor.raw().locked,
+            "dpms_on": snap.compositor.raw().dpms_on,
+        })),
     }
 }
 

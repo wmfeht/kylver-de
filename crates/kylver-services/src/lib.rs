@@ -58,14 +58,16 @@ pub use clock::{
 pub use compositor::{KylverCompositorSnapshot, layout_icon_for};
 pub use config::{
     BarBackgroundMode, BarConfig, BarEdge, BarLayoutConfig, BarPosition, BarZone,
-    DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, DEFAULT_LAUNCHER_BACKDROP_DIM,
-    DEFAULT_LAUNCHER_TOP_INSET_PX, DEFAULT_MAX_RECENT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
-    ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig, LauncherLayout,
-    MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM,
-    MAX_LAUNCHER_TOP_INSET_PX, MAX_RECENT_LIMIT, MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE,
-    MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, SYSTEM_SHELL_CONFIG_PATH, ScrollbarsConfig,
-    ShellConfig, default_shell_config_path, kylver_cache_dir, kylver_config_dir, kylver_state_dir,
-    merge_toml_tables, shell_config_layers_for_env,
+    DEFAULT_DPMS_SECS, DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y,
+    DEFAULT_IDLE_DIM_PERCENT, DEFAULT_LAUNCHER_BACKDROP_DIM, DEFAULT_LAUNCHER_TOP_INSET_PX,
+    DEFAULT_MAX_RECENT, DEFAULT_SCROLLBAR_HOVER_WIDTH, DEFAULT_SUSPEND_SECS, ExtensionsConfig,
+    GeneralConfig, IdleConfig, LauncherConfig, LauncherLayout, LidCloseAction, LockConfig,
+    MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_DIM_PERCENT, MAX_IDLE_TIMEOUT_SECS,
+    MAX_LAUNCHER_BACKDROP_DIM, MAX_LAUNCHER_TOP_INSET_PX, MAX_RECENT_LIMIT,
+    MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE, MIN_IDLE_DIM_PERCENT,
+    MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, PowerButtonAction, SYSTEM_SHELL_CONFIG_PATH,
+    ScrollbarsConfig, ShellConfig, default_shell_config_path, kylver_cache_dir, kylver_config_dir,
+    kylver_state_dir, merge_toml_tables, shell_config_layers_for_env,
 };
 pub use editor::{
     EditorTarget, OpenEditorOutcome, ResolvedEditor, detect_editor_display_name, open_in_editor,

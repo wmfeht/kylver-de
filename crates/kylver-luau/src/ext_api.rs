@@ -275,6 +275,8 @@ pub(crate) fn required_capability_for_topic(topic: &str) -> Option<ExtensionCapa
         Some(ExtensionCapability::Polkit)
     } else if matches_ns("portal") {
         Some(ExtensionCapability::Portal)
+    } else if matches_ns("lock") {
+        Some(ExtensionCapability::Lock)
     } else if matches_ns("osd") {
         Some(ExtensionCapability::Ui)
     } else if matches_ns("fs") {
@@ -419,6 +421,7 @@ pub(crate) fn register_shell_module_with_runtime(
     shell.set("capture", build_capture_table(lua, &ctx)?)?;
     shell.set("polkit", build_polkit_table(lua, &ctx)?)?;
     shell.set("portal", build_portal_table(lua, &ctx)?)?;
+    shell.set("lock", build_lock_table(lua, &ctx)?)?;
 
     Ok(shell)
 }
@@ -1688,6 +1691,7 @@ fn invoke_service(
             ServiceDomain::Capture => ctx.host.capture_call(&ctx.ext_id, method, params),
             ServiceDomain::Polkit => ctx.host.polkit_call(&ctx.ext_id, method, params),
             ServiceDomain::Portal => ctx.host.portal_call(&ctx.ext_id, method, params),
+            ServiceDomain::Lock => ctx.host.lock_call(&ctx.ext_id, method, params),
         })
         .map_err(host_err)?;
     to_lua_json(lua, &res)
@@ -2463,5 +2467,15 @@ fn build_portal_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         ServiceDomain::Portal,
         &["snapshot", "active", "confirm", "cancel"],
         "portal.changed",
+    )
+}
+
+fn build_lock_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Lock,
+        &["status", "is_locked", "lock"],
+        "lock.changed",
     )
 }

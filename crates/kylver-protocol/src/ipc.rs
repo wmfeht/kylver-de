@@ -549,6 +549,57 @@ pub enum NightLightCommand {
     },
 }
 
+/// Session lock control actions dispatched via IPC (`kylverctl lock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LockAction {
+    /// Lock the session immediately.
+    Lock,
+    /// Query current session lock status.
+    Status,
+    /// Wake display outputs from DPMS sleep without unlocking the session.
+    Wake,
+}
+
+impl LockAction {
+    /// Returns the canonical wire/display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lock => "lock",
+            Self::Status => "status",
+            Self::Wake => "wake",
+        }
+    }
+}
+
+/// Display power management (DPMS) actions dispatched via IPC (`kylverctl dpms`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DpmsAction {
+    /// Power output(s) on.
+    On,
+    /// Power output(s) off.
+    Off,
+    /// Toggle current output power state.
+    Toggle,
+    /// Query current DPMS power status.
+    Status,
+}
+
+impl DpmsAction {
+    /// Returns the canonical wire/display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Toggle => "toggle",
+            Self::Status => "status",
+        }
+    }
+}
+
 /// Control request sent over the `kylver` Unix domain socket (typically by `kylverctl`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -645,6 +696,19 @@ pub enum ControlRequest {
     NightLight {
         /// Night Light operation.
         command: NightLightCommand,
+    },
+    /// Lock the session, wake displays, or query session lock status.
+    Lock {
+        /// Session lock action to execute.
+        action: LockAction,
+    },
+    /// Power display outputs on/off, toggle DPMS, or query DPMS status.
+    Dpms {
+        /// DPMS action to execute.
+        action: DpmsAction,
+        /// Optional target Wayland output connector name (`None` targets all outputs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     /// List shell panels registered by `kylver-shell`.
     ShellList,
@@ -973,7 +1037,7 @@ pub struct PanelSummary {
 
 /// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
 /// `kylverctl status`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompositorSnapshot {
     /// Active Wayland display socket name (e.g. `"wayland-1"`).
     #[serde(default)]
@@ -1042,6 +1106,43 @@ pub struct CompositorSnapshot {
     /// Number of times the compositor has restarted XWayland in this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xwayland_restart_count: Option<u32>,
+    /// Whether the compositor session is currently locked.
+    #[serde(default)]
+    pub locked: bool,
+    /// Whether display outputs are currently powered on (DPMS active).
+    #[serde(default = "default_true")]
+    pub dpms_on: bool,
+}
+
+impl Default for CompositorSnapshot {
+    fn default() -> Self {
+        Self {
+            wayland_display: String::new(),
+            xwayland_display: None,
+            active_workspace: 0,
+            active_layout: String::new(),
+            available_layouts: Vec::new(),
+            focused_window_id: None,
+            shell_connected: false,
+            theme_name: String::new(),
+            roundness_percent: 0,
+            workspaces: Vec::new(),
+            windows: Vec::new(),
+            outputs: Vec::new(),
+            panels: Vec::new(),
+            capture: CaptureStatusSnapshot::default(),
+            overview: None,
+            night_light: None,
+            compositor_fps: 0,
+            compositor_cpu_tenths: 0,
+            shell_ownership_mode: None,
+            shell_supervisor_state: None,
+            shell_restart_count: None,
+            xwayland_restart_count: None,
+            locked: false,
+            dpms_on: true,
+        }
+    }
 }
 
 const fn default_scale_120() -> u32 {
@@ -1393,6 +1494,31 @@ mod tests {
                     transition_mins: Some(30),
                 },
             },
+            ControlRequest::Lock {
+                action: LockAction::Lock,
+            },
+            ControlRequest::Lock {
+                action: LockAction::Status,
+            },
+            ControlRequest::Lock {
+                action: LockAction::Wake,
+            },
+            ControlRequest::Dpms {
+                action: DpmsAction::On,
+                output: None,
+            },
+            ControlRequest::Dpms {
+                action: DpmsAction::Off,
+                output: Some("DP-1".to_owned()),
+            },
+            ControlRequest::Dpms {
+                action: DpmsAction::Toggle,
+                output: None,
+            },
+            ControlRequest::Dpms {
+                action: DpmsAction::Status,
+                output: Some("eDP-1".to_owned()),
+            },
             ControlRequest::ShellList,
             ControlRequest::ShellShow {
                 id: "bar:DP-1".to_owned(),
@@ -1417,6 +1543,14 @@ mod tests {
             ControlRequest::WorkflowReload,
             ControlRequest::Quit,
         ];
+
+        assert_eq!(LockAction::Lock.as_str(), "lock");
+        assert_eq!(LockAction::Status.as_str(), "status");
+        assert_eq!(LockAction::Wake.as_str(), "wake");
+        assert_eq!(DpmsAction::On.as_str(), "on");
+        assert_eq!(DpmsAction::Off.as_str(), "off");
+        assert_eq!(DpmsAction::Toggle.as_str(), "toggle");
+        assert_eq!(DpmsAction::Status.as_str(), "status");
 
         for req in requests {
             let encoded = serde_json::to_string(&req).expect("serialize request");
@@ -1530,6 +1664,8 @@ mod tests {
             shell_supervisor_state: Some("running".to_owned()),
             shell_restart_count: Some(1),
             xwayland_restart_count: Some(0),
+            locked: true,
+            dpms_on: false,
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
@@ -1568,7 +1704,7 @@ mod tests {
         assert_eq!(parsed_inactive, inactive);
 
         // Legacy CompositorSnapshot and OutputSummary JSON omitting new multi-output / night_light
-        // fields must deserialize cleanly with backwards-compatible defaults.
+        // / lock / dpms fields must deserialize cleanly with backwards-compatible defaults.
         let legacy_json = r#"{
             "wayland_display": "wayland-1",
             "active_workspace": 1,
@@ -1592,6 +1728,8 @@ mod tests {
         assert_eq!(legacy.shell_supervisor_state, None);
         assert_eq!(legacy.shell_restart_count, None);
         assert_eq!(legacy.xwayland_restart_count, None);
+        assert!(!legacy.locked);
+        assert!(legacy.dpms_on);
         assert_eq!(legacy.outputs.len(), 1);
         assert!(legacy.outputs[0].enabled);
         assert_eq!(legacy.outputs[0].serial, "");

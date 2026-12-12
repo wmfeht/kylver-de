@@ -9,6 +9,7 @@ pub mod layout_contract;
 pub mod night_light;
 pub mod output;
 pub mod overview;
+pub mod session_lock;
 pub mod spring;
 
 use std::collections::BTreeMap;
@@ -43,6 +44,7 @@ pub use overview::{
     OverviewWindow, compute_overview_poses, derive_overview_cards, filter_overview_items,
     hit_test_card_or_label, match_overview_window,
 };
+pub use session_lock::{DpmsMode, LidCloseAction, PowerButtonAction, SessionLockPhase};
 pub use spring::{ReconciledWindow, SpringConfig, SpringReconciler, SpringScalar};
 
 /// Unique compositor-assigned identifier for a managed toplevel window.
@@ -675,6 +677,9 @@ pub struct CompositorState {
     snap_tiled_springs: bool,
     drop_preview: Option<Rect>,
     overview: OverviewState,
+    session_lock: SessionLockPhase,
+    pre_lock_focus: Option<WindowId>,
+    dpms_on: bool,
 }
 
 impl CompositorState {
@@ -712,7 +717,29 @@ impl CompositorState {
             snap_tiled_springs: false,
             drop_preview: None,
             overview: OverviewState::default(),
+            session_lock: SessionLockPhase::Unlocked,
+            pre_lock_focus: None,
+            dpms_on: true,
         }
+    }
+
+    /// Returns `true` when the session is in any locked phase (`Locking`, `Locked`, or
+    /// `LockedCrashed`).
+    #[must_use]
+    pub const fn is_locked(&self) -> bool {
+        self.session_lock.is_locked()
+    }
+
+    /// Returns the current [`SessionLockPhase`].
+    #[must_use]
+    pub const fn session_lock_phase(&self) -> SessionLockPhase {
+        self.session_lock
+    }
+
+    /// Returns `true` when display outputs are powered on (DPMS active).
+    #[must_use]
+    pub const fn is_dpms_on(&self) -> bool {
+        self.dpms_on
     }
 
     /// Synchronizes cached focused-output accessors (`output_size`, `top_inset`,
@@ -1575,6 +1602,19 @@ pub enum Action {
         /// Target 1-based workspace identifier.
         workspace: u32,
     },
+    /// Request a compositor-supervised session lock (`Unlocked -> Locking`).
+    LockSession,
+    /// Confirm that an `ext-session-lock-v1` locker now owns lock surfaces
+    /// (`Locking | LockedCrashed -> Locked`).
+    SessionLockConfirmed,
+    /// Record that the active locker disconnected without `unlock_and_destroy`
+    /// (`Locking | Locked -> LockedCrashed`, emitting [`Effect::RespawnBuiltInLocker`]).
+    SessionLockCrashed,
+    /// Complete an authorized session unlock (`Locking | Locked | LockedCrashed -> Unlocked`),
+    /// restoring keyboard focus to the previously focused window on the active workspace.
+    SessionUnlocked,
+    /// Update Display Power Management Signaling (DPMS) power state (`On`, `Off`, or `Toggle`).
+    SetDpms(DpmsMode),
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -1645,6 +1685,94 @@ pub enum Effect {
         /// Sorted list of migrated 1-based workspace IDs.
         workspaces: Vec<u32>,
     },
+    /// Engage compositor session locking (censoring outputs and launching/binding the locker).
+    LockSession,
+    /// Respawn the built-in locker after the active locker crashed without unlocking.
+    RespawnBuiltInLocker,
+    /// Apply Display Power Management Signaling (DPMS) power state across outputs.
+    ApplyDpms {
+        /// `true` to power outputs on, `false` to power outputs off.
+        powered: bool,
+    },
+}
+
+/// Returns `true` when `action` must be suppressed as a strict no-op while
+/// [`CompositorState::is_locked`] is `true`.
+const fn is_blocked_while_locked(action: &Action) -> bool {
+    match action {
+        Action::SwitchWorkspace(_)
+        | Action::SwitchWorkspaceOnOutput { .. }
+        | Action::FocusWorkspaceDelta(_)
+        | Action::FocusWorkspacePrevious
+        | Action::MoveFocusedToWorkspace(_)
+        | Action::MoveWindowsToWorkspace { .. }
+        | Action::MoveWindowToOutput { .. }
+        | Action::FocusOutput { .. }
+        | Action::FocusOutputDirection(_)
+        | Action::CycleWorkspaceLayout
+        | Action::SetWorkspaceLayout(_)
+        | Action::LayoutCommand { .. }
+        | Action::LayoutGesture { .. }
+        | Action::LayoutScrollAxis { .. }
+        | Action::FocusWindow { .. }
+        | Action::FocusNext
+        | Action::FocusPrev
+        | Action::FocusDirection(_)
+        | Action::MoveDirection(_)
+        | Action::SwapMaster
+        | Action::CloseFocused
+        | Action::ToggleFloating { .. }
+        | Action::ToggleFocusedFloating
+        | Action::ToggleFullscreen
+        | Action::SwitchFocusBetweenFloatingAndTiling
+        | Action::ResizeFocused { .. }
+        | Action::ResizeMaster { .. }
+        | Action::BeginMove { .. }
+        | Action::BeginResize { .. }
+        | Action::UpdateGrab { .. }
+        | Action::EndGrab
+        | Action::ToggleOverview
+        | Action::OpenOverview
+        | Action::CloseOverview { .. }
+        | Action::OverviewSelectDelta(_)
+        | Action::OverviewSelectIndex(_)
+        | Action::OverviewSelectWindow(_)
+        | Action::OverviewHoverWindow(_)
+        | Action::OverviewPanCamera(_)
+        | Action::OverviewSwitchWorkspaceDelta(_)
+        | Action::OverviewFilterAppend(_)
+        | Action::OverviewFilterPop
+        | Action::OverviewFilterPopWord
+        | Action::OverviewFilterClear
+        | Action::OverviewSetFilter(_)
+        | Action::Spawn { .. }
+        | Action::ToggleLauncher
+        | Action::OpenSettings { .. }
+        | Action::OpenWallpaperPicker
+        | Action::NextWallpaper
+        | Action::OpenCaptureOverlay { .. }
+        | Action::ToggleScreenRecording => true,
+        Action::OutputResized(_)
+        | Action::SetTopInset(_)
+        | Action::OutputAdded(_)
+        | Action::OutputUpdated(_)
+        | Action::OutputRemoved { .. }
+        | Action::SetOutputInsets { .. }
+        | Action::SetAvailableLayouts { .. }
+        | Action::Relayout
+        | Action::WindowAdded { .. }
+        | Action::WindowRemoved { .. }
+        | Action::WindowCommittedSize { .. }
+        | Action::WindowMetadataChanged { .. }
+        | Action::SetFloatingRect { .. }
+        | Action::SetFullscreen { .. }
+        | Action::Quit
+        | Action::LockSession
+        | Action::SessionLockConfirmed
+        | Action::SessionLockCrashed
+        | Action::SessionUnlocked
+        | Action::SetDpms(_) => false,
+    }
 }
 
 /// Pure Elm-style reducer using the built-in [`MasterFallbackLayout`].
@@ -1661,6 +1789,10 @@ pub fn reduce_with_layout(
     action: Action,
     mut layout: Option<&mut dyn LayoutEngine>,
 ) -> Vec<Effect> {
+    if state.is_locked() && is_blocked_while_locked(&action) {
+        return Vec::new();
+    }
+
     let mut effects = Vec::new();
     let mut layout_dirty = false;
     let mut configure_dirty = false;
@@ -1890,7 +2022,9 @@ pub fn reduce_with_layout(
                         title: String::new(),
                     },
                 );
-                state.focused = Some(id);
+                if !state.is_locked() {
+                    state.focused = Some(id);
+                }
                 let _ = dispatch_layout_event(
                     state,
                     &mut layout,
@@ -1916,6 +2050,9 @@ pub fn reduce_with_layout(
                 state.order.retain(|w| *w != id);
                 state.last_tiled_focus.retain(|_, w| *w != id);
                 state.last_floating_focus.retain(|_, w| *w != id);
+                if state.pre_lock_focus == Some(id) {
+                    state.pre_lock_focus = None;
+                }
                 if state.grabbed_window() == Some(id) {
                     state.active_grab = None;
                     state.drag_plugin_handled = false;
@@ -1933,7 +2070,7 @@ pub fn reduce_with_layout(
                     &mut effects,
                     &mut layout_dirty,
                 );
-                if was_focused && state.focused.is_none() {
+                if was_focused && state.focused.is_none() && !state.is_locked() {
                     state.focused = state.active_workspace_window_order().last().copied();
                 }
                 if state.overview.active && removed_ws == state.overview.workspace {
@@ -2784,7 +2921,7 @@ pub fn reduce_with_layout(
                 && win.fullscreen != fullscreen
             {
                 win.fullscreen = fullscreen;
-                if fullscreen {
+                if fullscreen && !state.is_locked() {
                     state.focused = Some(id);
                 }
                 layout_dirty = true;
@@ -2963,6 +3100,79 @@ pub fn reduce_with_layout(
                 }
             }
         }
+        Action::LockSession => {
+            if state.session_lock == SessionLockPhase::Unlocked {
+                if state.overview.active {
+                    close_overview_internal(
+                        state,
+                        false,
+                        &mut layout,
+                        &mut effects,
+                        &mut layout_dirty,
+                        &mut force_focus_event,
+                    );
+                }
+                if state.active_grab.take().is_some() {
+                    state.drag_plugin_handled = false;
+                    state.snap_tiled_springs = false;
+                    state.drop_preview = None;
+                    layout_dirty = true;
+                }
+                state.pre_lock_focus = state.focused;
+                state.focused = None;
+                state.session_lock = SessionLockPhase::Locking;
+                effects.push(Effect::LockSession);
+                if prev_focus.is_none() {
+                    effects.push(Effect::SetKeyboardFocus { id: None });
+                }
+            }
+        }
+        Action::SessionLockConfirmed => {
+            if matches!(
+                state.session_lock,
+                SessionLockPhase::Locking | SessionLockPhase::LockedCrashed
+            ) {
+                state.session_lock = SessionLockPhase::Locked;
+            }
+        }
+        Action::SessionLockCrashed => {
+            if matches!(
+                state.session_lock,
+                SessionLockPhase::Locking | SessionLockPhase::Locked
+            ) {
+                state.session_lock = SessionLockPhase::LockedCrashed;
+                effects.push(Effect::RespawnBuiltInLocker);
+            }
+        }
+        Action::SessionUnlocked => {
+            if state.session_lock.is_locked() {
+                state.session_lock = SessionLockPhase::Unlocked;
+                let active_ws = state.active_workspace;
+                let restored = state
+                    .pre_lock_focus
+                    .take()
+                    .filter(|id| {
+                        state
+                            .windows
+                            .get(id)
+                            .is_some_and(|w| w.workspace == active_ws)
+                    })
+                    .or_else(|| state.active_workspace_window_order().last().copied());
+                state.focused = restored;
+                if state.focused == prev_focus {
+                    effects.push(Effect::SetKeyboardFocus { id: state.focused });
+                }
+            }
+        }
+        Action::SetDpms(mode) => {
+            let powered = mode.resolve(state.dpms_on);
+            state.dpms_on = powered;
+            effects.push(Effect::ApplyDpms { powered });
+        }
+    }
+
+    if state.is_locked() {
+        state.focused = None;
     }
 
     if (state.focused != prev_focus || force_focus_event) && !state.overview.active {
@@ -6432,5 +6642,236 @@ mod tests {
             .expect("floating_rect");
         assert_eq!(moved_rect.x, 150.0);
         assert_eq!(moved_rect.y, 80.0);
+    }
+
+    #[test]
+    fn session_lock_lifecycle_clears_overview_and_grabs_and_restores_focus() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        assert!(!state.is_locked());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Unlocked);
+        assert!(state.is_dpms_on());
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Open overview and begin a grab before locking; LockSession must tear down both.
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert!(state.overview().active);
+
+        let lock_fx = reduce(&mut state, Action::LockSession);
+        assert!(state.is_locked());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locking);
+        assert!(!state.overview().active);
+        assert!(state.active_grab().is_none());
+        assert_eq!(state.focused_window(), None);
+        assert!(lock_fx.contains(&Effect::LockSession));
+        assert!(lock_fx.contains(&Effect::SetKeyboardFocus { id: None }));
+
+        // Confirming lock transitions Locking -> Locked cleanly.
+        let confirm_fx = reduce(&mut state, Action::SessionLockConfirmed);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locked);
+        assert!(state.is_locked());
+        assert!(confirm_fx.is_empty());
+
+        // Redundant LockSession while already Locked is a no-op.
+        let dup_fx = reduce(&mut state, Action::LockSession);
+        assert!(dup_fx.is_empty());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locked);
+
+        // Unlock restores pre-lock focus (w2) and emits SetKeyboardFocus { id: Some(w2) }.
+        let unlock_fx = reduce(&mut state, Action::SessionUnlocked);
+        assert!(!state.is_locked());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Unlocked);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(unlock_fx.contains(&Effect::SetKeyboardFocus { id: Some(w2) }));
+
+        // Also verify LockSession clears active pointer grabs and emits SetKeyboardFocus(None)
+        // even when no window is focused.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (100.0, 100.0),
+            },
+        );
+        assert!(state.active_grab().is_some());
+        let lock_from_grab = reduce(&mut state, Action::LockSession);
+        assert!(state.active_grab().is_none());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locking);
+        assert!(lock_from_grab.contains(&Effect::LockSession));
+        assert!(lock_from_grab.contains(&Effect::SetKeyboardFocus { id: None }));
+    }
+
+    #[test]
+    fn session_lock_crashed_never_unlocks_and_emits_respawn_effect() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locked);
+
+        // Locker crash must transition to LockedCrashed (NEVER Unlocked) and request respawn.
+        let crash_fx = reduce(&mut state, Action::SessionLockCrashed);
+        assert!(state.is_locked());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::LockedCrashed);
+        assert_eq!(crash_fx, vec![Effect::RespawnBuiltInLocker]);
+        assert_eq!(state.focused_window(), None);
+
+        // Respawned locker confirming re-enters Locked cleanly.
+        let reconfirm_fx = reduce(&mut state, Action::SessionLockConfirmed);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locked);
+        assert!(state.is_locked());
+        assert!(reconfirm_fx.is_empty());
+
+        // Crash while still in Locking also enters LockedCrashed and requests respawn.
+        let _ = reduce(&mut state, Action::SessionUnlocked);
+        let _ = reduce(&mut state, Action::LockSession);
+        let crash_locking_fx = reduce(&mut state, Action::SessionLockCrashed);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::LockedCrashed);
+        assert!(state.is_locked());
+        assert_eq!(crash_locking_fx, vec![Effect::RespawnBuiltInLocker]);
+
+        // Only explicit SessionUnlocked transitions back to Unlocked.
+        let unlock_fx = reduce(&mut state, Action::SessionUnlocked);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Unlocked);
+        assert!(!state.is_locked());
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(unlock_fx.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+    }
+
+    #[test]
+    fn locked_reducer_blocks_mutating_actions_across_all_locked_phases() {
+        for target_phase in [
+            SessionLockPhase::Locking,
+            SessionLockPhase::Locked,
+            SessionLockPhase::LockedCrashed,
+        ] {
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+            let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+            let _ = reduce(&mut state, Action::LockSession);
+            match target_phase {
+                SessionLockPhase::Locking => {}
+                SessionLockPhase::Locked => {
+                    let _ = reduce(&mut state, Action::SessionLockConfirmed);
+                }
+                SessionLockPhase::LockedCrashed => {
+                    let _ = reduce(&mut state, Action::SessionLockCrashed);
+                }
+                SessionLockPhase::Unlocked => unreachable!(),
+            }
+            assert_eq!(state.session_lock_phase(), target_phase);
+
+            let blocked_actions = vec![
+                Action::SwitchWorkspace(2),
+                Action::SwitchWorkspaceOnOutput {
+                    output: OutputId::DEFAULT,
+                    workspace: 3,
+                },
+                Action::FocusWorkspaceDelta(1),
+                Action::FocusWorkspacePrevious,
+                Action::MoveFocusedToWorkspace(2),
+                Action::MoveWindowsToWorkspace {
+                    windows: vec![w1],
+                    workspace: 2,
+                },
+                Action::FocusOutput {
+                    id: OutputId::DEFAULT,
+                },
+                Action::FocusOutputDirection(Direction::Right),
+                Action::CycleWorkspaceLayout,
+                Action::SetWorkspaceLayout(DEFAULT_LAYOUT_ID.to_owned()),
+                Action::FocusWindow { id: w1 },
+                Action::FocusNext,
+                Action::FocusPrev,
+                Action::FocusDirection(Direction::Left),
+                Action::MoveDirection(Direction::Right),
+                Action::SwapMaster,
+                Action::CloseFocused,
+                Action::ToggleFloating { id: w1 },
+                Action::ToggleFocusedFloating,
+                Action::ToggleFullscreen,
+                Action::SwitchFocusBetweenFloatingAndTiling,
+                Action::ResizeFocused { dx: 40.0, dy: 0.0 },
+                Action::ResizeMaster { delta: 0.05 },
+                Action::BeginMove {
+                    window: w1,
+                    pointer: (50.0, 50.0),
+                },
+                Action::BeginResize {
+                    window: w1,
+                    pointer: (50.0, 50.0),
+                    edges: None,
+                },
+                Action::UpdateGrab {
+                    pointer: (100.0, 100.0),
+                },
+                Action::EndGrab,
+                Action::ToggleOverview,
+                Action::OpenOverview,
+                Action::CloseOverview { confirm: true },
+                Action::ToggleLauncher,
+                Action::OpenSettings { page: None },
+                Action::OpenWallpaperPicker,
+                Action::NextWallpaper,
+                Action::OpenCaptureOverlay { mode: None },
+                Action::ToggleScreenRecording,
+                Action::Spawn {
+                    program: "foot".to_owned(),
+                    args: Vec::new(),
+                },
+            ];
+
+            for action in blocked_actions {
+                let fx = reduce(&mut state, action.clone());
+                assert!(
+                    fx.is_empty(),
+                    "action {action:?} must emit zero effects while in {target_phase:?}, got {fx:?}"
+                );
+            }
+            assert_eq!(state.active_workspace(), 1);
+            assert_eq!(state.focused_window(), None);
+            assert!(!state.overview().active);
+            assert!(state.active_grab().is_none());
+
+            // Background window added while locked must not steal keyboard focus.
+            let w3 = state.allocate_window_id();
+            let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+            assert_eq!(state.focused_window(), None);
+        }
+    }
+
+    #[test]
+    fn set_dpms_updates_state_and_emits_apply_dpms_while_unlocked_and_locked() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        assert!(state.is_dpms_on());
+
+        let off_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Off));
+        assert!(!state.is_dpms_on());
+        assert_eq!(off_fx, vec![Effect::ApplyDpms { powered: false }]);
+
+        let toggle_on_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Toggle));
+        assert!(state.is_dpms_on());
+        assert_eq!(toggle_on_fx, vec![Effect::ApplyDpms { powered: true }]);
+
+        // DPMS control continues working while session is locked (e.g. idle screen-off & wake).
+        let _ = reduce(&mut state, Action::LockSession);
+        assert!(state.is_locked());
+
+        let locked_off_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Off));
+        assert!(!state.is_dpms_on());
+        assert_eq!(locked_off_fx, vec![Effect::ApplyDpms { powered: false }]);
+
+        let locked_on_fx = reduce(&mut state, Action::SetDpms(DpmsMode::On));
+        assert!(state.is_dpms_on());
+        assert_eq!(locked_on_fx, vec![Effect::ApplyDpms { powered: true }]);
     }
 }
