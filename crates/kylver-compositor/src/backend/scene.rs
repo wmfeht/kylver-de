@@ -1719,6 +1719,14 @@ impl StageBSceneHost {
         logical_rect: Rect,
         caps: &OutputScanoutCaps,
     ) -> DirectScanoutDecision {
+        if state.core.is_locked() {
+            let decision = DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::SessionLocked,
+            };
+            self.scanout_stats.record(decision);
+            return decision;
+        }
+
         self.scanout_candidates_scratch.clear();
         self.scanout_blockers_scratch.clear();
         self.scanout_ordered_scratch.clear();
@@ -2090,6 +2098,20 @@ impl StageBSceneHost {
                 width: out_w,
                 height: out_h,
             });
+        }
+
+        let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            return self.render_locked_output_frame_into_view_with_cmds(
+                state,
+                panel_host,
+                target_view,
+                target_format,
+                spec,
+                options,
+                pre_submit_cmd,
+                post_submit_cmd,
+            );
         }
 
         let effective_scale = spec.effective_scale();
@@ -3262,6 +3284,580 @@ impl StageBSceneHost {
             active_dmabuf_count,
             used_intermediate_blur_target: use_intermediate,
         })
+    }
+
+    /// Strict session-lock rendering pass: clears to opaque black (`[0.0, 0.0, 0.0, 1.0]`),
+    /// completely suppresses wallpaper, all client windows, Luau/SSD decorations, popups, X11
+    /// override-redirect windows, overview HUD, DnD icons, and all `kylver_shell_v1` panels, and
+    /// composites **only** this output's committed `ext_session_lock_surface_v1` (either
+    /// `kylver_rune_surface_v1` via `MemfdPanelHost` or standard `wl_shm`/DMA-BUF/single-pixel)
+    /// plus an optional cursor.
+    ///
+    /// When the output has no committed lock surface yet, or when the session is in `Locking` or
+    /// `LockedCrashed`, renders solid opaque black (plus optional cursor) only.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors render_output_frame_into_view_with_cmds single-submit contract for locked frames"
+    )]
+    fn render_locked_output_frame_into_view_with_cmds(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        spec: OutputRenderTargetSpec,
+        options: StageBRenderOptions,
+        pre_submit_cmd: Option<wgpu::CommandBuffer>,
+        post_submit_cmd: Option<wgpu::CommandBuffer>,
+    ) -> Result<StageBFrameReport, GpuError> {
+        const LOCK_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+        let (out_w, out_h) = spec.physical_size;
+        let effective_scale = spec.effective_scale();
+        let target_logical = spec.effective_logical_size();
+        let scene_output_id = spec.mirror_source.unwrap_or(spec.output_id);
+        let core_output_snap = state.core.output(scene_output_id).cloned();
+        let multi_output = state.core.outputs().len() > 1;
+
+        let source_logical_rect = if spec.mirror_source.is_some() {
+            core_output_snap
+                .as_ref()
+                .map(|o| o.logical_rect)
+                .unwrap_or(Rect::new(
+                    spec.logical_rect.x,
+                    spec.logical_rect.y,
+                    target_logical[0],
+                    target_logical[1],
+                ))
+        } else {
+            Rect::new(
+                spec.logical_rect.x,
+                spec.logical_rect.y,
+                target_logical[0],
+                target_logical[1],
+            )
+        };
+        let src_origin_x = source_logical_rect.x;
+        let src_origin_y = source_logical_rect.y;
+        let src_logical_w = source_logical_rect.width.max(1.0);
+        let src_logical_h = source_logical_rect.height.max(1.0);
+        let src_logical_size = [src_logical_w, src_logical_h];
+
+        let mirror_letterbox = spec
+            .mirror_source
+            .map(|_| compute_mirror_letterbox_viewport(src_logical_size, target_logical));
+        let active_color_matrix = spec
+            .color_matrix
+            .filter(|&matrix| !is_identity_color_matrix(matrix));
+
+        self.compositor.begin_frame();
+        self.backdrop_blur.begin_frame();
+
+        let active_lock_client = state.session_lock.active_client_id();
+        let software_cursor_metrics = if options.include_cursor {
+            let icon = if active_lock_client.is_some()
+                && let CursorImageStatus::Named(named) = state.cursor_status
+            {
+                named
+            } else {
+                CursorIcon::Default
+            };
+            Some(self.ensure_software_cursor_uploaded(panel_host.context(), icon)?)
+        } else {
+            None
+        };
+
+        let committed_lock_surface = (state.core.session_lock_phase()
+            == kylver_core::SessionLockPhase::Locked)
+            .then(|| {
+                state
+                    .session_lock
+                    .committed_surface_for_output(scene_output_id)
+                    .map(|entry| entry.lock_surface.wl_surface().clone())
+            })
+            .flatten();
+
+        let mut encoder =
+            panel_host
+                .context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-stage-b-locked-frame-encoder"),
+                });
+
+        let (dirty_panels_encoded, lock_rune_panel_id) = if let Some(ref lock_wl) =
+            committed_lock_surface
+        {
+            self.sync_and_encode_lock_rune_surface(state, panel_host, &mut encoder, &lock_wl.id())?
+        } else {
+            // Reclaim GPU resources for any dead Rune lock surfaces even while rendering black.
+            let _ = state.rune_surfaces.prune_dead_surfaces();
+            for removed_id in state.rune_surfaces.take_removed_panel_ids() {
+                let _ = panel_host.unregister_panel(removed_id);
+                let _ = self
+                    .compositor
+                    .evict_texture(SceneTextureKey::ShellPanel(removed_id));
+            }
+            (0, None)
+        };
+
+        let panel_host_ref: &MemfdPanelHost = &*panel_host;
+        let ctx = panel_host_ref.context();
+
+        let max_tex_dim = ctx.device().limits().max_texture_dimension_2d.max(1);
+        let (scene_phys_size, scene_scale, scene_transform) =
+            if let Some(letterbox) = mirror_letterbox {
+                let mir_w = (letterbox.dst_rect.width * effective_scale)
+                    .ceil()
+                    .clamp(1.0, max_tex_dim as f32) as u32;
+                let mir_h = (letterbox.dst_rect.height * effective_scale)
+                    .ceil()
+                    .clamp(1.0, max_tex_dim as f32) as u32;
+                let mir_scale = ((mir_w as f32) / src_logical_w).clamp(0.5, 4.0);
+                ((mir_w, mir_h), mir_scale, OutputTransform::Normal)
+            } else {
+                ((out_w, out_h), effective_scale, spec.transform)
+            };
+
+        let lock_cursor_surface = if options.include_cursor
+            && let Some(ref lock_client) = active_lock_client
+            && let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+            && cursor_surface.alive()
+            && cursor_surface
+                .client()
+                .is_some_and(|client| client.id() == *lock_client)
+        {
+            Some(cursor_surface.clone())
+        } else {
+            None
+        };
+
+        let synced = self.sync_lock_surface_buffers(
+            ctx,
+            state,
+            if lock_rune_panel_id.is_some() {
+                None
+            } else {
+                committed_lock_surface.as_ref()
+            },
+            lock_cursor_surface.as_ref(),
+        );
+
+        let use_intermediate = mirror_letterbox.is_some() || active_color_matrix.is_some();
+        let taken_intermediate = if use_intermediate {
+            Some(self.take_or_create_intermediate_target(
+                ctx,
+                scene_phys_size.0,
+                scene_phys_size.1,
+                target_format,
+            ))
+        } else {
+            None
+        };
+        let active_view = taken_intermediate.as_ref().map_or(target_view, |t| &t.view);
+
+        let mut pending_items: Vec<SceneItem<'_>> = Vec::with_capacity(8);
+
+        if let Some(panel_id) = lock_rune_panel_id {
+            if panel_host_ref.panel(panel_id).is_some() {
+                let quad = SceneQuad::new(screen_pose(
+                    Rect::new(0.0, 0.0, src_logical_w, src_logical_h),
+                    1.0,
+                ));
+                pending_items.push(SceneItem::TexturedQuad {
+                    texture: SceneTextureKey::ShellPanel(panel_id),
+                    quad,
+                });
+            }
+        } else if let Some(ref lock_wl) = committed_lock_surface {
+            push_surface_tree_items(&mut pending_items, lock_wl, (0, 0), 1.0, &synced);
+        }
+
+        let local_pointer = Point::<f64, Logical>::from((
+            state.pointer_location.x - f64::from(src_origin_x),
+            state.pointer_location.y - f64::from(src_origin_y),
+        ));
+        let pointer_on_output = !multi_output
+            || (local_pointer.x >= -64.0
+                && local_pointer.y >= -64.0
+                && local_pointer.x <= f64::from(src_logical_w) + 64.0
+                && local_pointer.y <= f64::from(src_logical_h) + 64.0);
+
+        if pointer_on_output
+            && let Some((cursor_w, cursor_h, cursor_hx, cursor_hy)) = software_cursor_metrics
+        {
+            let lock_cursor_hidden = active_lock_client.is_some()
+                && matches!(state.cursor_status, CursorImageStatus::Hidden);
+            if !lock_cursor_hidden {
+                if let Some(ref cursor_surface) = lock_cursor_surface {
+                    let hotspot = with_states(cursor_surface, |states| {
+                        states
+                            .data_map
+                            .get::<CursorImageSurfaceData>()
+                            .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
+                            .unwrap_or_default()
+                    });
+                    let cx = local_pointer.x.round() as i32 - hotspot.x;
+                    let cy = local_pointer.y.round() as i32 - hotspot.y;
+                    let before = pending_items.len();
+                    push_surface_tree_items(
+                        &mut pending_items,
+                        cursor_surface,
+                        (cx, cy),
+                        1.0,
+                        &synced,
+                    );
+                    if pending_items.len() == before {
+                        push_software_cursor_item(
+                            &mut pending_items,
+                            local_pointer,
+                            (cursor_w, cursor_h),
+                            (cursor_hx, cursor_hy),
+                        );
+                    }
+                } else {
+                    push_software_cursor_item(
+                        &mut pending_items,
+                        local_pointer,
+                        (cursor_w, cursor_h),
+                        (cursor_hx, cursor_hy),
+                    );
+                }
+            }
+        }
+
+        let frame = SceneFrame {
+            output_width: scene_phys_size.0,
+            output_height: scene_phys_size.1,
+            logical_size: src_logical_size,
+            output_scale: scene_scale,
+            output_transform: scene_transform,
+            color_matrix: None,
+            clear_color: LOCK_CLEAR_COLOR,
+            items: &pending_items,
+        };
+        let mut resources = SceneResources {
+            dmabufs: Some(&self.dmabuf_cache),
+            shm: Some(&self.shm_cache),
+            single_pixel: Some(&self.single_pixel_cache),
+            panels: Some(panel_host_ref),
+            external_views: &[],
+            ssd_atlas: None,
+        };
+        let pass_res = self.compositor.encode_pass(
+            ctx,
+            &mut encoder,
+            active_view,
+            target_format,
+            &frame,
+            &mut resources,
+            SceneLoadOp::Clear,
+        );
+        if let Err(err) = pass_res {
+            if let Some(inter) = taken_intermediate {
+                self.intermediate_target = Some(inter);
+            }
+            return Err(err);
+        }
+        let mut scene_passes_encoded = 1_usize;
+
+        if let Some(inter) = taken_intermediate {
+            let final_res = if let Some(letterbox) = mirror_letterbox {
+                let blit_item = [SceneItem::TexturedQuad {
+                    texture: SceneTextureKey::ExternalView(INTERMEDIATE_SCENE_VIEW_ID),
+                    quad: SceneQuad::new(screen_pose(letterbox.dst_rect, 1.0)),
+                }];
+                let blit_frame = SceneFrame {
+                    output_width: out_w,
+                    output_height: out_h,
+                    logical_size: target_logical,
+                    output_scale: effective_scale,
+                    output_transform: spec.transform,
+                    color_matrix: active_color_matrix,
+                    clear_color: LOCK_CLEAR_COLOR,
+                    items: &blit_item,
+                };
+                let external = [(
+                    INTERMEDIATE_SCENE_VIEW_ID,
+                    ExternalTextureRef {
+                        view: &inter.view,
+                        generation: inter.generation,
+                    },
+                )];
+                let mut blit_resources = SceneResources {
+                    external_views: &external,
+                    ..SceneResources::default()
+                };
+                self.compositor.encode_pass(
+                    ctx,
+                    &mut encoder,
+                    target_view,
+                    target_format,
+                    &blit_frame,
+                    &mut blit_resources,
+                    SceneLoadOp::Clear,
+                )
+            } else if let Some(ctm) = active_color_matrix {
+                self.compositor
+                    .encode_color_matrix_pass(
+                        ctx,
+                        &mut encoder,
+                        &inter.view,
+                        target_view,
+                        target_format,
+                        ctm,
+                    )
+                    .map(|_| ())
+            } else {
+                let blit_item = [SceneItem::TexturedQuad {
+                    texture: SceneTextureKey::ExternalView(INTERMEDIATE_SCENE_VIEW_ID),
+                    quad: SceneQuad::new(screen_pose(
+                        Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
+                        1.0,
+                    )),
+                }];
+                let blit_frame = SceneFrame::new(out_w, out_h, LOCK_CLEAR_COLOR, &blit_item);
+                let external = [(
+                    INTERMEDIATE_SCENE_VIEW_ID,
+                    ExternalTextureRef {
+                        view: &inter.view,
+                        generation: inter.generation,
+                    },
+                )];
+                let mut blit_resources = SceneResources {
+                    external_views: &external,
+                    ..SceneResources::default()
+                };
+                self.compositor.encode_pass(
+                    ctx,
+                    &mut encoder,
+                    target_view,
+                    target_format,
+                    &blit_frame,
+                    &mut blit_resources,
+                    SceneLoadOp::Clear,
+                )
+            };
+            self.intermediate_target = Some(inter);
+            final_res?;
+            scene_passes_encoded += 1;
+        }
+
+        let active_dmabuf_textures: Vec<&ImportedClientTexture> = synced
+            .active_dmabuf_ids
+            .iter()
+            .filter_map(|&id| self.dmabuf_cache.get(id))
+            .collect();
+        let active_dmabuf_count = active_dmabuf_textures.len();
+
+        let acquire_cmd = encode_foreign_queue_acquire(ctx, &active_dmabuf_textures);
+        let scene_cmd = encoder.finish();
+        let release_cmd = encode_foreign_queue_release(ctx, &active_dmabuf_textures);
+
+        let submit_cmds = [
+            pre_submit_cmd,
+            acquire_cmd,
+            Some(scene_cmd),
+            release_cmd,
+            post_submit_cmd,
+        ];
+        let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+
+        Ok(StageBFrameReport {
+            dirty_panels_encoded,
+            scene_passes_encoded,
+            blur_stats: BlurPassStats {
+                output_pixels: u64::from(scene_phys_size.0) * u64::from(scene_phys_size.1),
+                ..BlurPassStats::default()
+            },
+            compositor_stats: self.compositor.stats(),
+            active_dmabuf_count,
+            used_intermediate_blur_target: use_intermediate,
+        })
+    }
+
+    /// Synchronizes and encodes **only** the `kylver_rune_surface_v1` backing `lock_surface_id`
+    /// while locked, without touching any desktop `kylver-shell` panels or client Rune windows.
+    fn sync_and_encode_lock_rune_surface(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        encoder: &mut wgpu::CommandEncoder,
+        lock_surface_id: &ObjectId,
+    ) -> Result<(usize, Option<PanelId>), GpuError> {
+        let _ = state.rune_surfaces.prune_dead_surfaces();
+        for removed_id in state.rune_surfaces.take_removed_panel_ids() {
+            let _ = panel_host.unregister_panel(removed_id);
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ShellPanel(removed_id));
+        }
+
+        let mut dirty_encoded = 0_usize;
+        let mut deferred_done: Option<(PanelId, u32, u32)> = None;
+        let mut device_lost = false;
+        let mut resolved_panel_id: Option<PanelId> = None;
+
+        if let Some(record) = state.rune_surfaces.surface_mut(lock_surface_id)
+            && (record.pending_commit.is_some()
+                || (record.logical_width > 0 && record.logical_height > 0)
+                || panel_host.panel(record.id).is_some())
+        {
+            let width = record.logical_width.clamp(1, MAX_RUNE_SURFACE_DIMENSION);
+            let height = record.logical_height.clamp(1, MAX_RUNE_SURFACE_DIMENSION);
+            resolved_panel_id = Some(record.id);
+
+            if panel_host.panel(record.id).is_none() {
+                if let Err(err) =
+                    panel_host.register_panel(record.id, &record.panel_key, width, height)
+                {
+                    if let Some(commit) = record.pending_commit.take()
+                        && record.resource.is_alive()
+                    {
+                        record
+                            .resource
+                            .frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                    if matches!(err, GpuError::DeviceLost) {
+                        device_lost = true;
+                    } else {
+                        warn!(
+                            panel = %record.id,
+                            key = %record.panel_key,
+                            error = %err,
+                            "failed to register lock kylver_rune_surface_v1 on MemfdPanelHost"
+                        );
+                        resolved_panel_id = None;
+                    }
+                }
+            } else if panel_host
+                .panel(record.id)
+                .is_some_and(|existing| existing.width() != width || existing.height() != height)
+                && let Err(err) = panel_host.resize(record.id, width, height)
+            {
+                if matches!(err, GpuError::DeviceLost) {
+                    if let Some(commit) = record.pending_commit.take()
+                        && record.resource.is_alive()
+                    {
+                        record
+                            .resource
+                            .frame_done(commit.slot_idx, commit.frame_seq);
+                    }
+                    device_lost = true;
+                } else {
+                    warn!(
+                        panel = %record.id,
+                        width,
+                        height,
+                        error = %err,
+                        "failed to resize lock kylver_rune_surface_v1"
+                    );
+                }
+            }
+
+            if !device_lost
+                && resolved_panel_id.is_some()
+                && let Some(ring) = record.pending_ring.take()
+                && let Err(err) = panel_host.attach_ring(record.id, ring)
+            {
+                warn!(
+                    panel = %record.id,
+                    error = %err,
+                    "failed to attach memfd ring for lock kylver_rune_surface_v1"
+                );
+            }
+
+            if !device_lost
+                && resolved_panel_id.is_some()
+                && let Some(commit) = record.pending_commit.take()
+            {
+                match panel_host.ingest_commit_into_encoder(record.id, &commit, encoder) {
+                    Ok(encoded) => {
+                        if encoded {
+                            dirty_encoded += 1;
+                        }
+                        record.last_frame_seq = Some(commit.frame_seq);
+                        deferred_done = Some((record.id, commit.slot_idx, commit.frame_seq));
+                    }
+                    Err(GpuError::DeviceLost) => {
+                        if record.resource.is_alive() {
+                            record
+                                .resource
+                                .frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                        device_lost = true;
+                    }
+                    Err(err) => {
+                        warn!(
+                            panel = %record.id,
+                            frame_seq = commit.frame_seq,
+                            error = %err,
+                            "skipping faulty lock kylver_rune_surface_v1 commit"
+                        );
+                        if record.resource.is_alive() {
+                            record
+                                .resource
+                                .frame_done(commit.slot_idx, commit.frame_seq);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((panel_id, slot_idx, frame_seq)) = deferred_done {
+            state
+                .rune_surfaces
+                .queue_frame_done(panel_id, slot_idx, frame_seq);
+        }
+        if device_lost {
+            state.rune_surfaces.flush_frame_dones();
+            return Err(GpuError::DeviceLost);
+        }
+
+        Ok((dirty_encoded, resolved_panel_id))
+    }
+
+    /// Synchronizes GPU buffers **only** for the committed lock surface (if standard Wayland
+    /// `wl_shm`/DMA-BUF/single-pixel) and optional lock-client cursor surface.
+    fn sync_lock_surface_buffers(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &mut KylverState,
+        lock_surface: Option<&WlSurface>,
+        cursor_surface: Option<&WlSurface>,
+    ) -> SyncedSurfaceBuffers {
+        let mut synced = SyncedSurfaceBuffers::default();
+        let mut active_dmabuf_set = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut surfaces = Vec::new();
+
+        for root in lock_surface.into_iter().chain(cursor_surface) {
+            with_surface_tree_downward(
+                root,
+                (),
+                |_, _, ()| TraversalAction::DoChildren(()),
+                |surf, _, ()| {
+                    if visited.insert(surf.id()) {
+                        surfaces.push(surf.clone());
+                    }
+                },
+                |_, _, ()| true,
+            );
+        }
+
+        for surface in &surfaces {
+            if let Some(resolved) = self.sync_single_surface(ctx, state, surface) {
+                if resolved.is_dmabuf
+                    && let Some(buf_id) = resolved.buffer_id
+                    && active_dmabuf_set.insert(buf_id)
+                {
+                    synced.active_dmabuf_ids.push(buf_id);
+                }
+                synced.surfaces.insert(surface.id(), resolved);
+            }
+        }
+
+        synced
     }
 
     /// Resets every GPU cache, pipeline, pooled render target, SSD renderer, decoration host, and

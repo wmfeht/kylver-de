@@ -565,6 +565,31 @@ impl CaptureManager {
         })
     }
 
+    /// Immediately aborts all capture activity when the session locks: fails every pending
+    /// `zwlr_screencopy_frame_v1`, drops queued screenshots, and stops any active screen recording
+    /// so locked credentials can never be captured or recorded.
+    pub fn abort_all_for_session_lock(&mut self) -> Option<CaptureEventPayload> {
+        self.pending_screenshots.clear();
+        self.pending_async_recording_sessions.clear();
+        let frames: Vec<ScreencopyFrameSpec> = self
+            .screencopy_frames
+            .drain()
+            .map(|(_, spec)| spec)
+            .collect();
+        for spec in frames {
+            if spec.resource.is_alive() {
+                spec.resource.failed();
+            }
+        }
+        if self.is_recording() {
+            match self.stop_recording() {
+                Ok(CaptureActionOutcome::Ok { event, .. }) => return event,
+                Ok(CaptureActionOutcome::OpenOverlay { .. }) | Err(_) => {}
+            }
+        }
+        None
+    }
+
     /// Drains async completion messages from PNG encoder and `ffmpeg` writer threads.
     ///
     /// Returns any [`CaptureEventPayload`] events that should be sent to `kylver-shell`.
@@ -766,6 +791,13 @@ impl CaptureManager {
     ) {
         // 0. Always drain any previously submitted non-blocking async recording readbacks first.
         self.drain_async_wgpu_recording_frames(panel_host, scene);
+
+        if state.core.is_locked() {
+            if let Some(ev) = self.abort_all_for_session_lock() {
+                state.shell.send_capture_event(&ev);
+            }
+            return;
+        }
 
         if !self.has_work_due() {
             return;
@@ -1580,6 +1612,11 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
 
         let id = state.capture.allocate_screencopy_id();
         let frame_res = data_init.init(frame_new, id);
+        if state.core.is_locked() {
+            debug!("rejecting zwlr_screencopy_v1 request while session is locked");
+            frame_res.failed();
+            return;
+        }
         let width = u32::try_from(region[2].max(1)).unwrap_or(1);
         let height = u32::try_from(region[3].max(1)).unwrap_or(1);
         let stride = width.saturating_mul(4);
@@ -1614,7 +1651,10 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameId> for KylverState {
     ) {
         match request {
             zwlr_screencopy_frame_v1::Request::Copy { buffer } => {
-                if let Some(spec) = state.capture.screencopy_frames.get_mut(id) {
+                if state.core.is_locked() {
+                    state.capture.screencopy_frames.remove(id);
+                    resource.failed();
+                } else if let Some(spec) = state.capture.screencopy_frames.get_mut(id) {
                     spec.pending_buffer = Some(buffer);
                     spec.with_damage = false;
                     state.needs_redraw = true;
@@ -1623,7 +1663,10 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameId> for KylverState {
                 }
             }
             zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
-                if let Some(spec) = state.capture.screencopy_frames.get_mut(id) {
+                if state.core.is_locked() {
+                    state.capture.screencopy_frames.remove(id);
+                    resource.failed();
+                } else if let Some(spec) = state.capture.screencopy_frames.get_mut(id) {
                     spec.pending_buffer = Some(buffer);
                     spec.with_damage = true;
                     state.needs_redraw = true;

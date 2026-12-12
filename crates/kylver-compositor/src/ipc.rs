@@ -166,24 +166,32 @@ impl IpcServer {
     pub fn poll(&mut self, state: &mut KylverState) -> bool {
         let mut handled_any = false;
         let now = Instant::now();
+        let _ = state.poll_session_lock();
 
         // 1. Resolve completed shell_reply events first.
         for reply in state.shell.take_shell_replies() {
             if let Some(pending) = self.pending_replies.remove(&reply.seq) {
-                let response = format_shell_reply(&reply);
+                let response = if state.core.is_locked() {
+                    ControlResponse::err("session is locked")
+                } else {
+                    format_shell_reply(&reply)
+                };
                 self.enqueue_response(pending.stream, &response, now);
                 handled_any = true;
             }
         }
 
-        // 2. Fail pending relayed commands cleanly if kylver-shell disconnected or timed out.
+        // 2. Fail pending relayed commands cleanly if locked, kylver-shell disconnected, or timed out.
         if !self.pending_replies.is_empty() {
+            let locked = state.core.is_locked();
             let shell_connected = state.shell.is_connected();
             let expired: Vec<(u32, &'static str)> = self
                 .pending_replies
                 .iter()
                 .filter_map(|(&seq, pending)| {
-                    if !shell_connected {
+                    if locked {
+                        Some((seq, "session is locked"))
+                    } else if !shell_connected {
                         Some((seq, "kylver-shell disconnected"))
                     } else if now >= pending.deadline {
                         Some((seq, "timed out waiting for kylver-shell reply"))
@@ -442,10 +450,22 @@ fn format_shell_reply(reply: &ShellCommandReply) -> ControlResponse {
 }
 
 fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchOutcome {
+    if state.core.is_locked()
+        && !matches!(
+            request,
+            ControlRequest::Ping
+                | ControlRequest::Status
+                | ControlRequest::Lock { .. }
+                | ControlRequest::Dpms { .. }
+        )
+    {
+        return DispatchOutcome::Immediate(ControlResponse::err("session is locked"));
+    }
+
     match request {
         ControlRequest::Ping => DispatchOutcome::Immediate(ControlResponse::ok("pong")),
         ControlRequest::Status => {
-            let snapshot = state.compositor_snapshot();
+            let snapshot = state.public_compositor_snapshot();
             match serde_json::to_value(&snapshot) {
                 Ok(data) => DispatchOutcome::Immediate(ControlResponse::ok_data("status", data)),
                 Err(err) => DispatchOutcome::Immediate(ControlResponse::err(format!(
@@ -776,6 +796,8 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                         json!({
                             "locked": state.core.is_locked(),
                             "phase": state.core.session_lock_phase().as_str(),
+                            "secure": state.is_session_lock_secure(),
+                            "dpms_on": state.core.is_dpms_on(),
                         }),
                     )
                 }
@@ -784,6 +806,7 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                     json!({
                         "locked": state.core.is_locked(),
                         "phase": state.core.session_lock_phase().as_str(),
+                        "secure": state.is_session_lock_secure(),
                         "dpms_on": state.core.is_dpms_on(),
                     }),
                 ),
@@ -793,6 +816,8 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                         "displays woken",
                         json!({
                             "locked": state.core.is_locked(),
+                            "phase": state.core.session_lock_phase().as_str(),
+                            "secure": state.is_session_lock_secure(),
                             "dpms_on": state.core.is_dpms_on(),
                         }),
                     )
@@ -2020,5 +2045,269 @@ mod tests {
         assert_eq!(message.as_deref(), Some("kylver-shell restarted"));
         assert!(state.take_pending_shell_restart());
         assert!(!state.take_pending_shell_restart());
+    }
+
+    #[test]
+    fn session_lock_gates_mutating_ipc_and_redacts_status() {
+        use kylver_core::{SessionLockPhase, Size};
+        use kylver_protocol::ipc::{BarAction, CompositorSnapshot, LauncherAction};
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-lock-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: win_id,
+            app_id: "org.example.Secret".to_owned(),
+            title: "Sensitive Document".to_owned(),
+        });
+
+        // 1. Unlocked Status includes window summaries and reports locked == false.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(unlocked_data),
+            ..
+        }) = handle_request(&mut state, ControlRequest::Status)
+        else {
+            panic!("expected Ok Status when unlocked");
+        };
+        let unlocked_snap: CompositorSnapshot =
+            serde_json::from_value(unlocked_data).expect("decode unlocked snapshot");
+        assert!(!unlocked_snap.locked);
+        assert!(unlocked_snap.dpms_on);
+        assert_eq!(unlocked_snap.windows.len(), 1);
+        assert_eq!(unlocked_snap.focused_window_id, Some(win_id.0));
+
+        // 2. Request Lock via IPC -> transitions to Locking.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(lock_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Lock {
+                action: LockAction::Lock,
+            },
+        )
+        else {
+            panic!("expected Ok Lock response");
+        };
+        assert_eq!(lock_data["locked"], json!(true));
+        assert_eq!(lock_data["phase"], json!("locking"));
+        assert_eq!(lock_data["secure"], json!(false));
+        assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+
+        // 3. Ping, redacted Status, Lock::{Status, Wake}, and Dpms::{Off, On, Toggle, Status} remain allowed.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, .. }) =
+            handle_request(&mut state, ControlRequest::Ping)
+        else {
+            panic!("Ping must remain allowed while locked");
+        };
+        assert_eq!(message.as_deref(), Some("pong"));
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(locked_status_data),
+            ..
+        }) = handle_request(&mut state, ControlRequest::Status)
+        else {
+            panic!("Status must remain allowed while locked");
+        };
+        let locked_snap: CompositorSnapshot =
+            serde_json::from_value(locked_status_data).expect("decode locked snapshot");
+        assert!(locked_snap.locked);
+        assert!(
+            locked_snap.windows.is_empty(),
+            "locked Status must redact windows list"
+        );
+        assert!(locked_snap.focused_window_id.is_none());
+        assert!(locked_snap.overview.is_none());
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(lock_status_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Lock {
+                action: LockAction::Status,
+            },
+        )
+        else {
+            panic!("Lock::Status must remain allowed while locked");
+        };
+        assert_eq!(lock_status_data["locked"], json!(true));
+        assert_eq!(lock_status_data["phase"], json!("locking"));
+        assert_eq!(lock_status_data["secure"], json!(false));
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(dpms_off),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::Off,
+                output: None,
+            },
+        )
+        else {
+            panic!("Dpms::Off must remain allowed while locked");
+        };
+        assert_eq!(dpms_off["dpms_on"], json!(false));
+        assert!(!state.core.is_dpms_on());
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(wake_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Lock {
+                action: LockAction::Wake,
+            },
+        )
+        else {
+            panic!("Lock::Wake must remain allowed while locked");
+        };
+        assert_eq!(wake_data["dpms_on"], json!(true));
+        assert_eq!(wake_data["locked"], json!(true));
+        assert!(state.core.is_dpms_on());
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(dpms_toggle),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::Toggle,
+                output: Some("DP-1".to_owned()),
+            },
+        )
+        else {
+            panic!("Dpms::Toggle must remain allowed while locked");
+        };
+        assert_eq!(dpms_toggle["dpms_on"], json!(false));
+        assert_eq!(dpms_toggle["output"], json!("DP-1"));
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(dpms_on),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::On,
+                output: None,
+            },
+        )
+        else {
+            panic!("Dpms::On must remain allowed while locked");
+        };
+        assert_eq!(dpms_on["dpms_on"], json!(true));
+
+        // 4. Every non-allowlisted request is rejected with "session is locked" in both Locking
+        //    and LockedCrashed phases.
+        for phase_transition in [None, Some(Action::SessionLockCrashed)] {
+            if let Some(act) = phase_transition {
+                state.dispatch(act);
+                assert_eq!(
+                    state.core.session_lock_phase(),
+                    SessionLockPhase::LockedCrashed
+                );
+            }
+            let blocked_requests = vec![
+                ControlRequest::SwitchWorkspace { id: 2 },
+                ControlRequest::LayoutList,
+                ControlRequest::LayoutGet,
+                ControlRequest::LayoutSet {
+                    id: "kylver.master".to_owned(),
+                },
+                ControlRequest::LayoutCycle,
+                ControlRequest::LayoutCommand {
+                    command: "swap".to_owned(),
+                    args: BTreeMap::new(),
+                },
+                ControlRequest::Overview {
+                    action: OverviewAction::Toggle,
+                },
+                ControlRequest::WindowList,
+                ControlRequest::WindowFocus { id: win_id.0 },
+                ControlRequest::WindowClose { id: Some(win_id.0) },
+                ControlRequest::WindowToggleFloat { id: Some(win_id.0) },
+                ControlRequest::Theme {
+                    command: ThemeCommand::Get,
+                },
+                ControlRequest::Decoration {
+                    command: DecorationCommand::Get,
+                },
+                ControlRequest::Wallpaper {
+                    command: WallpaperCommand::Get,
+                },
+                ControlRequest::Monitor {
+                    command: MonitorCommand::List,
+                },
+                ControlRequest::Launcher {
+                    action: LauncherAction::Toggle,
+                    route: None,
+                    item_id: None,
+                },
+                ControlRequest::Bar {
+                    action: BarAction::Toggle,
+                },
+                ControlRequest::ShellList,
+                ControlRequest::ShellShow {
+                    id: "bar".to_owned(),
+                },
+                ControlRequest::ShellHide {
+                    id: "bar".to_owned(),
+                },
+                ControlRequest::ShellToggle {
+                    id: "bar".to_owned(),
+                },
+                ControlRequest::ShellDispatch {
+                    target: "bar".to_owned(),
+                    action: "ping".to_owned(),
+                    args: Vec::new(),
+                },
+                ControlRequest::ShellReload,
+                ControlRequest::ShellRestart,
+                ControlRequest::Settings { page: None },
+                ControlRequest::WorkflowReload,
+                ControlRequest::Capture {
+                    action: CaptureAction::Status,
+                },
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Get,
+                },
+                ControlRequest::Quit,
+            ];
+            for req in blocked_requests {
+                let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+                    handle_request(&mut state, req)
+                else {
+                    panic!("expected session-locked Err response while locked");
+                };
+                assert_eq!(message, "session is locked");
+            }
+        }
+
+        // 5. Unlock restores normal IPC and unredacted Status.
+        state.dispatch(Action::SessionUnlocked);
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(restored_data),
+            ..
+        }) = handle_request(&mut state, ControlRequest::Status)
+        else {
+            panic!("expected Ok Status after unlock");
+        };
+        let restored_snap: CompositorSnapshot =
+            serde_json::from_value(restored_data).expect("decode restored snapshot");
+        assert!(!restored_snap.locked);
+        assert_eq!(restored_snap.windows.len(), 1);
     }
 }

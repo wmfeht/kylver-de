@@ -20,6 +20,7 @@ pub mod output_registry;
 pub mod perf;
 pub mod rune_surface;
 pub mod session;
+pub mod session_lock;
 pub mod shell_protocol;
 pub mod shell_supervisor;
 pub mod signals;

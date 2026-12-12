@@ -481,7 +481,7 @@ impl DbusBridge {
         let theme_snap = state.theme_store.snapshot();
         Self::try_start_with_address(
             address.as_deref(),
-            state.compositor_snapshot(),
+            state.public_compositor_snapshot(),
             &theme_snap.tokens,
             state.state_revision,
             theme_snap.revision,
@@ -672,6 +672,7 @@ impl DbusBridge {
     ///
     /// Returns `true` if one or more inbound D-Bus commands were applied.
     pub fn poll(&mut self, state: &mut KylverState) -> bool {
+        let _ = state.poll_session_lock();
         let mut handled_any = false;
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             apply_dbus_command(state, cmd);
@@ -680,7 +681,7 @@ impl DbusBridge {
 
         if state.state_revision != self.last_state_revision {
             self.last_state_revision = state.state_revision;
-            self.update_snapshot(state.compositor_snapshot());
+            self.update_snapshot(state.public_compositor_snapshot());
         }
 
         let current_theme_rev = state.theme_store.revision();
@@ -707,6 +708,10 @@ impl Drop for DbusBridge {
 
 /// Applies a single inbound [`DbusCommand`] to [`KylverState`].
 pub fn apply_dbus_command(state: &mut KylverState, cmd: DbusCommand) {
+    if state.core.is_locked() {
+        debug!(?cmd, "ignoring D-Bus command while session is locked");
+        return;
+    }
     match cmd {
         DbusCommand::SwitchWorkspace(id) => {
             state.dispatch(Action::SwitchWorkspace(id.max(1)));
@@ -1441,5 +1446,110 @@ mod tests {
             ini_values(&comp_dbus, "D-BUS Service", "SystemdService"),
             vec!["kylver.service"]
         );
+    }
+
+    #[test]
+    fn dbus_bridge_redacts_status_and_blocks_commands_when_session_locked() {
+        use kylver_core::{Action, Size};
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::state::KylverState;
+
+        let display = Display::<KylverState>::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "test-dbus-lock".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: win_id,
+            app_id: "org.kylver.SecretNotes".to_owned(),
+            title: "Top Secret Passwords".to_owned(),
+        });
+        assert_eq!(state.core.active_workspace(), 1);
+        let initial_layout = state.core.active_layout_id().to_owned();
+
+        // Start offline D-Bus bridge and verify unlocked snapshot exposes live windows.
+        let mut bridge = DbusBridge::try_start_with_address(
+            None,
+            state.public_compositor_snapshot(),
+            &state.theme_store.snapshot().tokens,
+            state.state_revision,
+            state.theme_store.revision(),
+            None,
+        );
+        {
+            let snap = bridge
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!snap.locked);
+            assert_eq!(snap.windows.len(), 1);
+            assert_eq!(snap.focused_window_id, Some(win_id.0));
+        }
+
+        // Lock session and poll bridge -> cached GetStatusJson snapshot MUST redact windows,
+        // focused_window_id, and overview while marking `locked = true`.
+        state.dispatch(Action::LockSession);
+        state.dispatch(Action::SessionLockConfirmed);
+        let _ = bridge.poll(&mut state);
+        {
+            let snap = bridge
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(snap.locked, "D-Bus snapshot must report locked = true");
+            assert!(
+                snap.windows.is_empty(),
+                "D-Bus GetStatusJson must redact all window titles/app_ids while locked"
+            );
+            assert_eq!(
+                snap.focused_window_id, None,
+                "D-Bus GetStatusJson must redact focused_window_id while locked"
+            );
+            assert_eq!(
+                snap.overview, None,
+                "D-Bus GetStatusJson must redact overview while locked"
+            );
+        }
+
+        // All mutating D-Bus commands MUST be silently ignored while locked.
+        apply_dbus_command(&mut state, DbusCommand::SwitchWorkspace(3));
+        apply_dbus_command(&mut state, DbusCommand::CycleLayout);
+        apply_dbus_command(&mut state, DbusCommand::SetLayout("floating".to_owned()));
+        apply_dbus_command(&mut state, DbusCommand::ToggleLauncher("apps".to_owned()));
+        apply_dbus_command(&mut state, DbusCommand::ReloadTheme);
+        assert_eq!(
+            state.core.active_workspace(),
+            1,
+            "D-Bus SwitchWorkspace must be blocked while locked"
+        );
+        assert_eq!(
+            state.core.active_layout_id(),
+            initial_layout,
+            "D-Bus CycleLayout/SetLayout must be blocked while locked"
+        );
+
+        // Unlock -> poll restores live window snapshot and re-enables D-Bus commands.
+        state.dispatch(Action::SessionUnlocked);
+        let _ = bridge.poll(&mut state);
+        {
+            let snap = bridge
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!snap.locked);
+            assert_eq!(snap.windows.len(), 1);
+            assert_eq!(snap.focused_window_id, Some(win_id.0));
+        }
+        apply_dbus_command(&mut state, DbusCommand::SwitchWorkspace(2));
+        assert_eq!(state.core.active_workspace(), 2);
     }
 }

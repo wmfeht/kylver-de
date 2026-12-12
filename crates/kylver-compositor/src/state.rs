@@ -153,6 +153,7 @@ use crate::{
     output_registry::{ManagedOutput, OutputRegistry},
     perf::PerfMonitor,
     rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
+    session_lock::SessionLockRuntime,
     shell_protocol::{ShellPanelRecord, ShellProtocolState, panel_layer_rank},
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
     syncobj::{
@@ -538,6 +539,9 @@ pub struct KylverState {
     pub relative_pointer_state: RelativePointerManagerState,
     /// `zwp_pointer_constraints_v1` global state (pointer lock & confinement for games).
     pub pointer_constraints_state: PointerConstraintsState,
+    /// Runtime `ext-session-lock-v1` session tracker, per-output lock surfaces, and locked key
+    /// policy.
+    pub session_lock: SessionLockRuntime,
     /// `xwayland_shell_v1` global state associating X11 windows with `wl_surface`s.
     pub xwayland_shell_state: XWaylandShellState,
     /// `zwp_xwayland_keyboard_grab_manager_v1` global state (for X11 games / Steam).
@@ -777,6 +781,8 @@ impl KylverState {
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        crate::session_lock::register_session_lock_global(&display_handle);
+        let session_lock = SessionLockRuntime::new();
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
@@ -918,6 +924,7 @@ impl KylverState {
             cursor_shape_state,
             relative_pointer_state,
             pointer_constraints_state,
+            session_lock,
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             xwm: None,
@@ -1373,6 +1380,24 @@ impl KylverState {
             locked: self.core.is_locked(),
             dpms_on: self.core.is_dpms_on(),
         }
+    }
+
+    /// Builds a security-redacted [`CompositorSnapshot`] suitable for external control IPC and
+    /// session D-Bus consumers.
+    ///
+    /// While the session is locked (`Locking`, `Locked`, or `LockedCrashed`), open window titles,
+    /// app IDs, focused window ID, and overview state are redacted so background processes cannot
+    /// enumerate desktop contents.
+    #[must_use]
+    pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
+        let mut snapshot = self.compositor_snapshot();
+        if self.core.is_locked() {
+            snapshot.windows.clear();
+            snapshot.focused_window_id = None;
+            snapshot.overview = None;
+            snapshot.locked = true;
+        }
+        snapshot
     }
 
     /// Synchronizes live [`crate::shell_supervisor::ShellSupervisor`] ownership mode, status, and
@@ -1912,9 +1937,14 @@ impl KylverState {
         }
     }
 
-    /// Synchronizes seat keyboard focus with visible `kylver-shell` panels requesting
-    /// [`KeyboardInteractivity::Exclusive`], restoring managed window focus when none are visible.
+    /// Synchronizes seat keyboard focus with active `ext-session-lock-v1` lock surfaces while
+    /// locked, or visible `kylver-shell` panels requesting [`KeyboardInteractivity::Exclusive`],
+    /// restoring managed window focus when none are visible.
     pub fn sync_shell_keyboard_focus(&mut self) {
+        if self.core.is_locked() {
+            self.sync_lock_keyboard_focus();
+            return;
+        }
         if let Some(exclusive_surface) = self.shell.exclusive_keyboard_surface() {
             let target = Some(FocusTarget::ShellPanel(exclusive_surface));
             if self.keyboard.current_focus() != target {
@@ -1929,8 +1959,8 @@ impl KylverState {
             return;
         }
 
-        // If keyboard focus was on a shell panel that is now gone, hidden, or no longer interactive,
-        // restore keyboard focus to the currently focused managed window.
+        // If keyboard focus was on a shell panel or lock surface that is now gone, hidden, or no
+        // longer interactive, restore keyboard focus to the currently focused managed window.
         let should_restore = match self.keyboard.current_focus() {
             Some(FocusTarget::ShellPanel(ref surf)) => {
                 self.shell.panel_for_surface(surf).is_none_or(|panel| {
@@ -1938,6 +1968,7 @@ impl KylverState {
                         || panel.keyboard_interactivity != KeyboardInteractivity::OnDemand
                 })
             }
+            Some(FocusTarget::LockSurface(_)) => true,
             _ => false,
         };
         if should_restore {
@@ -1972,6 +2003,7 @@ impl KylverState {
                 }
             }
         }
+        let _ = self.poll_session_lock();
     }
 
     /// Resolves the [`ManagedOutput`] hosting `panel` (its pinned output if set, otherwise the
@@ -2103,6 +2135,7 @@ impl KylverState {
     /// Advances critically damped window pose and SSD decoration springs by elapsed frame time.
     /// Returns `true` if any animation is still in progress.
     pub fn tick_animations(&mut self) -> bool {
+        let _ = self.poll_session_lock();
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
@@ -2311,6 +2344,9 @@ impl KylverState {
     /// while overview mode is active) and dispatches any emitted [`Action`]s through the pure Elm
     /// reducer. Returns `true` if the chord was intercepted.
     pub fn trigger_key_chord(&mut self, chord: &KeyChord) -> bool {
+        if self.core.is_locked() {
+            return false;
+        }
         if self.core.is_overview_active() {
             let typed_char = if !chord.modifiers.ctrl && !chord.modifiers.mod_key {
                 let mut chars = chord.key.chars();
@@ -2665,6 +2701,10 @@ impl KylverState {
                 }
             }
             Effect::SetKeyboardFocus { id } => {
+                if self.core.is_locked() {
+                    self.sync_lock_keyboard_focus();
+                    return;
+                }
                 if let Some(win_id) = id
                     && let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id).cloned()
                     && let Some(xwm) = self.xwm.as_mut()
@@ -2792,8 +2832,7 @@ impl KylverState {
                 self.needs_redraw = true;
             }
             Effect::LockSession => {
-                debug!("received Effect::LockSession (ext-session-lock-v1 wired in WP-02-2)");
-                self.needs_redraw = true;
+                self.enforce_lock_entry_lockdown();
             }
             Effect::RespawnBuiltInLocker => {
                 debug!(
@@ -2815,8 +2854,12 @@ impl KylverState {
     /// `capture_event` updates and pushing a fresh [`CompositorSnapshot`] to `kylver-shell`.
     ///
     /// # Errors
-    /// Returns a human-readable error string if the capture request is invalid or fails.
+    /// Returns a human-readable error string if the session is locked or the capture request is
+    /// invalid or fails.
     pub fn execute_capture_action(&mut self, action: CaptureAction) -> Result<String, String> {
+        if self.core.is_locked() {
+            return Err("session is locked".to_owned());
+        }
         let output_size = self.core.output_size();
         let windows = self.window_summaries();
         let socket = self.socket_name.clone();
@@ -2886,6 +2929,7 @@ impl KylverState {
     /// Drains completed async screenshot/recording events, emits `capture_event`, and refreshes
     /// the compositor state snapshot if anything changed.
     pub fn poll_capture_completions(&mut self) -> bool {
+        let _ = self.poll_session_lock();
         let events = self.capture.poll_completions();
         if events.is_empty() {
             return false;
@@ -2977,6 +3021,9 @@ impl KylverState {
         self.sync_shell_exclusive_zone();
         if !closed_panels.is_empty() {
             self.sync_shell_keyboard_focus();
+        }
+        if self.core.is_locked() {
+            self.reconfigure_lock_surfaces_for_outputs();
         }
         let time_ms = self.elapsed_ms();
         self.refresh_pointer_focus(time_ms);
@@ -3082,6 +3129,9 @@ impl KylverState {
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
         self.sync_shell_exclusive_zone();
+        if self.core.is_locked() {
+            self.reconfigure_lock_surfaces_for_outputs();
+        }
         let time_ms = self.elapsed_ms();
         self.refresh_pointer_focus(time_ms);
         self.push_shell_state_snapshot();
@@ -3556,6 +3606,15 @@ impl KylverState {
         self.sync_surface_outputs_inner(surface, bounds, None);
     }
 
+    pub(crate) fn sync_surface_outputs_for_lock(
+        &self,
+        surface: &WlSurface,
+        bounds: Rect,
+        output_id: OutputId,
+    ) {
+        self.sync_surface_outputs_inner(surface, bounds, Some(output_id));
+    }
+
     fn sync_surface_outputs_inner(
         &self,
         surface: &WlSurface,
@@ -3764,6 +3823,9 @@ impl KylverState {
     }
 
     fn sync_pointer_output_focus(&mut self, pos: Point<f64, Logical>) {
+        if self.core.is_locked() {
+            return;
+        }
         if self.dnd_icon.is_some() {
             self.sync_dnd_icon_output_membership();
         }
@@ -3784,6 +3846,41 @@ impl KylverState {
     #[must_use]
     pub fn take_pending_vt_switch(&mut self) -> Option<i32> {
         self.pending_vt_switch.take()
+    }
+
+    /// Releases all currently tracked pressed keys through the XKB keyboard handle and clears
+    /// depressed modifier state (used on VT switch pause/resume so `Ctrl+Alt` never sticks).
+    pub fn reset_keyboard_modifiers(&mut self) {
+        let mut pressed: Vec<Keycode> = self.keyboard.pressed_keys().into_iter().collect();
+        pressed.sort_by_key(|keycode| keycode.raw());
+        let keyboard = self.keyboard.clone();
+        let time_ms = self.elapsed_ms();
+        for keycode in pressed {
+            let serial = SERIAL_COUNTER.next_serial();
+            let _ = keyboard.input::<(), _>(
+                self,
+                keycode,
+                KeyState::Released,
+                serial,
+                time_ms,
+                |state, modifiers, _| {
+                    state.modifiers = *modifiers;
+                    FilterResult::Forward
+                },
+            );
+        }
+        let mut synced = keyboard.modifier_state();
+        synced.ctrl = false;
+        synced.alt = false;
+        synced.shift = false;
+        synced.logo = false;
+        synced.serialized.depressed = 0;
+        self.modifiers = synced;
+    }
+
+    pub(crate) fn clear_lock_transient_input_state(&mut self) {
+        self.overview_pan_drag = false;
+        self.active_swipe = None;
     }
 
     /// Clamps a global logical pointer position onto the union of non-mirrored enabled outputs,
@@ -4195,7 +4292,9 @@ impl KylverState {
         pointer.relative_motion(self, under.clone(), &rel_event);
         pointer.frame(self);
 
-        if let Some((ref target, origin)) = under {
+        if !self.core.is_locked()
+            && let Some((ref target, origin)) = under
+        {
             self.try_activate_pointer_constraint(target, origin);
         }
         if delta.x != 0.0 || delta.y != 0.0 {
@@ -4258,7 +4357,9 @@ impl KylverState {
             );
         }
         pointer.frame(self);
-        if let Some((ref target, origin)) = under {
+        if !self.core.is_locked()
+            && let Some((ref target, origin)) = under
+        {
             self.try_activate_pointer_constraint(target, origin);
         }
         if delta.x != 0.0 || delta.y != 0.0 {
@@ -4267,9 +4368,27 @@ impl KylverState {
     }
 
     /// Returns `true` if any **visible** window, popup, override-redirect surface, cursor, or DnD
-    /// icon currently has pending `wl_surface.frame` callbacks waiting to be signaled.
+    /// icon (or live lock surface while locked) currently has pending `wl_surface.frame` callbacks
+    /// waiting to be signaled.
     #[must_use]
     pub fn has_visible_pending_frame_callbacks(&self) -> bool {
+        if self.core.is_locked() {
+            for entry in self.session_lock.live_surfaces() {
+                if surface_tree_has_frame_callbacks(entry.lock_surface.wl_surface()) {
+                    return true;
+                }
+            }
+            if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status
+                && let Some(lock_client) = self.session_lock.active_client_id()
+                && cursor_surface
+                    .client()
+                    .is_some_and(|c| c.id() == lock_client)
+                && surface_tree_has_frame_callbacks(cursor_surface)
+            {
+                return true;
+            }
+            return false;
+        }
         for (&win_id, window) in &self.windows {
             if !self.is_window_visible(win_id) {
                 continue;
@@ -4339,9 +4458,24 @@ impl KylverState {
     }
 
     /// Sends Wayland frame-done callbacks to every **visible** mapped toplevel, X11 surface,
-    /// override-redirect window, active popup surface tree, cursor, and DnD icon.
+    /// override-redirect window, active popup surface tree, cursor, and DnD icon (or exclusively
+    /// live lock surfaces while locked).
     pub fn send_visible_frame_callbacks(&self) {
         let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+        if self.core.is_locked() {
+            for entry in self.session_lock.live_surfaces() {
+                send_frames_surface_tree(entry.lock_surface.wl_surface(), time_ms);
+            }
+            if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status
+                && let Some(lock_client) = self.session_lock.active_client_id()
+                && cursor_surface
+                    .client()
+                    .is_some_and(|c| c.id() == lock_client)
+            {
+                send_frames_surface_tree(cursor_surface, time_ms);
+            }
+            return;
+        }
         for (&win_id, window) in &self.windows {
             if !self.is_window_visible(win_id) {
                 continue;
@@ -4453,6 +4587,33 @@ impl KylverState {
         const BTN_MIDDLE: u32 = 0x112;
 
         let serial = SERIAL_COUNTER.next_serial();
+        if self.core.is_locked() {
+            if state == ButtonState::Pressed
+                && let Some((FocusTarget::LockSurface(lock_surf), _)) = self.surface_under_pointer()
+            {
+                let target = Some(FocusTarget::LockSurface(lock_surf));
+                if self.keyboard.current_focus() != target {
+                    let keyboard = self.keyboard.clone();
+                    if keyboard.is_grabbed() {
+                        keyboard.unset_grab(self);
+                    }
+                    keyboard.set_focus(self, target, serial);
+                }
+            }
+            let pointer = self.pointer.clone();
+            pointer.button(
+                self,
+                &ButtonEvent {
+                    button,
+                    state,
+                    serial,
+                    time: time_msec,
+                },
+            );
+            pointer.frame(self);
+            return;
+        }
+
         let px = self.pointer_location.x as f32;
         let py = self.pointer_location.y as f32;
 
@@ -4631,6 +4792,10 @@ impl KylverState {
     /// Processes a raw XKB keycode press or release through the seat keyboard, VT switcher,
     /// overview keyboard interceptor, and Luau workflow keybind registry.
     pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
+        if self.core.is_locked() {
+            let _ = self.poll_session_lock();
+            self.sync_lock_keyboard_focus();
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let keyboard = self.keyboard.clone();
         let mut cancel_dnd = false;
@@ -4644,6 +4809,35 @@ impl KylverState {
             time,
             |state, modifiers, keysym_handle| {
                 state.modifiers = *modifiers;
+                if state.core.is_locked() {
+                    if key_state == KeyState::Pressed {
+                        if state.session_lock.policy.allow_vt_switch_while_locked
+                            && let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw())
+                        {
+                            state.pending_vt_switch = Some(vt);
+                            return FilterResult::Intercept(Vec::new());
+                        }
+                        if state.session_lock.policy.allow_media_keys {
+                            let raw_sym = keysym_handle
+                                .raw_syms()
+                                .first()
+                                .copied()
+                                .unwrap_or_else(|| keysym_handle.modified_sym());
+                            let media_key =
+                                crate::session_lock::classify_locked_media_key(raw_sym.raw())
+                                    .or_else(|| {
+                                        crate::session_lock::classify_locked_media_key(
+                                            keysym_handle.modified_sym().raw(),
+                                        )
+                                    });
+                            if let Some(key) = media_key {
+                                state.session_lock.record_media_key(key);
+                                return FilterResult::Intercept(Vec::new());
+                            }
+                        }
+                    }
+                    return FilterResult::Forward;
+                }
                 if key_state == KeyState::Pressed {
                     if let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw()) {
                         state.pending_vt_switch = Some(vt);
@@ -4774,7 +4968,7 @@ impl KylverState {
                     .or_else(|| vertical_v120.map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
 
-                if self.core.is_overview_active() {
+                if !self.core.is_locked() && self.core.is_overview_active() {
                     let delta = if horizontal.abs() > vertical.abs() {
                         horizontal
                     } else {
@@ -4786,7 +4980,7 @@ impl KylverState {
                     return;
                 }
 
-                if self.is_mod_held() {
+                if !self.core.is_locked() && self.is_mod_held() {
                     if horizontal != 0.0 || vertical != 0.0 {
                         self.dispatch(Action::LayoutScrollAxis {
                             dx: horizontal as f32,
@@ -4842,6 +5036,10 @@ impl KylverState {
                 pointer.frame(self);
             }
             InputEvent::GestureSwipeBegin { event } => {
+                if self.core.is_locked() {
+                    self.active_swipe = None;
+                    return;
+                }
                 let fingers = event.fingers();
                 let time_ms = event.time_msec();
                 self.active_swipe = Some(ActiveSwipeGesture {
@@ -4865,6 +5063,10 @@ impl KylverState {
                 }
             }
             InputEvent::GestureSwipeUpdate { event } => {
+                if self.core.is_locked() {
+                    self.active_swipe = None;
+                    return;
+                }
                 let delta = event.delta();
                 let time_ms = event.time_msec();
                 let overview_active = self.core.is_overview_active();
@@ -4918,6 +5120,10 @@ impl KylverState {
                 }
             }
             InputEvent::GestureSwipeEnd { event } => {
+                if self.core.is_locked() {
+                    self.active_swipe = None;
+                    return;
+                }
                 let cancelled = event.cancelled();
                 let Some(swipe) = self.active_swipe.take() else {
                     return;
@@ -4978,6 +5184,12 @@ impl KylverState {
     fn surface_under_pointer_with_window(
         &self,
     ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
+        if self.core.is_locked() {
+            return self
+                .lock_surface_under_pointer()
+                .map(|(target, origin)| (target, origin, None));
+        }
+
         // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows
         //    (Top is skipped while a fullscreen window covers that output).
         if let Some((target, origin)) = self.shell_panel_under_pointer_in_layers(
@@ -5551,6 +5763,17 @@ impl CompositorHandler for KylverState {
             on_commit_buffer_handler::<Self>(surface);
         }
 
+        if self.session_lock.contains_surface(&surface.id()) {
+            let has_valid_wl_buffer = (commit_buffer_kind == PendingBufferCommitKind::NewBuffer
+                && committed_buffer.as_ref().is_some_and(Resource::is_alive))
+                || fallback_size.is_some()
+                || (self.track_renderer_buffers
+                    && with_renderer_surface_state(surface, |s| s.buffer().is_some())
+                        .unwrap_or(false));
+            self.on_lock_surface_commit(surface, has_valid_wl_buffer);
+            return;
+        }
+
         // Notify PopupManager of popup surface commits and ensure initial configure is sent.
         self.popups.commit(surface);
         if let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(surface)
@@ -5782,6 +6005,10 @@ impl XdgShellHandler for KylverState {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.core.is_locked() {
+            surface.send_popup_done();
+            return;
+        }
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };
@@ -5970,6 +6197,11 @@ impl SeatHandler for KylverState {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&FocusTarget>) {
+        if self.core.is_locked() {
+            set_data_device_focus(&self.display_handle, seat, None);
+            set_primary_focus(&self.display_handle, seat, None);
+            return;
+        }
         let client = focused
             .and_then(WaylandFocus::wl_surface)
             .and_then(|s| self.display_handle.get_client(s.id()).ok());
@@ -5978,6 +6210,16 @@ impl SeatHandler for KylverState {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        if self.core.is_locked() {
+            let Some(lock_client) = self.session_lock.active_client_id() else {
+                return;
+            };
+            if let CursorImageStatus::Surface(ref surf) = image
+                && !surf.client().is_some_and(|c| c.id() == lock_client)
+            {
+                return;
+            }
+        }
         self.cursor_status = image;
         self.needs_redraw = true;
     }
@@ -6002,6 +6244,9 @@ impl XdgActivationHandler for KylverState {
         _token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
+        if self.core.is_locked() {
+            return;
+        }
         if let Some(&id) = self.surface_to_window.get(&surface.id()) {
             if let Some(win) = self.core.window(id) {
                 let ws = win.workspace;
@@ -6079,8 +6324,20 @@ impl ClientDndGrabHandler for KylverState {
         &mut self,
         _source: Option<WlDataSource>,
         icon: Option<WlSurface>,
-        _seat: Seat<Self>,
+        seat: Seat<Self>,
     ) {
+        if self.core.is_locked() {
+            if let Some(pointer) = seat.get_pointer() {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time_ms = self.elapsed_ms();
+                pointer.unset_grab(self, serial, time_ms);
+            }
+            self.dnd_active = false;
+            self.dnd_icon = None;
+            self.needs_redraw = true;
+            debug!("rejected Wayland DnD grab while session is locked");
+            return;
+        }
         self.deactivate_pointer_constraint();
         self.dnd_active = true;
         self.dnd_icon = icon.map(|surface| DndIcon {
@@ -6109,6 +6366,9 @@ impl ServerDndGrabHandler for KylverState {
 
 impl PointerConstraintsHandler for KylverState {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if self.core.is_locked() {
+            return;
+        }
         // If the pointer hasn't moved since this window mapped, enter the surface under the
         // current cursor so FPS pointer lock activates immediately without requiring a mouse jiggle.
         let currently_focused = pointer
@@ -6164,6 +6424,9 @@ impl PointerConstraintsHandler for KylverState {
         pointer: &PointerHandle<Self>,
         location: Point<f64, Logical>,
     ) {
+        if self.core.is_locked() {
+            return;
+        }
         let active = with_pointer_constraint(surface, pointer, |constraint| {
             constraint.is_some_and(|c| c.is_active())
         });
