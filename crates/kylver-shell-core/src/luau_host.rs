@@ -972,17 +972,131 @@ impl RealHostBridge {
                 }
             }
             "brightness_get" => {
+                let connector_opt =
+                    extract_str(&params, &["connector", "monitor", "name", "output"])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                if let Some(connector) = connector_opt {
+                    if let Some(info) = snap.brightness_by_connector.get(connector) {
+                        return serialize_json(info);
+                    }
+                    if kylver_services::is_internal_connector(connector)
+                        && !self.offline_io_sandbox
+                        && !self.hub.monitors().is_offline()
+                    {
+                        let bl = kylver_services::read_backlight_status();
+                        let backend = match (bl.available, bl.device) {
+                            (true, Some(device)) => {
+                                kylver_services::BrightnessBackend::Sysfs { device }
+                            }
+                            _ => kylver_services::BrightnessBackend::Unavailable,
+                        };
+                        return serialize_json(&kylver_services::DisplayBrightnessInfo {
+                            connector: connector.to_owned(),
+                            available: bl.available,
+                            percent: bl.percent,
+                            backend,
+                        });
+                    }
+                    return serialize_json(&kylver_services::DisplayBrightnessInfo::unavailable(
+                        connector,
+                    ));
+                }
+
+                if let Some(focused) = snap.compositor.focused_output()
+                    && let Some(info) = snap.brightness_by_connector.get(&focused.name)
+                    && (info.available
+                        || self.offline_io_sandbox
+                        || self.hub.monitors().is_offline()
+                        || !focused.internal)
+                {
+                    return serialize_json(info);
+                }
+                if let Some(any_avail) = snap
+                    .brightness_by_connector
+                    .values()
+                    .find(|info| info.available)
+                {
+                    return serialize_json(any_avail);
+                }
+
+                if self.offline_io_sandbox {
+                    return serialize_json(&kylver_services::BacklightStatus {
+                        available: false,
+                        percent: 100,
+                        device: None,
+                    });
+                }
                 let status = kylver_services::read_backlight_status();
                 serialize_json(&status)
             }
             "brightness_set" => {
                 let pct = extract_u64(&params, &["percent", "value", "brightness"])
                     .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| {
+                        extract_f64(&params, &["percent", "value", "brightness"]).and_then(|v| {
+                            if v.is_finite() && v >= 0.0 {
+                                Some(v.round() as u32)
+                            } else {
+                                None
+                            }
+                        })
+                    })
                     .ok_or_else(|| {
                         HostError::InvalidArgument(
                             "brightness_set requires percent (1..=100)".to_owned(),
                         )
                     })?;
+                let connector_opt =
+                    extract_str_at(&params, &["connector", "monitor", "name", "output"], 1)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                if let Some(connector) = connector_opt {
+                    match self.hub.set_connector_brightness(connector, pct) {
+                        Ok(info) => return serialize_json(&info),
+                        Err(err) => {
+                            if kylver_services::is_internal_connector(connector)
+                                && !self.offline_io_sandbox
+                                && !self.hub.monitors().is_offline()
+                            {
+                                let status = kylver_services::set_backlight_percent(pct)
+                                    .map_err(HostError::OperationFailed)?;
+                                return serialize_json(&status);
+                            }
+                            return Err(HostError::OperationFailed(err));
+                        }
+                    }
+                }
+
+                if let Some(focused) = snap.compositor.focused_output()
+                    && let Some(info) = snap.brightness_by_connector.get(&focused.name)
+                    && info.available
+                {
+                    let updated = self
+                        .hub
+                        .set_connector_brightness(&focused.name, pct)
+                        .map_err(HostError::OperationFailed)?;
+                    return serialize_json(&updated);
+                }
+                if snap.compositor.focused_output().is_none()
+                    && let Some(any_avail) = snap
+                        .brightness_by_connector
+                        .values()
+                        .find(|info| info.available)
+                {
+                    let updated = self
+                        .hub
+                        .set_connector_brightness(&any_avail.connector, pct)
+                        .map_err(HostError::OperationFailed)?;
+                    return serialize_json(&updated);
+                }
+
+                if self.offline_io_sandbox {
+                    return Err(HostError::OperationFailed(
+                        "backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
                 let status = kylver_services::set_backlight_percent(pct)
                     .map_err(HostError::OperationFailed)?;
                 serialize_json(&status)
@@ -990,9 +1104,68 @@ impl RealHostBridge {
             "brightness_adjust" => {
                 let delta = extract_i64(&params, &["delta", "step"])
                     .and_then(|v| i32::try_from(v).ok())
+                    .or_else(|| {
+                        extract_f64(&params, &["delta", "step"]).and_then(|v| {
+                            if v.is_finite() {
+                                Some(v.round() as i32)
+                            } else {
+                                None
+                            }
+                        })
+                    })
                     .ok_or_else(|| {
                         HostError::InvalidArgument("brightness_adjust requires delta".to_owned())
                     })?;
+                let connector_opt =
+                    extract_str_at(&params, &["connector", "monitor", "name", "output"], 1)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                if let Some(connector) = connector_opt {
+                    match self.hub.adjust_connector_brightness(connector, delta) {
+                        Ok(info) => return serialize_json(&info),
+                        Err(err) => {
+                            if kylver_services::is_internal_connector(connector)
+                                && !self.offline_io_sandbox
+                                && !self.hub.monitors().is_offline()
+                            {
+                                let status = kylver_services::adjust_backlight_percent(delta)
+                                    .map_err(HostError::OperationFailed)?;
+                                return serialize_json(&status);
+                            }
+                            return Err(HostError::OperationFailed(err));
+                        }
+                    }
+                }
+
+                if let Some(focused) = snap.compositor.focused_output()
+                    && let Some(info) = snap.brightness_by_connector.get(&focused.name)
+                    && info.available
+                {
+                    let updated = self
+                        .hub
+                        .adjust_connector_brightness(&focused.name, delta)
+                        .map_err(HostError::OperationFailed)?;
+                    return serialize_json(&updated);
+                }
+                if snap.compositor.focused_output().is_none()
+                    && let Some(any_avail) = snap
+                        .brightness_by_connector
+                        .values()
+                        .find(|info| info.available)
+                {
+                    let updated = self
+                        .hub
+                        .adjust_connector_brightness(&any_avail.connector, delta)
+                        .map_err(HostError::OperationFailed)?;
+                    return serialize_json(&updated);
+                }
+
+                if self.offline_io_sandbox {
+                    return Err(HostError::OperationFailed(
+                        "backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
                 let status = kylver_services::adjust_backlight_percent(delta)
                     .map_err(HostError::OperationFailed)?;
                 serialize_json(&status)
@@ -3350,6 +3523,7 @@ pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
         ServiceSlice::Clipboard => ServiceDomain::Clipboard,
         ServiceSlice::Notifications => ServiceDomain::Notifications,
         ServiceSlice::Capture => ServiceDomain::Capture,
+        ServiceSlice::Monitors => ServiceDomain::Compositor,
     }
 }
 
@@ -3373,6 +3547,7 @@ pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
         ServiceSlice::Clipboard => "clipboard.changed",
         ServiceSlice::Notifications => "notifications.changed",
         ServiceSlice::Capture => "capture.changed",
+        ServiceSlice::Monitors => "compositor.brightness",
     }
 }
 
@@ -3398,6 +3573,7 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "theme_name": snap.compositor.theme_name(),
             "compositor_fps": snap.compositor.compositor_fps(),
             "compositor_cpu_tenths": snap.compositor.compositor_cpu_tenths(),
+            "brightness_by_connector": snap.brightness_by_connector,
         })),
         ServiceDomain::Theme => Ok(json!({
             "preset": snap.theme.active_preset,
@@ -4856,5 +5032,247 @@ return M
             err.to_string().contains("simulated async future panic"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn compositor_brightness_per_connector_bridge_and_backwards_compat() {
+        let drm_dir = tempfile::tempdir().expect("drm tempdir");
+        let bl_dir = tempfile::tempdir().expect("bl tempdir");
+        std::fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let intel_bl = bl_dir.path().join("intel_backlight");
+        std::fs::create_dir_all(&intel_bl).expect("mkdir backlight");
+        std::fs::write(intel_bl.join("brightness"), "800\n").expect("write brightness");
+        std::fs::write(intel_bl.join("max_brightness"), "1000\n").expect("write max_brightness");
+
+        let transport = Arc::new(kylver_services::InMemoryDdcTransport::new().with_bus(7, 65));
+        let monitors = kylver_services::MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport.clone(),
+            kylver_services::DEFAULT_BRIGHTNESS_CACHE_TTL,
+            kylver_services::DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        let dispatcher = ShellDispatcher::noop();
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge =
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true);
+
+        let edp = kylver_protocol::ipc::OutputSummary {
+            name: "eDP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            internal: true,
+            focused: true,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        };
+        let dp = kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 2560,
+            height: 1440,
+            internal: false,
+            focused: false,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        };
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            outputs: vec![edp, dp],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub
+                .snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .is_some_and(|b| b.available && b.percent == 65)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Verify ServiceSlice::Monitors mapping and Compositor snapshot exposure.
+        assert_eq!(
+            slice_to_domain(ServiceSlice::Monitors),
+            ServiceDomain::Compositor
+        );
+        assert_eq!(
+            service_event_topic(ServiceSlice::Monitors),
+            "compositor.brightness"
+        );
+        let comp_snap = bridge
+            .service_read(ServiceDomain::Compositor)
+            .expect("compositor snapshot");
+        assert_eq!(
+            comp_snap["brightness_by_connector"]["DP-1"]["percent"],
+            json!(65)
+        );
+        assert_eq!(
+            comp_snap["brightness_by_connector"]["DP-1"]["backend"]["kind"],
+            json!("ddc-ci")
+        );
+        assert_eq!(
+            comp_snap["brightness_by_connector"]["DP-1"]["backend"]["bus"],
+            json!(7)
+        );
+
+        // 0-arg backwards-compatible brightness_get targets focused output (eDP-1).
+        let focused_get = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                Value::Null,
+            )
+            .expect("0-arg brightness_get");
+        assert_eq!(focused_get["connector"], json!("eDP-1"));
+        assert_eq!(focused_get["available"], json!(true));
+        assert_eq!(focused_get["percent"], json!(80));
+
+        // 1-arg string and table brightness_get target explicit external connector DP-1.
+        let dp_get = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                json!("DP-1"),
+            )
+            .expect("1-arg string brightness_get");
+        assert_eq!(dp_get["connector"], json!("DP-1"));
+        assert_eq!(dp_get["percent"], json!(65));
+        assert_eq!(dp_get["backend"]["kind"], json!("ddc-ci"));
+
+        let dp_get_tbl = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                json!({ "connector": "DP-1" }),
+            )
+            .expect("table brightness_get");
+        assert_eq!(dp_get_tbl["percent"], json!(65));
+
+        // Unknown connector reports clean Unavailable payload.
+        let unknown_get = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                json!("HDMI-A-9"),
+            )
+            .expect("unknown brightness_get");
+        assert_eq!(unknown_get["connector"], json!("HDMI-A-9"));
+        assert_eq!(unknown_get["available"], json!(false));
+        assert_eq!(unknown_get["backend"]["kind"], json!("unavailable"));
+
+        // 2-arg positional brightness_set(45, "DP-1") updates DP-1 without altering eDP-1.
+        let dp_set = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_set",
+                json!([45, "DP-1"]),
+            )
+            .expect("positional 2-arg brightness_set");
+        assert_eq!(dp_set["connector"], json!("DP-1"));
+        assert_eq!(dp_set["percent"], json!(45));
+        assert_eq!(
+            hub.brightness_for_connector("eDP-1").map(|b| b.percent),
+            Some(80)
+        );
+
+        // Table brightness_set({ percent = 30, connector = "DP-1" }).
+        let dp_set_tbl = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_set",
+                json!({ "percent": 30, "connector": "DP-1" }),
+            )
+            .expect("table brightness_set");
+        assert_eq!(dp_set_tbl["percent"], json!(30));
+
+        // 1-arg backwards-compatible brightness_set(60) targets focused eDP-1 and writes mock sysfs.
+        let edp_set = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_set",
+                json!(60),
+            )
+            .expect("1-arg brightness_set");
+        assert_eq!(edp_set["connector"], json!("eDP-1"));
+        assert_eq!(edp_set["percent"], json!(60));
+        assert_eq!(
+            std::fs::read_to_string(intel_bl.join("brightness"))
+                .expect("read mock sysfs")
+                .trim(),
+            "600"
+        );
+
+        // Per-connector brightness_adjust([15, "DP-1"]) moves DP-1 from 30 -> 45.
+        let dp_adj = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_adjust",
+                json!([15, "DP-1"]),
+            )
+            .expect("positional brightness_adjust");
+        assert_eq!(dp_adj["connector"], json!("DP-1"));
+        assert_eq!(dp_adj["percent"], json!(45));
+
+        // Wait for coalesced DDC/CI write to commit to transport.
+        let write_deadline = Instant::now() + Duration::from_secs(1);
+        while transport.brightness_for_bus(7) != Some(45) && Instant::now() < write_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.brightness_for_bus(7), Some(45));
+
+        // Offline sandbox fallback (empty brightness_by_connector) stays 100% hermetic.
+        let offline_hub = ServiceHub::offline();
+        let offline_bridge = RealHostBridge::new(
+            offline_hub.clone(),
+            ShellDispatcher::noop(),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        )
+        .with_offline_io_sandbox(true);
+        let offline_get = offline_bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                Value::Null,
+            )
+            .expect("offline brightness_get");
+        assert_eq!(offline_get["available"], json!(false));
+        assert_eq!(offline_get["percent"], json!(100));
+        assert!(
+            offline_bridge
+                .service_call(
+                    "kylver.monitor",
+                    ServiceDomain::Compositor,
+                    "brightness_set",
+                    json!(50),
+                )
+                .is_err()
+        );
+        assert!(
+            offline_bridge
+                .service_call(
+                    "kylver.monitor",
+                    ServiceDomain::Compositor,
+                    "brightness_adjust",
+                    json!(5),
+                )
+                .is_err()
+        );
+        offline_hub.stop();
+
+        hub.stop();
     }
 }

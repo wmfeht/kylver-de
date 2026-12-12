@@ -2033,6 +2033,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 let cfg = self.hub.reload_config();
                 let _ = self.hub.reload_theme();
                 self.hub.refresh_launcher();
+                self.hub.request_monitor_brightness_refresh(true);
                 if let Some(ext_arc) = &self.extensions {
                     let mut mgr = ext_arc
                         .lock()
