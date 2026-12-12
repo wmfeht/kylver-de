@@ -12,10 +12,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::color::Rgba;
 use crate::error::TokenError;
+use crate::paths::{XdgEnv, kylver_data_dirs, kylver_data_file_candidates};
 use crate::presets::{BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, preset_by_name};
 use crate::tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
 use crate::wallpaper::{
-    WallpaperFit, WallpaperState, default_wallpaper_dirs, user_wallpaper_state_path,
+    WallpaperFit, WallpaperState, default_wallpaper_dirs, default_wallpaper_dirs_with_env,
+    user_wallpaper_state_path,
 };
 
 /// Immutable distribution-level theme override file path.
@@ -28,49 +30,72 @@ pub const SYSTEM_THEMES_DIR: &str = "/usr/share/kylver/themes";
 /// `~/.config/kylver/theme.toml`.
 #[must_use]
 pub fn user_theme_path() -> Option<PathBuf> {
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(config_home).join("kylver/theme.toml"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".config/kylver/theme.toml"))
+    XdgEnv::from_env()
+        .kylver_config_dir()
+        .map(|dir| dir.join("theme.toml"))
 }
 
 /// Resolves the per-user named themes directory: `$XDG_CONFIG_HOME/kylver/themes` or
 /// `~/.config/kylver/themes`.
 #[must_use]
 pub fn user_themes_dir() -> Option<PathBuf> {
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(config_home).join("kylver/themes"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".config/kylver/themes"))
+    XdgEnv::from_env()
+        .kylver_config_dir()
+        .map(|dir| dir.join("themes"))
 }
 
-/// Returns the default named theme search directories in ascending precedence order
-/// (`/usr/share/kylver/themes`, then `~/.config/kylver/themes`).
+/// Deterministic helper backing [`default_themes_dirs`] for isolated unit tests.
+///
+/// Returns named theme search directories in ascending precedence order:
+/// `$XDG_DATA_DIRS` (reversed) -> `<exe_dir>/../share/kylver/themes` ->
+/// `$XDG_DATA_HOME/kylver/themes` -> `$XDG_CONFIG_HOME/kylver/themes`.
 #[must_use]
-pub fn default_themes_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![PathBuf::from(SYSTEM_THEMES_DIR)];
-    if let Some(user_dir) = user_themes_dir()
-        && !dirs.contains(&user_dir)
-    {
+pub fn default_themes_dirs_with_env(env: &XdgEnv) -> Vec<PathBuf> {
+    let mut dirs = kylver_data_dirs(env, "themes");
+    if let Some(user_dir) = env.kylver_config_dir().map(|dir| dir.join("themes")) {
+        if let Some(pos) = dirs.iter().position(|existing| existing == &user_dir) {
+            dirs.remove(pos);
+        }
         dirs.push(user_dir);
     }
     dirs
+}
+
+/// Returns the default named theme search directories in ascending precedence order
+/// (`$XDG_DATA_DIRS` `kylver/themes`, `<exe_dir>/../share/kylver/themes`,
+/// `~/.local/share/kylver/themes`, then `~/.config/kylver/themes`).
+#[must_use]
+pub fn default_themes_dirs() -> Vec<PathBuf> {
+    default_themes_dirs_with_env(&XdgEnv::from_env())
 }
 
 /// Derives companion `themes/` directories alongside optional system and user `theme.toml` paths
 /// (preserving ascending precedence so user themes override system themes).
 #[must_use]
 pub fn themes_dirs_for_paths(system_path: Option<&Path>, user_path: Option<&Path>) -> Vec<PathBuf> {
+    let system_paths: Vec<PathBuf> = system_path.map(Path::to_path_buf).into_iter().collect();
+    themes_dirs_for_layers(&system_paths, user_path)
+}
+
+/// Derives companion `themes/` directories alongside ascending `system_paths` and optional
+/// `user_path` (preserving ascending precedence so user themes override data/system themes).
+#[must_use]
+pub fn themes_dirs_for_layers(system_paths: &[PathBuf], user_path: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for path in [system_path, user_path].into_iter().flatten() {
+    for path in system_paths.iter().map(PathBuf::as_path) {
         if let Some(parent) = path.parent() {
             let candidate = parent.join("themes");
             if !dirs.contains(&candidate) {
                 dirs.push(candidate);
             }
         }
+    }
+    if let Some(parent) = user_path.and_then(Path::parent) {
+        let candidate = parent.join("themes");
+        if let Some(pos) = dirs.iter().position(|existing| existing == &candidate) {
+            dirs.remove(pos);
+        }
+        dirs.push(candidate);
     }
     dirs
 }
@@ -770,15 +795,35 @@ pub fn load_merged_from_paths_with_state(
     themes_dirs: &[PathBuf],
     wallpaper_state_path: Option<&Path>,
 ) -> ThemeSnapshot {
+    let system_paths: Vec<PathBuf> = system_path.map(Path::to_path_buf).into_iter().collect();
+    load_merged_from_layers_with_state(&system_paths, user_path, themes_dirs, wallpaper_state_path)
+}
+
+/// Loads layered theme overrides from ascending-precedence `system_paths` (e.g.
+/// `/usr/share/kylver/theme.toml`, `/usr/local/share/kylver/theme.toml`,
+/// `~/.local/share/kylver/theme.toml`) followed by optional `user_path`, resolving named themes
+/// from `themes_dirs` and applying remembered per-theme wallpaper selections from
+/// `wallpaper_state_path` unless `user_path` explicitly overrides `wallpaper`.
+///
+/// Missing, unreadable, or malformed TOML files are skipped gracefully so a broken edit never
+/// prevents rendering with a valid theme.
+#[must_use]
+pub fn load_merged_from_layers_with_state(
+    system_paths: &[PathBuf],
+    user_path: Option<&Path>,
+    themes_dirs: &[PathBuf],
+    wallpaper_state_path: Option<&Path>,
+) -> ThemeSnapshot {
     let mut tokens = SemanticTokens::dark_default();
     let mut active_preset = DEFAULT_PRESET_NAME.to_owned();
     let mut user_overrode_wallpaper = false;
 
-    if let Some(path) = system_path
-        && let Ok(ov) = ThemeOverride::from_toml_file(path)
-        && let Some(preset) = ov.apply_to_with_dirs(&mut tokens, themes_dirs)
-    {
-        active_preset = preset;
+    for path in system_paths {
+        if let Ok(ov) = ThemeOverride::from_toml_file(path)
+            && let Some(preset) = ov.apply_to_with_dirs(&mut tokens, themes_dirs)
+        {
+            active_preset = preset;
+        }
     }
 
     if let Some(path) = user_path
@@ -812,7 +857,7 @@ pub fn load_merged_from_paths_with_state(
 #[derive(Debug, Clone)]
 pub struct ThemeStore {
     snapshot: Arc<RwLock<Arc<ThemeSnapshot>>>,
-    system_path: Option<PathBuf>,
+    system_paths: Vec<PathBuf>,
     user_path: Option<PathBuf>,
     themes_dirs: Vec<PathBuf>,
     wallpaper_state_path: Option<PathBuf>,
@@ -837,12 +882,13 @@ impl ThemeStore {
             revision: 1,
             active_preset,
         });
-        let system_path = Some(PathBuf::from(SYSTEM_THEME_PATH));
-        let user_path = user_theme_path();
-        let themes_dirs = themes_dirs_for_paths(system_path.as_deref(), user_path.as_deref());
+        let env = XdgEnv::from_env();
+        let system_paths = kylver_data_file_candidates(&env, "theme.toml");
+        let user_path = env.kylver_config_dir().map(|dir| dir.join("theme.toml"));
+        let themes_dirs = default_themes_dirs_with_env(&env);
         Self {
             snapshot: Arc::new(RwLock::new(initial)),
-            system_path,
+            system_paths,
             user_path,
             themes_dirs,
             wallpaper_state_path: user_wallpaper_state_path(),
@@ -850,19 +896,37 @@ impl ThemeStore {
         }
     }
 
-    /// Loads the layered theme from [`SYSTEM_THEME_PATH`], [`user_theme_path`], and
-    /// [`user_wallpaper_state_path`].
+    /// Loads the layered theme from ascending `$XDG_DATA_DIRS` / `$XDG_DATA_HOME` `theme.toml`
+    /// candidates, [`user_theme_path`], and [`user_wallpaper_state_path`].
     #[must_use]
     pub fn load_default() -> Self {
-        let system_path = Some(PathBuf::from(SYSTEM_THEME_PATH));
-        let user_path = user_theme_path();
-        let themes_dirs = themes_dirs_for_paths(system_path.as_deref(), user_path.as_deref());
-        Self::load_from_paths_full(
-            system_path,
+        let env = XdgEnv::from_env();
+        let xdg_pictures = std::env::var_os("XDG_PICTURES_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::load_default_with_env_and_pictures(&env, xdg_pictures.as_deref())
+    }
+
+    /// Deterministic helper backing [`Self::load_default`] for isolated unit tests.
+    #[must_use]
+    pub fn load_default_with_env(env: &XdgEnv) -> Self {
+        Self::load_default_with_env_and_pictures(env, None)
+    }
+
+    fn load_default_with_env_and_pictures(env: &XdgEnv, xdg_pictures: Option<&Path>) -> Self {
+        let system_paths = kylver_data_file_candidates(env, "theme.toml");
+        let user_path = env.kylver_config_dir().map(|dir| dir.join("theme.toml"));
+        let themes_dirs = default_themes_dirs_with_env(env);
+        let wallpaper_state_path = env
+            .kylver_state_dir()
+            .map(|dir| dir.join("wallpapers.toml"));
+        let wallpaper_dirs = default_wallpaper_dirs_with_env(env, xdg_pictures);
+        Self::load_from_layers_full(
+            system_paths,
             user_path,
             themes_dirs,
-            user_wallpaper_state_path(),
-            default_wallpaper_dirs(),
+            wallpaper_state_path,
+            wallpaper_dirs,
         )
     }
 
@@ -926,15 +990,34 @@ impl ThemeStore {
         wallpaper_state_path: Option<PathBuf>,
         wallpaper_dirs: Vec<PathBuf>,
     ) -> Self {
-        let initial = Arc::new(load_merged_from_paths_with_state(
-            system_path.as_deref(),
+        Self::load_from_layers_full(
+            system_path.into_iter().collect(),
+            user_path,
+            themes_dirs,
+            wallpaper_state_path,
+            wallpaper_dirs,
+        )
+    }
+
+    /// Loads the layered theme with ascending system/data `theme.toml` layers, optional user
+    /// override path, named-theme directories, wallpaper state path, and wallpaper search dirs.
+    #[must_use]
+    pub fn load_from_layers_full(
+        system_paths: Vec<PathBuf>,
+        user_path: Option<PathBuf>,
+        themes_dirs: Vec<PathBuf>,
+        wallpaper_state_path: Option<PathBuf>,
+        wallpaper_dirs: Vec<PathBuf>,
+    ) -> Self {
+        let initial = Arc::new(load_merged_from_layers_with_state(
+            &system_paths,
             user_path.as_deref(),
             &themes_dirs,
             wallpaper_state_path.as_deref(),
         ));
         Self {
             snapshot: Arc::new(RwLock::new(initial)),
-            system_path,
+            system_paths,
             user_path,
             themes_dirs,
             wallpaper_state_path,
@@ -942,10 +1025,16 @@ impl ThemeStore {
         }
     }
 
-    /// Returns the configured system override path, if any.
+    /// Returns the primary configured system override path, if any.
     #[must_use]
     pub fn system_path(&self) -> Option<&Path> {
-        self.system_path.as_deref()
+        self.system_paths.first().map(PathBuf::as_path)
+    }
+
+    /// Returns all configured ascending system/data `theme.toml` override paths.
+    #[must_use]
+    pub fn system_paths(&self) -> &[PathBuf] {
+        &self.system_paths
     }
 
     /// Returns the configured per-user override path, if any.
@@ -1012,8 +1101,8 @@ impl ThemeStore {
     /// atomically swaps the active snapshot, and bumps [`ThemeSnapshot::revision`].
     #[must_use]
     pub fn reload(&self) -> Arc<ThemeSnapshot> {
-        let loaded = load_merged_from_paths_with_state(
-            self.system_path.as_deref(),
+        let loaded = load_merged_from_layers_with_state(
+            &self.system_paths,
             self.user_path.as_deref(),
             &self.themes_dirs,
             self.wallpaper_state_path.as_deref(),
@@ -1520,5 +1609,100 @@ fn normalize_integer_roundness(value: i64) -> f32 {
         value as f32
     } else {
         (value.min(200) as f32) / 100.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn default_themes_dirs_and_layered_theme_store_respect_xdg_precedence() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sys_share = tmp.path().join("usr/share");
+        let local_share = tmp.path().join("usr/local/share");
+        let home = tmp.path().join("home/alice");
+        let data_home = home.join(".local/share");
+        let config_home = home.join(".config");
+
+        let sys_kylver = sys_share.join("kylver");
+        let local_kylver = local_share.join("kylver");
+        let data_home_kylver = data_home.join("kylver");
+        let config_kylver = config_home.join("kylver");
+
+        fs::create_dir_all(sys_kylver.join("themes")).expect("mkdir sys themes");
+        fs::create_dir_all(local_kylver.join("themes")).expect("mkdir local themes");
+        fs::create_dir_all(data_home_kylver.join("themes")).expect("mkdir data_home themes");
+        fs::create_dir_all(config_kylver.join("themes")).expect("mkdir config themes");
+
+        // Named theme "aurora" exists in both sys_share and data_home; data_home wins.
+        fs::write(
+            sys_kylver.join("themes/aurora.toml"),
+            "name = \"aurora\"\n[surface]\naccent = \"#112233\"\n",
+        )
+        .expect("write sys aurora");
+        fs::write(
+            data_home_kylver.join("themes/aurora.toml"),
+            "name = \"aurora\"\n[surface]\naccent = \"#44aa88\"\n",
+        )
+        .expect("write data_home aurora");
+
+        // Layered theme.toml files: sys_share sets preset & bar_height, local_share sets roundness,
+        // data_home sets typography.sans, config_home overrides only motion.animations_enabled.
+        fs::write(
+            sys_kylver.join("theme.toml"),
+            "preset = \"aurora\"\n[space]\nbar_height = 36.0\n",
+        )
+        .expect("write sys theme.toml");
+        fs::write(local_kylver.join("theme.toml"), "roundness = 140\n")
+            .expect("write local theme.toml");
+        fs::write(
+            data_home_kylver.join("theme.toml"),
+            "[typography]\nsans = \"Inter\"\n",
+        )
+        .expect("write data_home theme.toml");
+        fs::write(
+            config_kylver.join("theme.toml"),
+            "[motion]\nanimations_enabled = false\n",
+        )
+        .expect("write config theme.toml");
+
+        let env = XdgEnv {
+            home: Some(home),
+            xdg_data_dirs: Some(format!("{}:{}", local_share.display(), sys_share.display())),
+            ..XdgEnv::default()
+        };
+
+        assert_eq!(
+            default_themes_dirs_with_env(&env),
+            vec![
+                sys_kylver.join("themes"),
+                local_kylver.join("themes"),
+                data_home_kylver.join("themes"),
+                config_kylver.join("themes"),
+            ]
+        );
+
+        let store = ThemeStore::load_default_with_env(&env);
+        let snap = store.snapshot();
+        assert_eq!(snap.active_preset, "aurora");
+        // Resolved from data_home/themes/aurora.toml (shadows sys_share/themes/aurora.toml):
+        assert_eq!(snap.tokens.surface.accent.to_hex_rgb(), "#44aa88");
+        // Layered values from all 4 theme.toml files survive:
+        assert_eq!(snap.tokens.space.bar_height, 36.0);
+        assert!((snap.tokens.roundness - 1.4).abs() < 1e-6);
+        assert_eq!(snap.tokens.typography.sans, "Inter");
+        assert!(!snap.tokens.motion.animations_enabled);
+
+        // User named theme in ~/.config/kylver/themes overrides ~/.local/share/kylver/themes.
+        fs::write(
+            config_kylver.join("themes/aurora.toml"),
+            "name = \"aurora\"\n[surface]\naccent = \"#ff9900\"\n",
+        )
+        .expect("write config aurora");
+        let reloaded = store.reload();
+        assert_eq!(reloaded.tokens.surface.accent.to_hex_rgb(), "#ff9900");
     }
 }

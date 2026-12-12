@@ -7,11 +7,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use kylver_tokens::{XdgEnv, kylver_data_file_candidates};
 use serde::{Deserialize, Serialize};
 
 use crate::ServiceError;
 use crate::idle::{DEFAULT_LOCK_SECS, DEFAULT_SCREENSAVER_SECS};
 use crate::notifications::NotificationsConfig;
+
+/// Immutable distribution-level default shell configuration path.
+pub const SYSTEM_SHELL_CONFIG_PATH: &str = "/usr/share/kylver/shell.toml";
 
 /// Default maximum number of recent files displayed in the launcher.
 pub const DEFAULT_MAX_RECENT: usize = 8;
@@ -766,20 +770,78 @@ impl ShellConfig {
         Self::from_toml_str(&raw)
     }
 
-    /// Loads `shell.toml` from [`Self::default_path`], falling back to defaults if absent or
-    /// malformed.
+    /// Loads and recursively merges ascending-precedence `shell.toml` layers.
+    ///
+    /// Later entries in `layer_paths` override earlier entries key-by-key via
+    /// [`merge_toml_tables`]. Missing files are skipped silently; unreadable, syntactically
+    /// malformed, or schema-invalid individual layers emit a warning and are skipped so valid
+    /// distribution/system defaults are never dropped.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::Toml`] if the final merged table cannot be deserialized into
+    /// [`ShellConfig`].
+    pub fn load_layered(layer_paths: &[PathBuf]) -> Result<Self, ServiceError> {
+        let mut merged = toml::Table::new();
+        for path in layer_paths {
+            if !path.is_file() {
+                continue;
+            }
+            let raw = match fs::read_to_string(path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read shell.toml layer; skipping"
+                    );
+                    continue;
+                }
+            };
+            let table = match toml::from_str::<toml::Table>(&raw) {
+                Ok(table) => table,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring malformed shell.toml layer"
+                    );
+                    continue;
+                }
+            };
+            let mut candidate = merged.clone();
+            merge_toml_tables(&mut candidate, table);
+            match toml::Value::Table(candidate.clone()).try_into::<Self>() {
+                Ok(_) => {
+                    merged = candidate;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring invalid shell.toml layer"
+                    );
+                }
+            }
+        }
+        let parsed: Self = toml::Value::Table(merged).try_into()?;
+        Ok(parsed.normalized())
+    }
+
+    /// Loads layered `shell.toml` from `$XDG_DATA_DIRS` / `$XDG_DATA_HOME` (`kylver/shell.toml`,
+    /// covering `/usr/share/kylver/shell.toml`, `/usr/local/share/kylver/shell.toml`, and
+    /// `~/.local/share/kylver/shell.toml`) overlaid by [`Self::default_path`]
+    /// (`~/.config/kylver/shell.toml`), skipping missing files and warning without aborting if an
+    /// individual layer is malformed.
     #[must_use]
     pub fn load_default() -> Self {
-        let Some(path) = Self::default_path() else {
-            return Self::default();
-        };
-        match Self::load_from_path(&path) {
+        let env = XdgEnv::from_env();
+        let layers = shell_config_layers_for_env(&env);
+        match Self::load_layered(&layers) {
             Ok(cfg) => cfg,
             Err(err) => {
                 tracing::warn!(
-                    path = %path.display(),
                     error = %err,
-                    "failed to parse kylver shell.toml; falling back to defaults"
+                    "failed to parse layered kylver shell.toml; falling back to defaults"
                 );
                 Self::default()
             }
@@ -789,9 +851,20 @@ impl ShellConfig {
     /// Persists `self` atomically to `path` via a sibling temporary file + POSIX rename so
     /// concurrent watchers never observe a partially written file.
     ///
+    /// Refuses to write into immutable system/data layers (such as `/usr/share/kylver/shell.toml`
+    /// or `~/.local/share/kylver/shell.toml`); callers must persist only to the per-user config
+    /// path (`~/.config/kylver/shell.toml`).
+    ///
     /// # Errors
-    /// Returns [`ServiceError`] if serialization, temp-file creation, sync, or rename fails.
+    /// Returns [`ServiceError::Config`] if `path` targets an immutable system/data layer, or
+    /// [`ServiceError`] if serialization, temp-file creation, sync, or rename fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ServiceError> {
+        if is_immutable_data_config_path(path) {
+            return Err(ServiceError::Config(format!(
+                "refusing to write shell.toml to immutable data layer `{}`; persist only to user config path",
+                path.display()
+            )));
+        }
         let toml_text = self.clone().normalized().to_toml_string_pretty()?;
         write_file_atomic(path, toml_text.as_bytes())
     }
@@ -811,37 +884,75 @@ impl ShellConfig {
     }
 }
 
+/// Recursively merges `overlay` into `base`.
+///
+/// Nested TOML tables are merged key-by-key recursively; scalars, arrays, and values whose types
+/// differ between `base` and `overlay` are replaced wholesale by `overlay`.
+pub fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match value {
+            toml::Value::Table(overlay_sub) => match base.get_mut(&key) {
+                Some(toml::Value::Table(base_sub)) => {
+                    merge_toml_tables(base_sub, overlay_sub);
+                }
+                _ => {
+                    base.insert(key, toml::Value::Table(overlay_sub));
+                }
+            },
+            other => {
+                base.insert(key, other);
+            }
+        }
+    }
+}
+
+/// Resolves ascending-precedence `shell.toml` layer paths for `env`:
+/// data layers from [`kylver_data_file_candidates`] (e.g. `/usr/share/kylver/shell.toml`,
+/// `/usr/local/share/kylver/shell.toml`, `~/.local/share/kylver/shell.toml`) followed by the
+/// per-user `$XDG_CONFIG_HOME/kylver/shell.toml` (or `~/.config/kylver/shell.toml`).
+#[must_use]
+pub fn shell_config_layers_for_env(env: &XdgEnv) -> Vec<PathBuf> {
+    let mut layers = kylver_data_file_candidates(env, "shell.toml");
+    if let Some(user_path) = env.kylver_config_dir().map(|dir| dir.join("shell.toml")) {
+        if let Some(pos) = layers.iter().position(|existing| existing == &user_path) {
+            layers.remove(pos);
+        }
+        layers.push(user_path);
+    }
+    layers
+}
+
+fn is_immutable_data_config_path(path: &Path) -> bool {
+    let env = XdgEnv::from_env();
+    let user_config_path = env.kylver_config_dir().map(|dir| dir.join("shell.toml"));
+    if user_config_path.as_deref() == Some(path) {
+        return false;
+    }
+    path == Path::new(SYSTEM_SHELL_CONFIG_PATH)
+        || kylver_data_file_candidates(&env, "shell.toml")
+            .iter()
+            .any(|candidate| candidate == path)
+}
+
 /// Resolves the per-user Kylver config directory (`$XDG_CONFIG_HOME/kylver` or
 /// `~/.config/kylver`).
 #[must_use]
 pub fn kylver_config_dir() -> Option<PathBuf> {
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(config_home).join("kylver"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".config/kylver"))
+    XdgEnv::from_env().kylver_config_dir()
 }
 
 /// Resolves the per-user Kylver state directory (`$XDG_STATE_HOME/kylver` or
 /// `~/.local/state/kylver`).
 #[must_use]
 pub fn kylver_state_dir() -> Option<PathBuf> {
-    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(state_home).join("kylver"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".local/state/kylver"))
+    XdgEnv::from_env().kylver_state_dir()
 }
 
 /// Resolves the per-user Kylver cache directory (`$XDG_CACHE_HOME/kylver` or
 /// `~/.cache/kylver`).
 #[must_use]
 pub fn kylver_cache_dir() -> Option<PathBuf> {
-    if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(cache_home).join("kylver"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".cache/kylver"))
+    XdgEnv::from_env().kylver_cache_dir()
 }
 
 /// Resolves the default `shell.toml` path (`$XDG_CONFIG_HOME/kylver/shell.toml` or
@@ -1281,5 +1392,132 @@ top_inset_px = nan
             reparsed.extensions.extension_settings_json("kylver.demo"),
             serde_json::json!({ "alpha": { "keep": 1 }, "zebra": "value" })
         );
+    }
+
+    #[test]
+    fn load_layered_deep_merges_system_and_user_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_path = dir.path().join("usr/share/kylver/shell.toml");
+        let local_path = dir.path().join("home/.local/share/kylver/shell.toml");
+        let user_path = dir.path().join("home/.config/kylver/shell.toml");
+        fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(local_path.parent().expect("local parent")).expect("mkdir local");
+        fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+
+        fs::write(
+            &sys_path,
+            r#"
+[bar]
+floating = true
+background = "glassy"
+
+[idle]
+lock_secs = 600
+
+[extensions.settings."kylver.clock"]
+format_24h = true
+show_seconds = true
+"#,
+        )
+        .expect("write sys shell.toml");
+
+        fs::write(
+            &local_path,
+            r#"
+[launcher]
+max_recent = 14
+
+[extensions.settings."kylver.clock"]
+show_seconds = false
+"#,
+        )
+        .expect("write local shell.toml");
+
+        fs::write(
+            &user_path,
+            r#"
+[bar]
+position = "bottom"
+"#,
+        )
+        .expect("write user shell.toml");
+
+        let missing_path = dir.path().join("usr/local/share/kylver/shell.toml");
+        let merged = ShellConfig::load_layered(&[sys_path, missing_path, local_path, user_path])
+            .expect("load_layered must succeed");
+
+        // System defaults survive when untouched by higher layers:
+        assert!(merged.bar.floating);
+        assert_eq!(merged.bar.background, BarBackgroundMode::Glassy);
+        assert_eq!(merged.idle.lock_secs, 600);
+        // Local data layer survives and deep-merges nested extension settings:
+        assert_eq!(merged.launcher.max_recent, 14);
+        assert_eq!(
+            merged.extensions.extension_settings_json("kylver.clock"),
+            serde_json::json!({ "format_24h": true, "show_seconds": false })
+        );
+        // User override applies on top of [bar] without clobbering bar.floating:
+        assert_eq!(merged.bar.position, BarPosition::Bottom);
+    }
+
+    #[test]
+    fn load_layered_degrades_gracefully_on_malformed_or_invalid_user_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_path = dir.path().join("system/shell.toml");
+        let user_path = dir.path().join("user/shell.toml");
+        fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+
+        fs::write(
+            &sys_path,
+            r#"
+[bar]
+floating = true
+
+[idle]
+lock_secs = 600
+"#,
+        )
+        .expect("write sys shell.toml");
+
+        // Case 1: syntactically broken TOML in user layer must preserve system defaults.
+        fs::write(&user_path, "[[[broken toml").expect("write broken user");
+        let after_syntax_err = ShellConfig::load_layered(&[sys_path.clone(), user_path.clone()])
+            .expect("syntax error in user layer degrades gracefully");
+        assert!(after_syntax_err.bar.floating);
+        assert_eq!(after_syntax_err.idle.lock_secs, 600);
+
+        // Case 2: schema-invalid value in user layer must also preserve system defaults.
+        fs::write(&user_path, "[bar]\nposition = \"diagonal\"\n")
+            .expect("write schema-invalid user");
+        let after_schema_err = ShellConfig::load_layered(&[sys_path, user_path])
+            .expect("invalid field in user layer degrades gracefully");
+        assert!(after_schema_err.bar.floating);
+        assert_eq!(after_schema_err.idle.lock_secs, 600);
+        assert_eq!(after_schema_err.bar.position, BarPosition::Top);
+    }
+
+    #[test]
+    fn shell_config_layers_for_env_and_save_atomic_protect_system_path() {
+        let env = XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_data_dirs: Some("/opt/custom/share:/usr/share".to_owned()),
+            exe_dir: Some(PathBuf::from("/usr/bin")),
+            ..XdgEnv::default()
+        };
+        assert_eq!(
+            shell_config_layers_for_env(&env),
+            vec![
+                PathBuf::from("/usr/share/kylver/shell.toml"),
+                PathBuf::from("/opt/custom/share/kylver/shell.toml"),
+                PathBuf::from("/home/alice/.local/share/kylver/shell.toml"),
+                PathBuf::from("/home/alice/.config/kylver/shell.toml"),
+            ]
+        );
+
+        let err = ShellConfig::default()
+            .save_atomic(Path::new(SYSTEM_SHELL_CONFIG_PATH))
+            .expect_err("save_atomic must refuse SYSTEM_SHELL_CONFIG_PATH");
+        assert!(matches!(err, ServiceError::Config(_)));
     }
 }

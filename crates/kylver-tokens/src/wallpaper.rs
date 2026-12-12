@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::TokenError;
 use crate::loader::normalize_theme_slug;
+use crate::paths::{XdgEnv, kylver_data_dirs};
 
 /// Immutable distribution-level wallpaper directory.
 pub const SYSTEM_WALLPAPERS_DIR: &str = "/usr/share/kylver/wallpapers";
@@ -72,55 +73,88 @@ pub fn is_supported_wallpaper_path(path: &Path) -> bool {
 /// `~/.config/kylver/wallpapers`.
 #[must_use]
 pub fn user_wallpapers_dir() -> Option<PathBuf> {
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(config_home).join("kylver/wallpapers"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".config/kylver/wallpapers"))
+    XdgEnv::from_env()
+        .kylver_config_dir()
+        .map(|dir| dir.join("wallpapers"))
 }
 
 /// Resolves the user's Pictures wallpaper directory: `$XDG_PICTURES_DIR/Wallpapers` or
 /// `~/Pictures/Wallpapers`.
 #[must_use]
 pub fn pictures_wallpapers_dir() -> Option<PathBuf> {
-    if let Some(pics) = std::env::var_os("XDG_PICTURES_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(pics).join("Wallpapers"));
+    let xdg_pictures = std::env::var_os("XDG_PICTURES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    pictures_wallpapers_dir_with(xdg_pictures.as_deref(), home.as_deref())
+}
+
+fn pictures_wallpapers_dir_with(
+    xdg_pictures_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(pics) = xdg_pictures_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(pics.join("Wallpapers"));
     }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join("Pictures/Wallpapers"))
+    home.filter(|h| !h.as_os_str().is_empty())
+        .map(|h| h.join("Pictures/Wallpapers"))
+}
+
+/// Deterministic helper backing [`default_wallpaper_dirs`] for isolated unit tests.
+///
+/// Preserves descending priority order:
+/// 1. `$XDG_CONFIG_HOME/kylver/wallpapers` (`~/.config/kylver/wallpapers`)
+/// 2. `$XDG_PICTURES_DIR/Wallpapers` (`~/Pictures/Wallpapers`)
+/// 3. `$XDG_DATA_HOME/kylver/wallpapers` (`~/.local/share/kylver/wallpapers`)
+/// 4. `<exe_dir>/../share/kylver/wallpapers` (relocatable prefix installs)
+/// 5. `$XDG_DATA_DIRS` `kylver/wallpapers` entries in XDG priority order (e.g.
+///    `/usr/local/share/kylver/wallpapers`, `/usr/share/kylver/wallpapers`)
+#[must_use]
+pub fn default_wallpaper_dirs_with_env(
+    env: &XdgEnv,
+    xdg_pictures_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(user_dir) = env.kylver_config_dir().map(|dir| dir.join("wallpapers")) {
+        dirs.push(user_dir);
+    }
+    if let Some(pics_dir) = pictures_wallpapers_dir_with(xdg_pictures_dir, env.home.as_deref())
+        && !dirs.contains(&pics_dir)
+    {
+        dirs.push(pics_dir);
+    }
+    for data_dir in kylver_data_dirs(env, "wallpapers").into_iter().rev() {
+        if !dirs.contains(&data_dir) {
+            dirs.push(data_dir);
+        }
+    }
+    dirs
 }
 
 /// Returns the default Kylver-only wallpaper search directories in priority order:
 /// 1. `~/.config/kylver/wallpapers`
 /// 2. `~/Pictures/Wallpapers`
-/// 3. `/usr/share/kylver/wallpapers`
+/// 3. `~/.local/share/kylver/wallpapers`
+/// 4. `$XDG_DATA_DIRS` `kylver/wallpapers` (including `/usr/local/share/kylver/wallpapers` and
+///    `/usr/share/kylver/wallpapers`)
 #[must_use]
 pub fn default_wallpaper_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    for candidate in [
-        user_wallpapers_dir(),
-        pictures_wallpapers_dir(),
-        Some(PathBuf::from(SYSTEM_WALLPAPERS_DIR)),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !dirs.contains(&candidate) {
-            dirs.push(candidate);
-        }
-    }
-    dirs
+    let env = XdgEnv::from_env();
+    let xdg_pictures = std::env::var_os("XDG_PICTURES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    default_wallpaper_dirs_with_env(&env, xdg_pictures.as_deref())
 }
 
 /// Resolves the per-user wallpaper state file (`$XDG_STATE_HOME/kylver/wallpapers.toml` or
 /// `~/.local/state/kylver/wallpapers.toml`) remembering the chosen wallpaper per theme.
 #[must_use]
 pub fn user_wallpaper_state_path() -> Option<PathBuf> {
-    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(state_home).join("kylver/wallpapers.toml"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".local/state/kylver/wallpapers.toml"))
+    XdgEnv::from_env()
+        .kylver_state_dir()
+        .map(|dir| dir.join("wallpapers.toml"))
 }
 
 /// Discovered wallpaper image metadata.
@@ -370,5 +404,40 @@ impl WallpaperState {
     pub fn clear(&mut self, theme_slug: &str) -> bool {
         let slug = normalize_theme_slug(theme_slug);
         self.themes.remove(&slug).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_wallpaper_dirs_preserves_user_pictures_data_home_and_xdg_data_dirs_priority() {
+        let env = XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_data_dirs: Some("/opt/distro/share:/usr/local/share:/usr/share".to_owned()),
+            exe_dir: Some(PathBuf::from("/opt/kylver/bin")),
+            ..XdgEnv::default()
+        };
+
+        assert_eq!(
+            default_wallpaper_dirs_with_env(&env, None),
+            vec![
+                PathBuf::from("/home/alice/.config/kylver/wallpapers"),
+                PathBuf::from("/home/alice/Pictures/Wallpapers"),
+                PathBuf::from("/home/alice/.local/share/kylver/wallpapers"),
+                PathBuf::from("/opt/kylver/share/kylver/wallpapers"),
+                PathBuf::from("/opt/distro/share/kylver/wallpapers"),
+                PathBuf::from("/usr/local/share/kylver/wallpapers"),
+                PathBuf::from("/usr/share/kylver/wallpapers"),
+            ]
+        );
+
+        let with_custom_pics =
+            default_wallpaper_dirs_with_env(&env, Some(Path::new("/mnt/media/Pics")));
+        assert_eq!(
+            with_custom_pics[1],
+            PathBuf::from("/mnt/media/Pics/Wallpapers")
+        );
     }
 }

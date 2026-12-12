@@ -592,29 +592,32 @@ impl LayoutPluginRegistry {
         registry
     }
 
-    /// Returns the standard layout discovery roots in lowest-to-highest precedence order:
-    /// 1. `/usr/share/kylver/layouts` (immutable distro defaults)
-    /// 2. `./layouts` (in-repo dev tree)
-    /// 3. `$KYLVER_LAYOUTS_DIR` or explicit override (if provided)
-    /// 4. `~/.config/kylver/layouts` (user overrides)
+    /// Returns the standard layout discovery roots in ascending precedence order:
+    /// 1. `$XDG_DATA_DIRS` entries (reversed, e.g. `/usr/share/kylver/layouts`,
+    ///    `/usr/local/share/kylver/layouts`)
+    /// 2. `<exe_dir>/../share/kylver/layouts` (relocatable prefix installs)
+    /// 3. `$XDG_DATA_HOME/kylver/layouts` (fallback `~/.local/share/kylver/layouts`)
+    /// 4. In-repo development tree (`<exe_dir>/../../layouts`, `./layouts`)
+    /// 5. `$KYLVER_LAYOUTS_DIR` (if set and non-empty)
+    /// 6. Explicit CLI/caller override (`explicit_dir`, if provided)
+    /// 7. `$XDG_CONFIG_HOME/kylver/layouts` (fallback `~/.config/kylver/layouts`)
     #[must_use]
     pub fn default_roots(explicit_dir: Option<&Path>) -> Vec<PathBuf> {
-        let mut roots = vec![
-            PathBuf::from("/usr/share/kylver/layouts"),
-            PathBuf::from("layouts"),
-        ];
-        if let Ok(env_dir) = std::env::var("KYLVER_LAYOUTS_DIR")
-            && !env_dir.is_empty()
-        {
-            roots.push(PathBuf::from(env_dir));
-        }
-        if let Some(dir) = explicit_dir {
-            roots.push(dir.to_path_buf());
-        }
-        if let Some(config_dir) = user_layouts_dir() {
-            roots.push(config_dir);
-        }
-        roots
+        let env = kylver_tokens::XdgEnv::from_env();
+        let env_dir = std::env::var_os("KYLVER_LAYOUTS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::default_roots_with(&env, env_dir.as_deref(), explicit_dir)
+    }
+
+    /// Deterministic helper backing [`Self::default_roots`] for isolated unit tests.
+    #[must_use]
+    pub fn default_roots_with(
+        env: &kylver_tokens::XdgEnv,
+        env_dir: Option<&Path>,
+        explicit_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        kylver_tokens::kylver_layered_asset_dirs(env, "layouts", env_dir, explicit_dir, true)
     }
 
     /// Returns all configured search roots (for attaching a [`crate::PluginWatcher`]).
@@ -1131,15 +1134,6 @@ pub(crate) fn lua_to_layout_value(val: Value, depth: usize) -> mlua::Result<Layo
             other.type_name()
         ))),
     }
-}
-
-fn user_layouts_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("kylver/layouts"));
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/kylver/layouts"))
 }
 
 fn build_defaults_table(
@@ -2622,5 +2616,36 @@ return M
                 "plugin `{id}` should fall back to Ok(None)"
             );
         }
+    }
+
+    #[test]
+    fn default_roots_with_follows_xdg_data_dirs_and_override_precedence() {
+        let env = kylver_tokens::XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_data_dirs: Some("/opt/distro/share:/usr/share".to_owned()),
+            exe_dir: Some(PathBuf::from("/opt/kylver/bin")),
+            cwd: Some(PathBuf::from("/work/kylver-de")),
+            ..kylver_tokens::XdgEnv::default()
+        };
+
+        let roots = LayoutPluginRegistry::default_roots_with(
+            &env,
+            Some(Path::new("/env/layouts")),
+            Some(Path::new("/cli/layouts")),
+        );
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/usr/share/kylver/layouts"),
+                PathBuf::from("/opt/distro/share/kylver/layouts"),
+                PathBuf::from("/opt/kylver/share/kylver/layouts"),
+                PathBuf::from("/home/alice/.local/share/kylver/layouts"),
+                PathBuf::from("/opt/layouts"),
+                PathBuf::from("/work/kylver-de/layouts"),
+                PathBuf::from("/env/layouts"),
+                PathBuf::from("/cli/layouts"),
+                PathBuf::from("/home/alice/.config/kylver/layouts"),
+            ]
+        );
     }
 }

@@ -59,8 +59,9 @@ pub use config::{
     ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig, LauncherLayout,
     MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM,
     MAX_LAUNCHER_TOP_INSET_PX, MAX_RECENT_LIMIT, MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE,
-    MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, ScrollbarsConfig, ShellConfig,
-    default_shell_config_path, kylver_cache_dir, kylver_config_dir, kylver_state_dir,
+    MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, SYSTEM_SHELL_CONFIG_PATH, ScrollbarsConfig,
+    ShellConfig, default_shell_config_path, kylver_cache_dir, kylver_config_dir, kylver_state_dir,
+    merge_toml_tables, shell_config_layers_for_env,
 };
 pub use editor::{
     EditorTarget, OpenEditorOutcome, ResolvedEditor, detect_editor_display_name, open_in_editor,
@@ -445,10 +446,19 @@ pub struct ShellSnapshot {
 /// custom environments.
 #[derive(Clone, Debug, Default)]
 pub struct ServicePaths {
-    /// Optional `shell.toml` configuration path.
+    /// Ascending-precedence system/data `shell.toml` layers loaded before [`Self::shell_config`]
+    /// (e.g. `/usr/share/kylver/shell.toml`, `/usr/local/share/kylver/shell.toml`,
+    /// `~/.local/share/kylver/shell.toml` in live mode).
+    pub system_shell_configs: Vec<PathBuf>,
+    /// Optional per-user `shell.toml` configuration path (`~/.config/kylver/shell.toml` in live
+    /// mode). Writes always target only this path.
     pub shell_config: Option<PathBuf>,
-    /// Optional immutable system `theme.toml` path.
+    /// Optional immutable primary system `theme.toml` path.
     pub system_theme: Option<PathBuf>,
+    /// Ascending-precedence system/data `theme.toml` layers loaded before [`Self::user_theme`].
+    pub system_themes: Vec<PathBuf>,
+    /// Ascending-precedence named `themes/` search directories.
+    pub themes_dirs: Vec<PathBuf>,
     /// Optional per-user `theme.toml` path.
     pub user_theme: Option<PathBuf>,
     /// Optional per-user `pins.toml` path.
@@ -466,7 +476,8 @@ pub struct ServicePaths {
     /// Optional Kylver cache directory (`~/.cache/kylver` in live mode).
     pub cache_dir: Option<PathBuf>,
     /// Wallpaper search directories (Kylver-only: `~/.config/kylver/wallpapers`,
-    /// `~/Pictures/Wallpapers`, `/usr/share/kylver/wallpapers` in live mode).
+    /// `~/Pictures/Wallpapers`, `~/.local/share/kylver/wallpapers`, and `$XDG_DATA_DIRS`
+    /// `kylver/wallpapers` in live mode).
     pub wallpaper_dirs: Vec<PathBuf>,
     /// Optional Fcitx5 profile path (`~/.config/fcitx5/profile` in live mode).
     pub fcitx5_profile: Option<PathBuf>,
@@ -474,13 +485,21 @@ pub struct ServicePaths {
 
 impl ServicePaths {
     /// Builds paths pointing at the live Linux desktop environment (`~/.config/kylver/*`,
-    /// `~/.local/state/kylver`, `~/.cache/kylver`, `/usr/share/kylver/theme.toml`, standard XDG
-    /// application/icon/recent locations).
+    /// `~/.local/state/kylver`, `~/.cache/kylver`, `$XDG_DATA_DIRS` / `$XDG_DATA_HOME`
+    /// `kylver/{shell.toml,theme.toml,themes,wallpapers}`, and standard XDG application/icon/recent
+    /// locations).
     #[must_use]
     pub fn live() -> Self {
+        let env = kylver_tokens::XdgEnv::from_env();
+        let system_shell_configs = kylver_tokens::kylver_data_file_candidates(&env, "shell.toml");
+        let system_themes = kylver_tokens::kylver_data_file_candidates(&env, "theme.toml");
+        let themes_dirs = kylver_tokens::loader::default_themes_dirs_with_env(&env);
         Self {
+            system_shell_configs,
             shell_config: default_shell_config_path(),
             system_theme: Some(PathBuf::from(SYSTEM_THEME_PATH)),
+            system_themes,
+            themes_dirs,
             user_theme: user_theme_path(),
             pins: launcher::default_pins_path(),
             recent_xbel: Some(launcher::default_recent_xbel_path()),
@@ -498,8 +517,11 @@ impl ServicePaths {
     #[must_use]
     pub fn in_dir(root: &Path) -> Self {
         Self {
+            system_shell_configs: vec![root.join("system/shell.toml")],
             shell_config: Some(root.join("config/shell.toml")),
             system_theme: Some(root.join("system/theme.toml")),
+            system_themes: vec![root.join("system/theme.toml")],
+            themes_dirs: vec![root.join("system/themes"), root.join("config/themes")],
             user_theme: Some(root.join("config/theme.toml")),
             pins: Some(root.join("config/pins.toml")),
             recent_xbel: Some(root.join("data/recently-used.xbel")),
@@ -517,8 +539,11 @@ impl ServicePaths {
     #[must_use]
     pub fn offline() -> Self {
         Self {
+            system_shell_configs: Vec::new(),
             shell_config: None,
             system_theme: None,
+            system_themes: Vec::new(),
+            themes_dirs: Vec::new(),
             user_theme: None,
             pins: None,
             recent_xbel: None,
@@ -530,6 +555,20 @@ impl ServicePaths {
             wallpaper_dirs: Vec::new(),
             fcitx5_profile: None,
         }
+    }
+
+    /// Returns all `shell.toml` layer paths in ascending precedence order
+    /// ([`Self::system_shell_configs`] followed by [`Self::shell_config`], deduplicated).
+    #[must_use]
+    pub fn shell_config_layers(&self) -> Vec<PathBuf> {
+        let mut layers = self.system_shell_configs.clone();
+        if let Some(user_path) = self.shell_config.as_ref() {
+            if let Some(pos) = layers.iter().position(|existing| existing == user_path) {
+                layers.remove(pos);
+            }
+            layers.push(user_path.clone());
+        }
+        layers
     }
 }
 
@@ -708,16 +747,27 @@ impl ServiceHubInner {
     }
 
     fn reload_config(&self) -> ShellConfig {
-        let Some(path) = self.paths.shell_config.as_deref() else {
+        let layers = self.paths.shell_config_layers();
+        if layers.is_empty() {
             return self.snapshot().config;
-        };
-        let next = match ShellConfig::load_from_path(path) {
+        }
+        if let Some(user_path) = self.paths.shell_config.as_deref()
+            && user_path.is_file()
+            && let Err(err) = ShellConfig::load_from_path(user_path)
+        {
+            tracing::warn!(
+                path = %user_path.display(),
+                error = %err,
+                "ignoring invalid shell.toml during reload"
+            );
+            return self.snapshot().config;
+        }
+        let next = match ShellConfig::load_layered(&layers) {
             Ok(cfg) => cfg,
             Err(err) => {
                 tracing::warn!(
-                    path = %path.display(),
                     error = %err,
-                    "ignoring invalid shell.toml during reload"
+                    "ignoring invalid layered shell.toml during reload"
                 );
                 return self.snapshot().config;
             }
@@ -860,9 +910,23 @@ impl ServiceHub {
                     .and_then(Path::parent)
                     .map(|p| p.join("wallpapers.toml"))
             });
-        let theme = ThemeService::from_paths_full(
-            paths.system_theme.clone(),
+        let system_themes = if paths.system_themes.is_empty() {
+            paths.system_theme.clone().into_iter().collect()
+        } else {
+            paths.system_themes.clone()
+        };
+        let themes_dirs = if paths.themes_dirs.is_empty() {
+            kylver_tokens::loader::themes_dirs_for_layers(
+                &system_themes,
+                paths.user_theme.as_deref(),
+            )
+        } else {
+            paths.themes_dirs.clone()
+        };
+        let theme = ThemeService::from_layers_full(
+            system_themes,
             paths.user_theme.clone(),
+            themes_dirs,
             wallpaper_state_path,
             paths.wallpaper_dirs.clone(),
         );
@@ -871,21 +935,21 @@ impl ServiceHub {
             paths.icon_dirs.clone(),
             paths.icon_themes.clone(),
         ));
-        let config = paths
-            .shell_config
-            .as_deref()
-            .and_then(|p| match ShellConfig::load_from_path(p) {
-                Ok(cfg) => Some(cfg),
+        let config_layers = paths.shell_config_layers();
+        let config = if config_layers.is_empty() {
+            ShellConfig::default()
+        } else {
+            match ShellConfig::load_layered(&config_layers) {
+                Ok(cfg) => cfg,
                 Err(err) => {
                     tracing::warn!(
-                        path = %p.display(),
                         error = %err,
-                        "failed to parse shell.toml; falling back to defaults"
+                        "failed to parse layered shell.toml; falling back to defaults"
                     );
-                    None
+                    ShellConfig::default()
                 }
-            })
-            .unwrap_or_default();
+            }
+        };
 
         let compositor = KylverCompositorSnapshot::disconnected();
         let theme_names = theme.available_themes();
@@ -1782,12 +1846,14 @@ impl ServiceHub {
             self.record_task(task);
         }
 
-        // 2. `shell.toml` live config watcher.
-        if let Some(config_path) = self.inner.paths.shell_config.clone() {
+        // 2. Layered `shell.toml` live config watcher.
+        let config_paths = self.inner.paths.shell_config_layers();
+        let config_targets = file_watch_targets(&config_paths);
+        if !config_targets.is_empty() {
             let inner = Arc::clone(&self.inner);
             match spawn_debounced_watcher(
                 &rt,
-                vec![WatchTarget::file(config_path)],
+                config_targets,
                 DEFAULT_DEBOUNCE,
                 Arc::clone(&self.inner.running),
                 move || {
@@ -2494,5 +2560,45 @@ mod tests {
         );
         let state_raw = fs::read_to_string(&state_path).expect("read state json");
         assert!(state_raw.contains("\"dnd\": true"));
+    }
+
+    #[test]
+    fn service_hub_layers_system_and_user_shell_config_and_persists_only_to_user_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ServicePaths::in_dir(dir.path());
+        assert_eq!(
+            paths.system_shell_configs,
+            vec![dir.path().join("system/shell.toml")]
+        );
+        assert!(ServicePaths::offline().system_shell_configs.is_empty());
+
+        let sys_cfg = dir.path().join("system/shell.toml");
+        let user_cfg = dir.path().join("config/shell.toml");
+        fs::create_dir_all(sys_cfg.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(user_cfg.parent().expect("user parent")).expect("mkdir user");
+        let sys_content = "[bar]\nfloating = true\n\n[idle]\nlock_secs = 600\n";
+        fs::write(&sys_cfg, sys_content).expect("write system shell.toml");
+        fs::write(&user_cfg, "[bar]\nposition = \"bottom\"\n").expect("write user shell.toml");
+
+        let hub = ServiceHub::with_paths(paths);
+        let initial = hub.snapshot().config;
+        assert!(initial.bar.floating);
+        assert_eq!(initial.idle.lock_secs, 600);
+        assert_eq!(initial.bar.position, BarPosition::Bottom);
+
+        // Mutating via update_config persists ONLY to user_cfg; sys_cfg stays untouched.
+        let updated = hub
+            .update_config(|cfg| {
+                cfg.bar.position = BarPosition::Left;
+            })
+            .expect("update_config");
+        assert_eq!(updated.bar.position, BarPosition::Left);
+        assert!(updated.bar.floating);
+        assert_eq!(
+            fs::read_to_string(&sys_cfg).expect("read system shell.toml"),
+            sys_content
+        );
+        let user_written = fs::read_to_string(&user_cfg).expect("read user shell.toml");
+        assert!(user_written.contains("position = \"left\""));
     }
 }

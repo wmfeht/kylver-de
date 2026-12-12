@@ -20,23 +20,20 @@ use kylver_protocol::ipc::{
     LauncherAction, ThemeCommand, WallpaperCommand, default_socket_path as compositor_socket_path,
     send_request,
 };
-use kylver_services::launcher::pins::default_pins_path;
 use kylver_services::{
-    BarLayoutConfig, EditorTarget, PinEntry, PinStore, ShellConfig, detect_editor_display_name,
-    kylver_config_dir, open_in_editor as services_open_in_editor,
+    BarLayoutConfig, EditorTarget, PinEntry, PinStore, ServicePaths, ShellConfig,
+    detect_editor_display_name, kylver_config_dir, open_in_editor as services_open_in_editor,
 };
 use kylver_tokens::{
     DEFAULT_DECORATION_ID, SemanticTokens, ThemeCatalogInfo, ThemeOverride, ThemeSnapshot,
-    ThemeStore, WallpaperFit, bundled_presets, user_theme_path, user_themes_dir,
+    ThemeStore, WallpaperFit, XdgEnv, bundled_presets, kylver_data_dirs, user_theme_path,
+    user_themes_dir,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Canonical base text size stops exposed on the Appearance page.
 pub const BASE_FONT_SIZE_STOPS: &[f32] = &[9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 20.0];
-
-/// System directories searched for immutable bundled Luau scripts/plugins.
-const SYSTEM_DATA_DIRS: &[&str] = &["/usr/share/kylver", "/usr/local/share/kylver"];
 
 /// Metadata and resolved tokens for a single Theme Library entry.
 #[derive(Clone, Debug, PartialEq)]
@@ -741,9 +738,8 @@ pub fn default_bar_layout() -> BarLayoutConfig {
 /// `kylver_services::editor::open_in_editor`, and `kylver` compositor + `kylver-shell` IPC.
 pub struct LiveSettingsHost {
     theme_store: ThemeStore,
-    shell_config_path: Option<PathBuf>,
+    service_paths: ServicePaths,
     keybinds_path: Option<PathBuf>,
-    pins_path: Option<PathBuf>,
     socket_path: PathBuf,
     shell_fonts: Option<&'static ShellFonts>,
     cached_bar_hidden: Mutex<bool>,
@@ -751,15 +747,60 @@ pub struct LiveSettingsHost {
 }
 
 impl LiveSettingsHost {
-    /// Creates a new [`LiveSettingsHost`] using default XDG paths and compositor control socket.
+    /// Creates a new [`LiveSettingsHost`] using default XDG paths ([`ServicePaths::live`]) and
+    /// compositor control socket.
     #[must_use]
     pub fn new(shell_fonts: Option<&'static ShellFonts>) -> Self {
+        let service_paths = ServicePaths::live();
         Self {
             theme_store: ThemeStore::load_default(),
-            shell_config_path: ShellConfig::default_path(),
+            service_paths,
             keybinds_path: default_keybinds_path(),
-            pins_path: default_pins_path(),
             socket_path: compositor_socket_path(),
+            shell_fonts,
+            cached_bar_hidden: Mutex::new(false),
+            cached_stay_awake: Mutex::new(false),
+        }
+    }
+
+    /// Creates a [`LiveSettingsHost`] pinned to explicit [`ServicePaths`] and `socket_path`
+    /// (ideal for isolated `TempDir` integration tests).
+    #[must_use]
+    pub fn with_service_paths(
+        service_paths: ServicePaths,
+        keybinds_path: Option<PathBuf>,
+        socket_path: PathBuf,
+        shell_fonts: Option<&'static ShellFonts>,
+    ) -> Self {
+        let system_themes = if service_paths.system_themes.is_empty() {
+            service_paths.system_theme.clone().into_iter().collect()
+        } else {
+            service_paths.system_themes.clone()
+        };
+        let themes_dirs = if service_paths.themes_dirs.is_empty() {
+            kylver_tokens::loader::themes_dirs_for_layers(
+                &system_themes,
+                service_paths.user_theme.as_deref(),
+            )
+        } else {
+            service_paths.themes_dirs.clone()
+        };
+        let wallpaper_state_path = service_paths
+            .state_dir
+            .as_ref()
+            .map(|dir| dir.join("wallpapers.toml"));
+        let theme_store = ThemeStore::load_from_layers_full(
+            system_themes,
+            service_paths.user_theme.clone(),
+            themes_dirs,
+            wallpaper_state_path,
+            service_paths.wallpaper_dirs.clone(),
+        );
+        Self {
+            theme_store,
+            service_paths,
+            keybinds_path,
+            socket_path,
             shell_fonts,
             cached_bar_hidden: Mutex::new(false),
             cached_stay_awake: Mutex::new(false),
@@ -813,22 +854,72 @@ impl LiveSettingsHost {
     }
 
     fn config_root(&self) -> PathBuf {
-        kylver_config_dir().unwrap_or_else(|| PathBuf::from(".config/kylver"))
+        self.service_paths
+            .shell_config
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(kylver_config_dir)
+            .unwrap_or_else(|| PathBuf::from(".config/kylver"))
     }
 
     fn find_bundled_subdir(sub: &str, name: &str) -> PathBuf {
-        for root in SYSTEM_DATA_DIRS {
-            let candidate = Path::new(root).join(sub).join(name);
-            if candidate.is_dir() {
-                return candidate;
+        let env = XdgEnv::from_env();
+        let env_var = match sub {
+            "extensions" => Some("KYLVER_EXTENSIONS_DIR"),
+            "layouts" => Some("KYLVER_LAYOUTS_DIR"),
+            "decorations" => Some("KYLVER_DECORATIONS_DIR"),
+            "workflows" => Some("KYLVER_WORKFLOWS_DIR"),
+            _ => None,
+        };
+        let env_override = env_var
+            .and_then(std::env::var_os)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::find_bundled_subdir_with(&env, env_override.as_deref(), sub, name)
+    }
+
+    /// Resolves a bundled plugin/asset subdirectory `<sub_root>/<name>` across `env_override`,
+    /// [`kylver_data_dirs`] (highest data priority first: `$XDG_DATA_HOME`, prefix share,
+    /// `$XDG_DATA_DIRS`), and development checkout fallbacks (`<cwd>/<sub>`, `<exe_dir>/../../<sub>`).
+    #[must_use]
+    pub fn find_bundled_subdir_with(
+        env: &XdgEnv,
+        env_override: Option<&Path>,
+        sub: &str,
+        name: &str,
+    ) -> PathBuf {
+        let mut candidates = Vec::new();
+        if let Some(dir) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+            candidates.push(dir.join(name));
+        }
+        let data_dirs = kylver_data_dirs(env, sub);
+        for root in data_dirs.iter().rev() {
+            let candidate = root.join(name);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
             }
         }
-        // Development checkout fallback relative to CWD.
-        let cwd_candidate = PathBuf::from(sub).join(name);
-        if cwd_candidate.is_dir() {
-            return cwd_candidate;
+        if let Some(cwd) = env.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            let candidate = cwd.join(sub).join(name);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
         }
-        Path::new(SYSTEM_DATA_DIRS[0]).join(sub).join(name)
+        if let Some(exe_dir) = env.exe_dir.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            let candidate = exe_dir.join("../..").join(sub).join(name);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if let Some(existing) = candidates.into_iter().find(|path| path.is_dir()) {
+            return existing;
+        }
+        data_dirs
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("/usr/share/kylver").join(sub))
+            .join(name)
     }
 }
 
@@ -924,14 +1015,16 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn shell_config(&self) -> ShellConfig {
-        match self.shell_config_path.as_deref() {
-            Some(path) => ShellConfig::load_from_path(path).unwrap_or_default(),
-            None => ShellConfig::default(),
+        let layers = self.service_paths.shell_config_layers();
+        if layers.is_empty() {
+            ShellConfig::default()
+        } else {
+            ShellConfig::load_layered(&layers).unwrap_or_default()
         }
     }
 
     fn save_shell_config(&self, cfg: &ShellConfig) -> Result<(), String> {
-        let Some(path) = self.shell_config_path.as_deref() else {
+        let Some(path) = self.service_paths.shell_config.as_deref() else {
             return Err("Could not determine shell.toml path".to_owned());
         };
         cfg.save_atomic(path)
@@ -942,7 +1035,8 @@ impl KylverSettingsHost for LiveSettingsHost {
 
     fn pinned_items(&self) -> Vec<PinnedItemSummary> {
         let store = self
-            .pins_path
+            .service_paths
+            .pins
             .as_deref()
             .map(PinStore::load_or_default)
             .unwrap_or_default();
@@ -980,7 +1074,7 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn unpin_item(&self, id: &str) -> Result<(), String> {
-        let Some(path) = self.pins_path.as_deref() else {
+        let Some(path) = self.service_paths.pins.as_deref() else {
             return Err("Could not determine pins.toml path".to_owned());
         };
         let mut store = PinStore::load_or_default(path);
@@ -1053,6 +1147,25 @@ impl KylverSettingsHost for LiveSettingsHost {
         for builtin in [DEFAULT_DECORATION_ID, "kylver.neon", "kylver.minimal"] {
             if !ids.iter().any(|existing| existing == builtin) {
                 ids.push(builtin.to_owned());
+            }
+        }
+
+        for data_deco_root in kylver_data_dirs(&XdgEnv::from_env(), "decorations") {
+            if let Ok(entries) = fs::read_dir(&data_deco_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir()
+                        && (path.join("manifest.toml").is_file()
+                            || path.join("decoration.luau").is_file())
+                        && let Some(dir_name) = entry.file_name().to_str()
+                        && !ids.iter().any(|existing| {
+                            existing == dir_name
+                                || existing.strip_prefix("kylver.") == Some(dir_name)
+                        })
+                    {
+                        ids.push(dir_name.to_owned());
+                    }
+                }
             }
         }
 
@@ -1382,10 +1495,16 @@ impl KylverSettingsHost for LiveSettingsHost {
             .unwrap_or_else(|| self.cached_stay_awake.lock().map(|g| *g).unwrap_or(false));
 
         let config_dir = self.config_root();
-        let theme_path = user_theme_path().unwrap_or_else(|| config_dir.join("theme.toml"));
+        let theme_path = self
+            .service_paths
+            .user_theme
+            .clone()
+            .or_else(user_theme_path)
+            .unwrap_or_else(|| config_dir.join("theme.toml"));
         let themes_dir = user_themes_dir().unwrap_or_else(|| config_dir.join("themes"));
         let shell_config_path = self
-            .shell_config_path
+            .service_paths
+            .shell_config
             .clone()
             .unwrap_or_else(|| config_dir.join("shell.toml"));
         let keybinds_path = self
@@ -1393,7 +1512,8 @@ impl KylverSettingsHost for LiveSettingsHost {
             .clone()
             .unwrap_or_else(|| config_dir.join("keybinds.toml"));
         let pins_path = self
-            .pins_path
+            .service_paths
+            .pins
             .clone()
             .unwrap_or_else(|| config_dir.join("pins.toml"));
 
@@ -2757,5 +2877,87 @@ mod tests {
         assert_eq!(parsed[2].id, "kylver.perf");
         assert!(!parsed[2].enabled);
         assert_eq!(parsed[2].health, ExtensionHealth::Disabled);
+    }
+
+    #[test]
+    fn live_settings_host_loads_layered_shell_config_and_saves_only_user_path() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let sys_cfg = tmp.path().join("system/shell.toml");
+        let user_cfg = tmp.path().join("config/shell.toml");
+        fs::create_dir_all(sys_cfg.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(user_cfg.parent().expect("user parent")).expect("mkdir user");
+
+        let sys_raw = "[bar]\nfloating = true\n\n[idle]\nlock_secs = 600\n";
+        fs::write(&sys_cfg, sys_raw).expect("write sys shell.toml");
+        fs::write(&user_cfg, "[bar]\nposition = \"bottom\"\n").expect("write user shell.toml");
+
+        let host = LiveSettingsHost::with_service_paths(
+            paths,
+            Some(tmp.path().join("config/keybinds.toml")),
+            tmp.path().join("missing.sock"),
+            None,
+        );
+
+        let loaded = host.shell_config();
+        assert!(loaded.bar.floating);
+        assert_eq!(loaded.idle.lock_secs, 600);
+        assert_eq!(loaded.bar.position, kylver_services::BarPosition::Bottom);
+
+        let mut updated = loaded;
+        updated.bar.position = kylver_services::BarPosition::Right;
+        host.save_shell_config(&updated)
+            .expect("save_shell_config must succeed");
+
+        assert_eq!(
+            fs::read_to_string(&sys_cfg).expect("read sys shell.toml"),
+            sys_raw
+        );
+        assert!(
+            fs::read_to_string(&user_cfg)
+                .expect("read user shell.toml")
+                .contains("position = \"right\"")
+        );
+    }
+
+    #[test]
+    fn find_bundled_subdir_with_resolves_xdg_data_home_xdg_data_dirs_and_dev_fallbacks() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home/alice");
+        let data_home_ext = home.join(".local/share/kylver/extensions/kylver.clock");
+        let xdg_hi = tmp.path().join("opt/hi/share");
+        let xdg_lo = tmp.path().join("opt/lo/share");
+        let hi_deco = xdg_hi.join("kylver/decorations/neon");
+        let lo_deco = xdg_lo.join("kylver/decorations/neon");
+        let cwd_repo = tmp.path().join("repo");
+        let cwd_layout = cwd_repo.join("layouts/master");
+
+        fs::create_dir_all(&data_home_ext).expect("mkdir data_home ext");
+        fs::create_dir_all(&hi_deco).expect("mkdir hi deco");
+        fs::create_dir_all(&lo_deco).expect("mkdir lo deco");
+        fs::create_dir_all(&cwd_layout).expect("mkdir cwd layout");
+
+        let env = XdgEnv {
+            home: Some(home),
+            xdg_data_dirs: Some(format!("{}:{}", xdg_hi.display(), xdg_lo.display())),
+            cwd: Some(cwd_repo),
+            ..XdgEnv::default()
+        };
+
+        // ~/.local/share/kylver/extensions wins over lower data dirs.
+        assert_eq!(
+            LiveSettingsHost::find_bundled_subdir_with(&env, None, "extensions", "kylver.clock"),
+            data_home_ext
+        );
+        // Higher-priority $XDG_DATA_DIRS entry wins over lower entry.
+        assert_eq!(
+            LiveSettingsHost::find_bundled_subdir_with(&env, None, "decorations", "neon"),
+            hi_deco
+        );
+        // Dev checkout fallback resolves when data dirs don't contain the layout.
+        assert_eq!(
+            LiveSettingsHost::find_bundled_subdir_with(&env, None, "layouts", "master"),
+            cwd_layout
+        );
     }
 }
