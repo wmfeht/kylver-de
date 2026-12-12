@@ -2779,20 +2779,29 @@ impl KylverState {
 
         let mut next = self.output_info.clone();
         if let Some(w) = width {
-            if w == 0 {
-                return Err("monitor width must be > 0".to_owned());
+            if w == 0 || i32::try_from(w).is_err() {
+                return Err(format!(
+                    "monitor width must be in 1..={}, got {w}",
+                    i32::MAX
+                ));
             }
             next.width = w;
         }
         if let Some(h) = height {
-            if h == 0 {
-                return Err("monitor height must be > 0".to_owned());
+            if h == 0 || i32::try_from(h).is_err() {
+                return Err(format!(
+                    "monitor height must be in 1..={}, got {h}",
+                    i32::MAX
+                ));
             }
             next.height = h;
         }
         if let Some(hz) = refresh_mhz {
-            if hz < 1_000 {
-                return Err("monitor refresh_mhz must be >= 1000".to_owned());
+            if hz < 1_000 || i32::try_from(hz).is_err() {
+                return Err(format!(
+                    "monitor refresh_mhz must be in 1000..={}, got {hz}",
+                    i32::MAX
+                ));
             }
             next.refresh_mhz = hz;
         } else if (width.is_some() || height.is_some())
@@ -2827,11 +2836,13 @@ impl KylverState {
         }
         if let Some(mirror) = mirror_of {
             let trimmed_m = mirror.trim();
-            next.mirror_of = if trimmed_m.is_empty() {
-                None
+            if trimmed_m.is_empty() {
+                next.mirror_of = None;
+            } else if trimmed_m.eq_ignore_ascii_case(next.name.trim()) {
+                return Err(format!("monitor `{}` cannot mirror itself", next.name));
             } else {
-                Some(trimmed_m.to_owned())
-            };
+                next.mirror_of = Some(trimmed_m.to_owned());
+            }
         }
 
         self.output_info = next.clone();
@@ -2876,8 +2887,8 @@ impl KylverState {
     }
 
     fn apply_output_info_to_wayland(&mut self) {
-        let phys_w = i32::try_from(self.output_info.width.max(1)).unwrap_or(1);
-        let phys_h = i32::try_from(self.output_info.height.max(1)).unwrap_or(1);
+        let phys_w = i32::try_from(self.output_info.width.max(1)).unwrap_or(i32::MAX);
+        let phys_h = i32::try_from(self.output_info.height.max(1)).unwrap_or(i32::MAX);
         let refresh = i32::try_from(self.output_info.refresh_mhz.max(1_000)).unwrap_or(60_000);
         let scale_120 = self.output_info.scale_120.max(60);
         let scale_f64 = f64::from(scale_120) / 120.0;
@@ -7119,5 +7130,181 @@ mod tests {
             Some((800, 600)),
             "expanded fixed-size floating window must receive 800x600 configure"
         );
+    }
+
+    #[test]
+    fn apply_monitor_set_rejects_dimensions_and_refresh_overflowing_wayland_i32() {
+        use smithay::reexports::wayland_server::Display;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let monitors_path = tmp.path().join("monitors.toml");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-monitor-bounds-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+
+        let initial_info = state.output_info.clone();
+        let initial_mode = state.output.current_mode().expect("initial mode");
+        let initial_core_size = state.core.output_size();
+        let initial_refresh = state.last_output_refresh_mhz;
+        let overflow_min = u32::try_from(i32::MAX).expect("i32::MAX fits u32") + 1;
+
+        for (width, height, refresh, expected_field) in [
+            (Some(0), None, None, "width"),
+            (Some(overflow_min), None, None, "width"),
+            (Some(u32::MAX), None, None, "width"),
+            (None, Some(0), None, "height"),
+            (None, Some(overflow_min), None, "height"),
+            (None, Some(u32::MAX), None, "height"),
+            (None, None, Some(999), "refresh_mhz"),
+            (None, None, Some(overflow_min), "refresh_mhz"),
+            (None, None, Some(u32::MAX), "refresh_mhz"),
+        ] {
+            let err = state
+                .apply_monitor_set(
+                    &initial_info.name,
+                    width,
+                    height,
+                    refresh,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect_err("out-of-range monitor mode must be rejected");
+            assert!(
+                err.contains(expected_field),
+                "expected error mentioning `{expected_field}`, got `{err}`"
+            );
+            assert_eq!(state.output_info, initial_info);
+            assert_eq!(state.output.current_mode(), Some(initial_mode));
+            assert_eq!(state.core.output_size(), initial_core_size);
+            assert_eq!(state.last_output_refresh_mhz, initial_refresh);
+            assert!(state.take_pending_output_change().is_none());
+            assert!(
+                !monitors_path.exists(),
+                "rejected monitor update must not persist monitors.toml"
+            );
+        }
+
+        // Valid update succeeds and updates both output_info and Wayland OutputMode.
+        let updated = state
+            .apply_monitor_set(
+                &initial_info.name,
+                Some(2560),
+                Some(1440),
+                Some(120_000),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("valid monitor update should succeed");
+        assert_eq!(updated.width, 2560);
+        assert_eq!(updated.height, 1440);
+        assert_eq!(updated.refresh_mhz, 120_000);
+        let current_mode = state.output.current_mode().expect("updated mode");
+        assert_eq!(current_mode.size, (2560, 1440).into());
+        assert_eq!(current_mode.refresh, 120_000);
+        assert!(monitors_path.exists());
+    }
+
+    #[test]
+    fn apply_monitor_set_rejects_self_mirroring_and_allows_other_connector() {
+        use smithay::reexports::wayland_server::Display;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let monitors_path = tmp.path().join("monitors.toml");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-monitor-mirror-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+
+        let name = state.output_info.name.clone();
+        let initial_info = state.output_info.clone();
+
+        for self_target in [
+            name.clone(),
+            format!("  {name}  "),
+            name.to_ascii_lowercase(),
+        ] {
+            let err = state
+                .apply_monitor_set(
+                    &name,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(self_target.clone()),
+                )
+                .expect_err("self-mirroring must be rejected");
+            assert!(
+                err.contains("cannot mirror itself"),
+                "unexpected error for `{self_target}`: {err}"
+            );
+            assert_eq!(state.output_info, initial_info);
+            assert!(state.take_pending_output_change().is_none());
+            assert!(
+                !monitors_path.exists(),
+                "rejected self-mirror must not persist monitors.toml"
+            );
+        }
+
+        // Mirroring another connector name succeeds and trims surrounding whitespace.
+        let mirrored = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("  HDMI-A-1  ".to_owned()),
+            )
+            .expect("mirroring a different connector should succeed");
+        assert_eq!(mirrored.mirror_of.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(state.output_info.mirror_of.as_deref(), Some("HDMI-A-1"));
+
+        // Blank mirror_of clears mirroring.
+        let cleared = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("   ".to_owned()),
+            )
+            .expect("clearing mirror_of should succeed");
+        assert_eq!(cleared.mirror_of, None);
+        assert_eq!(state.output_info.mirror_of, None);
     }
 }

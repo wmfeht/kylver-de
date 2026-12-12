@@ -121,10 +121,30 @@ impl MonitorConfigStore {
         if let Ok(raw) = fs::read_to_string(&path) {
             match toml::from_str::<MonitorsFile>(&raw) {
                 Ok(parsed) => {
-                    for cfg in parsed.monitors {
-                        if !cfg.name.trim().is_empty() {
-                            entries.insert(cfg.name.clone(), cfg);
+                    for mut cfg in parsed.monitors {
+                        let trimmed_name = cfg.name.trim();
+                        if trimmed_name.is_empty() {
+                            continue;
                         }
+                        if trimmed_name.len() != cfg.name.len() {
+                            cfg.name = trimmed_name.to_owned();
+                        }
+                        if let Some(mirror) = cfg.mirror_of.as_deref() {
+                            let trimmed_mirror = mirror.trim();
+                            if trimmed_mirror.is_empty() {
+                                cfg.mirror_of = None;
+                            } else if trimmed_mirror.eq_ignore_ascii_case(&cfg.name) {
+                                warn!(
+                                    path = %path.display(),
+                                    monitor = %cfg.name,
+                                    "ignoring self-mirroring monitor entry in monitors.toml"
+                                );
+                                cfg.mirror_of = None;
+                            } else if trimmed_mirror.len() != mirror.len() {
+                                cfg.mirror_of = Some(trimmed_mirror.to_owned());
+                            }
+                        }
+                        entries.insert(cfg.name.clone(), cfg);
                     }
                 }
                 Err(err) => {
@@ -156,29 +176,51 @@ impl MonitorConfigStore {
     /// Looks up the saved monitor configuration for connector `name`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&SavedMonitorConfig> {
-        self.entries.get(name)
+        self.entries.get(name.trim())
     }
 
     /// Inserts or updates the saved configuration for `cfg.name` and atomically writes
     /// `monitors.toml` when a backing path is configured.
     ///
     /// # Errors
-    /// Returns an I/O or serialization error if writing `monitors.toml` fails.
-    pub fn upsert_and_save(&mut self, cfg: SavedMonitorConfig) -> anyhow::Result<()> {
-        self.entries.insert(cfg.name.clone(), cfg);
-        let Some(ref path) = self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    /// Returns an error if `cfg.name` is empty or whitespace-only, if `cfg.mirror_of` targets
+    /// `cfg.name` itself, or if serializing or writing `monitors.toml` fails.
+    pub fn upsert_and_save(&mut self, mut cfg: SavedMonitorConfig) -> anyhow::Result<()> {
+        let trimmed_name = cfg.name.trim();
+        if trimmed_name.is_empty() {
+            anyhow::bail!("monitor connector name must not be empty");
         }
-        let file = MonitorsFile {
-            monitors: self.entries.values().cloned().collect(),
-        };
-        let serialized = toml::to_string_pretty(&file)?;
-        let tmp_path = path.with_extension("toml.tmp");
-        fs::write(&tmp_path, serialized)?;
-        fs::rename(&tmp_path, path)?;
+        if trimmed_name.len() != cfg.name.len() {
+            cfg.name = trimmed_name.to_owned();
+        }
+        if let Some(mirror) = cfg.mirror_of.as_deref() {
+            let trimmed_mirror = mirror.trim();
+            if trimmed_mirror.is_empty() {
+                cfg.mirror_of = None;
+            } else if trimmed_mirror.eq_ignore_ascii_case(&cfg.name) {
+                anyhow::bail!("monitor `{}` cannot mirror itself", cfg.name);
+            } else if trimmed_mirror.len() != mirror.len() {
+                cfg.mirror_of = Some(trimmed_mirror.to_owned());
+            }
+        }
+
+        if let Some(ref path) = self.path {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut next_entries = self.entries.clone();
+            next_entries.insert(cfg.name.clone(), cfg);
+            let file = MonitorsFile {
+                monitors: next_entries.values().cloned().collect(),
+            };
+            let serialized = toml::to_string_pretty(&file)?;
+            let tmp_path = path.with_extension("toml.tmp");
+            fs::write(&tmp_path, serialized)?;
+            fs::rename(&tmp_path, path)?;
+            self.entries = next_entries;
+        } else {
+            self.entries.insert(cfg.name.clone(), cfg);
+        }
         Ok(())
     }
 }
@@ -260,6 +302,127 @@ mod tests {
         assert_eq!(
             logical_output_size(2560, 1440, 150, 1),
             kylver_core::Size::new(1152, 2048)
+        );
+    }
+
+    #[test]
+    fn upsert_and_save_rejects_blank_connector_names_without_mutating_store_or_disk() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("monitors.toml");
+        let mut store = MonitorConfigStore::load_from_path(&path);
+
+        for blank in ["", "   ", "\t\n"] {
+            let err = store
+                .upsert_and_save(SavedMonitorConfig {
+                    name: blank.to_owned(),
+                    width: Some(1920),
+                    height: Some(1080),
+                    ..SavedMonitorConfig::default()
+                })
+                .expect_err("blank connector name must be rejected");
+            assert!(
+                err.to_string().contains("must not be empty"),
+                "unexpected error for `{blank:?}`: {err}"
+            );
+            assert!(store.get(blank).is_none());
+            assert!(store.entries.is_empty());
+            assert!(
+                !path.exists(),
+                "rejected blank connector must not create monitors.toml"
+            );
+        }
+
+        // Save a valid monitor, then verify a subsequent blank upsert leaves disk and memory intact.
+        let valid = SavedMonitorConfig {
+            name: "  DP-1  ".to_owned(),
+            width: Some(2560),
+            height: Some(1440),
+            ..SavedMonitorConfig::default()
+        };
+        store.upsert_and_save(valid).expect("save trimmed name");
+        assert_eq!(
+            store.get("DP-1").map(|c| c.name.as_str()),
+            Some("DP-1"),
+            "connector name should be stored trimmed"
+        );
+        let before_raw = fs::read_to_string(&path).expect("read monitors.toml");
+
+        assert!(
+            store
+                .upsert_and_save(SavedMonitorConfig {
+                    name: "   ".to_owned(),
+                    ..SavedMonitorConfig::default()
+                })
+                .is_err()
+        );
+        assert_eq!(store.entries.len(), 1);
+        let after_raw = fs::read_to_string(&path).expect("read monitors.toml after rejection");
+        assert_eq!(before_raw, after_raw);
+    }
+
+    #[test]
+    fn store_rejects_self_mirror_on_save_and_sanitizes_on_load() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("monitors.toml");
+        let mut store = MonitorConfigStore::load_from_path(&path);
+
+        for self_mirror in ["DP-1", "  DP-1  ", "dp-1"] {
+            let err = store
+                .upsert_and_save(SavedMonitorConfig {
+                    name: "DP-1".to_owned(),
+                    mirror_of: Some(self_mirror.to_owned()),
+                    ..SavedMonitorConfig::default()
+                })
+                .expect_err("self-mirroring entry must be rejected");
+            assert!(
+                err.to_string().contains("cannot mirror itself"),
+                "unexpected error for `{self_mirror}`: {err}"
+            );
+            assert!(store.entries.is_empty());
+            assert!(!path.exists());
+        }
+
+        // Mirroring a different connector succeeds and trims surrounding whitespace.
+        store
+            .upsert_and_save(SavedMonitorConfig {
+                name: "DP-1".to_owned(),
+                mirror_of: Some("  HDMI-A-1 ".to_owned()),
+                ..SavedMonitorConfig::default()
+            })
+            .expect("mirroring another connector should succeed");
+        assert_eq!(
+            store.get("DP-1").and_then(|c| c.mirror_of.as_deref()),
+            Some("HDMI-A-1")
+        );
+
+        // Hand-edited monitors.toml with self-mirror or blank mirror_of is sanitized on load.
+        let hand_edited = r#"
+[[monitors]]
+name = "  DP-1  "
+width = 1920
+height = 1080
+mirror_of = "dp-1"
+
+[[monitors]]
+name = "HDMI-A-1"
+mirror_of = "   "
+
+[[monitors]]
+name = "   "
+width = 800
+"#;
+        fs::write(&path, hand_edited).expect("write hand-edited monitors.toml");
+        let reloaded = MonitorConfigStore::load_from_path(&path);
+        assert_eq!(reloaded.entries.len(), 2);
+        assert_eq!(
+            reloaded.get("DP-1").and_then(|c| c.mirror_of.as_deref()),
+            None
+        );
+        assert_eq!(
+            reloaded
+                .get("HDMI-A-1")
+                .and_then(|c| c.mirror_of.as_deref()),
+            None
         );
     }
 }
