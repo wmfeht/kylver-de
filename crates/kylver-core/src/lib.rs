@@ -2743,6 +2743,7 @@ fn move_windows_to_workspace_internal(
     let target_ws = target_ws.max(1);
     let mut moved_any = false;
     let mut moved_from_active = false;
+    let moved_to_active = target_ws == state.active_workspace;
     let mut suggested_focus: Option<WindowId> = None;
 
     for &id in win_ids {
@@ -2784,16 +2785,20 @@ fn move_windows_to_workspace_internal(
                 suggested_focus = Some(focus_id);
             }
             let new_input = state.layout_input_for_workspace(target_ws);
-            let _ = engine.on_event(
+            if let Ok(fx) = engine.on_event(
                 target_ws,
                 &LayoutEvent::WindowAdded { id, app_id, title },
                 &new_input,
-            );
+            ) && moved_to_active
+                && let Some(focus_id) = fx.focus
+            {
+                suggested_focus = Some(focus_id);
+            }
         }
     }
 
     if moved_any {
-        if moved_from_active {
+        if moved_from_active || moved_to_active {
             let active_still_valid = state.focused.is_some_and(|fid| {
                 state
                     .windows
@@ -5733,5 +5738,196 @@ mod tests {
                 ..
             } if *id == w2
         )));
+    }
+
+    #[test]
+    fn move_windows_into_empty_active_workspace_focuses_window_and_emits_keyboard_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), None);
+
+        let effects = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1, w2],
+                workspace: 2,
+            },
+        );
+
+        assert_eq!(state.active_workspace_window_order(), vec![w1, w2]);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(
+            effects.contains(&Effect::SetKeyboardFocus { id: Some(w2) }),
+            "expected SetKeyboardFocus for newly focused window: {effects:?}"
+        );
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(!state.window(w1).expect("w1").activated);
+
+        // Moving a previously inactive window (`w1`) into an empty active workspace also emits
+        // `ConfigureWindow` with `activated: true`.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+        assert_eq!(state.focused_window(), None);
+        let ws3_effects = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1],
+                workspace: 3,
+            },
+        );
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(ws3_effects.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+        assert!(
+            ws3_effects.iter().any(|e| matches!(
+                e,
+                Effect::ConfigureWindow {
+                    id,
+                    activated: true,
+                    ..
+                } if *id == w1
+            )),
+            "expected ConfigureWindow with activated=true for w1: {ws3_effects:?}"
+        );
+
+        // Switching back to workspace 2 restores `last_tiled_focus` (`w2`).
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.focused_window(), Some(w2));
+    }
+
+    #[test]
+    fn move_windows_into_non_empty_active_workspace_preserves_existing_valid_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w3));
+
+        let effects = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1, w2],
+                workspace: 2,
+            },
+        );
+
+        assert_eq!(state.active_workspace_window_order(), vec![w1, w2, w3]);
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SetKeyboardFocus { .. })),
+            "moving into a non-empty active workspace with valid focus must not emit SetKeyboardFocus: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn move_windows_into_empty_active_workspace_uses_layout_focus_suggestion_and_handles_floating()
+    {
+        struct SuggestFirstAddedLayout {
+            target_ws: u32,
+            suggest: Option<WindowId>,
+            focused_events: Vec<(u32, Option<WindowId>, Option<WindowId>)>,
+        }
+
+        impl LayoutEngine for SuggestFirstAddedLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                match event {
+                    LayoutEvent::WindowAdded { id, .. } if workspace == self.target_ws => {
+                        if self.suggest == Some(*id) {
+                            return Ok(LayoutEffects {
+                                focus: Some(*id),
+                                ..LayoutEffects::default()
+                            });
+                        }
+                    }
+                    LayoutEvent::WindowFocused { id, prev_id } => {
+                        self.focused_events.push((workspace, *id, *prev_id));
+                    }
+                    _ => {}
+                }
+                Ok(LayoutEffects::default())
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let mut engine = SuggestFirstAddedLayout {
+            target_ws: 2,
+            suggest: Some(w1),
+            focused_events: Vec::new(),
+        };
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w3 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ToggleFloating { id: w3 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        engine.focused_events.clear();
+
+        let effects = reduce_with_layout(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1, w2],
+                workspace: 2,
+            },
+            Some(&mut engine),
+        );
+
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(effects.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+        assert_eq!(engine.focused_events, vec![(2, Some(w1), None)]);
+
+        // Moving a floating window into an empty active workspace focuses it and records floating focus.
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut engine));
+        assert_eq!(state.focused_window(), None);
+        let float_effects = reduce_with_layout(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w3],
+                workspace: 3,
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(float_effects.contains(&Effect::SetKeyboardFocus { id: Some(w3) }));
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut engine));
+        assert_eq!(state.focused_window(), Some(w3));
     }
 }
