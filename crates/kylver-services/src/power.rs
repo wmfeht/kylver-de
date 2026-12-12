@@ -170,7 +170,15 @@ impl BatteryUsageHistory {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut history: Self = serde_json::from_str(&raw).unwrap_or_default();
+        history.samples.retain(|s| s.percentage.is_finite());
+        for sample in &mut history.samples {
+            sample.percentage = sample.percentage.clamp(0.0, 100.0);
+            if !sample.energy_rate_w.is_finite() {
+                sample.energy_rate_w = 0.0;
+            }
+        }
+        history
     }
 
     /// Persists the usage history atomically to `path`.
@@ -178,16 +186,51 @@ impl BatteryUsageHistory {
     /// # Errors
     /// Returns [`ServiceError`] if JSON serialization or atomic file replacement fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ServiceError> {
-        let data = serde_json::to_vec_pretty(self)?;
+        let data = if self
+            .samples
+            .iter()
+            .all(|s| (0.0..=100.0).contains(&s.percentage) && s.energy_rate_w.is_finite())
+        {
+            serde_json::to_vec_pretty(self)?
+        } else {
+            let sanitized = Self {
+                samples: self
+                    .samples
+                    .iter()
+                    .filter(|s| s.percentage.is_finite())
+                    .map(|s| BatteryUsageSample {
+                        percentage: s.percentage.clamp(0.0, 100.0),
+                        energy_rate_w: if s.energy_rate_w.is_finite() {
+                            s.energy_rate_w
+                        } else {
+                            0.0
+                        },
+                        ..*s
+                    })
+                    .collect(),
+            };
+            serde_json::to_vec_pretty(&sanitized)?
+        };
         write_file_atomic(path, &data)?;
         Ok(())
     }
 
     /// Appends `sample` and prunes samples older than 24 hours relative to `now_secs`.
-    pub fn record_sample(&mut self, mut sample: BatteryUsageSample, now_secs: u64) {
+    ///
+    /// Returns `false` without mutating history when `sample.percentage` is non-finite
+    /// (`NaN` or `±Inf`). Non-finite `sample.energy_rate_w` values are normalized to `0.0`
+    /// so persisted JSON stays valid.
+    pub fn record_sample(&mut self, mut sample: BatteryUsageSample, now_secs: u64) -> bool {
+        if !sample.percentage.is_finite() {
+            return false;
+        }
         sample.percentage = sample.percentage.clamp(0.0, 100.0);
+        if !sample.energy_rate_w.is_finite() {
+            sample.energy_rate_w = 0.0;
+        }
         self.samples.push(sample);
         self.prune(now_secs);
+        true
     }
 
     /// Removes samples older than `SECONDS_PER_DAY` relative to `now_secs` and keeps chronological
@@ -204,7 +247,7 @@ impl BatteryUsageHistory {
         let cutoff = now_secs.saturating_sub(SECONDS_PER_DAY);
         let mut grouped: BTreeMap<u64, Vec<&BatteryUsageSample>> = BTreeMap::new();
         for sample in &self.samples {
-            if sample.timestamp_secs < cutoff {
+            if sample.timestamp_secs < cutoff || !sample.percentage.is_finite() {
                 continue;
             }
             let hour_epoch = (sample.timestamp_secs / SECONDS_PER_HOUR) * SECONDS_PER_HOUR;
@@ -220,9 +263,10 @@ impl BatteryUsageHistory {
                 let mut max_p = f64::NEG_INFINITY;
                 let mut charging_votes = 0usize;
                 for item in &items {
-                    sum += item.percentage;
-                    min_p = min_p.min(item.percentage);
-                    max_p = max_p.max(item.percentage);
+                    let pct = item.percentage.clamp(0.0, 100.0);
+                    sum += pct;
+                    min_p = min_p.min(pct);
+                    max_p = max_p.max(pct);
                     if item.charging {
                         charging_votes += 1;
                     }
@@ -230,7 +274,7 @@ impl BatteryUsageHistory {
                 let avg = if items.is_empty() {
                     0.0
                 } else {
-                    sum / items.len() as f64
+                    (sum / items.len() as f64).clamp(0.0, 100.0)
                 };
                 HourlyBatteryBucket {
                     hour_epoch,
@@ -283,16 +327,23 @@ fn current_epoch_secs() -> u64 {
 
 /// Returns `true` when `sample` represents a meaningful change or sufficient elapsed time
 /// (`>= 60s`, `>= 1%` change, or charging state transition) to justify persisting `usage.json`.
+///
+/// Always returns `false` when `sample.percentage` is non-finite (`NaN` or `±Inf`).
 #[must_use]
 pub fn should_persist_usage_sample(
     last: Option<(u64, f64, bool)>,
     sample: &BatteryUsageSample,
 ) -> bool {
+    if !sample.percentage.is_finite() {
+        return false;
+    }
     let Some((last_ts, last_pct, last_charging)) = last else {
         return true;
     };
+    let percentage = sample.percentage.clamp(0.0, 100.0);
     sample.timestamp_secs.saturating_sub(last_ts) >= USAGE_PERSIST_MIN_INTERVAL_SECS
-        || (sample.percentage - last_pct).abs() >= USAGE_PERSIST_MIN_PCT_DELTA
+        || !last_pct.is_finite()
+        || (percentage - last_pct).abs() >= USAGE_PERSIST_MIN_PCT_DELTA
         || sample.charging != last_charging
 }
 
@@ -379,6 +430,9 @@ impl PowerService {
     /// Records a battery usage sample, updates 24h hourly buckets, and saves atomically to disk
     /// when a persistence path is configured.
     ///
+    /// Samples with a non-finite `percentage` (`NaN` or `±Inf`) are ignored without mutating
+    /// persisted history, returning the current 24h hourly buckets.
+    ///
     /// # Errors
     /// Returns [`ServiceError`] if persisting `usage.json` fails.
     pub fn record_usage_sample(
@@ -397,8 +451,13 @@ impl PowerService {
                 .usage_history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.record_sample(sample, now_secs);
-            (guard.clone(), guard.hourly_buckets(now_secs))
+            let recorded = guard.record_sample(sample, now_secs);
+            let buckets = guard.hourly_buckets(now_secs);
+            let snapshot_to_save = recorded.then(|| guard.clone());
+            (snapshot_to_save, buckets)
+        };
+        let Some(snapshot_to_save) = snapshot_to_save else {
+            return Ok(buckets);
         };
         if let Some(usage_path) = self.inner.usage_path.as_deref() {
             snapshot_to_save.save_atomic(usage_path)?;
@@ -433,14 +492,17 @@ impl PowerService {
             sample.percentage.clamp(0.0, 100.0),
             sample.charging,
         );
-        let (history_clone, buckets) = {
+        let Some((history_clone, buckets)) = ({
             let mut guard = self
                 .inner
                 .usage_history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.record_sample(sample, now_secs);
-            (guard.clone(), guard.hourly_buckets(now_secs))
+            guard
+                .record_sample(sample, now_secs)
+                .then(|| (guard.clone(), guard.hourly_buckets(now_secs)))
+        }) else {
+            return;
         };
         *self
             .inner
@@ -806,7 +868,7 @@ fn prop_i64(map: &HashMap<String, OwnedValue>, key: &str) -> Option<i64> {
 }
 
 fn prop_f64(map: &HashMap<String, OwnedValue>, key: &str) -> Option<f64> {
-    f64::try_from(map.get(key)?).ok()
+    f64::try_from(map.get(key)?).ok().filter(|v| v.is_finite())
 }
 
 #[cfg(test)]
@@ -872,5 +934,354 @@ mod tests {
         // Reloading from disk preserves persisted samples.
         let reloaded = BatteryUsageHistory::load(&usage_path);
         assert_eq!(reloaded.samples.len(), 2);
+    }
+
+    #[test]
+    fn record_sample_rejects_non_finite_percentage_on_empty_and_populated_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let now: u64 = 1_700_100_000;
+        let h1 = (now / SECONDS_PER_HOUR) * SECONDS_PER_HOUR;
+
+        // Empty history rejects NaN, +Inf, and -Inf without mutating or poisoning JSON.
+        let mut history = BatteryUsageHistory::default();
+        for bad_pct in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let accepted = history.record_sample(
+                BatteryUsageSample {
+                    timestamp_secs: h1,
+                    percentage: bad_pct,
+                    charging: false,
+                    energy_rate_w: 10.0,
+                },
+                now,
+            );
+            assert!(!accepted);
+            assert!(history.samples.is_empty());
+            assert!(history.hourly_buckets(now).is_empty());
+        }
+        history.save_atomic(&usage_path).expect("save empty");
+        assert!(BatteryUsageHistory::load(&usage_path).samples.is_empty());
+
+        // Populated history preserves valid samples and finite hourly buckets after bad samples.
+        assert!(history.record_sample(
+            BatteryUsageSample {
+                timestamp_secs: h1,
+                percentage: 60.0,
+                charging: false,
+                energy_rate_w: 12.0,
+            },
+            now,
+        ));
+        assert!(history.record_sample(
+            BatteryUsageSample {
+                timestamp_secs: h1 + 300,
+                percentage: 80.0,
+                charging: true,
+                energy_rate_w: 24.0,
+            },
+            now,
+        ));
+
+        for (idx, bad_pct) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .enumerate()
+        {
+            let accepted = history.record_sample(
+                BatteryUsageSample {
+                    timestamp_secs: h1 + 600 + (idx as u64) * 60,
+                    percentage: bad_pct,
+                    charging: false,
+                    energy_rate_w: 15.0,
+                },
+                now,
+            );
+            assert!(!accepted);
+        }
+
+        assert_eq!(history.samples.len(), 2);
+        let buckets = history.hourly_buckets(now);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].sample_count, 2);
+        assert!(buckets[0].avg_percentage.is_finite());
+        assert!(buckets[0].min_percentage.is_finite());
+        assert!(buckets[0].max_percentage.is_finite());
+        assert!((0.0..=100.0).contains(&buckets[0].avg_percentage));
+        assert!((buckets[0].avg_percentage - 70.0).abs() < 1e-6);
+        assert!((buckets[0].min_percentage - 60.0).abs() < 1e-6);
+        assert!((buckets[0].max_percentage - 80.0).abs() < 1e-6);
+
+        history.save_atomic(&usage_path).expect("save populated");
+        let raw = fs::read_to_string(&usage_path).expect("read json");
+        assert!(
+            !raw.contains("null"),
+            "persisted JSON must not contain null: {raw}"
+        );
+        let reloaded = BatteryUsageHistory::load(&usage_path);
+        assert_eq!(reloaded, history);
+    }
+
+    #[test]
+    fn record_sample_clamps_out_of_range_finite_percentages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let now: u64 = 1_700_100_000;
+        let h1 = (now / SECONDS_PER_HOUR) * SECONDS_PER_HOUR;
+
+        let mut history = BatteryUsageHistory::default();
+        assert!(history.record_sample(
+            BatteryUsageSample {
+                timestamp_secs: h1,
+                percentage: -10.0,
+                charging: false,
+                energy_rate_w: 5.0,
+            },
+            now,
+        ));
+        assert!(history.record_sample(
+            BatteryUsageSample {
+                timestamp_secs: h1 + 120,
+                percentage: 150.0,
+                charging: true,
+                energy_rate_w: 20.0,
+            },
+            now,
+        ));
+
+        assert_eq!(history.samples.len(), 2);
+        assert!((history.samples[0].percentage - 0.0).abs() < 1e-6);
+        assert!((history.samples[1].percentage - 100.0).abs() < 1e-6);
+
+        let buckets = history.hourly_buckets(now);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].sample_count, 2);
+        assert!((buckets[0].min_percentage - 0.0).abs() < 1e-6);
+        assert!((buckets[0].max_percentage - 100.0).abs() < 1e-6);
+        assert!((buckets[0].avg_percentage - 50.0).abs() < 1e-6);
+
+        history.save_atomic(&usage_path).expect("save clamped");
+        let reloaded = BatteryUsageHistory::load(&usage_path);
+        assert_eq!(reloaded, history);
+    }
+
+    #[test]
+    fn record_sample_normalizes_non_finite_energy_rate_for_json_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let now: u64 = 1_700_100_000;
+        let h1 = (now / SECONDS_PER_HOUR) * SECONDS_PER_HOUR;
+
+        let mut history = BatteryUsageHistory::default();
+        for (idx, bad_rate) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(history.record_sample(
+                BatteryUsageSample {
+                    timestamp_secs: h1 + (idx as u64) * 60,
+                    percentage: 55.0 + (idx as f64) * 10.0,
+                    charging: false,
+                    energy_rate_w: bad_rate,
+                },
+                now,
+            ));
+        }
+
+        assert_eq!(history.samples.len(), 3);
+        for sample in &history.samples {
+            assert!(sample.energy_rate_w.is_finite());
+            assert!((sample.energy_rate_w - 0.0).abs() < 1e-6);
+        }
+
+        history
+            .save_atomic(&usage_path)
+            .expect("save sanitized energy rates");
+        let raw = fs::read_to_string(&usage_path).expect("read json");
+        assert!(
+            !raw.contains("null"),
+            "persisted JSON must not contain null: {raw}"
+        );
+        let reloaded = BatteryUsageHistory::load(&usage_path);
+        assert_eq!(reloaded, history);
+    }
+
+    #[test]
+    fn hourly_buckets_and_save_atomic_sanitize_directly_inserted_non_finite_samples() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let now: u64 = 1_700_100_000;
+        let h1 = (now / SECONDS_PER_HOUR) * SECONDS_PER_HOUR;
+
+        let history = BatteryUsageHistory {
+            samples: vec![
+                BatteryUsageSample {
+                    timestamp_secs: h1,
+                    percentage: 40.0,
+                    charging: false,
+                    energy_rate_w: f64::NAN,
+                },
+                BatteryUsageSample {
+                    timestamp_secs: h1 + 60,
+                    percentage: f64::NAN,
+                    charging: false,
+                    energy_rate_w: 10.0,
+                },
+                BatteryUsageSample {
+                    timestamp_secs: h1 + 120,
+                    percentage: f64::INFINITY,
+                    charging: true,
+                    energy_rate_w: 10.0,
+                },
+                BatteryUsageSample {
+                    timestamp_secs: h1 + 180,
+                    percentage: 120.0,
+                    charging: true,
+                    energy_rate_w: f64::NEG_INFINITY,
+                },
+            ],
+        };
+
+        let buckets = history.hourly_buckets(now);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].sample_count, 2);
+        assert!((buckets[0].min_percentage - 40.0).abs() < 1e-6);
+        assert!((buckets[0].max_percentage - 100.0).abs() < 1e-6);
+        assert!((buckets[0].avg_percentage - 70.0).abs() < 1e-6);
+
+        history.save_atomic(&usage_path).expect("save sanitized");
+        let reloaded = BatteryUsageHistory::load(&usage_path);
+        assert_eq!(reloaded.samples.len(), 2);
+        assert!((reloaded.samples[0].percentage - 40.0).abs() < 1e-6);
+        assert!((reloaded.samples[0].energy_rate_w - 0.0).abs() < 1e-6);
+        assert!((reloaded.samples[1].percentage - 100.0).abs() < 1e-6);
+        assert!((reloaded.samples[1].energy_rate_w - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn save_atomic_clamps_directly_inserted_out_of_range_finite_percentages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let h1: u64 = (1_700_100_000 / SECONDS_PER_HOUR) * SECONDS_PER_HOUR;
+
+        let history = BatteryUsageHistory {
+            samples: vec![
+                BatteryUsageSample {
+                    timestamp_secs: h1,
+                    percentage: -10.0,
+                    charging: false,
+                    energy_rate_w: 8.5,
+                },
+                BatteryUsageSample {
+                    timestamp_secs: h1 + 60,
+                    percentage: 120.0,
+                    charging: true,
+                    energy_rate_w: 19.0,
+                },
+            ],
+        };
+
+        history
+            .save_atomic(&usage_path)
+            .expect("save clamped finite samples");
+        let raw = fs::read_to_string(&usage_path).expect("read persisted json");
+        let persisted: BatteryUsageHistory =
+            serde_json::from_str(&raw).expect("parse persisted json directly");
+        assert_eq!(persisted.samples.len(), 2);
+        assert!((persisted.samples[0].percentage - 0.0).abs() < 1e-6);
+        assert!((persisted.samples[0].energy_rate_w - 8.5).abs() < 1e-6);
+        assert!((persisted.samples[1].percentage - 100.0).abs() < 1e-6);
+        assert!((persisted.samples[1].energy_rate_w - 19.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn power_service_and_should_persist_reject_non_finite_samples() {
+        let now: u64 = 1_700_100_000;
+        let h1 = (now / SECONDS_PER_HOUR) * SECONDS_PER_HOUR;
+
+        for bad_pct in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad_sample = BatteryUsageSample {
+                timestamp_secs: h1 + 600,
+                percentage: bad_pct,
+                charging: true,
+                energy_rate_w: 10.0,
+            };
+            assert!(!should_persist_usage_sample(None, &bad_sample));
+            assert!(!should_persist_usage_sample(
+                Some((h1, 50.0, false)),
+                &bad_sample
+            ));
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let svc = PowerService::with_usage_path(usage_path.clone());
+
+        // Non-finite samples on an empty service leave history empty and do not write a file.
+        for bad_pct in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let buckets = svc
+                .record_usage_sample(
+                    BatteryUsageSample {
+                        timestamp_secs: h1,
+                        percentage: bad_pct,
+                        charging: false,
+                        energy_rate_w: 10.0,
+                    },
+                    now,
+                )
+                .expect("ignore bad sample on empty service");
+            assert!(buckets.is_empty());
+        }
+        assert!(!usage_path.exists());
+
+        // Valid sample persists cleanly.
+        let buckets = svc
+            .record_usage_sample(
+                BatteryUsageSample {
+                    timestamp_secs: h1,
+                    percentage: 72.0,
+                    charging: false,
+                    energy_rate_w: 14.0,
+                },
+                now,
+            )
+            .expect("record valid sample");
+        assert_eq!(buckets.len(), 1);
+        assert!((buckets[0].avg_percentage - 72.0).abs() < 1e-6);
+
+        // Non-finite samples after valid history keep buckets and persisted JSON intact.
+        for bad_pct in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let buckets = svc
+                .record_usage_sample(
+                    BatteryUsageSample {
+                        timestamp_secs: h1 + 300,
+                        percentage: bad_pct,
+                        charging: true,
+                        energy_rate_w: f64::NAN,
+                    },
+                    now,
+                )
+                .expect("ignore bad sample on populated service");
+            assert_eq!(buckets.len(), 1);
+            assert_eq!(buckets[0].sample_count, 1);
+            assert!((buckets[0].avg_percentage - 72.0).abs() < 1e-6);
+        }
+
+        let reloaded = BatteryUsageHistory::load(&usage_path);
+        assert_eq!(reloaded.samples.len(), 1);
+        assert!((reloaded.samples[0].percentage - 72.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prop_f64_rejects_non_finite_dbus_values() {
+        let mut map: HashMap<String, OwnedValue> = HashMap::new();
+        map.insert("finite".to_owned(), OwnedValue::from(42.5_f64));
+        map.insert("nan".to_owned(), OwnedValue::from(f64::NAN));
+        map.insert("inf".to_owned(), OwnedValue::from(f64::INFINITY));
+        map.insert("neg_inf".to_owned(), OwnedValue::from(f64::NEG_INFINITY));
+
+        assert_eq!(prop_f64(&map, "finite"), Some(42.5));
+        assert_eq!(prop_f64(&map, "nan"), None);
+        assert_eq!(prop_f64(&map, "inf"), None);
+        assert_eq!(prop_f64(&map, "neg_inf"), None);
+        assert_eq!(prop_f64(&map, "missing"), None);
     }
 }
