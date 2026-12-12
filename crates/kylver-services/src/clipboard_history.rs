@@ -149,13 +149,16 @@ impl ClipboardEntry {
     }
 }
 
-/// Returns `true` if `offered_mimes` contains `x-kde-passwordManagerHint`.
+/// Returns `true` if `offered_mimes` contains `x-kde-passwordManagerHint` (matched
+/// case-insensitively after trimming whitespace and stripping any optional MIME parameters).
 #[must_use]
 pub fn offers_sensitive_mime<S: AsRef<str>>(offered_mimes: &[S]) -> bool {
     offered_mimes.iter().any(|mime| {
         let trimmed = mime.as_ref().trim();
+        let base = trimmed.split(';').next().map_or(trimmed, str::trim);
         trimmed == PASSWORD_MANAGER_HINT_MIME
             || trimmed.eq_ignore_ascii_case(PASSWORD_MANAGER_HINT_MIME)
+            || base.eq_ignore_ascii_case(PASSWORD_MANAGER_HINT_MIME)
     })
 }
 
@@ -1323,6 +1326,13 @@ mod tests {
 
         let sensitive_mimes = ["text/plain", PASSWORD_MANAGER_HINT_MIME];
         assert!(offers_sensitive_mime(&sensitive_mimes));
+        assert!(offers_sensitive_mime(&[
+            "text/plain",
+            "X-KDE-PASSWORDMANAGERHINT"
+        ]));
+        assert!(offers_sensitive_mime(&[
+            "x-kde-passwordManagerHint;charset=utf-8"
+        ]));
         assert!(should_redact_clipboard_types(
             "text/plain;charset=utf-8\nx-kde-passwordManagerHint\n"
         ));

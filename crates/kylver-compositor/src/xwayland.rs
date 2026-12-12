@@ -1066,6 +1066,13 @@ impl XwmHandler for KylverState {
         mime_type: String,
         fd: OwnedFd,
     ) {
+        if self.core.is_locked() {
+            debug!(
+                ?selection,
+                "blocked X11 selection read while session is locked"
+            );
+            return;
+        }
         match selection {
             SelectionTarget::Clipboard => {
                 if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
@@ -1081,8 +1088,18 @@ impl XwmHandler for KylverState {
     }
 
     fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        if self.core.is_locked() {
+            debug!(
+                ?selection,
+                "ignored X11 selection update while session is locked"
+            );
+            return;
+        }
         match selection {
             SelectionTarget::Clipboard => {
+                self.clipboard_persistence.on_external_selection_taken_over(
+                    crate::data_control::offers_sensitive_mime(&mime_types),
+                );
                 set_data_device_selection(
                     &self.display_handle,
                     &self.seat,

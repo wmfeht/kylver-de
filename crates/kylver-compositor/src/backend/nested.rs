@@ -1953,6 +1953,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             if let Some(ref mut xw) = xwayland {
                 xw.dispatch(&mut state);
             }
+            let _ = state.poll_clipboard_persistence();
 
             // Reclaim GPU textures immediately for destroyed client `wl_buffer` objects.
             let evicted = state.take_evicted_client_buffers();

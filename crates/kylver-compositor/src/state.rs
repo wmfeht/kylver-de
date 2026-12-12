@@ -123,9 +123,11 @@ use smithay::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
                 default_action_chooser, set_data_device_focus,
             },
+            ext_data_control::DataControlState as ExtDataControlState,
             primary_selection::{
                 PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
             },
+            wlr_data_control::DataControlState as WlrDataControlState,
         },
         shell::xdg::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
@@ -148,6 +150,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     capture::{CaptureActionOutcome, CaptureManager},
+    data_control::ClipboardPersistenceStore,
     focus::FocusTarget,
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     idle::IdleTracker,
@@ -442,6 +445,7 @@ impl ClientData for ClientState {
     }
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
+        crate::data_control::note_wayland_client_disconnected();
         if self.is_trusted_shell {
             warn!(
                 ?client_id,
@@ -573,6 +577,13 @@ pub struct KylverState {
     pub data_device_state: DataDeviceState,
     /// `zwp_primary_selection_device_manager_v1` global state (middle-click paste).
     pub primary_selection_state: PrimarySelectionState,
+    /// `ext_data_control_manager_v1` global state (gated to unsandboxed clients).
+    pub ext_data_control_state: ExtDataControlState,
+    /// `zwlr_data_control_manager_v1` global state (gated to unsandboxed clients).
+    pub wlr_data_control_state: WlrDataControlState,
+    /// Bounded compositor-side clipboard persistence store with `x-kde-passwordManagerHint`
+    /// zero-leak protection.
+    pub clipboard_persistence: ClipboardPersistenceStore,
     /// `wp_viewporter` global state (critical for Chromium video/canvas/HiDPI scaling).
     pub viewporter_state: ViewporterState,
     /// `wp_single_pixel_buffer_v1` global state (used heavily by Chromium Ozone solid quads).
@@ -837,6 +848,17 @@ impl KylverState {
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
+        let ext_data_control_state = ExtDataControlState::new::<Self, _>(
+            &display_handle,
+            Some(&primary_selection_state),
+            |client| !client_is_sandboxed(client),
+        );
+        let wlr_data_control_state = WlrDataControlState::new::<Self, _>(
+            &display_handle,
+            Some(&primary_selection_state),
+            |client| !client_is_sandboxed(client),
+        );
+        let clipboard_persistence = ClipboardPersistenceStore::new();
         let viewporter_state = ViewporterState::new::<Self>(&display_handle);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&display_handle);
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&display_handle);
@@ -983,6 +1005,9 @@ impl KylverState {
             seat_state,
             data_device_state,
             primary_selection_state,
+            ext_data_control_state,
+            wlr_data_control_state,
+            clipboard_persistence,
             viewporter_state,
             single_pixel_buffer_state,
             fractional_scale_state,
@@ -6585,15 +6610,7 @@ impl SelectionHandler for KylverState {
         source: Option<SelectionSource>,
         _seat: Seat<Self>,
     ) {
-        if let Some(xwm) = self.xwm.as_mut() {
-            if let Some(source) = source {
-                if let Err(err) = xwm.new_selection(ty, Some(source.mime_types())) {
-                    debug!(?ty, error = %err, "failed to advertise Wayland selection to X11");
-                }
-            } else if let Err(err) = xwm.new_selection(ty, None) {
-                debug!(?ty, error = %err, "failed to clear X11 selection");
-            }
-        }
+        self.on_selection_changed(ty, source);
     }
 
     fn send_selection(
@@ -6604,6 +6621,10 @@ impl SelectionHandler for KylverState {
         _seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
+        if self.core.is_locked() {
+            debug!(?ty, %mime_type, "blocked selection send while session is locked");
+            return;
+        }
         match user_data {
             SelectionOrigin::XWayland(_xwm) => {
                 if let (Some(xwm), Some(loop_handle)) =
@@ -6613,8 +6634,8 @@ impl SelectionHandler for KylverState {
                     debug!(?ty, error = %err, "failed to forward X11 selection to Wayland");
                 }
             }
-            SelectionOrigin::CompositorPersisted(_generation) => {
-                // Handled by WP-05-1's compositor-side clipboard persistence store.
+            SelectionOrigin::CompositorPersisted(generation) => {
+                self.on_send_persisted_selection(*generation, &mime_type, fd);
             }
         }
     }
