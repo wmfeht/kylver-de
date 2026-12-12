@@ -149,6 +149,12 @@ pub enum ExtensionCapability {
     /// Invoke and monitor native compositor screen/video capture.
     #[serde(rename = "capture", alias = "Capture")]
     Capture,
+    /// Authenticate PolicyKit1 prompts and LUKS drive unlock requests.
+    #[serde(rename = "polkit", alias = "Polkit")]
+    Polkit,
+    /// Interact with XDG Desktop Portal ScreenCast source-picker requests.
+    #[serde(rename = "portal", alias = "Portal")]
+    Portal,
 }
 
 impl ExtensionCapability {
@@ -181,6 +187,8 @@ impl ExtensionCapability {
             Self::Timer => "timer",
             Self::Ui => "ui",
             Self::Capture => "capture",
+            Self::Polkit => "polkit",
+            Self::Portal => "portal",
         }
     }
 }
