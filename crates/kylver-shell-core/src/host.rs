@@ -15,8 +15,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use calloop::EventLoop;
 use calloop::channel::{self, Channel, Event as ChannelEvent, Sender};
+use calloop::generic::Generic;
+use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
 use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource};
 use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
@@ -38,6 +39,7 @@ use crate::overlay_host::{
     BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager, TooltipRequest,
 };
 use crate::panel_runtime::PanelRuntimeError;
+use crate::signals::ShutdownSignalWatcher;
 use crate::surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, DEFAULT_OUTPUT_HEIGHT,
     DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent, OutputInfo, PanelDriver, PanelRole,
@@ -76,6 +78,9 @@ pub enum ShellHostError {
     /// Initializing or dispatching the `calloop` event loop failed.
     #[error("event loop error: {0}")]
     EventLoop(#[from] calloop::Error),
+    /// Installing or polling the POSIX shutdown signal watcher failed.
+    #[error("POSIX signal watcher error: {0}")]
+    Signal(std::io::Error),
 }
 
 /// Internal transport-agnostic panel surface identifier.
@@ -151,6 +156,7 @@ trait HostTransport {
     fn reload_theme(&self);
     fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str);
     fn capture_request(&self, action: &str, args_json: &str);
+    fn quit_session(&self) -> bool;
 }
 
 impl HostTransport for WaylandShellState {
@@ -224,6 +230,10 @@ impl HostTransport for WaylandShellState {
 
     fn capture_request(&self, action: &str, args_json: &str) {
         WaylandShellState::capture_request(self, action, args_json);
+    }
+
+    fn quit_session(&self) -> bool {
+        WaylandShellState::quit_session(self)
     }
 }
 
@@ -371,11 +381,12 @@ impl ShellHost {
     }
 
     /// Connects to the compositor via `WAYLAND_SOCKET` or `WAYLAND_DISPLAY` and runs the shell
-    /// `calloop` event loop until [`ShellAction::Quit`] or compositor disconnect.
+    /// `calloop` event loop until [`ShellAction::Quit`], [`ShellAction::QuitSession`], a POSIX
+    /// shutdown signal (`SIGTERM`, `SIGINT`, `SIGHUP`), or compositor disconnect.
     ///
     /// # Errors
-    /// Returns [`ShellHostError`] if connecting, binding `kylver_shell_manager_v1`, or running
-    /// the event loop fails.
+    /// Returns [`ShellHostError`] if connecting, binding `kylver_shell_manager_v1`, installing
+    /// signal handlers, or running the event loop fails.
     pub fn run(self) -> Result<(), ShellHostError> {
         let client = WaylandShellClient::connect_to_env()?;
         self.run_with_client(client)
@@ -385,7 +396,8 @@ impl ShellHost {
     /// socketpair integration tests).
     ///
     /// # Errors
-    /// Returns [`ShellHostError`] if initial protocol setup or loop dispatch fails.
+    /// Returns [`ShellHostError`] if initial protocol setup, signal handler installation, or loop
+    /// dispatch fails.
     pub fn run_with_connection(self, connection: Connection) -> Result<(), ShellHostError> {
         let client = WaylandShellClient::from_connection(connection)?;
         self.run_with_client(client)
@@ -395,6 +407,9 @@ impl ShellHost {
         let (connection, event_queue, wayland_state) = client.into_parts();
         let mut event_loop: EventLoop<HostRuntime<WaylandShellState>> = EventLoop::try_new()?;
         let loop_handle = event_loop.handle();
+
+        let signal_watcher =
+            Arc::new(ShutdownSignalWatcher::install().map_err(ShellHostError::Signal)?);
 
         let action_rx = self
             .action_rx
@@ -431,6 +446,7 @@ impl ShellHost {
             bar_hidden: false,
             held_repeat: None,
             should_quit: false,
+            session_quit_requested: false,
             #[cfg(test)]
             settings_socket_override: None,
             #[cfg(test)]
@@ -470,11 +486,32 @@ impl ShellHost {
             )
             .map_err(|err| err.error)?;
 
+        let action_conn = connection.clone();
         loop_handle
             .insert_source(
                 action_rx,
-                |event, _, rt: &mut HostRuntime<WaylandShellState>| match event {
-                    ChannelEvent::Msg(action) => rt.handle_action(action),
+                move |event, _, rt: &mut HostRuntime<WaylandShellState>| match event {
+                    ChannelEvent::Msg(action) => {
+                        let is_quit_session = matches!(action, ShellAction::QuitSession);
+                        rt.handle_action(action);
+                        if is_quit_session
+                            && rt.session_quit_requested
+                            && let Err(err) = action_conn.flush()
+                        {
+                            if is_would_block(&err) {
+                                tracing::debug!(
+                                    error = %err,
+                                    "Wayland flush after quit_session returned WouldBlock; retrying on event loop"
+                                );
+                            } else {
+                                tracing::info!(
+                                    error = %err,
+                                    "Wayland flush after quit_session saw closed socket; exiting shell"
+                                );
+                                rt.should_quit = true;
+                            }
+                        }
+                    }
                     ChannelEvent::Closed => rt.should_quit = true,
                 },
             )
@@ -491,39 +528,114 @@ impl ShellHost {
             )
             .map_err(|err| err.error)?;
 
-        sd_notify_ready("kylver-shell running");
+        register_signal_source(&loop_handle, signal_watcher)?;
 
-        let mut loop_result = Ok(());
-        while !runtime.should_quit {
-            let timeout = runtime.next_timeout(Instant::now());
-            if let Err(err) = event_loop.dispatch(timeout, &mut runtime) {
+        run_event_loop(&mut event_loop, &mut runtime, || connection.flush())
+    }
+}
+
+fn is_would_block(err: &wayland_client::backend::WaylandError) -> bool {
+    matches!(
+        err,
+        wayland_client::backend::WaylandError::Io(io_err)
+            if io_err.kind() == std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn register_signal_source<T: HostTransport>(
+    loop_handle: &LoopHandle<'_, HostRuntime<T>>,
+    watcher: Arc<ShutdownSignalWatcher>,
+) -> Result<(), ShellHostError> {
+    let poll_fd = watcher.poll_fd().map_err(ShellHostError::Signal)?;
+    loop_handle
+        .insert_source(
+            Generic::new(poll_fd, Interest::READ, Mode::Level),
+            move |_, _, rt: &mut HostRuntime<T>| {
+                let (signal, eof) = watcher.drain_signal_status();
+                if let Some(signal) = signal {
+                    tracing::info!(
+                        signal = signal.as_str(),
+                        "received POSIX shutdown signal; shutting down kylver-shell cleanly"
+                    );
+                    rt.should_quit = true;
+                }
+                if eof {
+                    Ok(PostAction::Remove)
+                } else {
+                    Ok(PostAction::Continue)
+                }
+            },
+        )
+        .map_err(|err| ShellHostError::EventLoop(err.error))?;
+    Ok(())
+}
+
+fn run_event_loop<T: HostTransport>(
+    event_loop: &mut EventLoop<'_, HostRuntime<T>>,
+    runtime: &mut HostRuntime<T>,
+    mut flush_wayland: impl FnMut() -> Result<(), wayland_client::backend::WaylandError>,
+) -> Result<(), ShellHostError> {
+    sd_notify_ready("kylver-shell running");
+
+    let mut loop_result = Ok(());
+    while !runtime.should_quit {
+        let timeout = runtime.next_timeout(Instant::now());
+        if let Err(err) = event_loop.dispatch(timeout, runtime) {
+            if runtime.session_quit_requested {
+                tracing::info!(
+                    error = %err,
+                    "Wayland compositor disconnected after quit_session; shutting down shell cleanly"
+                );
+            } else {
                 tracing::warn!(error = %err, "Wayland/calloop dispatch ended; shutting down shell");
                 loop_result = Err(ShellHostError::EventLoop(err));
-                break;
             }
-
-            let now = Instant::now();
-            runtime.tick_timers(now);
-            runtime.process_wayland_events();
-            runtime.commit_pending_frames();
-            let _ = reap_exited_children();
-            reap_host_children();
-
-            if let Err(err) = connection.flush() {
-                tracing::warn!(error = %err, "Wayland connection closed; shutting down shell");
-                break;
-            }
+            break;
         }
-
-        sd_notify_stopping();
-        runtime.shutdown();
-        let _ = connection.flush();
 
         if runtime.should_quit {
-            Ok(())
-        } else {
-            loop_result
+            break;
         }
+
+        let now = Instant::now();
+        runtime.tick_timers(now);
+        runtime.process_wayland_events();
+        runtime.commit_pending_frames();
+        let _ = reap_exited_children();
+        reap_host_children();
+
+        if runtime.should_quit {
+            break;
+        }
+
+        if let Err(err) = flush_wayland() {
+            if is_would_block(&err) {
+                tracing::debug!(
+                    error = %err,
+                    "Wayland flush returned WouldBlock; continuing event loop"
+                );
+                continue;
+            }
+            if runtime.session_quit_requested {
+                tracing::info!(
+                    error = %err,
+                    "Wayland connection closed after quit_session; shutting down shell cleanly"
+                );
+            } else {
+                tracing::warn!(error = %err, "Wayland connection closed; shutting down shell");
+            }
+            break;
+        }
+    }
+
+    sd_notify_stopping();
+    runtime.shutdown();
+    let _ = flush_wayland();
+
+    if runtime.should_quit || runtime.session_quit_requested {
+        Ok(())
+    } else {
+        loop_result
     }
 }
 
@@ -546,6 +658,7 @@ struct HostRuntime<T: HostTransport> {
     bar_hidden: bool,
     held_repeat: Option<HeldRepeatKey>,
     should_quit: bool,
+    session_quit_requested: bool,
     #[cfg(test)]
     settings_socket_override: Option<PathBuf>,
     #[cfg(test)]
@@ -1549,6 +1662,19 @@ impl<T: HostTransport> HostRuntime<T> {
             ShellAction::Quit => {
                 self.should_quit = true;
             }
+            ShellAction::QuitSession => {
+                if self.wayland.quit_session() {
+                    self.session_quit_requested = true;
+                    tracing::info!(
+                        "sent quit_session to compositor; waiting for compositor disconnect"
+                    );
+                } else {
+                    tracing::warn!(
+                        "quit_session unavailable on compositor transport; falling back to shell exit"
+                    );
+                    self.should_quit = true;
+                }
+            }
         }
     }
 
@@ -2509,6 +2635,7 @@ mod tests {
         geometries: Vec<(String, (i32, i32, u32, u32))>,
         visibilities: Vec<(String, bool)>,
         shell_replies: Vec<(u32, bool, String)>,
+        quit_session_calls: usize,
     }
 
     struct MockPanelHandle {
@@ -2568,6 +2695,7 @@ mod tests {
         events: VecDeque<WaylandEvent>,
         surface_to_panel: HashMap<SurfaceKey, String>,
         repeat_info: KeyRepeatInfo,
+        quit_session_supported: bool,
         records: Arc<Mutex<MockRecords>>,
     }
 
@@ -2583,6 +2711,7 @@ mod tests {
                         rate_hz: 20,
                         delay_ms: 50,
                     },
+                    quit_session_supported: true,
                     records: Arc::clone(&records),
                 },
                 records,
@@ -2650,6 +2779,14 @@ mod tests {
         }
 
         fn capture_request(&self, _action: &str, _args_json: &str) {}
+
+        fn quit_session(&self) -> bool {
+            self.records
+                .lock()
+                .expect("records lock")
+                .quit_session_calls += 1;
+            self.quit_session_supported
+        }
     }
 
     #[derive(Default)]
@@ -2718,6 +2855,7 @@ mod tests {
             bar_hidden: false,
             held_repeat: None,
             should_quit: false,
+            session_quit_requested: false,
             settings_socket_override: None,
             settings_bin_override: None,
         };
@@ -3143,6 +3281,7 @@ kinds = ["service"]
             bar_hidden: false,
             held_repeat: None,
             should_quit: false,
+            session_quit_requested: false,
             settings_socket_override: None,
             settings_bin_override: None,
         };
@@ -3499,5 +3638,324 @@ kinds = ["service"]
                 .any(|(k, v)| k == std::ffi::OsStr::new("DISPLAY") && v.is_none()),
             "when XWayland is unavailable, DISPLAY must be cleared instead of leaking a host DISPLAY"
         );
+    }
+
+    #[test]
+    fn host_runtime_quit_session_forwards_to_transport_without_premature_exit_and_falls_back_on_v1()
+    {
+        // 1. Compositor supports v2 `quit_session`: must forward request without prematurely
+        // setting `should_quit`, preventing supervisor respawn races before compositor shutdown.
+        let (mut host_v2, records_v2) = new_test_host(DisplayCutouts::empty());
+        host_v2.wayland.quit_session_supported = true;
+        host_v2.handle_action(ShellAction::QuitSession);
+
+        assert_eq!(
+            records_v2.lock().expect("records lock").quit_session_calls,
+            1
+        );
+        assert!(host_v2.session_quit_requested);
+        assert!(
+            !host_v2.should_quit,
+            "v2 quit_session must wait for compositor disconnect instead of exiting prematurely"
+        );
+
+        // 2. Older v1 / unbound compositor: `quit_session()` returns false -> fall back to local exit.
+        let (mut host_v1, records_v1) = new_test_host(DisplayCutouts::empty());
+        host_v1.wayland.quit_session_supported = false;
+        host_v1.handle_action(ShellAction::QuitSession);
+
+        assert_eq!(
+            records_v1.lock().expect("records lock").quit_session_calls,
+            1
+        );
+        assert!(!host_v1.session_quit_requested);
+        assert!(
+            host_v1.should_quit,
+            "v1 fallback must set should_quit when quit_session cannot be sent"
+        );
+
+        // 3. `ShellAction::Quit` retains local shell exit behavior without invoking `quit_session`.
+        let (mut host_local, records_local) = new_test_host(DisplayCutouts::empty());
+        host_local.handle_action(ShellAction::Quit);
+        assert_eq!(
+            records_local
+                .lock()
+                .expect("records lock")
+                .quit_session_calls,
+            0
+        );
+        assert!(!host_local.session_quit_requested);
+        assert!(host_local.should_quit);
+    }
+
+    #[test]
+    fn shell_host_event_loop_exits_cleanly_on_calloop_signal_pipe_event() {
+        use crate::signals::ReceivedSignal;
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        let bar_spec = SurfaceSpec::bar("bar:DP-1", BarEdge::Top, 30.0);
+        runtime
+            .mount_panel(build_mock_panel(bar_spec, "DP-1"), None)
+            .expect("mount bar panel");
+        assert_eq!(runtime.panels.len(), 1);
+
+        let mut event_loop: EventLoop<HostRuntime<MockHostTransport>> =
+            EventLoop::try_new().expect("create event loop");
+        let (watcher, trigger) = ShutdownSignalWatcher::new_pipe_only().expect("pipe-only watcher");
+        register_signal_source(&event_loop.handle(), Arc::new(watcher))
+            .expect("register signal source");
+
+        let sender_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            trigger
+                .trigger(ReceivedSignal::Term)
+                .expect("trigger SIGTERM on pipe");
+        });
+
+        let mut flushes = 0usize;
+        let result = run_event_loop(&mut event_loop, &mut runtime, || {
+            flushes += 1;
+            Ok(())
+        });
+        sender_thread.join().expect("signal sender thread finished");
+
+        assert!(
+            result.is_ok(),
+            "ShellHost event loop must exit cleanly with Ok(()) on POSIX signal: {result:?}"
+        );
+        assert!(runtime.should_quit);
+        assert!(
+            runtime.panels.is_empty(),
+            "runtime.shutdown() must tear down mounted panels on signal exit"
+        );
+        assert_eq!(
+            records.lock().expect("records lock").destroyed_panels,
+            vec!["bar:DP-1".to_owned()]
+        );
+        assert!(
+            flushes >= 1,
+            "final Wayland flush must execute during signal shutdown"
+        );
+    }
+
+    #[test]
+    fn shell_host_event_loop_exits_cleanly_on_compositor_disconnect_after_quit_session() {
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        let (action_tx, action_rx) = channel::channel::<ShellAction>();
+        let mut event_loop: EventLoop<HostRuntime<MockHostTransport>> =
+            EventLoop::try_new().expect("create event loop");
+        event_loop
+            .handle()
+            .insert_source(
+                action_rx,
+                |event, _, rt: &mut HostRuntime<MockHostTransport>| match event {
+                    ChannelEvent::Msg(action) => rt.handle_action(action),
+                    ChannelEvent::Closed => rt.should_quit = true,
+                },
+            )
+            .expect("insert action source");
+
+        action_tx
+            .send(ShellAction::QuitSession)
+            .expect("queue QuitSession");
+
+        let mut flush_calls = 0usize;
+        let result = run_event_loop(&mut event_loop, &mut runtime, || {
+            flush_calls += 1;
+            if flush_calls == 1 {
+                // Simulate compositor closing the Wayland socket right after receiving quit_session.
+                Err(wayland_client::backend::WaylandError::Io(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "compositor exited"),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(
+            result.is_ok(),
+            "compositor disconnect after QuitSession must return Ok(()): {result:?}"
+        );
+        assert_eq!(records.lock().expect("records lock").quit_session_calls, 1);
+        assert!(runtime.session_quit_requested);
+        assert!(!runtime.should_quit);
+    }
+
+    #[test]
+    fn shell_host_event_loop_dispatch_error_after_quit_session_returns_ok_and_shuts_down() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        let bar_spec = SurfaceSpec::bar("bar:DP-1", BarEdge::Top, 30.0);
+        runtime
+            .mount_panel(build_mock_panel(bar_spec, "DP-1"), None)
+            .expect("mount bar panel");
+        assert_eq!(runtime.panels.len(), 1);
+
+        let (action_tx, action_rx) = channel::channel::<ShellAction>();
+        let (disconnect_read, mut disconnect_write) = UnixStream::pair().expect("socketpair");
+        disconnect_read
+            .set_nonblocking(true)
+            .expect("nonblocking read end");
+
+        let mut event_loop: EventLoop<HostRuntime<MockHostTransport>> =
+            EventLoop::try_new().expect("create event loop");
+        event_loop
+            .handle()
+            .insert_source(
+                action_rx,
+                |event, _, rt: &mut HostRuntime<MockHostTransport>| match event {
+                    ChannelEvent::Msg(action) => rt.handle_action(action),
+                    ChannelEvent::Closed => rt.should_quit = true,
+                },
+            )
+            .expect("insert action source");
+        event_loop
+            .handle()
+            .insert_source(
+                Generic::new(disconnect_read, Interest::READ, Mode::Level),
+                |_, _, _: &mut HostRuntime<MockHostTransport>| -> std::io::Result<PostAction> {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "compositor disconnected",
+                    ))
+                },
+            )
+            .expect("insert failing dispatch source");
+
+        action_tx
+            .send(ShellAction::QuitSession)
+            .expect("queue QuitSession");
+
+        let mut flush_calls = 0usize;
+        let result = run_event_loop(&mut event_loop, &mut runtime, || {
+            flush_calls += 1;
+            if flush_calls == 1 {
+                // Trigger the dispatch BrokenPipe error on the next iteration after QuitSession.
+                disconnect_write
+                    .write_all(b"X")
+                    .expect("wake failing dispatch source");
+            }
+            Ok(())
+        });
+
+        assert!(
+            result.is_ok(),
+            "dispatch error after QuitSession must exit cleanly with Ok(()): {result:?}"
+        );
+        assert!(runtime.session_quit_requested);
+        assert!(!runtime.should_quit);
+        assert!(
+            runtime.panels.is_empty(),
+            "runtime.shutdown() must tear down mounted panels on post-QuitSession dispatch error"
+        );
+        let rec = records.lock().expect("records lock");
+        assert_eq!(rec.quit_session_calls, 1);
+        assert_eq!(rec.destroyed_panels, vec!["bar:DP-1".to_owned()]);
+    }
+
+    #[test]
+    fn shell_host_event_loop_dispatch_error_without_quit_session_returns_err_and_shuts_down() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        let bar_spec = SurfaceSpec::bar("bar:DP-1", BarEdge::Top, 30.0);
+        runtime
+            .mount_panel(build_mock_panel(bar_spec, "DP-1"), None)
+            .expect("mount bar panel");
+        assert_eq!(runtime.panels.len(), 1);
+
+        let (disconnect_read, mut disconnect_write) = UnixStream::pair().expect("socketpair");
+        disconnect_read
+            .set_nonblocking(true)
+            .expect("nonblocking read end");
+        disconnect_write
+            .write_all(b"X")
+            .expect("wake failing dispatch source");
+
+        let mut event_loop: EventLoop<HostRuntime<MockHostTransport>> =
+            EventLoop::try_new().expect("create event loop");
+        event_loop
+            .handle()
+            .insert_source(
+                Generic::new(disconnect_read, Interest::READ, Mode::Level),
+                |_, _, _: &mut HostRuntime<MockHostTransport>| -> std::io::Result<PostAction> {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "compositor disconnected",
+                    ))
+                },
+            )
+            .expect("insert failing dispatch source");
+
+        let result = run_event_loop(&mut event_loop, &mut runtime, || Ok(()));
+
+        assert!(
+            matches!(result, Err(ShellHostError::EventLoop(_))),
+            "unexpected dispatch error without QuitSession must return Err(ShellHostError::EventLoop(_)): {result:?}"
+        );
+        assert!(!runtime.session_quit_requested);
+        assert!(!runtime.should_quit);
+        assert!(
+            runtime.panels.is_empty(),
+            "runtime.shutdown() must still tear down mounted panels on dispatch error"
+        );
+        let rec = records.lock().expect("records lock");
+        assert_eq!(rec.quit_session_calls, 0);
+        assert_eq!(rec.destroyed_panels, vec!["bar:DP-1".to_owned()]);
+    }
+
+    #[test]
+    fn shell_host_event_loop_continues_on_wayland_flush_would_block() {
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        let (action_tx, action_rx) = channel::channel::<ShellAction>();
+        let mut event_loop: EventLoop<HostRuntime<MockHostTransport>> =
+            EventLoop::try_new().expect("create event loop");
+        event_loop
+            .handle()
+            .insert_source(
+                action_rx,
+                |event, _, rt: &mut HostRuntime<MockHostTransport>| match event {
+                    ChannelEvent::Msg(action) => rt.handle_action(action),
+                    ChannelEvent::Closed => rt.should_quit = true,
+                },
+            )
+            .expect("insert action source");
+
+        action_tx
+            .send(ShellAction::QuitSession)
+            .expect("queue QuitSession");
+
+        let mut flush_calls = 0usize;
+        let result = run_event_loop(&mut event_loop, &mut runtime, || {
+            flush_calls += 1;
+            match flush_calls {
+                1 => {
+                    // Simulate temporary send-buffer backpressure; loop must continue, not exit.
+                    action_tx
+                        .send(ShellAction::RequestRedraw)
+                        .expect("queue follow-up action");
+                    Err(wayland_client::backend::WaylandError::Io(
+                        std::io::Error::new(std::io::ErrorKind::WouldBlock, "send buffer full"),
+                    ))
+                }
+                2 => Err(wayland_client::backend::WaylandError::Io(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "compositor exited"),
+                )),
+                _ => Ok(()),
+            }
+        });
+
+        assert!(
+            result.is_ok(),
+            "WouldBlock followed by post-QuitSession disconnect must return Ok(()): {result:?}"
+        );
+        assert!(
+            flush_calls >= 2,
+            "run_event_loop must continue after WouldBlock instead of breaking on first flush"
+        );
+        assert_eq!(records.lock().expect("records lock").quit_session_calls, 1);
     }
 }

@@ -7,6 +7,7 @@ pub mod host;
 pub mod luau_host;
 pub mod overlay_host;
 pub mod panel_runtime;
+pub mod signals;
 pub mod surface;
 pub mod wayland;
 
@@ -36,6 +37,7 @@ pub use overlay_host::{
 pub use panel_runtime::{
     ComponentPanelDriver, CpuPanelRuntime, PanelRuntimeError, RunePanelComponent,
 };
+pub use signals::{ReceivedSignal, ShutdownSignalWatcher, SignalTrigger};
 pub use surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, ComponentHost,
     DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent, OutputInfo,
