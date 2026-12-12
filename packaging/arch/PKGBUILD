@@ -1,0 +1,66 @@
+# Maintainer: Kylver Contributors <https://github.com/wmfeht/kylver-de>
+pkgname=kylver-de
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Kylver Wayland Desktop Environment (compositor, out-of-process shell, settings, CLI)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/wmfeht/kylver-de"
+license=('MIT')
+depends=(
+  'vulkan-icd-loader'
+  'mesa'
+  'libinput'
+  'seatd'
+  'systemd'
+  'xorg-xwayland'
+  'pipewire'
+  'wireplumber'
+  'wl-clipboard'
+  'polkit'
+)
+makedepends=(
+  'cargo'
+  'rust'
+  'pkgconf'
+  'wayland-protocols'
+)
+optdepends=(
+  'gnome-keyring: secret service and keyring integration'
+  'ffmpeg: screen recording and video capture'
+  'fcitx5: input method editor (IME) support'
+)
+provides=('kylver' 'kylver-shell' 'kylver-settings' 'kylverctl')
+conflicts=('kylver-de-git')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked \
+    -p kylver \
+    -p kylver-shell \
+    -p kylver-settings \
+    -p kylverctl
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo run --release --locked -p xtask -- install \
+    --destdir "$pkgdir" \
+    --prefix /usr \
+    --skip-build
+  if [[ -f LICENSE ]]; then
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

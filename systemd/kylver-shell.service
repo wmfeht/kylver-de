@@ -2,17 +2,21 @@
 Description=Kylver Out-of-Process Desktop Shell
 Documentation=https://github.com/wmfeht/kylver-de
 PartOf=kylver-session.target
-After=kylver.service
 BindsTo=kylver.service
+After=kylver.service graphical-session.target
+Conflicts=mako.service dunst.service swaync.service hokum.service
 ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=notify
 ExecStart=/usr/bin/kylver-shell
 Restart=on-failure
-RestartSec=1
-TimeoutStartSec=15
-TimeoutStopSec=5
+RestartSec=1s
+TimeoutStartSec=15s
+TimeoutStopSec=5s
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=RUST_LOG=kylver_shell=info,kylver_shell_core=info,kylver_shell_ui=info,kylver_services=info,kylver_luau=info
 
 [Install]
 WantedBy=kylver-session.target
