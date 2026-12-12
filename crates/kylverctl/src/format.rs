@@ -5,8 +5,9 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureStatusSnapshot, CompositorSnapshot, ControlRequest,
-    ControlResponse, DecorationCommand, IpcError, LauncherAction, MonitorCommand, OutputSummary,
-    OverviewAction, PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
+    ControlResponse, DecorationCommand, IpcError, LauncherAction, MonitorCommand,
+    NightLightCommand, NightLightSnapshot, OutputSummary, OverviewAction, PanelSummary,
+    ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
@@ -64,6 +65,9 @@ pub fn format_response(
         ControlRequest::Monitor {
             command: MonitorCommand::Get { .. },
         } => format_monitor_get(message.as_deref(), data.as_ref()),
+        ControlRequest::NightLight {
+            command: NightLightCommand::Get,
+        } => format_night_light_status(message.as_deref(), data.as_ref()),
         ControlRequest::Capture {
             action: CaptureAction::Status,
         } => format_capture_status(message.as_deref(), data.as_ref()),
@@ -266,6 +270,22 @@ fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
         "Theme:      {theme_name} (roundness: {}%)",
         snapshot.roundness_percent
     );
+
+    if let Some(ref nl) = snapshot.night_light {
+        let nl_state = if !nl.enabled {
+            "off"
+        } else if nl.active {
+            "on"
+        } else {
+            "standby"
+        };
+        let _ = writeln!(
+            out,
+            "NightLight: {nl_state} ({}K, mode: {})",
+            nl.effective_kelvin,
+            non_empty_or(&nl.mode, "off"),
+        );
+    }
 
     let _ = writeln!(out, "Outputs:    {}", snapshot.outputs.len());
     if !snapshot.outputs.is_empty() {
@@ -829,7 +849,13 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             MonitorCommand::Get { .. } => "No monitor found.".to_owned(),
             MonitorCommand::Set { name, .. } => format!("Updated monitor {name}"),
         },
-        ControlRequest::NightLight { .. } => "Night Light updated".to_owned(),
+        ControlRequest::NightLight { command } => match command {
+            NightLightCommand::Get => "Night Light status ok".to_owned(),
+            NightLightCommand::On => "Night Light enabled".to_owned(),
+            NightLightCommand::Off => "Night Light disabled".to_owned(),
+            NightLightCommand::Toggle => "Toggled Night Light".to_owned(),
+            NightLightCommand::Set { .. } => "Night Light updated".to_owned(),
+        },
         ControlRequest::ShellList => "No shell panels registered.".to_owned(),
         ControlRequest::ShellShow { id } => format!("Shown panel {id}"),
         ControlRequest::ShellHide { id } => format!("Hidden panel {id}"),
@@ -852,6 +878,45 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         },
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }
+}
+
+fn format_night_light_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(nl) = data.and_then(|v| serde_json::from_value::<NightLightSnapshot>(v.clone()).ok())
+    else {
+        return fallback_text(message, data, "Night Light: off");
+    };
+
+    let state_label = if !nl.enabled {
+        "off"
+    } else if nl.active {
+        "on (active)"
+    } else {
+        "on (daytime)"
+    };
+    let backend_label = if nl.hardware_ctm_active {
+        "hardware CTM"
+    } else if nl.active {
+        "shader CTM"
+    } else {
+        "idle"
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "State:       {state_label}");
+    let _ = writeln!(out, "Mode:        {}", non_empty_or(&nl.mode, "off"));
+    let _ = writeln!(
+        out,
+        "Temperature: {}K (target: {}K)",
+        nl.effective_kelvin, nl.target_night_kelvin
+    );
+    let _ = writeln!(out, "Backend:     {backend_label}");
+    if !nl.yielded_outputs.is_empty() {
+        let _ = writeln!(out, "Yielded:     {}", nl.yielded_outputs.join(", "));
+    }
+    if let Some(ts) = nl.next_transition_unix {
+        let _ = writeln!(out, "Next Change: unix {ts}");
+    }
+    out.trim_end().to_owned()
 }
 
 fn format_capture_status(message: Option<&str>, data: Option<&Value>) -> String {
@@ -1598,6 +1663,76 @@ mod tests {
         assert_eq!(
             parsed["checks"][1]["remediation"],
             "Add --external-shell to ExecStart="
+        );
+    }
+
+    #[test]
+    fn formats_night_light_status_and_actions() {
+        let snap = NightLightSnapshot {
+            enabled: true,
+            active: true,
+            mode: "auto-solar".to_owned(),
+            effective_kelvin: 3400,
+            target_night_kelvin: 3400,
+            hardware_ctm_active: true,
+            yielded_outputs: vec!["DP-1".to_owned()],
+            next_transition_unix: Some(1_742_500_000),
+        };
+        let resp = ControlResponse::ok_data(
+            "night-light",
+            serde_json::to_value(&snap).expect("serialize night light snapshot"),
+        );
+        let req = ControlRequest::NightLight {
+            command: NightLightCommand::Get,
+        };
+        let human = format_response(&req, &resp, false).expect("human night-light status");
+        assert!(human.contains("State:       on (active)"));
+        assert!(human.contains("Mode:        auto-solar"));
+        assert!(human.contains("Temperature: 3400K (target: 3400K)"));
+        assert!(human.contains("Backend:     hardware CTM"));
+        assert!(human.contains("Yielded:     DP-1"));
+        assert!(human.contains("Next Change: unix 1742500000"));
+
+        let json_out = format_response(&req, &resp, true).expect("json night-light status");
+        let parsed: ControlResponse = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed, resp);
+
+        let empty_ok = ControlResponse::Ok {
+            message: None,
+            data: None,
+        };
+        assert_eq!(
+            format_response(
+                &ControlRequest::NightLight {
+                    command: NightLightCommand::On,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("night-light on"),
+            "Night Light enabled"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::NightLight {
+                    command: NightLightCommand::Off,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("night-light off"),
+            "Night Light disabled"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::NightLight {
+                    command: NightLightCommand::Toggle,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("night-light toggle"),
+            "Toggled Night Light"
         );
     }
 }

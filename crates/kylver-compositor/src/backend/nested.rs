@@ -46,7 +46,7 @@ use winit::{
 use crate::{
     CompositorConfig, SdNotifyGuard, ShellOwnershipMode, ShellSupervisor,
     autostart::AutostartRunner,
-    backend::scene::{StageBRenderOptions, StageBSceneHost},
+    backend::scene::{OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost},
     build_session_env,
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
@@ -1679,6 +1679,17 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 needs_redraw = true;
             }
 
+            if state.tick_night_light() {
+                needs_redraw = true;
+            }
+            if !state
+                .gamma_control
+                .take_night_light_resume_needed()
+                .is_empty()
+            {
+                needs_redraw = true;
+            }
+
             if state.take_needs_redraw() {
                 needs_redraw = true;
             }
@@ -1697,6 +1708,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             let should_render = needs_redraw
                 || animating
+                || state.night_light.is_toggle_ramping()
                 || deco_updated
                 || wallpaper_updated
                 || state.shell.has_pending_commits()
@@ -1785,13 +1797,21 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     let frame_view = frame
                         .texture
                         .create_view(&wgpu::TextureViewDescriptor::default());
-                    let render_res = scene.render_frame_into_view(
+                    let output_id = state
+                        .primary_output()
+                        .map_or_else(|| state.core.focused_output(), |o| o.id);
+                    let color_plan =
+                        state.resolve_output_color_policy_for_night_light(output_id, false);
+                    let mut target_spec =
+                        OutputRenderTargetSpec::unscaled(output_id, surface_host.size());
+                    target_spec.color_matrix = color_plan.shader_ctm.map(|ctm| ctm.to_f32_array());
+                    let render_res = scene.render_output_frame_into_view(
                         &mut state,
                         &mut panel_host,
                         &frame_view,
                         Some(&frame.texture),
                         surface_host.format(),
-                        surface_host.size(),
+                        target_spec,
                         StageBRenderOptions {
                             include_cursor: false,
                             exclude_capture_ui: false,
@@ -1910,6 +1930,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             }
             if let Some(xw_wait) = xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)) {
                 target_interval = target_interval.min(xw_wait);
+            }
+            if let Some(nl_wait) = state.night_light.next_wakeup(now) {
+                target_interval = target_interval.min(nl_wait);
             }
             if let Some(remaining) = target_interval.checked_sub(loop_start.elapsed()) {
                 std::thread::sleep(remaining);

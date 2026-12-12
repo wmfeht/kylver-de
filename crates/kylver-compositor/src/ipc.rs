@@ -21,7 +21,8 @@ use anyhow::Context;
 use kylver_core::{Action, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
     CaptureAction, ControlRequest, ControlResponse, DecorationCommand, MonitorCommand,
-    OverviewAction, ThemeCommand, WallpaperCommand, bind_listener, socket_path_for_display,
+    NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand, bind_listener,
+    socket_path_for_display,
 };
 use kylver_tokens::WallpaperFit;
 use serde_json::json;
@@ -763,9 +764,9 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
             },
         },
-        ControlRequest::NightLight { .. } => DispatchOutcome::Immediate(ControlResponse::err(
-            "night-light control is not yet wired in compositor",
-        )),
+        ControlRequest::NightLight { command } => {
+            DispatchOutcome::Immediate(handle_night_light_command(state, command))
+        }
         ControlRequest::Quit => {
             state.dispatch(Action::Quit);
             DispatchOutcome::Immediate(ControlResponse::ok("Compositor shutdown requested"))
@@ -1106,6 +1107,31 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             },
             Err(err) => ControlResponse::err(err),
         },
+    }
+}
+
+fn handle_night_light_command(
+    state: &mut KylverState,
+    command: NightLightCommand,
+) -> ControlResponse {
+    let is_get = matches!(command, NightLightCommand::Get);
+    let snapshot = match state.apply_night_light_command(command) {
+        Ok(snap) => snap,
+        Err(err) => return ControlResponse::err(err),
+    };
+    let message = if is_get {
+        "night-light".to_owned()
+    } else if snapshot.enabled {
+        format!(
+            "Night Light enabled ({}K, mode: {})",
+            snapshot.target_night_kelvin, snapshot.mode
+        )
+    } else {
+        format!("Night Light disabled (mode: {})", snapshot.mode)
+    };
+    match serde_json::to_value(&snapshot) {
+        Ok(data) => ControlResponse::ok_data(message, data),
+        Err(err) => ControlResponse::err(format!("failed to serialize night-light status: {err}")),
     }
 }
 

@@ -731,4 +731,163 @@ mod tests {
         assert_eq!(json_val["overall"], "warn");
         assert!(json_val["checks"].is_array());
     }
+
+    #[test]
+    fn mock_socket_night_light_round_trip_human_and_json() {
+        use kylver_protocol::ipc::{NightLightCommand, NightLightSnapshot};
+
+        let status_snap = NightLightSnapshot {
+            enabled: true,
+            active: true,
+            mode: "auto-solar".to_owned(),
+            effective_kelvin: 3400,
+            target_night_kelvin: 3400,
+            hardware_ctm_active: true,
+            yielded_outputs: vec!["DP-2".to_owned()],
+            next_transition_unix: Some(1_742_500_000),
+        };
+        let status_reply = ControlResponse::ok_data(
+            "night-light",
+            serde_json::to_value(&status_snap).expect("serialize status"),
+        );
+
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Get,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Get,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::On,
+                },
+                ControlResponse::ok("Night Light enabled (4000K, mode: manual)"),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Toggle,
+                },
+                ControlResponse::ok("Night Light disabled (mode: manual)"),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Off,
+                },
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Set {
+                        temperature_k: Some(3400),
+                        mode: Some("auto-solar".to_owned()),
+                        start_minute: None,
+                        end_minute: None,
+                        latitude_deg: Some(37.7749),
+                        longitude_deg: Some(-122.4194),
+                        transition_mins: Some(20),
+                    },
+                },
+                ControlResponse::ok_data(
+                    "Night Light enabled (3400K, mode: auto-solar)",
+                    serde_json::to_value(&status_snap).expect("serialize set reply"),
+                ),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Set {
+                        temperature_k: Some(3600),
+                        mode: Some("schedule".to_owned()),
+                        start_minute: Some(21 * 60 + 15),
+                        end_minute: Some(6 * 60 + 30),
+                        latitude_deg: None,
+                        longitude_deg: None,
+                        transition_mins: None,
+                    },
+                },
+                ControlResponse::ok("Night Light enabled (3600K, mode: schedule)"),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "status"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("State:       on (active)"));
+        assert!(out.contains("Temperature: 3400K (target: 3400K)"));
+        assert!(out.contains("Backend:     hardware CTM"));
+        assert!(out.contains("Yielded:     DP-2"));
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "status", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse =
+            serde_json::from_str(&out).expect("valid night-light status JSON");
+        assert_eq!(parsed, status_reply);
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "on"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light enabled (4000K, mode: manual)");
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "toggle"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light disabled (mode: manual)");
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "off"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light disabled");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "night-light",
+                "set",
+                "--temp",
+                "3400",
+                "--mode",
+                "solar",
+                "--lat",
+                "37.7749",
+                "--lon",
+                "-122.4194",
+                "--transition",
+                "20",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light enabled (3400K, mode: auto-solar)");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "night-light",
+                "set",
+                "--temp",
+                "3600K",
+                "--mode",
+                "schedule",
+                "--start",
+                "21:15",
+                "--end",
+                "06:30",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light enabled (3600K, mode: schedule)");
+
+        server.join().expect("server thread finished");
+    }
 }
