@@ -703,7 +703,7 @@ impl Drop for InFlightGuard {
 pub struct PamAuthWorker {
     authenticator: Arc<dyn PamAuthenticator>,
     req_tx: Option<mpsc::SyncSender<PamAuthRequest>>,
-    resp_rx: mpsc::Receiver<PamAuthResponse>,
+    resp_rx: Option<mpsc::Receiver<PamAuthResponse>>,
     in_flight: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -772,7 +772,7 @@ impl PamAuthWorker {
         Ok(Self {
             authenticator,
             req_tx: Some(req_tx),
-            resp_rx,
+            resp_rx: Some(resp_rx),
             in_flight,
             join_handle: Some(join_handle),
         })
@@ -845,7 +845,10 @@ impl PamAuthWorker {
     /// Returns [`mpsc::TryRecvError::Empty`] if no response is ready yet, or
     /// [`mpsc::TryRecvError::Disconnected`] if the worker thread exited.
     pub fn try_recv(&self) -> Result<PamAuthResponse, mpsc::TryRecvError> {
-        self.resp_rx.try_recv()
+        self.resp_rx
+            .as_ref()
+            .ok_or(mpsc::TryRecvError::Disconnected)?
+            .try_recv()
     }
 
     /// Blocks until the next [`PamAuthResponse`] arrives or the worker thread exits.
@@ -854,7 +857,7 @@ impl PamAuthWorker {
     ///
     /// Returns [`mpsc::RecvError`] if the worker thread exited before sending a response.
     pub fn recv(&self) -> Result<PamAuthResponse, mpsc::RecvError> {
-        self.resp_rx.recv()
+        self.resp_rx.as_ref().ok_or(mpsc::RecvError)?.recv()
     }
 
     /// Blocks up to `timeout` waiting for the next [`PamAuthResponse`].
@@ -867,12 +870,16 @@ impl PamAuthWorker {
         &self,
         timeout: Duration,
     ) -> Result<PamAuthResponse, mpsc::RecvTimeoutError> {
-        self.resp_rx.recv_timeout(timeout)
+        self.resp_rx
+            .as_ref()
+            .ok_or(mpsc::RecvTimeoutError::Disconnected)?
+            .recv_timeout(timeout)
     }
 
-    /// Closes the request channel and waits for the worker thread to exit cleanly.
+    /// Closes both worker channels and waits for the worker thread to exit cleanly.
     pub fn shutdown(mut self) {
         self.req_tx.take();
+        self.resp_rx.take();
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
@@ -881,9 +888,10 @@ impl PamAuthWorker {
 
 impl Drop for PamAuthWorker {
     fn drop(&mut self) {
-        // Closing `req_tx` signals the worker loop to exit cleanly after any in-flight PAM call
-        // finishes without blocking the caller if `pam_faildelay` is active.
+        // Closing both `req_tx` and `resp_rx` unblocks the worker even if the bounded response
+        // queue is full, allowing it to exit cleanly without blocking the caller.
         self.req_tx.take();
+        self.resp_rx.take();
     }
 }
 
@@ -982,10 +990,14 @@ fn is_lockout_message(message: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 mod linux_pam {
+    use std::cell::UnsafeCell;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::ptr;
 
-    use super::{PAM_SUCCESS, PamAuthResult, SecretBuffer, map_pam_status, zeroize_bytes};
+    use super::{
+        PAM_SUCCESS, PamAuthResult, SecretBuffer, is_valid_single_filename, map_pam_status,
+        zeroize_bytes,
+    };
 
     const PAM_BUF_ERR: c_int = 5;
     const PAM_CONV_ERR: c_int = 19;
@@ -1056,6 +1068,21 @@ mod linux_pam {
         }
     }
 
+    /// Zeroizes `ConvData::password` strictly through `UnsafeCell::get` while `PamHandle` is still
+    /// live so `appdata_ptr` provenance stays valid for subsequent PAM calls (`pam_acct_mgmt`,
+    /// `pam_end`).
+    #[expect(
+        unsafe_code,
+        reason = "mutating UnsafeCell<ConvData> between synchronous libpam calls preserves appdata_ptr provenance"
+    )]
+    fn clear_conv_password(conv_data: &UnsafeCell<ConvData>) {
+        // SAFETY: No PAM call is concurrently executing on this thread, and `conv_data.get()`
+        // points to an initialized `ConvData` whose interior mutability is mediated by
+        // `UnsafeCell`. The mutable reference ends before this helper returns.
+        let data = unsafe { &mut *conv_data.get() };
+        data.password.clear();
+    }
+
     struct PamHandleGuard {
         handle: *mut PamHandle,
         last_status: c_int,
@@ -1072,6 +1099,39 @@ mod linux_pam {
                 // ended exactly once here.
                 let _ = unsafe { pam_end(self.handle, self.last_status) };
                 self.handle = ptr::null_mut();
+            }
+        }
+    }
+
+    /// RAII guard for the `libc::calloc`-allocated `PamResponse` array inside `pam_conv_callback`.
+    ///
+    /// Zeroizes and frees any allocated response strings on both early error returns and panic
+    /// unwinds unless explicitly disarmed via [`Self::into_raw`] right before handing ownership to
+    /// Linux-PAM.
+    struct RespArrayGuard {
+        ptr: *mut PamResponse,
+        count: usize,
+    }
+
+    impl RespArrayGuard {
+        fn as_ptr(&self) -> *mut PamResponse {
+            self.ptr
+        }
+
+        fn into_raw(mut self) -> *mut PamResponse {
+            let raw = self.ptr;
+            self.ptr = ptr::null_mut();
+            self.count = 0;
+            raw
+        }
+    }
+
+    impl Drop for RespArrayGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                free_partial_responses(self.ptr, self.count);
+                self.ptr = ptr::null_mut();
+                self.count = 0;
             }
         }
     }
@@ -1144,12 +1204,17 @@ mod linux_pam {
         appdata_ptr: *mut c_void,
     ) -> c_int {
         let outcome = std::panic::catch_unwind(|| {
-            if num_msg <= 0
-                || num_msg > PAM_MAX_NUM_MSG
-                || msg.is_null()
-                || resp.is_null()
-                || appdata_ptr.is_null()
-            {
+            if resp.is_null() {
+                return PAM_CONV_ERR;
+            }
+            // SAFETY: `resp` is a non-null out-pointer provided by libpam; initialize it to null
+            // immediately so libpam never observes an uninitialized pointer on any error or unwind
+            // path.
+            unsafe {
+                *resp = ptr::null_mut();
+            }
+
+            if num_msg <= 0 || num_msg > PAM_MAX_NUM_MSG || msg.is_null() || appdata_ptr.is_null() {
                 return PAM_CONV_ERR;
             }
 
@@ -1158,16 +1223,21 @@ mod linux_pam {
                 return PAM_CONV_ERR;
             }
 
-            // SAFETY: `appdata_ptr` points to our `ConvData` living on the stack of `authenticate`
-            // for the entire duration of the PAM call, and PAM invokes `conv` synchronously.
+            // SAFETY: `appdata_ptr` was derived from `UnsafeCell<ConvData>::get()` on the stack of
+            // `authenticate`, outlives the PAM handle, and PAM invokes `conv` synchronously with
+            // exclusive access on this thread.
             let conv_data = unsafe { &mut *appdata_ptr.cast::<ConvData>() };
 
             // SAFETY: `count > 0` and `size_of::<PamResponse>() > 0`.
-            let resp_array = unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) }
+            let raw_resp_array = unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) }
                 .cast::<PamResponse>();
-            if resp_array.is_null() {
+            if raw_resp_array.is_null() {
                 return PAM_BUF_ERR;
             }
+            let resp_guard = RespArrayGuard {
+                ptr: raw_resp_array,
+                count,
+            };
 
             for idx in 0..count {
                 // SAFETY: `msg` points to an array of `count` `*const PamMessage` pointers.
@@ -1175,18 +1245,16 @@ mod linux_pam {
                 // SAFETY: `msg_ptr_slot` is within the `count`-element array provided by libpam.
                 let msg_ptr = unsafe { *msg_ptr_slot };
                 if msg_ptr.is_null() {
-                    free_partial_responses(resp_array, count);
                     return PAM_CONV_ERR;
                 }
                 // SAFETY: `msg_ptr` is non-null and valid per the Linux-PAM conversation contract.
                 let pam_msg = unsafe { &*msg_ptr };
-                // SAFETY: `idx < count` is within `resp_array`.
-                let resp_slot = unsafe { resp_array.add(idx) };
+                // SAFETY: `idx < count` is within the `resp_guard` allocation.
+                let resp_slot = unsafe { resp_guard.as_ptr().add(idx) };
 
                 match pam_msg.msg_style {
                     PAM_PROMPT_ECHO_OFF => {
                         let Some(pw_c) = alloc_c_bytes(conv_data.password.as_bytes()) else {
-                            free_partial_responses(resp_array, count);
                             return PAM_BUF_ERR;
                         };
                         // SAFETY: `resp_slot` points to a zero-initialized `PamResponse`.
@@ -1196,7 +1264,6 @@ mod linux_pam {
                     }
                     PAM_PROMPT_ECHO_ON => {
                         let Some(user_c) = alloc_c_bytes(&conv_data.username) else {
-                            free_partial_responses(resp_array, count);
                             return PAM_BUF_ERR;
                         };
                         // SAFETY: `resp_slot` points to a zero-initialized `PamResponse`.
@@ -1229,15 +1296,15 @@ mod linux_pam {
                         }
                     }
                     _ => {
-                        free_partial_responses(resp_array, count);
                         return PAM_CONV_ERR;
                     }
                 }
             }
 
+            let finalized = resp_guard.into_raw();
             // SAFETY: `resp` is a non-null out-pointer provided by libpam.
             unsafe {
-                *resp = resp_array;
+                *resp = finalized;
             }
             PAM_SUCCESS
         });
@@ -1266,7 +1333,7 @@ mod linux_pam {
         reason = "invoking libpam pam_start, pam_authenticate, and pam_acct_mgmt"
     )]
     pub(super) fn authenticate(service: &str, username: &str, password: &[u8]) -> PamAuthResult {
-        if service.is_empty() || service.contains('\0') {
+        if !is_valid_single_filename(service) {
             return PamAuthResult::Error("invalid PAM service name".to_owned());
         }
         if username.is_empty() || username.contains('\0') {
@@ -1285,16 +1352,16 @@ mod linux_pam {
             return PamAuthResult::Error("invalid username".to_owned());
         };
 
-        let mut conv_data = ConvData {
+        let conv_data = UnsafeCell::new(ConvData {
             username: username.as_bytes().to_vec(),
             password: SecretBuffer::from_bytes(password),
             error_messages: Vec::new(),
             info_messages: Vec::new(),
-        };
+        });
 
         let conv = PamConv {
             conv: Some(pam_conv_callback),
-            appdata_ptr: (&raw mut conv_data).cast::<c_void>(),
+            appdata_ptr: conv_data.get().cast::<c_void>(),
         };
 
         let mut raw_handle: *mut PamHandle = ptr::null_mut();
@@ -1311,12 +1378,14 @@ mod linux_pam {
         };
 
         if start_rc != PAM_SUCCESS {
-            conv_data.password.clear();
+            clear_conv_password(&conv_data);
             let err_str = pam_error_string(raw_handle, start_rc);
             if !raw_handle.is_null() {
-                // SAFETY: `raw_handle` was populated by `pam_start` and must be ended.
+                // SAFETY: `raw_handle` was populated by `pam_start` and must be ended before
+                // consuming `conv_data`.
                 let _ = unsafe { pam_end(raw_handle, start_rc) };
             }
+            let conv_data = conv_data.into_inner();
             return map_pam_status(
                 start_rc,
                 &conv_data.error_messages,
@@ -1326,7 +1395,7 @@ mod linux_pam {
         }
 
         if raw_handle.is_null() {
-            conv_data.password.clear();
+            clear_conv_password(&conv_data);
             return PamAuthResult::Error("pam_start returned a null handle".to_owned());
         }
 
@@ -1335,16 +1404,19 @@ mod linux_pam {
             last_status: start_rc,
         };
 
-        // SAFETY: `guard.handle` is a valid active PAM handle and `conv_data` is pinned on stack.
+        // SAFETY: `guard.handle` is a valid active PAM handle and `conv_data` is pinned on stack
+        // inside `UnsafeCell`.
         let auth_rc = unsafe { pam_authenticate(guard.handle, 0) };
         guard.last_status = auth_rc;
 
-        // Immediately zeroize our copy of the password as soon as `pam_authenticate` returns,
-        // before running `pam_acct_mgmt`.
-        conv_data.password.clear();
+        // Immediately zeroize our copy of the password through `UnsafeCell::get()` as soon as
+        // `pam_authenticate` returns, before running `pam_acct_mgmt` or `pam_end`.
+        clear_conv_password(&conv_data);
 
         if auth_rc != PAM_SUCCESS {
             let err_str = pam_error_string(guard.handle, auth_rc);
+            drop(guard);
+            let conv_data = conv_data.into_inner();
             return map_pam_status(
                 auth_rc,
                 &conv_data.error_messages,
@@ -1362,6 +1434,8 @@ mod linux_pam {
         } else {
             pam_error_string(guard.handle, acct_rc)
         };
+        drop(guard);
+        let conv_data = conv_data.into_inner();
         map_pam_status(
             acct_rc,
             &conv_data.error_messages,
@@ -1807,5 +1881,82 @@ mod tests {
         assert!(!worker.is_busy());
 
         worker.shutdown();
+    }
+
+    #[test]
+    fn pam_auth_worker_shutdown_does_not_deadlock_when_response_queue_is_full() {
+        let auth = Arc::new(MockPamAuthenticator::accepting("pw"));
+        let worker_auth = Arc::clone(&auth) as Arc<dyn PamAuthenticator>;
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let worker = PamAuthWorker::spawn_with_waker(worker_auth, move || {
+            let _ = woke_tx.send(());
+        })
+        .expect("spawn worker");
+
+        // Fill all `WORKER_RESPONSE_CHANNEL_BOUND` (8) response slots without draining `resp_rx`.
+        for idx in 1..=WORKER_RESPONSE_CHANNEL_BOUND {
+            worker
+                .submit(idx as u64, "alice", SecretBuffer::from_str_secret("pw"))
+                .expect("submit to fill response queue");
+            woke_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker produced response");
+        }
+
+        // Submit request #9: `authenticate()` runs and clears `in_flight`, then blocks on
+        // `resp_tx.send(...)` because all 8 response slots are full.
+        let ninth_id = (WORKER_RESPONSE_CHANNEL_BOUND + 1) as u64;
+        worker
+            .submit(ninth_id, "alice", SecretBuffer::from_str_secret("pw"))
+            .expect("submit 9th request");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (auth.call_count() as usize) < WORKER_RESPONSE_CHANNEL_BOUND + 1 || worker.is_busy() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for 9th request to block on full response channel"
+            );
+            std::thread::yield_now();
+        }
+
+        // Submit request #10 into the bounded request channel while the worker is blocked sending
+        // response #9.
+        let tenth_id = (WORKER_RESPONSE_CHANNEL_BOUND + 2) as u64;
+        worker
+            .submit(tenth_id, "alice", SecretBuffer::from_str_secret("pw"))
+            .expect("submit 10th request");
+
+        // `shutdown()` must drop `resp_rx` alongside `req_tx` so the worker unblocks and joins
+        // promptly without deadlocking.
+        let (done_tx, done_rx) = mpsc::channel();
+        let shutdown_thread = std::thread::spawn(move || {
+            worker.shutdown();
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker shutdown completed without deadlock");
+        shutdown_thread.join().expect("shutdown thread joined");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_pam_authenticator_rejects_traversal_service_names_before_pam_start() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../passwd",
+            "sub/service",
+            "sub\\service",
+            "bad\0name",
+        ] {
+            let auth = SystemPamAuthenticator::new(bad);
+            assert_eq!(
+                auth.authenticate("alice", b"secret"),
+                PamAuthResult::Error("invalid PAM service name".to_owned()),
+                "expected `{bad:?}` to be rejected before pam_start"
+            );
+        }
     }
 }
