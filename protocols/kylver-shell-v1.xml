@@ -15,7 +15,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="1">
+  <interface name="kylver_shell_manager_v1" version="2">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -163,6 +163,14 @@
       <description summary="destroy the shell manager binding">
         Releases the client's binding to `kylver_shell_manager_v1`. Existing
         panels should be destroyed separately.
+      </description>
+    </request>
+
+    <request name="quit_session" since="2">
+      <description summary="request the compositor to end the user session cleanly">
+        Asks the compositor to perform a graceful logout shutdown (equivalent to
+        `Action::Quit` / `kylverctl quit`), tearing down the compositor, shell,
+        and systemd session targets cleanly.
       </description>
     </request>
 

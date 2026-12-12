@@ -212,6 +212,7 @@ pub fn build_compositor_snapshot(
             overview: None,
             compositor_fps: 60,
             compositor_cpu_tenths: 6,
+            ..CompositorSnapshot::default()
         },
         FixtureProfile::Stress => {
             let mut workspaces = Vec::new();
@@ -304,6 +305,7 @@ pub fn build_compositor_snapshot(
                 overview: None,
                 compositor_fps: 144,
                 compositor_cpu_tenths: 148,
+                ..CompositorSnapshot::default()
             }
         }
         FixtureProfile::Recording => {
@@ -438,6 +440,7 @@ pub fn build_compositor_snapshot(
             overview: None,
             compositor_fps: 144,
             compositor_cpu_tenths: 18,
+            ..CompositorSnapshot::default()
         },
     }
 }

@@ -6,6 +6,7 @@
 pub mod color;
 pub mod error;
 pub mod loader;
+pub mod paths;
 pub mod presets;
 pub mod tokens;
 pub mod wallpaper;
@@ -20,6 +21,10 @@ pub use loader::{
     load_merged_from_paths, load_merged_from_paths_with_dirs, load_merged_from_paths_with_state,
     normalize_theme_slug, resolve_theme_default, resolve_theme_in_dirs, themes_dirs_for_paths,
     user_theme_path, user_themes_dir,
+};
+pub use paths::{
+    DEFAULT_XDG_CONFIG_DIRS, DEFAULT_XDG_DATA_DIRS, SYSTEM_DATA_SUBDIR, XdgEnv, kylver_data_dirs,
+    kylver_data_file_candidates, kylver_layered_asset_dirs,
 };
 pub use presets::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, bundled_preset_names, bundled_presets,

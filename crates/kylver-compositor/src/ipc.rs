@@ -680,6 +680,10 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
             args,
         } => relay_shell_command(state, &target, &action, &args),
         ControlRequest::ShellReload => relay_shell_command(state, "shell", "reload", &[]),
+        // Wired to `ShellSupervisor::force_restart` in WP-01-7.
+        ControlRequest::ShellRestart => DispatchOutcome::Immediate(ControlResponse::err(
+            "shell restart supervision is not enabled in this build",
+        )),
         ControlRequest::Settings { page } => {
             let clean_page = page
                 .as_deref()

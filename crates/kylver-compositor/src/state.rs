@@ -1286,6 +1286,7 @@ impl KylverState {
             overview,
             compositor_fps: perf_snap.fps,
             compositor_cpu_tenths: perf_snap.cpu_tenths,
+            ..CompositorSnapshot::default()
         }
     }
 

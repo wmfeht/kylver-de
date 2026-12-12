@@ -629,6 +629,10 @@ pub enum ControlRequest {
     },
     /// Ask `kylver-shell` to reload its configuration and extensions.
     ShellReload,
+    /// Reset any open shell supervisor circuit breaker and respawn `kylver-shell` in
+    /// compositor-owned mode (or report systemd restart guidance in external-systemd mode).
+    #[serde(rename = "shell-restart")]
+    ShellRestart,
     /// Open or focus the Kylver Desktop Settings window, optionally navigating to `page`.
     Settings {
         /// Optional settings page slug (e.g. `"appearance"`, `"bar"`, `"notifications"`).
@@ -892,6 +896,19 @@ pub struct CompositorSnapshot {
     /// Recent `kylver` compositor process CPU load in tenths of a percent (`34` = `3.4%`).
     #[serde(default)]
     pub compositor_cpu_tenths: u32,
+    /// Active shell ownership mode (`"compositor-owned"`, `"external-systemd"`, or `"disabled"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_ownership_mode: Option<String>,
+    /// Live shell supervisor state (`"running"`, `"backoff"`, `"circuit-open"`, `"external"`, or
+    /// `"disabled"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_supervisor_state: Option<String>,
+    /// Number of times the compositor has restarted `kylver-shell` in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_restart_count: Option<u32>,
+    /// Number of times the compositor has restarted XWayland in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwayland_restart_count: Option<u32>,
 }
 
 const fn default_scale_120() -> u32 {
@@ -1026,9 +1043,19 @@ pub fn sd_notify_ready(status: &str) {
     sd_notify(&msg);
 }
 
+/// Updates systemd (`NOTIFY_SOCKET`) service status text without changing readiness state.
+pub fn sd_notify_status(status: &str) {
+    let msg = format_sd_notify_status(status);
+    sd_notify(&msg);
+}
+
 /// Notifies systemd (`NOTIFY_SOCKET`) that the daemon is shutting down.
 pub fn sd_notify_stopping() {
     sd_notify("STOPPING=1");
+}
+
+fn format_sd_notify_status(status: &str) -> String {
+    format!("STATUS={status}")
 }
 
 fn read_bounded_line(stream: &UnixStream) -> Result<String, IpcError> {
@@ -1217,6 +1244,7 @@ mod tests {
                 args: vec!["apps".to_owned()],
             },
             ControlRequest::ShellReload,
+            ControlRequest::ShellRestart,
             ControlRequest::Settings { page: None },
             ControlRequest::Settings {
                 page: Some("notifications".to_owned()),
@@ -1231,6 +1259,16 @@ mod tests {
                 serde_json::from_str(&encoded).expect("deserialize request");
             assert_eq!(decoded, req);
         }
+
+        assert_eq!(
+            serde_json::to_string(&ControlRequest::ShellRestart).expect("serialize shell-restart"),
+            r#"{"cmd":"shell-restart"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(r#"{"cmd":"shell-restart"}"#)
+                .expect("deserialize shell-restart"),
+            ControlRequest::ShellRestart
+        );
 
         let responses = vec![
             ControlResponse::ok("pong"),
@@ -1310,6 +1348,10 @@ mod tests {
             }),
             compositor_fps: 144,
             compositor_cpu_tenths: 34,
+            shell_ownership_mode: Some("compositor-owned".to_owned()),
+            shell_supervisor_state: Some("running".to_owned()),
+            shell_restart_count: Some(1),
+            xwayland_restart_count: Some(0),
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
@@ -1319,6 +1361,10 @@ mod tests {
 
         let inactive = CompositorSnapshot {
             overview: None,
+            shell_ownership_mode: None,
+            shell_supervisor_state: None,
+            shell_restart_count: None,
+            xwayland_restart_count: None,
             ..snapshot
         };
         let inactive_json = serde_json::to_string(&inactive).expect("serialize inactive snapshot");
@@ -1326,9 +1372,40 @@ mod tests {
             !inactive_json.contains("\"overview\""),
             "inactive overview must be omitted from JSON"
         );
+        for omitted_key in [
+            "\"shell_ownership_mode\"",
+            "\"shell_supervisor_state\"",
+            "\"shell_restart_count\"",
+            "\"xwayland_restart_count\"",
+        ] {
+            assert!(
+                !inactive_json.contains(omitted_key),
+                "optional telemetry field {omitted_key} must be omitted when None"
+            );
+        }
         let parsed_inactive: CompositorSnapshot =
             serde_json::from_str(&inactive_json).expect("deserialize inactive snapshot");
         assert_eq!(parsed_inactive, inactive);
+
+        // Legacy CompositorSnapshot JSON omitting new supervision telemetry fields must
+        // deserialize cleanly with None defaults.
+        let legacy_json = r#"{
+            "wayland_display": "wayland-1",
+            "active_workspace": 1,
+            "active_layout": "master",
+            "shell_connected": true,
+            "theme_name": "kylver-dark",
+            "roundness_percent": 100
+        }"#;
+        let legacy: CompositorSnapshot =
+            serde_json::from_str(legacy_json).expect("deserialize legacy snapshot");
+        assert_eq!(legacy.wayland_display, "wayland-1");
+        assert_eq!(legacy.active_workspace, 1);
+        assert!(legacy.shell_connected);
+        assert_eq!(legacy.shell_ownership_mode, None);
+        assert_eq!(legacy.shell_supervisor_state, None);
+        assert_eq!(legacy.shell_restart_count, None);
+        assert_eq!(legacy.xwayland_restart_count, None);
     }
 
     #[test]
@@ -1521,5 +1598,10 @@ mod tests {
         let mut buf = [0_u8; 64];
         let n = receiver.recv(&mut buf).expect("recv notify datagram");
         assert_eq!(&buf[..n], b"READY=1\nSTATUS=kylver ready");
+
+        let status_payload = format_sd_notify_status("xwayland ready on :0");
+        sd_notify_to(notify_path.as_os_str(), &status_payload);
+        let n = receiver.recv(&mut buf).expect("recv status datagram");
+        assert_eq!(&buf[..n], b"STATUS=xwayland ready on :0");
     }
 }

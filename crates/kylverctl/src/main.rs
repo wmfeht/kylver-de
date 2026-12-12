@@ -161,6 +161,7 @@ mod tests {
             overview: None,
             compositor_fps: 60,
             compositor_cpu_tenths: 15,
+            ..CompositorSnapshot::default()
         };
         let reply = ControlResponse::ok_data(
             "status",
