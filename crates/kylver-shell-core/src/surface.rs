@@ -6,8 +6,9 @@ use std::sync::{Arc, mpsc};
 
 use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec};
 use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
-    Edge as ProtocolEdge, KeyboardInteractivity as ProtocolKeyboardInteractivity,
-    PanelLayer as ProtocolPanelLayer, PanelRole as ProtocolPanelRole,
+    DpmsMode as ProtocolDpmsMode, Edge as ProtocolEdge,
+    KeyboardInteractivity as ProtocolKeyboardInteractivity, PanelLayer as ProtocolPanelLayer,
+    PanelRole as ProtocolPanelRole,
 };
 pub use kylver_services::BarEdge;
 use kylver_services::{ServiceSlice, ShellSnapshot};
@@ -261,6 +262,30 @@ impl KeyboardMode {
     #[must_use]
     pub const fn takes_keys(self) -> bool {
         !matches!(self, Self::None)
+    }
+}
+
+/// Requested display output DPMS power management state (`kylver_shell_manager_v1` v4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DpmsMode {
+    /// Power display outputs off.
+    Off,
+    /// Power display outputs on.
+    On,
+    /// Toggle display output DPMS state.
+    Toggle,
+}
+
+impl DpmsMode {
+    /// Converts this mode into its `kylver_shell_manager_v1::DpmsMode` wire value.
+    #[must_use]
+    pub const fn to_protocol(self) -> ProtocolDpmsMode {
+        match self {
+            Self::Off => ProtocolDpmsMode::Off,
+            Self::On => ProtocolDpmsMode::On,
+            Self::Toggle => ProtocolDpmsMode::Toggle,
+        }
     }
 }
 
@@ -718,6 +743,20 @@ pub enum ShellAction {
         /// `"auto-solar"`).
         mode: String,
     },
+    /// Request the compositor to update display output DPMS power state via
+    /// `kylver_shell_manager_v1.set_dpms` (protocol v4).
+    SetDpms {
+        /// Target DPMS power mode (`Off`, `On`, or `Toggle`).
+        mode: DpmsMode,
+        /// Optional connector name (`None` targets all connected outputs).
+        output_name: Option<String>,
+    },
+    /// Request compositor-supervised session lock via `kylver_shell_manager_v1.request_lock`
+    /// (protocol v4).
+    RequestLock,
+    /// Wake dimmed backlight and DPMS-off displays in response to
+    /// `org.freedesktop.ScreenSaver.SimulateUserActivity()`.
+    SimulateUserActivity,
     /// Request an immediate redraw of mounted visible surfaces (e.g. after Luau state or timer updates).
     RequestRedraw,
     /// Gracefully shut down only the `kylver-shell` daemon process.

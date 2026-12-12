@@ -1,11 +1,15 @@
-//! Idle inhibition, screen-dim/screensaver/lock state machine, and `org.freedesktop.ScreenSaver`
-//! D-Bus service for `kylver-shell`.
+//! Idle inhibition, 4-stage dim/DPMS/lock/suspend state machine, and
+//! `org.freedesktop.ScreenSaver` D-Bus service for `kylver-shell`.
 //!
 //! Coordinates:
 //! - Persistent stay-awake flag under `~/.local/state/kylver/indicators/stay-awake` paired with
 //!   `org.freedesktop.ScreenSaver` `Inhibit` / `UnInhibit` ([`IdleService`]).
-//! - Pure deterministic idle transition state machine ([`IdleStateMachine`]) handling screensaver,
-//!   dim, and lock timeouts alongside app inhibitor leases ([`ScreenSaverInhibitRegistry`]).
+//! - Live session D-Bus `org.freedesktop.ScreenSaver` object server exported at both
+//!   `/org/freedesktop/ScreenSaver` and `/ScreenSaver` ([`ScreenSaverDbusInterface`]) with
+//!   per-owner cookie isolation and `org.freedesktop.DBus.NameOwnerChanged` crash cleanup.
+//! - Pure deterministic 4-stage idle transition state machine ([`IdleStateMachine`]) handling
+//!   dim/screensaver, DPMS power-off, session lock, and battery-aware system suspend timeouts
+//!   alongside application inhibitor leases ([`ScreenSaverInhibitRegistry`]).
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,12 +18,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
+use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
+use zbus::names::WellKnownName;
 use zbus::{Connection, Proxy};
 
 use crate::ServiceError;
-use crate::config::{kylver_state_dir, write_file_atomic};
+use crate::config::{
+    DEFAULT_DPMS_SECS, DEFAULT_IDLE_DIM_PERCENT, DEFAULT_SUSPEND_SECS, IdleConfig,
+    MAX_IDLE_DIM_PERCENT, MIN_IDLE_DIM_PERCENT, kylver_state_dir, write_file_atomic,
+};
 use crate::fs_watch::{self, WatchGuard, WatchTarget};
 
 /// Default screensaver/dim timeout in seconds.
@@ -44,15 +54,41 @@ const MAX_INHIBITOR_TEXT_BYTES: usize = 4096;
 pub struct IdleSnapshot {
     /// Whether the persistent Kylver `stay-awake` indicator flag is enabled.
     pub stay_awake: bool,
-    /// Number of active session D-Bus `ScreenSaver` inhibit cookies held by this host.
+    /// Number of active session D-Bus `ScreenSaver` inhibit cookies held by or registered with
+    /// this host.
     pub active_inhibitors: u32,
+    /// Active `org.freedesktop.ScreenSaver` application inhibit leases.
+    #[serde(default)]
+    pub app_inhibitors: Vec<AppInhibitor>,
 }
 
 impl IdleSnapshot {
-    /// Returns `true` when idle/screensaver is inhibited via either the flag or an active cookie.
+    /// Returns `true` when idle/screensaver is inhibited via the stay-awake flag, an outbound
+    /// cookie, or an active application inhibitor lease.
     #[must_use]
-    pub const fn is_inhibited(&self) -> bool {
-        self.stay_awake || self.active_inhibitors > 0
+    pub fn is_inhibited(&self) -> bool {
+        self.stay_awake || self.active_inhibitors > 0 || !self.app_inhibitors.is_empty()
+    }
+}
+
+/// Snapshot of compositor session lock, frame security readiness, and DPMS power state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockStatusSnapshot {
+    /// Whether the compositor session is currently locked.
+    pub locked: bool,
+    /// Whether every connected output has committed an `ext-session-lock-v1` surface.
+    pub secure: bool,
+    /// Whether displays are currently powered on (DPMS on).
+    pub dpms_on: bool,
+}
+
+impl Default for LockStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            locked: false,
+            secure: false,
+            dpms_on: true,
+        }
     }
 }
 
@@ -66,12 +102,232 @@ pub fn default_stay_awake_path() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("kylver-stay-awake"))
 }
 
+type IdleChangeCallback = Arc<dyn Fn(IdleSnapshot) + Send + Sync>;
+type ActivityCallback = Arc<dyn Fn() + Send + Sync>;
+
 struct IdleServiceInner {
     flag_path: Option<PathBuf>,
     snapshot: RwLock<IdleSnapshot>,
     connection: Mutex<Option<Connection>>,
     cookies: AsyncMutex<Vec<u32>>,
     watcher: Mutex<Option<WatchGuard>>,
+    registry: Arc<Mutex<ScreenSaverInhibitRegistry>>,
+    dbus_owned: Arc<AtomicBool>,
+    active_flag: Arc<AtomicBool>,
+    monitor_status: RwLock<IdleMonitorStatus>,
+    lock_status: RwLock<LockStatusSnapshot>,
+    lock_status_synced: AtomicBool,
+    on_change: Mutex<Option<IdleChangeCallback>>,
+    activity_callbacks: Mutex<Vec<ActivityCallback>>,
+}
+
+impl IdleServiceInner {
+    fn notify_snapshot_change(&self, snapshot: IdleSnapshot) {
+        let cb = self
+            .on_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(callback) = cb {
+            callback(snapshot);
+        }
+    }
+
+    fn emit_user_activity(&self) {
+        let callbacks: Vec<ActivityCallback> = self
+            .activity_callbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for cb in callbacks {
+            cb();
+        }
+    }
+
+    fn sync_registry_into_snapshot(&self) -> IdleSnapshot {
+        let app_inhibitors = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list();
+        let app_count = u32::try_from(app_inhibitors.len()).unwrap_or(u32::MAX);
+        let next = {
+            let mut guard = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.app_inhibitors = app_inhibitors.clone();
+            if self.dbus_owned.load(Ordering::Acquire) || app_count > 0 {
+                guard.active_inhibitors = app_count;
+            } else {
+                guard.active_inhibitors = 0;
+            }
+            guard.clone()
+        };
+        {
+            let mut status = self
+                .monitor_status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.stay_awake = next.stay_awake;
+            status.app_inhibitors = app_inhibitors;
+            status.enabled = status.stay_awake_state_loaded
+                && !next.stay_awake
+                && status.app_inhibitors.is_empty()
+                && next.active_inhibitors == 0;
+        }
+        next
+    }
+}
+
+/// Session D-Bus `org.freedesktop.ScreenSaver` object server interface backed by a shared
+/// [`ScreenSaverInhibitRegistry`].
+///
+/// Exported at both `/org/freedesktop/ScreenSaver` and `/ScreenSaver` on the session bus so
+/// desktop media players, browsers, and power tools can inhibit idle dimming, DPMS, lock, and
+/// auto-suspend cleanly.
+#[derive(Clone)]
+pub struct ScreenSaverDbusInterface {
+    registry: Arc<Mutex<ScreenSaverInhibitRegistry>>,
+    active_flag: Arc<AtomicBool>,
+    on_inhibitors_changed: Arc<dyn Fn() + Send + Sync>,
+    on_user_activity: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for ScreenSaverDbusInterface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenSaverDbusInterface")
+            .field("active", &self.active_flag.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScreenSaverDbusInterface {
+    /// Creates a new [`ScreenSaverDbusInterface`] backed by shared `registry` and `active_flag`
+    /// state plus change/activity notification hooks.
+    #[must_use]
+    pub fn new(
+        registry: Arc<Mutex<ScreenSaverInhibitRegistry>>,
+        active_flag: Arc<AtomicBool>,
+        on_inhibitors_changed: impl Fn() + Send + Sync + 'static,
+        on_user_activity: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            registry,
+            active_flag,
+            on_inhibitors_changed: Arc::new(on_inhibitors_changed),
+            on_user_activity: Arc::new(on_user_activity),
+        }
+    }
+
+    /// Registers an inhibit cookie for `owner` (`app`, `reason`) and triggers the inhibitor change
+    /// callback.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::InvalidArgs`] if the maximum number of concurrent inhibits is
+    /// reached.
+    pub fn inhibit_for_owner(
+        &self,
+        owner: &str,
+        app: &str,
+        reason: &str,
+    ) -> Result<u32, ServiceError> {
+        let cookie = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inhibit(owner, app, reason)?;
+        (self.on_inhibitors_changed)();
+        Ok(cookie)
+    }
+
+    /// Releases `cookie` only if it is owned by `owner`. Returns `true` if removed.
+    pub fn uninhibit_for_owner(&self, owner: &str, cookie: u32) -> bool {
+        let removed = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .uninhibit(owner, cookie);
+        if removed {
+            (self.on_inhibitors_changed)();
+        }
+        removed
+    }
+
+    /// Removes all inhibit cookies held by a disconnected D-Bus unique `owner`. Returns `true` if
+    /// any cookies were purged.
+    pub fn remove_owner(&self, owner: &str) -> bool {
+        let removed = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_owner(owner);
+        if removed {
+            (self.on_inhibitors_changed)();
+        }
+        removed
+    }
+
+    /// Returns `true` when dimming, DPMS-off, or session lock is currently active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active_flag.load(Ordering::Acquire)
+    }
+
+    /// Emits a simulated user activity wake signal.
+    pub fn trigger_user_activity(&self) {
+        (self.on_user_activity)();
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.ScreenSaver")]
+impl ScreenSaverDbusInterface {
+    /// Registers an idle/screensaver inhibit cookie for the calling D-Bus client.
+    #[zbus(name = "Inhibit")]
+    fn inhibit(
+        &self,
+        app: String,
+        reason: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<u32> {
+        let owner = header
+            .sender()
+            .map(|s| s.as_str().to_owned())
+            .ok_or_else(|| {
+                zbus::fdo::Error::InvalidArgs("missing D-Bus unique sender name".to_owned())
+            })?;
+        self.inhibit_for_owner(&owner, &app, &reason)
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+    }
+
+    /// Releases an inhibit cookie previously returned by `Inhibit` (enforcing owner isolation).
+    #[zbus(name = "UnInhibit")]
+    fn un_inhibit(
+        &self,
+        cookie: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(|s| s.as_str().to_owned())
+            .ok_or_else(|| {
+                zbus::fdo::Error::InvalidArgs("missing D-Bus unique sender name".to_owned())
+            })?;
+        let _ = self.uninhibit_for_owner(&owner, cookie);
+        Ok(())
+    }
+
+    /// Returns `true` when dimming, DPMS-off, or session lock is currently active.
+    #[zbus(name = "GetActive")]
+    fn get_active(&self) -> bool {
+        self.is_active()
+    }
+
+    /// Simulates user activity to wake a dimmed or DPMS-off display.
+    #[zbus(name = "SimulateUserActivity")]
+    fn simulate_user_activity(&self) {
+        self.trigger_user_activity();
+    }
 }
 
 /// Reactive stay-awake & `org.freedesktop.ScreenSaver` idle inhibitor service.
@@ -85,16 +341,30 @@ impl IdleService {
     #[must_use]
     pub fn with_flag_path(flag_path: PathBuf) -> Self {
         let stay_awake = flag_path.exists();
+        let mut initial_status =
+            IdleStateMachine::with_stay_awake_path(IdleMonitorConfig::default(), flag_path.clone())
+                .status();
+        initial_status.stay_awake = stay_awake;
+        initial_status.enabled = !stay_awake;
         Self {
             inner: Arc::new(IdleServiceInner {
                 flag_path: Some(flag_path),
                 snapshot: RwLock::new(IdleSnapshot {
                     stay_awake,
                     active_inhibitors: 0,
+                    app_inhibitors: Vec::new(),
                 }),
                 connection: Mutex::new(None),
                 cookies: AsyncMutex::new(Vec::new()),
                 watcher: Mutex::new(None),
+                registry: Arc::new(Mutex::new(ScreenSaverInhibitRegistry::default())),
+                dbus_owned: Arc::new(AtomicBool::new(false)),
+                active_flag: Arc::new(AtomicBool::new(false)),
+                monitor_status: RwLock::new(initial_status),
+                lock_status: RwLock::new(LockStatusSnapshot::default()),
+                lock_status_synced: AtomicBool::new(false),
+                on_change: Mutex::new(None),
+                activity_callbacks: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -103,6 +373,7 @@ impl IdleService {
     /// indicator files or D-Bus.
     #[must_use]
     pub fn offline() -> Self {
+        let initial_status = IdleStateMachine::new(IdleMonitorConfig::default()).status();
         Self {
             inner: Arc::new(IdleServiceInner {
                 flag_path: None,
@@ -110,6 +381,14 @@ impl IdleService {
                 connection: Mutex::new(None),
                 cookies: AsyncMutex::new(Vec::new()),
                 watcher: Mutex::new(None),
+                registry: Arc::new(Mutex::new(ScreenSaverInhibitRegistry::default())),
+                dbus_owned: Arc::new(AtomicBool::new(false)),
+                active_flag: Arc::new(AtomicBool::new(false)),
+                monitor_status: RwLock::new(initial_status),
+                lock_status: RwLock::new(LockStatusSnapshot::default()),
+                lock_status_synced: AtomicBool::new(false),
+                on_change: Mutex::new(None),
+                activity_callbacks: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -137,6 +416,150 @@ impl IdleService {
             .clone()
     }
 
+    /// Returns a cloned copy of the latest live [`IdleMonitorStatus`].
+    #[must_use]
+    pub fn monitor_status(&self) -> IdleMonitorStatus {
+        let snap = self.snapshot();
+        let inhibited = snap.is_inhibited();
+        let mut status = self
+            .inner
+            .monitor_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        status.stay_awake = snap.stay_awake;
+        if status.app_inhibitors.is_empty() && !snap.app_inhibitors.is_empty() {
+            status.app_inhibitors = snap.app_inhibitors;
+        }
+        if inhibited {
+            status.enabled = false;
+        }
+        status
+    }
+
+    /// Publishes an updated [`IdleMonitorStatus`] from the active idle state machine and syncs
+    /// the `org.freedesktop.ScreenSaver.GetActive` flag.
+    pub fn update_monitor_status(&self, status: IdleMonitorStatus) {
+        let active = status.dimmed || status.dpms_off || status.locked;
+        self.inner.active_flag.store(active, Ordering::Release);
+        *self
+            .inner
+            .monitor_status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+    }
+
+    /// Returns the latest compositor [`LockStatusSnapshot`] and whether it has been populated by
+    /// live Wayland events (`LockStateChanged` / `DpmsChanged` / `StateSnapshot`).
+    #[must_use]
+    pub fn lock_status_with_sync(&self) -> (LockStatusSnapshot, bool) {
+        let status = *self
+            .inner
+            .lock_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            status,
+            self.inner.lock_status_synced.load(Ordering::Acquire),
+        )
+    }
+
+    /// Returns the latest compositor [`LockStatusSnapshot`].
+    #[must_use]
+    pub fn lock_status(&self) -> LockStatusSnapshot {
+        self.lock_status_with_sync().0
+    }
+
+    /// Replaces the tracked [`LockStatusSnapshot`] and updates `GetActive()` readiness.
+    pub fn update_lock_status(&self, status: LockStatusSnapshot) {
+        *self
+            .inner
+            .lock_status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        self.inner.lock_status_synced.store(true, Ordering::Release);
+        let mon = self
+            .inner
+            .monitor_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = status.locked || !status.dpms_on || mon.dimmed || mon.dpms_off;
+        self.inner.active_flag.store(active, Ordering::Release);
+    }
+
+    /// Updates tracked session lock and security readiness bits from `lock_state_changed`.
+    pub fn update_lock_state(&self, locked: bool, secure: bool) {
+        let mut status = self.lock_status();
+        status.locked = locked;
+        status.secure = secure;
+        self.update_lock_status(status);
+    }
+
+    /// Updates tracked display power state (`dpms_on`) from `dpms_changed`.
+    pub fn update_dpms_on(&self, dpms_on: bool) {
+        let mut status = self.lock_status();
+        status.dpms_on = dpms_on;
+        self.update_lock_status(status);
+    }
+
+    /// Returns `true` when this process currently owns the `org.freedesktop.ScreenSaver` session
+    /// D-Bus name.
+    #[must_use]
+    pub fn is_local_screensaver_owned(&self) -> bool {
+        self.inner.dbus_owned.load(Ordering::Acquire)
+    }
+
+    /// Explicitly marks whether this process owns `org.freedesktop.ScreenSaver` on session D-Bus
+    /// (used to prevent self-deadlock in [`Self::set_inhibited`]).
+    pub fn set_local_screensaver_owned(&self, owned: bool) {
+        self.inner.dbus_owned.store(owned, Ordering::Release);
+    }
+
+    /// Registers a listener invoked whenever `org.freedesktop.ScreenSaver.SimulateUserActivity()`
+    /// is called.
+    pub fn subscribe_user_activity(&self, callback: impl Fn() + Send + Sync + 'static) {
+        self.inner
+            .activity_callbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::new(callback));
+    }
+
+    /// Builds a [`ScreenSaverDbusInterface`] wired directly to this [`IdleService`]'s shared
+    /// [`ScreenSaverInhibitRegistry`], `GetActive()` state, and `SimulateUserActivity()` hooks.
+    #[must_use]
+    pub fn screensaver_interface(&self) -> ScreenSaverDbusInterface {
+        let inner_change = Arc::clone(&self.inner);
+        let inner_activity = Arc::clone(&self.inner);
+        ScreenSaverDbusInterface::new(
+            Arc::clone(&self.inner.registry),
+            Arc::clone(&self.inner.active_flag),
+            move || {
+                let next = inner_change.sync_registry_into_snapshot();
+                inner_change.notify_snapshot_change(next);
+            },
+            move || {
+                inner_activity.emit_user_activity();
+            },
+        )
+    }
+
+    /// Purges all `org.freedesktop.ScreenSaver` inhibit cookies owned by a disconnected D-Bus
+    /// unique `owner` and notifies listeners when active inhibitors changed.
+    pub fn remove_screensaver_owner(&self, owner: &str) -> bool {
+        let removed = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_owner(owner);
+        if removed {
+            let next = self.inner.sync_registry_into_snapshot();
+            self.inner.notify_snapshot_change(next);
+        }
+        removed
+    }
+
     /// Re-reads the `stay-awake` flag file from disk and returns `Some(snapshot)` if changed.
     pub fn refresh_from_disk(&self) -> Option<IdleSnapshot> {
         let path = self.inner.flag_path.as_deref()?;
@@ -148,14 +571,28 @@ impl IdleService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.stay_awake != stay_awake {
             guard.stay_awake = stay_awake;
-            Some(guard.clone())
+            let next = guard.clone();
+            drop(guard);
+            let mut status = self
+                .inner
+                .monitor_status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.stay_awake = stay_awake;
+            status.enabled = status.stay_awake_state_loaded
+                && !stay_awake
+                && status.app_inhibitors.is_empty()
+                && next.active_inhibitors == 0;
+            Some(next)
         } else {
             None
         }
     }
 
     /// Enables or disables idle inhibition, syncing the `stay-awake` flag file (when configured)
-    /// and calling `org.freedesktop.ScreenSaver.Inhibit` / `UnInhibit` when connected to D-Bus.
+    /// and calling `org.freedesktop.ScreenSaver.Inhibit` / `UnInhibit` only when an external
+    /// daemon owns `org.freedesktop.ScreenSaver` (preventing self-deadlock when `kylver-shell`
+    /// owns the bus name itself).
     ///
     /// # Errors
     /// Returns [`ServiceError`] if updating the flag file fails.
@@ -169,17 +606,43 @@ impl IdleService {
         }
         self.sync_dbus_inhibit(enabled).await;
 
-        let active_inhibitors =
-            u32::try_from(self.inner.cookies.lock().await.len()).unwrap_or(u32::MAX);
+        let app_inhibitors = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list();
+        let active_inhibitors = if self.is_local_screensaver_owned() {
+            u32::try_from(app_inhibitors.len()).unwrap_or(u32::MAX)
+        } else {
+            let outbound = u32::try_from(self.inner.cookies.lock().await.len()).unwrap_or(u32::MAX);
+            let inbound = u32::try_from(app_inhibitors.len()).unwrap_or(u32::MAX);
+            outbound.saturating_add(inbound)
+        };
         let next = IdleSnapshot {
             stay_awake: enabled,
             active_inhibitors,
+            app_inhibitors: app_inhibitors.clone(),
         };
         *self
             .inner
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next.clone();
+        {
+            let mut status = self
+                .inner
+                .monitor_status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.stay_awake = enabled;
+            status.app_inhibitors = app_inhibitors;
+            status.enabled = status.stay_awake_state_loaded
+                && !enabled
+                && status.app_inhibitors.is_empty()
+                && active_inhibitors == 0;
+        }
+        self.inner.notify_snapshot_change(next.clone());
         Ok(next)
     }
 
@@ -188,11 +651,13 @@ impl IdleService {
     /// # Errors
     /// Returns [`ServiceError`] if updating the flag file fails.
     pub async fn toggle(&self) -> Result<IdleSnapshot, ServiceError> {
-        let currently = self.snapshot().is_inhibited();
+        let currently = self.snapshot().stay_awake;
         self.set_inhibited(!currently).await
     }
 
-    /// Starts the session D-Bus connection and `inotify` watcher for the `stay-awake` flag file.
+    /// Starts the `inotify` watcher for the `stay-awake` flag file and (when `connect_dbus` is
+    /// `true`) exports `org.freedesktop.ScreenSaver` at `/org/freedesktop/ScreenSaver` and
+    /// `/ScreenSaver` with `RequestNameFlags::DoNotQueue` and `NameOwnerChanged` crash cleanup.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,
@@ -201,7 +666,12 @@ impl IdleService {
         on_change: impl Fn(IdleSnapshot) + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
-        let on_change = Arc::new(on_change);
+        let on_change: IdleChangeCallback = Arc::new(on_change);
+        *self
+            .inner
+            .on_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&on_change));
 
         if let Some(flag_path) = self.inner.flag_path.clone() {
             let targets = vec![WatchTarget::file(flag_path)];
@@ -220,8 +690,22 @@ impl IdleService {
                         let cb_sync = Arc::clone(&cb_for_watch);
                         rt_for_watch.spawn(async move {
                             svc_sync.sync_dbus_inhibit(want).await;
-                            let count = u32::try_from(svc_sync.inner.cookies.lock().await.len())
-                                .unwrap_or(u32::MAX);
+                            let app_inhibitors = svc_sync
+                                .inner
+                                .registry
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .list();
+                            let count = if svc_sync.is_local_screensaver_owned() {
+                                u32::try_from(app_inhibitors.len()).unwrap_or(u32::MAX)
+                            } else {
+                                let outbound =
+                                    u32::try_from(svc_sync.inner.cookies.lock().await.len())
+                                        .unwrap_or(u32::MAX);
+                                let inbound =
+                                    u32::try_from(app_inhibitors.len()).unwrap_or(u32::MAX);
+                                outbound.saturating_add(inbound)
+                            };
                             let updated = {
                                 let mut guard = svc_sync
                                     .inner
@@ -229,6 +713,7 @@ impl IdleService {
                                     .write()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.active_inhibitors = count;
+                                guard.app_inhibitors = app_inhibitors;
                                 guard.clone()
                             };
                             cb_sync(updated);
@@ -255,31 +740,164 @@ impl IdleService {
                     return;
                 }
             };
-            *service
-                .inner
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn);
-            if service.snapshot().stay_awake {
-                service.sync_dbus_inhibit(true).await;
-                let count =
-                    u32::try_from(service.inner.cookies.lock().await.len()).unwrap_or(u32::MAX);
-                let updated = {
-                    let mut guard = service
-                        .inner
-                        .snapshot
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.active_inhibitors = count;
-                    guard.clone()
-                };
-                on_change(updated);
-            }
+            service.run_screensaver_dbus_loop(conn, running, on_change).await;
         })
+    }
+
+    /// Exports `org.freedesktop.ScreenSaver` on an explicit D-Bus [`Connection`] and monitors
+    /// `org.freedesktop.DBus.NameOwnerChanged` until `running` turns `false` or the stream closes.
+    pub async fn run_screensaver_dbus_loop(
+        &self,
+        conn: Connection,
+        running: Arc<AtomicBool>,
+        on_change: IdleChangeCallback,
+    ) {
+        *self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
+
+        let iface = self.screensaver_interface();
+        let exported_primary = conn
+            .object_server()
+            .at(SCREENSAVER_OBJECT_PATH, iface.clone())
+            .await;
+        if let Err(err) = exported_primary {
+            tracing::warn!(
+                error = %err,
+                path = SCREENSAVER_OBJECT_PATH,
+                "failed to export org.freedesktop.ScreenSaver D-Bus object"
+            );
+        }
+        let exported_legacy = conn
+            .object_server()
+            .at(SCREENSAVER_LEGACY_OBJECT_PATH, iface)
+            .await;
+        if let Err(err) = exported_legacy {
+            tracing::warn!(
+                error = %err,
+                path = SCREENSAVER_LEGACY_OBJECT_PATH,
+                "failed to export legacy /ScreenSaver D-Bus object"
+            );
+        }
+
+        let dbus_proxy = match DBusProxy::new(&conn).await {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to create org.freedesktop.DBus proxy for ScreenSaver");
+                return;
+            }
+        };
+
+        let claimed = match WellKnownName::try_from(SCREENSAVER_BUS_NAME) {
+            Ok(well_known) => match dbus_proxy
+                .request_name(well_known, RequestNameFlags::DoNotQueue.into())
+                .await
+            {
+                Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
+                    tracing::info!(
+                        bus_name = SCREENSAVER_BUS_NAME,
+                        "claimed org.freedesktop.ScreenSaver on session D-Bus"
+                    );
+                    true
+                }
+                Ok(RequestNameReply::Exists | RequestNameReply::InQueue) => {
+                    tracing::info!(
+                        bus_name = SCREENSAVER_BUS_NAME,
+                        "org.freedesktop.ScreenSaver already owned by another daemon; falling back to client mode"
+                    );
+                    false
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to request org.freedesktop.ScreenSaver; falling back to client mode"
+                    );
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+
+        self.set_local_screensaver_owned(claimed);
+
+        if !claimed && self.snapshot().stay_awake {
+            self.sync_dbus_inhibit(true).await;
+            let count = u32::try_from(self.inner.cookies.lock().await.len()).unwrap_or(u32::MAX);
+            let updated = {
+                let mut guard = self
+                    .inner
+                    .snapshot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.active_inhibitors = count;
+                guard.clone()
+            };
+            on_change(updated);
+            return;
+        }
+
+        if !claimed {
+            return;
+        }
+
+        let mut owner_stream = match dbus_proxy.receive_name_owner_changed().await {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to subscribe to NameOwnerChanged for org.freedesktop.ScreenSaver"
+                );
+                return;
+            }
+        };
+
+        let my_unique = conn.unique_name().map(ToString::to_string);
+
+        while running.load(Ordering::Acquire) {
+            let Some(signal) = owner_stream.next().await else {
+                break;
+            };
+            let Ok(args) = signal.args() else {
+                continue;
+            };
+            let name = args.name().as_str();
+            let old_owner = args.old_owner().as_ref().map(|u| u.as_str().to_owned());
+            let new_owner = args.new_owner().as_ref().map(|u| u.as_str().to_owned());
+
+            if name == SCREENSAVER_BUS_NAME {
+                let still_mine = my_unique.is_some() && new_owner == my_unique;
+                if !still_mine {
+                    self.set_local_screensaver_owned(false);
+                    let cleared = self
+                        .inner
+                        .registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    if cleared {
+                        let next = self.inner.sync_registry_into_snapshot();
+                        on_change(next);
+                    }
+                    break;
+                }
+                continue;
+            }
+
+            let new_is_empty = new_owner.as_deref().is_none_or(str::is_empty);
+            if new_is_empty
+                && let Some(disconnected_owner) = old_owner.as_deref()
+                && !disconnected_owner.is_empty()
+            {
+                let _ = self.remove_screensaver_owner(disconnected_owner);
+            }
+        }
     }
 
     /// Stops the filesystem watcher and releases any cached session D-Bus connection.
     pub fn stop(&self) {
+        self.set_local_screensaver_owned(false);
         self.inner
             .watcher
             .lock()
@@ -293,6 +911,12 @@ impl IdleService {
     }
 
     async fn sync_dbus_inhibit(&self, enable: bool) {
+        // Prevent self-deadlock when `kylver-shell` itself owns `org.freedesktop.ScreenSaver`:
+        // stay-awake is managed directly in-process via `IdleStateMachine::set_inhibit_state`.
+        if self.is_local_screensaver_owned() {
+            self.inner.cookies.lock().await.clear();
+            return;
+        }
         let conn_opt = self
             .inner
             .connection
@@ -339,22 +963,50 @@ const fn default_screensaver_secs() -> u64 {
     DEFAULT_SCREENSAVER_SECS
 }
 
+const fn default_dim_percent() -> u32 {
+    DEFAULT_IDLE_DIM_PERCENT
+}
+
+const fn default_dpms_secs() -> u64 {
+    DEFAULT_DPMS_SECS
+}
+
 const fn default_lock_secs() -> u64 {
     DEFAULT_LOCK_SECS
 }
 
-/// Configuration for the idle screensaver/dim/lock state machine.
+const fn default_suspend_secs() -> u64 {
+    DEFAULT_SUSPEND_SECS
+}
+
+/// Configuration for the 4-stage idle dim/DPMS/lock/suspend state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleMonitorConfig {
     /// Master enable switch for idle actions.
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Timeout in seconds before dimming/screensaver activates (`0` disables).
-    #[serde(default = "default_screensaver_secs", alias = "screensaver")]
+    #[serde(
+        default = "default_screensaver_secs",
+        alias = "screensaver",
+        alias = "dim_secs"
+    )]
     pub screensaver_secs: u64,
+    /// Target screen brightness percentage during idle dimming (`1..=100`, default `20`).
+    #[serde(default = "default_dim_percent")]
+    pub dim_percent: u32,
+    /// Timeout in seconds before display power-off (DPMS) activates (`0` disables).
+    #[serde(default = "default_dpms_secs", alias = "dpms")]
+    pub dpms_secs: u64,
     /// Timeout in seconds before session lock activates (`0` disables).
     #[serde(default = "default_lock_secs", alias = "lock")]
     pub lock_secs: u64,
+    /// Timeout in seconds before automatic system suspend activates (`0` disables).
+    #[serde(default = "default_suspend_secs", alias = "suspend")]
+    pub suspend_secs: u64,
+    /// Restrict automatic idle suspend to battery power only (default `true`).
+    #[serde(default = "default_true")]
+    pub suspend_on_battery_only: bool,
 }
 
 impl Default for IdleMonitorConfig {
@@ -362,12 +1014,34 @@ impl Default for IdleMonitorConfig {
         Self {
             enabled: true,
             screensaver_secs: DEFAULT_SCREENSAVER_SECS,
+            dim_percent: DEFAULT_IDLE_DIM_PERCENT,
+            dpms_secs: DEFAULT_DPMS_SECS,
             lock_secs: DEFAULT_LOCK_SECS,
+            suspend_secs: DEFAULT_SUSPEND_SECS,
+            suspend_on_battery_only: true,
         }
     }
 }
 
 impl IdleMonitorConfig {
+    /// Converts a user [`IdleConfig`] (`[idle]` section of `shell.toml`) into an
+    /// [`IdleMonitorConfig`] with normalized timeouts and brightness percentage.
+    #[must_use]
+    pub fn from_idle_config(cfg: &IdleConfig) -> Self {
+        let normalized = cfg.clone().normalized();
+        Self {
+            enabled: true,
+            screensaver_secs: normalized.screensaver_secs,
+            dim_percent: normalized
+                .dim_percent
+                .clamp(MIN_IDLE_DIM_PERCENT, MAX_IDLE_DIM_PERCENT),
+            dpms_secs: normalized.dpms_secs,
+            lock_secs: normalized.lock_secs,
+            suspend_secs: normalized.suspend_secs,
+            suspend_on_battery_only: normalized.suspend_on_battery_only,
+        }
+    }
+
     /// Parses an [`IdleMonitorConfig`] from a JSON string.
     ///
     /// # Errors
@@ -387,21 +1061,47 @@ impl IdleMonitorConfig {
         Some(u32::try_from(ms).unwrap_or(u32::MAX))
     }
 
-    /// Returns the shortest non-zero timeout across screensaver and lock timers.
+    /// Returns the configured timeout in seconds for `kind` (`0` when disabled).
+    #[must_use]
+    pub const fn timeout_secs(&self, kind: IdleNotificationKind) -> u64 {
+        match kind {
+            IdleNotificationKind::Dim => self.screensaver_secs,
+            IdleNotificationKind::Dpms => self.dpms_secs,
+            IdleNotificationKind::Lock => self.lock_secs,
+            IdleNotificationKind::Suspend => self.suspend_secs,
+        }
+    }
+
+    /// Returns the configured timeout in milliseconds for `kind`, or `None` when disabled (`0`)
+    /// or when [`Self::enabled`] is `false`.
+    #[must_use]
+    pub fn timeout_ms_for(&self, kind: IdleNotificationKind) -> Option<u32> {
+        if !self.enabled {
+            return None;
+        }
+        Self::timeout_ms(self.timeout_secs(kind))
+    }
+
+    /// Returns the shortest non-zero timeout across all 4 idle stages, or `0` if all are
+    /// disabled.
     #[must_use]
     pub const fn first_idle_timeout(&self) -> u64 {
-        match (self.screensaver_secs, self.lock_secs) {
-            (0, 0) => 0,
-            (s, 0) => s,
-            (0, l) => l,
-            (s, l) => {
-                if s < l {
-                    s
-                } else {
-                    l
-                }
+        let mut best = 0u64;
+        let candidates = [
+            self.screensaver_secs,
+            self.dpms_secs,
+            self.lock_secs,
+            self.suspend_secs,
+        ];
+        let mut idx = 0;
+        while idx < candidates.len() {
+            let val = candidates[idx];
+            if val > 0 && (best == 0 || val < best) {
+                best = val;
             }
+            idx += 1;
         }
+        best
     }
 
     /// Returns the remaining delay after `first_idle_secs` for a given `timeout_secs`.
@@ -431,8 +1131,14 @@ pub struct IdleTimersStatus {
     pub idle_monitor_rearm: bool,
     /// Whether the screensaver/dim timer is armed.
     pub screensaver: bool,
+    /// Whether the DPMS power-off timer is armed.
+    #[serde(default)]
+    pub dpms: bool,
     /// Whether the lock timer is armed.
     pub lock: bool,
+    /// Whether the auto-suspend timer is armed.
+    #[serde(default)]
+    pub suspend: bool,
     /// Whether the screensaver launch grace timer is running.
     pub screensaver_launch_grace: bool,
 }
@@ -465,15 +1171,39 @@ pub struct IdleMonitorStatus {
     pub app_inhibitors: Vec<AppInhibitor>,
     /// Whether any idle timer is currently in the idled state.
     pub idle: bool,
-    /// Whether the state machine is in an active idle/screensaver/lock cycle.
+    /// Whether the state machine is in an active idle/dim/DPMS/lock cycle.
     pub in_idle_cycle: bool,
-    /// Whether the screensaver/dim state is currently active.
+    /// Whether the screensaver/dim state is currently active (mirrors `dimmed`).
     pub screensaver_started: bool,
-    /// Configured screensaver timeout in seconds.
+    /// Whether backlight dimming is currently active.
+    #[serde(default)]
+    pub dimmed: bool,
+    /// Whether display outputs are currently powered off via idle DPMS.
+    #[serde(default)]
+    pub dpms_off: bool,
+    /// Whether the session is currently locked.
+    #[serde(default)]
+    pub locked: bool,
+    /// Configured screensaver/dim timeout in seconds.
     pub screensaver: u64,
+    /// Configured display power-off (DPMS) timeout in seconds.
+    #[serde(default)]
+    pub dpms_secs: u64,
     /// Configured lock timeout in seconds.
     pub lock: u64,
-    /// Delay after first idle for screensaver in seconds.
+    /// Configured automatic suspend timeout in seconds.
+    #[serde(default)]
+    pub suspend_secs: u64,
+    /// Configured backlight dim target percentage (`1..=100`).
+    #[serde(default)]
+    pub dim_percent: u32,
+    /// Whether automatic idle suspend is restricted to battery power.
+    #[serde(default)]
+    pub suspend_on_battery_only: bool,
+    /// Whether the host is currently running on battery power.
+    #[serde(default)]
+    pub on_battery: bool,
+    /// Delay after first idle for screensaver/dim in seconds.
     pub screensaver_delay: u64,
     /// Delay after first idle for lock in seconds.
     pub lock_delay: u64,
@@ -649,27 +1379,65 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
-/// Identifies which idle timer fired.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Identifies which of the 4 ordered idle timer stages fired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum IdleNotificationKind {
-    /// Dim / screensaver idle threshold.
-    Screensaver,
-    /// Session lock idle threshold.
+    /// Stage 1: backlight dimming / screensaver idle threshold.
+    #[serde(alias = "screensaver")]
+    Dim,
+    /// Stage 2: display power-off (DPMS) idle threshold.
+    Dpms,
+    /// Stage 3: session lock idle threshold.
     Lock,
+    /// Stage 4: automatic system suspend idle threshold.
+    Suspend,
+}
+
+impl IdleNotificationKind {
+    /// All 4 ordered idle stages.
+    pub const ALL: [Self; 4] = [Self::Dim, Self::Dpms, Self::Lock, Self::Suspend];
+
+    /// Legacy screensaver constructor alias mapping to [`Self::Dim`].
+    #[must_use]
+    pub const fn screensaver() -> Self {
+        Self::Dim
+    }
+
+    /// Returns the canonical lowercase stage identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dim => "dim",
+            Self::Dpms => "dpms",
+            Self::Lock => "lock",
+            Self::Suspend => "suspend",
+        }
+    }
 }
 
 /// Side-effect emitted by [`IdleStateMachine`] transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleAction {
-    /// Activate screen dim / screensaver.
-    StartScreensaver,
-    /// Dismiss active screensaver and restore brightness.
-    StopScreensaver,
+    /// Dim the display backlight to `target_percent` (`1..=100`).
+    DimBacklight {
+        /// Target brightness percentage (`1..=100`).
+        target_percent: u32,
+    },
+    /// Restore display backlight brightness after dimming ends.
+    RestoreBacklight,
+    /// Power display outputs off via compositor DPMS.
+    DpmsOff,
+    /// Power display outputs back on via compositor DPMS.
+    DpmsOn,
     /// Lock the active session.
     Lock,
+    /// Suspend the system via `org.freedesktop.login1.Manager.Suspend(true)`.
+    Suspend,
 }
 
-/// Pure, deterministic state machine for idle screensaver/lock transitions and inhibit suppression.
+/// Pure, deterministic 4-stage state machine for idle dim/DPMS/lock/suspend transitions and
+/// inhibit suppression.
 #[derive(Clone, Debug)]
 pub struct IdleStateMachine {
     config: IdleMonitorConfig,
@@ -678,10 +1446,15 @@ pub struct IdleStateMachine {
     stay_awake_state_path: String,
     active_inhibitors: u32,
     app_inhibitors: Vec<AppInhibitor>,
-    screensaver_active: bool,
+    on_battery: bool,
+    dimmed: bool,
+    dpms_off: bool,
     locked: bool,
-    screensaver_idle: bool,
+    suspend_triggered: bool,
+    dim_idle: bool,
+    dpms_idle: bool,
     lock_idle: bool,
+    suspend_idle: bool,
     last_event: String,
     last_event_at: String,
 }
@@ -703,10 +1476,15 @@ impl IdleStateMachine {
             stay_awake_state_path: stay_awake_path.to_string_lossy().into_owned(),
             active_inhibitors: 0,
             app_inhibitors: Vec::new(),
-            screensaver_active: false,
+            on_battery: false,
+            dimmed: false,
+            dpms_off: false,
             locked: false,
-            screensaver_idle: false,
+            suspend_triggered: false,
+            dim_idle: false,
+            dpms_idle: false,
             lock_idle: false,
+            suspend_idle: false,
             last_event: "service-ready".to_owned(),
             last_event_at: Utc::now().to_rfc3339(),
         }
@@ -724,10 +1502,28 @@ impl IdleStateMachine {
         self.locked
     }
 
-    /// Returns `true` when the screensaver or lock screen is active.
+    /// Returns `true` when backlight dimming is active.
+    #[must_use]
+    pub const fn is_dimmed(&self) -> bool {
+        self.dimmed
+    }
+
+    /// Returns `true` when displays are powered off via DPMS.
+    #[must_use]
+    pub const fn is_dpms_off(&self) -> bool {
+        self.dpms_off
+    }
+
+    /// Returns `true` when the system is currently running on battery power.
+    #[must_use]
+    pub const fn is_on_battery(&self) -> bool {
+        self.on_battery
+    }
+
+    /// Returns `true` when dimming, DPMS-off, or the lock screen is active.
     #[must_use]
     pub const fn is_screensaver_or_lock_active(&self) -> bool {
-        self.screensaver_active || self.locked
+        self.dimmed || self.dpms_off || self.locked
     }
 
     /// Returns `true` when idle actions must be suppressed (`stay_awake` OR active inhibitors OR
@@ -767,8 +1563,8 @@ impl IdleStateMachine {
             IdleMonitorConfig::delay_after_first_idle(self.config.screensaver_secs, first_idle);
         let lock_delay =
             IdleMonitorConfig::delay_after_first_idle(self.config.lock_secs, first_idle);
-        let idle = self.screensaver_idle || self.lock_idle;
-        let in_idle_cycle = idle || self.screensaver_active || self.locked;
+        let idle = self.dim_idle || self.dpms_idle || self.lock_idle || self.suspend_idle;
+        let in_idle_cycle = idle || self.dimmed || self.dpms_off || self.locked;
 
         IdleMonitorStatus {
             enabled,
@@ -778,18 +1574,28 @@ impl IdleStateMachine {
             app_inhibitors: self.app_inhibitors.clone(),
             idle,
             in_idle_cycle,
-            screensaver_started: self.screensaver_active,
+            screensaver_started: self.dimmed,
+            dimmed: self.dimmed,
+            dpms_off: self.dpms_off,
+            locked: self.locked,
             screensaver: self.config.screensaver_secs,
+            dpms_secs: self.config.dpms_secs,
             lock: self.config.lock_secs,
+            suspend_secs: self.config.suspend_secs,
+            dim_percent: self.config.dim_percent,
+            suspend_on_battery_only: self.config.suspend_on_battery_only,
+            on_battery: self.on_battery,
             screensaver_delay,
             lock_delay,
             timers: IdleTimersStatus {
                 idle_monitor_rearm: false,
-                screensaver: enabled
-                    && self.config.screensaver_secs > 0
-                    && !self.screensaver_active
-                    && !self.locked,
+                screensaver: enabled && self.config.screensaver_secs > 0 && !self.dimmed,
+                dpms: enabled && self.config.dpms_secs > 0 && !self.dpms_off,
                 lock: enabled && self.config.lock_secs > 0 && !self.locked,
+                suspend: enabled
+                    && self.config.suspend_secs > 0
+                    && !self.suspend_triggered
+                    && (!self.config.suspend_on_battery_only || self.on_battery),
                 screensaver_launch_grace: false,
             },
             processes,
@@ -803,39 +1609,72 @@ impl IdleStateMachine {
         self.last_event_at = Utc::now().to_rfc3339();
     }
 
-    /// Updates the configuration, returning any immediate action (e.g. stopping an active
-    /// screensaver if disabled) and whether timer deadlines changed.
-    pub fn set_config(&mut self, next: IdleMonitorConfig) -> (Option<IdleAction>, bool) {
+    fn wake_display_actions(&mut self) -> Vec<IdleAction> {
+        let mut actions = Vec::new();
+        if self.dpms_off {
+            self.dpms_off = false;
+            actions.push(IdleAction::DpmsOn);
+        }
+        if self.dimmed {
+            self.dimmed = false;
+            actions.push(IdleAction::RestoreBacklight);
+        }
+        actions
+    }
+
+    /// Updates the configuration, returning any immediate wake actions (e.g. waking DPMS or
+    /// restoring dimmed backlight when disabled) and whether any timer deadlines changed.
+    pub fn set_config(&mut self, next: IdleMonitorConfig) -> (Vec<IdleAction>, bool) {
         let timers_changed = self.config.enabled != next.enabled
             || self.config.screensaver_secs != next.screensaver_secs
-            || self.config.lock_secs != next.lock_secs;
+            || self.config.dpms_secs != next.dpms_secs
+            || self.config.lock_secs != next.lock_secs
+            || self.config.suspend_secs != next.suspend_secs;
+        let policy_changed = self.config.dim_percent != next.dim_percent
+            || self.config.suspend_on_battery_only != next.suspend_on_battery_only;
         self.config = next;
-        let action = if (self.is_inhibited() || self.config.screensaver_secs == 0)
-            && self.screensaver_active
-        {
-            self.screensaver_active = false;
-            Some(IdleAction::StopScreensaver)
-        } else {
-            None
-        };
+
+        let mut actions = Vec::new();
+        if (self.is_inhibited() || self.config.dpms_secs == 0) && self.dpms_off {
+            self.dpms_off = false;
+            actions.push(IdleAction::DpmsOn);
+        }
+        if (self.is_inhibited() || self.config.screensaver_secs == 0) && self.dimmed {
+            self.dimmed = false;
+            actions.push(IdleAction::RestoreBacklight);
+        }
+
         if timers_changed {
-            self.screensaver_idle = false;
+            self.dim_idle = false;
+            self.dpms_idle = false;
             self.lock_idle = false;
+            self.suspend_idle = false;
+            self.suspend_triggered = false;
             self.record_event(format!(
-                "idle-config: enabled={} screensaver={} lock={}",
-                next.enabled, next.screensaver_secs, next.lock_secs
+                "idle-config: enabled={} dim={} dpms={} lock={} suspend={}",
+                next.enabled,
+                next.screensaver_secs,
+                next.dpms_secs,
+                next.lock_secs,
+                next.suspend_secs
+            ));
+        } else if policy_changed {
+            self.record_event(format!(
+                "idle-policy: dim_percent={} suspend_on_battery_only={}",
+                next.dim_percent, next.suspend_on_battery_only
             ));
         }
-        (action, timers_changed)
+
+        (actions, timers_changed)
     }
 
     /// Updates `stay_awake` and `active_inhibitors` from [`IdleSnapshot`]. Returns
-    /// `(action, changed)`.
+    /// `(actions, changed)`.
     pub fn set_inhibit_state(
         &mut self,
         stay_awake: bool,
         active_inhibitors: u32,
-    ) -> (Option<IdleAction>, bool) {
+    ) -> (Vec<IdleAction>, bool) {
         let changed = self.stay_awake != stay_awake || self.active_inhibitors != active_inhibitors;
         self.stay_awake = stay_awake;
         self.active_inhibitors = active_inhibitors;
@@ -845,24 +1684,21 @@ impl IdleStateMachine {
                 if stay_awake { "enabled" } else { "disabled" }
             ));
         }
-        let action = if self.is_inhibited() && self.screensaver_active {
-            self.screensaver_active = false;
-            Some(IdleAction::StopScreensaver)
+        let actions = if self.is_inhibited() {
+            self.wake_display_actions()
         } else {
-            None
+            Vec::new()
         };
-        (action, changed || action.is_some())
+        let any = changed || !actions.is_empty();
+        (actions, any)
     }
 
     /// Updates the list of active D-Bus `org.freedesktop.ScreenSaver` app inhibitors. Returns
-    /// `(action, changed)`.
-    pub fn set_app_inhibitors(
-        &mut self,
-        inhibitors: Vec<AppInhibitor>,
-    ) -> (Option<IdleAction>, bool) {
+    /// `(actions, changed)`.
+    pub fn set_app_inhibitors(&mut self, inhibitors: Vec<AppInhibitor>) -> (Vec<IdleAction>, bool) {
         let changed = self.app_inhibitors != inhibitors;
         if !changed {
-            return (None, false);
+            return (Vec::new(), false);
         }
         let apps = if inhibitors.is_empty() {
             "none".to_owned()
@@ -875,22 +1711,36 @@ impl IdleStateMachine {
         };
         self.app_inhibitors = inhibitors;
         self.record_event(format!("app-inhibitors: {apps}"));
-        let action = if self.is_inhibited() && self.screensaver_active {
-            self.screensaver_active = false;
-            Some(IdleAction::StopScreensaver)
+        let actions = if self.is_inhibited() {
+            self.wake_display_actions()
         } else {
-            None
+            Vec::new()
         };
-        (action, true)
+        (actions, true)
+    }
+
+    /// Updates live AC vs battery state (controlling `suspend_on_battery_only`). Returns `true`
+    /// when power source changed.
+    pub fn set_on_battery(&mut self, on_battery: bool) -> bool {
+        if self.on_battery == on_battery {
+            return false;
+        }
+        self.on_battery = on_battery;
+        self.record_event(if on_battery {
+            "power: battery"
+        } else {
+            "power: ac"
+        });
+        true
     }
 
     /// Updates external lock state (e.g. cleared when the lock screen unlocks). Returns whether
     /// state changed.
     pub fn set_locked(&mut self, locked: bool) -> bool {
-        let changed = self.locked != locked || (locked && self.screensaver_active);
+        let changed = self.locked != locked;
         self.locked = locked;
-        if locked {
-            self.screensaver_active = false;
+        if !locked {
+            self.lock_idle = false;
         }
         if changed {
             self.record_event(if locked { "locked" } else { "unlocked" });
@@ -898,56 +1748,130 @@ impl IdleStateMachine {
         changed
     }
 
+    /// Updates external compositor DPMS power state (`dpms_off == true` when all displays are off).
+    /// Returns whether state changed.
+    pub fn set_dpms_off(&mut self, dpms_off: bool) -> bool {
+        if self.dpms_off == dpms_off {
+            return false;
+        }
+        self.dpms_off = dpms_off;
+        if !dpms_off {
+            self.dpms_idle = false;
+        }
+        self.record_event(if dpms_off {
+            "dpms-off-external"
+        } else {
+            "dpms-on-external"
+        });
+        true
+    }
+
+    /// Handles an explicit `org.freedesktop.ScreenSaver.SimulateUserActivity()` wake request,
+    /// resetting idle cycle flags and waking DPMS/dimming if active (without unlocking a locked
+    /// session).
+    pub fn simulate_user_activity(&mut self) -> Vec<IdleAction> {
+        self.dim_idle = false;
+        self.dpms_idle = false;
+        self.lock_idle = false;
+        self.suspend_idle = false;
+        self.suspend_triggered = false;
+        let actions = self.wake_display_actions();
+        if !actions.is_empty() {
+            self.record_event("simulate-user-activity");
+        }
+        actions
+    }
+
     /// Handles an idle/resume timer transition for `kind`.
+    ///
+    /// When multiple stages share the exact same non-zero timeout (for example
+    /// `dpms_secs == lock_secs == 300`), tied stages execute in deterministic safety order:
+    /// `Dim` -> `Lock` -> `DpmsOff` -> `Suspend`.
     pub fn handle_notification(
         &mut self,
         kind: IdleNotificationKind,
         idled: bool,
-    ) -> Option<IdleAction> {
-        match (kind, idled) {
-            (IdleNotificationKind::Screensaver, true) => {
-                self.screensaver_idle = true;
-                if self.is_inhibited()
-                    || self.config.screensaver_secs == 0
-                    || self.screensaver_active
-                    || self.locked
-                {
-                    return None;
-                }
-                self.screensaver_active = true;
-                self.record_event("screensaver-start");
-                Some(IdleAction::StartScreensaver)
+    ) -> Vec<IdleAction> {
+        if !idled {
+            match kind {
+                IdleNotificationKind::Dim => self.dim_idle = false,
+                IdleNotificationKind::Dpms => self.dpms_idle = false,
+                IdleNotificationKind::Lock => self.lock_idle = false,
+                IdleNotificationKind::Suspend => self.suspend_idle = false,
             }
-            (IdleNotificationKind::Screensaver, false) => {
-                self.screensaver_idle = false;
-                if self.screensaver_active {
-                    self.screensaver_active = false;
-                    self.record_event("screensaver-stop");
-                    Some(IdleAction::StopScreensaver)
-                } else {
-                    None
-                }
+            self.suspend_triggered = false;
+            let actions = self.wake_display_actions();
+            if !actions.is_empty() {
+                self.record_event("user-resumed");
             }
-            (IdleNotificationKind::Lock, true) => {
-                self.lock_idle = true;
-                if self.is_inhibited() || self.config.lock_secs == 0 || self.locked {
-                    return None;
-                }
-                self.screensaver_active = false;
-                self.locked = true;
-                self.record_event("lock-system");
-                Some(IdleAction::Lock)
-            }
-            (IdleNotificationKind::Lock, false) => {
-                self.lock_idle = false;
-                None
+            return actions;
+        }
+
+        match kind {
+            IdleNotificationKind::Dim => self.dim_idle = true,
+            IdleNotificationKind::Dpms => self.dpms_idle = true,
+            IdleNotificationKind::Lock => self.lock_idle = true,
+            IdleNotificationKind::Suspend => self.suspend_idle = true,
+        }
+
+        if self.is_inhibited() {
+            return Vec::new();
+        }
+
+        let threshold = self.config.timeout_secs(kind);
+        if threshold == 0 {
+            return Vec::new();
+        }
+
+        // Evaluate all stages matching this exact deadline in deterministic priority order:
+        // Dim -> Lock -> DpmsOff -> Suspend (so `lock == dpms` always emits `Lock` before
+        // `DpmsOff`, and subsequent notifications for the same deadline are idempotent no-ops).
+        let mut actions = Vec::new();
+
+        if self.config.screensaver_secs == threshold && !self.dimmed {
+            self.dimmed = true;
+            self.dim_idle = true;
+            let target_percent = self
+                .config
+                .dim_percent
+                .clamp(MIN_IDLE_DIM_PERCENT, MAX_IDLE_DIM_PERCENT);
+            self.record_event("dim-start");
+            actions.push(IdleAction::DimBacklight { target_percent });
+        }
+
+        if self.config.lock_secs == threshold && !self.locked {
+            self.locked = true;
+            self.lock_idle = true;
+            self.record_event("lock-system");
+            actions.push(IdleAction::Lock);
+        }
+
+        if self.config.dpms_secs == threshold && !self.dpms_off {
+            self.dpms_off = true;
+            self.dpms_idle = true;
+            self.record_event("dpms-off");
+            actions.push(IdleAction::DpmsOff);
+        }
+
+        if self.config.suspend_secs == threshold && !self.suspend_triggered {
+            self.suspend_idle = true;
+            if !self.config.suspend_on_battery_only || self.on_battery {
+                self.suspend_triggered = true;
+                self.record_event("suspend-system");
+                actions.push(IdleAction::Suspend);
+            } else {
+                self.record_event("suspend-suppressed-ac");
             }
         }
+
+        actions
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[test]
@@ -956,7 +1880,11 @@ mod tests {
             IdleMonitorConfig {
                 enabled: true,
                 screensaver_secs: 120,
+                dim_percent: 20,
+                dpms_secs: 0,
                 lock_secs: 300,
+                suspend_secs: 0,
+                suspend_on_battery_only: true,
             },
             PathBuf::from("/tmp/stay-awake-test"),
         );
@@ -965,47 +1893,183 @@ mod tests {
         assert_eq!(sm.config().first_idle_timeout(), 120);
         assert_eq!(IdleMonitorConfig::delay_after_first_idle(300, 120), 180);
 
-        // Idle fires screensaver, resume stops it.
+        // Idle fires dim/screensaver, resume restores backlight.
         assert_eq!(
-            sm.handle_notification(IdleNotificationKind::Screensaver, true),
-            Some(IdleAction::StartScreensaver)
+            sm.handle_notification(IdleNotificationKind::screensaver(), true),
+            vec![IdleAction::DimBacklight { target_percent: 20 }]
         );
         assert!(sm.is_screensaver_or_lock_active());
+        assert!(sm.status().dimmed);
+        assert!(sm.status().screensaver_started);
         assert_eq!(
-            sm.handle_notification(IdleNotificationKind::Screensaver, false),
-            Some(IdleAction::StopScreensaver)
+            sm.handle_notification(IdleNotificationKind::Dim, false),
+            vec![IdleAction::RestoreBacklight]
         );
         assert!(!sm.is_screensaver_or_lock_active());
 
-        // App inhibitor suppresses idle transitions and stops active screensaver.
+        // App inhibitor suppresses idle transitions and restores active dimming.
         assert_eq!(
-            sm.handle_notification(IdleNotificationKind::Screensaver, true),
-            Some(IdleAction::StartScreensaver)
+            sm.handle_notification(IdleNotificationKind::Dim, true),
+            vec![IdleAction::DimBacklight { target_percent: 20 }]
         );
         let (act, changed) = sm.set_app_inhibitors(vec![AppInhibitor {
             app: "mpv".to_owned(),
             reason: "Playing video".to_owned(),
         }]);
         assert!(changed);
-        assert_eq!(act, Some(IdleAction::StopScreensaver));
+        assert_eq!(act, vec![IdleAction::RestoreBacklight]);
         assert!(sm.is_inhibited());
         assert_eq!(
             sm.handle_notification(IdleNotificationKind::Lock, true),
-            None
+            Vec::<IdleAction>::new()
         );
 
         // Clearing inhibitor re-enables lock transition.
         let (act2, changed2) = sm.set_app_inhibitors(Vec::new());
         assert!(changed2);
-        assert_eq!(act2, None);
+        assert!(act2.is_empty());
         assert!(!sm.is_inhibited());
         assert_eq!(
             sm.handle_notification(IdleNotificationKind::Lock, true),
-            Some(IdleAction::Lock)
+            vec![IdleAction::Lock]
         );
         assert!(sm.is_locked());
         assert!(sm.set_locked(false));
         assert!(!sm.is_locked());
+    }
+
+    #[test]
+    fn four_stage_idle_pipeline_and_battery_only_suspend() {
+        let cfg = IdleMonitorConfig::from_idle_config(&IdleConfig {
+            screensaver_secs: 150,
+            dim_percent: 25,
+            dpms_secs: 240,
+            lock_secs: 300,
+            suspend_secs: 600,
+            suspend_on_battery_only: true,
+        });
+        let mut sm = IdleStateMachine::new(cfg);
+
+        // Stage 1: Dim
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Dim, true),
+            vec![IdleAction::DimBacklight { target_percent: 25 }]
+        );
+        // Stage 2: DPMS off
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Dpms, true),
+            vec![IdleAction::DpmsOff]
+        );
+        // Stage 3: Lock
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Lock, true),
+            vec![IdleAction::Lock]
+        );
+        // Stage 4: Suspend suppressed on AC power (`on_battery == false`).
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Suspend, true),
+            Vec::<IdleAction>::new()
+        );
+        let status = sm.status();
+        assert!(status.dimmed);
+        assert!(status.dpms_off);
+        assert!(status.locked);
+        assert_eq!(status.dpms_secs, 240);
+        assert_eq!(status.suspend_secs, 600);
+        assert_eq!(status.last_event, "suspend-suppressed-ac");
+
+        // Resuming wakes DPMS and restores backlight, keeping the session locked until unlocked.
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Dim, false),
+            vec![IdleAction::DpmsOn, IdleAction::RestoreBacklight]
+        );
+        assert!(sm.is_locked());
+        assert!(!sm.is_dpms_off());
+        assert!(!sm.is_dimmed());
+
+        // Switching to battery allows stage 4 suspend to fire.
+        assert!(sm.set_on_battery(true));
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Suspend, true),
+            vec![IdleAction::Suspend]
+        );
+        // Duplicate suspend in the same idle cycle is suppressed until resume.
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Suspend, true),
+            Vec::<IdleAction>::new()
+        );
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Suspend, false),
+            Vec::<IdleAction>::new()
+        );
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Suspend, true),
+            vec![IdleAction::Suspend]
+        );
+    }
+
+    #[test]
+    fn equal_dpms_and_lock_timeouts_emit_lock_before_dpms_off() {
+        let cfg = IdleMonitorConfig::from_idle_config(&IdleConfig {
+            screensaver_secs: 150,
+            dim_percent: 20,
+            dpms_secs: 300,
+            lock_secs: 300,
+            suspend_secs: 0,
+            suspend_on_battery_only: true,
+        });
+
+        // Even if DPMS notification arrives first, Lock is emitted before DpmsOff.
+        let mut sm1 = IdleStateMachine::new(cfg);
+        assert_eq!(
+            sm1.handle_notification(IdleNotificationKind::Dpms, true),
+            vec![IdleAction::Lock, IdleAction::DpmsOff]
+        );
+        // Second tied notification is a no-op.
+        assert_eq!(
+            sm1.handle_notification(IdleNotificationKind::Lock, true),
+            Vec::<IdleAction>::new()
+        );
+
+        // Same deterministic order if Lock notification arrives first.
+        let mut sm2 = IdleStateMachine::new(cfg);
+        assert_eq!(
+            sm2.handle_notification(IdleNotificationKind::Lock, true),
+            vec![IdleAction::Lock, IdleAction::DpmsOff]
+        );
+        assert_eq!(
+            sm2.handle_notification(IdleNotificationKind::Dpms, true),
+            Vec::<IdleAction>::new()
+        );
+    }
+
+    #[test]
+    fn simulate_user_activity_wakes_dpms_and_dim_without_unlocking() {
+        let mut sm = IdleStateMachine::new(IdleMonitorConfig {
+            enabled: true,
+            screensaver_secs: 60,
+            dim_percent: 15,
+            dpms_secs: 120,
+            lock_secs: 120,
+            suspend_secs: 0,
+            suspend_on_battery_only: true,
+        });
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Dim, true),
+            vec![IdleAction::DimBacklight { target_percent: 15 }]
+        );
+        assert_eq!(
+            sm.handle_notification(IdleNotificationKind::Dpms, true),
+            vec![IdleAction::Lock, IdleAction::DpmsOff]
+        );
+
+        assert_eq!(
+            sm.simulate_user_activity(),
+            vec![IdleAction::DpmsOn, IdleAction::RestoreBacklight]
+        );
+        assert!(!sm.is_dpms_off());
+        assert!(!sm.is_dimmed());
+        assert!(sm.is_locked());
     }
 
     #[test]
@@ -1029,10 +2093,59 @@ mod tests {
     }
 
     #[test]
-    fn idle_service_persists_stay_awake_flag_offline() {
+    fn screensaver_dbus_interface_updates_idle_service_and_cleans_up_crashed_owners() {
+        let svc = IdleService::offline();
+        svc.set_local_screensaver_owned(true);
+        let activity_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&activity_hits);
+        svc.subscribe_user_activity(move || {
+            hits_clone.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let iface = svc.screensaver_interface();
+        assert!(!iface.is_active());
+
+        let c_mpv = iface
+            .inhibit_for_owner(":1.42", "mpv", "Playing movie")
+            .expect("mpv inhibit");
+        let c_ff = iface
+            .inhibit_for_owner(":1.99", "firefox", "WebRTC call")
+            .expect("firefox inhibit");
+
+        let snap = svc.snapshot();
+        assert_eq!(snap.active_inhibitors, 2);
+        assert_eq!(snap.app_inhibitors.len(), 2);
+        assert!(snap.is_inhibited());
+
+        // Owner isolation: `:1.99` cannot release `:1.42`'s cookie.
+        assert!(!iface.uninhibit_for_owner(":1.99", c_mpv));
+        assert_eq!(svc.snapshot().active_inhibitors, 2);
+
+        // Simulated crash/disconnect of `:1.42` purges its cookie while keeping `:1.99`.
+        assert!(svc.remove_screensaver_owner(":1.42"));
+        let snap_after_crash = svc.snapshot();
+        assert_eq!(snap_after_crash.active_inhibitors, 1);
+        assert_eq!(snap_after_crash.app_inhibitors.len(), 1);
+        assert_eq!(snap_after_crash.app_inhibitors[0].app, "firefox");
+
+        // Releasing `:1.99`'s cookie clears all app inhibitors.
+        assert!(iface.uninhibit_for_owner(":1.99", c_ff));
+        assert_eq!(svc.snapshot().active_inhibitors, 0);
+        assert!(svc.snapshot().app_inhibitors.is_empty());
+
+        // GetActive reflects monitor/lock status and SimulateUserActivity invokes callback.
+        svc.update_lock_state(true, true);
+        assert!(iface.is_active());
+        iface.trigger_user_activity();
+        assert_eq!(activity_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn idle_service_persists_stay_awake_flag_offline_and_avoids_self_deadlock() {
         let dir = tempfile::tempdir().expect("tempdir");
         let flag_path = dir.path().join("indicators/stay-awake");
         let svc = IdleService::with_flag_path(flag_path.clone());
+        svc.set_local_screensaver_owned(true);
         assert!(!svc.snapshot().is_inhibited());
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1042,6 +2155,7 @@ mod tests {
         let on = rt.block_on(svc.set_inhibited(true)).expect("inhibit on");
         assert!(on.stay_awake);
         assert!(on.is_inhibited());
+        assert_eq!(on.active_inhibitors, 0);
         assert!(flag_path.is_file());
 
         let off = rt.block_on(svc.toggle()).expect("toggle off");

@@ -30,6 +30,7 @@ tracing.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 xkbcommon.workspace = true
+zbus.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

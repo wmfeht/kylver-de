@@ -24,17 +24,21 @@ use kylver_luau::{
 };
 use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
 use kylver_protocol::shm_ring::FrameCommitMeta;
+use kylver_services::idle::default_stay_awake_path;
 use kylver_services::launcher::actions::{
     detect_terminal_command, open_recent_file_with_env, reap_exited_children,
 };
 use kylver_services::polkit::PolkitPromptKind;
-use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions};
+use kylver_services::{
+    IdleAction, IdleNotificationKind, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions,
+};
 use rune::KeyEvent;
 use thiserror::Error;
 use wayland_client::Connection;
 use wayland_client::backend::ObjectId;
 
 use crate::cutout::DisplayCutouts;
+use crate::idle_daemon::{IdleCommandSink, IdleDaemon, IdleTimerSink, suspend_via_logind};
 use crate::luau_host::{
     ActiveModal, ActiveModalState, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
     sync_extensions_config,
@@ -46,8 +50,8 @@ use crate::panel_runtime::PanelRuntimeError;
 use crate::signals::ShutdownSignalWatcher;
 use crate::surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, DEFAULT_OUTPUT_HEIGHT,
-    DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent, OutputInfo, PanelDriver, PanelRole,
-    ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
+    DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent, OutputInfo, PanelDriver,
+    PanelRole, ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
 };
 use crate::wayland::{
     KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
@@ -168,6 +172,45 @@ trait HostTransport {
     fn capture_request(&self, action: &str, args_json: &str);
     fn quit_session(&self) -> bool;
     fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool;
+    fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool;
+    fn request_lock(&self) -> bool;
+    fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool;
+    fn clear_idle_timeout(&mut self, kind: IdleNotificationKind);
+}
+
+struct TransportTimerSink<'a, T: HostTransport>(&'a mut T);
+
+impl<T: HostTransport> IdleTimerSink for TransportTimerSink<'_, T> {
+    fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
+        self.0.register_idle_timeout(kind, timeout_ms)
+    }
+
+    fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
+        self.0.clear_idle_timeout(kind);
+    }
+}
+
+struct TransportCommandSink<'a, T: HostTransport> {
+    wayland: &'a T,
+    hub: &'a ServiceHub,
+}
+
+impl<T: HostTransport> IdleCommandSink for TransportCommandSink<'_, T> {
+    fn set_dpms(&mut self, mode: DpmsMode, output_name: Option<&str>) {
+        let _ = self.wayland.set_dpms(mode, output_name);
+    }
+
+    fn request_lock(&mut self) {
+        let _ = self.wayland.request_lock();
+    }
+
+    fn request_suspend(&mut self) {
+        drop(self.hub.spawn_task(async {
+            if let Err(err) = suspend_via_logind().await {
+                tracing::warn!(error = %err, "idle auto-suspend request failed");
+            }
+        }));
+    }
 }
 
 impl HostTransport for WaylandShellState {
@@ -249,6 +292,22 @@ impl HostTransport for WaylandShellState {
 
     fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool {
         WaylandShellState::set_night_light(self, enabled, temperature_k, mode)
+    }
+
+    fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool {
+        WaylandShellState::set_dpms(self, mode, output_name)
+    }
+
+    fn request_lock(&self) -> bool {
+        WaylandShellState::request_lock(self)
+    }
+
+    fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
+        WaylandShellState::register_idle_timeout(self, kind, timeout_ms)
+    }
+
+    fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
+        WaylandShellState::clear_idle_timeout(self, kind);
     }
 }
 
@@ -543,6 +602,22 @@ impl ShellHost {
         let initial_slices = initial_snapshot.slices;
         let initial_outputs = wayland_state.outputs();
 
+        let stay_awake_path = self
+            .hub
+            .idle()
+            .flag_path()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_stay_awake_path);
+        let mut idle_daemon = IdleDaemon::new(&initial_snapshot.config.idle, stay_awake_path);
+        let _ = idle_daemon.on_idle_snapshot(&initial_snapshot.idle);
+        let _ = idle_daemon.on_power_snapshot(&initial_snapshot.power);
+        idle_daemon.sync_to_service(self.hub.idle());
+
+        let activity_dispatcher = dispatcher.clone();
+        self.hub.idle().subscribe_user_activity(move || {
+            activity_dispatcher.dispatch(ShellAction::SimulateUserActivity);
+        });
+
         let mut runtime = HostRuntime {
             hub: self.hub.clone(),
             wayland: wayland_state,
@@ -554,6 +629,7 @@ impl ShellHost {
             active_modal: self.active_modal,
             extensions: self.extensions.take(),
             tooltips: TooltipManager::new(),
+            idle_daemon,
             launcher_panel_id: self.launcher_panel_id,
             outputs: initial_outputs.clone(),
             panels: BTreeMap::new(),
@@ -584,8 +660,10 @@ impl ShellHost {
             runtime.mount_bar_for_output(output);
         }
 
-        // Process any events captured during the initial roundtrip (e.g. initial state_snapshot or
-        // theme_changed) before entering the steady-state loop.
+        // Arm initial ext-idle-notify-v1 timeout stages and process any events captured during the
+        // initial roundtrip (e.g. initial state_snapshot or theme_changed) before entering the
+        // steady-state loop.
+        runtime.arm_idle_timers();
         runtime.process_wayland_events();
         runtime.commit_pending_frames();
         let _ = connection.flush();
@@ -979,6 +1057,7 @@ struct HostRuntime<T: HostTransport> {
     active_modal: ActiveModalState,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
     tooltips: TooltipManager,
+    idle_daemon: IdleDaemon,
     launcher_panel_id: String,
     outputs: BTreeMap<u32, OutputInfo>,
     panels: BTreeMap<String, MountedPanel>,
@@ -995,6 +1074,24 @@ struct HostRuntime<T: HostTransport> {
 }
 
 impl<T: HostTransport> HostRuntime<T> {
+    fn arm_idle_timers(&mut self) {
+        let mut sink = TransportTimerSink(&mut self.wayland);
+        self.idle_daemon.arm_timers(&mut sink);
+        self.idle_daemon.sync_to_service(self.hub.idle());
+    }
+
+    fn execute_idle_actions(&self, actions: &[IdleAction]) {
+        if actions.is_empty() {
+            return;
+        }
+        let mut cmd_sink = TransportCommandSink {
+            wayland: &self.wayland,
+            hub: &self.hub,
+        };
+        self.idle_daemon
+            .execute_actions_async(actions, &self.hub, &mut cmd_sink);
+    }
+
     fn clear_held_repeat_for_surface(&mut self, surface_key: &SurfaceKey) {
         if self
             .held_repeat
@@ -1279,11 +1376,36 @@ impl<T: HostTransport> HostRuntime<T> {
         let config_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Config]);
+        let idle_changed = snapshot
+            .slices
+            .any_changed(&prev_slices, &[ServiceSlice::Idle]);
+        let power_changed = snapshot
+            .slices
+            .any_changed(&prev_slices, &[ServiceSlice::Power]);
         let notifications_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Notifications]);
         self.last_slices = snapshot.slices;
         self.latest_snapshot = Arc::clone(&snapshot);
+
+        if config_changed || idle_changed || power_changed {
+            let mut idle_actions = Vec::new();
+            if config_changed {
+                let mut timer_sink = TransportTimerSink(&mut self.wayland);
+                idle_actions.extend(
+                    self.idle_daemon
+                        .on_config_changed(&snapshot.config.idle, &mut timer_sink),
+                );
+            }
+            if idle_changed {
+                idle_actions.extend(self.idle_daemon.on_idle_snapshot(&snapshot.idle));
+            }
+            if power_changed {
+                let _ = self.idle_daemon.on_power_snapshot(&snapshot.power);
+            }
+            self.execute_idle_actions(&idle_actions);
+            self.idle_daemon.sync_to_service(self.hub.idle());
+        }
 
         if notifications_changed {
             let has_toasts = !self.latest_snapshot.notifications.active_toasts.is_empty();
@@ -1394,6 +1516,10 @@ impl<T: HostTransport> HostRuntime<T> {
             match event {
                 WaylandEvent::OutputChanged(change) => self.handle_output_change(change),
                 WaylandEvent::StateSnapshot(snapshot) => {
+                    let _ = self
+                        .idle_daemon
+                        .sync_from_compositor_snapshot(snapshot.locked, snapshot.dpms_on);
+                    self.idle_daemon.sync_to_service(self.hub.idle());
                     self.hub.update_compositor_snapshot(*snapshot);
                 }
                 WaylandEvent::ThemeChanged(toml_payload) => {
@@ -1430,6 +1556,22 @@ impl<T: HostTransport> HostRuntime<T> {
                 }
                 WaylandEvent::CaptureEvent(ev) => {
                     self.hub.record_capture_event(ev);
+                }
+                WaylandEvent::DpmsChanged {
+                    output_name,
+                    powered,
+                } => {
+                    let _ = self.idle_daemon.on_dpms_changed(&output_name, powered);
+                    self.idle_daemon.sync_to_service(self.hub.idle());
+                }
+                WaylandEvent::LockStateChanged { locked, secure } => {
+                    let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
+                    self.idle_daemon.sync_to_service(self.hub.idle());
+                }
+                WaylandEvent::IdleChanged { kind, idled } => {
+                    let actions = self.idle_daemon.on_idle_notification(kind, idled);
+                    self.execute_idle_actions(&actions);
+                    self.idle_daemon.sync_to_service(self.hub.idle());
                 }
                 WaylandEvent::PanelConfigure {
                     panel_id,
@@ -1991,6 +2133,17 @@ impl<T: HostTransport> HostRuntime<T> {
                 mode,
             } => {
                 let _ = self.wayland.set_night_light(enabled, temperature_k, &mode);
+            }
+            ShellAction::SetDpms { mode, output_name } => {
+                let _ = self.wayland.set_dpms(mode, output_name.as_deref());
+            }
+            ShellAction::RequestLock => {
+                let _ = self.wayland.request_lock();
+            }
+            ShellAction::SimulateUserActivity => {
+                let actions = self.idle_daemon.on_simulate_user_activity();
+                self.execute_idle_actions(&actions);
+                self.idle_daemon.sync_to_service(self.hub.idle());
             }
             ShellAction::RequestRedraw => {
                 self.refresh_visible_panels();
@@ -3197,6 +3350,10 @@ mod tests {
         shell_replies: Vec<(u32, bool, String)>,
         quit_session_calls: usize,
         night_light_calls: Vec<(bool, u32, String)>,
+        dpms_calls: Vec<(DpmsMode, Option<String>)>,
+        lock_calls: usize,
+        idle_timeouts: Vec<(IdleNotificationKind, u32)>,
+        cleared_idle_timeouts: Vec<IdleNotificationKind>,
     }
 
     struct MockPanelHandle {
@@ -3357,6 +3514,37 @@ mod tests {
                 .push((enabled, temperature_k, mode.to_owned()));
             true
         }
+
+        fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool {
+            self.records
+                .lock()
+                .expect("records lock")
+                .dpms_calls
+                .push((mode, output_name.map(str::to_owned)));
+            true
+        }
+
+        fn request_lock(&self) -> bool {
+            self.records.lock().expect("records lock").lock_calls += 1;
+            true
+        }
+
+        fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
+            self.records
+                .lock()
+                .expect("records lock")
+                .idle_timeouts
+                .push((kind, timeout_ms));
+            true
+        }
+
+        fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .cleared_idle_timeouts
+                .push(kind);
+        }
     }
 
     #[derive(Default)]
@@ -3401,6 +3589,7 @@ mod tests {
         let hub = ServiceHub::offline();
         let snap = Arc::new(hub.snapshot());
         let slices = snap.slices;
+        let idle_daemon = IdleDaemon::new(&snap.config.idle, PathBuf::from("/tmp/stay-awake"));
         let (transport, records) = MockHostTransport::new();
         let runtime = HostRuntime {
             hub,
@@ -3417,6 +3606,7 @@ mod tests {
             active_modal: ActiveModalState::new(),
             extensions: None,
             tooltips: TooltipManager::new(),
+            idle_daemon,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             outputs: BTreeMap::new(),
             panels: BTreeMap::new(),
@@ -3831,6 +4021,7 @@ kinds = ["service"]
         let hub = ServiceHub::with_paths(ServicePaths::in_dir(tmp.path()));
         let snap = Arc::new(hub.snapshot());
         let slices = snap.slices;
+        let idle_daemon = IdleDaemon::new(&snap.config.idle, PathBuf::from("/tmp/stay-awake"));
         let (transport, records) = MockHostTransport::new();
         let mut host = HostRuntime {
             hub: hub.clone(),
@@ -3843,6 +4034,7 @@ kinds = ["service"]
             active_modal: ActiveModalState::new(),
             extensions: Some(Arc::clone(&ext_mgr)),
             tooltips: TooltipManager::new(),
+            idle_daemon,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             outputs: BTreeMap::new(),
             panels: BTreeMap::new(),
@@ -4823,5 +5015,95 @@ return M
             assert_eq!(parsed["cancelled"], serde_json::json!(true));
         }
         assert!(runtime.hub.portal_picker().snapshot().active.is_none());
+    }
+
+    #[test]
+    fn host_runtime_idle_pipeline_dpms_lock_and_config_hot_reload() {
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        runtime.arm_idle_timers();
+
+        {
+            let rec = records.lock().expect("records");
+            assert_eq!(
+                rec.idle_timeouts,
+                vec![
+                    (IdleNotificationKind::Dim, 150_000),
+                    (IdleNotificationKind::Dpms, 300_000),
+                    (IdleNotificationKind::Lock, 300_000),
+                ]
+            );
+            assert_eq!(
+                rec.cleared_idle_timeouts,
+                vec![IdleNotificationKind::Suspend]
+            );
+        }
+
+        // Equal dpms/lock timeout emits Lock then DpmsOff via HostTransport.
+        runtime.wayland.push_event(WaylandEvent::IdleChanged {
+            kind: IdleNotificationKind::Dpms,
+            idled: true,
+        });
+        runtime.process_wayland_events();
+        {
+            let rec = records.lock().expect("records");
+            assert_eq!(rec.lock_calls, 1);
+            assert_eq!(rec.dpms_calls, vec![(DpmsMode::Off, None)]);
+        }
+
+        // LockStateChanged & DpmsChanged update IdleService live lock status.
+        runtime.wayland.push_event(WaylandEvent::LockStateChanged {
+            locked: true,
+            secure: true,
+        });
+        runtime.wayland.push_event(WaylandEvent::DpmsChanged {
+            output_name: "eDP-1".to_owned(),
+            powered: false,
+        });
+        runtime.process_wayland_events();
+        let lock_stat = runtime.hub.idle().lock_status();
+        assert!(lock_stat.locked);
+        assert!(lock_stat.secure);
+        assert!(!lock_stat.dpms_on);
+
+        // SimulateUserActivity wakes DPMS without unlocking.
+        runtime.handle_action(ShellAction::SimulateUserActivity);
+        assert_eq!(
+            records.lock().expect("records").dpms_calls,
+            vec![(DpmsMode::Off, None), (DpmsMode::On, None)]
+        );
+
+        // Explicit RequestLock and SetDpms actions flow through HostTransport.
+        runtime.handle_action(ShellAction::RequestLock);
+        runtime.handle_action(ShellAction::SetDpms {
+            mode: DpmsMode::Toggle,
+            output_name: Some("eDP-1".to_owned()),
+        });
+        {
+            let rec = records.lock().expect("records");
+            assert_eq!(rec.lock_calls, 2);
+            assert_eq!(
+                rec.dpms_calls.last(),
+                Some(&(DpmsMode::Toggle, Some("eDP-1".to_owned())))
+            );
+        }
+
+        // Config hot-reload re-arms ext-idle-notify-v1 timers with new deadlines.
+        records.lock().expect("records").idle_timeouts.clear();
+        let mut next_snap = (*runtime.latest_snapshot).clone();
+        next_snap.config.idle.screensaver_secs = 45;
+        next_snap.config.idle.dpms_secs = 90;
+        next_snap.config.idle.lock_secs = 120;
+        next_snap.config.idle.suspend_secs = 600;
+        next_snap.slices.config += 1;
+        runtime.apply_service_snapshot(Arc::new(next_snap));
+        assert_eq!(
+            records.lock().expect("records").idle_timeouts,
+            vec![
+                (IdleNotificationKind::Dim, 45_000),
+                (IdleNotificationKind::Dpms, 90_000),
+                (IdleNotificationKind::Lock, 120_000),
+                (IdleNotificationKind::Suspend, 600_000),
+            ]
+        );
     }
 }
