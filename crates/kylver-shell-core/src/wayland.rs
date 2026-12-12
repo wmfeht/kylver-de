@@ -5,9 +5,11 @@
 //! `xkbcommon` keymap loading), `wl_output` (multi-monitor hotplug), and `kylver_shell_manager_v1`,
 //! and emits structured [`WaylandEvent`]s consumed by [`crate::ShellHost`].
 
+use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::io::{FdFlags, fcntl_setfd};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 
 use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot};
@@ -33,6 +35,49 @@ use crate::surface::{
 
 /// Maximum XKB keymap payload size read safely from a compositor-provided keymap FD (16 MiB).
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum byte length accepted for a `memfd`-backed shell event (`state_snapshot_fd` /
+/// `theme_changed_fd`) sent by the compositor (4 MiB).
+const MAX_SHELL_EVENT_BYTES: usize = 4 * 1024 * 1024;
+/// Conservative byte ceiling for inline Wayland string `shell_reply` messages.
+/// Wayland's wire ring buffer caps single messages at 4096 bytes; larger replies automatically
+/// stream over a `memfd` via `shell_reply_fd` so `kylver-shell` never triggers `ECONNRESET`.
+const MAX_INLINE_SHELL_REPLY_BYTES: usize = 3072;
+
+fn read_shell_event_memfd(memfd: OwnedFd, byte_size: u32, label: &str) -> std::io::Result<String> {
+    let size = usize::try_from(byte_size).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} byte_size overflows usize"),
+        )
+    })?;
+    if size > MAX_SHELL_EVENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} payload size {size} exceeds cap {MAX_SHELL_EVENT_BYTES} bytes"),
+        ));
+    }
+    let file = File::from(memfd);
+    let mut buf = vec![0_u8; size];
+    if size > 0 {
+        file.read_exact_at(&mut buf, 0)?;
+    }
+    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+fn write_shell_reply_memfd(bytes: &[u8]) -> std::io::Result<(File, u32)> {
+    let byte_size = u32::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "shell_reply payload exceeds u32 byte length",
+        )
+    })?;
+    let fd =
+        memfd_create(c"kylver-shell-reply", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+    let file = File::from(fd);
+    file.set_len(u64::from(byte_size))?;
+    file.write_all_at(bytes, 0)?;
+    Ok((file, byte_size))
+}
 
 /// Linux `input-event-codes.h` mouse button codes.
 const BTN_LEFT: u32 = 0x110;
@@ -667,10 +712,34 @@ impl WaylandShellState {
         }
     }
 
-    /// Sends a `shell_reply` completing a relayed `shell_command` event.
+    /// Sends a `shell_reply` (or `shell_reply_fd` via `memfd` when the payload exceeds Wayland's
+    /// inline wire message limit) completing a relayed `shell_command` event.
     pub fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str) {
-        if let Some(manager) = &self.manager {
+        let Some(manager) = &self.manager else {
+            return;
+        };
+        let bytes = json_payload.as_bytes();
+        if bytes.len() <= MAX_INLINE_SHELL_REPLY_BYTES {
             manager.shell_reply(seq, u32::from(ok), json_payload.to_owned());
+            return;
+        }
+        match write_shell_reply_memfd(bytes) {
+            Ok((file, byte_size)) => {
+                manager.shell_reply_fd(seq, u32::from(ok), file.as_fd(), byte_size);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    seq,
+                    bytes = bytes.len(),
+                    error = %err,
+                    "failed to allocate memfd for large shell_reply; sending error reply"
+                );
+                let fallback = serde_json::json!({
+                    "error": format!("failed to send large shell_reply ({} bytes): {err}", bytes.len())
+                })
+                .to_string();
+                manager.shell_reply(seq, 0, fallback);
+            }
         }
     }
 
@@ -699,6 +768,11 @@ impl WaylandShellClient {
     /// fails.
     pub fn connect_to_env() -> Result<Self, WaylandClientError> {
         let connection = Connection::connect_to_env()?;
+        // `kylver` clears `FD_CLOEXEC` on the pre-authenticated `WAYLAND_SOCKET` descriptor so
+        // `kylver-shell` can inherit it across `exec`. Restore `FD_CLOEXEC` immediately after
+        // connecting so children spawned by `kylver-shell` (apps, `kylver-settings`, etc.) can
+        // never inherit and clobber `kylver-shell`'s own Wayland socket FD.
+        let _ = fcntl_setfd(connection.as_fd(), FdFlags::CLOEXEC);
         Self::from_connection(connection)
     }
 
@@ -1157,10 +1231,50 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                     }
                 }
             }
+            kylver_shell_manager_v1::Event::StateSnapshotFd { memfd, byte_size } => {
+                match read_shell_event_memfd(memfd, byte_size, "state_snapshot_fd") {
+                    Ok(json_payload) => {
+                        match serde_json::from_str::<CompositorSnapshot>(&json_payload) {
+                            Ok(snapshot) => state
+                                .events
+                                .push_back(WaylandEvent::StateSnapshot(Box::new(snapshot))),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "ignoring malformed state_snapshot_fd payload"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            byte_size,
+                            error = %err,
+                            "ignoring unreadable state_snapshot_fd memfd"
+                        );
+                    }
+                }
+            }
             kylver_shell_manager_v1::Event::ThemeChanged { toml_payload } => {
                 state
                     .events
                     .push_back(WaylandEvent::ThemeChanged(toml_payload));
+            }
+            kylver_shell_manager_v1::Event::ThemeChangedFd { memfd, byte_size } => {
+                match read_shell_event_memfd(memfd, byte_size, "theme_changed_fd") {
+                    Ok(toml_payload) => {
+                        state
+                            .events
+                            .push_back(WaylandEvent::ThemeChanged(toml_payload));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            byte_size,
+                            error = %err,
+                            "ignoring unreadable theme_changed_fd memfd"
+                        );
+                    }
+                }
             }
             kylver_shell_manager_v1::Event::LauncherCommand { action, route } => {
                 state.events.push_back(WaylandEvent::LauncherCommand {

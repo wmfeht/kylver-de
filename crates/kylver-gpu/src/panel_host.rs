@@ -614,11 +614,18 @@ impl MemfdPanelHost {
     }
 
     /// Returns a monotonic counter that advances whenever [`Self::context`] is recreated (e.g.
-    /// after `GPU_LOST` recovery), allowing sibling GPU hosts such as
+    /// after `GPU_LOST` recovery or offscreen fallback), allowing sibling GPU hosts such as
     /// [`crate::DecorationRenderHost`] to rebuild in lockstep.
     #[must_use]
     pub const fn context_generation(&self) -> u64 {
         self.ctx_generation
+    }
+
+    /// Sets the context generation counter to a strictly higher value (used when replacing a
+    /// [`MemfdPanelHost`] with a freshly constructed offscreen host so sibling GPU hosts detect
+    /// the device change).
+    pub fn advance_context_generation_past(&mut self, previous: u64) {
+        self.ctx_generation = previous.wrapping_add(1).max(1);
     }
 
     /// Returns a reference to the shared [`VulkanHostContext`].

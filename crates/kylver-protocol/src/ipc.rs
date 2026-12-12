@@ -844,6 +844,9 @@ pub struct CompositorSnapshot {
     /// Active Wayland display socket name (e.g. `"wayland-1"`).
     #[serde(default)]
     pub wayland_display: String,
+    /// Active XWayland `DISPLAY` string (e.g. `":0"`), if XWayland is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwayland_display: Option<String>,
     /// Currently active 1-based workspace ID.
     #[serde(default)]
     pub active_workspace: u32,
@@ -1247,6 +1250,7 @@ mod tests {
     fn compositor_snapshot_serde_round_trip() {
         let snapshot = CompositorSnapshot {
             wayland_display: "wayland-1".to_owned(),
+            xwayland_display: Some(":0".to_owned()),
             active_workspace: 2,
             active_layout: "master".to_owned(),
             available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],

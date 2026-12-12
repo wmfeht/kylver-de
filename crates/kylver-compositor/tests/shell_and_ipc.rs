@@ -294,7 +294,27 @@ impl Dispatch<KylverShellManagerV1, ()> for TrustedShellClient {
                     serde_json::from_str(&json_payload).expect("valid CompositorSnapshot JSON");
                 state.snapshots.push(parsed);
             }
+            kylver_shell_manager_v1::Event::StateSnapshotFd { memfd, byte_size } => {
+                use std::os::unix::fs::FileExt;
+                let file = std::fs::File::from(memfd);
+                let mut buf = vec![0_u8; byte_size as usize];
+                file.read_exact_at(&mut buf, 0)
+                    .expect("read state_snapshot_fd memfd");
+                let json_payload = String::from_utf8(buf).expect("valid UTF-8 state_snapshot_fd");
+                let parsed: CompositorSnapshot =
+                    serde_json::from_str(&json_payload).expect("valid CompositorSnapshot JSON");
+                state.snapshots.push(parsed);
+            }
             kylver_shell_manager_v1::Event::ThemeChanged { toml_payload } => {
+                state.theme_payloads.push(toml_payload);
+            }
+            kylver_shell_manager_v1::Event::ThemeChangedFd { memfd, byte_size } => {
+                use std::os::unix::fs::FileExt;
+                let file = std::fs::File::from(memfd);
+                let mut buf = vec![0_u8; byte_size as usize];
+                file.read_exact_at(&mut buf, 0)
+                    .expect("read theme_changed_fd memfd");
+                let toml_payload = String::from_utf8(buf).expect("valid UTF-8 theme_changed_fd");
                 state.theme_payloads.push(toml_payload);
             }
             kylver_shell_manager_v1::Event::LauncherCommand { action, route } => {

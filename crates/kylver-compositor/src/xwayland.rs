@@ -3,7 +3,7 @@
 
 use std::{
     os::fd::{AsFd, OwnedFd},
-    process::Stdio,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -40,7 +40,7 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, default_cursor_rgba},
+    cursor_theme::{CursorThemeCache, effective_cursor_size, effective_cursor_theme_name},
     focus::FocusTarget,
     state::KylverState,
 };
@@ -103,10 +103,15 @@ impl XWaylandHost {
         let wm_handle = event_loop.handle();
         state.xwayland_loop_handle = Some(event_loop.handle());
 
+        let xcursor_size = effective_cursor_size().to_string();
+        let xcursor_theme = effective_cursor_theme_name();
         let (xwayland, client) = XWayland::spawn(
             &state.display_handle,
             None,
-            std::iter::empty::<(&str, &str)>(),
+            [
+                ("XCURSOR_SIZE", xcursor_size.as_str()),
+                ("XCURSOR_THEME", xcursor_theme.as_str()),
+            ],
             true,
             Stdio::null(),
             Stdio::null(),
@@ -124,17 +129,27 @@ impl XWaylandHost {
                     let display_str = format!(":{display_number}");
                     match X11Wm::start_wm(wm_handle.clone(), x11_socket, xwayland_client.clone()) {
                         Ok(mut wm) => {
-                            let cursor_rgba = default_cursor_rgba();
+                            let mut cursor_cache = CursorThemeCache::from_env();
+                            let default_cursor =
+                                cursor_cache.get(smithay::input::pointer::CursorIcon::Default);
+                            let cw = u16::try_from(default_cursor.width).unwrap_or(24);
+                            let ch = u16::try_from(default_cursor.height).unwrap_or(24);
+                            let hx = u16::try_from(default_cursor.hotspot_x.max(0)).unwrap_or(0);
+                            let hy = u16::try_from(default_cursor.hotspot_y.max(0)).unwrap_or(0);
                             if let Err(err) = wm.set_cursor(
-                                &cursor_rgba,
-                                (CURSOR_WIDTH as u16, CURSOR_HEIGHT as u16).into(),
-                                (0, 0).into(),
+                                &default_cursor.argb8888_premul,
+                                (cw, ch).into(),
+                                (hx, hy).into(),
                             ) {
                                 debug!(error = %err, "failed to set default XWayland root cursor");
                             }
                             state.xwm = Some(wm);
                             state.xwayland_display = Some(display_str.clone());
                             state.xwayland_client = Some(xwayland_client.clone());
+                            state.push_shell_state_snapshot();
+                            if !state.headless_mode {
+                                sync_activation_environment(&state.socket_name, &display_str);
+                            }
                             info!(
                                 display = %display_str,
                                 "XWayland ready (Steam and X11 apps enabled)"
@@ -311,23 +326,50 @@ impl XwmHandler for KylverState {
             let allow_client_rect = self.core.is_floating_layout()
                 || self.core.window(win_id).is_some_and(|w| w.floating);
             if allow_client_rect {
-                let rect = Rectangle::new((req_x, req_y).into(), (req_w, req_h).into());
-                let _ = window.configure(rect);
+                let insets = crate::ssd_input::floating_window_ssd_insets(
+                    self,
+                    win_id,
+                    kylver_ssd::SsdNegotiationPolicy::default(),
+                );
+                let out = self.core.output_size();
+                let top = self.core.top_inset();
+                let max_w = (out.width as f32).max(1.0);
+                let max_h = ((out.height - top).max(1)) as f32;
+                let outer_w = (req_w as f32 + insets.left + insets.right).min(max_w);
+                let outer_h = (req_h as f32 + insets.top + insets.bottom).min(max_h);
+                let outer_x = (req_x as f32 - insets.left).clamp(0.0, (max_w - outer_w).max(0.0));
+                let outer_y = (req_y as f32 - insets.top)
+                    .clamp(top as f32, (out.height as f32 - outer_h).max(top as f32));
+                let outer_rect = Rect::new(outer_x, outer_y, outer_w, outer_h);
                 self.dispatch(Action::SetFloatingRect {
                     id: win_id,
-                    rect: Rect::new(req_x as f32, req_y as f32, req_w as f32, req_h as f32),
+                    rect: outer_rect,
                 });
+                let content_rect = insets.content_rect(outer_rect);
+                let content_w = (content_rect.width.round() as i32).max(1);
+                let content_h = (content_rect.height.round() as i32).max(1);
                 self.dispatch(Action::WindowCommittedSize {
                     id: win_id,
-                    size: kylver_core::Size::new(req_w, req_h),
+                    size: kylver_core::Size::new(content_w, content_h),
                 });
-            } else if let Some(pose) = self.core.window(win_id).map(|w| &w.desired_pose) {
-                // Keep compositor's authoritative tiled geometry so Steam menus align properly.
+                let x11_rect = Rectangle::new(
+                    (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
+                    (content_w, content_h).into(),
+                );
+                let _ = window.configure(x11_rect);
+            } else if let Some(pose) = self.core.window(win_id).map(|w| w.desired_pose.clone()) {
+                // Keep compositor's authoritative tiled content geometry so menus align properly.
+                let insets = crate::ssd_input::desired_window_content_insets(
+                    self,
+                    win_id,
+                    kylver_ssd::SsdNegotiationPolicy::default(),
+                );
+                let content_rect = insets.content_rect(pose.rect);
                 let rect = Rectangle::new(
-                    (pose.rect.x.round() as i32, pose.rect.y.round() as i32).into(),
+                    (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
                     (
-                        (pose.rect.width.round() as i32).max(1),
-                        (pose.rect.height.round() as i32).max(1),
+                        (content_rect.width.round() as i32).max(1),
+                        (content_rect.height.round() as i32).max(1),
                     )
                         .into(),
                 );
@@ -502,6 +544,7 @@ impl XwmHandler for KylverState {
         self.xwm = None;
         self.xwayland_display = None;
         self.xwayland_client = None;
+        self.push_shell_state_snapshot();
         self.override_redirect_windows.clear();
         let x11_ids: Vec<WindowId> = self.x11_to_window.values().copied().collect();
         self.x11_to_window.clear();
@@ -547,18 +590,43 @@ impl KylverState {
         self.dispatch(Action::WindowAdded { id });
         let _ = self.sync_window_metadata(id);
 
-        if auto_float {
+        let honor_floating_size = auto_float
+            || (self.core.is_floating_layout()
+                && initial_geo.size.w >= 160
+                && initial_geo.size.h >= 120);
+        if honor_floating_size {
+            let insets = crate::ssd_input::floating_window_ssd_insets(
+                self,
+                id,
+                kylver_ssd::SsdNegotiationPolicy::default(),
+            );
             let out = self.core.output_size();
             let top = self.core.top_inset();
-            let w = initial_geo.size.w.max(200).min(out.width.max(200));
-            let h = initial_geo.size.h.max(120).min((out.height - top).max(120));
-            let x = if initial_geo.loc.x > 0 && initial_geo.loc.x + w <= out.width {
-                initial_geo.loc.x
+            let max_w = out.width.max(200);
+            let max_h = (out.height - top).max(120);
+            let extra_w = (insets.left + insets.right).round() as i32;
+            let extra_h = (insets.top + insets.bottom).round() as i32;
+            let w = initial_geo
+                .size
+                .w
+                .max(200)
+                .saturating_add(extra_w)
+                .min(max_w);
+            let h = initial_geo
+                .size
+                .h
+                .max(120)
+                .saturating_add(extra_h)
+                .min(max_h);
+            let desired_x = initial_geo.loc.x - insets.left.round() as i32;
+            let desired_y = initial_geo.loc.y - insets.top.round() as i32;
+            let x = if initial_geo.loc.x > 0 && desired_x >= 0 && desired_x + w <= out.width {
+                desired_x
             } else {
                 ((out.width - w) / 2).max(0)
             };
-            let y = if initial_geo.loc.y >= top && initial_geo.loc.y + h <= out.height {
-                initial_geo.loc.y
+            let y = if initial_geo.loc.y >= top && desired_y >= top && desired_y + h <= out.height {
+                desired_y
             } else {
                 (top + ((out.height - top - h) / 2).max(0)).max(top)
             };
@@ -601,12 +669,17 @@ impl KylverState {
             let Some(ManagedWindow::X11(x11)) = self.windows.get(&win.id) else {
                 continue;
             };
-            let pose = &win.desired_pose;
+            let insets = crate::ssd_input::desired_window_content_insets(
+                self,
+                win.id,
+                kylver_ssd::SsdNegotiationPolicy::default(),
+            );
+            let content_rect = insets.content_rect(win.desired_pose.rect);
             let rect = Rectangle::new(
-                (pose.rect.x.round() as i32, pose.rect.y.round() as i32).into(),
+                (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
                 (
-                    (pose.rect.width.round() as i32).max(1),
-                    (pose.rect.height.round() as i32).max(1),
+                    (content_rect.width.round() as i32).max(1),
+                    (content_rect.height.round() as i32).max(1),
                 )
                     .into(),
             );
@@ -651,4 +724,32 @@ pub fn should_auto_float_x11(window: &X11Surface) -> bool {
         return true;
     }
     false
+}
+
+/// Best-effort propagation of `WAYLAND_DISPLAY` and `DISPLAY` to the user's D-Bus and `systemd
+/// --user` activation environments once XWayland is ready, so D-Bus-activated helpers, Steam,
+/// and Electron/X11 services launched outside direct compositor children inherit Kylver's XWayland
+/// display.
+fn sync_activation_environment(wayland_display: &str, xwayland_display: &str) {
+    let xcursor_size = effective_cursor_size().to_string();
+    let xcursor_theme = effective_cursor_theme_name();
+    let _ = Command::new("dbus-update-activation-environment")
+        .args([
+            "--systemd",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XDG_SESSION_TYPE",
+            "XCURSOR_SIZE",
+            "XCURSOR_THEME",
+        ])
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .env("DISPLAY", xwayland_display)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XCURSOR_SIZE", &xcursor_size)
+        .env("XCURSOR_THEME", &xcursor_theme)
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }

@@ -124,6 +124,13 @@ fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
     let mut out = String::new();
     let display = non_empty_or(&snapshot.wayland_display, "none");
     let _ = writeln!(out, "Display:    {display}");
+    if let Some(xdisp) = snapshot
+        .xwayland_display
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "XWayland:   {xdisp}");
+    }
 
     if snapshot.active_layout.trim().is_empty() {
         let _ = writeln!(out, "Workspace:  {}", snapshot.active_workspace);
@@ -1054,6 +1061,7 @@ mod tests {
     fn sample_snapshot() -> CompositorSnapshot {
         CompositorSnapshot {
             wayland_display: "wayland-1".to_owned(),
+            xwayland_display: None,
             active_workspace: 2,
             active_layout: "master".to_owned(),
             available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],

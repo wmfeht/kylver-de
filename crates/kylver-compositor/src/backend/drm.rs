@@ -15,7 +15,7 @@
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
-    os::fd::{AsFd, BorrowedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -61,7 +61,7 @@ use smithay::{
         udev,
     },
     desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
-    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     reexports::{
         calloop::{
             EventLoop, Interest, LoopHandle, Mode as TriggerMode, PostAction, generic::Generic,
@@ -100,11 +100,10 @@ use tracing::{debug, info, warn};
 
 use crate::{
     CompositorConfig, SdNotifyGuard,
-    backend::scene::{
-        CURSOR_HEIGHT, CURSOR_WIDTH, StageBRenderOptions, StageBSceneHost, default_cursor_rgba,
-    },
+    backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, StageBRenderOptions, StageBSceneHost},
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     ctm::DrmCtmController,
+    cursor_theme::{CursorThemeCache, ssd_cursor_to_cursor_icon},
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
     monitors::{
@@ -112,12 +111,13 @@ use crate::{
     },
     shell_protocol::{ShellPanelRecord, spawn_trusted_shell},
     ssd_input::{
-        SsdPointerOutcome, build_ssd_window_spec_with_policy, route_ssd_button_press_with_policy,
+        SsdCursorIcon, SsdPointerOutcome, build_ssd_window_spec_with_policy,
+        route_ssd_button_press_with_policy,
     },
     state::{ClientState, KylverState},
     syncobj::{
         PendingReleaseSyncQueue, ReleaseSyncOutcome, SurfaceSyncPoints, surface_sync_points,
-        take_surface_sync_points,
+        take_surface_sync_points, take_surface_sync_points_from_states,
     },
     xwayland::{ManagedWindow, XWaylandHost},
 };
@@ -130,6 +130,10 @@ const CPU_DUMB_SLOT_COUNT: usize = 3;
 
 /// Number of rendered frames before an idle panel's Rune `Renderer` is returned to the shared pool.
 const PANEL_RENDERER_IDLE_RECLAIM_FRAMES: u64 = 120;
+
+/// Throttled cadence for `wl_surface.frame` callbacks on inactive workspaces so hidden windows do
+/// not spin at 144 Hz while still avoiding swapchain stalls in background apps.
+const INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Preferred scanout FourCCs in priority order for GBM swapchain allocation.
 const PREFERRED_SCANOUT_FOURCCS: [Fourcc; 4] = [
@@ -384,8 +388,13 @@ impl Drop for CursorDumbBuffer {
 /// Pure cursor source classification derived from [`CursorImageStatus`] and compositor state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HardwareCursorSource {
-    /// Compositor default or named cursor shape using the built-in 16×22 pointer sprite.
-    DefaultOrNamed,
+    /// Compositor default or named cursor shape using the resolved XCursor/fallback sprite.
+    DefaultOrNamed {
+        width: u32,
+        height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+    },
     /// Cursor intentionally hidden (client requested `Hidden` or pointer is locked).
     Hidden,
     /// Client-provided Wayland `CursorImageStatus::Surface` with inspected bounds and hotspot.
@@ -510,17 +519,22 @@ const fn cursor_plane_origin(pos: (i32, i32), hotspot: (i32, i32)) -> (i32, i32)
     )
 }
 
-/// KMS hardware cursor plane (`DRM_PLANE_TYPE_CURSOR`) controller with 100% safe `DumbBuffer`
-/// uploads and transparent software-cursor fallback.
+/// KMS hardware cursor plane (`DRM_PLANE_TYPE_CURSOR`) controller with 100% safe double-buffered
+/// `DumbBuffer` uploads, full `CursorIcon` theme support, and transparent software-cursor fallback.
 struct DrmHardwareCursor {
     drm_fd: DrmDeviceFd,
     crtc: crtc::Handle,
     cursor_plane: Option<plane::Handle>,
     is_legacy: bool,
     caps: HardwareCursorCaps,
-    storage: Option<CursorDumbBuffer>,
-    cached_default_rgba: Vec<u8>,
-    sprite_uploaded: bool,
+    /// Double-buffered cursor dumb buffers so every cursor shape change swaps to a fresh DRM
+    /// `FB_ID` (required for atomic KMS drivers like NVIDIA to notice cursor image updates).
+    storage: [Option<CursorDumbBuffer>; 2],
+    active_slot: usize,
+    cursor_theme: CursorThemeCache,
+    uploaded_icon: Option<CursorIcon>,
+    uploaded_size: (u32, u32),
+    uploaded_hotspot: (i32, i32),
     tracker: AtomicCursorPlaneTracker,
     applied_legacy_hotspot: Option<(i32, i32)>,
     target_pos: (i32, i32),
@@ -553,9 +567,15 @@ impl DrmHardwareCursor {
             cursor_plane: cursor_plane_info.map(|info| info.handle),
             is_legacy,
             caps,
-            storage: None,
-            cached_default_rgba: default_cursor_rgba(),
-            sprite_uploaded: false,
+            storage: [None, None],
+            active_slot: 0,
+            cursor_theme: CursorThemeCache::from_env(),
+            uploaded_icon: None,
+            uploaded_size: (
+                u32::try_from(CURSOR_WIDTH.max(1)).unwrap_or(16),
+                u32::try_from(CURSOR_HEIGHT.max(1)).unwrap_or(22),
+            ),
+            uploaded_hotspot: (0, 0),
             tracker: AtomicCursorPlaneTracker::default(),
             applied_legacy_hotspot: None,
             target_pos: (0, 0),
@@ -565,18 +585,115 @@ impl DrmHardwareCursor {
         cursor
     }
 
+    fn allocate_cursor_slot(&self, buf_w: u32, buf_h: u32) -> Option<CursorDumbBuffer> {
+        let buffer = match self
+            .drm_fd
+            .create_dumb_buffer((buf_w, buf_h), Fourcc::Argb8888, 32)
+        {
+            Ok(buf) => buf,
+            Err(err) => {
+                warn!(
+                    width = buf_w,
+                    height = buf_h,
+                    error = %err,
+                    "failed to create DRM hardware cursor dumb buffer"
+                );
+                return None;
+            }
+        };
+        let fb = match ControlDevice::add_framebuffer(&self.drm_fd, &buffer, 32, 32) {
+            Ok(fb) => fb,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to register ARGB8888 DRM framebuffer for hardware cursor"
+                );
+                let _ = self.drm_fd.destroy_dumb_buffer(buffer);
+                return None;
+            }
+        };
+        Some(CursorDumbBuffer {
+            buffer,
+            fb,
+            width: buf_w,
+            height: buf_h,
+            drm_fd: self.drm_fd.clone(),
+        })
+    }
+
+    fn upload_named_icon(&mut self, icon: CursorIcon) -> Option<(u32, u32, i32, i32)> {
+        if self.uploaded_icon == Some(icon) && self.storage[self.active_slot].is_some() {
+            return Some((
+                self.uploaded_size.0,
+                self.uploaded_size.1,
+                self.uploaded_hotspot.0,
+                self.uploaded_hotspot.1,
+            ));
+        }
+
+        let sprite = self.cursor_theme.get(icon).clone();
+        if sprite.width > self.caps.max_width || sprite.height > self.caps.max_height {
+            return None;
+        }
+
+        let target_slot =
+            if self.uploaded_icon.is_some() && self.storage[1 - self.active_slot].is_some() {
+                1 - self.active_slot
+            } else if self.storage[self.active_slot].is_some() {
+                self.active_slot
+            } else {
+                return None;
+            };
+
+        let slot = self.storage[target_slot].as_mut()?;
+        let pitch = slot.buffer.pitch();
+        let buf_w = slot.width;
+        let buf_h = slot.height;
+        let pack_res = match self.drm_fd.map_dumb_buffer(&mut slot.buffer) {
+            Ok(mut mapping) => pack_argb8888_premul_cursor(
+                &sprite.argb8888_premul,
+                sprite.width,
+                sprite.height,
+                &mut mapping,
+                buf_w,
+                buf_h,
+                pitch,
+            ),
+            Err(err) => Err(format!("map_dumb_buffer failed: {err}")),
+        };
+        if let Err(err) = pack_res {
+            warn!(
+                ?icon,
+                error = %err,
+                "failed to upload cursor sprite into ARGB8888 dumb buffer"
+            );
+            return None;
+        }
+
+        self.active_slot = target_slot;
+        self.uploaded_icon = Some(icon);
+        self.uploaded_size = (sprite.width, sprite.height);
+        self.uploaded_hotspot = (sprite.hotspot_x, sprite.hotspot_y);
+        self.applied_legacy_hotspot = None;
+        Some((
+            sprite.width,
+            sprite.height,
+            sprite.hotspot_x,
+            sprite.hotspot_y,
+        ))
+    }
+
     fn reinitialize(&mut self) {
         let prev_atomic_attached = !self.is_legacy && self.tracker.plane_attached;
         self.release();
         self.tracker.plane_attached = prev_atomic_attached;
 
-        let default_w = u32::try_from(CURSOR_WIDTH.max(1)).unwrap_or(16);
-        let default_h = u32::try_from(CURSOR_HEIGHT.max(1)).unwrap_or(22);
+        let default_sprite = self.cursor_theme.get(CursorIcon::Default).clone();
         let default_probe = HardwareCursorCandidate {
-            width: default_w,
-            height: default_h,
-            hotspot_x: 0,
-            hotspot_y: 0,
+            width: default_sprite.width,
+            height: default_sprite.height,
+            hotspot_x: default_sprite.hotspot_x,
+            hotspot_y: default_sprite.hotspot_y,
             x: 0,
             y: 0,
             visible: true,
@@ -600,67 +717,19 @@ impl DrmHardwareCursor {
 
         let buf_w = self.caps.max_width;
         let buf_h = self.caps.max_height;
-        let mut buffer = match self
-            .drm_fd
-            .create_dumb_buffer((buf_w, buf_h), Fourcc::Argb8888, 32)
-        {
-            Ok(buf) => buf,
-            Err(err) => {
-                warn!(
-                    width = buf_w,
-                    height = buf_h,
-                    error = %err,
-                    "failed to create DRM hardware cursor dumb buffer; falling back to software cursor"
-                );
-                self.tracker.available = false;
-                return;
-            }
+        let Some(slot0) = self.allocate_cursor_slot(buf_w, buf_h) else {
+            self.tracker.available = false;
+            return;
         };
+        let slot1 = self.allocate_cursor_slot(buf_w, buf_h);
+        self.storage = [Some(slot0), slot1];
+        self.active_slot = 0;
 
-        let pitch = buffer.pitch();
-        let pack_res = match self.drm_fd.map_dumb_buffer(&mut buffer) {
-            Ok(mut mapping) => pack_rgba_to_argb8888_cursor(
-                &self.cached_default_rgba,
-                default_w,
-                default_h,
-                &mut mapping,
-                buf_w,
-                buf_h,
-                pitch,
-            ),
-            Err(err) => Err(format!("map_dumb_buffer failed: {err}")),
-        };
-        if let Err(err) = pack_res {
-            warn!(
-                error = %err,
-                "failed to upload default cursor sprite into ARGB8888 dumb buffer; falling back to software cursor"
-            );
-            let _ = self.drm_fd.destroy_dumb_buffer(buffer);
+        if self.upload_named_icon(CursorIcon::Default).is_none() {
+            self.storage = [None, None];
             self.tracker.available = false;
             return;
         }
-
-        let fb = match ControlDevice::add_framebuffer(&self.drm_fd, &buffer, 32, 32) {
-            Ok(fb) => fb,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to register ARGB8888 DRM framebuffer for hardware cursor; falling back to software cursor"
-                );
-                let _ = self.drm_fd.destroy_dumb_buffer(buffer);
-                self.tracker.available = false;
-                return;
-            }
-        };
-
-        self.storage = Some(CursorDumbBuffer {
-            buffer,
-            fb,
-            width: buf_w,
-            height: buf_h,
-            drm_fd: self.drm_fd.clone(),
-        });
-        self.sprite_uploaded = true;
         self.tracker.mark_ready();
         self.applied_legacy_hotspot = None;
     }
@@ -669,39 +738,63 @@ impl DrmHardwareCursor {
         if self.is_legacy && self.tracker.plane_attached {
             let _ = legacy_clear_cursor(&self.drm_fd, self.crtc);
         }
-        self.storage = None;
-        self.sprite_uploaded = false;
+        self.storage = [None, None];
+        self.active_slot = 0;
+        self.uploaded_icon = None;
         self.applied_legacy_hotspot = None;
         self.tracker.reset_after_pause();
     }
 
-    const fn is_available(&self) -> bool {
-        self.tracker.available && self.storage.is_some() && self.sprite_uploaded
+    fn is_available(&self) -> bool {
+        self.tracker.available
+            && self.storage[self.active_slot].is_some()
+            && self.uploaded_icon.is_some()
     }
 
     /// Returns `true` when the KMS hardware cursor plane is actively presenting the pointer so
     /// Direct Scanout remains engaged and software cursor compositing is skipped.
-    const fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         self.is_available() && self.tracker.is_active()
     }
 
-    fn sync_for_state(&mut self, state: &KylverState) {
-        let force_default_cursor = state.shell.has_visible_overlay_or_launcher();
+    fn sync_for_state(&mut self, state: &KylverState, ssd_cursor: SsdCursorIcon) {
+        let force_default_cursor =
+            state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active();
         let pointer_locked = state.is_pointer_locked();
         let pointer_pos = (
             state.pointer_location.x.round() as i32,
             state.pointer_location.y.round() as i32,
         );
-        let surface_info = match state.cursor_status {
+        let ssd_override_icon = (!force_default_cursor
+            && ssd_cursor != SsdCursorIcon::Default
+            && !pointer_obstructed_above_windows(state))
+        .then(|| ssd_cursor_to_cursor_icon(ssd_cursor));
+
+        let effective_status = if let Some(icon) = ssd_override_icon {
+            CursorImageStatus::Named(icon)
+        } else {
+            state.cursor_status.clone()
+        };
+
+        let named_spec = if force_default_cursor {
+            self.upload_named_icon(CursorIcon::Default)
+        } else if !pointer_locked && let CursorImageStatus::Named(icon) = effective_status {
+            self.upload_named_icon(icon)
+        } else {
+            None
+        };
+
+        let surface_info = match effective_status {
             CursorImageStatus::Surface(ref surface) if !force_default_cursor => {
                 inspect_cursor_surface_spec(surface)
             }
             _ => None,
         };
         let source = classify_cursor_status(
-            &state.cursor_status,
+            &effective_status,
             force_default_cursor,
             pointer_locked,
+            named_spec,
             surface_info,
         );
         let plan = plan_hardware_cursor(&self.caps, self.is_available(), source, pointer_pos);
@@ -717,7 +810,7 @@ impl DrmHardwareCursor {
                 self.target_hotspot = (hotspot_x, hotspot_y);
                 self.tracker.set_active(true);
                 if self.is_legacy {
-                    if let Some(ref storage) = self.storage {
+                    if let Some(ref storage) = self.storage[self.active_slot] {
                         let hotspot = (hotspot_x, hotspot_y);
                         let needs_set_cursor = !self.tracker.plane_attached
                             || self.applied_legacy_hotspot != Some(hotspot);
@@ -762,7 +855,9 @@ impl DrmHardwareCursor {
             return None;
         }
         let handle = self.cursor_plane?;
-        let fb_and_size = self.storage.as_ref().map(|s| (s.fb, s.width, s.height));
+        let fb_and_size = self.storage[self.active_slot]
+            .as_ref()
+            .map(|s| (s.fb, s.width, s.height));
         build_atomic_cursor_plane_state(
             self.tracker,
             handle,
@@ -876,6 +971,7 @@ struct DrmRuntime {
     needs_redraw: bool,
     first_frame: bool,
     last_client_frame_cb: Instant,
+    last_inactive_frame_cb: Instant,
 }
 
 impl DrmRuntime {
@@ -1192,7 +1288,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.overlay_fb_cache.clear();
                 rt.cpu_dumb_ring.clear();
                 rt.hw_cursor.reinitialize();
-                rt.hw_cursor.sync_for_state(&rt.state);
+                rt.hw_cursor
+                    .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
                 let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
                 rt.session_active = true;
                 rt.vblank_pending = false;
@@ -1211,7 +1308,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.current_frame = rt.pending_frame.take();
                 rt.vblank_pending = false;
                 rt.state.record_presented_frame();
-                rt.state.send_frame_callbacks();
+                rt.state.send_visible_frame_callbacks();
                 rt.last_client_frame_cb = Instant::now();
                 rt.state.shell.flush_frame_dones();
                 rt.state.rune_surfaces.flush_frame_dones();
@@ -1288,11 +1385,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         crate::write_ready_file(path, &socket_name)?;
     }
 
-    let mut _shell_child = None;
+    let mut shell_child = None;
     if config.spawn_shell {
         match spawn_trusted_shell(&display.handle(), None, &socket_name) {
             Ok((_client, child)) => {
-                _shell_child = Some(child);
+                shell_child = Some(child);
             }
             Err(err) => {
                 warn!(
@@ -1368,8 +1465,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         needs_redraw: true,
         first_frame: true,
         last_client_frame_cb: Instant::now(),
+        last_inactive_frame_cb: Instant::now(),
     };
-    rt.hw_cursor.sync_for_state(&rt.state);
+    rt.hw_cursor
+        .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
 
     let mut clients = Vec::new();
     let mut animating = false;
@@ -1409,10 +1508,16 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         } else {
             base_timeout
         };
-        if rt.session_active && !rt.vblank_pending && rt.state.has_pending_frame_callbacks() {
-            let interval = drm_frame_interval(rt.state.output_info.refresh_mhz);
-            let remaining = interval.saturating_sub(rt.last_client_frame_cb.elapsed());
-            wait_timeout = wait_timeout.min(remaining);
+        if rt.session_active && !rt.vblank_pending {
+            if rt.state.has_visible_pending_frame_callbacks() {
+                let interval = drm_frame_interval(rt.state.output_info.refresh_mhz);
+                let remaining = interval.saturating_sub(rt.last_client_frame_cb.elapsed());
+                wait_timeout = wait_timeout.min(remaining);
+            } else if rt.state.has_inactive_pending_frame_callbacks() {
+                let remaining = INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
+                    .saturating_sub(rt.last_inactive_frame_cb.elapsed());
+                wait_timeout = wait_timeout.min(remaining);
+            }
         }
 
         event_loop
@@ -1437,6 +1542,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             .dispatch_clients(&mut rt.state)
             .context("Wayland client dispatch failed")?;
         register_pending_syncobj_sources(&mut rt);
+        if rt.state.take_inactive_sync_commit() {
+            signal_inactive_workspace_explicit_sync_points(&rt.state);
+        }
 
         if let Some(ref mut xw) = xwayland {
             xw.dispatch(&mut rt.state);
@@ -1454,6 +1562,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         rt.state.poll_plugin_reloads();
         let _ = rt.state.poll_capture_completions();
+        if !rt.pending_release_syncs.is_empty() {
+            let _ = rt.pending_release_syncs.poll_completed();
+        }
 
         if let Some(change) = rt.state.take_pending_output_change() {
             apply_drm_output_change(&mut rt, &change);
@@ -1505,25 +1616,47 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             // If no DRM pageflip was queued (e.g. empty damage or render error), release any
             // deferred panel/rune-surface `frame_done` acknowledgements immediately and pace
-            // pending Wayland client `wl_surface.frame` callbacks to monitor refresh so
+            // pending visible Wayland client `wl_surface.frame` callbacks to monitor refresh so
             // empty-damage commits never stall client animations.
             if !rt.vblank_pending {
                 rt.state.shell.flush_frame_dones();
                 rt.state.rune_surfaces.flush_frame_dones();
-                if rt.state.has_pending_frame_callbacks()
+                if rt.state.has_visible_pending_frame_callbacks()
                     && rt.last_client_frame_cb.elapsed()
                         >= drm_frame_interval(rt.state.output_info.refresh_mhz)
                 {
-                    rt.state.send_frame_callbacks();
+                    rt.state.send_visible_frame_callbacks();
                     rt.last_client_frame_cb = Instant::now();
                 }
             }
+            if rt.state.has_inactive_pending_frame_callbacks()
+                && rt.last_inactive_frame_cb.elapsed() >= INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
+            {
+                signal_inactive_workspace_explicit_sync_points(&rt.state);
+                rt.state.send_inactive_frame_callbacks();
+                rt.last_inactive_frame_cb = Instant::now();
+            }
         } else if !rt.session_active {
-            // While switched away to another VT, never leave `kylver-shell` blocked on pending
-            // commits or deferred `frame_done` acknowledgements.
+            // While switched away to another VT, never leave `kylver-shell` or explicit-sync
+            // Wayland clients blocked on pending commits or release timeline points.
+            signal_all_surface_explicit_sync_points(&rt.state);
             rt.state.ack_headless_shell_frames();
             rt.state.shell.flush_frame_dones();
             rt.state.rune_surfaces.flush_frame_dones();
+        }
+
+        if let Some(child) = shell_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    warn!(?status, "trusted kylver-shell process exited on DRM");
+                    shell_child = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to poll trusted kylver-shell exit status");
+                    shell_child = None;
+                }
+            }
         }
 
         display
@@ -1593,12 +1726,13 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
     }
 
     rt.state.handle_input_event::<LibinputInputBackend>(event);
-    rt.hw_cursor.sync_for_state(&rt.state);
     let _ = rt.scene.ssd_hover.update_from_pointer(
         &rt.state,
         rt.state.pointer_location.x as f32,
         rt.state.pointer_location.y as f32,
     );
+    rt.hw_cursor
+        .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
     if let Some(vt) = rt.state.take_pending_vt_switch() {
         info!(vt, "switching virtual terminal via libseat");
         if let Err(err) = rt.session.change_vt(vt) {
@@ -1641,11 +1775,12 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
         recover_drm_gpu_lost(rt);
     }
 
-    // 1. Reclaim completed explicit sync handles, poll pending release sync watchers, and drain
-    //    evicted client buffer IDs before planning the frame. `KylverState`, `StageBSceneHost`,
-    //    and `ClientFramebufferCache` all share one unified `ClientBufferId` namespace.
+    // 1. Reclaim completed explicit sync handles, poll pending release sync watchers, signal any
+    //    un-composited explicit-sync release points on inactive-workspace windows (which still
+    //    receive frame callbacks), and drain evicted client buffer IDs before planning the frame.
     let _ = rt.explicit_sync.reclaim_completed(rt.panel_host.context());
     let _ = rt.pending_release_syncs.poll_completed();
+    signal_inactive_workspace_explicit_sync_points(&rt.state);
 
     let evicted = rt.state.take_evicted_client_buffers();
     rt.scene.evict_client_buffers(&evicted);
@@ -1670,27 +1805,36 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
             .evict_texture(SceneTextureKey::ShellPanel(removed_id));
         rt.overlay_fb_cache.remove(&removed_id);
     }
-    rt.hw_cursor.sync_for_state(&rt.state);
+    rt.hw_cursor
+        .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
     rt.overlay_fb_cache
         .retain(|panel_id, _| rt.panel_host.panel(*panel_id).is_some());
 
     // 3. Evaluate zero-copy Direct Scanout & multi-plane KMS overlay eligibility.
-    let caps = OutputScanoutCaps {
-        output_size: rt.output_size,
-        scale: 1.0,
-        transform: OutputTransform::Normal,
-        primary_plane_formats: rt.primary_plane_formats.clone(),
-        supports_explicit_sync: rt.supports_in_fence && rt.explicit_sync.is_explicit(),
-        has_hardware_cursor: rt.hw_cursor.is_active(),
-        has_ctm_color_override: false,
+    //    Fast-path skip full evaluation and `primary_plane_formats` cloning when no active window
+    //    covers the full output (e.g. standard multi-window tiled desktops).
+    let decision = if has_potential_direct_scanout_candidate(&rt.state, rt.output_size) {
+        let caps = OutputScanoutCaps {
+            output_size: rt.output_size,
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: rt.primary_plane_formats.clone(),
+            supports_explicit_sync: rt.supports_in_fence && rt.explicit_sync.is_explicit(),
+            has_hardware_cursor: rt.hw_cursor.is_active(),
+            has_ctm_color_override: false,
+        };
+        evaluate_drm_multi_plane_scanout(
+            &rt.state,
+            &rt.scene,
+            &rt.panel_host,
+            &caps,
+            &rt.overlay_plane_caps,
+        )
+    } else {
+        MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::NotFullscreen,
+        }
     };
-    let decision = evaluate_drm_multi_plane_scanout(
-        &rt.state,
-        &rt.scene,
-        &rt.panel_host,
-        &caps,
-        &rt.overlay_plane_caps,
-    );
     rt.scene.scanout_stats.record_multi_plane(&decision);
 
     // 4. Direct Scanout Fast Path (0 wgpu composite passes, 0 blur passes).
@@ -2051,10 +2195,6 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
             CompositedFrameError::RetryLater("all GBM scanout swapchain slots are busy".to_owned())
         })?;
 
-    let dmabuf = slot.export().map_err(|err| {
-        CompositedFrameError::FallbackToCpu(format!("GBM slot DMA-BUF export failed: {err}"))
-    })?;
-
     let fb_handle = ensure_slot_framebuffer(
         &slot,
         &rt.exporter,
@@ -2067,20 +2207,32 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
     let slot_key = u64::from(u32::from(fb_handle));
 
     let output_u32 = rt.output_size_u32();
-    let import_res = import_dmabuf_into_scanout_swapchain(
-        &mut rt.scanout_swapchain,
-        rt.panel_host.context(),
-        slot_key,
-        &dmabuf,
-    );
-    let scanout_slot = match import_res {
-        Ok(s) => s,
-        Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
-        Err(err) => {
-            return Err(CompositedFrameError::FallbackToCpu(format!(
-                "ScanoutSwapchain import failed: {err}"
-            )));
+    let needs_import = rt
+        .scanout_swapchain
+        .get_slot(slot_key)
+        .is_none_or(|s| s.width() != output_u32.0 || s.height() != output_u32.1);
+    let scanout_slot = if needs_import {
+        let dmabuf = slot.export().map_err(|err| {
+            CompositedFrameError::FallbackToCpu(format!("GBM slot DMA-BUF export failed: {err}"))
+        })?;
+        match import_dmabuf_into_scanout_swapchain(
+            &mut rt.scanout_swapchain,
+            rt.panel_host.context(),
+            slot_key,
+            &dmabuf,
+        ) {
+            Ok(s) => s,
+            Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
+            Err(err) => {
+                return Err(CompositedFrameError::FallbackToCpu(format!(
+                    "ScanoutSwapchain import failed: {err}"
+                )));
+            }
         }
+    } else {
+        rt.scanout_swapchain
+            .get_slot(slot_key)
+            .expect("scanout slot checked above")
     };
 
     // Collect committed client explicit-sync timeline points and submit Vulkan acquire waits on
@@ -2174,45 +2326,53 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
 
     // Bridge compositor release `SYNC_FD` back into each composited client's explicit release
     // timeline point via `PendingReleaseSyncQueue` (non-blocking) before handing off to KMS.
-    if let Err(GpuError::DeviceLost) = attach_composited_release_syncs(
+    let release_sync = match attach_composited_release_syncs(
         rt.panel_host.context(),
         &mut rt.explicit_sync,
         &mut rt.pending_release_syncs,
         client_syncs,
     ) {
-        return Err(CompositedFrameError::DeviceLost);
-    }
+        Ok(res) => res,
+        Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
+        Err(_) => CompositedReleaseSyncResult::NoTargets,
+    };
 
-    // Synchronize GPU writes with KMS scanout: prefer non-blocking explicit `IN_FENCE_FD` export,
-    // falling back cleanly to `wgpu::Device::poll(Wait)` when explicit sync is unavailable.
-    let in_fence = if rt.supports_in_fence
-        && rt.explicit_sync.is_explicit()
-        && rt.explicit_sync.supports_fence_sync_fd_export()
-    {
-        match rt
-            .explicit_sync
-            .export_fence_sync_fd(rt.panel_host.context())
+    // Synchronize GPU writes with KMS scanout: reuse the completion `SYNC_FD` already exported for
+    // client release syncs when available (saving 2 `vkQueueSubmit`s + `vkGetFenceFdKHR`),
+    // otherwise export a fence `SYNC_FD` or fall back cleanly to `wgpu::Device::poll(Wait)`.
+    let in_fence = match release_sync {
+        CompositedReleaseSyncResult::SyncFd(fd) if rt.supports_in_fence => Some(fd),
+        CompositedReleaseSyncResult::AlreadySignaled => None,
+        _ if rt.supports_in_fence
+            && rt.explicit_sync.is_explicit()
+            && rt.explicit_sync.supports_fence_sync_fd_export() =>
         {
-            Ok(fd) => fd,
-            Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
-            Err(err) => {
-                debug!(
-                    error = %err,
-                    "export_fence_sync_fd failed; falling back to wgpu device poll before KMS flip"
-                );
-                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                });
-                None
+            match rt
+                .explicit_sync
+                .export_fence_sync_fd(rt.panel_host.context())
+            {
+                Ok(fd) => fd,
+                Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
+                Err(err) => {
+                    debug!(
+                        error = %err,
+                        "export_fence_sync_fd failed; falling back to wgpu device poll before KMS flip"
+                    );
+                    let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    });
+                    None
+                }
             }
         }
-    } else {
-        let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
-        None
+        _ => {
+            let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            None
+        }
     };
 
     let cursor_failed = queue_composited_planes(
@@ -2331,7 +2491,7 @@ fn render_composited_cpu_fallback_frame(rt: &mut DrmRuntime) -> Result<(), GpuEr
     };
 
     // Readback waited for GPU completion; bridge or signal client release timeline points cleanly.
-    attach_composited_release_syncs(
+    let _ = attach_composited_release_syncs(
         rt.panel_host.context(),
         &mut rt.explicit_sync,
         &mut rt.pending_release_syncs,
@@ -2451,9 +2611,9 @@ fn collect_composited_explicit_sync_points(state: &KylverState) -> Vec<SurfaceSy
             &root,
             (),
             |_, _, ()| TraversalAction::DoChildren(()),
-            |surf, _, ()| {
+            |surf, states, ()| {
                 if visited.insert(surf.id()) {
-                    let points = take_surface_sync_points(surf);
+                    let points = take_surface_sync_points_from_states(states);
                     if !points.is_empty() {
                         sync_points.push(points);
                     }
@@ -2464,6 +2624,75 @@ fn collect_composited_explicit_sync_points(state: &KylverState) -> Vec<SurfaceSy
     }
 
     sync_points
+}
+
+/// Immediately drains and signals explicit-sync release points committed by windows on inactive
+/// workspaces (which are not composited this frame but still receive `wl_surface.frame` callbacks
+/// and present Vulkan swapchain images), preventing off-screen Vulkan/GPUI clients from stalling
+/// or timing out on `vkAcquireNextImageKHR`.
+fn signal_inactive_workspace_explicit_sync_points(state: &KylverState) {
+    let active_ws = state.core.active_workspace();
+    let mut inactive_roots: Vec<WlSurface> = Vec::new();
+    for (&win_id, managed) in &state.windows {
+        if state
+            .core
+            .window(win_id)
+            .is_some_and(|w| w.workspace == active_ws)
+        {
+            continue;
+        }
+        if let Some(surface) = managed.wl_surface() {
+            inactive_roots.push(surface);
+        }
+        if let ManagedWindow::Wayland(toplevel) = managed {
+            for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                inactive_roots.push(popup.wl_surface().clone());
+            }
+        }
+    }
+    signal_surface_tree_explicit_sync_points(&inactive_roots);
+}
+
+/// Immediately drains and signals all committed explicit-sync release points across all windows
+/// while the DRM session is paused on another VT so background Vulkan clients never stall.
+fn signal_all_surface_explicit_sync_points(state: &KylverState) {
+    let mut roots: Vec<WlSurface> = Vec::new();
+    for managed in state.windows.values() {
+        if let Some(surface) = managed.wl_surface() {
+            roots.push(surface);
+        }
+        if let ManagedWindow::Wayland(toplevel) = managed {
+            for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                roots.push(popup.wl_surface().clone());
+            }
+        }
+    }
+    signal_surface_tree_explicit_sync_points(&roots);
+}
+
+fn signal_surface_tree_explicit_sync_points(roots: &[WlSurface]) {
+    if roots.is_empty() {
+        return;
+    }
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut pending: Vec<SurfaceSyncPoints> = Vec::new();
+    for root in roots {
+        with_surface_tree_downward(
+            root,
+            (),
+            |_, _, ()| TraversalAction::DoChildren(()),
+            |surf, states, ()| {
+                if visited.insert(surf.id()) {
+                    let pts = take_surface_sync_points_from_states(states);
+                    if pts.release_point.is_some() {
+                        pending.push(pts);
+                    }
+                }
+            },
+            |_, _, ()| true,
+        );
+    }
+    signal_all_client_releases(&pending);
 }
 
 /// Imports every client acquire timeline point's `SYNC_FD` into `explicit_sync` and submits a
@@ -2520,6 +2749,17 @@ fn submit_composited_acquire_waits(
     Ok(())
 }
 
+/// Outcome of [`attach_composited_release_syncs`], allowing the caller to reuse the exported
+/// GPU-completion `SYNC_FD` directly as KMS `IN_FENCE_FD` without a second Vulkan fence export.
+enum CompositedReleaseSyncResult {
+    /// No composited client had an explicit-sync release point (or explicit sync fell back).
+    NoTargets,
+    /// GPU work was already complete when release sync ran (`fd == -1` or waited via `poll(Wait)`).
+    AlreadySignaled,
+    /// Live `sync_file` FD signaling completion of the composited frame on the Vulkan queue.
+    SyncFd(OwnedFd),
+}
+
 /// Signals a compositor release semaphore after compositing and attaches the resulting `SYNC_FD` to
 /// every client surface's release timeline point via `PendingReleaseSyncQueue` (never blocking).
 fn attach_composited_release_syncs(
@@ -2527,13 +2767,13 @@ fn attach_composited_release_syncs(
     explicit_sync: &mut ExplicitSyncPool,
     pending_release_syncs: &mut PendingReleaseSyncQueue,
     client_syncs: Vec<SurfaceSyncPoints>,
-) -> Result<(), GpuError> {
+) -> Result<CompositedReleaseSyncResult, GpuError> {
     let release_targets: Vec<SurfaceSyncPoints> = client_syncs
         .into_iter()
         .filter(|pts| pts.release_point.is_some())
         .collect();
     if release_targets.is_empty() {
-        return Ok(());
+        return Ok(CompositedReleaseSyncResult::NoTargets);
     }
 
     if !explicit_sync.is_explicit() {
@@ -2542,7 +2782,7 @@ fn attach_composited_release_syncs(
             timeout: None,
         });
         signal_all_client_releases(&release_targets);
-        return Ok(());
+        return Ok(CompositedReleaseSyncResult::AlreadySignaled);
     }
 
     let release_handle = match explicit_sync.prepare_release_sync() {
@@ -2561,7 +2801,7 @@ fn attach_composited_release_syncs(
                 timeout: None,
             });
             signal_all_client_releases(&release_targets);
-            return Ok(());
+            return Ok(CompositedReleaseSyncResult::AlreadySignaled);
         }
     };
 
@@ -2586,14 +2826,14 @@ fn attach_composited_release_syncs(
                 timeout: None,
             });
             signal_all_client_releases(&release_targets);
-            return Ok(());
+            return Ok(CompositedReleaseSyncResult::AlreadySignaled);
         }
     };
 
     let Some(master_fd) = exported_fd else {
         // Already signaled (`fd == -1`); signal all client release points immediately.
         signal_all_client_releases(&release_targets);
-        return Ok(());
+        return Ok(CompositedReleaseSyncResult::AlreadySignaled);
     };
 
     for points in release_targets {
@@ -2621,7 +2861,7 @@ fn attach_composited_release_syncs(
         }
     }
 
-    Ok(())
+    Ok(CompositedReleaseSyncResult::SyncFd(master_fd))
 }
 
 fn signal_all_client_releases(client_syncs: &[SurfaceSyncPoints]) {
@@ -2698,8 +2938,14 @@ fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
         let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
             continue;
         };
-        let win_origin_x = pose.rect.x.round() as i32;
-        let win_origin_y = pose.rect.y.round() as i32;
+        let insets = crate::ssd_input::window_content_insets(
+            state,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content_rect = insets.content_rect(pose.rect);
+        let win_origin_x = content_rect.x.round() as i32;
+        let win_origin_y = content_rect.y.round() as i32;
         for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
             let popup_geo_loc = popup.geometry().loc;
             let popup_origin_x = f64::from(win_origin_x + popup_loc.x - popup_geo_loc.x);
@@ -2916,6 +3162,68 @@ fn queue_composited_planes(
 ///
 /// Pixels outside the bounded sprite area `(0..src_w, 0..src_h)` are guaranteed transparent
 /// (`[0, 0, 0, 0]`).
+/// Packs an already premultiplied little-endian `ARGB8888` (`[B, G, R, A]`) cursor sprite into a
+/// zero-cleared KMS cursor dumb buffer.
+fn pack_argb8888_premul_cursor(
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst_pitch: u32,
+) -> Result<(), String> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Err("cursor dimensions must be non-zero".to_owned());
+    }
+    if src_w > dst_w || src_h > dst_h {
+        return Err(format!(
+            "cursor sprite ({src_w}x{src_h}) exceeds cursor buffer ({dst_w}x{dst_h})"
+        ));
+    }
+    let min_pitch = dst_w
+        .checked_mul(4)
+        .ok_or_else(|| "cursor row pitch overflow".to_owned())?;
+    if dst_pitch < min_pitch {
+        return Err(format!(
+            "cursor dumb buffer pitch ({dst_pitch}) is smaller than minimum ({min_pitch})"
+        ));
+    }
+    let src_len = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "cursor source size overflow".to_owned())?;
+    if src_bgra.len() < src_len {
+        return Err(format!(
+            "cursor source ARGB8888 buffer too short: {} < {src_len}",
+            src_bgra.len()
+        ));
+    }
+    let dst_len = (dst_pitch as usize)
+        .checked_mul(dst_h as usize)
+        .ok_or_else(|| "cursor destination size overflow".to_owned())?;
+    if dst.len() < dst_len {
+        return Err(format!(
+            "cursor destination buffer too short: {} < {dst_len}",
+            dst.len()
+        ));
+    }
+
+    dst[..dst_len].fill(0);
+
+    let src_stride = (src_w as usize) * 4;
+    let dst_stride = dst_pitch as usize;
+    for y in 0..(src_h as usize) {
+        let src_row = &src_bgra[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut dst[y * dst_stride..y * dst_stride + src_stride];
+        dst_row.copy_from_slice(src_row);
+    }
+    Ok(())
+}
+
+/// Packs straight-alpha `RGBA8` pixels into a zero-cleared premultiplied `ARGB8888` cursor buffer
+/// (retained for unit tests).
+#[cfg(test)]
 fn pack_rgba_to_argb8888_cursor(
     src_rgba: &[u8],
     src_w: u32,
@@ -2990,17 +3298,38 @@ fn classify_cursor_status(
     status: &CursorImageStatus,
     force_default_cursor: bool,
     pointer_locked: bool,
+    named_spec: Option<(u32, u32, i32, i32)>,
     surface_info: Option<(u32, u32, i32, i32, bool, bool)>,
 ) -> HardwareCursorSource {
+    let default_dims = (
+        u32::try_from(CURSOR_WIDTH.max(1)).unwrap_or(16),
+        u32::try_from(CURSOR_HEIGHT.max(1)).unwrap_or(22),
+        0,
+        0,
+    );
     if force_default_cursor {
-        return HardwareCursorSource::DefaultOrNamed;
+        let (width, height, hotspot_x, hotspot_y) = named_spec.unwrap_or(default_dims);
+        return HardwareCursorSource::DefaultOrNamed {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+        };
     }
     if pointer_locked {
         return HardwareCursorSource::Hidden;
     }
     match status {
         CursorImageStatus::Hidden => HardwareCursorSource::Hidden,
-        CursorImageStatus::Named(_) => HardwareCursorSource::DefaultOrNamed,
+        CursorImageStatus::Named(_) => {
+            let (width, height, hotspot_x, hotspot_y) = named_spec.unwrap_or(default_dims);
+            HardwareCursorSource::DefaultOrNamed {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+            }
+        }
         CursorImageStatus::Surface(_) => match surface_info {
             Some((width, height, hotspot_x, hotspot_y, is_argb8888, can_upload_to_dumb)) => {
                 HardwareCursorSource::Surface {
@@ -3032,15 +3361,20 @@ fn plan_hardware_cursor(
 ) -> HardwareCursorPlan {
     match source {
         HardwareCursorSource::Hidden => HardwareCursorPlan::HideHardware,
-        HardwareCursorSource::DefaultOrNamed => {
+        HardwareCursorSource::DefaultOrNamed {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+        } => {
             if !available {
                 return HardwareCursorPlan::FallbackSoftware;
             }
             let candidate = HardwareCursorCandidate {
-                width: u32::try_from(CURSOR_WIDTH.max(1)).unwrap_or(16),
-                height: u32::try_from(CURSOR_HEIGHT.max(1)).unwrap_or(22),
-                hotspot_x: 0,
-                hotspot_y: 0,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
                 x: pointer_pos.0,
                 y: pointer_pos.1,
                 visible: true,
@@ -3050,8 +3384,8 @@ fn plan_hardware_cursor(
                 HardwareCursorPlan::UseHardware {
                     x: pointer_pos.0,
                     y: pointer_pos.1,
-                    hotspot_x: 0,
-                    hotspot_y: 0,
+                    hotspot_x,
+                    hotspot_y,
                 }
             } else {
                 HardwareCursorPlan::FallbackSoftware
@@ -3145,6 +3479,32 @@ fn legacy_move_cursor(
 )]
 fn legacy_clear_cursor(drm_fd: &DrmDeviceFd, crtc: crtc::Handle) -> std::io::Result<()> {
     ControlDevice::set_cursor2(drm_fd, crtc, Option::<&DumbBuffer>::None, (0, 0))
+}
+
+/// Cheap O(N) pre-check before running full Direct Scanout evaluation: returns `true` only when
+/// at least one active-workspace window covers the entire output and no global compositor mode
+/// (overview, workspace slide, active grab) precludes direct scanout.
+fn has_potential_direct_scanout_candidate(state: &KylverState, output_size: Size) -> bool {
+    if state.core.is_overview_active()
+        || state.reconciler.is_workspace_sliding()
+        || state.core.active_grab().is_some()
+    {
+        return false;
+    }
+    if state.core.has_active_fullscreen() {
+        return true;
+    }
+    let out_w = output_size.width as f32;
+    let out_h = output_size.height as f32;
+    state.core.windows_back_to_front().into_iter().any(|win| {
+        let pose = state
+            .visual_pose(win.id)
+            .unwrap_or_else(|| win.desired_pose.clone());
+        pose.rect.x.abs() <= 1.0
+            && pose.rect.y.abs() <= 1.0
+            && (pose.rect.width - out_w).abs() <= 1.0
+            && (pose.rect.height - out_h).abs() <= 1.0
+    })
 }
 
 /// Evaluates zero-copy primary + multi-plane KMS overlay scanout for the current DRM output state.
@@ -4005,7 +4365,8 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         rt.first_frame = true;
     }
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
-    rt.hw_cursor.sync_for_state(&rt.state);
+    rt.hw_cursor
+        .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
     rt.needs_redraw = true;
     info!(
         connector = %change.name,
@@ -4040,9 +4401,9 @@ mod tests {
     use super::{
         AtomicCursorPlaneTracker, ClientFramebufferCache, HardwareCursorPlan, HardwareCursorSource,
         ScanoutFormatSelection, build_atomic_cursor_plane_state, build_overlay_plane_caps,
-        classify_cursor_status, cursor_plane_origin, drm_frame_interval, drm_node_id_from_rdev,
-        negotiate_scanout_format, pack_rgba_to_argb8888_cursor, plan_hardware_cursor,
-        select_free_dumb_slot_index,
+        classify_cursor_status, collect_composited_explicit_sync_points, cursor_plane_origin,
+        drm_frame_interval, drm_node_id_from_rdev, negotiate_scanout_format,
+        pack_rgba_to_argb8888_cursor, plan_hardware_cursor, select_free_dumb_slot_index,
     };
     use crate::backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, default_cursor_rgba};
 
@@ -4271,10 +4632,18 @@ mod tests {
             supports_argb8888: true,
         };
 
-        // 1. Default / Named cursor -> uses hardware cursor plane.
+        // 1. Default / Named cursor -> uses hardware cursor plane with exact sprite hotspot.
         let default_status = CursorImageStatus::default_named();
-        let default_src = classify_cursor_status(&default_status, false, false, None);
-        assert_eq!(default_src, HardwareCursorSource::DefaultOrNamed);
+        let default_src = classify_cursor_status(&default_status, false, false, None, None);
+        assert_eq!(
+            default_src,
+            HardwareCursorSource::DefaultOrNamed {
+                width: 16,
+                height: 22,
+                hotspot_x: 0,
+                hotspot_y: 0,
+            }
+        );
         assert_eq!(
             plan_hardware_cursor(&caps, true, default_src, (640, 360)),
             HardwareCursorPlan::UseHardware {
@@ -4286,25 +4655,27 @@ mod tests {
         );
 
         let named_pointer = CursorImageStatus::Named(CursorIcon::Pointer);
-        let named_src = classify_cursor_status(&named_pointer, false, false, None);
+        let named_src =
+            classify_cursor_status(&named_pointer, false, false, Some((24, 24, 7, 5)), None);
         assert_eq!(
             plan_hardware_cursor(&caps, true, named_src, (100, 200)),
             HardwareCursorPlan::UseHardware {
                 x: 100,
                 y: 200,
-                hotspot_x: 0,
-                hotspot_y: 0,
+                hotspot_x: 7,
+                hotspot_y: 5,
             }
         );
 
         // 2. Hidden cursor (or locked pointer) -> hides hardware cursor plane cleanly.
-        let hidden_src = classify_cursor_status(&CursorImageStatus::Hidden, false, false, None);
+        let hidden_src =
+            classify_cursor_status(&CursorImageStatus::Hidden, false, false, None, None);
         assert_eq!(hidden_src, HardwareCursorSource::Hidden);
         assert_eq!(
             plan_hardware_cursor(&caps, true, hidden_src, (640, 360)),
             HardwareCursorPlan::HideHardware
         );
-        let locked_src = classify_cursor_status(&default_status, false, true, None);
+        let locked_src = classify_cursor_status(&default_status, false, true, None, None);
         assert_eq!(
             plan_hardware_cursor(&caps, true, locked_src, (640, 360)),
             HardwareCursorPlan::HideHardware
@@ -4312,7 +4683,7 @@ mod tests {
 
         // Visible shell launcher/overlay overrides hidden/locked cursor back to default HW cursor.
         let forced_default_src =
-            classify_cursor_status(&CursorImageStatus::Hidden, true, true, None);
+            classify_cursor_status(&CursorImageStatus::Hidden, true, true, None, None);
         assert_eq!(
             plan_hardware_cursor(&caps, true, forced_default_src, (320, 240)),
             HardwareCursorPlan::UseHardware {
@@ -4463,5 +4834,266 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn collect_composited_explicit_sync_points_traverses_window_subsurfaces_and_cursor_without_deadlock()
+     {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_core::Size;
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_compositor::{self, WlCompositor},
+                wl_registry::{self, WlRegistry},
+                wl_subcompositor::{self, WlSubcompositor},
+                wl_subsurface::{self, WlSubsurface},
+                wl_surface::{self, WlSurface as ClientWlSurface},
+            },
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        use crate::state::{ClientState, KylverState};
+
+        #[derive(Default)]
+        struct TestClient {
+            compositor: Option<WlCompositor>,
+            subcompositor: Option<WlSubcompositor>,
+            wm_base: Option<XdgWmBase>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for TestClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _conn: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_subcompositor" => {
+                            state.subcompositor = Some(registry.bind::<WlSubcompositor, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind::<XdgWmBase, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        impl Dispatch<WlCompositor, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<WlSubcompositor, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSubcompositor,
+                _: wl_subcompositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<ClientWlSurface, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &ClientWlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<WlSubsurface, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSubsurface,
+                _: wl_subsurface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<XdgWmBase, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+
+        impl Dispatch<XdgSurface, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                surface: &XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    surface.ack_configure(serial);
+                }
+            }
+        }
+
+        impl Dispatch<XdgToplevel, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-drm-syncobj-test".to_owned(),
+            Size::new(1920, 1080),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("create KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert test Wayland client");
+
+        let conn = Connection::from_socket(client_sock).expect("client Connection");
+        let mut queue = conn.new_event_queue::<TestClient>();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut client = TestClient::default();
+
+        for _ in 0..8 {
+            conn.flush().expect("client flush");
+            display
+                .dispatch_clients(&mut state)
+                .expect("server dispatch");
+            display.flush_clients().expect("server flush");
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            queue
+                .dispatch_pending(&mut client)
+                .expect("client dispatch");
+            if client.compositor.is_some()
+                && client.subcompositor.is_some()
+                && client.wm_base.is_some()
+            {
+                break;
+            }
+        }
+
+        let compositor = client.compositor.as_ref().expect("wl_compositor bound");
+        let subcompositor = client
+            .subcompositor
+            .as_ref()
+            .expect("wl_subcompositor bound");
+        let wm_base = client.wm_base.as_ref().expect("xdg_wm_base bound");
+
+        let root_surface = compositor.create_surface(&qh, ());
+        let child_surface = compositor.create_surface(&qh, ());
+        let _subsurface = subcompositor.get_subsurface(&child_surface, &root_surface, &qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&root_surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        child_surface.commit();
+        root_surface.commit();
+
+        for _ in 0..4 {
+            conn.flush().expect("client flush");
+            display
+                .dispatch_clients(&mut state)
+                .expect("server dispatch");
+            display.flush_clients().expect("server flush");
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            queue
+                .dispatch_pending(&mut client)
+                .expect("client dispatch");
+        }
+
+        assert_eq!(
+            state.windows.len(),
+            1,
+            "client xdg_toplevel must be registered before collecting DRM sync points"
+        );
+        let server_surface = state
+            .windows
+            .values()
+            .next()
+            .and_then(|win| win.wl_surface())
+            .expect("mapped toplevel server WlSurface");
+        state.cursor_status = CursorImageStatus::Surface(server_surface);
+
+        // Must traverse the window root surface, its child subsurface, and the cursor surface
+        // without re-entering Smithay's per-surface `SurfaceData` mutex.
+        let points = collect_composited_explicit_sync_points(&state);
+        assert!(points.is_empty());
     }
 }

@@ -27,6 +27,7 @@ type KylverActions = {
 	swap_master: () -> ActionSpec,
 	toggle_floating: () -> ActionSpec,
 	toggle_launcher: () -> ActionSpec,
+	open_settings: (page: string?) -> ActionSpec,
 	open_wallpaper_picker: () -> ActionSpec,
 	next_wallpaper: () -> ActionSpec,
 	open_capture_overlay: (mode: string?) -> ActionSpec,
@@ -117,7 +118,7 @@ function Keybinds.setup(kylver: KylverApi)
 		return { kylver.action.spawn(ctx.terminal) }
 	end)
 	kylver.bind(kylver.chord("settings_open", "Mod+Comma"), function(_ctx)
-		return { kylver.action.spawn("kylver-settings") }
+		return { kylver.action.open_settings() }
 	end)
 
 	-- Arrow keys: spatial focus on `kylver.scroll`, incremental resize on other layouts

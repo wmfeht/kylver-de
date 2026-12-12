@@ -2166,6 +2166,7 @@ mod tests {
 
         let mut proto = CompositorSnapshot {
             wayland_display: "wayland-1".to_owned(),
+            xwayland_display: None,
             active_workspace: 2,
             active_layout: "master".to_owned(),
             available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],

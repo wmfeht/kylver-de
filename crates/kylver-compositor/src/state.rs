@@ -91,8 +91,8 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, TraversalAction, add_blocker, add_pre_commit_hook, with_states,
-            with_surface_tree_downward,
+            SubsurfaceCachedState, SurfaceAttributes, TraversalAction, add_blocker,
+            add_pre_commit_hook, get_parent, with_states, with_surface_tree_downward,
         },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
@@ -171,9 +171,15 @@ enum PendingBufferCommitKind {
     Removed,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PendingCommitInfo {
+    kind: PendingBufferCommitKind,
+    visual_dirty: bool,
+}
+
 #[derive(Debug, Default)]
 struct PendingCommitBufferFlag {
-    kinds: Mutex<VecDeque<PendingBufferCommitKind>>,
+    commits: Mutex<VecDeque<PendingCommitInfo>>,
 }
 
 /// Canonical Wayland `app_id` for the standalone Kylver Desktop Settings application.
@@ -341,7 +347,21 @@ impl ClientData for ClientState {
     }
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
-        debug!(?client_id, ?reason, "wayland client disconnected");
+        if self.is_trusted_shell {
+            warn!(
+                ?client_id,
+                ?reason,
+                "trusted kylver-shell Wayland client disconnected"
+            );
+        } else if matches!(reason, DisconnectReason::ProtocolError(_)) {
+            warn!(
+                ?client_id,
+                ?reason,
+                "wayland client disconnected due to protocol error"
+            );
+        } else {
+            debug!(?client_id, ?reason, "wayland client disconnected");
+        }
     }
 }
 
@@ -493,8 +513,12 @@ pub struct KylverState {
     pub start_time: Instant,
     /// Set to `true` when the compositor should exit its event loop.
     pub should_quit: bool,
-    /// Set to `true` whenever a Wayland client commits a surface or compositor state changes.
+    /// Set to `true` whenever a visible Wayland client commits a visual change or compositor
+    /// state changes.
     pub needs_redraw: bool,
+    /// Set to `true` when an inactive-workspace window commits a new buffer so the DRM backend can
+    /// signal its explicit-sync release point without triggering a full-screen redraw.
+    inactive_sync_commit: bool,
     /// Pending Linux virtual terminal switch requested via `Ctrl+Alt+F1..F12`.
     pub pending_vt_switch: Option<i32>,
     /// Whether renderer buffer bookkeeping (`on_commit_buffer_handler`) should run on commits.
@@ -840,6 +864,7 @@ impl KylverState {
             start_time: now,
             should_quit: false,
             needs_redraw: true,
+            inactive_sync_commit: false,
             pending_vt_switch: None,
             track_renderer_buffers,
             next_client_buffer_id: 1,
@@ -1245,6 +1270,7 @@ impl KylverState {
 
         CompositorSnapshot {
             wayland_display: self.socket_name.clone(),
+            xwayland_display: self.xwayland_display.clone(),
             active_workspace: self.core.active_workspace(),
             active_layout: self.core.active_layout_id().to_owned(),
             available_layouts: self.core.available_layouts().to_vec(),
@@ -1879,6 +1905,44 @@ impl KylverState {
         std::mem::replace(&mut self.needs_redraw, false)
     }
 
+    /// Consumes the pending inactive-workspace explicit-sync commit flag.
+    #[must_use]
+    pub fn take_inactive_sync_commit(&mut self) -> bool {
+        std::mem::replace(&mut self.inactive_sync_commit, false)
+    }
+
+    /// Returns `true` if `win_id` is currently visible on the active output (on the active
+    /// workspace, in overview mode, or during a workspace slide transition).
+    #[must_use]
+    pub fn is_window_visible(&self, win_id: WindowId) -> bool {
+        if self.core.is_overview_active() || self.reconciler.is_workspace_sliding() {
+            return true;
+        }
+        self.core
+            .window(win_id)
+            .is_some_and(|w| w.workspace == self.core.active_workspace())
+    }
+
+    /// Resolves the managed [`WindowId`] owning `surface`, walking subsurface parents and
+    /// `xdg_popup` chains when needed.
+    #[must_use]
+    fn window_id_for_surface(&self, surface: &WlSurface) -> Option<WindowId> {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(&win_id) = self.surface_to_window.get(&root.id()) {
+            return Some(win_id);
+        }
+        if let Some(popup) = self.popups.find_popup(&root)
+            && let Ok(toplevel_root) = find_popup_root_surface(&popup)
+            && let Some(&win_id) = self.surface_to_window.get(&toplevel_root.id())
+        {
+            return Some(win_id);
+        }
+        None
+    }
+
     /// Advances critically damped window pose and SSD decoration springs by elapsed frame time.
     /// Returns `true` if any animation is still in progress.
     pub fn tick_animations(&mut self) -> bool {
@@ -2392,11 +2456,18 @@ impl KylverState {
                 tiled,
                 fullscreen,
             } => {
+                let insets = crate::ssd_input::desired_window_content_insets(
+                    self,
+                    id,
+                    kylver_ssd::SsdNegotiationPolicy::default(),
+                );
+                let content_w = (size.width as f32 - insets.left - insets.right).round() as i32;
+                let content_h = (size.height as f32 - insets.top - insets.bottom).round() as i32;
                 if let Some(window) = self.windows.get(&id) {
                     match window {
                         ManagedWindow::Wayland(toplevel) => {
                             toplevel.with_pending_state(|pending| {
-                                pending.size = Some((size.width.max(1), size.height.max(1)).into());
+                                pending.size = Some((content_w.max(1), content_h.max(1)).into());
                                 if activated {
                                     pending.states.set(xdg_toplevel::State::Activated);
                                 } else {
@@ -2483,11 +2554,21 @@ impl KylverState {
                     xwayland_display = ?self.xwayland_display,
                     "executing SpawnProcess effect"
                 );
+                let xcursor_size = crate::cursor_theme::effective_cursor_size().to_string();
+                let xcursor_theme = crate::cursor_theme::effective_cursor_theme_name();
                 let mut cmd = Command::new(&program);
                 cmd.args(&args)
                     .env("WAYLAND_DISPLAY", &self.socket_name)
                     .env("XDG_SESSION_TYPE", "wayland")
+                    .env("XCURSOR_SIZE", xcursor_size)
+                    .env("XCURSOR_THEME", xcursor_theme)
                     .env_remove("WAYLAND_SOCKET");
+                if std::env::var("RUST_LOG")
+                    .ok()
+                    .is_some_and(|v| v.starts_with("kylver="))
+                {
+                    cmd.env_remove("RUST_LOG");
+                }
                 if let Some(ref xdisp) = self.xwayland_display {
                     cmd.env("DISPLAY", xdisp);
                 } else {
@@ -2507,6 +2588,9 @@ impl KylverState {
                 } else {
                     debug!("ignoring ToggleLauncher effect while kylver-shell is not connected");
                 }
+            }
+            Effect::OpenSettings { page } => {
+                let _ = self.open_settings(page);
             }
             Effect::OpenWallpaperPicker => {
                 let _ = self.open_wallpaper_picker();
@@ -3294,11 +3378,14 @@ impl KylverState {
         }
     }
 
-    /// Returns `true` if any mapped window, popup, override-redirect surface, cursor, or DnD icon
-    /// currently has pending `wl_surface.frame` callbacks waiting to be signaled.
+    /// Returns `true` if any **visible** window, popup, override-redirect surface, cursor, or DnD
+    /// icon currently has pending `wl_surface.frame` callbacks waiting to be signaled.
     #[must_use]
-    pub fn has_pending_frame_callbacks(&self) -> bool {
-        for window in self.windows.values() {
+    pub fn has_visible_pending_frame_callbacks(&self) -> bool {
+        for (&win_id, window) in &self.windows {
+            if !self.is_window_visible(win_id) {
+                continue;
+            }
             if let Some(wl) = window.wl_surface() {
                 if surface_tree_has_frame_callbacks(&wl) {
                     return true;
@@ -3332,11 +3419,45 @@ impl KylverState {
         false
     }
 
-    /// Sends Wayland frame-done callbacks to every mapped toplevel, X11 surface, override-redirect
-    /// window, and active popup surface tree.
-    pub fn send_frame_callbacks(&self) {
+    /// Returns `true` if any **inactive-workspace** window or popup currently has pending
+    /// `wl_surface.frame` callbacks waiting to be signaled.
+    #[must_use]
+    pub fn has_inactive_pending_frame_callbacks(&self) -> bool {
+        for (&win_id, window) in &self.windows {
+            if self.is_window_visible(win_id) {
+                continue;
+            }
+            if let Some(wl) = window.wl_surface() {
+                if surface_tree_has_frame_callbacks(&wl) {
+                    return true;
+                }
+                if window.as_wayland().is_some() {
+                    for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
+                        if surface_tree_has_frame_callbacks(popup.wl_surface()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any mapped window, popup, override-redirect surface, cursor, or DnD icon
+    /// currently has pending `wl_surface.frame` callbacks waiting to be signaled.
+    #[must_use]
+    pub fn has_pending_frame_callbacks(&self) -> bool {
+        self.has_visible_pending_frame_callbacks() || self.has_inactive_pending_frame_callbacks()
+    }
+
+    /// Sends Wayland frame-done callbacks to every **visible** mapped toplevel, X11 surface,
+    /// override-redirect window, active popup surface tree, cursor, and DnD icon.
+    pub fn send_visible_frame_callbacks(&self) {
         let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
-        for window in self.windows.values() {
+        for (&win_id, window) in &self.windows {
+            if !self.is_window_visible(win_id) {
+                continue;
+            }
             if let Some(wl) = window.wl_surface() {
                 send_frames_surface_tree(&wl, time_ms);
                 if window.as_wayland().is_some() {
@@ -3357,6 +3478,33 @@ impl KylverState {
         if let Some(ref dnd_icon) = self.dnd_icon {
             send_frames_surface_tree(&dnd_icon.surface, time_ms);
         }
+    }
+
+    /// Sends Wayland frame-done callbacks to **inactive-workspace** windows and their popups
+    /// (called at a throttled cadence on DRM so hidden apps do not render at 144 Hz while still
+    /// avoiding swapchain stalls).
+    pub fn send_inactive_frame_callbacks(&self) {
+        let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+        for (&win_id, window) in &self.windows {
+            if self.is_window_visible(win_id) {
+                continue;
+            }
+            if let Some(wl) = window.wl_surface() {
+                send_frames_surface_tree(&wl, time_ms);
+                if window.as_wayland().is_some() {
+                    for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
+                        send_frames_surface_tree(popup.wl_surface(), time_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends Wayland frame-done callbacks to every mapped toplevel, X11 surface, override-redirect
+    /// window, and active popup surface tree.
+    pub fn send_frame_callbacks(&self) {
+        self.send_visible_frame_callbacks();
+        self.send_inactive_frame_callbacks();
     }
 
     /// Returns whether the Wayland seat pointer currently holds an active grab (e.g. a Chromium
@@ -3715,17 +3863,15 @@ impl KylverState {
             }
             InputEvent::PointerAxis { event } => {
                 let source = event.source();
+                let horizontal_v120 = event.amount_v120(Axis::Horizontal);
+                let vertical_v120 = event.amount_v120(Axis::Vertical);
                 let horizontal = event
                     .amount(Axis::Horizontal)
-                    .or_else(|| {
-                        event
-                            .amount_v120(Axis::Horizontal)
-                            .map(|v| v * 15.0 / 120.0)
-                    })
+                    .or_else(|| horizontal_v120.map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
                 let vertical = event
                     .amount(Axis::Vertical)
-                    .or_else(|| event.amount_v120(Axis::Vertical).map(|v| v * 15.0 / 120.0))
+                    .or_else(|| vertical_v120.map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
 
                 if self.core.is_overview_active() {
@@ -3757,10 +3903,30 @@ impl KylverState {
 
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
                 if horizontal != 0.0 {
-                    frame = frame.value(Axis::Horizontal, horizontal);
+                    frame = frame
+                        .value(Axis::Horizontal, horizontal)
+                        .relative_direction(
+                            Axis::Horizontal,
+                            event.relative_direction(Axis::Horizontal),
+                        );
                 }
                 if vertical != 0.0 {
-                    frame = frame.value(Axis::Vertical, vertical);
+                    frame = frame.value(Axis::Vertical, vertical).relative_direction(
+                        Axis::Vertical,
+                        event.relative_direction(Axis::Vertical),
+                    );
+                }
+                if matches!(source, AxisSource::Wheel | AxisSource::WheelTilt) {
+                    if let Some(steps) = horizontal_v120
+                        .map(|v| v.round() as i32)
+                        .filter(|&v| v != 0)
+                    {
+                        frame = frame.v120(Axis::Horizontal, steps);
+                    }
+                    if let Some(steps) = vertical_v120.map(|v| v.round() as i32).filter(|&v| v != 0)
+                    {
+                        frame = frame.v120(Axis::Vertical, steps);
+                    }
                 }
                 if source == AxisSource::Finger {
                     if event.amount(Axis::Horizontal) == Some(0.0) {
@@ -3992,13 +4158,22 @@ impl KylverState {
             } else {
                 (0, 0).into()
             };
+            let insets = crate::ssd_input::window_content_insets(
+                self,
+                win_id,
+                kylver_ssd::SsdNegotiationPolicy::default(),
+            );
             let pose_scale = f64::from(scale.clamp(0.05, 8.0));
+            let content_origin_x = vis_x + insets.left * scale;
+            let content_origin_y = vis_y + insets.top * scale;
             let surface_origin: Point<f64, Logical> = (
                 f64::from(
-                    vis_x.round() as i32 - (f64::from(geo_offset.x) * pose_scale).round() as i32,
+                    content_origin_x.round() as i32
+                        - (f64::from(geo_offset.x) * pose_scale).round() as i32,
                 ),
                 f64::from(
-                    vis_y.round() as i32 - (f64::from(geo_offset.y) * pose_scale).round() as i32,
+                    content_origin_y.round() as i32
+                        - (f64::from(geo_offset.y) * pose_scale).round() as i32,
                 ),
             )
                 .into();
@@ -4096,8 +4271,13 @@ impl KylverState {
             let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id) else {
                 continue;
             };
-            let win_origin_x = win_x.round() as i32;
-            let win_origin_y = win_y.round() as i32;
+            let insets = crate::ssd_input::window_content_insets(
+                self,
+                win_id,
+                kylver_ssd::SsdNegotiationPolicy::default(),
+            );
+            let win_origin_x = (win_x + insets.left).round() as i32;
+            let win_origin_y = (win_y + insets.top).round() as i32;
 
             // Collect popups and check topmost (last) first for nested submenus.
             let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
@@ -4137,7 +4317,13 @@ impl KylverState {
         let Some(pose) = self.visual_pose(win_id) else {
             return (0, 0).into();
         };
-        (pose.rect.x.round() as i32, pose.rect.y.round() as i32).into()
+        let insets = crate::ssd_input::window_content_insets(
+            self,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content_rect = insets.content_rect(pose.rect);
+        (content_rect.x.round() as i32, content_rect.y.round() as i32).into()
     }
 
     fn unconstrain_popup(&self, surface: &PopupSurface, positioner: PositionerState) {
@@ -4228,24 +4414,68 @@ impl CompositorHandler for KylverState {
     fn new_surface(&mut self, surface: &WlSurface) {
         let _ = add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
             let syncobj_enabled = state.drm_syncobj_state.is_some();
+            let is_subsurface = get_parent(surface).is_some();
             let maybe_acquire = with_states(surface, |states| {
-                let kind = {
+                let (kind, mut visual_dirty) = {
                     let mut cached = states.cached_state.get::<SurfaceAttributes>();
-                    match cached.pending().buffer.as_ref() {
+                    let cur_scale = cached.current().buffer_scale;
+                    let cur_transform = cached.current().buffer_transform;
+                    let cur_opaque_rects = cached
+                        .current()
+                        .opaque_region
+                        .as_ref()
+                        .map(|r| r.rects.clone());
+                    let pending = cached.pending();
+                    let kind = match pending.buffer.as_ref() {
                         Some(BufferAssignment::NewBuffer(_)) => PendingBufferCommitKind::NewBuffer,
                         Some(BufferAssignment::Removed) => PendingBufferCommitKind::Removed,
                         None => PendingBufferCommitKind::None,
-                    }
+                    };
+                    let opaque_changed = match (&pending.opaque_region, &cur_opaque_rects) {
+                        (None, None) => false,
+                        (Some(p), Some(c)) => {
+                            p.rects.len() != c.len()
+                                || p.rects.iter().zip(c.iter()).any(|((pk, pr), (ck, cr))| {
+                                    std::mem::discriminant(pk) != std::mem::discriminant(ck)
+                                        || pr != cr
+                                })
+                        }
+                        _ => true,
+                    };
+                    let dirty = kind != PendingBufferCommitKind::None
+                        || !pending.damage.is_empty()
+                        || pending.buffer_delta.is_some()
+                        || pending.buffer_scale != cur_scale
+                        || pending.buffer_transform != cur_transform
+                        || opaque_changed;
+                    (kind, dirty)
                 };
+                if !visual_dirty {
+                    let mut vp = states.cached_state.get::<ViewportCachedState>();
+                    let cur_src = vp.current().src;
+                    let cur_size = vp.current().size();
+                    let pending = vp.pending();
+                    if pending.src != cur_src || pending.size() != cur_size {
+                        visual_dirty = true;
+                    }
+                }
+                if !visual_dirty && is_subsurface {
+                    let mut sub = states.cached_state.get::<SubsurfaceCachedState>();
+                    let cur_loc = sub.current().location;
+                    let pending_loc = sub.pending().location;
+                    if pending_loc != cur_loc {
+                        visual_dirty = true;
+                    }
+                }
                 states
                     .data_map
                     .insert_if_missing_threadsafe(PendingCommitBufferFlag::default);
                 if let Some(flag) = states.data_map.get::<PendingCommitBufferFlag>() {
                     let mut guard = flag
-                        .kinds
+                        .commits
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.push_back(kind);
+                    guard.push_back(PendingCommitInfo { kind, visual_dirty });
                 }
                 if !syncobj_enabled || kind != PendingBufferCommitKind::NewBuffer {
                     return None;
@@ -4277,22 +4507,25 @@ impl CompositorHandler for KylverState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        self.needs_redraw = true;
-        // Read fallback logical buffer dimensions, attached buffer, commit kind, and surface delta
-        // BEFORE `on_commit_buffer_handler` takes the buffer assignment out of `SurfaceAttributes`.
-        let (fallback_size, committed_buffer, commit_buffer_kind, buffer_delta) =
+        // Read fallback logical buffer dimensions, attached buffer, commit kind, visual-dirty
+        // flag, and surface delta BEFORE `on_commit_buffer_handler` takes the buffer assignment
+        // out of `SurfaceAttributes`.
+        let (fallback_size, committed_buffer, commit_info, buffer_delta) =
             with_states(surface, |states| {
-                let commit_kind = states
+                let commit_info = states
                     .data_map
                     .get::<PendingCommitBufferFlag>()
                     .and_then(|flag| {
                         let mut guard = flag
-                            .kinds
+                            .commits
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         guard.pop_front()
                     })
-                    .unwrap_or(PendingBufferCommitKind::None);
+                    .unwrap_or(PendingCommitInfo {
+                        kind: PendingBufferCommitKind::None,
+                        visual_dirty: true,
+                    });
 
                 let mut guard = states.cached_state.get::<SurfaceAttributes>();
                 let attrs = guard.current();
@@ -4306,14 +4539,26 @@ impl CompositorHandler for KylverState {
                         } else {
                             None
                         };
-                        let newly_attached = (commit_kind == PendingBufferCommitKind::NewBuffer)
+                        let newly_attached = (commit_info.kind
+                            == PendingBufferCommitKind::NewBuffer)
                             .then(|| buf.clone());
                         (size, newly_attached)
                     }
                     Some(BufferAssignment::Removed) | None => (None, None),
                 };
-                (size, buffer, commit_kind, attrs.buffer_delta)
+                (size, buffer, commit_info, attrs.buffer_delta)
             });
+
+        let commit_buffer_kind = commit_info.kind;
+        let owning_window = self.window_id_for_surface(surface);
+        let surface_visible = owning_window.is_none_or(|id| self.is_window_visible(id));
+        if surface_visible {
+            if commit_info.visual_dirty {
+                self.needs_redraw = true;
+            }
+        } else if commit_buffer_kind == PendingBufferCommitKind::NewBuffer {
+            self.inactive_sync_commit = true;
+        }
 
         match commit_buffer_kind {
             PendingBufferCommitKind::NewBuffer => {
@@ -4383,6 +4628,53 @@ impl CompositorHandler for KylverState {
                 .is_none_or(|w| w.committed_size != size)
         {
             self.dispatch(Action::WindowCommittedSize { id: win_id, size });
+        }
+
+        // For floating Wayland windows with fixed client dimensions (`min_size == max_size > 0`,
+        // common in windowed games and dialogs), expand the outer floating frame by any active SSD
+        // chrome insets so the titlebar/borders never crop the bottom or right edge of the client.
+        if matches!(self.windows.get(&win_id), Some(ManagedWindow::Wayland(_)))
+            && self.core.grabbed_window() != Some(win_id)
+            && let Some(win) = self.core.window(win_id)
+            && !win.fullscreen
+            && (win.floating || self.core.is_floating_layout())
+        {
+            let fixed_client_size = with_states(surface, |states| {
+                let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                let cur = guard.current();
+                if cur.min_size.w > 0 && cur.min_size.h > 0 && cur.min_size == cur.max_size {
+                    Some((cur.min_size.w, cur.min_size.h))
+                } else {
+                    None
+                }
+            });
+            if let Some((min_w, min_h)) = fixed_client_size {
+                let insets = crate::ssd_input::floating_window_ssd_insets(
+                    self,
+                    win_id,
+                    kylver_ssd::SsdNegotiationPolicy::default(),
+                );
+                let out = self.core.output_size();
+                let top = self.core.top_inset();
+                let max_w = (out.width as f32).max(1.0);
+                let max_h = ((out.height - top).max(1)) as f32;
+                let target_outer_w = (min_w as f32 + insets.left + insets.right).min(max_w);
+                let target_outer_h = (min_h as f32 + insets.top + insets.bottom).min(max_h);
+                let cur_rect = win.desired_pose.rect;
+                if (cur_rect.width - target_outer_w).abs() > 0.5
+                    || (cur_rect.height - target_outer_h).abs() > 0.5
+                {
+                    let x = cur_rect.x.clamp(0.0, (max_w - target_outer_w).max(0.0));
+                    let y = cur_rect.y.clamp(
+                        top as f32,
+                        (out.height as f32 - target_outer_h).max(top as f32),
+                    );
+                    self.dispatch(Action::SetFloatingRect {
+                        id: win_id,
+                        rect: Rect::new(x, y, target_outer_w, target_outer_h),
+                    });
+                }
+            }
         }
     }
 }
@@ -5910,5 +6202,922 @@ mod tests {
         state.dispatch(Action::OverviewFilterClear);
         state.dispatch(Action::OverviewSetFilter("test".to_owned()));
         assert_eq!(state.tab_badge_refresh_count, count_in_overview);
+    }
+
+    #[test]
+    fn pointer_axis_wheel_emits_axis_value120_and_relative_direction_to_wayland_clients() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::backend::input::{
+            AxisRelativeDirection, Device, DeviceCapability, UnusedEvent,
+        };
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle, WEnum,
+            protocol::{
+                wl_buffer::{self, WlBuffer},
+                wl_compositor::{self, WlCompositor},
+                wl_pointer::{self, WlPointer},
+                wl_registry::{self, WlRegistry},
+                wl_seat::{self, WlSeat},
+                wl_shm::{self, Format as ShmFormat, WlShm},
+                wl_shm_pool::{self, WlShmPool},
+                wl_surface::{self, WlSurface},
+            },
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        struct WheelDevice;
+        impl Device for WheelDevice {
+            fn id(&self) -> String {
+                "wheel-test".to_owned()
+            }
+            fn name(&self) -> String {
+                "Wheel Test Mouse".to_owned()
+            }
+            fn has_capability(&self, cap: DeviceCapability) -> bool {
+                cap == DeviceCapability::Pointer
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        struct WheelAxisEvent {
+            time_us: u64,
+            vert: Option<f64>,
+            vert_v120: Option<f64>,
+            horiz: Option<f64>,
+            horiz_v120: Option<f64>,
+            source: AxisSource,
+        }
+        impl Event<WheelBackend> for WheelAxisEvent {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> WheelDevice {
+                WheelDevice
+            }
+        }
+        impl PointerAxisEvent<WheelBackend> for WheelAxisEvent {
+            fn amount(&self, axis: Axis) -> Option<f64> {
+                match axis {
+                    Axis::Horizontal => self.horiz,
+                    Axis::Vertical => self.vert,
+                }
+            }
+            fn amount_v120(&self, axis: Axis) -> Option<f64> {
+                match axis {
+                    Axis::Horizontal => self.horiz_v120,
+                    Axis::Vertical => self.vert_v120,
+                }
+            }
+            fn source(&self) -> AxisSource {
+                self.source
+            }
+            fn relative_direction(&self, _axis: Axis) -> AxisRelativeDirection {
+                AxisRelativeDirection::Identical
+            }
+        }
+
+        struct WheelBackend;
+        impl InputBackend for WheelBackend {
+            type Device = WheelDevice;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = WheelAxisEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = UnusedEvent;
+            type GestureSwipeUpdateEvent = UnusedEvent;
+            type GestureSwipeEndEvent = UnusedEvent;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        #[derive(Default)]
+        struct WheelClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+            seat: Option<WlSeat>,
+            pointer: Option<WlPointer>,
+            axis_sources: Vec<wl_pointer::AxisSource>,
+            axis_values: Vec<(wl_pointer::Axis, f64)>,
+            axis_v120s: Vec<(wl_pointer::Axis, i32)>,
+            axis_directions: Vec<(wl_pointer::Axis, wl_pointer::AxisRelativeDirection)>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for WheelClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_shm" => {
+                            state.shm =
+                                Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind::<XdgWmBase, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_seat" => {
+                            state.seat =
+                                Some(registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for WheelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for WheelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for WheelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for WheelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for WheelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for WheelClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for WheelClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for WheelClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for WheelClient {
+            fn event(
+                state: &mut Self,
+                seat: &WlSeat,
+                event: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(caps),
+                } = event
+                    && caps.contains(wl_seat::Capability::Pointer)
+                    && state.pointer.is_none()
+                {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            }
+        }
+        impl Dispatch<WlPointer, ()> for WheelClient {
+            fn event(
+                state: &mut Self,
+                _: &WlPointer,
+                event: wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    wl_pointer::Event::AxisSource {
+                        axis_source: WEnum::Value(src),
+                    } => state.axis_sources.push(src),
+                    wl_pointer::Event::Axis {
+                        axis: WEnum::Value(axis),
+                        value,
+                        ..
+                    } => state.axis_values.push((axis, value)),
+                    wl_pointer::Event::AxisValue120 {
+                        axis: WEnum::Value(axis),
+                        value120,
+                    } => state.axis_v120s.push((axis, value120)),
+                    wl_pointer::Event::AxisRelativeDirection {
+                        axis: WEnum::Value(axis),
+                        direction: WEnum::Value(dir),
+                    } => state.axis_directions.push((axis, dir)),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-state-wheel-v120-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<WheelClient>();
+        let qh = eq.handle();
+        let mut cstate = WheelClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<WheelClient>,
+                    cstate: &mut WheelClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        assert!(cstate.pointer.is_some(), "client must bind wl_pointer v9");
+
+        let compositor = cstate.compositor.clone().expect("wl_compositor");
+        let shm = cstate.shm.clone().expect("wl_shm");
+        let wm_base = cstate.wm_base.clone().expect("xdg_wm_base");
+
+        let memfd = memfd_create(c"kylver-wheel-test", MemfdFlags::CLOEXEC).expect("memfd_create");
+        let file = std::fs::File::from(memfd);
+        file.set_len(640 * 480 * 4).expect("set_len");
+        let pool = shm.create_pool(file.as_fd(), 640 * 480 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 640, 480, 640 * 4, ShmFormat::Argb8888, &qh, ());
+
+        let surf = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg.get_toplevel(&qh, ());
+        surf.attach(Some(&buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        // Move pointer onto the mapped window so `wl_pointer` enters it.
+        state.apply_pointer_motion((200.0, 200.0).into(), 10);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        // Deliver a mouse wheel tick (both vertical +120 and horizontal -60 high-res v120).
+        state.handle_input_event::<WheelBackend>(InputEvent::PointerAxis {
+            event: WheelAxisEvent {
+                time_us: 20_000,
+                vert: Some(15.0),
+                vert_v120: Some(120.0),
+                horiz: Some(-7.5),
+                horiz_v120: Some(-60.0),
+                source: AxisSource::Wheel,
+            },
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        assert_eq!(cstate.axis_sources, vec![wl_pointer::AxisSource::Wheel]);
+        assert!(
+            cstate
+                .axis_v120s
+                .contains(&(wl_pointer::Axis::VerticalScroll, 120)),
+            "expected vertical axis_value120=120, got {:?}",
+            cstate.axis_v120s
+        );
+        assert!(
+            cstate
+                .axis_v120s
+                .contains(&(wl_pointer::Axis::HorizontalScroll, -60)),
+            "expected horizontal axis_value120=-60, got {:?}",
+            cstate.axis_v120s
+        );
+        assert!(
+            cstate
+                .axis_values
+                .iter()
+                .any(|&(a, v)| a == wl_pointer::Axis::VerticalScroll && (v - 15.0).abs() < 1e-6),
+            "expected vertical axis=15.0, got {:?}",
+            cstate.axis_values
+        );
+        assert!(
+            cstate.axis_directions.contains(&(
+                wl_pointer::Axis::VerticalScroll,
+                wl_pointer::AxisRelativeDirection::Identical
+            )),
+            "expected vertical axis_relative_direction, got {:?}",
+            cstate.axis_directions
+        );
+    }
+
+    #[test]
+    fn commit_filtering_ignores_empty_and_inactive_workspace_commits() {
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::reexports::wayland_protocols::xdg::shell::client::{
+            xdg_surface, xdg_toplevel, xdg_wm_base,
+        };
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_buffer, wl_callback, wl_compositor, wl_registry,
+                wl_shm::{self, Format as ShmFormat},
+                wl_shm_pool, wl_surface,
+            },
+        };
+
+        #[derive(Default)]
+        struct CommitClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            frame_done_count: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for CommitClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for CommitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for CommitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_callback::WlCallback, ()> for CommitClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                ev: wl_callback::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, wl_callback::Event::Done { .. }) {
+                    state.frame_done_count += 1;
+                }
+            }
+        }
+        impl Dispatch<wl_shm::WlShm, ()> for CommitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm::WlShm,
+                _: wl_shm::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm_pool::WlShmPool, ()> for CommitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm_pool::WlShmPool,
+                _: wl_shm_pool::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for CommitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CommitClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for CommitClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for CommitClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-commit-filter-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socketpair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert_client");
+        let conn = Connection::from_socket(client_sock).expect("client conn");
+        let mut eq = conn.new_event_queue::<CommitClient>();
+        let qh = eq.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut cstate = CommitClient::default();
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<CommitClient>,
+                    cstate: &mut CommitClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        let compositor = cstate.compositor.clone().expect("wl_compositor");
+        let shm = cstate.shm.clone().expect("wl_shm");
+        let wm_base = cstate.wm_base.clone().expect("xdg_wm_base");
+
+        let memfd = memfd_create(c"kylver-commit-test", MemfdFlags::CLOEXEC).expect("memfd_create");
+        let file = std::fs::File::from(memfd);
+        file.set_len(256 * 256 * 4).expect("set_len");
+        let pool = shm.create_pool(file.as_fd(), 256 * 256 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 256, 256, 256 * 4, ShmFormat::Argb8888, &qh, ());
+
+        let surf = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg.get_toplevel(&qh, ());
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, 256, 256);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        // Initial buffer attach on active workspace 1 marks redraw dirty.
+        assert!(state.take_needs_redraw());
+
+        // 1. Frame-callback-only commit (no buffer, no damage) must NOT mark needs_redraw!
+        let _cb1 = surf.frame(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        assert!(
+            !state.take_needs_redraw(),
+            "frame-callback-only commit on visible surface must not trigger redraw"
+        );
+        assert!(state.has_visible_pending_frame_callbacks());
+        assert!(!state.has_inactive_pending_frame_callbacks());
+        state.send_visible_frame_callbacks();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        assert_eq!(cstate.frame_done_count, 1);
+
+        // 2. Real damage commit on visible surface DOES mark needs_redraw.
+        surf.damage_buffer(0, 0, 16, 16);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        assert!(
+            state.take_needs_redraw(),
+            "damaged commit on visible surface must trigger redraw"
+        );
+
+        // 3. Switch to workspace 2 (window stays on workspace 1 -> inactive).
+        state.dispatch(Action::SwitchWorkspace(2));
+        // Snap the workspace slide immediately so workspace 1 is genuinely hidden.
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 1.0, false);
+        assert!(!state.reconciler.is_workspace_sliding());
+        let _ = state.take_needs_redraw();
+        let _ = state.take_inactive_sync_commit();
+
+        // New buffer + damage + frame callback on inactive workspace 1 must NOT trigger redraw,
+        // MUST flag inactive_sync_commit, and MUST only show up under inactive frame callbacks.
+        let _cb2 = surf.frame(&qh, ());
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, 256, 256);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        assert!(
+            !state.take_needs_redraw(),
+            "commit on inactive workspace must not trigger active-output redraw"
+        );
+        assert!(
+            state.take_inactive_sync_commit(),
+            "new-buffer commit on inactive workspace must flag inactive_sync_commit"
+        );
+        assert!(!state.has_visible_pending_frame_callbacks());
+        assert!(state.has_inactive_pending_frame_callbacks());
+        state.send_inactive_frame_callbacks();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        assert_eq!(cstate.frame_done_count, 2);
+        assert!(!state.has_inactive_pending_frame_callbacks());
+    }
+
+    #[test]
+    fn floating_ssd_configure_subtracts_chrome_and_expands_fixed_size_windows() {
+        use std::os::unix::net::UnixStream;
+
+        use smithay::reexports::wayland_protocols::xdg::shell::client::{
+            xdg_surface, xdg_toplevel, xdg_wm_base,
+        };
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_registry, wl_surface},
+        };
+
+        #[derive(Default)]
+        struct FloatingClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            last_configure_size: Option<(i32, i32)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for FloatingClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for FloatingClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for FloatingClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for FloatingClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for FloatingClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for FloatingClient {
+            fn event(
+                state: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                ev: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_toplevel::Event::Configure { width, height, .. } = ev {
+                    state.last_configure_size = Some((width, height));
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-floating-ssd-size-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socketpair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert_client");
+        let conn = Connection::from_socket(client_sock).expect("client conn");
+        let mut eq = conn.new_event_queue::<FloatingClient>();
+        let qh = eq.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut cstate = FloatingClient::default();
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<FloatingClient>,
+                    cstate: &mut FloatingClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        let compositor = cstate.compositor.clone().expect("wl_compositor");
+        let wm_base = cstate.wm_base.clone().expect("xdg_wm_base");
+
+        let surf = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surf, &qh, ());
+        let toplevel = xdg.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let win_id = *state.core.window_order().first().expect("window id");
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(100.0, 100.0, 800.0, 600.0),
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let insets = crate::ssd_input::desired_window_content_insets(
+            &state,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        assert!(
+            insets.top > 0.0,
+            "floating non-CSD window must reserve FloatingTitlebar top inset"
+        );
+        let expected_w = (800.0 - insets.left - insets.right).round() as i32;
+        let expected_h = (600.0 - insets.top - insets.bottom).round() as i32;
+        assert_eq!(
+            cstate.last_configure_size,
+            Some((expected_w, expected_h)),
+            "Wayland floating window must be configured with inner content dimensions"
+        );
+
+        // Fixed-size game (`min_size == max_size == 800x600`) must expand outer frame by chrome
+        // insets so inner content_rect preserves the full 800x600 without bottom cropping.
+        toplevel.set_min_size(800, 600);
+        toplevel.set_max_size(800, 600);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let outer = state.core.window(win_id).expect("window").desired_pose.rect;
+        let content = insets.content_rect(outer);
+        assert!(
+            (content.width - 800.0).abs() <= 1.0 && (content.height - 600.0).abs() <= 1.0,
+            "fixed-size floating window content_rect must stay 800x600, got {}x{} (outer {}x{})",
+            content.width,
+            content.height,
+            outer.width,
+            outer.height
+        );
+        assert_eq!(
+            cstate.last_configure_size,
+            Some((800, 600)),
+            "expanded fixed-size floating window must receive 800x600 configure"
+        );
     }
 }

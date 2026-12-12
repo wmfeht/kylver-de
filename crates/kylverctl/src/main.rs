@@ -113,6 +113,7 @@ mod tests {
     fn mock_socket_status_human_and_json_round_trip() {
         let snapshot = CompositorSnapshot {
             wayland_display: "wayland-9".to_owned(),
+            xwayland_display: None,
             active_workspace: 3,
             active_layout: "dwindle".to_owned(),
             available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],

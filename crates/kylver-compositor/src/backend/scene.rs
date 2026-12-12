@@ -46,10 +46,13 @@ use rune::render::Instance;
 use smithay::{
     backend::{
         allocator::Buffer as AllocatorBuffer,
-        renderer::utils::{Buffer as RendererBuffer, CommitCounter, with_renderer_surface_state},
+        renderer::utils::{
+            Buffer as RendererBuffer, CommitCounter, RendererSurfaceStateUserData,
+            with_renderer_surface_state,
+        },
     },
     desktop::PopupManager,
-    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     reexports::wayland_server::{
         Resource,
         backend::ObjectId,
@@ -58,8 +61,8 @@ use smithay::{
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Transform},
     wayland::{
         compositor::{
-            BufferAssignment, SubsurfaceCachedState, SurfaceAttributes, TraversalAction,
-            with_states, with_surface_tree_downward,
+            BufferAssignment, SubsurfaceCachedState, SurfaceAttributes, SurfaceData,
+            TraversalAction, with_states, with_surface_tree_downward, with_surface_tree_upward,
         },
         dmabuf::get_dmabuf,
         shm::{BufferData, with_buffer_contents},
@@ -70,9 +73,10 @@ use tracing::{debug, trace, warn};
 
 use crate::{
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
+    cursor_theme::{CursorThemeCache, ssd_cursor_to_cursor_icon},
     rune_surface::MAX_RUNE_SURFACE_DIMENSION,
     shell_protocol::ShellPanelRecord,
-    ssd_input::{SsdHoverState, build_ssd_window_spec_with_policy},
+    ssd_input::{SsdCursorIcon, SsdHoverState, build_ssd_window_spec_with_policy},
     state::{KylverState, managed_window_metadata, window_geometry_offset},
     wallpaper::WallpaperRenderer,
     xwayland::ManagedWindow,
@@ -387,7 +391,8 @@ pub struct StageBSceneHost {
     fallback_surfaces: HashMap<ObjectId, ResolvedSurfaceBuffer>,
     window_snapshots: HashMap<WindowId, StageBWindowSnapshot>,
     crossfades: HashMap<WindowId, StageBResizeCrossfade>,
-    cursor_uploaded: bool,
+    cursor_theme: CursorThemeCache,
+    uploaded_cursor: Option<(CursorIcon, u32, u32, i32, i32)>,
     wallpaper_slots: [(ClientBufferId, Option<u64>); 2],
     window_decorations: HashMap<WindowId, WindowDecorationPlan>,
     overview_filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
@@ -445,7 +450,8 @@ impl StageBSceneHost {
             fallback_surfaces: HashMap::new(),
             window_snapshots: HashMap::new(),
             crossfades: HashMap::new(),
-            cursor_uploaded: false,
+            cursor_theme: CursorThemeCache::from_env(),
+            uploaded_cursor: None,
             wallpaper_slots: [
                 (WALLPAPER_BUFFER_IDS[0], None),
                 (WALLPAPER_BUFFER_IDS[1], None),
@@ -1677,10 +1683,24 @@ impl StageBSceneHost {
         self.compositor.begin_frame();
         self.backdrop_blur.begin_frame();
 
-        // Ensure software cursor sprite is uploaded once into `ShmTextureCache`.
-        if options.include_cursor {
-            self.ensure_software_cursor_uploaded(panel_host.context())?;
-        }
+        // Ensure the active named software cursor sprite is uploaded into `ShmTextureCache`.
+        let software_cursor_metrics = if options.include_cursor {
+            let force_default =
+                state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active();
+            let ssd_icon = self.ssd_hover.cursor_icon();
+            let icon = if force_default {
+                CursorIcon::Default
+            } else if ssd_icon != SsdCursorIcon::Default {
+                ssd_cursor_to_cursor_icon(ssd_icon)
+            } else if let CursorImageStatus::Named(named) = state.cursor_status {
+                named
+            } else {
+                CursorIcon::Default
+            };
+            Some(self.ensure_software_cursor_uploaded(panel_host.context(), icon)?)
+        } else {
+            None
+        };
 
         // Prune closed windows from snapshots, crossfades, SSD builder, decoration host, and
         // compositor SSD cache using reusable scratch set (0 steady-state heap allocations).
@@ -2219,45 +2239,52 @@ impl StageBSceneHost {
                         }
                     }
                 } else {
-                    if let Some(resolved) = synced.get(&wl_surface)
-                        && let Some((draw_rect, uv_rect)) = compute_native_cropped_quad(
-                            content_rect,
-                            resolved.surface_size,
-                            resolved.src_uv,
-                            geo_offset,
-                        )
-                        && let Some((final_rect, final_uv)) =
-                            clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
+                    // Render the root surface and its entire subsurface tree in exact Wayland
+                    // back-to-front stacking order (`with_surface_tree_upward`), honoring both
+                    // `wl_subsurface::place_below` and `place_above` and each subsurface's own
+                    // `SubsurfaceCachedState.location`.
+                    let root_id = wl_surface.id();
+                    for (surf, sub_offset) in
+                        collect_surface_tree_back_to_front(&wl_surface, (0, 0))
                     {
-                        let mut quad = SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
-                        quad.corner_radius_px = content_radius_px;
-                        quad.uv_rect = final_uv;
-                        pending_items.push(SceneItem::TexturedQuad {
-                            texture: resolved.texture_key,
-                            quad,
-                        });
-                    }
-
-                    // Render child subsurfaces relative to the main surface origin.
-                    for (sub_surface, sub_offset) in collect_child_subsurfaces(&wl_surface) {
-                        let Some(resolved) = synced.get(&sub_surface) else {
+                        let Some(resolved) = synced.get(&surf) else {
                             continue;
                         };
-                        let sub_x = content_rect.x + (sub_offset.x - geo_offset.x) as f32;
-                        let sub_y = content_rect.y + (sub_offset.y - geo_offset.y) as f32;
-                        let sub_w = resolved.surface_size.0.max(1) as f32;
-                        let sub_h = resolved.surface_size.1.max(1) as f32;
-                        let sub_rect = Rect::new(sub_x, sub_y, sub_w, sub_h);
-                        if let Some((clipped_rect, clipped_uv)) =
-                            clip_rect_with_uv(sub_rect, resolved.src_uv, clipped_content_rect)
-                        {
-                            let mut quad =
-                                SceneQuad::new(child_pose_sharing_pivot(pose, clipped_rect));
-                            quad.uv_rect = clipped_uv;
-                            pending_items.push(SceneItem::TexturedQuad {
-                                texture: resolved.texture_key,
-                                quad,
-                            });
+                        if surf.id() == root_id {
+                            if let Some((draw_rect, uv_rect)) = compute_native_cropped_quad(
+                                content_rect,
+                                resolved.surface_size,
+                                resolved.src_uv,
+                                geo_offset,
+                            ) && let Some((final_rect, final_uv)) =
+                                clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
+                            {
+                                let mut quad =
+                                    SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
+                                quad.corner_radius_px = content_radius_px;
+                                quad.uv_rect = final_uv;
+                                pending_items.push(SceneItem::TexturedQuad {
+                                    texture: resolved.texture_key,
+                                    quad,
+                                });
+                            }
+                        } else {
+                            let sub_x = content_rect.x + (sub_offset.x - geo_offset.x) as f32;
+                            let sub_y = content_rect.y + (sub_offset.y - geo_offset.y) as f32;
+                            let sub_w = resolved.surface_size.0.max(1) as f32;
+                            let sub_h = resolved.surface_size.1.max(1) as f32;
+                            let sub_rect = Rect::new(sub_x, sub_y, sub_w, sub_h);
+                            if let Some((clipped_rect, clipped_uv)) =
+                                clip_rect_with_uv(sub_rect, resolved.src_uv, clipped_content_rect)
+                            {
+                                let mut quad =
+                                    SceneQuad::new(child_pose_sharing_pivot(pose, clipped_rect));
+                                quad.uv_rect = clipped_uv;
+                                pending_items.push(SceneItem::TexturedQuad {
+                                    texture: resolved.texture_key,
+                                    quad,
+                                });
+                            }
                         }
                     }
                 }
@@ -2502,14 +2529,18 @@ impl StageBSceneHost {
         }
 
         // Layer 10: Pointer cursor on top.
-        if options.include_cursor {
+        if let Some((cursor_w, cursor_h, cursor_hx, cursor_hy)) = software_cursor_metrics {
             let force_default_cursor =
                 state.shell.has_visible_overlay_or_launcher() || overview_active;
+            let ssd_override =
+                !force_default_cursor && self.ssd_hover.cursor_icon() != SsdCursorIcon::Default;
             let locked_hidden = !force_default_cursor && state.is_pointer_locked();
             match &state.cursor_status {
                 _ if locked_hidden => {}
                 CursorImageStatus::Hidden if !force_default_cursor => {}
-                CursorImageStatus::Surface(cursor_surface) if !force_default_cursor => {
+                CursorImageStatus::Surface(cursor_surface)
+                    if !force_default_cursor && !ssd_override =>
+                {
                     let hotspot = with_states(cursor_surface, |states| {
                         states
                             .data_map
@@ -2528,11 +2559,21 @@ impl StageBSceneHost {
                         &synced,
                     );
                     if pending_items.len() == before {
-                        push_software_cursor_item(&mut pending_items, state.pointer_location);
+                        push_software_cursor_item(
+                            &mut pending_items,
+                            state.pointer_location,
+                            (cursor_w, cursor_h),
+                            (cursor_hx, cursor_hy),
+                        );
                     }
                 }
                 _ => {
-                    push_software_cursor_item(&mut pending_items, state.pointer_location);
+                    push_software_cursor_item(
+                        &mut pending_items,
+                        state.pointer_location,
+                        (cursor_w, cursor_h),
+                        (cursor_hx, cursor_hy),
+                    );
                 }
             }
         }
@@ -2641,7 +2682,7 @@ impl StageBSceneHost {
         self.fallback_surfaces.clear();
         self.window_snapshots.clear();
         self.crossfades.clear();
-        self.cursor_uploaded = false;
+        self.uploaded_cursor = None;
         self.wallpaper_slots[0].1 = None;
         self.wallpaper_slots[1].1 = None;
         self.clear_decorations();
@@ -2867,24 +2908,40 @@ impl StageBSceneHost {
         generation
     }
 
-    fn ensure_software_cursor_uploaded(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {
-        if self.cursor_uploaded && self.shm_cache.contains(SOFTWARE_CURSOR_BUFFER_ID) {
-            return Ok(());
+    fn ensure_software_cursor_uploaded(
+        &mut self,
+        ctx: &VulkanHostContext,
+        icon: CursorIcon,
+    ) -> Result<(u32, u32, i32, i32), GpuError> {
+        if let Some((cached_icon, w, h, hx, hy)) = self.uploaded_cursor
+            && cached_icon == icon
+            && self.shm_cache.contains(SOFTWARE_CURSOR_BUFFER_ID)
+        {
+            return Ok((w, h, hx, hy));
         }
-        let rgba = default_cursor_rgba();
-        let width = u32::try_from(CURSOR_WIDTH).unwrap_or(16);
-        let height = u32::try_from(CURSOR_HEIGHT).unwrap_or(22);
+        let sprite = self.cursor_theme.get(icon).clone();
         let _ = self.shm_cache.upload_full(
             ctx,
             SOFTWARE_CURSOR_BUFFER_ID,
-            width,
-            height,
-            width * 4,
+            sprite.width,
+            sprite.height,
+            sprite.width * 4,
             ShmPixelFormat::Abgr8888,
-            &rgba,
+            &sprite.rgba8_premul,
         )?;
-        self.cursor_uploaded = true;
-        Ok(())
+        self.uploaded_cursor = Some((
+            icon,
+            sprite.width,
+            sprite.height,
+            sprite.hotspot_x,
+            sprite.hotspot_y,
+        ));
+        Ok((
+            sprite.width,
+            sprite.height,
+            sprite.hotspot_x,
+            sprite.hotspot_y,
+        ))
     }
 
     fn prune_closed_windows(&mut self, live_ids: &HashSet<WindowId>) {
@@ -3267,24 +3324,30 @@ impl StageBSceneHost {
             let fourcc = fmt.code as u32;
             let modifier = u64::from(fmt.modifier);
 
-            let mut planes = Vec::with_capacity(dmabuf.num_planes().min(MAX_DMABUF_PLANES));
-            for ((fd, offset), stride) in dmabuf
-                .handles()
-                .zip(dmabuf.offsets())
-                .zip(dmabuf.strides())
-                .take(MAX_DMABUF_PLANES)
-            {
-                planes.push(DmabufPlaneDesc { fd, offset, stride });
-            }
-            let desc = ClientDmabufDesc {
-                width,
-                height,
-                fourcc,
-                modifier,
-                planes: &planes,
+            // Fast-path cache hit without allocating a plane descriptor Vec.
+            let imported = if let Some(cached) = self.dmabuf_cache.get(buffer_id) {
+                Ok(cached)
+            } else {
+                let mut planes = Vec::with_capacity(dmabuf.num_planes().min(MAX_DMABUF_PLANES));
+                for ((fd, offset), stride) in dmabuf
+                    .handles()
+                    .zip(dmabuf.offsets())
+                    .zip(dmabuf.strides())
+                    .take(MAX_DMABUF_PLANES)
+                {
+                    planes.push(DmabufPlaneDesc { fd, offset, stride });
+                }
+                let desc = ClientDmabufDesc {
+                    width,
+                    height,
+                    fourcc,
+                    modifier,
+                    planes: &planes,
+                };
+                self.dmabuf_cache.get_or_import(ctx, buffer_id, &desc)
             };
 
-            match self.dmabuf_cache.get_or_import(ctx, buffer_id, &desc) {
+            match imported {
                 Ok(imported) => {
                     let is_opaque = extracted.is_opaque || imported.format().is_opaque;
                     let resolved = ResolvedSurfaceBuffer {
@@ -4073,32 +4136,61 @@ fn clip_rect_with_uv(rect: Rect, uv: Rect, clip: Rect) -> Option<(Rect, Rect)> {
     ))
 }
 
-fn collect_child_subsurfaces(root: &WlSurface) -> Vec<(WlSurface, Point<i32, Logical>)> {
-    let mut children = Vec::new();
+fn subsurface_offset_from_states(
+    surf: &WlSurface,
+    root_id: &ObjectId,
+    states: &SurfaceData,
+) -> Point<i32, Logical> {
+    if surf.id() == *root_id {
+        return Point::from((0, 0));
+    }
+    states
+        .cached_state
+        .get::<SubsurfaceCachedState>()
+        .current()
+        .location
+}
+
+/// Collects `root` and all mapped descendant subsurfaces in exact Wayland back-to-front painter's
+/// order (`with_surface_tree_upward`) with each surface's accumulated logical position.
+///
+/// Smithay's `with_surface_tree_upward` passes the parent's accumulated location (`initial`) to
+/// `processor` and only forwards `filter`'s `TraversalAction::DoChildren(loc)` to child surfaces;
+/// therefore both `filter` and `processor` MUST add each subsurface's own
+/// `SubsurfaceCachedState.location` (matching Smithay's `under_from_surface_tree` and
+/// `render_elements_from_surface_tree`).
+fn collect_surface_tree_back_to_front(
+    root: &WlSurface,
+    origin: (i32, i32),
+) -> Vec<(WlSurface, Point<i32, Logical>)> {
     let root_id = root.id();
-    with_surface_tree_downward(
+    let mut entries: Vec<(WlSurface, Point<i32, Logical>)> = Vec::new();
+    with_surface_tree_upward(
         root,
-        Point::<i32, Logical>::from((0, 0)),
-        |surf, states, &parent_offset| {
-            let mut offset = parent_offset;
-            if surf.id() != root_id {
-                let loc = states
-                    .cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .current()
-                    .location;
-                offset += loc;
+        Point::<i32, Logical>::from(origin),
+        |surf, states, &parent_loc| {
+            let is_mapped = states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .is_none_or(|data| {
+                    data.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .view()
+                        .is_some()
+                });
+            if !is_mapped {
+                return TraversalAction::SkipChildren;
             }
-            TraversalAction::DoChildren(offset)
+            let loc = parent_loc + subsurface_offset_from_states(surf, &root_id, states);
+            TraversalAction::DoChildren(loc)
         },
-        |surf, _, &offset| {
-            if surf.id() != root_id {
-                children.push((surf.clone(), offset));
-            }
+        |surf, states, &parent_loc| {
+            let loc = parent_loc + subsurface_offset_from_states(surf, &root_id, states);
+            entries.push((surf.clone(), loc));
         },
         |_, _, _| true,
     );
-    children
+    entries
 }
 
 fn surface_has_subsurfaces(root: &WlSurface) -> bool {
@@ -4125,29 +4217,7 @@ fn push_surface_tree_items(
     opacity: f32,
     synced: &SyncedSurfaceBuffers,
 ) {
-    let root_id = root.id();
-    let mut entries: Vec<(WlSurface, Point<i32, Logical>)> = Vec::new();
-    with_surface_tree_downward(
-        root,
-        Point::<i32, Logical>::from(origin),
-        |surf, states, &parent_loc| {
-            let mut loc = parent_loc;
-            if surf.id() != root_id {
-                loc += states
-                    .cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .current()
-                    .location;
-            }
-            TraversalAction::DoChildren(loc)
-        },
-        |surf, _, &loc| {
-            entries.push((surf.clone(), loc));
-        },
-        |_, _, _| true,
-    );
-
-    for (surf, loc) in entries {
+    for (surf, loc) in collect_surface_tree_back_to_front(root, origin) {
         let Some(resolved) = synced.get(&surf) else {
             continue;
         };
@@ -4168,20 +4238,22 @@ fn push_surface_tree_items(
 fn push_software_cursor_item(
     items: &mut Vec<SceneItem<'_>>,
     pointer_location: Point<f64, Logical>,
+    size: (u32, u32),
+    hotspot: (i32, i32),
 ) {
     let mut quad = SceneQuad::new(screen_pose(
         Rect::new(
-            pointer_location.x as f32,
-            pointer_location.y as f32,
-            CURSOR_WIDTH as f32,
-            CURSOR_HEIGHT as f32,
+            pointer_location.x as f32 - hotspot.0 as f32,
+            pointer_location.y as f32 - hotspot.1 as f32,
+            size.0.max(1) as f32,
+            size.1.max(1) as f32,
         ),
         1.0,
     ));
     quad.flags = SceneQuadFlags {
         force_opaque: false,
         swap_rb: false,
-        straight_alpha: true,
+        straight_alpha: false,
     };
     items.push(SceneItem::TexturedQuad {
         texture: SceneTextureKey::ShmBuffer(SOFTWARE_CURSOR_BUFFER_ID),
@@ -5042,8 +5114,9 @@ mod tests {
         let display_rgba = readback_texture_rgba(panel_host.context(), &target_tex, out_w, out_h)
             .expect("readback display");
 
-        // Background corner pixel at (2, 2) must match theme `surface.base` (dark slate).
-        let bg = pixel_at(&display_rgba, out_w, 2, 2);
+        // Background corner pixel at bottom-right (away from the default `(0, 0)` software cursor)
+        // must match theme `surface.base` (dark slate).
+        let bg = pixel_at(&display_rgba, out_w, out_w - 3, out_h - 3);
         assert!(
             bg[0] < 40 && bg[1] < 40 && bg[2] < 50 && bg[3] == 255,
             "bg={bg:?}"
@@ -7224,5 +7297,346 @@ mod tests {
             px_3[1] > 180 && px_3[0] < 60 && px_3[2] < 60,
             "Frame 3 frosted panel with reserved u64::MAX key must fall back cleanly and blur GREEN target, got {px_3:?}"
         );
+    }
+
+    #[test]
+    fn collect_surface_tree_back_to_front_preserves_subsurface_offsets_and_painter_order() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::desktop::{WindowSurfaceType, utils::under_from_surface_tree};
+        use smithay::reexports::wayland_server::Display;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::protocol::{
+            wl_buffer::{self, WlBuffer},
+            wl_shm::{self, Format as ShmFormat, WlShm},
+            wl_shm_pool::{self, WlShmPool},
+            wl_subcompositor::{self, WlSubcompositor},
+            wl_subsurface::{self, WlSubsurface},
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Default)]
+        struct SubClient {
+            compositor: Option<WlCompositor>,
+            subcompositor: Option<WlSubcompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for SubClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                _data: &(),
+                _conn: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_subcompositor" => {
+                            state.subcompositor = Some(registry.bind::<WlSubcompositor, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_shm" => {
+                            state.shm =
+                                Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind::<XdgWmBase, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSubcompositor, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSubcompositor,
+                _: wl_subcompositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSubsurface, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSubsurface,
+                _: wl_subsurface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for SubClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-scene-subsurface-order-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(crate::state::ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<SubClient>();
+        let qh = eq.handle();
+        let mut cstate = SubClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<SubClient>,
+                    cstate: &mut SubClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let compositor = cstate.compositor.clone().expect("wl_compositor");
+        let subcompositor = cstate.subcompositor.clone().expect("wl_subcompositor");
+        let shm = cstate.shm.clone().expect("wl_shm");
+        let wm_base = cstate.wm_base.clone().expect("xdg_wm_base");
+
+        // Allocate a shared SHM pool large enough for 600x400 RGBA buffers.
+        let pool_bytes = 600_i32 * 400 * 4;
+        let memfd =
+            memfd_create(c"kylver-subsurface-test", MemfdFlags::CLOEXEC).expect("memfd_create");
+        let pool_file = std::fs::File::from(memfd);
+        pool_file.set_len(pool_bytes as u64).expect("set_len");
+        let pool = shm.create_pool(pool_file.as_fd(), pool_bytes, &qh, ());
+        let make_buf =
+            |w: i32, h: i32| pool.create_buffer(0, w, h, w * 4, ShmFormat::Argb8888, &qh, ());
+
+        // Create root toplevel + below subsurface + above Chromium-style bubble subsurface +
+        // nested grandchild subsurface.
+        let root_wl = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&root_wl, &qh, ());
+        let _toplevel = xdg.get_toplevel(&qh, ());
+        let root_buf = make_buf(600, 400);
+        root_wl.attach(Some(&root_buf), 0, 0);
+        root_wl.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let below_wl = compositor.create_surface(&qh, ());
+        let below_sub = subcompositor.get_subsurface(&below_wl, &root_wl, &qh, ());
+        below_sub.set_desync();
+        below_sub.place_below(&root_wl);
+        below_sub.set_position(10, 20);
+        let below_buf = make_buf(100, 80);
+        below_wl.attach(Some(&below_buf), 0, 0);
+        below_wl.commit();
+
+        let bubble_wl = compositor.create_surface(&qh, ());
+        let bubble_sub = subcompositor.get_subsurface(&bubble_wl, &root_wl, &qh, ());
+        bubble_sub.set_desync();
+        bubble_sub.place_above(&root_wl);
+        bubble_sub.set_position(240, 60);
+        let bubble_buf = make_buf(200, 120);
+        bubble_wl.attach(Some(&bubble_buf), 0, 0);
+        bubble_wl.commit();
+
+        let grand_wl = compositor.create_surface(&qh, ());
+        let grand_sub = subcompositor.get_subsurface(&grand_wl, &bubble_wl, &qh, ());
+        grand_sub.set_desync();
+        grand_sub.place_above(&bubble_wl);
+        grand_sub.set_position(15, 25);
+        let grand_buf = make_buf(80, 40);
+        grand_wl.attach(Some(&grand_buf), 0, 0);
+        grand_wl.commit();
+
+        root_wl.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let server_root = state
+            .windows
+            .values()
+            .next()
+            .and_then(ManagedWindow::wl_surface)
+            .expect("mapped toplevel surface");
+
+        let collected = collect_surface_tree_back_to_front(&server_root, (100, 50));
+        assert_eq!(
+            collected.len(),
+            4,
+            "expected below + root + bubble + grandchild"
+        );
+
+        // Verify strict back-to-front painter's order AND exact accumulated coordinates:
+        // 0: below subsurface at (100 + 10, 50 + 20) = (110, 70)
+        // 1: root toplevel at (100, 50)
+        // 2: bubble subsurface at (100 + 240, 50 + 60) = (340, 110)
+        // 3: grandchild subsurface at (100 + 240 + 15, 50 + 60 + 25) = (355, 135)
+        assert_eq!(collected[0].1, Point::from((110, 70)));
+        assert_eq!(collected[1].0, server_root);
+        assert_eq!(collected[1].1, Point::from((100, 50)));
+        assert_eq!(collected[2].1, Point::from((340, 110)));
+        assert_eq!(collected[3].1, Point::from((355, 135)));
+
+        // Verify Smithay's `under_from_surface_tree` hit-tests the exact same bubble & grandchild
+        // coordinates (relative to root origin (0, 0)) that `collect_surface_tree_back_to_front`
+        // renders them at.
+        let (hit_grand, hit_grand_loc) = under_from_surface_tree(
+            &server_root,
+            (260.0, 90.0).into(),
+            (0, 0),
+            WindowSurfaceType::ALL,
+        )
+        .expect("hit grandchild inside bubble");
+        assert_eq!(hit_grand, collected[3].0);
+        assert_eq!(hit_grand_loc, Point::from((255, 85)));
+
+        let (hit_bubble, hit_bubble_loc) = under_from_surface_tree(
+            &server_root,
+            (245.0, 65.0).into(),
+            (0, 0),
+            WindowSurfaceType::ALL,
+        )
+        .expect("hit bubble outside grandchild");
+        assert_eq!(hit_bubble, collected[2].0);
+        assert_eq!(hit_bubble_loc, Point::from((240, 60)));
     }
 }

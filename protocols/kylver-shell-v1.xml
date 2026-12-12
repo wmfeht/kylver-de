@@ -138,6 +138,18 @@
       <arg name="json_payload" type="string" summary="JSON-encoded response payload or error message"/>
     </request>
 
+    <request name="shell_reply_fd">
+      <description summary="reply to a relayed shell_command event via memfd">
+        Completes an in-flight `shell_command` identified by `seq` using a Linux
+        `memfd` backing store when the UTF-8 JSON payload exceeds Wayland's 4096-byte
+        inline wire message buffer limit (for example `list-extensions`).
+      </description>
+      <arg name="seq" type="uint" summary="sequence number from the originating shell_command"/>
+      <arg name="ok" type="uint" summary="non-zero on success, zero on error"/>
+      <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON reply bytes starting at offset 0"/>
+      <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
+    </request>
+
     <request name="capture_request">
       <description summary="invoke a native compositor screen or video capture action">
         Requests the compositor to execute a screenshot, recording start/stop/toggle,
@@ -162,11 +174,30 @@
       <arg name="json_payload" type="string" summary="JSON-encoded CompositorSnapshot"/>
     </event>
 
+    <event name="state_snapshot_fd">
+      <description summary="push updated compositor state snapshot to the shell via memfd">
+        Delivers a JSON-encoded `CompositorSnapshot` using a Linux `memfd` backing
+        store when the UTF-8 JSON payload exceeds Wayland's 4096-byte inline wire
+        message buffer limit (for example with many open windows or DRM display modes).
+      </description>
+      <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON snapshot bytes starting at offset 0"/>
+      <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
+    </event>
+
     <event name="theme_changed">
       <description summary="push updated theme configuration to the shell">
         Delivers the active TOML theme payload when themes are loaded or reloaded.
       </description>
       <arg name="toml_payload" type="string" summary="serialized TOML theme payload"/>
+    </event>
+
+    <event name="theme_changed_fd">
+      <description summary="push updated theme configuration to the shell via memfd">
+        Delivers the active TOML theme payload using a Linux `memfd` backing store
+        when the UTF-8 TOML payload exceeds Wayland's 4096-byte inline wire limit.
+      </description>
+      <arg name="memfd" type="fd" summary="memfd containing UTF-8 TOML theme bytes starting at offset 0"/>
+      <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 TOML payload"/>
     </event>
 
     <event name="launcher_command">

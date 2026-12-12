@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSour
 use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
 use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_services::launcher::actions::{
-    detect_terminal_command, open_recent_file, reap_exited_children,
+    detect_terminal_command, open_recent_file_with_env, reap_exited_children,
 };
 use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions};
 use rune::KeyEvent;
@@ -496,7 +497,7 @@ impl ShellHost {
         while !runtime.should_quit {
             let timeout = runtime.next_timeout(Instant::now());
             if let Err(err) = event_loop.dispatch(timeout, &mut runtime) {
-                tracing::info!(error = %err, "Wayland/calloop dispatch ended; shutting down shell");
+                tracing::warn!(error = %err, "Wayland/calloop dispatch ended; shutting down shell");
                 loop_result = Err(ShellHostError::EventLoop(err));
                 break;
             }
@@ -509,7 +510,7 @@ impl ShellHost {
             reap_host_children();
 
             if let Err(err) = connection.flush() {
-                tracing::info!(error = %err, "Wayland connection closed; shutting down shell");
+                tracing::warn!(error = %err, "Wayland connection closed; shutting down shell");
                 break;
             }
         }
@@ -1386,16 +1387,35 @@ impl<T: HostTransport> HostRuntime<T> {
                 args,
                 terminal,
             } => {
+                let comp = self.latest_snapshot.compositor.raw();
+                let wayland_display =
+                    (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+                let xwayland_display = comp.xwayland_display.clone();
                 self.hub.spawn_blocking(move || {
-                    if let Err(err) = spawn_detached_app(&program, &args, terminal) {
+                    if let Err(err) = spawn_detached_app(
+                        &program,
+                        &args,
+                        terminal,
+                        wayland_display.as_deref(),
+                        xwayland_display.as_deref(),
+                    ) {
                         tracing::warn!(program = %program, error = %err, "failed to launch app");
                     }
                 });
             }
             ShellAction::OpenFile(path) => {
+                let comp = self.latest_snapshot.compositor.raw();
+                let wayland_display =
+                    (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+                let xwayland_display = comp.xwayland_display.clone();
                 self.hub.spawn_blocking(move || {
                     let path_buf = PathBuf::from(&path);
-                    if let Err(err) = open_recent_file(&path_buf, None) {
+                    if let Err(err) = open_recent_file_with_env(
+                        &path_buf,
+                        None,
+                        wayland_display.as_deref(),
+                        xwayland_display.as_deref(),
+                    ) {
                         tracing::warn!(path = %path, error = %err, "failed to open file");
                     }
                 });
@@ -1463,12 +1483,22 @@ impl<T: HostTransport> HostRuntime<T> {
                 #[cfg(not(test))]
                 let bin = resolve_settings_binary();
 
+                let comp = self.latest_snapshot.compositor.raw();
+                let wayland_display =
+                    (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+                let xwayland_display = comp.xwayland_display.clone();
                 drop(self.hub.spawn_blocking(move || {
                     if try_focus_running_settings(&socket_path, page.as_deref()) {
                         return;
                     }
                     let args: Vec<String> = page.into_iter().collect();
-                    if let Err(err) = spawn_detached_app(&bin, &args, false) {
+                    if let Err(err) = spawn_detached_app(
+                        &bin,
+                        &args,
+                        false,
+                        wayland_display.as_deref(),
+                        xwayland_display.as_deref(),
+                    ) {
                         tracing::warn!(
                             program = %bin,
                             error = %err,
@@ -2382,7 +2412,13 @@ fn reap_host_children() {
     guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
 }
 
-fn spawn_detached_app(program: &str, args: &[String], terminal: bool) -> Result<(), String> {
+fn build_detached_app_command(
+    program: &str,
+    args: &[String],
+    terminal: bool,
+    wayland_display: Option<&str>,
+    xwayland_display: Option<&str>,
+) -> Result<Command, String> {
     if program.trim().is_empty() {
         return Err("empty program name".to_owned());
     }
@@ -2397,9 +2433,48 @@ fn spawn_detached_app(program: &str, args: &[String], terminal: bool) -> Result<
         c.args(args);
         c
     };
-    cmd.stdin(Stdio::null())
+    // Strip `kylver-shell`'s private pre-authenticated `WAYLAND_SOCKET` env var so launched apps
+    // (including `kylver-settings`) always open a fresh client connection via `WAYLAND_DISPLAY`
+    // instead of attempting to reuse or clobber `kylver-shell`'s Wayland FD, and explicitly export
+    // Kylver's live XWayland `DISPLAY` so X11 apps (Steam, Proton, legacy X11 tools) work on VT
+    // and never leak an outer host `DISPLAY` in nested mode.
+    cmd.env("XDG_SESSION_TYPE", "wayland")
+        .env("MOZ_ENABLE_WAYLAND", "1")
+        .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
+    // Do not leak Kylver's compositor-scoped `RUST_LOG` filter (e.g. `kylver=info,...` from
+    // `mise.toml`) into launched Rust apps such as Discord Phoenix, which would otherwise silence
+    // the app's own diagnostics and crash/error logs.
+    if std::env::var("RUST_LOG")
+        .ok()
+        .is_some_and(|v| v.starts_with("kylver="))
+    {
+        cmd.env_remove("RUST_LOG");
+    }
+    if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(xd) = xwayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("DISPLAY", xd);
+    } else {
+        cmd.env_remove("DISPLAY");
+    }
+    Ok(cmd)
+}
+
+fn spawn_detached_app(
+    program: &str,
+    args: &[String],
+    terminal: bool,
+    wayland_display: Option<&str>,
+    xwayland_display: Option<&str>,
+) -> Result<(), String> {
+    let mut cmd =
+        build_detached_app_command(program, args, terminal, wayland_display, xwayland_display)?;
     let child = cmd
         .spawn()
         .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
@@ -3384,6 +3459,45 @@ kinds = ["service"]
                 .iter()
                 .any(|(seq, ok, body)| *seq == 42 && !ok && body.contains("panicked")),
             "expected error shell_reply for panicking panel command, got {replies:?}"
+        );
+    }
+
+    #[test]
+    fn detached_app_command_strips_private_wayland_socket_and_exports_xwayland_display() {
+        let cmd = build_detached_app_command("steam", &[], false, Some("wayland-1"), Some(":0"))
+            .expect("build detached command with xwayland");
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == std::ffi::OsStr::new("WAYLAND_SOCKET") && v.is_none()),
+            "spawned apps from kylver-shell must strip WAYLAND_SOCKET"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == std::ffi::OsStr::new("DISPLAY")
+                    && *v == Some(std::ffi::OsStr::new(":0"))),
+            "spawned apps must receive Kylver's XWayland DISPLAY"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == std::ffi::OsStr::new("WAYLAND_DISPLAY")
+                    && *v == Some(std::ffi::OsStr::new("wayland-1"))),
+            "spawned apps must receive Kylver's WAYLAND_DISPLAY"
+        );
+
+        let cmd_no_x = build_detached_app_command(
+            "kylver-settings",
+            &["appearance".to_owned()],
+            false,
+            Some("wayland-1"),
+            None,
+        )
+        .expect("build detached command without xwayland");
+        assert!(
+            cmd_no_x
+                .get_envs()
+                .any(|(k, v)| k == std::ffi::OsStr::new("DISPLAY") && v.is_none()),
+            "when XWayland is unavailable, DISPLAY must be cleared instead of leaking a host DISPLAY"
         );
     }
 }

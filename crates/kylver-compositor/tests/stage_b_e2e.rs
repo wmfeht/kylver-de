@@ -886,8 +886,8 @@ return Layout
     let rgba_100 = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
         .expect("readback 100% roundness frame");
 
-    // 1. Canvas background pixel outside all windows/panels.
-    let bg_px = pixel_at(&rgba_100, out_w, 4, 4);
+    // 1. Canvas background pixel outside all windows/panels and away from the (0, 0) cursor.
+    let bg_px = pixel_at(&rgba_100, out_w, out_w - 4, out_h - 4);
     assert!(
         bg_px[0] < 45 && bg_px[1] < 50 && bg_px[2] < 65 && bg_px[3] == 255,
         "canvas background should be dark slate, got {bg_px:?}"

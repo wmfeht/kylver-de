@@ -41,6 +41,7 @@ impl KylverCompositorSnapshot {
         Self {
             raw: CompositorSnapshot {
                 wayland_display: "wayland-preview".to_owned(),
+                xwayland_display: None,
                 active_workspace: 1,
                 active_layout: "master".to_owned(),
                 available_layouts: vec![
@@ -257,6 +258,7 @@ mod tests {
     fn queries_active_workspace_focused_window_layout_and_outputs() {
         let proto = CompositorSnapshot {
             wayland_display: "wayland-1".to_owned(),
+            xwayland_display: None,
             active_workspace: 2,
             active_layout: "dwindle".to_owned(),
             available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],

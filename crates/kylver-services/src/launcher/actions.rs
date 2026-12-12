@@ -1,6 +1,7 @@
 //! Detached application and file launcher helpers inheriting `WAYLAND_DISPLAY` / `DISPLAY`
 //! cleanly in 100% safe Rust.
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -43,7 +44,8 @@ pub(crate) fn spawn_detached_tracked(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_remove("WAYLAND_SOCKET");
+        .env_remove("WAYLAND_SOCKET")
+        .process_group(0);
     let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
         command: display_command.into(),
         source,
@@ -327,6 +329,20 @@ pub fn spawn_desktop_app(
 /// # Errors
 /// Returns [`ServiceError`] if `path` does not exist or `xdg-open` cannot be spawned.
 pub fn open_recent_file(path: &Path, activation_token: Option<&str>) -> Result<(), ServiceError> {
+    open_recent_file_with_env(path, activation_token, None, None)
+}
+
+/// Opens a recently used local file or directory using `xdg-open` with explicit compositor display
+/// environment overrides (`WAYLAND_DISPLAY` and `DISPLAY`).
+///
+/// # Errors
+/// Returns [`ServiceError`] if `path` does not exist or `xdg-open` cannot be spawned.
+pub fn open_recent_file_with_env(
+    path: &Path,
+    activation_token: Option<&str>,
+    wayland_display: Option<&str>,
+    xwayland_display: Option<&str>,
+) -> Result<(), ServiceError> {
     if !path.exists() {
         return Err(ServiceError::Launcher(format!(
             "recent file does not exist: {}",
@@ -334,6 +350,12 @@ pub fn open_recent_file(path: &Path, activation_token: Option<&str>) -> Result<(
         )));
     }
     let mut cmd = build_open_file_command(path, activation_token)?;
+    if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(xd) = xwayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("DISPLAY", xd);
+    }
     let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
         command: format!("xdg-open {}", path.display()),
         source,

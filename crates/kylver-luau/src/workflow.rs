@@ -476,6 +476,7 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (true, "4") => Some(vec![Action::MoveFocusedToWorkspace(4)]),
         (true, "5") => Some(vec![Action::MoveFocusedToWorkspace(5)]),
         (false, "space") => Some(vec![Action::ToggleLauncher]),
+        (false, "comma") => Some(vec![Action::OpenSettings { page: None }]),
         (false, "o") => Some(vec![Action::ToggleOverview]),
         (true, "e") => Some(vec![Action::Quit]),
         _ => None,
@@ -494,7 +495,7 @@ fn user_workflows_dir() -> Option<PathBuf> {
 fn required_capability(action: &Action) -> Capability {
     match action {
         Action::ResizeFocused { .. } | Action::ResizeMaster { .. } => Capability::WindowResize,
-        Action::Spawn { .. } => Capability::ProcessSpawn,
+        Action::Spawn { .. } | Action::OpenSettings { .. } => Capability::ProcessSpawn,
         Action::Quit => Capability::SessionControl,
         _ => Capability::WindowManage,
     }
@@ -582,6 +583,17 @@ fn build_kylver_api(
     action_tbl.set(
         "toggle_launcher",
         lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_launcher"))?,
+    )?;
+    action_tbl.set(
+        "open_settings",
+        lua.create_function(|lua_ctx, page: Option<String>| {
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "open_settings")?;
+            if let Some(p) = page {
+                tbl.set("page", p)?;
+            }
+            Ok(tbl)
+        })?,
     )?;
     action_tbl.set(
         "open_wallpaper_picker",
@@ -797,6 +809,10 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
         "swap_master" => Ok(Action::SwapMaster),
         "toggle_floating" => Ok(Action::ToggleFocusedFloating),
         "toggle_launcher" => Ok(Action::ToggleLauncher),
+        "open_settings" => {
+            let page: Option<String> = tbl.get("page")?;
+            Ok(Action::OpenSettings { page })
+        }
         "open_wallpaper_picker" => Ok(Action::OpenWallpaperPicker),
         "next_wallpaper" => Ok(Action::NextWallpaper),
         "open_capture_overlay" => {

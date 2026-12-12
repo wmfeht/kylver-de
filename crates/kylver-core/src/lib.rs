@@ -1139,6 +1139,11 @@ pub enum Action {
     Relayout,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Open or focus the standalone Kylver Desktop Settings application (`Mod+Comma`).
+    OpenSettings {
+        /// Optional initial settings page slug (e.g. `"appearance"`, `"keybinds"`).
+        page: Option<String>,
+    },
     /// Toggle the interactive desktop wallpaper switcher modal (`Mod+Shift+W`).
     OpenWallpaperPicker,
     /// Cycle to the next discovered desktop wallpaper for the active theme (`Mod+Ctrl+Space`).
@@ -1309,6 +1314,11 @@ pub enum Effect {
     QuitCompositor,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
     ToggleLauncher,
+    /// Open or focus the standalone Kylver Desktop Settings application (`Mod+Comma`).
+    OpenSettings {
+        /// Optional initial settings page slug (e.g. `"appearance"`, `"keybinds"`).
+        page: Option<String>,
+    },
     /// Toggle the interactive desktop wallpaper switcher modal (`Mod+Shift+W`).
     OpenWallpaperPicker,
     /// Cycle to the next discovered desktop wallpaper for the active theme (`Mod+Ctrl+Space`).
@@ -2209,6 +2219,9 @@ pub fn reduce_with_layout(
         }
         Action::ToggleLauncher => {
             effects.push(Effect::ToggleLauncher);
+        }
+        Action::OpenSettings { page } => {
+            effects.push(Effect::OpenSettings { page });
         }
         Action::OpenWallpaperPicker => {
             effects.push(Effect::OpenWallpaperPicker);

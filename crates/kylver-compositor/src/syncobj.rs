@@ -37,7 +37,7 @@ use smithay::{
     },
     utils::DeviceFd,
     wayland::{
-        compositor::with_states,
+        compositor::{SurfaceData, with_states},
         dmabuf::{DmabufFeedback, DmabufFeedbackBuilder},
         drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState, supports_syncobj_eventfd},
     },
@@ -717,6 +717,53 @@ pub fn surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
     })
 }
 
+/// Takes and clears the committed [`SurfaceSyncPoints`] directly from an already-locked
+/// [`SurfaceData`] reference, transferring ownership of the acquire and release timeline points to
+/// the caller without re-acquiring Smithay's per-surface mutex.
+///
+/// Use this inside Smithay surface-tree traversal callbacks (such as
+/// [`smithay::wayland::compositor::with_surface_tree_downward`]) that already hold the surface
+/// lock, where calling [`take_surface_sync_points`] (`with_states`) would self-deadlock.
+///
+/// If a newer cached point set supersedes an older owned snapshot, the superseded snapshot's
+/// release point is signaled automatically before returning the newer points.
+#[must_use]
+pub fn take_surface_sync_points_from_states(states: &SurfaceData) -> SurfaceSyncPoints {
+    let from_cached = {
+        let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+        let current = cached.current();
+        SurfaceSyncPoints {
+            acquire_point: current.acquire_point.take(),
+            release_point: current.release_point.take(),
+        }
+    };
+    let (from_snapshot, snapshot_owned) = states
+        .data_map
+        .get::<Mutex<StoredSurfaceSyncPoints>>()
+        .map(|slot| {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take()
+        })
+        .unwrap_or_default();
+
+    if !from_cached.is_empty() {
+        if snapshot_owned
+            && let Some(superseded) = from_snapshot.release_point
+            && let Err(err) = superseded.signal()
+        {
+            warn!(
+                error = %err,
+                "failed to signal superseded snapshot explicit-sync release point"
+            );
+        }
+        from_cached
+    } else {
+        from_snapshot
+    }
+}
+
 /// Takes and clears the committed [`SurfaceSyncPoints`] from `surface`, transferring ownership of
 /// the acquire and release timeline points to the caller.
 ///
@@ -724,41 +771,7 @@ pub fn surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
 /// release point is signaled automatically before returning the newer points.
 #[must_use]
 pub fn take_surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
-    with_states(surface, |states| {
-        let from_cached = {
-            let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-            let current = cached.current();
-            SurfaceSyncPoints {
-                acquire_point: current.acquire_point.take(),
-                release_point: current.release_point.take(),
-            }
-        };
-        let (from_snapshot, snapshot_owned) = states
-            .data_map
-            .get::<Mutex<StoredSurfaceSyncPoints>>()
-            .map(|slot| {
-                let mut guard = slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.take()
-            })
-            .unwrap_or_default();
-
-        if !from_cached.is_empty() {
-            if snapshot_owned
-                && let Some(superseded) = from_snapshot.release_point
-                && let Err(err) = superseded.signal()
-            {
-                warn!(
-                    error = %err,
-                    "failed to signal superseded snapshot explicit-sync release point"
-                );
-            }
-            from_cached
-        } else {
-            from_snapshot
-        }
-    })
+    with_states(surface, take_surface_sync_points_from_states)
 }
 
 /// Converts Vulkan-probed [`DrmFormatModifier`] entries (`VulkanHostContext::drm_format_modifiers`)

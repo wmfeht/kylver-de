@@ -28,6 +28,7 @@ export type KylverActions = {
 	swap_master: () -> ActionSpec,
 	toggle_floating: () -> ActionSpec,
 	toggle_launcher: () -> ActionSpec,
+	open_settings: (page: string?) -> ActionSpec,
 	open_wallpaper_picker: () -> ActionSpec,
 	next_wallpaper: () -> ActionSpec,
 	open_capture_overlay: (mode: string?) -> ActionSpec,

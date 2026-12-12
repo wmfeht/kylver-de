@@ -1062,8 +1062,14 @@ fn is_ssd_pointer_obstructed(state: &KylverState) -> bool {
         let pose = state
             .visual_pose(win.id)
             .unwrap_or_else(|| win.desired_pose.clone());
-        let win_x = pose.rect.x.round() as i32;
-        let win_y = pose.rect.y.round() as i32;
+        let insets = crate::ssd_input::window_content_insets(
+            state,
+            win.id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content_rect = insets.content_rect(pose.rect);
+        let win_x = content_rect.x.round() as i32;
+        let win_y = content_rect.y.round() as i32;
         for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
             let geo = popup.geometry();
             let origin_x = f64::from(win_x + popup_loc.x);
@@ -1459,11 +1465,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         write_ready_file(path, &socket_name)?;
     }
 
-    let mut _shell_child = None;
+    let mut shell_child = None;
     if config.spawn_shell {
         match spawn_trusted_shell(&display.handle(), None, &socket_name) {
             Ok((_client, child)) => {
-                _shell_child = Some(child);
+                shell_child = Some(child);
             }
             Err(err) => {
                 warn!(
@@ -1786,6 +1792,23 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         // flushing the Wayland socket so out-of-process clients never stall.
         state.shell.flush_frame_dones();
         state.rune_surfaces.flush_frame_dones();
+
+        if let Some(child) = shell_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    warn!(
+                        ?status,
+                        "trusted kylver-shell process exited in nested mode"
+                    );
+                    shell_child = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to poll trusted kylver-shell exit status");
+                    shell_child = None;
+                }
+            }
+        }
 
         display
             .flush_clients()

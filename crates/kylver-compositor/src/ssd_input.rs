@@ -270,6 +270,111 @@ pub fn build_ssd_window_spec_with_policy(
     })
 }
 
+/// Returns the effective [`kylver_ssd::SsdInsets`] that Stage B scene rendering reserves around
+/// `window_id`'s client content (matching `StageBSceneHost`'s `use_ssd_builder` policy so pointer
+/// hit-testing, `xdg_popup` positioning, and popup unconstraining stay pixel-aligned with rendered
+/// frames).
+#[must_use]
+pub fn window_content_insets(
+    state: &KylverState,
+    window_id: WindowId,
+    policy: SsdNegotiationPolicy,
+) -> kylver_ssd::SsdInsets {
+    if state.core.is_overview_active() {
+        return kylver_ssd::SsdInsets::ZERO;
+    }
+    let Some(spec) = build_ssd_window_spec_with_policy(state, window_id, None, policy) else {
+        return kylver_ssd::SsdInsets::ZERO;
+    };
+    insets_for_resolved_style(state, spec.style, spec.state)
+}
+
+/// Returns the authoritative target [`kylver_ssd::SsdInsets`] for `window_id` based on its
+/// `desired_pose.decorations` (rather than the spring-interpolated `visual_pose`), suitable for
+/// computing Wayland `xdg_toplevel::configure` and X11 `ConfigureWindow` inner client sizes
+/// immediately on layout/floating transitions.
+#[must_use]
+pub fn desired_window_content_insets(
+    state: &KylverState,
+    window_id: WindowId,
+    policy: SsdNegotiationPolicy,
+) -> kylver_ssd::SsdInsets {
+    let Some(win) = state.core.window(window_id) else {
+        return kylver_ssd::SsdInsets::ZERO;
+    };
+    let client_prefers_csd = state
+        .windows
+        .get(&window_id)
+        .map(|w| extract_managed_window_ssd_info(w).2)
+        .unwrap_or(false);
+    let style = negotiate_decoration_style(
+        policy.mode,
+        win.desired_pose.decorations,
+        client_prefers_csd,
+        win.fullscreen,
+    );
+    let ssd_state = ssd_window_state_for(state, window_id);
+    insets_for_resolved_style(state, style, ssd_state)
+}
+
+/// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive as a floating window
+/// (`DecorationStyle::FloatingTitlebar` negotiated against its CSD/fullscreen state), used to
+/// expand client-requested floating dimensions so SSD chrome never crops client content.
+#[must_use]
+pub fn floating_window_ssd_insets(
+    state: &KylverState,
+    window_id: WindowId,
+    policy: SsdNegotiationPolicy,
+) -> kylver_ssd::SsdInsets {
+    let Some(win) = state.core.window(window_id) else {
+        return kylver_ssd::SsdInsets::ZERO;
+    };
+    let client_prefers_csd = state
+        .windows
+        .get(&window_id)
+        .map(|w| extract_managed_window_ssd_info(w).2)
+        .unwrap_or(false);
+    let style = negotiate_decoration_style(
+        policy.mode,
+        DecorationStyle::FloatingTitlebar,
+        client_prefers_csd,
+        win.fullscreen,
+    );
+    let ssd_state = ssd_window_state_for(state, window_id);
+    insets_for_resolved_style(state, style, ssd_state)
+}
+
+fn ssd_window_state_for(state: &KylverState, window_id: WindowId) -> SsdWindowState {
+    if state.core.grabbed_window() == Some(window_id) {
+        SsdWindowState::Grabbed
+    } else if state.core.active_drop_target() == Some(window_id) {
+        SsdWindowState::DropTarget
+    } else if state.core.focused_window() == Some(window_id) {
+        SsdWindowState::Focused
+    } else {
+        SsdWindowState::Normal
+    }
+}
+
+fn insets_for_resolved_style(
+    state: &KylverState,
+    style: DecorationStyle,
+    ssd_state: SsdWindowState,
+) -> kylver_ssd::SsdInsets {
+    let uses_ssd_insets = match style {
+        DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => true,
+        DecorationStyle::TilingBorder => {
+            state.track_renderer_buffers && !state.decoration_registry.is_plugin_loaded()
+        }
+        DecorationStyle::None => false,
+    };
+    if !uses_ssd_insets {
+        return kylver_ssd::SsdInsets::ZERO;
+    }
+    let theme = state.theme_store.snapshot();
+    kylver_ssd::SsdMetrics::from_tokens(&theme.tokens).insets(style, ssd_state)
+}
+
 /// Hit-tests logical pointer `(point_x, point_y)` against all managed windows on the active
 /// workspace in front-to-back stacking order (`z_index` descending, matching visual compositing
 /// order).
