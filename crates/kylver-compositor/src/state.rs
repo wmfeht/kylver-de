@@ -116,6 +116,7 @@ use smithay::{
         },
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
+        security_context::SecurityContext,
         selection::{
             SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
@@ -355,6 +356,16 @@ enum OverviewKeyOutcome {
     Swallow,
 }
 
+/// Ownership tag attached to compositor-managed Wayland selections
+/// (`SelectionHandler::SelectionUserData`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionOrigin {
+    /// Selection bridged from an active XWayland [`XwmId`] instance.
+    XWayland(XwmId),
+    /// Selection persisted in-memory by the compositor under a monotonic generation counter.
+    CompositorPersisted(u64),
+}
+
 /// Per-client Wayland state attached to each connected client.
 #[derive(Default)]
 pub struct ClientState {
@@ -366,6 +377,9 @@ pub struct ClientState {
     /// Verified peer PID when authenticated externally via `SO_PEERCRED` in
     /// [`ShellOwnershipMode::ExternalSystemd`] mode.
     pub trusted_shell_pid: Option<i32>,
+    /// Optional `wp_security_context_v1` sandbox identity attached to clients accepted over a
+    /// security-context listener socket (e.g. Flatpak or container sandboxes).
+    pub security_context: Option<SecurityContext>,
 }
 
 impl ClientState {
@@ -376,6 +390,7 @@ impl ClientState {
             compositor_state: CompositorClientState::default(),
             is_trusted_shell: true,
             trusted_shell_pid: None,
+            security_context: None,
         }
     }
 
@@ -387,8 +402,38 @@ impl ClientState {
             compositor_state: CompositorClientState::default(),
             is_trusted_shell: true,
             trusted_shell_pid: Some(pid),
+            security_context: None,
         }
     }
+
+    /// Constructs a sandboxed [`ClientState`] tagged with a `wp_security_context_v1`
+    /// [`SecurityContext`]. Sandboxed clients are never marked as trusted shell peers.
+    #[must_use]
+    pub fn sandboxed(context: SecurityContext) -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            is_trusted_shell: false,
+            trusted_shell_pid: None,
+            security_context: Some(context),
+        }
+    }
+
+    /// Returns `true` when this client connected through a `wp_security_context_v1` sandboxed
+    /// listener socket.
+    #[must_use]
+    pub const fn is_sandboxed(&self) -> bool {
+        self.security_context.is_some()
+    }
+}
+
+/// Returns `true` when `client` is sandboxed via `wp_security_context_v1` or lacks a
+/// [`ClientState`] attachment (fail-closed, blocking XWayland and untrusted sockets from
+/// privileged Wayland globals).
+#[must_use]
+pub fn client_is_sandboxed(client: &Client) -> bool {
+    client
+        .get_data::<ClientState>()
+        .is_none_or(ClientState::is_sandboxed)
 }
 
 impl ClientData for ClientState {
@@ -1192,6 +1237,9 @@ impl KylverState {
                 | Action::ToggleFloating { .. }
                 | Action::ToggleFocusedFloating
                 | Action::SetFloatingRect { .. }
+                | Action::SetMaximized { .. }
+                | Action::ToggleMaximize
+                | Action::SetUrgent { .. }
         ) {
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
         }
@@ -1363,7 +1411,7 @@ impl KylverState {
                 layout_id: self.core.workspace_layout_id(ws.id).to_owned(),
                 window_count: ws.window_count,
                 active: ws.active,
-                urgent: false,
+                urgent: self.core.workspace_has_urgent(ws.id),
             })
             .collect();
 
@@ -1483,6 +1531,8 @@ impl KylverState {
                     focused: focused == Some(id),
                     floating: win_state.floating,
                     fullscreen: win_state.fullscreen,
+                    maximized: win_state.maximized,
+                    urgent: win_state.urgent,
                     geometry,
                 })
             })
@@ -2359,7 +2409,7 @@ impl KylverState {
                 drop_target: !entry.outgoing && drop_target_id == Some(entry.id),
                 floating: win.floating,
                 fullscreen: win.fullscreen,
-                urgent: false,
+                urgent: win.urgent,
                 xwayland,
                 is_light: snap.tokens.is_light,
                 decoration_style: entry.pose.decorations,
@@ -2810,6 +2860,7 @@ impl KylverState {
                 activated,
                 tiled,
                 fullscreen,
+                maximized,
             } => {
                 let insets = crate::ssd_input::desired_window_content_insets(
                     self,
@@ -2833,6 +2884,11 @@ impl KylverState {
                                 } else {
                                     pending.states.unset(xdg_toplevel::State::Fullscreen);
                                 }
+                                if maximized {
+                                    pending.states.set(xdg_toplevel::State::Maximized);
+                                } else {
+                                    pending.states.unset(xdg_toplevel::State::Maximized);
+                                }
                                 for edge in [
                                     xdg_toplevel::State::TiledLeft,
                                     xdg_toplevel::State::TiledRight,
@@ -2850,6 +2906,7 @@ impl KylverState {
                         }
                         ManagedWindow::X11(x11) => {
                             let _ = x11.set_fullscreen(fullscreen);
+                            let _ = x11.set_maximized(maximized);
                             let _ = x11.set_activated(activated);
                         }
                     }
@@ -6520,7 +6577,7 @@ impl XdgActivationHandler for KylverState {
 }
 
 impl SelectionHandler for KylverState {
-    type SelectionUserData = Option<XwmId>;
+    type SelectionUserData = SelectionOrigin;
 
     fn new_selection(
         &mut self,
@@ -6547,12 +6604,18 @@ impl SelectionHandler for KylverState {
         _seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
-        if user_data.is_some()
-            && let (Some(xwm), Some(loop_handle)) =
-                (self.xwm.as_mut(), self.xwayland_loop_handle.as_ref())
-            && let Err(err) = xwm.send_selection(ty, mime_type, fd, loop_handle.clone())
-        {
-            debug!(?ty, error = %err, "failed to forward X11 selection to Wayland");
+        match user_data {
+            SelectionOrigin::XWayland(_xwm) => {
+                if let (Some(xwm), Some(loop_handle)) =
+                    (self.xwm.as_mut(), self.xwayland_loop_handle.as_ref())
+                    && let Err(err) = xwm.send_selection(ty, mime_type, fd, loop_handle.clone())
+                {
+                    debug!(?ty, error = %err, "failed to forward X11 selection to Wayland");
+                }
+            }
+            SelectionOrigin::CompositorPersisted(_generation) => {
+                // Handled by WP-05-1's compositor-side clipboard persistence store.
+            }
         }
     }
 }
@@ -8732,6 +8795,125 @@ mod tests {
         assert_eq!(
             state.resolve_preferred_scale_and_transform(&[out1, out2]),
             (180, 1)
+        );
+    }
+
+    #[test]
+    fn client_state_sandboxing_is_fail_closed_and_tracks_security_context() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+
+        // Regular client -> not sandboxed.
+        let (srv_reg, _cli_reg) = UnixStream::pair().expect("pair");
+        let reg_client = dh
+            .insert_client(srv_reg, Arc::new(ClientState::default()))
+            .expect("insert regular client");
+        assert!(!client_is_sandboxed(&reg_client));
+
+        // Trusted shell client -> not sandboxed.
+        let (srv_shell, _cli_shell) = UnixStream::pair().expect("pair");
+        let shell_client = dh
+            .insert_client(srv_shell, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell client");
+        assert!(!client_is_sandboxed(&shell_client));
+
+        // Sandboxed client -> sandboxed and never trusted shell.
+        let ctx = SecurityContext {
+            sandbox_engine: Some("flatpak".to_owned()),
+            app_id: Some("org.example.App".to_owned()),
+            instance_id: Some("inst-1".to_owned()),
+            creator_client_id: reg_client.id(),
+        };
+        let sandbox_state = ClientState::sandboxed(ctx);
+        assert!(sandbox_state.is_sandboxed());
+        assert!(!sandbox_state.is_trusted_shell);
+        let (srv_sbx, _cli_sbx) = UnixStream::pair().expect("pair");
+        let sbx_client = dh
+            .insert_client(srv_sbx, Arc::new(sandbox_state))
+            .expect("insert sandboxed client");
+        assert!(client_is_sandboxed(&sbx_client));
+
+        // Client without ClientState attachment (e.g. XWaylandClientData) -> fail-closed sandboxed.
+        struct OtherClientData;
+        impl ClientData for OtherClientData {}
+        let (srv_other, _cli_other) = UnixStream::pair().expect("pair");
+        let other_client = dh
+            .insert_client(srv_other, Arc::new(OtherClientData))
+            .expect("insert non-ClientState client");
+        assert!(client_is_sandboxed(&other_client));
+
+        let _ = display.flush_clients();
+    }
+
+    #[test]
+    fn snapshot_exposes_live_urgency_and_maximized_window_state() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-urgency-snap".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        state.dispatch(Action::SetMaximized {
+            id: w2,
+            maximized: true,
+        });
+        state.dispatch(Action::SetUrgent {
+            id: w1,
+            urgent: true,
+        });
+
+        let snap = state.compositor_snapshot();
+        let ws1 = snap
+            .workspaces
+            .iter()
+            .find(|w| w.id == 1)
+            .expect("workspace 1 present");
+        assert!(ws1.urgent, "workspace 1 should report live urgency");
+
+        let sum1 = snap
+            .windows
+            .iter()
+            .find(|w| w.id == w1.0)
+            .expect("w1 summary");
+        assert!(sum1.urgent);
+        assert!(!sum1.maximized);
+
+        let sum2 = snap
+            .windows
+            .iter()
+            .find(|w| w.id == w2.0)
+            .expect("w2 summary");
+        assert!(!sum2.urgent);
+        assert!(sum2.maximized);
+
+        // Focusing w1 clears urgency from both window summary and workspace snapshot.
+        state.dispatch(Action::FocusWindow { id: w1 });
+        let cleared = state.compositor_snapshot();
+        assert!(
+            !cleared
+                .workspaces
+                .iter()
+                .find(|w| w.id == 1)
+                .expect("ws1")
+                .urgent
+        );
+        assert!(
+            !cleared
+                .windows
+                .iter()
+                .find(|w| w.id == w1.0)
+                .expect("w1")
+                .urgent
         );
     }
 }

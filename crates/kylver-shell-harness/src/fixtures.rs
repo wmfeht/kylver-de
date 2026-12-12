@@ -244,6 +244,8 @@ pub fn build_compositor_snapshot(
                     focused: true,
                     floating: true,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [80, 60, 1200, 760],
                 },
                 WindowSummary {
@@ -254,6 +256,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 720, 868],
                 },
                 WindowSummary {
@@ -264,6 +268,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 1440, 868],
                 },
                 WindowSummary {
@@ -274,6 +280,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 1440, 868],
                 },
             ];
@@ -393,6 +401,8 @@ pub fn build_compositor_snapshot(
                     focused: true,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 720, 868],
                 },
                 WindowSummary {
@@ -403,6 +413,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [720, 32, 720, 434],
                 },
                 WindowSummary {
@@ -413,6 +425,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [720, 466, 720, 434],
                 },
                 WindowSummary {
@@ -423,6 +437,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 1440, 868],
                 },
                 WindowSummary {
@@ -433,6 +449,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 1440, 868],
                 },
             ],

@@ -1235,6 +1235,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [12, 42, 1260, 1386],
             }],
             outputs: vec![OutputSummary {
@@ -1299,6 +1301,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [0, 0, 800, 600],
             },
             WindowSummary {
@@ -1309,6 +1313,8 @@ mod tests {
                 focused: false,
                 floating: true,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [100, 100, 900, 700],
             },
         ];

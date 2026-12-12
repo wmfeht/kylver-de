@@ -48,7 +48,7 @@ use crate::{
     cursor_theme::{CursorThemeCache, effective_cursor_size, effective_cursor_theme_name},
     focus::FocusTarget,
     session::SessionEnvSync,
-    state::KylverState,
+    state::{KylverState, SelectionOrigin},
 };
 
 /// Standard XSETTINGS unscaled DPI value (`96 DPI * 1024 = 98_304`).
@@ -1083,10 +1083,20 @@ impl XwmHandler for KylverState {
     fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
         match selection {
             SelectionTarget::Clipboard => {
-                set_data_device_selection(&self.display_handle, &self.seat, mime_types, Some(xwm));
+                set_data_device_selection(
+                    &self.display_handle,
+                    &self.seat,
+                    mime_types,
+                    SelectionOrigin::XWayland(xwm),
+                );
             }
             SelectionTarget::Primary => {
-                set_primary_selection(&self.display_handle, &self.seat, mime_types, Some(xwm));
+                set_primary_selection(
+                    &self.display_handle,
+                    &self.seat,
+                    mime_types,
+                    SelectionOrigin::XWayland(xwm),
+                );
             }
         }
     }
@@ -1095,14 +1105,14 @@ impl XwmHandler for KylverState {
         match selection {
             SelectionTarget::Clipboard => {
                 let owns = current_data_device_selection_userdata(&self.seat)
-                    .is_some_and(|ud| *ud == Some(xwm));
+                    .is_some_and(|ud| *ud == SelectionOrigin::XWayland(xwm));
                 if owns {
                     clear_data_device_selection(&self.display_handle, &self.seat);
                 }
             }
             SelectionTarget::Primary => {
                 let owns = current_primary_selection_userdata(&self.seat)
-                    .is_some_and(|ud| *ud == Some(xwm));
+                    .is_some_and(|ud| *ud == SelectionOrigin::XWayland(xwm));
                 if owns {
                     clear_primary_selection(&self.display_handle, &self.seat);
                 }

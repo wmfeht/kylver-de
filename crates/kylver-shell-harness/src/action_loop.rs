@@ -403,6 +403,7 @@ impl HarnessActionLoop {
             | ShellAction::CloseCaptureOverlay
             | ShellAction::CaptureRequest { .. }
             | ShellAction::OpenSettings(_)
+            | ShellAction::SetNightLight { .. }
             | ShellAction::RequestRedraw
             | ShellAction::Quit
             | ShellAction::QuitSession => {}
@@ -483,6 +484,18 @@ fn action_to_json(action: &ShellAction) -> Value {
         }
         ShellAction::OpenSettings(page) => {
             json!({ "kind": "OpenSettings", "page": page })
+        }
+        ShellAction::SetNightLight {
+            enabled,
+            temperature_k,
+            mode,
+        } => {
+            json!({
+                "kind": "SetNightLight",
+                "enabled": enabled,
+                "temperature_k": temperature_k,
+                "mode": mode,
+            })
         }
         ShellAction::RequestRedraw => json!({ "kind": "RequestRedraw" }),
         ShellAction::Quit => json!({ "kind": "Quit" }),

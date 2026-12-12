@@ -1725,6 +1725,8 @@ mod tests {
             focused: true,
             floating: false,
             fullscreen: false,
+            maximized: false,
+            urgent: false,
             geometry: [12, 48, 940, 1020],
         }];
         let (rect, win) =

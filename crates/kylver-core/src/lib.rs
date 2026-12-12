@@ -441,6 +441,8 @@ pub const MIN_WINDOW_WIDTH: f32 = 160.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 100.0;
 /// Drag distance threshold (in logical pixels) before a lone tiled window detaches into floating.
 const DETACH_DRAG_THRESHOLD_PX: f32 = 8.0;
+/// Elevated `z_index` for maximized tiled windows (above regular tiled slots, below floating).
+const MAXIMIZED_TILED_Z: i32 = 50;
 /// Elevated `z_index` for floating windows.
 const FLOATING_BASE_Z: i32 = 100;
 /// Elevated `z_index` for fullscreen windows covering the entire output.
@@ -634,8 +636,12 @@ pub struct WindowState {
     pub floating: bool,
     /// Whether the window is currently fullscreen (covers the entire output including top bar).
     pub fullscreen: bool,
+    /// Whether the window is currently maximized (occupies the full usable workspace area).
+    pub maximized: bool,
     /// Explicit floating bounds when `floating == true`.
     pub floating_rect: Option<Rect>,
+    /// Saved floating bounds prior to maximizing, restored when unmaximizing a floating window.
+    pub pre_maximize_floating_rect: Option<Rect>,
     /// Relative layout weight (e.g. stack height weight, default `1.0`).
     pub weight: f32,
     /// Whether the window is currently activated/focused.
@@ -644,6 +650,10 @@ pub struct WindowState {
     pub configured_tiled: bool,
     /// Whether the last configure marked this window as `Fullscreen`.
     pub configured_fullscreen: bool,
+    /// Whether the last configure marked this window as `Maximized`.
+    pub configured_maximized: bool,
+    /// Whether the window currently demands attention (e.g. rejected activation or system bell).
+    pub urgent: bool,
     /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
     pub app_id: String,
     /// Window title (empty when unset).
@@ -978,6 +988,31 @@ impl CompositorState {
         self.windows
             .values()
             .any(|w| w.workspace == out.active_workspace && w.fullscreen)
+    }
+
+    /// Returns `true` if any managed window on workspace `ws` is currently marked urgent.
+    #[must_use]
+    pub fn workspace_has_urgent(&self, ws: u32) -> bool {
+        self.windows.values().any(|w| w.workspace == ws && w.urgent)
+    }
+
+    /// Returns the global logical usable workspace rectangle on the output owning `workspace`.
+    #[must_use]
+    fn usable_rect_for_workspace(&self, workspace: u32) -> Rect {
+        self.outputs
+            .get(&self.workspace_output(workspace))
+            .map_or_else(
+                || {
+                    let top = self.top_inset.max(0);
+                    Rect::new(
+                        0.0,
+                        top as f32,
+                        self.output_size.width.max(1) as f32,
+                        (self.output_size.height - top).max(1) as f32,
+                    )
+                },
+                OutputCoreState::usable_global_rect,
+            )
     }
 
     /// Returns ordered summaries of workspaces `1..=min_slots` plus any higher occupied/active
@@ -1615,12 +1650,29 @@ pub enum Action {
     SessionUnlocked,
     /// Update Display Power Management Signaling (DPMS) power state (`On`, `Off`, or `Toggle`).
     SetDpms(DpmsMode),
+    /// Enter or leave maximized mode for a managed window (`xdg_toplevel::set_maximized`).
+    SetMaximized {
+        /// Target window ID.
+        id: WindowId,
+        /// Whether maximized state should be active.
+        maximized: bool,
+    },
+    /// Toggle maximized state on the currently focused window.
+    ToggleMaximize,
+    /// Mark or clear urgency (demands-attention) state on a managed window.
+    SetUrgent {
+        /// Target window ID.
+        id: WindowId,
+        /// Whether urgency should be active.
+        urgent: bool,
+    },
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Send `xdg_toplevel::configure` with the requested logical size, activation, and tiled state.
+    /// Send `xdg_toplevel::configure` with the requested logical size, activation, tiled,
+    /// fullscreen, and maximized state.
     ConfigureWindow {
         /// Target window ID.
         id: WindowId,
@@ -1632,6 +1684,8 @@ pub enum Effect {
         tiled: bool,
         /// Whether the window should advertise `Fullscreen`.
         fullscreen: bool,
+        /// Whether the window should advertise `Maximized`.
+        maximized: bool,
     },
     /// Update Wayland seat keyboard focus.
     SetKeyboardFocus {
@@ -1724,6 +1778,7 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::ToggleFloating { .. }
         | Action::ToggleFocusedFloating
         | Action::ToggleFullscreen
+        | Action::ToggleMaximize
         | Action::SwitchFocusBetweenFloatingAndTiling
         | Action::ResizeFocused { .. }
         | Action::ResizeMaster { .. }
@@ -1766,6 +1821,8 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::WindowMetadataChanged { .. }
         | Action::SetFloatingRect { .. }
         | Action::SetFullscreen { .. }
+        | Action::SetMaximized { .. }
+        | Action::SetUrgent { .. }
         | Action::Quit
         | Action::LockSession
         | Action::SessionLockConfirmed
@@ -1945,6 +2002,8 @@ pub fn reduce_with_layout(
         Action::SetFloatingRect { id, rect } => {
             if let Some(win) = state.windows.get_mut(&id) {
                 win.floating = true;
+                win.maximized = false;
+                win.pre_maximize_floating_rect = None;
                 win.floating_rect = Some(rect);
                 win.desired_pose.rect = rect;
                 layout_dirty = true;
@@ -2013,11 +2072,15 @@ pub fn reduce_with_layout(
                         tiled_rect: Rect::default(),
                         floating: false,
                         fullscreen: false,
+                        maximized: false,
                         floating_rect: None,
+                        pre_maximize_floating_rect: None,
                         weight: 1.0,
                         activated: false,
                         configured_tiled: false,
                         configured_fullscreen: false,
+                        configured_maximized: false,
+                        urgent: false,
                         app_id: String::new(),
                         title: String::new(),
                     },
@@ -3169,6 +3232,28 @@ pub fn reduce_with_layout(
             state.dpms_on = powered;
             effects.push(Effect::ApplyDpms { powered });
         }
+        Action::SetMaximized { id, maximized } => {
+            set_window_maximized(state, id, maximized, &mut layout_dirty);
+        }
+        Action::ToggleMaximize => {
+            if let Some(id) = state.focused
+                && let Some(win) = state.windows.get(&id)
+            {
+                let target = !win.maximized;
+                set_window_maximized(state, id, target, &mut layout_dirty);
+            }
+        }
+        Action::SetUrgent { id, urgent } => {
+            if let Some(ws) = state.windows.get(&id).map(|w| w.workspace) {
+                let focused_and_visible =
+                    state.focused == Some(id) && state.is_workspace_visible(ws);
+                if urgent && focused_and_visible {
+                    // An already-focused visible window is never marked urgent.
+                } else if let Some(win) = state.windows.get_mut(&id) {
+                    win.urgent = urgent;
+                }
+            }
+        }
     }
 
     if state.is_locked() {
@@ -3201,19 +3286,27 @@ pub fn reduce_with_layout(
         state.focused = None;
     }
 
+    let focus_changed = state.focused != prev_focus;
+
     // Track last focused tiled/floating window per workspace AFTER `WindowFocused` dispatch so
-    // any focus override returned by the layout plugin is recorded accurately.
-    if let Some(fid) = state.focused
-        && let Some(win) = state.windows.get(&fid)
-    {
-        if win.floating {
-            state.last_floating_focus.insert(win.workspace, fid);
-        } else {
-            state.last_tiled_focus.insert(win.workspace, fid);
+    // any focus override returned by the layout plugin is recorded accurately, and clear urgency
+    // automatically whenever a window holds or receives focus.
+    if let Some(fid) = state.focused {
+        let visible = state
+            .windows
+            .get(&fid)
+            .is_some_and(|w| state.is_workspace_visible(w.workspace));
+        if let Some(win) = state.windows.get_mut(&fid) {
+            if focus_changed || visible {
+                win.urgent = false;
+            }
+            if win.floating {
+                state.last_floating_focus.insert(win.workspace, fid);
+            } else {
+                state.last_tiled_focus.insert(win.workspace, fid);
+            }
         }
     }
-
-    let focus_changed = state.focused != prev_focus;
 
     if layout_dirty {
         apply_layout(state, &mut layout);
@@ -3254,6 +3347,7 @@ pub fn reduce_with_layout(
                 let should_activate = state.focused == Some(id);
                 let should_tile = !win.floating && !win.fullscreen && !is_floating_layout;
                 let should_fullscreen = win.fullscreen;
+                let should_maximized = win.maximized && !win.fullscreen;
                 let target_size = Size::new(
                     (win.desired_pose.rect.width.round() as i32).max(1),
                     (win.desired_pose.rect.height.round() as i32).max(1),
@@ -3262,17 +3356,20 @@ pub fn reduce_with_layout(
                     || win.activated != should_activate
                     || win.configured_tiled != should_tile
                     || win.configured_fullscreen != should_fullscreen
+                    || win.configured_maximized != should_maximized
                 {
                     win.configured_size = target_size;
                     win.activated = should_activate;
                     win.configured_tiled = should_tile;
                     win.configured_fullscreen = should_fullscreen;
+                    win.configured_maximized = should_maximized;
                     effects.push(Effect::ConfigureWindow {
                         id,
                         size: target_size,
                         activated: should_activate,
                         tiled: should_tile,
                         fullscreen: should_fullscreen,
+                        maximized: should_maximized,
                     });
                 }
             }
@@ -3280,6 +3377,63 @@ pub fn reduce_with_layout(
     }
 
     effects
+}
+
+fn set_window_maximized(
+    state: &mut CompositorState,
+    id: WindowId,
+    maximized: bool,
+    layout_dirty: &mut bool,
+) {
+    let Some((ws, was_maximized, was_fullscreen, is_floating, cur_floating_rect, cur_pose_rect)) =
+        state.windows.get(&id).map(|w| {
+            (
+                w.workspace,
+                w.maximized,
+                w.fullscreen,
+                w.floating,
+                w.floating_rect,
+                w.desired_pose.rect,
+            )
+        })
+    else {
+        return;
+    };
+
+    let treat_as_floating = is_floating || state.is_workspace_floating_layout(ws);
+    if maximized {
+        let usable = state.usable_rect_for_workspace(ws);
+        if let Some(win) = state.windows.get_mut(&id) {
+            let changed = !was_maximized || was_fullscreen;
+            if !was_maximized && treat_as_floating {
+                let saved = cur_floating_rect.or_else(|| {
+                    (cur_pose_rect.width >= 1.0 && cur_pose_rect.height >= 1.0)
+                        .then_some(cur_pose_rect)
+                });
+                win.pre_maximize_floating_rect = saved;
+            }
+            win.fullscreen = false;
+            win.maximized = true;
+            if treat_as_floating {
+                win.floating_rect = Some(usable);
+                win.desired_pose.rect = usable;
+            }
+            if changed {
+                *layout_dirty = true;
+            }
+        }
+    } else if was_maximized && let Some(win) = state.windows.get_mut(&id) {
+        win.maximized = false;
+        if treat_as_floating {
+            if let Some(prev) = win.pre_maximize_floating_rect.take() {
+                win.floating_rect = Some(prev);
+                win.desired_pose.rect = prev;
+            }
+        } else {
+            win.pre_maximize_floating_rect = None;
+        }
+        *layout_dirty = true;
+    }
 }
 
 fn focus_cycle(state: &mut CompositorState, forward: bool) {
@@ -3625,13 +3779,20 @@ fn migrate_output_workspaces(
             state.workspace_output.insert(ws, to);
         }
         for win in state.windows.values_mut() {
-            if migrated.contains(&win.workspace)
-                && let Some(rect) = win.floating_rect
-            {
-                let translated =
-                    translate_rect_between_outputs(rect, removed.logical_rect, target_rect);
-                win.floating_rect = Some(translated);
-                win.desired_pose.rect = translated;
+            if migrated.contains(&win.workspace) {
+                if let Some(rect) = win.floating_rect {
+                    let translated =
+                        translate_rect_between_outputs(rect, removed.logical_rect, target_rect);
+                    win.floating_rect = Some(translated);
+                    win.desired_pose.rect = translated;
+                }
+                if let Some(pre) = win.pre_maximize_floating_rect {
+                    win.pre_maximize_floating_rect = Some(translate_rect_between_outputs(
+                        pre,
+                        removed.logical_rect,
+                        target_rect,
+                    ));
+                }
             }
         }
         if !migrated.is_empty() {
@@ -3722,10 +3883,10 @@ fn handle_move_window_to_output(
     let target_ws = target_out.active_workspace;
     let target_rect = target_out.logical_rect;
 
-    let Some((src_ws, src_floating_rect)) = state
+    let Some((src_ws, src_floating_rect, src_pre_max_rect)) = state
         .windows
         .get(&window)
-        .map(|w| (w.workspace, w.floating_rect))
+        .map(|w| (w.workspace, w.floating_rect, w.pre_maximize_floating_rect))
     else {
         return;
     };
@@ -3737,12 +3898,18 @@ fn handle_move_window_to_output(
         .outputs
         .get(&state.workspace_output(src_ws))
         .map(|o| o.logical_rect);
-    if let (Some(src_rect), Some(float_rect)) = (src_out_rect, src_floating_rect)
+    if let Some(src_rect) = src_out_rect
         && let Some(win) = state.windows.get_mut(&window)
     {
-        let translated = translate_rect_between_outputs(float_rect, src_rect, target_rect);
-        win.floating_rect = Some(translated);
-        win.desired_pose.rect = translated;
+        if let Some(float_rect) = src_floating_rect {
+            let translated = translate_rect_between_outputs(float_rect, src_rect, target_rect);
+            win.floating_rect = Some(translated);
+            win.desired_pose.rect = translated;
+        }
+        if let Some(pre) = src_pre_max_rect {
+            win.pre_maximize_floating_rect =
+                Some(translate_rect_between_outputs(pre, src_rect, target_rect));
+        }
     }
 
     move_windows_to_workspace_internal(state, &[window], target_ws, layout, effects, layout_dirty);
@@ -3813,12 +3980,16 @@ fn switch_workspace_on_output_internal(
             )
         {
             for win in state.windows.values_mut() {
-                if win.workspace == target_ws
-                    && let Some(rect) = win.floating_rect
-                {
-                    let translated = translate_rect_between_outputs(rect, prev_rect, new_rect);
-                    win.floating_rect = Some(translated);
-                    win.desired_pose.rect = translated;
+                if win.workspace == target_ws {
+                    if let Some(rect) = win.floating_rect {
+                        let translated = translate_rect_between_outputs(rect, prev_rect, new_rect);
+                        win.floating_rect = Some(translated);
+                        win.desired_pose.rect = translated;
+                    }
+                    if let Some(pre) = win.pre_maximize_floating_rect {
+                        win.pre_maximize_floating_rect =
+                            Some(translate_rect_between_outputs(pre, prev_rect, new_rect));
+                    }
                 }
             }
         }
@@ -4301,9 +4472,19 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             MasterFallbackLayout.compute(&input).unwrap_or_default()
         };
 
+        let out_w = (out_rect.width.round() as i32).max(1);
+        let out_h = (out_rect.height.round() as i32).max(1);
+        let usable_rect = Rect::new(
+            out_rect.x + insets.left as f32,
+            out_rect.y + insets.top as f32,
+            (out_w - insets.left - insets.right).max(1) as f32,
+            (out_h - insets.top - insets.bottom).max(1) as f32,
+        );
+
         let offset_x = out_rect.x + insets.left as f32;
         let offset_y = out_rect.y;
         let is_floating_ws = state.is_workspace_floating_layout(ws);
+        let mut max_tiled_z = MAXIMIZED_TILED_Z;
         for (id, mut pose) in tiled_poses {
             pose.rect.x += offset_x;
             pose.rect.y += offset_y;
@@ -4312,13 +4493,37 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             {
                 if is_floating_ws {
                     // Preserve user-dragged/resized floating bounds while honoring floating z-order.
-                    if let Some(saved) = win.floating_rect {
+                    if win.maximized && !win.fullscreen {
+                        pose.rect = usable_rect;
+                        pose.hidden = false;
+                        pose.scale = 1.0;
+                        pose.opacity = 1.0;
+                        pose.rotation = 0.0;
+                        pose.hover_focusable = true;
+                        win.floating_rect = Some(usable_rect);
+                    } else if let Some(saved) = win.floating_rect {
                         pose.rect = saved;
                     }
                     win.desired_pose = pose;
                 } else {
                     win.tiled_rect = pose.rect;
-                    win.desired_pose = pose;
+                    if win.maximized && !win.fullscreen {
+                        let z = if state.focused == Some(id) {
+                            (MAXIMIZED_TILED_Z + 25).min(FLOATING_BASE_Z - 1)
+                        } else {
+                            let cur = max_tiled_z.min(FLOATING_BASE_Z - 1);
+                            max_tiled_z = (max_tiled_z + 1).min(FLOATING_BASE_Z - 1);
+                            cur
+                        };
+                        win.desired_pose = WindowPose {
+                            rect: usable_rect,
+                            z_index: z,
+                            decorations: DecorationStyle::TilingBorder,
+                            ..WindowPose::default()
+                        };
+                    } else {
+                        win.desired_pose = pose;
+                    }
                 }
             }
         }
@@ -4331,7 +4536,12 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                 && win.floating
                 && !win.fullscreen
             {
-                let rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
+                let rect = if win.maximized {
+                    win.floating_rect = Some(usable_rect);
+                    usable_rect
+                } else {
+                    win.floating_rect.unwrap_or(win.desired_pose.rect)
+                };
                 let z = if state.focused == Some(id) {
                     floating_z + 50
                 } else {
@@ -4400,15 +4610,34 @@ fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(
     let win = state.windows.get_mut(&id)?;
     win.floating = !win.floating;
     if win.floating {
-        let cur = win.desired_pose.rect;
-        let rect = win.floating_rect.unwrap_or_else(|| {
-            let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
-            let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
-            let x = cur.x + (cur.width - w) * 0.5;
-            let y = cur.y + (cur.height - h) * 0.5;
-            Rect::new(x, y, w, h)
-        });
-        win.floating_rect = Some(rect);
+        if win.maximized {
+            let base = if win.tiled_rect.width >= 1.0 && win.tiled_rect.height >= 1.0 {
+                win.tiled_rect
+            } else {
+                win.desired_pose.rect
+            };
+            let w = (base.width * 0.75).max(MIN_WINDOW_WIDTH);
+            let h = (base.height * 0.75).max(MIN_WINDOW_HEIGHT);
+            let x = base.x + (base.width - w) * 0.5;
+            let y = base.y + (base.height - h) * 0.5;
+            win.pre_maximize_floating_rect = Some(Rect::new(x, y, w, h));
+            win.floating_rect = Some(win.desired_pose.rect);
+        } else {
+            let cur = win.desired_pose.rect;
+            let rect = win.floating_rect.unwrap_or_else(|| {
+                let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
+                let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
+                let x = cur.x + (cur.width - w) * 0.5;
+                let y = cur.y + (cur.height - h) * 0.5;
+                Rect::new(x, y, w, h)
+            });
+            win.floating_rect = Some(rect);
+        }
+    } else {
+        if let Some(prev) = win.pre_maximize_floating_rect.take() {
+            win.floating_rect = Some(prev);
+        }
+        win.maximized = false;
     }
     Some((win.workspace, win.floating))
 }
@@ -4547,6 +4776,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -4567,6 +4797,7 @@ mod tests {
             activated: false,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
         assert!(effects.contains(&Effect::ConfigureWindow {
             id: w2,
@@ -4574,6 +4805,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
 
         let close_effects = reduce(&mut state, Action::WindowRemoved { id: w2 });
@@ -4584,6 +4816,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -4639,6 +4872,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -6818,6 +7052,7 @@ mod tests {
                 Action::ToggleFloating { id: w1 },
                 Action::ToggleFocusedFloating,
                 Action::ToggleFullscreen,
+                Action::ToggleMaximize,
                 Action::SwitchFocusBetweenFloatingAndTiling,
                 Action::ResizeFocused { dx: 40.0, dy: 0.0 },
                 Action::ResizeMaster { delta: 0.05 },
@@ -7104,5 +7339,319 @@ mod tests {
                 .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) })),
             "SetFullscreen while locked must never emit SetKeyboardFocus(Some(_)), got {fs_fx:?}"
         );
+    }
+
+    #[test]
+    fn tiled_maximize_and_toggle_maximize_cover_usable_area_without_disturbing_order() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(&mut state, Action::SetTopInset(32));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        let w2_tiled_before = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(state.window_order(), &[w1, w2]);
+
+        let max_fx = reduce(&mut state, Action::ToggleMaximize);
+        let w2_max = state.window(w2).expect("w2");
+        assert!(w2_max.maximized);
+        assert!(w2_max.configured_maximized);
+        assert!(!w2_max.floating);
+        assert_eq!(
+            w2_max.desired_pose.rect,
+            Rect::new(0.0, 32.0, 1920.0, 1048.0)
+        );
+        assert!(w2_max.desired_pose.z_index >= MAXIMIZED_TILED_Z);
+        assert!(w2_max.desired_pose.z_index < FLOATING_BASE_Z);
+        assert!(max_fx.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: Size::new(1920, 1048),
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: true,
+        }));
+
+        // Unmaximizing returns w2 to its exact tiled layout slot and order.
+        let unmax_fx = reduce(&mut state, Action::ToggleMaximize);
+        let w2_restored = state.window(w2).expect("w2");
+        assert!(!w2_restored.maximized);
+        assert!(!w2_restored.configured_maximized);
+        assert_eq!(w2_restored.desired_pose.rect, w2_tiled_before);
+        assert_eq!(state.window_order(), &[w1, w2]);
+        assert!(unmax_fx.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: Size::new(
+                w2_tiled_before.width.round() as i32,
+                w2_tiled_before.height.round() as i32,
+            ),
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+    }
+
+    #[test]
+    fn floating_maximize_saves_and_restores_pre_maximize_floating_rect() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let _ = reduce(&mut state, Action::SetTopInset(36));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let original = Rect::new(200.0, 140.0, 720.0, 480.0);
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: original,
+            },
+        );
+        assert_eq!(state.window(w1).expect("w1").floating_rect, Some(original));
+
+        let max_fx = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        let win = state.window(w1).expect("w1");
+        assert!(win.floating);
+        assert!(win.maximized);
+        assert_eq!(win.pre_maximize_floating_rect, Some(original));
+        assert_eq!(win.desired_pose.rect, Rect::new(0.0, 36.0, 1600.0, 864.0));
+        assert!(win.desired_pose.z_index >= FLOATING_BASE_Z);
+        assert!(max_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1600, 864),
+            activated: true,
+            tiled: false,
+            fullscreen: false,
+            maximized: true,
+        }));
+
+        // Redundant SetMaximized(true) must not clobber pre_maximize_floating_rect.
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").pre_maximize_floating_rect,
+            Some(original)
+        );
+
+        let unmax_fx = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: false,
+            },
+        );
+        let restored = state.window(w1).expect("w1");
+        assert!(!restored.maximized);
+        assert_eq!(restored.pre_maximize_floating_rect, None);
+        assert_eq!(restored.floating_rect, Some(original));
+        assert_eq!(restored.desired_pose.rect, original);
+        assert!(unmax_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(720, 480),
+            activated: true,
+            tiled: false,
+            fullscreen: false,
+            maximized: false,
+        }));
+    }
+
+    #[test]
+    fn fullscreen_takes_precedence_over_maximized_and_restores_cleanly() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(&mut state, Action::SetTopInset(40));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect,
+            Rect::new(0.0, 40.0, 1920.0, 1040.0)
+        );
+
+        // Fullscreen covers full output including top inset and takes visual precedence.
+        let fs_fx = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        let win_fs = state.window(w1).expect("w1");
+        assert!(win_fs.fullscreen);
+        assert!(win_fs.maximized);
+        assert!(!win_fs.configured_maximized);
+        assert_eq!(
+            win_fs.desired_pose.rect,
+            Rect::new(0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(win_fs.desired_pose.z_index, FULLSCREEN_Z);
+        assert!(fs_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1920, 1080),
+            activated: true,
+            tiled: false,
+            fullscreen: true,
+            maximized: false,
+        }));
+
+        // Leaving fullscreen restores maximized usable area cleanly.
+        let unfs_fx = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: false,
+            },
+        );
+        let win_back = state.window(w1).expect("w1");
+        assert!(!win_back.fullscreen);
+        assert!(win_back.maximized);
+        assert!(win_back.configured_maximized);
+        assert_eq!(
+            win_back.desired_pose.rect,
+            Rect::new(0.0, 40.0, 1920.0, 1040.0)
+        );
+        assert!(unfs_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1920, 1040),
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: true,
+        }));
+
+        // Re-enter fullscreen then call SetMaximized(true) -> clears fullscreen!
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        let cleared = state.window(w1).expect("w1");
+        assert!(!cleared.fullscreen);
+        assert!(cleared.maximized);
+        assert_eq!(
+            cleared.desired_pose.rect,
+            Rect::new(0.0, 40.0, 1920.0, 1040.0)
+        );
+    }
+
+    #[test]
+    fn maximize_uses_owning_output_usable_rect_in_multi_output_setup() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let secondary = OutputCoreState {
+            id: OutputId(2),
+            name: "DP-2".to_owned(),
+            logical_rect: Rect::new(1920.0, 0.0, 2560.0, 1440.0),
+            scale_120: 120,
+            transform: 0,
+            insets: OutputInsets::new(36, 0, 0, 0),
+            active_workspace: 2,
+            prev_workspace: 2,
+            mirror_of: None,
+            enabled: true,
+        };
+        let _ = reduce(&mut state, Action::OutputAdded(secondary));
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+
+        let w_sec = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w_sec });
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w_sec,
+                maximized: true,
+            },
+        );
+        assert_eq!(
+            state.window(w_sec).expect("w_sec").desired_pose.rect,
+            Rect::new(1920.0, 36.0, 2560.0, 1404.0)
+        );
+    }
+
+    #[test]
+    fn urgency_ignores_focused_visible_window_and_clears_automatically_on_focus() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Focused visible window ignores SetUrgent(true).
+        let _ = reduce(
+            &mut state,
+            Action::SetUrgent {
+                id: w2,
+                urgent: true,
+            },
+        );
+        assert!(!state.window(w2).expect("w2").urgent);
+        assert!(!state.workspace_has_urgent(1));
+
+        // Unfocused window on same workspace accepts SetUrgent(true).
+        let _ = reduce(
+            &mut state,
+            Action::SetUrgent {
+                id: w1,
+                urgent: true,
+            },
+        );
+        assert!(state.window(w1).expect("w1").urgent);
+        assert!(state.workspace_has_urgent(1));
+
+        // Focusing w1 automatically clears urgency.
+        let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+        assert!(!state.window(w1).expect("w1").urgent);
+        assert!(!state.workspace_has_urgent(1));
+
+        // Window on hidden workspace 2 accepts SetUrgent(true) and clears when switching to ws 2.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_workspace(), 1);
+
+        let _ = reduce(
+            &mut state,
+            Action::SetUrgent {
+                id: w3,
+                urgent: true,
+            },
+        );
+        assert!(state.window(w3).expect("w3").urgent);
+        assert!(state.workspace_has_urgent(2));
+        assert!(!state.workspace_has_urgent(1));
+
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(!state.window(w3).expect("w3").urgent);
+        assert!(!state.workspace_has_urgent(2));
     }
 }

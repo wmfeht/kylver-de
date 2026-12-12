@@ -80,6 +80,8 @@ impl KylverCompositorSnapshot {
                     focused: true,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [12, 42, 1896, 1026],
                 }],
                 outputs: vec![OutputSummary {
@@ -294,6 +296,8 @@ mod tests {
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 30, 1280, 1410],
                 },
                 WindowSummary {
@@ -304,6 +308,8 @@ mod tests {
                     focused: true,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [1280, 30, 1280, 1410],
                 },
             ],

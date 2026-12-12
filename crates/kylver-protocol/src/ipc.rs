@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,8 @@ const DEFAULT_SOCKET_NAME: &str = "kylver.sock";
 const SOCKET_ENV: &str = "KYLVER_SOCKET";
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 104;
+static BIND_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors emitted by control IPC socket operations and framing.
 #[derive(Debug, Error)]
@@ -37,6 +41,14 @@ pub enum IpcError {
         /// Underlying OS error.
         #[source]
         source: std::io::Error,
+    },
+    /// Connected IPC peer UID does not match the compositor's effective user ID.
+    #[error("unauthorized IPC peer UID {peer_uid} (expected {expected_uid})")]
+    UnauthorizedPeer {
+        /// Peer UID reported by `SO_PEERCRED`.
+        peer_uid: u32,
+        /// Expected effective UID of the listening process.
+        expected_uid: u32,
     },
     /// Received an empty stream or a single JSON line exceeding the safety cap.
     #[error("invalid IPC frame: {reason}")]
@@ -858,6 +870,12 @@ pub struct WindowSummary {
     /// Whether this window is currently fullscreen.
     #[serde(default)]
     pub fullscreen: bool,
+    /// Whether this window is currently maximized.
+    #[serde(default)]
+    pub maximized: bool,
+    /// Whether this window currently demands attention (urgent).
+    #[serde(default)]
+    pub urgent: bool,
     /// Current logical on-screen bounds `[x, y, width, height]` in output coordinates.
     #[serde(default)]
     pub geometry: [i32; 4],
@@ -1161,20 +1179,34 @@ const fn default_night_light_night_kelvin() -> u32 {
     4000
 }
 
-/// Computes the compositor control socket path for an optional runtime directory and
-/// `WAYLAND_DISPLAY` name.
-///
-/// When `wayland_display` is `Some(non_empty)`, the filename is `kylver-<display>.sock`
-/// (with path separators normalized to `_`); otherwise it falls back to `kylver.sock`.
-/// When `runtime_dir` is `None` or empty, `/tmp` is used.
+/// Returns the per-UID private fallback runtime directory (`$TMPDIR/kylver-runtime-<uid>`)
+/// used when `XDG_RUNTIME_DIR` is unset or empty so control sockets are never placed directly
+/// inside world-writable `/tmp`.
 #[must_use]
-pub fn socket_path_for_display(
+pub fn private_fallback_runtime_dir_with_uid(uid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("kylver-runtime-{uid}"))
+}
+
+/// Returns the per-UID private fallback runtime directory for the current process UID.
+#[must_use]
+pub fn private_fallback_runtime_dir() -> PathBuf {
+    private_fallback_runtime_dir_with_uid(rustix::process::getuid().as_raw())
+}
+
+/// Deterministic helper for [`socket_path_for_display`] accepting an explicit `uid` for the
+/// private fallback runtime directory.
+#[must_use]
+pub fn socket_path_for_display_with_uid(
     runtime_dir: Option<&Path>,
     wayland_display: Option<&str>,
+    uid: u32,
 ) -> PathBuf {
     let base = runtime_dir
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("/tmp"), Path::to_path_buf);
+        .map_or_else(
+            || private_fallback_runtime_dir_with_uid(uid),
+            Path::to_path_buf,
+        );
 
     let file_name = match wayland_display.filter(|disp| !disp.is_empty()) {
         Some(disp) => {
@@ -1184,6 +1216,25 @@ pub fn socket_path_for_display(
         None => DEFAULT_SOCKET_NAME.to_owned(),
     };
     base.join(file_name)
+}
+
+/// Computes the compositor control socket path for an optional runtime directory and
+/// `WAYLAND_DISPLAY` name.
+///
+/// When `wayland_display` is `Some(non_empty)`, the filename is `kylver-<display>.sock`
+/// (with path separators normalized to `_`); otherwise it falls back to `kylver.sock`.
+/// When `runtime_dir` is `None` or empty, [`private_fallback_runtime_dir`] is used instead of
+/// world-writable `/tmp`.
+#[must_use]
+pub fn socket_path_for_display(
+    runtime_dir: Option<&Path>,
+    wayland_display: Option<&str>,
+) -> PathBuf {
+    socket_path_for_display_with_uid(
+        runtime_dir,
+        wayland_display,
+        rustix::process::getuid().as_raw(),
+    )
 }
 
 /// Resolves the default `kylver` control socket path, honoring `KYLVER_SOCKET` first and then
@@ -1202,37 +1253,167 @@ pub fn default_socket_path() -> PathBuf {
     socket_path_for_display(runtime_dir.as_deref(), wayland_display.as_deref())
 }
 
-/// Binds a Unix domain socket listener, cleaning up stale unowned sockets first while refusing
-/// to clobber an active listener.
+/// Binds a hardened Unix domain socket listener with `0o600` permissions, verifying directory
+/// ownership/non-symlink invariants, cleaning up stale unowned Unix sockets only, and refusing
+/// to clobber active listeners, regular files, or symlinks.
 ///
 /// # Errors
-/// Returns [`IpcError::Bind`] if parent directories cannot be created, another live daemon owns
-/// the socket, or binding fails.
+/// Returns [`IpcError::Bind`] if parent directories cannot be created or fail ownership/symlink
+/// validation, another live daemon owns the socket, `path` is a symlink or non-socket file, or
+/// binding/permission hardening fails.
 pub fn bind_listener(path: &Path) -> Result<UnixListener, IpcError> {
+    let expected_uid = rustix::process::getuid().as_raw();
+    let mut parent_is_private = false;
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|source| IpcError::Bind {
+        let is_fallback = parent == private_fallback_runtime_dir_with_uid(expected_uid);
+        let existed = fs::symlink_metadata(parent).is_ok();
+        if !existed {
+            fs::create_dir_all(parent).map_err(|source| IpcError::Bind {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        let parent_meta = fs::symlink_metadata(parent).map_err(|source| IpcError::Bind {
             path: path.to_path_buf(),
             source,
         })?;
-    }
-    if path.exists() {
-        if UnixStream::connect(path).is_ok() {
+        if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
             return Err(IpcError::Bind {
                 path: path.to_path_buf(),
                 source: std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    "another kylver instance is already listening on this socket",
+                    std::io::ErrorKind::InvalidInput,
+                    "IPC socket parent directory must be a real directory, not a symlink",
                 ),
             });
         }
-        let _ = fs::remove_file(path);
+        if is_fallback || !existed {
+            if parent_meta.uid() != expected_uid {
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "IPC socket parent directory is owned by UID {}, expected {expected_uid}",
+                            parent_meta.uid()
+                        ),
+                    ),
+                });
+            }
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
+            parent_is_private = true;
+        } else {
+            parent_is_private =
+                parent_meta.uid() == expected_uid && (parent_meta.mode() & 0o077) == 0;
+        }
     }
-    UnixListener::bind(path).map_err(|source| IpcError::Bind {
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to remove non-socket path (symlink or regular file)",
+                    ),
+                });
+            }
+            if UnixStream::connect(path).is_ok() {
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "another kylver instance is already listening on this socket",
+                    ),
+                });
+            }
+            fs::remove_file(path).map_err(|source| IpcError::Bind {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(IpcError::Bind {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    if !parent_is_private
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let seq = BIND_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_path = parent.join(format!(".k-{pid}-{seq}.sock"));
+        if tmp_path.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            let listener = UnixListener::bind(&tmp_path).map_err(|source| IpcError::Bind {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if let Err(source) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+            if let Err(source) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+            return Ok(listener);
+        }
+    }
+
+    let listener = UnixListener::bind(path).map_err(|source| IpcError::Bind {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    if let Err(source) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(IpcError::Bind {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(listener)
+}
+
+/// Verifies via `SO_PEERCRED` that the connected peer on `stream` shares the current process's
+/// effective user ID, returning the verified UID on success.
+///
+/// # Errors
+/// Returns [`IpcError::UnauthorizedPeer`] if the peer's UID differs from the current UID, or
+/// [`IpcError::Io`] if querying `SO_PEERCRED` fails.
+pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32, IpcError> {
+    let cred = rustix::net::sockopt::socket_peercred(stream).map_err(std::io::Error::from)?;
+    let expected_uid = rustix::process::getuid().as_raw();
+    check_peer_uid(cred.uid.as_raw(), expected_uid)
+}
+
+const fn check_peer_uid(peer_uid: u32, expected_uid: u32) -> Result<u32, IpcError> {
+    if peer_uid == expected_uid {
+        Ok(peer_uid)
+    } else {
+        Err(IpcError::UnauthorizedPeer {
+            peer_uid,
+            expected_uid,
+        })
+    }
 }
 
 /// Sends a single [`ControlRequest`] to `path` and awaits its [`ControlResponse`].
@@ -1361,8 +1542,20 @@ mod tests {
             PathBuf::from("/run/user/1000/kylver.sock")
         );
         assert_eq!(
+            socket_path_for_display_with_uid(None, Some("wayland-0"), 1042),
+            std::env::temp_dir()
+                .join("kylver-runtime-1042")
+                .join("kylver-wayland-0.sock")
+        );
+        assert_eq!(
+            socket_path_for_display_with_uid(Some(Path::new("")), None, 1042),
+            std::env::temp_dir()
+                .join("kylver-runtime-1042")
+                .join("kylver.sock")
+        );
+        assert_eq!(
             socket_path_for_display(None, Some("wayland-0")),
-            PathBuf::from("/tmp/kylver-wayland-0.sock")
+            private_fallback_runtime_dir().join("kylver-wayland-0.sock")
         );
         assert_eq!(
             socket_path_for_display(Some(dir), Some("nested/wayland-2")),
@@ -1611,6 +1804,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: true,
+                urgent: true,
                 geometry: [12, 42, 1260, 1386],
             }],
             outputs: vec![OutputSummary {
@@ -1848,16 +2043,33 @@ mod tests {
     #[test]
     fn unix_socket_round_trip_and_stale_socket_cleanup() {
         let temp = tempfile::tempdir().expect("create tempdir");
-        let sock_path = temp.path().join("nested").join("kylver-test.sock");
+        let nested_dir = temp.path().join("nested");
+        let sock_path = nested_dir.join("kylver-test.sock");
 
-        // Plant a stale regular file at the socket path and ensure bind_listener replaces it.
-        fs::create_dir_all(sock_path.parent().expect("parent")).expect("create parent");
-        fs::write(&sock_path, b"stale").expect("write stale file");
+        // Plant a stale Unix socket (listener bound then dropped) and ensure bind_listener replaces it.
+        fs::create_dir_all(&nested_dir).expect("create parent");
+        {
+            let _stale = UnixListener::bind(&sock_path).expect("bind stale socket");
+        }
+        assert!(
+            fs::symlink_metadata(&sock_path)
+                .expect("stale socket metadata")
+                .file_type()
+                .is_socket()
+        );
 
         let listener = bind_listener(&sock_path).expect("bind after stale cleanup");
+        let sock_mode = fs::symlink_metadata(&sock_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "bound IPC socket must be mode 0600");
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept client");
+            let uid = verify_peer_uid(&stream).expect("same-UID peer must pass SO_PEERCRED");
+            assert_eq!(uid, rustix::process::getuid().as_raw());
             let req = read_request(&stream).expect("read request");
             assert_eq!(req, ControlRequest::SwitchWorkspace { id: 4 });
             write_response(&mut stream, &ControlResponse::ok("switched")).expect("write response");
@@ -1869,6 +2081,117 @@ mod tests {
         assert!(resp.is_ok());
 
         server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn bind_listener_enforces_0700_new_parent_and_0600_socket_modes() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let new_parent = temp.path().join("fresh-runtime");
+        let sock_path = new_parent.join("kylver.sock");
+
+        let _listener = bind_listener(&sock_path).expect("bind in newly created dir");
+        let dir_mode = fs::symlink_metadata(&new_parent)
+            .expect("parent metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = fs::symlink_metadata(&sock_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "newly created parent dir must be mode 0700"
+        );
+        assert_eq!(sock_mode, 0o600, "bound socket must be mode 0600");
+
+        // Also test binding inside a pre-existing 0755 directory (exercises sibling rename path).
+        let shared_dir = temp.path().join("shared-dir");
+        fs::create_dir(&shared_dir).expect("create shared dir");
+        fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755 shared dir");
+        let shared_sock = shared_dir.join("kylver-shared.sock");
+        let _shared_listener = bind_listener(&shared_sock).expect("bind in 0755 dir");
+        let shared_mode = fs::symlink_metadata(&shared_sock)
+            .expect("shared socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            shared_mode, 0o600,
+            "renamed sibling socket must be mode 0600"
+        );
+    }
+
+    #[test]
+    fn bind_listener_refuses_regular_file_and_symlinks() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+
+        // Regular file at socket path must NOT be unlinked or overwritten.
+        let regular_path = temp.path().join("regular.sock");
+        fs::write(&regular_path, b"do-not-delete").expect("write regular file");
+        assert!(matches!(
+            bind_listener(&regular_path),
+            Err(IpcError::Bind { source, .. }) if source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(
+            fs::read(&regular_path).expect("regular file intact"),
+            b"do-not-delete"
+        );
+
+        // Symlink at socket path (even dangling) must be refused.
+        let symlink_path = temp.path().join("link.sock");
+        std::os::unix::fs::symlink(temp.path().join("nonexistent-target"), &symlink_path)
+            .expect("create dangling symlink");
+        assert!(matches!(
+            bind_listener(&symlink_path),
+            Err(IpcError::Bind { source, .. }) if source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(
+            fs::symlink_metadata(&symlink_path)
+                .expect("symlink intact")
+                .file_type()
+                .is_symlink()
+        );
+
+        // Symlink as parent directory must be refused.
+        let real_dir = temp.path().join("real-dir");
+        fs::create_dir(&real_dir).expect("create real dir");
+        let parent_link = temp.path().join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &parent_link).expect("create parent symlink");
+        let under_link = parent_link.join("kylver.sock");
+        assert!(matches!(
+            bind_listener(&under_link),
+            Err(IpcError::Bind { source, .. }) if source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+    }
+
+    #[test]
+    fn verify_peer_uid_accepts_same_uid_and_rejects_mismatch() {
+        let (client, server) = UnixStream::pair().expect("unix stream pair");
+        let my_uid = rustix::process::getuid().as_raw();
+        assert_eq!(verify_peer_uid(&server).expect("server peercred"), my_uid);
+        assert_eq!(verify_peer_uid(&client).expect("client peercred"), my_uid);
+
+        let mismatch_uid = my_uid.wrapping_add(1);
+        assert!(matches!(
+            check_peer_uid(mismatch_uid, my_uid),
+            Err(IpcError::UnauthorizedPeer {
+                peer_uid,
+                expected_uid,
+            }) if peer_uid == mismatch_uid && expected_uid == my_uid
+        ));
+    }
+
+    #[test]
+    fn legacy_window_summary_json_defaults_maximized_and_urgent_to_false() {
+        let legacy: WindowSummary = serde_json::from_str(
+            r#"{"id":7,"app_id":"foot","title":"sh","workspace_id":1,"focused":true,"floating":false,"fullscreen":false,"geometry":[0,0,800,600]}"#,
+        )
+        .expect("deserialize legacy WindowSummary");
+        assert!(!legacy.maximized);
+        assert!(!legacy.urgent);
     }
 
     #[test]
