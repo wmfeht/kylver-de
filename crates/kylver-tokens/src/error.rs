@@ -14,6 +14,9 @@ pub enum TokenError {
     /// A TOML theme document could not be parsed.
     #[error("failed to parse theme TOML: {0}")]
     InvalidToml(String),
+    /// A numeric or configuration value was invalid (for example non-finite).
+    #[error("invalid token value: {0}")]
+    InvalidValue(String),
     /// Reading a theme file from disk failed.
     #[error("failed to read theme file `{path}`: {message}")]
     Io {
