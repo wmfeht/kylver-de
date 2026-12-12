@@ -158,39 +158,60 @@ impl ActiveModalState {
 ///
 /// 1. `KYLVER_EXTENSIONS_DIR` environment variable
 /// 2. `<exe_dir>/../share/kylver/extensions`
-/// 3. `./extensions`
-/// 4. `<exe_dir>/../../extensions`
+/// 3. `$XDG_DATA_HOME/kylver/extensions` (`~/.local/share/kylver/extensions`)
+/// 4. `$XDG_DATA_DIRS` (`<dir>/kylver/extensions`, e.g. `/usr/local/share/kylver/extensions`,
+///    `/usr/share/kylver/extensions`)
+/// 5. `./extensions`
+/// 6. `<exe_dir>/../../extensions`
 #[must_use]
 pub fn discover_bundled_extensions_dir() -> Option<PathBuf> {
-    let env_override = std::env::var_os("KYLVER_EXTENSIONS_DIR").map(PathBuf::from);
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let cwd = std::env::current_dir().ok();
-    discover_bundled_extensions_dir_with(env_override, exe_dir.as_deref(), cwd.as_deref())
+    let env = kylver_tokens::XdgEnv::from_env();
+    let env_override = std::env::var_os("KYLVER_EXTENSIONS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    discover_bundled_extensions_dir_with(&env, env_override.as_deref())
 }
 
 /// Deterministic helper backing [`discover_bundled_extensions_dir`] for isolated unit tests.
 #[must_use]
 pub fn discover_bundled_extensions_dir_with(
-    env_override: Option<PathBuf>,
-    exe_dir: Option<&Path>,
-    cwd: Option<&Path>,
+    env: &kylver_tokens::XdgEnv,
+    env_override: Option<&Path>,
 ) -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(4);
-    if let Some(env_dir) = env_override
-        && !env_dir.as_os_str().is_empty()
+    let mut candidates = Vec::new();
+    if let Some(env_dir) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(env_dir.to_path_buf());
+    }
+    if let Some(exe_dir) = env.exe_dir.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        let prefix_ext = exe_dir.join("../share/kylver/extensions");
+        if !candidates.contains(&prefix_ext) {
+            candidates.push(prefix_ext);
+        }
+    }
+    if let Some(data_home_ext) = env.kylver_data_home_dir().map(|dir| dir.join("extensions"))
+        && !candidates.contains(&data_home_ext)
     {
-        candidates.push(env_dir);
+        candidates.push(data_home_ext);
     }
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("../share/kylver/extensions"));
+    for data_root in env.data_dirs() {
+        let dir = data_root
+            .join(kylver_tokens::SYSTEM_DATA_SUBDIR)
+            .join("extensions");
+        if !candidates.contains(&dir) {
+            candidates.push(dir);
+        }
     }
-    if let Some(dir) = cwd {
-        candidates.push(dir.join("extensions"));
+    if let Some(cwd) = env.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        let cwd_ext = cwd.join("extensions");
+        if !candidates.contains(&cwd_ext) {
+            candidates.push(cwd_ext);
+        }
     }
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("../../extensions"));
+    if let Some(exe_dir) = env.exe_dir.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        let dev_ext = exe_dir.join("../../extensions");
+        if !candidates.contains(&dev_ext) {
+            candidates.push(dev_ext);
+        }
     }
     candidates.into_iter().find(|path| path.is_dir())
 }
@@ -199,9 +220,9 @@ pub fn discover_bundled_extensions_dir_with(
 /// `~/.config/kylver/extensions`).
 #[must_use]
 pub fn discover_user_extensions_dir() -> Option<PathBuf> {
-    let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    discover_user_extensions_dir_with(xdg_config.as_deref(), home.as_deref())
+    kylver_tokens::XdgEnv::from_env()
+        .kylver_config_dir()
+        .map(|dir| dir.join("extensions"))
 }
 
 /// Deterministic helper backing [`discover_user_extensions_dir`] for isolated unit tests.
@@ -210,13 +231,12 @@ pub fn discover_user_extensions_dir_with(
     xdg_config_home: Option<&Path>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home
-        && !xdg.as_os_str().is_empty()
-    {
-        return Some(xdg.join("kylver/extensions"));
-    }
-    home.filter(|h| !h.as_os_str().is_empty())
-        .map(|h| h.join(".config/kylver/extensions"))
+    let env = kylver_tokens::XdgEnv {
+        home: home.map(Path::to_path_buf),
+        xdg_config_home: xdg_config_home.map(Path::to_path_buf),
+        ..kylver_tokens::XdgEnv::default()
+    };
+    env.kylver_config_dir().map(|dir| dir.join("extensions"))
 }
 
 struct ActiveTimer {
@@ -4126,33 +4146,107 @@ mod tests {
     fn discovery_helpers_follow_precedence_rules() {
         let tmp = TempDir::new().expect("tempdir");
         let env_dir = tmp.path().join("from-env");
-        let share_dir = tmp.path().join("usr/share/kylver/extensions");
-        let cwd_dir = tmp.path().join("repo/extensions");
-        let exe_dir = tmp.path().join("usr/bin");
-        std::fs::create_dir_all(&env_dir).expect("mkdir env");
-        std::fs::create_dir_all(&share_dir).expect("mkdir share");
-        std::fs::create_dir_all(&cwd_dir).expect("mkdir cwd");
-        std::fs::create_dir_all(&exe_dir).expect("mkdir exe");
+        let exe_prefix_dir = tmp.path().join("prefix/share/kylver/extensions");
+        let exe_dir = tmp.path().join("prefix/bin");
+        let home_dir = tmp.path().join("home/alice");
+        let data_home_ext = home_dir.join(".local/share/kylver/extensions");
+        let xdg_hi_share = tmp.path().join("opt/hi/share");
+        let xdg_lo_share = tmp.path().join("opt/lo/share");
+        let xdg_hi_ext = xdg_hi_share.join("kylver/extensions");
+        let xdg_lo_ext = xdg_lo_share.join("kylver/extensions");
+        let cwd_repo = tmp.path().join("repo");
+        let cwd_ext = cwd_repo.join("extensions");
+        let dev_exe_dir = tmp.path().join("devtree/target/debug");
+        let dev_exe_ext = tmp.path().join("devtree/extensions");
 
+        std::fs::create_dir_all(&env_dir).expect("mkdir env");
+        std::fs::create_dir_all(&exe_prefix_dir).expect("mkdir prefix");
+        std::fs::create_dir_all(&exe_dir).expect("mkdir exe");
+        std::fs::create_dir_all(&data_home_ext).expect("mkdir data_home");
+        std::fs::create_dir_all(&xdg_hi_ext).expect("mkdir xdg_hi");
+        std::fs::create_dir_all(&xdg_lo_ext).expect("mkdir xdg_lo");
+        std::fs::create_dir_all(&cwd_ext).expect("mkdir cwd");
+        std::fs::create_dir_all(&dev_exe_dir).expect("mkdir dev_exe_dir");
+        std::fs::create_dir_all(&dev_exe_ext).expect("mkdir dev_exe_ext");
+
+        let xdg_data_dirs = format!("{}:{}", xdg_hi_share.display(), xdg_lo_share.display());
+        let empty_xdg_data_dir = tmp.path().join("empty-xdg-share").display().to_string();
+
+        // 1. KYLVER_EXTENSIONS_DIR wins over everything.
+        let full_env = kylver_tokens::XdgEnv {
+            home: Some(home_dir.clone()),
+            xdg_data_dirs: Some(xdg_data_dirs.clone()),
+            exe_dir: Some(exe_dir.clone()),
+            cwd: Some(cwd_repo.clone()),
+            ..kylver_tokens::XdgEnv::default()
+        };
         assert_eq!(
-            discover_bundled_extensions_dir_with(
-                Some(env_dir.clone()),
-                Some(&exe_dir),
-                Some(&tmp.path().join("repo")),
-            ),
+            discover_bundled_extensions_dir_with(&full_env, Some(&env_dir)),
             Some(env_dir)
         );
+
+        // 2. <exe_dir>/../share/kylver/extensions wins over XDG_DATA_HOME / XDG_DATA_DIRS.
         assert_eq!(
-            discover_bundled_extensions_dir_with(
-                None,
-                Some(&exe_dir),
-                Some(&tmp.path().join("repo")),
-            ),
+            discover_bundled_extensions_dir_with(&full_env, None),
             Some(exe_dir.join("../share/kylver/extensions"))
         );
+
+        // 3. $XDG_DATA_HOME/kylver/extensions wins over $XDG_DATA_DIRS when prefix lacks extensions.
+        let no_prefix_env = kylver_tokens::XdgEnv {
+            exe_dir: None,
+            ..full_env.clone()
+        };
         assert_eq!(
-            discover_bundled_extensions_dir_with(None, None, Some(&tmp.path().join("repo"))),
-            Some(cwd_dir)
+            discover_bundled_extensions_dir_with(&no_prefix_env, None),
+            Some(data_home_ext)
+        );
+
+        // 4. $XDG_DATA_DIRS in descending XDG order (hi before lo) wins over ./extensions.
+        let xdg_only_env = kylver_tokens::XdgEnv {
+            home: Some(tmp.path().join("home/empty")),
+            xdg_data_dirs: Some(xdg_data_dirs),
+            exe_dir: None,
+            cwd: Some(cwd_repo.clone()),
+            ..kylver_tokens::XdgEnv::default()
+        };
+        assert_eq!(
+            discover_bundled_extensions_dir_with(&xdg_only_env, None),
+            Some(xdg_hi_ext)
+        );
+
+        let xdg_lo_only_env = kylver_tokens::XdgEnv {
+            xdg_data_dirs: Some(xdg_lo_share.display().to_string()),
+            ..xdg_only_env.clone()
+        };
+        assert_eq!(
+            discover_bundled_extensions_dir_with(&xdg_lo_only_env, None),
+            Some(xdg_lo_ext)
+        );
+
+        // 5. ./extensions (cwd) when no data dirs match.
+        let cwd_only_env = kylver_tokens::XdgEnv {
+            home: None,
+            xdg_data_dirs: Some(empty_xdg_data_dir.clone()),
+            exe_dir: Some(dev_exe_dir.clone()),
+            cwd: Some(cwd_repo),
+            ..kylver_tokens::XdgEnv::default()
+        };
+        assert_eq!(
+            discover_bundled_extensions_dir_with(&cwd_only_env, None),
+            Some(cwd_ext)
+        );
+
+        // 6. <exe_dir>/../../extensions fallback when cwd lacks extensions.
+        let dev_fallback_env = kylver_tokens::XdgEnv {
+            home: None,
+            xdg_data_dirs: Some(empty_xdg_data_dir),
+            exe_dir: Some(dev_exe_dir.clone()),
+            cwd: Some(tmp.path().join("no-extensions-cwd")),
+            ..kylver_tokens::XdgEnv::default()
+        };
+        assert_eq!(
+            discover_bundled_extensions_dir_with(&dev_fallback_env, None),
+            Some(dev_exe_dir.join("../../extensions"))
         );
 
         assert_eq!(

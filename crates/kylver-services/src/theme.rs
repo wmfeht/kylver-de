@@ -54,15 +54,43 @@ pub struct ThemeService {
 }
 
 impl ThemeService {
-    /// Creates a live [`ThemeService`] loading from `/usr/share/kylver/theme.toml`,
-    /// `~/.config/kylver/theme.toml`, and `~/.local/state/kylver/wallpapers.toml`.
+    /// Creates a live [`ThemeService`] layering ascending `$XDG_DATA_DIRS` / `$XDG_DATA_HOME`
+    /// `theme.toml` files (e.g. `/usr/share/kylver/theme.toml`,
+    /// `/usr/local/share/kylver/theme.toml`, `~/.local/share/kylver/theme.toml`) with
+    /// `~/.config/kylver/theme.toml` and `~/.local/state/kylver/wallpapers.toml`.
     #[must_use]
     pub fn load_default() -> Self {
-        Self::from_paths_full(
-            Some(PathBuf::from(SYSTEM_THEME_PATH)),
-            user_theme_path(),
-            user_wallpaper_state_path(),
-            default_wallpaper_dirs(),
+        let env = kylver_tokens::XdgEnv::from_env();
+        let xdg_pictures = std::env::var_os("XDG_PICTURES_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::load_default_with_env_and_pictures(&env, xdg_pictures.as_deref())
+    }
+
+    /// Deterministic helper backing [`Self::load_default`] for isolated unit tests.
+    #[must_use]
+    pub fn load_default_with_env(env: &kylver_tokens::XdgEnv) -> Self {
+        Self::load_default_with_env_and_pictures(env, None)
+    }
+
+    fn load_default_with_env_and_pictures(
+        env: &kylver_tokens::XdgEnv,
+        xdg_pictures: Option<&Path>,
+    ) -> Self {
+        let system_paths = kylver_tokens::kylver_data_file_candidates(env, "theme.toml");
+        let user_path = env.kylver_config_dir().map(|dir| dir.join("theme.toml"));
+        let themes_dirs = kylver_tokens::loader::default_themes_dirs_with_env(env);
+        let wallpaper_state_path = env
+            .kylver_state_dir()
+            .map(|dir| dir.join("wallpapers.toml"));
+        let wallpaper_dirs =
+            kylver_tokens::wallpaper::default_wallpaper_dirs_with_env(env, xdg_pictures);
+        Self::from_layers_full(
+            system_paths,
+            user_path,
+            themes_dirs,
+            wallpaper_state_path,
+            wallpaper_dirs,
         )
     }
 
@@ -95,18 +123,43 @@ impl ThemeService {
         wallpaper_dirs: Vec<PathBuf>,
     ) -> Self {
         let themes_dirs = themes_dirs_for_paths(system_path.as_deref(), user_path.as_deref());
+        Self::from_layers_full(
+            system_path.into_iter().collect(),
+            user_path,
+            themes_dirs,
+            wallpaper_state_path,
+            wallpaper_dirs,
+        )
+    }
+
+    /// Creates a [`ThemeService`] layering ascending `system_paths` before `user_path` with
+    /// explicit named-theme directories, wallpaper state path, and wallpaper search directories.
+    #[must_use]
+    pub fn from_layers_full(
+        system_paths: Vec<PathBuf>,
+        user_path: Option<PathBuf>,
+        themes_dirs: Vec<PathBuf>,
+        wallpaper_state_path: Option<PathBuf>,
+        wallpaper_dirs: Vec<PathBuf>,
+    ) -> Self {
         let mut watched_paths = Vec::new();
-        if let Some(ref p) = system_path {
+        for p in &system_paths {
+            if !watched_paths.contains(p) {
+                watched_paths.push(p.clone());
+            }
+        }
+        if let Some(ref p) = user_path
+            && !watched_paths.contains(p)
+        {
             watched_paths.push(p.clone());
         }
-        if let Some(ref p) = user_path {
+        if let Some(ref p) = wallpaper_state_path
+            && !watched_paths.contains(p)
+        {
             watched_paths.push(p.clone());
         }
-        if let Some(ref p) = wallpaper_state_path {
-            watched_paths.push(p.clone());
-        }
-        let store = ThemeStore::load_from_paths_full(
-            system_path,
+        let store = ThemeStore::load_from_layers_full(
+            system_paths,
             user_path,
             themes_dirs,
             wallpaper_state_path,
@@ -440,5 +493,53 @@ mod tests {
         assert_eq!(applied.tokens.surface.accent.to_hex_rgb(), "#7fbbb3");
         let persisted = fs::read_to_string(&user_path).expect("read persisted theme.toml");
         assert!(persisted.contains("preset = \"everforest\""));
+    }
+
+    #[test]
+    fn load_default_with_env_layers_xdg_data_dirs_data_home_and_user_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_share = dir.path().join("usr/share");
+        let home = dir.path().join("home/alice");
+        let data_home = home.join(".local/share");
+        let config_home = home.join(".config");
+
+        let sys_kylver = sys_share.join("kylver");
+        let data_kylver = data_home.join("kylver");
+        let cfg_kylver = config_home.join("kylver");
+        fs::create_dir_all(sys_kylver.join("themes")).expect("mkdir sys");
+        fs::create_dir_all(data_kylver.join("themes")).expect("mkdir data");
+        fs::create_dir_all(&cfg_kylver).expect("mkdir cfg");
+
+        fs::write(
+            sys_kylver.join("theme.toml"),
+            "preset = \"tokyo-night\"\n[space]\nbar_height = 38.0\n",
+        )
+        .expect("write sys theme.toml");
+        fs::write(data_kylver.join("theme.toml"), "roundness = 160\n")
+            .expect("write data theme.toml");
+        fs::write(
+            cfg_kylver.join("theme.toml"),
+            "[surface]\naccent = \"#aa55ff\"\n",
+        )
+        .expect("write cfg theme.toml");
+
+        let env = kylver_tokens::XdgEnv {
+            home: Some(home),
+            xdg_data_dirs: Some(sys_share.display().to_string()),
+            ..kylver_tokens::XdgEnv::default()
+        };
+
+        let svc = ThemeService::load_default_with_env(&env);
+        let snap = svc.snapshot();
+        assert_eq!(snap.active_preset, "tokyo-night");
+        assert_eq!(snap.tokens.space.bar_height, 38.0);
+        assert!((snap.tokens.roundness - 1.6).abs() < 1e-6);
+        assert_eq!(snap.tokens.surface.accent.to_hex_rgb(), "#aa55ff");
+        assert!(svc.watched_paths().contains(&sys_kylver.join("theme.toml")));
+        assert!(
+            svc.watched_paths()
+                .contains(&data_kylver.join("theme.toml"))
+        );
+        assert!(svc.watched_paths().contains(&cfg_kylver.join("theme.toml")));
     }
 }

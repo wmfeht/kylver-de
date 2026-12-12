@@ -275,29 +275,32 @@ impl WorkflowRegistry {
         registry
     }
 
-    /// Returns the standard workflow discovery roots in lowest-to-highest precedence order:
-    /// 1. `/usr/share/kylver/workflows` (immutable distro defaults)
-    /// 2. `./workflows` (in-repo dev tree)
-    /// 3. `$KYLVER_WORKFLOWS_DIR` or explicit override (if provided)
-    /// 4. `~/.config/kylver/workflows` (user overrides)
+    /// Returns the standard workflow discovery roots in ascending precedence order:
+    /// 1. `$XDG_DATA_DIRS` entries (reversed, e.g. `/usr/share/kylver/workflows`,
+    ///    `/usr/local/share/kylver/workflows`)
+    /// 2. `<exe_dir>/../share/kylver/workflows` (relocatable prefix installs)
+    /// 3. `$XDG_DATA_HOME/kylver/workflows` (fallback `~/.local/share/kylver/workflows`)
+    /// 4. In-repo development tree (`<exe_dir>/../../workflows`, `./workflows`)
+    /// 5. `$KYLVER_WORKFLOWS_DIR` (if set and non-empty)
+    /// 6. Explicit CLI/caller override (`explicit_dir`, if provided)
+    /// 7. `$XDG_CONFIG_HOME/kylver/workflows` (fallback `~/.config/kylver/workflows`)
     #[must_use]
     pub fn default_roots(explicit_dir: Option<&Path>) -> Vec<PathBuf> {
-        let mut roots = vec![
-            PathBuf::from("/usr/share/kylver/workflows"),
-            PathBuf::from("workflows"),
-        ];
-        if let Ok(env_dir) = std::env::var("KYLVER_WORKFLOWS_DIR")
-            && !env_dir.is_empty()
-        {
-            roots.push(PathBuf::from(env_dir));
-        }
-        if let Some(dir) = explicit_dir {
-            roots.push(dir.to_path_buf());
-        }
-        if let Some(config_dir) = user_workflows_dir() {
-            roots.push(config_dir);
-        }
-        roots
+        let env = kylver_tokens::XdgEnv::from_env();
+        let env_dir = std::env::var_os("KYLVER_WORKFLOWS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::default_roots_with(&env, env_dir.as_deref(), explicit_dir)
+    }
+
+    /// Deterministic helper backing [`Self::default_roots`] for isolated unit tests.
+    #[must_use]
+    pub fn default_roots_with(
+        env: &kylver_tokens::XdgEnv,
+        env_dir: Option<&Path>,
+        explicit_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        kylver_tokens::kylver_layered_asset_dirs(env, "workflows", env_dir, explicit_dir, true)
     }
 
     /// Returns all search roots (for attaching a [`crate::PluginWatcher`]).
@@ -481,15 +484,6 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (true, "e") => Some(vec![Action::Quit]),
         _ => None,
     }
-}
-
-fn user_workflows_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("kylver/workflows"));
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/kylver/workflows"))
 }
 
 fn required_capability(action: &Action) -> Capability {
@@ -899,4 +893,40 @@ fn read_finite_f32(table: &Table, key: &str, fallback: f32) -> mlua::Result<f32>
         return Ok(fallback);
     }
     Ok(val as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_roots_with_follows_xdg_data_dirs_and_override_precedence() {
+        let env = kylver_tokens::XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_data_dirs: Some("/opt/distro/share:/usr/share".to_owned()),
+            exe_dir: Some(PathBuf::from("/opt/kylver/bin")),
+            cwd: Some(PathBuf::from("/work/kylver-de")),
+            ..kylver_tokens::XdgEnv::default()
+        };
+
+        let roots = WorkflowRegistry::default_roots_with(
+            &env,
+            Some(Path::new("/env/workflows")),
+            Some(Path::new("/cli/workflows")),
+        );
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/usr/share/kylver/workflows"),
+                PathBuf::from("/opt/distro/share/kylver/workflows"),
+                PathBuf::from("/opt/kylver/share/kylver/workflows"),
+                PathBuf::from("/home/alice/.local/share/kylver/workflows"),
+                PathBuf::from("/opt/workflows"),
+                PathBuf::from("/work/kylver-de/workflows"),
+                PathBuf::from("/env/workflows"),
+                PathBuf::from("/cli/workflows"),
+                PathBuf::from("/home/alice/.config/kylver/workflows"),
+            ]
+        );
+    }
 }
