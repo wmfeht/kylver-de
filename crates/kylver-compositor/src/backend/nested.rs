@@ -49,7 +49,10 @@ use crate::{
     backend::scene::{OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost},
     build_session_env,
     dbus::DbusBridge,
-    dpms::{InputWakeKind, classify_evdev_key_wake, should_wake_on_input},
+    dpms::{
+        DpmsController, InputWakeKind, OutputPowerState, classify_evdev_key_wake,
+        should_wake_on_input,
+    },
     ipc::{IpcServer, resolve_control_socket_path},
     monitors::logical_output_size,
     poll_shell_supervisor,
@@ -354,6 +357,9 @@ pub struct NestedEventOutcome {
     pub ssd_consumed: bool,
     /// `true` when this input event woke the nested backend out of simulated DPMS off.
     pub dpms_woken: bool,
+    /// `true` when this key press or matching release was swallowed by locked DPMS wake-key
+    /// hygiene rather than forwarded to clients.
+    pub wake_key_swallowed: bool,
 }
 
 /// Pure render plan for simulated DPMS parity in the nested `winit` backend.
@@ -1047,12 +1053,40 @@ pub fn build_nested_output_render_spec(
 /// [`SsdButtonTracker`], routing SSD hover updates and pointer chrome actions while keeping
 /// press/release pairs symmetric and respecting active grabs, `Mod+Drag`, popups, and obstructing
 /// shell panels.
+///
+/// For stateful DPMS wake-keystroke grace and matching key-release suppression across multiple
+/// events, use [`apply_nested_event_with_dpms`].
 pub fn apply_nested_event(
     event: NestedEvent,
     state: &mut KylverState,
     ssd_hover: &mut SsdHoverState,
     ssd_buttons: &mut SsdButtonTracker,
     ssd_policy: SsdNegotiationPolicy,
+) -> NestedEventOutcome {
+    let mut dpms = DpmsController::new();
+    apply_nested_event_with_dpms(
+        event,
+        state,
+        ssd_hover,
+        ssd_buttons,
+        ssd_policy,
+        &mut dpms,
+        Instant::now(),
+    )
+}
+
+/// Applies a translated [`NestedEvent`] using a persistent [`DpmsController`] and monotonic
+/// timestamp `now`, mirroring the bare-metal DRM backend's DPMS wake-on-input, non-waking
+/// `KeyState::Released`/`ButtonState::Released` handling, locked `150 ms` wake-keystroke grace,
+/// and matching wake-key release suppression.
+pub fn apply_nested_event_with_dpms(
+    event: NestedEvent,
+    state: &mut KylverState,
+    ssd_hover: &mut SsdHoverState,
+    ssd_buttons: &mut SsdButtonTracker,
+    ssd_policy: SsdNegotiationPolicy,
+    dpms: &mut DpmsController,
+    now: Instant,
 ) -> NestedEventOutcome {
     let mut outcome = NestedEventOutcome::default();
 
@@ -1081,6 +1115,7 @@ pub fn apply_nested_event(
         NestedEvent::FocusChanged(focused) => {
             if !focused {
                 ssd_buttons.clear();
+                dpms.clear_wake_key_swallow();
                 if ssd_hover.clear() {
                     outcome.needs_redraw = true;
                     outcome.ssd_cursor_icon = Some(SsdCursorIcon::Default);
@@ -1088,31 +1123,92 @@ pub fn apply_nested_event(
             }
         }
         NestedEvent::Input(input) => {
-            if !state.core.is_dpms_on() {
-                let non_shift_mod =
-                    state.modifiers.ctrl || state.modifiers.alt || state.modifiers.logo;
-                let (wake_kind, is_key_press) = match &input {
-                    InputEvent::Keyboard { event } => {
-                        let (kind, _) = classify_evdev_key_wake(event.scancode(), non_shift_mod);
-                        (kind, event.state() == KeyState::Pressed)
-                    }
-                    InputEvent::PointerMotionAbsolute { .. }
-                    | InputEvent::PointerButton { .. }
-                    | InputEvent::PointerAxis { .. } => (InputWakeKind::Pointer, false),
-                    _ => (InputWakeKind::Other, false),
-                };
-                if !should_wake_on_input(wake_kind) {
-                    return outcome;
+            let non_shift_mod = state.modifiers.ctrl || state.modifiers.alt || state.modifiers.logo;
+            let (wake_kind, key_info, is_release) = match &input {
+                InputEvent::Keyboard { event } => {
+                    let raw_keycode = event.key_code().raw();
+                    let key_state = event.state();
+                    let (evdev_kind, is_printable) =
+                        classify_evdev_key_wake(event.scancode(), non_shift_mod);
+                    let wake_kind = match key_state {
+                        KeyState::Pressed => evdev_kind,
+                        KeyState::Released => InputWakeKind::Other,
+                    };
+                    (
+                        wake_kind,
+                        Some((raw_keycode, key_state, is_printable)),
+                        key_state == KeyState::Released,
+                    )
                 }
-                state.dispatch(Action::SetDpms(DpmsMode::On));
-                outcome.dpms_woken = true;
-                outcome.needs_redraw = true;
-                if state.core.is_locked() && is_key_press {
-                    // Consume the very first wake keystroke while locked so waking the simulated
-                    // display never injects a stray character into the password prompt.
+                InputEvent::PointerButton { event } => {
+                    let btn_state = event.state();
+                    let wake_kind = match btn_state {
+                        ButtonState::Pressed => InputWakeKind::Pointer,
+                        ButtonState::Released => InputWakeKind::Other,
+                    };
+                    (wake_kind, None, btn_state == ButtonState::Released)
+                }
+                InputEvent::PointerMotionAbsolute { .. } | InputEvent::PointerAxis { .. } => {
+                    (InputWakeKind::Pointer, None, false)
+                }
+                _ => (InputWakeKind::Other, None, false),
+            };
+
+            // Swallow the matching `KeyState::Released` of a previously swallowed locked wake key.
+            if let Some((raw_keycode, KeyState::Released, _)) = key_info
+                && dpms.take_swallowed_wake_keycode(raw_keycode)
+            {
+                outcome.wake_key_swallowed = true;
+                return outcome;
+            }
+
+            if !state.core.is_dpms_on() {
+                if should_wake_on_input(wake_kind) {
+                    state.dispatch(Action::SetDpms(DpmsMode::On));
+                    let _ = dpms.apply_mode(DpmsMode::On, now);
+                    dpms.record_wake(now, state.core.is_locked());
+                    outcome.dpms_woken = true;
+                    outcome.needs_redraw = true;
+                } else {
+                    // Never wake DPMS on `KeyState::Released`, `ButtonState::Released`, or
+                    // non-wake hardware keys (`KEY_POWER`). Still forward non-swallowed releases
+                    // so held modifiers/buttons release cleanly without triggering a redraw.
+                    if is_release {
+                        if let InputEvent::PointerButton { event } = input {
+                            let button_code = event.button_code();
+                            if ssd_buttons.take_consumed(button_code) {
+                                outcome.ssd_consumed = true;
+                                if state.core.active_grab().is_some() {
+                                    state.dispatch(Action::EndGrab);
+                                }
+                            } else {
+                                state.handle_input_event::<NestedInputBackend>(
+                                    InputEvent::PointerButton { event },
+                                );
+                            }
+                        } else {
+                            state.handle_input_event::<NestedInputBackend>(input);
+                        }
+                    }
                     return outcome;
                 }
             }
+
+            // When waking while locked, consume the very first wake keystroke (unless an explicit
+            // printable character arrived at or after `dpms_wake_grace`).
+            if let Some((raw_keycode, KeyState::Pressed, is_printable)) = key_info
+                && dpms.has_pending_wake_key_swallow()
+                && dpms.evaluate_wake_key_press(
+                    state.core.is_locked(),
+                    is_printable,
+                    now,
+                    raw_keycode,
+                )
+            {
+                outcome.wake_key_swallowed = true;
+                return outcome;
+            }
+
             outcome.needs_redraw = true;
             match input {
                 InputEvent::PointerMotionAbsolute { .. } => {
@@ -1736,6 +1832,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut ssd_buttons = SsdButtonTracker::new();
     let mut pending_events = Vec::with_capacity(32);
     let mut surface_recovery = SurfaceRecoveryState::new();
+    let mut dpms = DpmsController::new();
+    if let Some(primary) = state.primary_output() {
+        dpms.register_output(&primary.info.name, OutputPowerState::On);
+    }
+    let mut last_core_dpms_on = state.core.is_dpms_on();
     let mut needs_redraw = true;
     let mut dpms_black_presented = false;
     let mut dpms_force_black_repaint = false;
@@ -1774,13 +1875,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             let ssd_policy = scene.ssd_negotiation();
             for event in pending_events.drain(..) {
                 let is_expose = matches!(event, NestedEvent::RedrawRequested);
-                let outcome = apply_nested_event(
+                let outcome = apply_nested_event_with_dpms(
                     event,
                     &mut state,
                     &mut scene.ssd_hover,
                     &mut ssd_buttons,
                     ssd_policy,
+                    &mut dpms,
+                    Instant::now(),
                 );
+                if outcome.dpms_woken {
+                    last_core_dpms_on = state.core.is_dpms_on();
+                }
                 if outcome.needs_redraw {
                     needs_redraw = true;
                 }
@@ -1889,6 +1995,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             }
 
             let dpms_on = state.core.is_dpms_on();
+            if dpms_on != last_core_dpms_on {
+                last_core_dpms_on = dpms_on;
+                let mode = if dpms_on { DpmsMode::On } else { DpmsMode::Off };
+                let _ = dpms.apply_mode(mode, Instant::now());
+                if dpms_on {
+                    dpms.clear_wake_key_swallow();
+                }
+            }
             if dpms_on && dpms_black_presented {
                 dpms_black_presented = false;
                 dpms_force_black_repaint = false;
@@ -2047,6 +2161,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             dpms_black_presented = true;
                             dpms_force_black_repaint = false;
                             needs_redraw = false;
+                            state.ack_headless_shell_frames();
                             state.shell.flush_frame_dones();
                             state.rune_surfaces.flush_frame_dones();
                             if suboptimal {
@@ -2141,6 +2256,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     }
                 }
             } else {
+                if !dpms_on {
+                    state.ack_headless_shell_frames();
+                }
                 state.shell.flush_frame_dones();
                 state.rune_surfaces.flush_frame_dones();
             }
@@ -3569,13 +3687,17 @@ mod tests {
         assert!(pointer_outcome.needs_redraw);
         assert!(state.core.is_dpms_on());
 
-        // While locked + DPMS off, a key press wakes DPMS and is swallowed before reaching clients.
+        // While locked + DPMS off, a key press wakes DPMS and is swallowed along with its
+        // matching release via `DpmsController`, while subsequent keys pass through.
+        let mut dpms = DpmsController::new();
+        let t0 = Instant::now();
         state.dispatch(Action::LockSession);
         state.dispatch(Action::SetDpms(DpmsMode::Off));
+        let _ = dpms.apply_mode(DpmsMode::Off, t0);
         assert!(state.core.is_locked());
         assert!(!state.core.is_dpms_on());
 
-        let key_ev = adapter
+        let key_press = adapter
             .translate_keyboard_input(
                 PhysicalKey::Code(KeyCode::KeyA),
                 ElementState::Pressed,
@@ -3583,16 +3705,216 @@ mod tests {
                 false,
                 300,
             )
-            .expect("translate KeyA");
-        let key_outcome = apply_nested_event(
-            key_ev,
+            .expect("translate KeyA press");
+        let press_outcome = apply_nested_event_with_dpms(
+            key_press,
             &mut state,
             &mut ssd_hover,
             &mut ssd_buttons,
             ssd_policy,
+            &mut dpms,
+            t0,
         );
-        assert!(key_outcome.dpms_woken);
-        assert!(key_outcome.needs_redraw);
+        assert!(press_outcome.dpms_woken);
+        assert!(press_outcome.needs_redraw);
+        assert!(press_outcome.wake_key_swallowed);
         assert!(state.core.is_dpms_on());
+
+        // Matching release of the swallowed wake key MUST also be swallowed.
+        let key_release = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyA),
+                ElementState::Released,
+                false,
+                false,
+                310,
+            )
+            .expect("translate KeyA release");
+        let release_outcome = apply_nested_event_with_dpms(
+            key_release,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(10),
+        );
+        assert!(!release_outcome.dpms_woken);
+        assert!(release_outcome.wake_key_swallowed);
+
+        // Subsequent key press + release passes through cleanly (not swallowed).
+        let next_press = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyB),
+                ElementState::Pressed,
+                false,
+                false,
+                320,
+            )
+            .expect("translate KeyB press");
+        let next_press_outcome = apply_nested_event_with_dpms(
+            next_press,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(!next_press_outcome.wake_key_swallowed);
+        assert!(next_press_outcome.needs_redraw);
+
+        let next_release = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyB),
+                ElementState::Released,
+                false,
+                false,
+                330,
+            )
+            .expect("translate KeyB release");
+        let next_release_outcome = apply_nested_event_with_dpms(
+            next_release,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(30),
+        );
+        assert!(!next_release_outcome.wake_key_swallowed);
+    }
+
+    #[test]
+    fn nested_dpms_key_and_button_releases_never_wake_and_release_modifiers_cleanly() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-nested-dpms-release-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        let mut adapter = NestedInputAdapter::new(1280, 720, false);
+        let mut ssd_hover = SsdHoverState::default();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let ssd_policy = SsdNegotiationPolicy::default();
+        let mut dpms = DpmsController::new();
+        let t0 = Instant::now();
+
+        // Press Left Alt while awake so `state.modifiers.alt == true`.
+        let alt_press = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::AltLeft),
+                ElementState::Pressed,
+                false,
+                false,
+                100,
+            )
+            .expect("translate AltLeft press");
+        let _ = apply_nested_event_with_dpms(
+            alt_press,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0,
+        );
+        assert!(state.modifiers.alt);
+
+        // Engage simulated DPMS off while Alt is still physically held.
+        state.dispatch(Action::SetDpms(DpmsMode::Off));
+        let _ = dpms.apply_mode(DpmsMode::Off, t0);
+        assert!(!state.core.is_dpms_on());
+
+        // Releasing Alt while DPMS is off must NOT wake DPMS and must NOT trigger a redraw,
+        // yet MUST release the held Alt modifier in `KylverState`.
+        let alt_release = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::AltLeft),
+                ElementState::Released,
+                false,
+                false,
+                200,
+            )
+            .expect("translate AltLeft release");
+        let alt_rel_outcome = apply_nested_event_with_dpms(
+            alt_release,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(10),
+        );
+        assert!(!alt_rel_outcome.dpms_woken);
+        assert!(!alt_rel_outcome.needs_redraw);
+        assert!(!state.core.is_dpms_on());
+        assert!(
+            !state.modifiers.alt,
+            "non-swallowed KeyState::Released while DPMS off must still clear held modifiers"
+        );
+
+        // Pointer button release while DPMS is off must likewise NOT wake DPMS or request redraw.
+        let btn_release =
+            adapter.translate_mouse_button(MouseButton::Left, ElementState::Released, 250);
+        let btn_rel_outcome = apply_nested_event_with_dpms(
+            btn_release,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(!btn_rel_outcome.dpms_woken);
+        assert!(!btn_rel_outcome.needs_redraw);
+        assert!(!state.core.is_dpms_on());
+
+        // Pointer wake while locked arms the 150 ms grace window: printable key at +200 ms passes
+        // through without being swallowed.
+        state.dispatch(Action::LockSession);
+        let wake_move = adapter.translate_cursor_moved(PhysicalPosition::new(100.0, 100.0), 300);
+        let t_wake = t0 + Duration::from_millis(50);
+        let wake_outcome = apply_nested_event_with_dpms(
+            wake_move,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t_wake,
+        );
+        assert!(wake_outcome.dpms_woken);
+        assert!(state.core.is_dpms_on());
+        assert!(dpms.has_pending_wake_key_swallow());
+
+        let after_grace_press = adapter
+            .translate_keyboard_input(
+                PhysicalKey::Code(KeyCode::KeyA),
+                ElementState::Pressed,
+                false,
+                false,
+                500,
+            )
+            .expect("translate KeyA after grace");
+        let after_grace_outcome = apply_nested_event_with_dpms(
+            after_grace_press,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t_wake + Duration::from_millis(200),
+        );
+        assert!(
+            !after_grace_outcome.wake_key_swallowed,
+            "explicit printable character after 150 ms grace must pass through"
+        );
+        assert!(after_grace_outcome.needs_redraw);
     }
 }

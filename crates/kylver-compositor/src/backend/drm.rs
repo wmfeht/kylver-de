@@ -3378,6 +3378,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.hw_cursor.release();
             slot.ctm.reset(&rt.drm, slot.crtc);
             slot.gamma.reset(&rt.drm, slot.crtc);
+            rt.dpms.unregister_output(&slot.name);
             rt.crtc_to_output.remove(&slot.crtc);
             drop(slot);
             flush_overlay_frame_dones(&rt.state, overlay_dones);
@@ -3388,7 +3389,11 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
     for slot_id in rescue_disabled_slots {
         let mut gamma_size = 0_u32;
         if let Some(slot) = rt.outputs.get_mut(&slot_id) {
+            let _ = slot
+                .dpms_prop
+                .set_power(&rt.drm, slot.connector, OutputPowerState::On);
             slot.enabled = true;
+            slot.dpms_off = false;
             slot.hw_cursor.reinitialize();
             slot.current_frame = None;
             slot.pending_frame = None;
@@ -3612,12 +3617,16 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
     //    pointer clamp, cursors, color, and shell snapshots.
     for (&output_id, slot) in &mut rt.outputs {
         slot.mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
-        let power_state = if slot.dpms_off {
-            OutputPowerState::Off
+        if slot.enabled {
+            let power_state = if slot.dpms_off {
+                OutputPowerState::Off
+            } else {
+                OutputPowerState::On
+            };
+            rt.dpms.register_output(&slot.name, power_state);
         } else {
-            OutputPowerState::On
-        };
-        rt.dpms.register_output(&slot.name, power_state);
+            rt.dpms.unregister_output(&slot.name);
+        }
         if slot.is_active() {
             slot.needs_redraw = true;
             slot.last_night_light_sync = None;
@@ -3639,6 +3648,11 @@ const fn should_lock_on_vt_return(lock_on_vt_return: bool, is_locked: bool) -> b
 
 /// Classifies a Smithay [`InputEvent`] into its [`InputWakeKind`] and optional keyboard tuple
 /// `(raw_xkb_keycode, key_state, is_printable)` for DPMS wake and locked wake-keystroke hygiene.
+///
+/// Only `KeyState::Pressed` and `ButtonState::Pressed` classify as wake-triggering input;
+/// `Released` events classify as [`InputWakeKind::Other`] so releasing a key/button held when
+/// DPMS engaged never wakes sleeping displays, while still returning keyboard key info so
+/// suppressed wake-key releases are matched cleanly.
 fn classify_drm_input_wake<B: InputBackend>(
     event: &InputEvent<B>,
     non_shift_mod_held: bool,
@@ -3647,12 +3661,20 @@ fn classify_drm_input_wake<B: InputBackend>(
         InputEvent::Keyboard { event } => {
             let raw_keycode = event.key_code().raw();
             let evdev = raw_keycode.saturating_sub(8);
-            let (kind, is_printable) = classify_evdev_key_wake(evdev, non_shift_mod_held);
-            (kind, Some((raw_keycode, event.state(), is_printable)))
+            let key_state = event.state();
+            let (evdev_kind, is_printable) = classify_evdev_key_wake(evdev, non_shift_mod_held);
+            let wake_kind = match key_state {
+                KeyState::Pressed => evdev_kind,
+                KeyState::Released => InputWakeKind::Other,
+            };
+            (wake_kind, Some((raw_keycode, key_state, is_printable)))
         }
+        InputEvent::PointerButton { event } => match event.state() {
+            ButtonState::Pressed => (InputWakeKind::Pointer, None),
+            ButtonState::Released => (InputWakeKind::Other, None),
+        },
         InputEvent::PointerMotion { .. }
         | InputEvent::PointerMotionAbsolute { .. }
-        | InputEvent::PointerButton { .. }
         | InputEvent::PointerAxis { .. }
         | InputEvent::GestureSwipeBegin { .. }
         | InputEvent::GestureSwipeUpdate { .. }
@@ -3887,6 +3909,10 @@ fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, now: Instant)
                 rt.state.dispatch(Action::LockSession);
             }
             let _ = power_off_drm_slots(rt, true, now);
+            if !rt.outputs.values().any(DrmOutputSlot::is_active) && rt.state.core.is_dpms_on() {
+                rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+                rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+            }
             rt.mark_all_enabled_outputs_dirty();
         }
         LidCloseOutcome::LockAndSuspend => {
@@ -9551,8 +9577,9 @@ mod tests {
         use std::path::PathBuf;
 
         use smithay::backend::input::{
-            Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
-            Keycode, Switch, SwitchState, SwitchToggleEvent, UnusedEvent,
+            ButtonState, Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState,
+            KeyboardKeyEvent, Keycode, PointerButtonEvent, Switch, SwitchState, SwitchToggleEvent,
+            UnusedEvent,
         };
 
         use super::{classify_drm_input_wake, should_lock_on_vt_return};
@@ -9603,6 +9630,27 @@ mod tests {
             }
         }
 
+        struct TestBtnEv {
+            button: u32,
+            state: ButtonState,
+        }
+        impl Event<TestBackend> for TestBtnEv {
+            fn time(&self) -> u64 {
+                0
+            }
+            fn device(&self) -> TestDev {
+                TestDev
+            }
+        }
+        impl PointerButtonEvent<TestBackend> for TestBtnEv {
+            fn button_code(&self) -> u32 {
+                self.button
+            }
+            fn state(&self) -> ButtonState {
+                self.state
+            }
+        }
+
         struct TestSwitchEv {
             switch: Option<Switch>,
             state: SwitchState,
@@ -9628,7 +9676,7 @@ mod tests {
             type Device = TestDev;
             type KeyboardKeyEvent = TestKeyEv;
             type PointerAxisEvent = UnusedEvent;
-            type PointerButtonEvent = UnusedEvent;
+            type PointerButtonEvent = TestBtnEv;
             type PointerMotionEvent = UnusedEvent;
             type PointerMotionAbsoluteEvent = UnusedEvent;
             type GestureSwipeBeginEvent = UnusedEvent;
@@ -9674,24 +9722,58 @@ mod tests {
         assert_eq!(kind, InputWakeKind::LidOpen);
         assert!(should_wake_on_input(kind));
 
-        // Printable 'a' (evdev 30 => XKB 38) wakes and is marked printable unless Ctrl/Alt/Logo held.
-        let key_a = InputEvent::<TestBackend>::Keyboard {
+        // Printable 'a' (evdev 30 => XKB 38) wakes on Pressed and is marked printable unless
+        // Ctrl/Alt/Logo held; Released NEVER wakes DPMS while still returning key info so
+        // suppressed wake-key releases match cleanly.
+        let key_a_press = InputEvent::<TestBackend>::Keyboard {
             event: TestKeyEv {
                 raw: 38,
                 state: KeyState::Pressed,
             },
         };
         assert_eq!(
-            classify_drm_input_wake(&key_a, false),
+            classify_drm_input_wake(&key_a_press, false),
             (InputWakeKind::Keyboard, Some((38, KeyState::Pressed, true)))
         );
         assert_eq!(
-            classify_drm_input_wake(&key_a, true),
+            classify_drm_input_wake(&key_a_press, true),
             (
                 InputWakeKind::Keyboard,
                 Some((38, KeyState::Pressed, false))
             )
         );
+
+        let key_a_release = InputEvent::<TestBackend>::Keyboard {
+            event: TestKeyEv {
+                raw: 38,
+                state: KeyState::Released,
+            },
+        };
+        let (rel_kind, rel_info) = classify_drm_input_wake(&key_a_release, false);
+        assert_eq!(rel_kind, InputWakeKind::Other);
+        assert!(!should_wake_on_input(rel_kind));
+        assert_eq!(rel_info, Some((38, KeyState::Released, true)));
+
+        // Pointer button press wakes; pointer button release NEVER wakes DPMS.
+        let btn_press = InputEvent::<TestBackend>::PointerButton {
+            event: TestBtnEv {
+                button: 0x110,
+                state: ButtonState::Pressed,
+            },
+        };
+        assert_eq!(
+            classify_drm_input_wake(&btn_press, false),
+            (InputWakeKind::Pointer, None)
+        );
+        let btn_release = InputEvent::<TestBackend>::PointerButton {
+            event: TestBtnEv {
+                button: 0x110,
+                state: ButtonState::Released,
+            },
+        };
+        let (btn_rel_kind, _) = classify_drm_input_wake(&btn_release, false);
+        assert_eq!(btn_rel_kind, InputWakeKind::Other);
+        assert!(!should_wake_on_input(btn_rel_kind));
 
         // Hardware KEY_POWER (evdev 116 => XKB 124) must never wake DPMS.
         let key_power = InputEvent::<TestBackend>::Keyboard {
