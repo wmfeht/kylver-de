@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -174,24 +174,20 @@ impl Default for PolkitHelperConfig {
 }
 
 /// Validates an absolute helper executable path override, rejecting empty/whitespace-only values,
-/// relative paths, NUL/control characters, and `.` / `..` traversal components.
+/// relative paths, NUL/control characters, empty segments (`//`), and `.` / `..` traversal
+/// segments.
 fn is_valid_helper_override(raw: &str) -> bool {
-    if raw.trim().is_empty() || raw.chars().any(|c| c == '\0' || c.is_control()) {
+    if raw.trim().is_empty()
+        || raw.chars().any(|c| c == '\0' || c.is_control())
+        || !raw.starts_with('/')
+    {
         return false;
     }
-    let path = Path::new(raw);
-    if !path.is_absolute() {
-        return false;
-    }
-    let mut has_normal = false;
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => {}
-            Component::Normal(_) => has_normal = true,
-            Component::ParentDir | Component::CurDir | Component::Prefix(_) => return false,
-        }
-    }
-    has_normal
+    let rel = &raw[1..];
+    !rel.is_empty()
+        && !rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 /// Resolves the `polkit-agent-helper-1` binary path across Linux distributions.
@@ -348,9 +344,11 @@ pub fn parse_username_from_passwd(passwd: &str, uid: u32) -> Option<String> {
             continue;
         }
         let mut fields = trimmed.split(':');
-        let name = fields.next()?;
-        let _pw = fields.next()?;
-        let uid_field = fields.next()?;
+        let (Some(name), Some(_pw), Some(uid_field)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
         if uid_field.parse::<u32>().ok() == Some(uid) && !name.is_empty() {
             return Some(name.to_owned());
         }
@@ -404,7 +402,7 @@ fn select_default_identity(identities: &[PolkitIdentity]) -> String {
 }
 
 /// Validates a block device path for `udisksctl unlock`, rejecting empty values, flag-like
-/// leading dashes, non-`/dev/` paths, parent/current traversal components, whitespace, NUL, or
+/// leading dashes, non-`/dev/` paths, empty/`.`/`..` raw path segments, whitespace, NUL, or
 /// control characters.
 ///
 /// # Errors
@@ -441,16 +439,15 @@ pub fn validate_block_device_path(device: &str) -> Result<&str, ServiceError> {
             "block device path contains unsupported characters: {device}"
         )));
     }
-    let path = Path::new(device);
-    for comp in path.components() {
-        match comp {
-            Component::RootDir | Component::Normal(_) => {}
-            Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
-                return Err(ServiceError::InvalidArgs(format!(
-                    "block device path must not contain traversal segments: {device}"
-                )));
-            }
-        }
+    let rel = &device["/dev/".len()..];
+    if rel.is_empty()
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ServiceError::InvalidArgs(format!(
+            "block device path must not contain empty or traversal segments: {device}"
+        )));
     }
     Ok(device)
 }
@@ -593,15 +590,8 @@ impl PolkitAgentInner {
     }
 
     fn cancel_prompt(&self, cookie: &str, reason: &str) -> bool {
-        if let Some((_, cancel_tx)) = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(cookie)
-        {
-            let _ = cancel_tx.send(());
-        }
-
+        // Remove prompt from state FIRST so any racing submit() checking state after inserting
+        // its cancel sender sees the prompt is gone and never spawns a subprocess.
         let removed = {
             let mut st = self
                 .state
@@ -613,6 +603,15 @@ impl PolkitAgentInner {
                 None
             }
         };
+
+        if let Some((_, cancel_tx)) = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(cookie)
+        {
+            let _ = cancel_tx.send(());
+        }
 
         if let Some(entry) = removed {
             if let Some(tx) = entry.reply_tx {
@@ -671,7 +670,17 @@ impl PolkitAgentInner {
         updated
     }
 
-    fn cancel_all(&self) {
+    fn cancel_all(&self) -> bool {
+        // Drain prompts from state FIRST so racing submit() calls never observe a live prompt
+        // after active_cancels has been drained.
+        let entries: Vec<PromptEntry> = {
+            let mut st = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.prompts.drain(..).collect()
+        };
+
         let cancels: Vec<oneshot::Sender<()>> = self
             .active_cancels
             .lock()
@@ -683,13 +692,7 @@ impl PolkitAgentInner {
             let _ = tx.send(());
         }
 
-        let entries: Vec<PromptEntry> = {
-            let mut st = self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.prompts.drain(..).collect()
-        };
+        let had_entries = !entries.is_empty();
         for entry in entries {
             if let Some(tx) = entry.reply_tx {
                 let _ = tx.send(Err(PolkitDbusError::Cancelled(
@@ -697,6 +700,7 @@ impl PolkitAgentInner {
                 )));
             }
         }
+        had_entries
     }
 }
 
@@ -930,13 +934,15 @@ impl PolkitAgent {
 
     /// Immediately cancels all active and queued authentication prompts without performing D-Bus I/O.
     pub fn cancel_all(&self) {
-        self.inner.cancel_all();
+        if self.inner.cancel_all() {
+            self.inner.notify();
+        }
     }
 
     /// Unregisters the PolicyKit1 authentication agent cleanly from
     /// `org.freedesktop.PolicyKit1.Authority`.
     pub async fn unregister(&self) {
-        self.inner.cancel_all();
+        let _ = self.inner.cancel_all();
         let conn = self
             .inner
             .connection
@@ -1157,9 +1163,6 @@ impl PolkitAgent {
             return Err(err);
         }
 
-        self.inner
-            .mark_prompt_status(cookie, PolkitPromptStatus::Authenticating);
-
         let attempt_id = self
             .inner
             .next_attempt_id
@@ -1175,6 +1178,27 @@ impl PolkitAgent {
             if let Some((_, prev)) = map.insert(cookie.to_owned(), (attempt_id, cancel_tx)) {
                 let _ = prev.send(());
             }
+        }
+
+        // Verify prompt is still queued AFTER inserting our cancel handle so a concurrent
+        // cancel_prompt/cancel_all either removes our cancel handle or causes mark_prompt_status
+        // to return false before we ever spawn a helper subprocess.
+        if !self
+            .inner
+            .mark_prompt_status(cookie, PolkitPromptStatus::Authenticating)
+        {
+            {
+                let mut map = self
+                    .inner
+                    .active_cancels
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map.get(cookie).is_some_and(|(id, _)| *id == attempt_id) {
+                    map.remove(cookie);
+                }
+            }
+            secret.zeroize_now();
+            return Ok(SubmitOutcome::Cancelled);
         }
 
         let outcome = match kind {
@@ -1200,8 +1224,8 @@ impl PolkitAgent {
         };
 
         // Only remove our own attempt's cancel sender so an earlier cancelled submit() cannot
-        // strip a newer in-flight submit()'s cancel handle.
-        {
+        // strip a newer in-flight submit()'s cancel handle or overwrite its Authenticating state.
+        let still_current = {
             let mut map = self
                 .inner
                 .active_cancels
@@ -1209,8 +1233,11 @@ impl PolkitAgent {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if map.get(cookie).is_some_and(|(id, _)| *id == attempt_id) {
                 map.remove(cookie);
+                true
+            } else {
+                false
             }
-        }
+        };
 
         match outcome {
             Ok(SubmitOutcome::Succeeded) => {
@@ -1218,14 +1245,18 @@ impl PolkitAgent {
                 Ok(SubmitOutcome::Succeeded)
             }
             Ok(SubmitOutcome::Failed(msg)) => {
-                self.inner
-                    .mark_prompt_status(cookie, PolkitPromptStatus::Error(msg.clone()));
+                if still_current {
+                    self.inner
+                        .mark_prompt_status(cookie, PolkitPromptStatus::Error(msg.clone()));
+                }
                 Ok(SubmitOutcome::Failed(msg))
             }
             Ok(SubmitOutcome::Cancelled) => Ok(SubmitOutcome::Cancelled),
             Err(err) => {
-                self.inner
-                    .mark_prompt_status(cookie, PolkitPromptStatus::Error(err.to_string()));
+                if still_current {
+                    self.inner
+                        .mark_prompt_status(cookie, PolkitPromptStatus::Error(err.to_string()));
+                }
                 Err(err)
             }
         }
@@ -1234,7 +1265,7 @@ impl PolkitAgent {
 
 impl Drop for PolkitAgent {
     fn drop(&mut self) {
-        self.inner.cancel_all();
+        let _ = self.inner.cancel_all();
         let conn = self
             .inner
             .connection
@@ -1342,7 +1373,7 @@ async fn run_polkit_helper(
         .arg(username)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
 
@@ -1553,8 +1584,7 @@ mod tests {
             HelperLine::Unknown("SOMETHING_ELSE".to_owned())
         );
 
-        let passwd =
-            "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/zsh\n";
+        let passwd = "+\nmalformed_nis_entry\nroot:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/zsh\n";
         assert_eq!(
             parse_username_from_passwd(passwd, 1000).as_deref(),
             Some("alice")
@@ -1621,12 +1651,16 @@ mod tests {
             PathBuf::from("/nix/store/abc/polkit-agent-helper-1")
         );
 
-        // Invalid env overrides (empty, relative, traversal, control chars) are ignored.
+        // Invalid env overrides (empty, relative, traversal, dot/empty segments, control chars)
+        // are ignored.
         for bad in [
             "",
             "   ",
             "relative/polkit-agent-helper-1",
             "/usr/lib/../bin/helper",
+            "/usr/./bin/helper",
+            "/usr//bin/helper",
+            "/usr/bin/helper/",
             "/usr/lib/helper\n",
             "/usr/lib/helper\0",
             "/",
@@ -1882,6 +1916,10 @@ fi
             "--read-only",
             "/tmp/fake-dev",
             "/dev/",
+            "/dev/.",
+            "/dev//",
+            "/dev/./sda",
+            "/dev/sda/",
             "/dev/../etc/passwd",
             "/dev/sda 1",
             "/dev/sda\n",
@@ -1902,6 +1940,43 @@ fi
         }
         assert!(validate_block_device_path("/dev/mapper/luks-1").is_ok());
         assert!(validate_block_device_path("/dev/nvme0n1p3").is_ok());
+    }
+
+    #[test]
+    fn cancel_all_notifies_subscribers_when_prompts_are_cleared() {
+        use std::sync::atomic::AtomicUsize;
+
+        let agent = PolkitAgent::offline();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        agent.subscribe(move |_| {
+            hits_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        // Empty cancel_all is a no-op and does not fire notifications.
+        agent.cancel_all();
+        assert_eq!(hits.load(Ordering::Acquire), 0);
+
+        let mut rx = agent.enqueue_test_prompt(
+            "cancel-all-cookie",
+            "org.freedesktop.policykit.exec",
+            "Authenticate",
+            "security-high",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        agent.cancel_all();
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+        assert!(agent.snapshot().queue.is_empty());
+        assert!(matches!(
+            rx.try_recv().expect("cancel_all reply"),
+            Err(PolkitDbusError::Cancelled(_))
+        ));
     }
 
     #[test]

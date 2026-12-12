@@ -2467,26 +2467,13 @@ impl ServiceHub {
             self.record_task(polkit_task);
         }
 
-        // 13. Session D-Bus ScreenCast source picker (org.kylver.Shell.PortalPicker).
-        {
-            let weak = Arc::downgrade(&self.inner);
-            let picker_task =
-                self.inner
-                    .portal_picker
-                    .start(&rt, Arc::clone(&running), move |next| {
-                        if let Some(inner) = weak.upgrade() {
-                            inner.mutate_slice(ServiceSlice::PortalPicker, |snap| {
-                                if snap.portal_picker != next {
-                                    snap.portal_picker = next;
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                        }
-                    });
-            self.record_task(picker_task);
-        }
+        // 13. Session D-Bus ScreenCast source picker (org.kylver.Shell.PortalPicker; snapshot
+        //     updates already flow via subscribe() registered in with_paths_and_monitors()).
+        let picker_task = self
+            .inner
+            .portal_picker
+            .start(&rt, Arc::clone(&running), |_| {});
+        self.record_task(picker_task);
     }
 
     /// Stops all active background watchers, session services, and tasks cleanly without blocking.

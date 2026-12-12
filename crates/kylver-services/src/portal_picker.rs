@@ -258,6 +258,7 @@ impl PortalPickerState {
 struct PortalPickerInner {
     state: RwLock<PortalPickerState>,
     subscribers: Mutex<Vec<Subscriber>>,
+    stopped: AtomicBool,
     stop_notify: Notify,
 }
 
@@ -331,7 +332,14 @@ impl PortalPickerInner {
                 if id.is_empty() || normalized.contains(&id) {
                     continue;
                 }
-                if !req.candidates.is_empty() && !req.candidates.iter().any(|c| c.id == id) {
+                let Some(cand) = req.candidates.iter().find(|c| c.id == id) else {
+                    continue;
+                };
+                let kind_allowed = match cand.kind {
+                    PortalSourceKind::Monitor => req.allow_monitors,
+                    PortalSourceKind::Window => req.allow_windows,
+                };
+                if !kind_allowed {
                     continue;
                 }
                 normalized.push(id);
@@ -503,6 +511,7 @@ impl PortalPickerService {
                     queue: VecDeque::new(),
                 }),
                 subscribers: Mutex::new(Vec::new()),
+                stopped: AtomicBool::new(false),
                 stop_notify: Notify::new(),
             }),
         }
@@ -533,11 +542,12 @@ impl PortalPickerService {
         running: Arc<AtomicBool>,
         on_change: impl Fn(PortalPickerSnapshot) + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
+        self.inner.stopped.store(false, Ordering::Release);
         self.subscribe(move |snap| on_change(snap.clone()));
         let inner = Arc::clone(&self.inner);
 
         rt.spawn(async move {
-            if !running.load(Ordering::Acquire) {
+            if !running.load(Ordering::Acquire) || inner.stopped.load(Ordering::Acquire) {
                 return;
             }
             let conn = match Connection::session().await {
@@ -550,6 +560,9 @@ impl PortalPickerService {
                     return;
                 }
             };
+            if !running.load(Ordering::Acquire) || inner.stopped.load(Ordering::Acquire) {
+                return;
+            }
 
             let iface = PortalPickerDbusInterface {
                 inner: Arc::clone(&inner),
@@ -590,9 +603,15 @@ impl PortalPickerService {
                 None
             };
 
-            while running.load(Ordering::Acquire) {
+            while running.load(Ordering::Acquire) && !inner.stopped.load(Ordering::Acquire) {
+                let notified = inner.stop_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if inner.stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 tokio::select! {
-                    () = inner.stop_notify.notified() => break,
+                    () = &mut notified => break,
                     () = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
             }
@@ -642,6 +661,7 @@ impl PortalPickerService {
     /// Stops the D-Bus loop (if running) and cancels all pending picker requests with a shutdown
     /// error so awaiting callers never hang.
     pub fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
         self.inner.stop_notify.notify_waiters();
         if self.inner.drain_pending_shutdown() {
             self.inner.notify();
@@ -851,5 +871,58 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_empty_candidates_and_disallowed_source_kinds() {
+        let svc = PortalPickerService::offline();
+
+        // 1. Empty candidates list must reject all confirm attempts (never accept arbitrary IDs).
+        let mut empty_req = sample_request("req-empty", true, true);
+        empty_req.candidates.clear();
+        let _rx_empty = svc.enqueue_test_request(empty_req);
+        assert!(!svc.confirm("req-empty", vec!["DP-1".to_owned()], true));
+        assert_eq!(svc.snapshot().queue_len, 1);
+        assert!(svc.cancel("req-empty"));
+
+        // 2. allow_monitors = false must reject Monitor candidates while allowing Window candidates.
+        let mut windows_only = sample_request("req-win-only", true, false);
+        windows_only.allow_monitors = false;
+        let mut rx_win = svc.enqueue_test_request(windows_only);
+        assert!(!svc.confirm(
+            "req-win-only",
+            vec!["DP-1".to_owned(), "eDP-1".to_owned()],
+            false
+        ));
+        assert_eq!(svc.snapshot().queue_len, 1);
+        assert!(svc.confirm(
+            "req-win-only",
+            vec!["DP-1".to_owned(), "win-42".to_owned()],
+            false,
+        ));
+        let (accepted_win, ids_win, _) = rx_win
+            .try_recv()
+            .expect("win-only reply")
+            .expect("win-only ok");
+        assert!(accepted_win);
+        assert_eq!(ids_win, r#"["win-42"]"#);
+
+        // 3. allow_windows = false must reject Window candidates while allowing Monitor candidates.
+        let mut monitors_only = sample_request("req-mon-only", true, false);
+        monitors_only.allow_windows = false;
+        let mut rx_mon = svc.enqueue_test_request(monitors_only);
+        assert!(!svc.confirm("req-mon-only", vec!["win-42".to_owned()], false));
+        assert_eq!(svc.snapshot().queue_len, 1);
+        assert!(svc.confirm(
+            "req-mon-only",
+            vec!["win-42".to_owned(), "DP-1".to_owned()],
+            false,
+        ));
+        let (accepted_mon, ids_mon, _) = rx_mon
+            .try_recv()
+            .expect("mon-only reply")
+            .expect("mon-only ok");
+        assert!(accepted_mon);
+        assert_eq!(ids_mon, r#"["DP-1"]"#);
     }
 }
