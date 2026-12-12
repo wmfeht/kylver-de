@@ -1111,6 +1111,11 @@ fn build_atomic_cursor_plane_state(
         let (fb, width, height) = fb_and_size?;
         let w_i32 = i32::try_from(width).unwrap_or(64);
         let h_i32 = i32::try_from(height).unwrap_or(64);
+        let dst_size = if map_smithay_transform(transform).swaps_axes() {
+            (h_i32, w_i32)
+        } else {
+            (w_i32, h_i32)
+        };
         Some(PlaneState {
             handle,
             config: Some(PlaneConfig {
@@ -1121,7 +1126,7 @@ fn build_atomic_cursor_plane_state(
                         target_pos.1.saturating_sub(target_hotspot.1),
                     )
                         .into(),
-                    (w_i32, h_i32).into(),
+                    dst_size.into(),
                 ),
                 transform,
                 alpha: 1.0,
@@ -1138,6 +1143,23 @@ fn build_atomic_cursor_plane_state(
     } else {
         None
     }
+}
+
+/// Downgrades hardware cursor plane transform support to `[OutputTransform::Normal]` when an atomic
+/// commit fails with a non-`Normal` cursor `target_transform`.
+///
+/// Returns `true` if a non-`Normal` transform was in use and downgraded (allowing the next redraw
+/// to pre-rotate the sprite via [`CursorSprite::transformed`] and keep the hardware cursor plane
+/// + Direct Scanout active), or `false` if the commit already used `Transform::Normal`.
+fn downgrade_cursor_transform_support(
+    supported_transforms: &mut Vec<OutputTransform>,
+    target_transform: Transform,
+) -> bool {
+    if target_transform == Transform::Normal {
+        return false;
+    }
+    *supported_transforms = vec![OutputTransform::Normal];
+    true
 }
 
 /// Computes the cursor plane origin `(x - hotspot_x, y - hotspot_y)` shared by atomic and legacy
@@ -1582,6 +1604,32 @@ impl DrmHardwareCursor {
         if !self.is_legacy {
             self.tracker.mark_atomic_commit_applied();
         }
+    }
+
+    /// Handles an atomic commit failure while the hardware cursor plane was active.
+    ///
+    /// When the failing commit used a non-`Normal` hardware plane rotation, downgrades
+    /// `supported_transforms` to `[OutputTransform::Normal]` while preserving `tracker.available`
+    /// so the next redraw pre-rotates the sprite via `CursorSprite::transformed` and keeps HW
+    /// cursor + Direct Scanout alive. Returns `true` if downgraded to pre-rotated HW cursor, or
+    /// `false` if hardware cursor was permanently disabled via [`Self::disable_after_error`].
+    fn handle_atomic_commit_error(&mut self) -> bool {
+        if !self.is_legacy
+            && downgrade_cursor_transform_support(
+                &mut self.supported_transforms,
+                self.target_transform,
+            )
+        {
+            self.uploaded_key = None;
+            self.target_transform = Transform::Normal;
+            // Temporarily deactivate cursor on this immediate retry commit while keeping
+            // `tracker.available = true` so the next `sync_for_output` re-uploads a pre-rotated
+            // sprite and presents with `Transform::Normal`.
+            self.tracker.set_active(false);
+            return true;
+        }
+        self.disable_after_error();
+        false
     }
 
     fn disable_after_error(&mut self) {
@@ -2137,6 +2185,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     outputs = rt.outputs.len(),
                     "libseat session paused; releasing cursors, resetting CTM/gamma, and suspending libinput + DRM"
                 );
+                let mut pending_overlay_dones = Vec::new();
                 for slot in rt.outputs.values_mut() {
                     slot.hw_cursor.release();
                     slot.ctm.reset(&rt.drm, slot.crtc);
@@ -2149,8 +2198,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.active_overlay_planes.clear();
                     slot.pending_frame = None;
                     slot.current_frame = None;
-                    slot.pending_overlay_frame_dones.clear();
+                    pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 }
+                flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
                 let _ = rt.state.night_light.set_hardware_ctm_active(false);
                 rt.libinput_context.suspend();
                 rt.drm.pause();
@@ -2176,6 +2226,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.consumed_ssd_buttons.clear();
                 rt.client_fb_cache.clear();
                 rt.overlay_fb_cache.clear();
+                let mut pending_overlay_dones = Vec::new();
                 for (&output_id, slot) in &mut rt.outputs {
                     if let Err(err) = slot.drm_surface.reset_state() {
                         warn!(
@@ -2185,11 +2236,17 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             "failed to reset DRM surface state on VT resume"
                         );
                     }
+                    // Invalidate cached hardware CTM state even when waking from S3/suspend
+                    // without a prior `PauseSession` so `sync_drm_gamma_and_night_light` always
+                    // re-programs the CRTC CTM blob after resume.
+                    slot.ctm.reset(&rt.drm, slot.crtc);
+                    slot.shader_ctm = None;
+                    slot.has_ctm_color_override = false;
                     slot.pending_frame = None;
                     slot.current_frame = None;
                     slot.last_frame_direct_scanout = false;
                     slot.active_overlay_planes.clear();
-                    slot.pending_overlay_frame_dones.clear();
+                    pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                     slot.scanout_swapchain.clear();
                     slot.gbm_swapchain.reset_buffers();
                     slot.cpu_dumb_ring.clear();
@@ -2205,6 +2262,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         slot.first_frame = true;
                     }
                 }
+                flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
                 let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
                 sync_all_hw_cursors(rt);
                 sync_drm_gamma_and_night_light(rt);
@@ -2228,13 +2286,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     let mirror_source = slot.mirror_of;
                     rt.state.record_presented_frame();
                     send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
-                    for (panel_id, slot_idx, frame_seq) in overlay_dones {
-                        if let Some(panel) = rt.state.shell.panel(panel_id)
-                            && panel.resource.is_alive()
-                        {
-                            panel.resource.frame_done(slot_idx, frame_seq);
-                        }
-                    }
+                    flush_overlay_frame_dones(&rt.state, overlay_dones);
                     flush_panel_frame_dones_for_output(&mut rt.state, output_id);
                 }
             }
@@ -2614,15 +2666,23 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 let _ = rt.pending_release_syncs.poll_completed();
             }
 
+            let mut pending_output_changes = Vec::new();
             while let Some(change) = rt.state.take_pending_output_change() {
-                apply_drm_output_change(&mut rt, &change);
+                pending_output_changes.push(change);
+            }
+            if !pending_output_changes.is_empty() {
+                order_pending_output_changes(&mut pending_output_changes);
+                for change in &pending_output_changes {
+                    apply_drm_output_change(&mut rt, change);
+                }
             }
 
             if rt.state.take_needs_redraw() {
                 rt.mark_all_enabled_outputs_dirty();
             }
 
-            if rt.session_active {
+            let has_enabled_output = rt.outputs.values().any(|s| s.enabled);
+            if rt.session_active && has_enabled_output {
                 let any_slot_not_pending =
                     rt.outputs.values().any(|s| s.enabled && !s.vblank_pending);
                 if any_slot_not_pending {
@@ -2733,8 +2793,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     rt.last_inactive_frame_cb = Instant::now();
                 }
             } else {
-                // While switched away to another VT, never leave `kylver-shell` or explicit-sync
-                // Wayland clients blocked on pending commits or release timeline points.
+                // While switched away to another VT or while all physical outputs are temporarily
+                // unplugged (e.g. KVM switch), never leave `kylver-shell` or explicit-sync Wayland
+                // clients blocked on pending commits or release timeline points.
                 signal_all_surface_explicit_sync_points(&rt.state);
                 rt.state.ack_headless_shell_frames();
                 rt.state.shell.flush_frame_dones();
@@ -2987,6 +3048,41 @@ fn create_drm_output_slot(
     })
 }
 
+/// Reconciliation action for an existing disabled [`DrmOutputSlot`] after CRTC re-allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisabledSlotReconcileAction {
+    /// Demote the disabled slot into `overflow_connectors` and drop its `DrmSurface` because
+    /// another connector claimed its CRTC or this connector was rescued onto a different CRTC.
+    DemoteToOverflow,
+    /// Re-enable the disabled slot in-place because it was rescued (e.g. last active output
+    /// disconnected) and allocated its existing CRTC.
+    RescueInPlace,
+    /// Keep the disabled slot untouched.
+    KeepDisabled,
+}
+
+/// Classifies how a disabled [`DrmOutputSlot`] (`connector`, `crtc`) must be reconciled against
+/// `allocated_map` produced by [`allocate_connector_crtcs`].
+fn classify_disabled_slot_reconcile_action(
+    connector: connector::Handle,
+    crtc: crtc::Handle,
+    allocated_map: &HashMap<connector::Handle, crtc::Handle>,
+) -> DisabledSlotReconcileAction {
+    let crtc_claimed_by_other = allocated_map
+        .iter()
+        .any(|(&other_conn, &other_crtc)| other_crtc == crtc && other_conn != connector);
+    if crtc_claimed_by_other {
+        return DisabledSlotReconcileAction::DemoteToOverflow;
+    }
+    match allocated_map.get(&connector).copied() {
+        Some(assigned_crtc) if assigned_crtc != crtc => {
+            DisabledSlotReconcileAction::DemoteToOverflow
+        }
+        Some(_) => DisabledSlotReconcileAction::RescueInPlace,
+        None => DisabledSlotReconcileAction::KeepDisabled,
+    }
+}
+
 /// Runtime hotplug & post-resume DRM output reconciliation:
 /// 1. Probes all connectors via `discover_connected_outputs(&rt.drm, force_probe)` and recomputes
 ///    CRTC assignments via [`allocate_connector_crtcs`] while preserving active CRTC bindings.
@@ -3045,11 +3141,13 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 crtc = ?slot.crtc,
                 "DRM output disconnected; tearing down slot and migrating windows"
             );
+            let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
             slot.hw_cursor.release();
             slot.ctm.reset(&rt.drm, slot.crtc);
             slot.gamma.reset(&rt.drm, slot.crtc);
             rt.crtc_to_output.remove(&slot.crtc);
             drop(slot);
+            flush_overlay_frame_dones(&rt.state, overlay_dones);
             let _ = rt.state.remove_output(output_id);
         }
     }
@@ -3096,6 +3194,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
         }
 
         let mut switched_mode: Option<Mode> = None;
+        let mut mode_switch_overlay_dones = Vec::new();
         if let Some(slot) = rt.outputs.get_mut(&output_id) {
             slot.available_modes = disc.available_modes.clone();
             if slot.enabled && !slot.available_modes.contains(&slot.current_mode) {
@@ -3117,6 +3216,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.hw_cursor.reinitialize();
                         slot.current_frame = None;
                         slot.pending_frame = None;
+                        mode_switch_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                         slot.vblank_pending = false;
                         slot.first_frame = true;
                         slot.needs_redraw = true;
@@ -3133,6 +3233,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 }
             }
         }
+        flush_overlay_frame_dones(&rt.state, mode_switch_overlay_dones);
 
         if let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
             summary.available_modes = disc.mode_summaries();
@@ -3160,36 +3261,75 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
         }
     }
 
-    // 2b. If any disabled `DrmOutputSlot` holds a CRTC that `allocate_connector_crtcs` reassigned
-    // to another connected output, demote it into `overflow_connectors` and drop its `DrmSurface`
-    // first so the new owner can claim the CRTC without conflict.
-    let reassigned_disabled_slots: Vec<(OutputId, DiscoveredConnector)> = rt
-        .outputs
-        .iter()
-        .filter_map(|(&slot_id, slot)| {
-            if slot.enabled {
-                return None;
+    // 2b. Reconcile disabled `DrmOutputSlot`s against the new CRTC allocation:
+    // - Demote into `overflow_connectors` (dropping its `DrmSurface`) if another connector claimed
+    //   its CRTC OR if this connector was rescued onto a *different* CRTC (Step 3 then recreates
+    //   it cleanly on the new CRTC).
+    // - Re-enable in-place if this disabled slot was rescued (e.g. last active output disconnected)
+    //   and allocated its existing `slot.crtc`.
+    let mut demote_disabled_slots: Vec<(OutputId, DiscoveredConnector)> = Vec::new();
+    let mut rescue_disabled_slots: Vec<OutputId> = Vec::new();
+    for (&slot_id, slot) in &rt.outputs {
+        if slot.enabled {
+            continue;
+        }
+        match classify_disabled_slot_reconcile_action(slot.connector, slot.crtc, &allocated_map) {
+            DisabledSlotReconcileAction::DemoteToOverflow => {
+                if let Some(&disc) = connected_by_handle.get(&slot.connector) {
+                    demote_disabled_slots.push((slot_id, disc.clone()));
+                }
             }
-            let reassigned = allocations
-                .iter()
-                .any(|&(conn, crtc)| crtc == slot.crtc && conn != slot.connector);
-            if !reassigned {
-                return None;
+            DisabledSlotReconcileAction::RescueInPlace => {
+                rescue_disabled_slots.push(slot_id);
             }
-            let disc = connected_by_handle.get(&slot.connector).copied()?.clone();
-            Some((slot_id, disc))
-        })
-        .collect();
-    for (slot_id, disc) in reassigned_disabled_slots {
+            DisabledSlotReconcileAction::KeepDisabled => {}
+        }
+    }
+    for (slot_id, disc) in demote_disabled_slots {
         if let Some(mut slot) = rt.outputs.remove(&slot_id) {
+            let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
             slot.hw_cursor.release();
             slot.ctm.reset(&rt.drm, slot.crtc);
             slot.gamma.reset(&rt.drm, slot.crtc);
             rt.crtc_to_output.remove(&slot.crtc);
             drop(slot);
+            flush_overlay_frame_dones(&rt.state, overlay_dones);
             rt.state.set_output_gamma_size(slot_id, 0);
             rt.overflow_connectors.insert(slot_id, disc);
         }
+    }
+    for slot_id in rescue_disabled_slots {
+        let mut gamma_size = 0_u32;
+        if let Some(slot) = rt.outputs.get_mut(&slot_id) {
+            slot.enabled = true;
+            slot.hw_cursor.reinitialize();
+            slot.current_frame = None;
+            slot.pending_frame = None;
+            slot.vblank_pending = false;
+            slot.last_night_light_sync = None;
+            slot.first_frame = true;
+            slot.needs_redraw = true;
+            gamma_size = slot.gamma.gamma_size();
+            info!(
+                output_id = ?slot_id,
+                connector = %slot.name,
+                crtc = ?slot.crtc,
+                "rescued previously disabled DRM output slot after last active display disconnected"
+            );
+        }
+        if let Some(mut summary) = rt.state.outputs.get(slot_id).map(|m| m.info.clone())
+            && !summary.enabled
+        {
+            summary.enabled = true;
+            if let Err(err) = rt.state.reconfigure_output(slot_id, summary) {
+                warn!(
+                    output_id = ?slot_id,
+                    error = %err,
+                    "failed to re-enable rescued DRM output in OutputRegistry"
+                );
+            }
+        }
+        rt.state.set_output_gamma_size(slot_id, gamma_size);
     }
 
     // 3. Promote any overflow connector that now received a free CRTC.
@@ -3770,6 +3910,19 @@ fn send_visible_frame_callbacks_for_output(
     }
 }
 
+/// Emits deferred `kylver_shell_panel_v1.frame_done` acknowledgements for promoted KMS overlay
+/// panels that are still alive, preventing shell clients from stalling when a pending VBlank is
+/// cancelled or completed.
+fn flush_overlay_frame_dones(state: &KylverState, dones: Vec<(PanelId, u32, u32)>) {
+    for (panel_id, slot_idx, frame_seq) in dones {
+        if let Some(panel) = state.shell.panel(panel_id)
+            && panel.resource.is_alive()
+        {
+            panel.resource.frame_done(slot_idx, frame_seq);
+        }
+    }
+}
+
 /// Flushes deferred `kylver_shell_panel_v1.frame_done` and rune-surface acknowledgements after
 /// `output_id` completes its VBlank swap.
 fn flush_panel_frame_dones_for_output(state: &mut KylverState, _output_id: OutputId) {
@@ -4261,13 +4414,39 @@ fn try_direct_scanout_frame_for_slot(
             rt.state.shell.queue_frame_done(pid, slot_idx, frame_seq);
         }
         if overlays.is_empty() && cursor_was_active {
-            slot.hw_cursor.disable_after_error();
+            if slot.hw_cursor.handle_atomic_commit_error() {
+                debug!(
+                    connector = %slot.name,
+                    ?output_transform,
+                    "hardware cursor plane rejected rotated atomic commit during Direct Scanout; downgraded cursor to pre-rotated sprite"
+                );
+            }
             return Err(DirectScanoutFallbackReason::SoftwareCursorActive);
         }
         if !overlays.is_empty() {
+            if output_transform != OutputTransform::Normal {
+                for assignment in overlays {
+                    if let Some(supported) = slot
+                        .overlay_plane_supported_transforms
+                        .get_mut(assignment.plane_index)
+                    {
+                        supported.retain(|&t| t != output_transform);
+                    }
+                }
+                debug!(
+                    connector = %slot.name,
+                    ?output_transform,
+                    overlay_count = overlays.len(),
+                    "cached rejected non-Normal transform on DRM overlay planes to prevent per-frame atomic commit failures"
+                );
+            }
             return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
                 OverlayBlockerKind::HudOrOsd,
             ));
+        }
+        if primary_transform_plan.kms_transform != Transform::Normal {
+            slot.primary_plane_supported_transforms
+                .retain(|&t| t != output_transform);
         }
         return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
     }
@@ -5137,9 +5316,9 @@ fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
     }
     let px = state.pointer_location.x;
     let py = state.pointer_location.y;
-    let has_fullscreen = state.core.has_active_fullscreen();
 
-    // 1. Above-window visible shell panels (excluding click-through HUDs).
+    // 1. Above-window visible shell panels (excluding click-through HUDs), hit-tested in each
+    //    panel's owning output-local coordinate space (mirroring `KylverState::panel_at_layer`).
     for panel in state.shell.visible_panels_front_to_back() {
         if panel.role == PanelRole::Hud {
             continue;
@@ -5147,10 +5326,22 @@ fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
         if matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom) {
             continue;
         }
+        let (out_x, out_y, has_fullscreen) = if let Some(out) = state.panel_output(panel) {
+            if !out.is_independent() {
+                continue;
+            }
+            (
+                f64::from(out.logical_rect.x),
+                f64::from(out.logical_rect.y),
+                state.core.has_fullscreen_on_output(out.id),
+            )
+        } else {
+            (0.0, 0.0, state.core.has_active_fullscreen())
+        };
         if has_fullscreen && panel.layer != PanelLayer::Overlay {
             continue;
         }
-        if panel.geometry.contains(px, py) {
+        if panel.geometry.contains(px - out_x, py - out_y) {
             return true;
         }
     }
@@ -5393,11 +5584,18 @@ fn queue_composited_planes(
             Ok(false)
         }
         Err(err) if cursor_active && !drm_surface.is_legacy() => {
-            warn!(
-                error = %err,
-                "DRM atomic commit with hardware cursor plane failed; falling back to software cursor"
-            );
-            hw_cursor.disable_after_error();
+            let downgraded_rotation = hw_cursor.handle_atomic_commit_error();
+            if downgraded_rotation {
+                warn!(
+                    error = %err,
+                    "DRM atomic commit with rotated hardware cursor plane failed; downgrading cursor to pre-rotated sprite"
+                );
+            } else {
+                warn!(
+                    error = %err,
+                    "DRM atomic commit with hardware cursor plane failed; falling back to software cursor"
+                );
+            }
             let disable_cursor = hw_cursor.atomic_plane_state();
             queue_direct_scanout_planes(
                 drm_surface,
@@ -6841,6 +7039,15 @@ fn plan_drm_output_change_dispatch(
     }
 }
 
+/// Orders a batch of queued [`PendingOutputChange`] requests so CRTC disables (`!enabled`)
+/// execute before CRTC enables (`enabled`) while preserving relative order within each group.
+///
+/// Prevents transient CRTC exhaustion when an atomic layout update simultaneously disables a
+/// higher-`OutputId` active head and enables a lower-`OutputId` CRTC-starved overflow head.
+fn order_pending_output_changes(changes: &mut [PendingOutputChange]) {
+    changes.sort_by_key(|change| change.enabled);
+}
+
 fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     let dispatch_slots: Vec<DrmOutputDispatchSlot> = rt
         .state
@@ -6930,6 +7137,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     let mut mode_switched = false;
     let mut actual_mode_info: Option<(u32, u32, u32)> = None;
     let mut clear_overlay_cache = false;
+    let mut pending_overlay_dones = Vec::new();
 
     if let Some(slot) = rt.outputs.get_mut(&target_id) {
         if disable_crtc {
@@ -6940,14 +7148,14 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.pending_frame = None;
             slot.vblank_pending = false;
             slot.active_overlay_planes.clear();
-            slot.pending_overlay_frame_dones.clear();
+            pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
             slot.last_frame_direct_scanout = false;
-            if let Err(err) = slot.drm_surface.reset_state() {
+            if let Err(err) = slot.drm_surface.clear() {
                 warn!(
                     output_id = ?target_id,
                     connector = %slot.name,
                     error = %err,
-                    "failed to reset DRM surface state while disabling output slot"
+                    "failed to clear/power off DRM surface while disabling output slot"
                 );
             }
             slot.enabled = false;
@@ -7034,6 +7242,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.hw_cursor.reinitialize();
                 slot.current_frame = None;
                 slot.pending_frame = None;
+                pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 slot.vblank_pending = false;
                 slot.first_frame = true;
                 clear_overlay_cache = true;
@@ -7045,6 +7254,8 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.needs_redraw = true;
         }
     }
+
+    flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
 
     if clear_overlay_cache {
         rt.overlay_fb_cache.clear();
@@ -8470,6 +8681,444 @@ mod tests {
         assert_eq!(
             plan_drm_output_change_dispatch(&slots, &unknown),
             DrmOutputChangeDispatchPlan::UnknownOutput
+        );
+    }
+
+    #[test]
+    fn order_pending_output_changes_places_disables_before_enables_stably() {
+        use super::order_pending_output_changes;
+        use crate::monitors::PendingOutputChange;
+
+        let make_change = |name: &str, enabled: bool| PendingOutputChange {
+            name: name.to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            transform: 0,
+            x: 0,
+            y: 0,
+            enabled,
+            mirror_of: None,
+        };
+
+        let mut batch = vec![
+            make_change("DP-1", true),
+            make_change("DP-2", true),
+            make_change("HDMI-A-1", false),
+            make_change("DP-3", false),
+        ];
+
+        order_pending_output_changes(&mut batch);
+
+        let ordered: Vec<(&str, bool)> =
+            batch.iter().map(|c| (c.name.as_str(), c.enabled)).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("HDMI-A-1", false),
+                ("DP-3", false),
+                ("DP-1", true),
+                ("DP-2", true),
+            ],
+            "disables must execute before enables while preserving relative order within each group"
+        );
+    }
+
+    #[test]
+    fn hardware_cursor_rotation_fallback_preserves_availability_and_swaps_nonsquare_dst_axes() {
+        use kylver_gpu::OutputTransform;
+        use smithay::utils::Transform;
+
+        use super::{
+            PlaneTransformPlan, downgrade_cursor_transform_support,
+            resolve_plane_transform_for_buffer,
+        };
+
+        let cursor_handle = plane::Handle::from(NonZeroU32::new(61).expect("non-zero plane"));
+        let cursor_fb = framebuffer::Handle::from(NonZeroU32::new(91).expect("non-zero fb"));
+        let mut tracker = AtomicCursorPlaneTracker::default();
+        tracker.mark_ready();
+        tracker.set_active(true);
+
+        // Non-square 64x32 cursor buffer must swap `dst` dimensions to 32x64 for 90°/270°.
+        let normal_state = build_atomic_cursor_plane_state(
+            tracker,
+            cursor_handle,
+            Some((cursor_fb, 64, 32)),
+            (400, 300),
+            (2, 4),
+            Transform::Normal,
+        )
+        .expect("normal cursor plane state");
+        let normal_cfg = normal_state.config.expect("normal config");
+        assert_eq!((normal_cfg.dst.size.w, normal_cfg.dst.size.h), (64, 32));
+
+        let rot90_state = build_atomic_cursor_plane_state(
+            tracker,
+            cursor_handle,
+            Some((cursor_fb, 64, 32)),
+            (400, 300),
+            (2, 4),
+            Transform::_90,
+        )
+        .expect("90-deg rotated cursor plane state");
+        let rot90_cfg = rot90_state.config.expect("90-deg config");
+        assert_eq!((rot90_cfg.dst.size.w, rot90_cfg.dst.size.h), (32, 64));
+
+        let rot270_state = build_atomic_cursor_plane_state(
+            tracker,
+            cursor_handle,
+            Some((cursor_fb, 64, 32)),
+            (400, 300),
+            (2, 4),
+            Transform::_270,
+        )
+        .expect("270-deg rotated cursor plane state");
+        let rot270_cfg = rot270_state.config.expect("270-deg config");
+        assert_eq!((rot270_cfg.dst.size.w, rot270_cfg.dst.size.h), (32, 64));
+
+        // When an atomic commit with `Transform::_90` fails, downgrading cursor transform support
+        // shrinks `supported_transforms` to `[Normal]` without disabling `tracker.available`, so
+        // the next redraw pre-rotates via `CursorSprite::transformed` and commits `Normal`.
+        let mut supported = vec![
+            OutputTransform::Normal,
+            OutputTransform::Rotate90,
+            OutputTransform::Rotate180,
+            OutputTransform::Rotate270,
+        ];
+        assert!(downgrade_cursor_transform_support(
+            &mut supported,
+            Transform::_90
+        ));
+        assert_eq!(supported, vec![OutputTransform::Normal]);
+        assert!(tracker.available);
+        assert_eq!(
+            resolve_plane_transform_for_buffer(
+                OutputTransform::Normal,
+                OutputTransform::Rotate90,
+                &supported,
+            ),
+            PlaneTransformPlan {
+                kms_transform: Transform::Normal,
+                pre_rotate: OutputTransform::Rotate90,
+            }
+        );
+
+        // Once already downgraded to `Transform::Normal`, a subsequent error returns `false` so
+        // the caller escalates to full software cursor fallback.
+        assert!(!downgrade_cursor_transform_support(
+            &mut supported,
+            Transform::Normal
+        ));
+    }
+
+    #[test]
+    fn pointer_obstructed_above_windows_uses_panel_output_local_coords_on_secondary_monitor() {
+        use std::collections::HashMap;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_core::{OutputId, Size};
+        use kylver_protocol::{
+            ipc::OutputSummary,
+            wayland::client::{
+                kylver_shell_manager_v1::{
+                    self, KylverShellManagerV1, PanelLayer as ClientLayer, PanelRole as ClientRole,
+                },
+                kylver_shell_panel_v1::{self, KylverShellPanelV1},
+            },
+        };
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_compositor::{self, WlCompositor},
+                wl_output::{self, WlOutput},
+                wl_registry::{self, WlRegistry},
+                wl_surface::{self, WlSurface as ClientWlSurface},
+            },
+        };
+
+        use super::pointer_obstructed_above_windows;
+        use crate::state::{ClientState, KylverState};
+
+        #[derive(Default)]
+        struct SecondaryPanelClient {
+            compositor: Option<WlCompositor>,
+            manager: Option<KylverShellManagerV1>,
+            outputs: Vec<(u32, WlOutput)>,
+            output_names: HashMap<u32, String>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for SecondaryPanelClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _conn: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "kylver_shell_manager_v1" => {
+                            state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_output" => {
+                            let output =
+                                registry.bind::<WlOutput, _, _>(name, version.min(4), qh, name);
+                            state.outputs.push((name, output));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        impl Dispatch<WlCompositor, ()> for SecondaryPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<ClientWlSurface, ()> for SecondaryPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &ClientWlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<WlOutput, u32> for SecondaryPanelClient {
+            fn event(
+                state: &mut Self,
+                _: &WlOutput,
+                event: wl_output::Event,
+                global_id: &u32,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_output::Event::Name { name } = event {
+                    state.output_names.insert(*global_id, name);
+                }
+            }
+        }
+
+        impl Dispatch<KylverShellManagerV1, ()> for SecondaryPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &KylverShellManagerV1,
+                _: kylver_shell_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<KylverShellPanelV1, ()> for SecondaryPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &KylverShellPanelV1,
+                _: kylver_shell_panel_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-drm-secondary-panel-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("create KylverState");
+
+        let out2_id = state.add_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1920,
+            y: 0,
+            ..OutputSummary::default()
+        });
+        assert_eq!(out2_id, OutputId(2));
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell client");
+
+        let conn = Connection::from_socket(client_sock).expect("client Connection");
+        let mut queue = conn.new_event_queue::<SecondaryPanelClient>();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut client = SecondaryPanelClient::default();
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<SecondaryPanelClient>,
+                    client: &mut SecondaryPanelClient| {
+            for _ in 0..8 {
+                conn.flush().expect("client flush");
+                display.dispatch_clients(state).expect("server dispatch");
+                display.flush_clients().expect("server flush");
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("client dispatch");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let wl_out2 = client
+            .outputs
+            .iter()
+            .find(|(id, _)| client.output_names.get(id).map(String::as_str) == Some("DP-2"))
+            .map(|(_, o)| o.clone())
+            .expect("wl_output for DP-2");
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+
+        // Pin a visible top bar to secondary monitor DP-2 (origin x=1920) with output-local
+        // geometry `(0, 0, 1920, 36)`.
+        let surf = compositor.create_surface(&qh, ());
+        let panel = manager.create_panel(
+            &surf,
+            Some(&wl_out2),
+            ClientRole::Bar,
+            ClientLayer::Bar,
+            "bar:DP-2".to_owned(),
+            &qh,
+            (),
+        );
+        panel.set_geometry(0, 0, 1920, 36);
+        panel.set_visible(1);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Pointer at `(100, 18)` is on primary monitor (x < 1920) and must NOT hit DP-2's bar.
+        state.pointer_location = (100.0, 18.0).into();
+        assert!(
+            !pointer_obstructed_above_windows(&state),
+            "primary monitor pointer must not falsely hit secondary monitor panel at local (0, 0)"
+        );
+
+        // Pointer at `(2020, 18)` (`1920 + 100`, y=18) lies inside DP-2's bar -> obstructed!
+        state.pointer_location = (2020.0, 18.0).into();
+        assert!(
+            pointer_obstructed_above_windows(&state),
+            "pointer inside secondary monitor bar must report obstruction"
+        );
+
+        // Pointer at `(2020, 200)` lies below DP-2's bar -> unobstructed.
+        state.pointer_location = (2020.0, 200.0).into();
+        assert!(!pointer_obstructed_above_windows(&state));
+    }
+
+    #[test]
+    fn reconcile_disabled_slots_rescues_last_disabled_slot_and_demotes_crtc_mismatch() {
+        use std::collections::HashMap;
+
+        use super::{
+            ConnectorCrtcCandidate, DisabledSlotReconcileAction, allocate_connector_crtcs,
+            classify_disabled_slot_reconcile_action,
+        };
+
+        let c1 = test_crtc(1);
+        let c2 = test_crtc(2);
+        let dp1 = test_connector(101);
+        let hdmi1 = test_connector(102);
+
+        // 1. Last active monitor (`dp1`) disconnects; remaining disabled `hdmi1` (holding `c2`) is
+        //    rescued by `allocate_connector_crtcs` onto `c2` -> `RescueInPlace`.
+        let rescued_same_crtc: HashMap<_, _> = allocate_connector_crtcs(
+            &[ConnectorCrtcCandidate {
+                connector: hdmi1,
+                name: "HDMI-A-1".to_owned(),
+                possible_crtcs: vec![c2],
+            }],
+            &[],
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            classify_disabled_slot_reconcile_action(hdmi1, c2, &rescued_same_crtc),
+            DisabledSlotReconcileAction::RescueInPlace
+        );
+
+        // 2. Last active monitor (`dp1`) disconnects; remaining disabled `hdmi1` (holding `c2`) is
+        //    rescued onto freed `c1` (different CRTC!) -> `DemoteToOverflow` so Step 3 recreates
+        //    its `DrmSurface` cleanly on `c1`.
+        let rescued_new_crtc: HashMap<_, _> = allocate_connector_crtcs(
+            &[ConnectorCrtcCandidate {
+                connector: hdmi1,
+                name: "HDMI-A-1".to_owned(),
+                possible_crtcs: vec![c1, c2],
+            }],
+            &[],
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(rescued_new_crtc.get(&hdmi1), Some(&c1));
+        assert_eq!(
+            classify_disabled_slot_reconcile_action(hdmi1, c2, &rescued_new_crtc),
+            DisabledSlotReconcileAction::DemoteToOverflow
+        );
+
+        // 3. Another active connector (`dp1`) claims disabled `hdmi1`'s CRTC `c2` ->
+        //    `DemoteToOverflow`.
+        let claimed_by_other = HashMap::from([(dp1, c2)]);
+        assert_eq!(
+            classify_disabled_slot_reconcile_action(hdmi1, c2, &claimed_by_other),
+            DisabledSlotReconcileAction::DemoteToOverflow
+        );
+
+        // 4. Another active connector drives `c1` while disabled `hdmi1` remains unallocated on
+        //    `c2` -> `KeepDisabled`.
+        let keep_disabled = HashMap::from([(dp1, c1)]);
+        assert_eq!(
+            classify_disabled_slot_reconcile_action(hdmi1, c2, &keep_disabled),
+            DisabledSlotReconcileAction::KeepDisabled
         );
     }
 }
