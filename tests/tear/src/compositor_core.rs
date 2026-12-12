@@ -145,10 +145,13 @@ impl Host for CoreHost {
         app.post_check_err = None;
         let pre_overview = app.state.overview().clone();
         let pre_active_ws = app.state.active_workspace();
+        let pre_active_layout = app.state.active_layout_id().to_owned();
         let pre_prev_ws = app.state.prev_workspace();
         let is_close_confirm = matches!(action, CoreAction::CloseOverview { confirm: true });
         let is_close_cancel = matches!(action, CoreAction::CloseOverview { confirm: false });
         let is_ws_prev = matches!(action, CoreAction::FocusWorkspacePrevious);
+        let is_same_ws_switch =
+            matches!(action, CoreAction::SwitchWorkspace(ws) if ws.max(1) == pre_active_ws);
 
         let core_action = match action {
             CoreAction::AddWindow => {
@@ -218,6 +221,17 @@ impl Host for CoreHost {
             CoreAction::SetTopInset(inset) => Action::SetTopInset(inset),
         };
         app.last_effects = reduce(&mut app.state, core_action);
+
+        // Switching to the already-active workspace via hotkey (Mod+1..5) must never swap layout.
+        if is_same_ws_switch && app.state.active_layout_id() != pre_active_layout {
+            app.post_check_err = Some((
+                "switch-same-workspace-no-layout-cycle".to_owned(),
+                format!(
+                    "SwitchWorkspace({pre_active_ws}) unexpectedly changed layout from {pre_active_layout} to {}",
+                    app.state.active_layout_id()
+                ),
+            ));
+        }
 
         // Critical invariant: while overview is active, never emit ConfigureWindow size changes.
         if app.state.is_overview_active()

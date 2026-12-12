@@ -7,17 +7,18 @@ use crate::tokens::{
 };
 use crate::wallpaper::WallpaperFit;
 
-/// Canonical slug of the default built-in dark theme.
-pub const DEFAULT_PRESET_NAME: &str = "kylver-dark";
+/// Canonical slug of the default built-in Kylver theme (Arctic Dusk).
+pub const DEFAULT_PRESET_NAME: &str = "kylver";
 
 /// Ordered list of all bundled preset slugs.
 pub const BUNDLED_PRESET_NAMES: &[&str] = &[
+    "kylver",
     "kylver-dark",
+    "kylver-light",
     "tokyo-night",
     "catppuccin-mocha",
     "nord",
     "gruvbox-dark",
-    "kylver-light",
 ];
 
 /// Returns the canonical list of bundled preset names.
@@ -30,12 +31,13 @@ pub const fn bundled_preset_names() -> &'static [&'static str] {
 #[must_use]
 pub fn bundled_presets() -> Vec<SemanticTokens> {
     vec![
+        kylver(),
         kylver_dark(),
+        kylver_light(),
         tokyo_night(),
         catppuccin_mocha(),
         nord(),
         gruvbox_dark(),
-        kylver_light(),
     ]
 }
 
@@ -44,17 +46,71 @@ pub fn bundled_presets() -> Vec<SemanticTokens> {
 pub fn preset_by_name(name: &str) -> Option<SemanticTokens> {
     let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
     match normalized.as_str() {
+        "kylver" => Some(kylver()),
         "kylver-dark" => Some(kylver_dark()),
+        "kylver-light" => Some(kylver_light()),
         "tokyo-night" => Some(tokyo_night()),
         "catppuccin-mocha" => Some(catppuccin_mocha()),
         "nord" => Some(nord()),
         "gruvbox-dark" => Some(gruvbox_dark()),
-        "kylver-light" => Some(kylver_light()),
         _ => None,
     }
 }
 
-/// Canonical dark-first Kylver default preset (`kylver-dark`).
+/// Canonical default Kylver preset (`kylver` — Arctic Dusk).
+///
+/// Modeled on Everforest Dark Medium's low-glare luminosity and contrast ramp,
+/// hue-shifted into calm maritime blue-slate tones with arctic twilight accents.
+#[must_use]
+pub fn kylver() -> SemanticTokens {
+    SemanticTokens {
+        name: "kylver".to_owned(),
+        is_light: false,
+        base_radius: 4.0,
+        roundness: 1.0,
+        decoration: DEFAULT_DECORATION_ID.to_owned(),
+        wallpaper: None,
+        wallpaper_fit: WallpaperFit::Cover,
+        surface: SurfaceTokens {
+            base: Rgba::from_rgb8(0x28, 0x36, 0x41),
+            raised: Rgba::from_rgb8(0x30, 0x3f, 0x4b),
+            bar: Rgba::from_rgba8(0x1f, 0x2a, 0x35, 0xf8),
+            elevated: Rgba::from_rgb8(0x39, 0x48, 0x54),
+            overlay: Rgba::from_rgba8(0x28, 0x36, 0x41, 0xf2),
+            accent: Rgba::from_rgb8(0x73, 0xba, 0xde),
+            scrim: Rgba::from_rgba8(0x0f, 0x18, 0x21, 0x94),
+        },
+        border: BorderTokens {
+            subtle: Rgba::from_rgb8(0x39, 0x48, 0x54),
+            base: Rgba::from_rgb8(0x48, 0x59, 0x66),
+            accent: Rgba::from_rgb8(0x73, 0xba, 0xde),
+            danger: Rgba::from_rgb8(0xe4, 0x7f, 0x84),
+        },
+        text: TextTokens {
+            strong: Rgba::from_rgb8(0xd2, 0xde, 0xe4),
+            base: Rgba::from_rgb8(0xbb, 0xc9, 0xd2),
+            muted: Rgba::from_rgb8(0x90, 0xa3, 0xaf),
+            accent: Rgba::from_rgb8(0x7a, 0xc0, 0xe2),
+            danger: Rgba::from_rgb8(0xe4, 0x7f, 0x84),
+            warning: Rgba::from_rgb8(0xdc, 0xbb, 0x7f),
+            success: Rgba::from_rgb8(0x8b, 0xc5, 0x9a),
+        },
+        space: SpaceTokens::dark_default(),
+        typography: TypeTokens::default(),
+        motion: MotionTokens::dark_default(),
+        transparency: TransparencyTokens::dark_default(),
+        effects: SurfaceEffectsTokens {
+            shadow_blur: 22.0,
+            shadow_spread: -1.0,
+            shadow_offset_y: 7.0,
+            glow_blur: 0.0,
+            glow_spread: 0.0,
+            ..SurfaceEffectsTokens::dark_default()
+        },
+    }
+}
+
+/// High-contrast dark Kylver variant (`kylver-dark`).
 #[must_use]
 pub fn kylver_dark() -> SemanticTokens {
     SemanticTokens::dark_default()

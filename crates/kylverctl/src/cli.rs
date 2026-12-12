@@ -502,8 +502,8 @@ pub enum ThemeSubcommand {
     /// Reload TOML theme files from disk and broadcast updates atomically.
     Reload,
 
-    /// Switch to a named theme preset (bundled presets include `kylver-dark`, `kylver-light`,
-    /// `tokyo-night`, `catppuccin-mocha`, `nord`, `gruvbox-dark`).
+    /// Switch to a named theme preset (bundled presets include `kylver`, `kylver-dark`,
+    /// `kylver-light`, `tokyo-night`, `catppuccin-mocha`, `nord`, `gruvbox-dark`).
     Set {
         /// Theme or preset name.
         #[arg(value_name = "NAME", value_parser = parse_non_empty)]

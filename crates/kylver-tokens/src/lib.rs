@@ -23,7 +23,8 @@ pub use loader::{
 };
 pub use presets::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, bundled_preset_names, bundled_presets,
-    catppuccin_mocha, gruvbox_dark, kylver_dark, kylver_light, nord, preset_by_name, tokyo_night,
+    catppuccin_mocha, gruvbox_dark, kylver, kylver_dark, kylver_light, nord, preset_by_name,
+    tokyo_night,
 };
 pub use tokens::{
     BorderTokens, DEFAULT_DECORATION_ID, DEFAULT_WORKSPACE_SLIDE_GAP, MAX_ROUNDNESS,
@@ -148,7 +149,7 @@ mod tests {
     #[test]
     fn bundled_presets_lookup_polarity_and_readability() {
         let presets = bundled_presets();
-        assert_eq!(presets.len(), 6);
+        assert_eq!(presets.len(), 7);
         assert_eq!(presets.len(), bundled_preset_names().len());
 
         for name in bundled_preset_names() {
@@ -174,12 +175,42 @@ mod tests {
             Some("tokyo-night".to_owned())
         );
         assert!(preset_by_name("does-not-exist").is_none());
+        assert_eq!(preset_by_name("kylver"), Some(SemanticTokens::default()));
+        assert!(!preset_by_name("kylver").expect("default preset").is_light);
         assert!(
             preset_by_name("kylver-light")
                 .expect("light preset")
                 .is_light
         );
         assert!(!preset_by_name("kylver-dark").expect("dark preset").is_light);
+
+        // Verify `kylver` (Arctic Dusk) preserves Everforest Dark Medium's luminance ramp
+        // and low-glare high-legibility contrast across surfaces, text, and maritime accent.
+        let k = kylver();
+        assert!(
+            (k.surface.bar.luminance() - 0.0221).abs() < 0.002,
+            "bar luminance should match Everforest bg_dim"
+        );
+        assert!(
+            (k.surface.base.luminance() - 0.0342).abs() < 0.002,
+            "base luminance should match Everforest bg0"
+        );
+        assert!(
+            (k.surface.raised.luminance() - 0.0470).abs() < 0.002,
+            "raised luminance should match Everforest bg1"
+        );
+        assert!(
+            (k.surface.elevated.luminance() - 0.0616).abs() < 0.002,
+            "elevated luminance should match Everforest bg2"
+        );
+        assert!(
+            (k.text.base.luminance() - 0.5714).abs() < 0.01,
+            "text.base luminance should match Everforest fg"
+        );
+        assert!(k.surface.base.contrast_ratio(k.text.base) >= 7.0);
+        assert!(k.surface.base.contrast_ratio(k.text.muted) >= 4.5);
+        assert!(k.surface.base.contrast_ratio(k.surface.accent) >= 4.5);
+        assert!(k.surface.base.b > k.surface.base.r && k.surface.base.b > k.surface.base.g);
     }
 
     #[test]
@@ -265,12 +296,12 @@ animations_enabled = false
         assert_eq!(snap.active_preset, "nord");
         assert_eq!(snap.tokens, nord());
 
-        // Malformed system + missing user falls back cleanly to built-in dark_default.
+        // Malformed system + missing user falls back cleanly to built-in default preset (`kylver`).
         fs::write(&system_path, "[[[broken").expect("write malformed system theme");
         let fallback =
             load_merged_from_paths(Some(&system_path), Some(&dir.path().join("missing.toml")));
-        assert_eq!(fallback.active_preset, "kylver-dark");
-        assert_eq!(fallback.tokens, SemanticTokens::dark_default());
+        assert_eq!(fallback.active_preset, DEFAULT_PRESET_NAME);
+        assert_eq!(fallback.tokens, SemanticTokens::default());
 
         // Strict parser still surfaces InvalidToml for callers that want diagnostics.
         assert!(matches!(
@@ -375,15 +406,15 @@ animations_enabled = false
     }
 
     #[test]
-    fn canonical_default_toml_matches_dark_default() {
+    fn canonical_default_toml_matches_kylver_default() {
         let default_toml_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/themes/default.toml");
         let ov = ThemeOverride::from_toml_file(&default_toml_path)
             .expect("data/themes/default.toml must parse cleanly");
-        let mut tokens = SemanticTokens::dark_default();
+        let mut tokens = SemanticTokens::default();
         let preset = ov.apply_to(&mut tokens);
-        assert_eq!(preset.as_deref(), Some("kylver-dark"));
-        assert_eq!(tokens, SemanticTokens::dark_default());
+        assert_eq!(preset.as_deref(), Some(DEFAULT_PRESET_NAME));
+        assert_eq!(tokens, SemanticTokens::default());
         assert_eq!(
             tokens.motion.workspace_slide_gap,
             DEFAULT_WORKSPACE_SLIDE_GAP

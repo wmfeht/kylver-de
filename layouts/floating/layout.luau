@@ -1,8 +1,9 @@
 --!strict
 
 -- Bundled `kylver.floating` layout plugin.
--- Arranges windows as cascaded free-floating panes (centered for a single window, diagonal cascade
--- for multiple windows) and raises the focused window cleanly above its peers.
+-- Arranges all workspace windows (including pinned floating windows) as free-floating panes with
+-- click-to-focus (`hover_focusable = false`) and a unified MRU z-order stack so pinned floating
+-- windows never override z-index in floating mode.
 
 type Rect = {
 	x: number,
@@ -16,6 +17,8 @@ type Anchor = {
 	y: number,
 }
 
+type DecorationStyle = "none" | "tiling_border" | "tab_strip" | "floating_titlebar"
+
 type WindowPose = {
 	rect: Rect,
 	scale: number?,
@@ -23,7 +26,9 @@ type WindowPose = {
 	rotation: number?,
 	z_index: number?,
 	opacity: number?,
-	decorations: string?,
+	decorations: DecorationStyle?,
+	hidden: boolean?,
+	hover_focusable: boolean?,
 }
 
 type LayoutWindow = {
@@ -32,9 +37,15 @@ type LayoutWindow = {
 	focused: boolean,
 	weight: number,
 	committed: { width: number, height: number },
+	app_id: string,
+	title: string,
+	floating: boolean,
+	fullscreen: boolean,
+	floating_rect: Rect?,
 }
 
 type LayoutContext = {
+	workspace: number,
 	output: { width: number, height: number },
 	gaps: { outer: number, inner: number, top_inset: number? },
 	master_ratio: number,
@@ -42,6 +53,27 @@ type LayoutContext = {
 	windows: { LayoutWindow },
 	defaults: { [string]: any },
 }
+
+type LayoutEvent =
+	| { type: "window_added", id: number, app_id: string, title: string }
+	| { type: "window_removed", id: number }
+	| { type: "window_focused", id: number?, prev_id: number? }
+	| { type: "window_floating_changed", id: number, floating: boolean }
+	| { type: string, [string]: any }
+
+type FloatingWorkspaceState = {
+	version: number,
+	z_order: { number },
+}
+
+local STATE_VERSION = 1
+
+local function is_finite(value: any): boolean
+	return type(value) == "number"
+		and value == value
+		and value ~= math.huge
+		and value ~= -math.huge
+end
 
 local function clamp(value: number, lo: number, hi: number): number
 	if value < lo then
@@ -56,13 +88,183 @@ local function round(value: number): number
 	return math.floor(value + 0.5)
 end
 
+local function ordered_sequence_values(tbl: any): { any }
+	local out: { any } = {}
+	if type(tbl) ~= "table" then
+		return out
+	end
+	local seq_len = #tbl
+	if seq_len > 0 then
+		for i = 1, seq_len do
+			local v = tbl[i]
+			if v ~= nil then
+				table.insert(out, v)
+			end
+		end
+		return out
+	end
+	local entries: { { idx: number, val: any } } = {}
+	for k, v in pairs(tbl) do
+		local n: number? = nil
+		if type(k) == "number" then
+			n = k
+		elseif type(k) == "string" then
+			n = tonumber(k)
+		end
+		if is_finite(n) then
+			local num = n :: number
+			if num >= 1 and math.floor(num) == num then
+				table.insert(entries, { idx = num, val = v })
+			end
+		end
+	end
+	table.sort(entries, function(a, b)
+		return a.idx < b.idx
+	end)
+	for i = 1, #entries do
+		table.insert(out, entries[i].val)
+	end
+	return out
+end
+
+local function get_focused_id(ctx: LayoutContext): number?
+	if ctx.focused_id ~= nil then
+		return ctx.focused_id
+	end
+	for i = 1, #ctx.windows do
+		if ctx.windows[i].focused then
+			return ctx.windows[i].id
+		end
+	end
+	return nil
+end
+
+local function promote_to_top(z_order: { number }, id: number)
+	for i = #z_order, 1, -1 do
+		if z_order[i] == id then
+			if i == #z_order then
+				return
+			end
+			table.remove(z_order, i)
+			break
+		end
+	end
+	table.insert(z_order, id)
+end
+
+local function remove_from_stack(z_order: { number }, id: number)
+	for i = #z_order, 1, -1 do
+		if z_order[i] == id then
+			table.remove(z_order, i)
+		end
+	end
+end
+
+local function reconcile_z_order(
+	state: FloatingWorkspaceState,
+	ctx: LayoutContext,
+	promote_id: number?
+)
+	local valid: { [number]: boolean } = {}
+	for i = 1, #ctx.windows do
+		valid[ctx.windows[i].id] = true
+	end
+
+	local next_order: { number } = {}
+	local seen: { [number]: boolean } = {}
+	for i = 1, #state.z_order do
+		local id = state.z_order[i]
+		if valid[id] and not seen[id] then
+			seen[id] = true
+			table.insert(next_order, id)
+		end
+	end
+
+	for i = 1, #ctx.windows do
+		local id = ctx.windows[i].id
+		if not seen[id] then
+			seen[id] = true
+			table.insert(next_order, id)
+		end
+	end
+
+	state.z_order = next_order
+
+	if promote_id ~= nil and valid[promote_id] then
+		promote_to_top(state.z_order, promote_id)
+	end
+end
+
 local FloatingLayout = {}
 
-function FloatingLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
+function FloatingLayout.init_workspace(_ctx: LayoutContext): FloatingWorkspaceState
+	return {
+		version = STATE_VERSION,
+		z_order = {},
+	}
+end
+
+function FloatingLayout.migrate_workspace(saved: any, ctx: LayoutContext): FloatingWorkspaceState
+	local state = FloatingLayout.init_workspace(ctx)
+	if type(saved) ~= "table" then
+		return state
+	end
+
+	local raw_order = ordered_sequence_values(saved.z_order)
+	local seen: { [number]: boolean } = {}
+	for i = 1, #raw_order do
+		local raw_id = raw_order[i]
+		if is_finite(raw_id) then
+			local id = round(raw_id)
+			if id >= 1 and not seen[id] then
+				seen[id] = true
+				table.insert(state.z_order, id)
+			end
+		end
+	end
+
+	return state
+end
+
+function FloatingLayout.on_event(
+	state: FloatingWorkspaceState,
+	event: LayoutEvent,
+	ctx: LayoutContext
+): (FloatingWorkspaceState, any)
+	if event.type == "window_added" then
+		reconcile_z_order(state, ctx, event.id)
+	elseif event.type == "window_removed" then
+		remove_from_stack(state.z_order, event.id)
+		reconcile_z_order(state, ctx, get_focused_id(ctx))
+	elseif event.type == "window_focused" then
+		reconcile_z_order(state, ctx, event.id)
+	elseif event.type == "window_floating_changed" then
+		-- Toggling a window's pinned-floating flag must not override z-order in floating mode.
+		reconcile_z_order(state, ctx, get_focused_id(ctx))
+	end
+	return state, nil
+end
+
+function FloatingLayout.compute(
+	ctx: LayoutContext,
+	state_opt: FloatingWorkspaceState?
+): { [number]: WindowPose }
 	local poses: { [number]: WindowPose } = {}
 	local count = #ctx.windows
 	if count == 0 then
 		return poses
+	end
+
+	local state: FloatingWorkspaceState = if state_opt ~= nil
+		then state_opt
+		else FloatingLayout.init_workspace(ctx)
+
+	local focused_id = get_focused_id(ctx)
+	reconcile_z_order(state, ctx, focused_id)
+
+	local z_by_id: { [number]: number } = {}
+	for idx = 1, #state.z_order do
+		z_by_id[state.z_order[idx]] = idx
 	end
 
 	local top_inset = if type(ctx.gaps.top_inset) == "number"
@@ -98,24 +300,35 @@ function FloatingLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 
 	for i = 1, count do
 		local win = ctx.windows[i]
-		local is_focused = win.focused or (win.id == ctx.focused_id)
-		local offset_idx = (i - 1) % 6
-		local x = clamp(base_x + offset_idx * step, origin_x, origin_x + slack_x)
-		local y = clamp(base_y + offset_idx * step, origin_y, origin_y + slack_y)
-
-		poses[win.id] = {
+		local rect: Rect
+		if win.floating_rect ~= nil then
+			rect = {
+				x = win.floating_rect.x,
+				y = win.floating_rect.y,
+				width = math.max(1, win.floating_rect.width),
+				height = math.max(1, win.floating_rect.height),
+			}
+		else
+			local offset_idx = (i - 1) % 6
+			local x = clamp(base_x + offset_idx * step, origin_x, origin_x + slack_x)
+			local y = clamp(base_y + offset_idx * step, origin_y, origin_y + slack_y)
 			rect = {
 				x = x,
 				y = y,
 				width = win_w,
 				height = win_h,
-			},
+			}
+		end
+
+		poses[win.id] = {
+			rect = rect,
 			scale = 1.0,
 			anchor = { x = 0.5, y = 0.5 },
 			rotation = 0.0,
-			z_index = if is_focused then 50 else i,
+			z_index = z_by_id[win.id] or i,
 			opacity = 1.0,
 			decorations = "floating_titlebar",
+			hover_focusable = false,
 		}
 	end
 

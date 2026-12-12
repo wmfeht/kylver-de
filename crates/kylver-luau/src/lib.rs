@@ -11,6 +11,7 @@ pub mod ext_watcher;
 pub mod host_bridge;
 pub mod keybinds;
 pub mod layout;
+pub mod layout_config;
 pub mod manifest;
 pub mod sandbox;
 pub mod view_node;
@@ -45,6 +46,7 @@ pub use layout::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
     DEFAULT_SCROLL_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin,
 };
+pub use layout_config::{WorkspaceLayoutConfig, default_layouts_config_path};
 pub use manifest::{Capability, DefaultValue, FocusPolicy, PluginKind, PluginManifest};
 pub use sandbox::{DEFAULT_DECORATION_BUDGET, DEFAULT_LAYOUT_BUDGET};
 pub use view_node::{
@@ -83,6 +85,7 @@ mod tests {
                 title: String::new(),
                 floating: false,
                 fullscreen: false,
+                floating_rect: None,
             })
             .collect();
         LayoutInput {
@@ -881,6 +884,174 @@ function M.init_workspace(ctx)"#,
         let reset_ws1 = reg.compute(&ws1_in).expect("compute reset ws1");
         assert_eq!(reset_ws1[&WindowId(1)].rect.x, 0.0);
         assert!(!reset_ws1[&WindowId(2)].hidden);
+    }
+
+    #[test]
+    fn floating_layout_disables_hover_focus_and_unifies_z_order_for_pinned_floating_windows() {
+        use kylver_core::{Action, CompositorState, Rect, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut reg =
+            LayoutPluginRegistry::discover(vec![layouts_root], Some(DEFAULT_FLOATING_LAYOUT_ID));
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: reg.ordered_layout_ids(),
+                default_layout: DEFAULT_FLOATING_LAYOUT_ID.to_owned(),
+            },
+            Some(&mut reg),
+        );
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        for id in [w1, w2, w3] {
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+        }
+
+        // Pin w2 as floating with explicit bounds.
+        let pinned_rect = Rect::new(320.0, 140.0, 500.0, 360.0);
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w2,
+                rect: pinned_rect,
+            },
+            Some(&mut reg),
+        );
+
+        // Every window in floating mode (both regular and pinned floating) must disable hover focus.
+        for id in [w1, w2, w3] {
+            let win = state.window(id).expect("window");
+            assert!(
+                !win.desired_pose.hover_focusable,
+                "floating layout must emit hover_focusable = false for {id:?}"
+            );
+            assert_eq!(
+                win.desired_pose.decorations,
+                DecorationStyle::FloatingTitlebar
+            );
+        }
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, pinned_rect);
+
+        // Focusing regular w1 must raise w1 strictly above pinned floating w2 and w3.
+        let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+        let z1 = state.window(w1).expect("w1").desired_pose.z_index;
+        let z2 = state.window(w2).expect("w2").desired_pose.z_index;
+        let z3 = state.window(w3).expect("w3").desired_pose.z_index;
+        assert!(
+            z1 > z2 && z1 > z3,
+            "regular focused w1 (z={z1}) must rise above pinned floating w2 (z={z2}) and w3 (z={z3})"
+        );
+
+        // Focusing w3 keeps MRU order: w3 > w1 > w2.
+        let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w3 }, Some(&mut reg));
+        let z1 = state.window(w1).expect("w1").desired_pose.z_index;
+        let z2 = state.window(w2).expect("w2").desired_pose.z_index;
+        let z3 = state.window(w3).expect("w3").desired_pose.z_index;
+        assert!(
+            z3 > z1 && z1 > z2,
+            "MRU stack expected z3 ({z3}) > z1 ({z1}) > z2 ({z2})"
+        );
+
+        // Focusing pinned floating w2 brings it to top: w2 > w3 > w1.
+        let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w2 }, Some(&mut reg));
+        let z1 = state.window(w1).expect("w1").desired_pose.z_index;
+        let z2 = state.window(w2).expect("w2").desired_pose.z_index;
+        let z3 = state.window(w3).expect("w3").desired_pose.z_index;
+        assert!(z2 > z3 && z3 > z1);
+
+        // Hot-reload must preserve exact MRU z-order and hover_focusable = false.
+        reg.rescan_and_reload();
+        let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut reg));
+        assert_eq!(state.window(w1).expect("w1").desired_pose.z_index, z1);
+        assert_eq!(state.window(w2).expect("w2").desired_pose.z_index, z2);
+        assert_eq!(state.window(w3).expect("w3").desired_pose.z_index, z3);
+        for id in [w1, w2, w3] {
+            assert!(!state.window(id).expect("win").desired_pose.hover_focusable);
+        }
+    }
+
+    #[test]
+    fn tiling_layouts_own_pinned_floating_z_index_and_hover_focus() {
+        use kylver_core::{Action, CompositorState, Rect, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        for layout_id in [
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_SCROLL_LAYOUT_ID,
+        ] {
+            let mut reg =
+                LayoutPluginRegistry::discover(vec![layouts_root.clone()], Some(layout_id));
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: reg.ordered_layout_ids(),
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+
+            let pinned_rect = Rect::new(260.0, 120.0, 480.0, 320.0);
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFloatingRect {
+                    id: w2,
+                    rect: pinned_rect,
+                },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+
+            let p1 = &state.window(w1).expect("w1").desired_pose;
+            let p2 = &state.window(w2).expect("w2").desired_pose;
+            let p3 = &state.window(w3).expect("w3").desired_pose;
+
+            assert_eq!(
+                p2.rect, pinned_rect,
+                "{layout_id} must preserve pinned floating_rect"
+            );
+            assert_eq!(p2.decorations, DecorationStyle::FloatingTitlebar);
+            assert!(
+                p2.hover_focusable,
+                "{layout_id} pinned floating should be hover_focusable"
+            );
+            assert!(
+                p2.z_index > p1.z_index && p2.z_index > p3.z_index,
+                "{layout_id} pinned floating w2 (z={}) must sit above tiled w1 (z={}) and w3 (z={})",
+                p2.z_index,
+                p1.z_index,
+                p3.z_index
+            );
+
+            // Switching to floating mode must immediately drop the pinned z-index override and
+            // disable hover focus for all windows.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetWorkspaceLayout(DEFAULT_FLOATING_LAYOUT_ID.to_owned()),
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+            let fp1 = &state.window(w1).expect("w1").desired_pose;
+            let fp2 = &state.window(w2).expect("w2").desired_pose;
+            assert!(!fp1.hover_focusable && !fp2.hover_focusable);
+            assert!(
+                fp1.z_index > fp2.z_index,
+                "switching {layout_id} -> floating must let focused w1 (z={}) rise above pinned floating w2 (z={})",
+                fp1.z_index,
+                fp2.z_index
+            );
+        }
     }
 
     #[test]

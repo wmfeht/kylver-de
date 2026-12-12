@@ -200,7 +200,7 @@ fn resolve_theme_recursive(
         && let Ok(ov) = ThemeOverride::from_toml_file(&path)
     {
         visited.insert(slug.clone());
-        let mut tokens = SemanticTokens::dark_default();
+        let mut tokens = SemanticTokens::default();
         let _ = ov.apply_to_with_visited(&mut tokens, dirs, visited);
         if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
             tokens.name = slug.clone();
@@ -730,12 +730,12 @@ pub struct ThemeSnapshot {
     pub tokens: SemanticTokens,
     /// Monotonically increasing revision counter bumped on every reload or update.
     pub revision: u64,
-    /// Active built-in preset slug (`"kylver-dark"` by default).
+    /// Active built-in preset slug (`"kylver"` by default).
     pub active_preset: String,
 }
 
 /// Loads layered theme overrides from `system_path` and `user_path` onto the built-in default
-/// (`kylver-dark`), resolving named themes from companion `themes/` directories alongside each
+/// (`kylver`), resolving named themes from companion `themes/` directories alongside each
 /// path.
 ///
 /// Missing, unreadable, or malformed TOML files are skipped gracefully so a broken edit never
@@ -770,7 +770,7 @@ pub fn load_merged_from_paths_with_state(
     themes_dirs: &[PathBuf],
     wallpaper_state_path: Option<&Path>,
 ) -> ThemeSnapshot {
-    let mut tokens = SemanticTokens::dark_default();
+    let mut tokens = SemanticTokens::default();
     let mut active_preset = DEFAULT_PRESET_NAME.to_owned();
     let mut user_overrode_wallpaper = false;
 
@@ -821,7 +821,7 @@ pub struct ThemeStore {
 
 impl Default for ThemeStore {
     fn default() -> Self {
-        Self::new(SemanticTokens::dark_default())
+        Self::new(SemanticTokens::default())
     }
 }
 

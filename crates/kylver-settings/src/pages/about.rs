@@ -17,7 +17,7 @@ use crate::host::ExtensionHealth;
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the About & Diagnostics page.
-pub const SEARCH_KEYWORDS: &str = "about diagnostics version kylver smithay vulkan wgpu rune memfd luau extensions active disabled errors paths theme.toml themes shell.toml keybinds.toml pins.toml workflows layouts decorations shortcut kylverctl reload all reset defaults maintenance";
+pub const SEARCH_KEYWORDS: &str = "about diagnostics version kylver smithay vulkan wgpu rune memfd luau extensions active disabled errors paths theme.toml themes shell.toml keybinds.toml layouts.toml pins.toml workflows layouts decorations shortcut kylverctl reload all reset defaults maintenance";
 
 /// Returns `true` if `needle` (already lowercased) matches any entry on this page.
 #[must_use]
@@ -35,6 +35,7 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
         &d.themes_dir,
         &d.shell_config_path,
         &d.keybinds_path,
+        &d.layouts_config_path,
         &d.pins_path,
         &d.workflows_dir,
         &d.layouts_dir,
@@ -243,7 +244,7 @@ fn config_paths_section(
     let diag = &state.diagnostics;
     let c = &look.kit.c;
 
-    let entries: [(&str, &str, &str, PathBuf, bool); 9] = [
+    let entries: [(&str, &str, &str, PathBuf, bool); 10] = [
         (
             "about-path-theme",
             "theme.toml",
@@ -270,6 +271,13 @@ fn config_paths_section(
             "keybinds.toml",
             "Declarative keybind chord overrides and window resize step.",
             diag.keybinds_path.clone(),
+            false,
+        ),
+        (
+            "about-path-layouts-config",
+            "layouts.toml",
+            "Persisted per-workspace window layout selections.",
+            diag.layouts_config_path.clone(),
             false,
         ),
         (

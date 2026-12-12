@@ -479,7 +479,7 @@ pub struct SemanticTokens {
 
 impl Default for SemanticTokens {
     fn default() -> Self {
-        Self::dark_default()
+        crate::presets::kylver()
     }
 }
 
@@ -513,7 +513,7 @@ impl SemanticTokens {
         let decoration = self.decoration.trim();
         Self {
             name: if name.is_empty() {
-                "kylver-dark".to_owned()
+                crate::presets::DEFAULT_PRESET_NAME.to_owned()
             } else {
                 name.to_owned()
             },

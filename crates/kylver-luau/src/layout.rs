@@ -242,6 +242,7 @@ impl LuauLayoutPlugin {
     /// Returns [`LuauError`] if execution fails, times out, or returns malformed pose data.
     pub fn compute_poses(&mut self, input: &LayoutInput) -> Result<LayoutOutput, LuauError> {
         let plugin_id = self.manifest.id.as_str();
+        let default_hover_focusable = self.manifest.focus_policy == FocusPolicy::Hover;
         let workspace = input.workspace.max(1);
         let budget = self.budget;
 
@@ -265,7 +266,7 @@ impl LuauLayoutPlugin {
                 pending_snapshots,
             )?;
             let raw_poses: Table = compute.call((ctx, state_val))?;
-            parse_layout_output(plugin_id, &raw_poses, input)
+            parse_layout_output(plugin_id, &raw_poses, input, default_hover_focusable)
         })
     }
 
@@ -1205,7 +1206,7 @@ fn build_layout_ctx(lua: &Lua, input: &LayoutInput, defaults_tbl: Table) -> mlua
 
     let windows = lua.create_table_with_capacity(input.windows.len(), 0)?;
     for (idx, win) in input.windows.iter().enumerate() {
-        let entry = lua.create_table_with_capacity(0, 9)?;
+        let entry = lua.create_table_with_capacity(0, 10)?;
         entry.set("id", win.id.0)?;
         entry.set("order", idx + 1)?; // 1-based for idiomatic Luau
         entry.set("focused", win.focused)?;
@@ -1220,6 +1221,18 @@ fn build_layout_ctx(lua: &Lua, input: &LayoutInput, defaults_tbl: Table) -> mlua
         committed.set("height", win.committed_size.height)?;
         committed.set_readonly(true);
         entry.set("committed", committed)?;
+
+        if let Some(fr) = win.floating_rect {
+            let rect_tbl = lua.create_table_with_capacity(0, 4)?;
+            rect_tbl.set("x", f64::from(fr.x))?;
+            rect_tbl.set("y", f64::from(fr.y))?;
+            rect_tbl.set("width", f64::from(fr.width))?;
+            rect_tbl.set("height", f64::from(fr.height))?;
+            rect_tbl.set_readonly(true);
+            entry.set("floating_rect", rect_tbl)?;
+        } else {
+            entry.set("floating_rect", Value::Nil)?;
+        }
 
         entry.set_readonly(true);
         windows.set(idx + 1, entry)?;
@@ -1514,17 +1527,29 @@ fn parse_layout_output(
     plugin_id: &str,
     table: &Table,
     input: &LayoutInput,
+    default_hover_focusable: bool,
 ) -> mlua::Result<LayoutOutput> {
     let mut out = LayoutOutput::new();
     for win in &input.windows {
         let pose_val: Value = table.get(win.id.0)?;
-        let Value::Table(pose_tbl) = pose_val else {
-            return Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}` omitted pose table for window {}",
-                win.id.0
-            )));
-        };
-        out.insert(win.id, parse_window_pose(plugin_id, &pose_tbl)?);
+        match pose_val {
+            Value::Table(pose_tbl) => {
+                out.insert(
+                    win.id,
+                    parse_window_pose(plugin_id, &pose_tbl, default_hover_focusable)?,
+                );
+            }
+            Value::Nil if win.floating => {
+                // Allow custom/legacy tiling plugins to omit poses for pinned floating windows;
+                // `kylver-core` applies its floating fallback only for omitted floating windows.
+            }
+            _ => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "plugin `{plugin_id}` omitted pose table for window {}",
+                    win.id.0
+                )));
+            }
+        }
     }
     Ok(out)
 }
@@ -1567,7 +1592,7 @@ fn parse_overview_result(
                 id.0
             )));
         }
-        poses.insert(id, parse_window_pose(plugin_id, &pose_tbl)?);
+        poses.insert(id, parse_window_pose(plugin_id, &pose_tbl, false)?);
     }
 
     Ok(OverviewLayout {
@@ -1577,7 +1602,11 @@ fn parse_overview_result(
     })
 }
 
-fn parse_window_pose(plugin_id: &str, pose_tbl: &Table) -> mlua::Result<WindowPose> {
+fn parse_window_pose(
+    plugin_id: &str,
+    pose_tbl: &Table,
+    default_hover_focusable: bool,
+) -> mlua::Result<WindowPose> {
     let rect_tbl: Table = pose_tbl.get("rect")?;
     let x = read_finite_f32(&rect_tbl, "x", 0.0)?;
     let y = read_finite_f32(&rect_tbl, "y", 0.0)?;
@@ -1591,7 +1620,7 @@ fn parse_window_pose(plugin_id: &str, pose_tbl: &Table) -> mlua::Result<WindowPo
     let hidden = pose_tbl.get::<Option<bool>>("hidden")?.unwrap_or(false);
     let hover_focusable = pose_tbl
         .get::<Option<bool>>("hover_focusable")?
-        .unwrap_or(true);
+        .unwrap_or(default_hover_focusable);
 
     let anchor = match pose_tbl.get::<Option<Table>>("anchor")? {
         Some(anchor_tbl) => Anchor {
@@ -1744,6 +1773,7 @@ mod tests {
                     title: "terminal".to_owned(),
                     floating: false,
                     fullscreen: false,
+                    floating_rect: None,
                 },
                 LayoutWindow {
                     id: WindowId(2),
@@ -1755,6 +1785,7 @@ mod tests {
                     title: "browser".to_owned(),
                     floating: false,
                     fullscreen: false,
+                    floating_rect: None,
                 },
             ],
         }
@@ -1997,7 +2028,7 @@ return M
         assert_eq!(hit[&WindowId(1)].rect.y, 1.0);
 
         type InputMutation = (&'static str, fn(&mut LayoutInput));
-        let mutations: [InputMutation; 15] = [
+        let mutations: [InputMutation; 16] = [
             ("workspace", |i| i.workspace = 2),
             ("output_size", |i| i.output_size = Size::new(2560, 1440)),
             ("top_inset", |i| i.top_inset = 40),
@@ -2015,6 +2046,9 @@ return M
             ("app_id", |i| i.windows[0].app_id = "alacritty".to_owned()),
             ("win_focused", |i| i.windows[0].focused = false),
             ("floating", |i| i.windows[0].floating = true),
+            ("floating_rect", |i| {
+                i.windows[0].floating_rect = Some(Rect::new(40.0, 50.0, 500.0, 400.0));
+            }),
             ("fullscreen", |i| i.windows[0].fullscreen = true),
             ("windows_len", |i| {
                 i.windows.push(LayoutWindow {
@@ -2027,6 +2061,7 @@ return M
                     title: "extra".to_owned(),
                     floating: false,
                     fullscreen: false,
+                    floating_rect: None,
                 });
             }),
         ];
@@ -2213,7 +2248,7 @@ return M
         );
 
         // Bundled stateless layouts also return defaults/None cleanly.
-        for name in ["master", "dwindle", "floating"] {
+        for name in ["master", "dwindle"] {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../layouts")
                 .join(name);

@@ -148,6 +148,7 @@ pub enum OtherLayoutAction {
     MoveDir(LayoutDir),
     SwapMaster,
     ToggleFloating,
+    SetFloatingRect { id: u64, x: i32, y: i32, w: i32, h: i32 },
     ToggleFullscreen,
     SwitchFocusFloatingTiling,
     ResizeMaster(i32),
@@ -279,6 +280,10 @@ impl Host for OtherLayoutHost {
             OtherLayoutAction::MoveDir(d) => Action::MoveDirection(d.into()),
             OtherLayoutAction::SwapMaster => Action::SwapMaster,
             OtherLayoutAction::ToggleFloating => Action::ToggleFocusedFloating,
+            OtherLayoutAction::SetFloatingRect { id, x, y, w, h } => Action::SetFloatingRect {
+                id: WindowId(id),
+                rect: Rect::new(x as f32, y as f32, w as f32, h as f32),
+            },
             OtherLayoutAction::ToggleFullscreen => Action::ToggleFullscreen,
             OtherLayoutAction::SwitchFocusFloatingTiling => {
                 Action::SwitchFocusBetweenFloatingAndTiling
@@ -315,11 +320,22 @@ impl Host for OtherLayoutHost {
                 let check_poses = !app.state.is_overview_active()
                     && app.state.active_grab().is_none()
                     && !app.state.snap_tiled_springs();
-                let before_poses: BTreeMap<WindowId, Rect> = app
+                let before_poses: BTreeMap<WindowId, (Rect, i32, bool)> = app
                     .state
                     .active_workspace_window_order()
                     .into_iter()
-                    .filter_map(|id| app.state.window(id).map(|w| (id, w.desired_pose.rect)))
+                    .filter_map(|id| {
+                        app.state.window(id).map(|w| {
+                            (
+                                id,
+                                (
+                                    w.desired_pose.rect,
+                                    w.desired_pose.z_index,
+                                    w.desired_pose.hover_focusable,
+                                ),
+                            )
+                        })
+                    })
                     .collect();
                 let snaps = app
                     .engine
@@ -344,12 +360,21 @@ impl Host for OtherLayoutHost {
                             Some(&mut app.engine),
                         );
                         if check_poses {
-                            let after_poses: BTreeMap<WindowId, Rect> = app
+                            let after_poses: BTreeMap<WindowId, (Rect, i32, bool)> = app
                                 .state
                                 .active_workspace_window_order()
                                 .into_iter()
                                 .filter_map(|id| {
-                                    app.state.window(id).map(|w| (id, w.desired_pose.rect))
+                                    app.state.window(id).map(|w| {
+                                        (
+                                            id,
+                                            (
+                                                w.desired_pose.rect,
+                                                w.desired_pose.z_index,
+                                                w.desired_pose.hover_focusable,
+                                            ),
+                                        )
+                                    })
                                 })
                                 .collect();
                             if before_poses != after_poses {
@@ -432,7 +457,14 @@ impl Test for LuauOtherLayoutsTest {
         let ids: Vec<u64> = app.state.window_order().iter().map(|id| id.0).collect();
         for &id in &ids {
             out.push(Choice::exact(OtherLayoutAction::RemoveWindow(id)));
-            out.push(Choice::exact(OtherLayoutAction::FocusWindow(id)));
+            out.push(Choice::exact(OtherLayoutAction::FocusWindow(id)).weight(2));
+            out.push(Choice::exact(OtherLayoutAction::SetFloatingRect {
+                id,
+                x: 160,
+                y: 90,
+                w: 480,
+                h: 320,
+            }));
             out.push(Choice::exact(OtherLayoutAction::BeginMove {
                 id,
                 x: 400,
@@ -612,8 +644,16 @@ impl Test for LuauOtherLayoutsTest {
             if active_layout == DEFAULT_DWINDLE_LAYOUT_ID
                 || active_layout == DEFAULT_MASTER_LAYOUT_ID
             {
-                // Pairwise non-overlapping tiled windows!
+                // Pairwise non-overlapping tiled windows, all hover_focusable = true!
                 for i in 0..tiled.len() {
+                    if let Some(tw) = state.window(tiled[i].0)
+                        && !tw.desired_pose.hover_focusable
+                    {
+                        return Err(Failure::assert(
+                            "tiling-hover-focusable",
+                            format!("{active_layout}: tiled {:?} must have hover_focusable=true", tiled[i].0),
+                        ));
+                    }
                     for j in (i + 1)..tiled.len() {
                         if rects_overlap_strict(tiled[i].1, tiled[j].1) {
                             return Err(Failure::assert(
@@ -630,23 +670,85 @@ impl Test for LuauOtherLayoutsTest {
                         }
                     }
                 }
+                // Pinned floating windows in tiling layouts sit strictly above all tiled windows
+                // and remain hover-focusable; if focused, highest among all non-fullscreen windows.
+                let max_tiled_z = active_ws_windows
+                    .iter()
+                    .filter(|(_, w)| !w.floating)
+                    .map(|(_, w)| w.desired_pose.z_index)
+                    .max();
+                for &(id, w) in &active_ws_windows {
+                    if w.floating {
+                        if !w.desired_pose.hover_focusable {
+                            return Err(Failure::assert(
+                                "tiling-pinned-floating-hover-focusable",
+                                format!("{active_layout}: pinned floating {id:?} must have hover_focusable=true"),
+                            ));
+                        }
+                        if let Some(mtz) = max_tiled_z
+                            && w.desired_pose.z_index <= mtz
+                        {
+                            return Err(Failure::assert(
+                                "tiling-pinned-floating-above-tiled",
+                                format!(
+                                    "{active_layout}: pinned floating {id:?} z={} must exceed max tiled z={mtz}",
+                                    w.desired_pose.z_index
+                                ),
+                            ));
+                        }
+                        if state.focused_window() == Some(id) {
+                            for &(oid, ow) in &active_ws_windows {
+                                if oid != id && w.desired_pose.z_index <= ow.desired_pose.z_index {
+                                    return Err(Failure::assert(
+                                        "tiling-focused-floating-on-top",
+                                        format!(
+                                            "{active_layout}: focused pinned floating {id:?} z={} <= {oid:?} z={}",
+                                            w.desired_pose.z_index, ow.desired_pose.z_index
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             } else if active_layout == DEFAULT_FLOATING_LAYOUT_ID {
-                // In floating layout, focused non-floating window should have highest z_index among layout-placed windows
+                // In floating layout:
+                // 1. No window (regular OR pinned floating) is hover-focusable.
+                // 2. Z-indices are strictly unique across all active-workspace windows.
+                // 3. Focused window (regular OR pinned floating) has strictly highest z_index
+                //    among ALL active-workspace windows (pinned floating never overrides z-index).
+                let mut seen_z = BTreeSet::new();
+                for &(id, w) in &active_ws_windows {
+                    if w.desired_pose.hover_focusable {
+                        return Err(Failure::assert(
+                            "floating-no-hover-focus",
+                            format!(
+                                "floating layout window {id:?} (pinned={}) must have hover_focusable=false",
+                                w.floating
+                            ),
+                        ));
+                    }
+                    if !seen_z.insert(w.desired_pose.z_index) {
+                        return Err(Failure::assert(
+                            "floating-unique-z-index",
+                            format!(
+                                "floating layout duplicate z_index={} on {id:?}",
+                                w.desired_pose.z_index
+                            ),
+                        ));
+                    }
+                }
                 if let Some(fid) = state.focused_window()
                     && let Some(fwin) = state.window(fid)
-                    && !fwin.floating
                 {
                     let fz = fwin.desired_pose.z_index;
-                    for &(id, _) in &tiled {
-                        if id != fid
-                            && let Some(owin) = state.window(id)
-                            && fz < owin.desired_pose.z_index
-                        {
+                    for &(id, owin) in &active_ws_windows {
+                        if id != fid && fz <= owin.desired_pose.z_index {
                             return Err(Failure::assert(
                                 "floating-focused-on-top",
                                 format!(
-                                    "focused {fid:?} z={fz} < unfocused {id:?} z={}",
-                                    owin.desired_pose.z_index
+                                    "focused {fid:?} (pinned={}) z={fz} <= unfocused {id:?} (pinned={}) z={}",
+                                    fwin.floating, owin.floating, owin.desired_pose.z_index
                                 ),
                             ));
                         }

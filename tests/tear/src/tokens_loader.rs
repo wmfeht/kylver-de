@@ -933,6 +933,7 @@ impl Test for TokensLoaderTest {
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<TokensAction>> {
         let mut out = Vec::new();
         for preset in [
+            "kylver",
             "kylver-dark",
             "tokyo-night",
             "Nord",

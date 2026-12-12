@@ -837,6 +837,7 @@ impl Test for SettingsStateTest {
             Choice::exact(SettingsAction::SetThemeQuery("dark".to_owned())),
             Choice::exact(SettingsAction::SetThemeFilter(1)),
             Choice::exact(SettingsAction::SetThemeFilter(2)),
+            Choice::exact(SettingsAction::SetThemePreset("kylver".to_owned())),
             Choice::exact(SettingsAction::SetThemePreset("kylver-light".to_owned())),
             Choice::exact(SettingsAction::SetThemePreset("kylver-dark".to_owned())),
             Choice::exact(SettingsAction::SetThemePreset("no-such-theme".to_owned())),

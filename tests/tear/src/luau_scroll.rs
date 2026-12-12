@@ -609,6 +609,54 @@ impl Test for LuauScrollTest {
                     }
                 }
             }
+
+            // Pinned floating windows in `kylver.scroll` sit strictly above all non-fullscreen
+            // tiled windows and remain hover-focusable.
+            let active_non_fs: Vec<_> = s
+                .active_workspace_window_order()
+                .into_iter()
+                .filter_map(|id| s.window(id))
+                .filter(|w| !w.fullscreen)
+                .collect();
+            let max_tiled_z = active_non_fs
+                .iter()
+                .filter(|w| !w.floating)
+                .map(|w| w.desired_pose.z_index)
+                .max();
+            for &w in &active_non_fs {
+                if w.floating {
+                    if !w.desired_pose.hover_focusable {
+                        return Err(Failure::assert(
+                            "scroll-pinned-floating-hover-focusable",
+                            format!("scroll pinned floating {:?} must have hover_focusable=true", w.id),
+                        ));
+                    }
+                    if let Some(mtz) = max_tiled_z
+                        && w.desired_pose.z_index <= mtz
+                    {
+                        return Err(Failure::assert(
+                            "scroll-pinned-floating-above-tiled",
+                            format!(
+                                "scroll pinned floating {:?} z={} <= max tiled z={mtz}",
+                                w.id, w.desired_pose.z_index
+                            ),
+                        ));
+                    }
+                    if s.focused_window() == Some(w.id) {
+                        for &ow in &active_non_fs {
+                            if ow.id != w.id && w.desired_pose.z_index <= ow.desired_pose.z_index {
+                                return Err(Failure::assert(
+                                    "scroll-focused-floating-on-top",
+                                    format!(
+                                        "scroll focused pinned floating {:?} z={} <= {:?} z={}",
+                                        w.id, w.desired_pose.z_index, ow.id, ow.desired_pose.z_index
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 1. Focus must exist and belong to the active workspace.

@@ -148,6 +148,16 @@ pub enum LuauError {
     #[error("failed to serialize keybinds.toml: {0}")]
     KeybindsSerialize(#[from] toml::ser::Error),
 
+    /// Parsing `layouts.toml` failed.
+    #[error("invalid layouts config at {path}: {source}")]
+    LayoutConfigParse {
+        /// Path to the malformed `layouts.toml`.
+        path: PathBuf,
+        /// Underlying TOML parse error.
+        #[source]
+        source: toml::de::Error,
+    },
+
     /// A declarative keybind override contained an invalid chord syntax.
     #[error("invalid key chord `{chord}`: {message}")]
     InvalidKeyChord {

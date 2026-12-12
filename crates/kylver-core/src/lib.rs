@@ -8,7 +8,7 @@ pub mod layout_contract;
 pub mod overview;
 pub mod spring;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use decoration::{
     BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,
@@ -191,12 +191,12 @@ impl WindowPose {
     }
 }
 
-/// Snapshot of a single tiled window passed into a [`LayoutEngine`].
+/// Snapshot of a single workspace window passed into a [`LayoutEngine`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutWindow {
     /// Window identifier.
     pub id: WindowId,
-    /// Zero-based slot index in the tiled order (`0` is master in master-stack layouts).
+    /// Zero-based slot index in workspace order (`0` is master in master-stack layouts).
     pub order: usize,
     /// Whether this window currently has focus.
     pub focused: bool,
@@ -208,10 +208,13 @@ pub struct LayoutWindow {
     pub app_id: String,
     /// Window title (empty when unset).
     pub title: String,
-    /// Whether this window is currently floating.
+    /// Whether this window is currently pinned floating.
     pub floating: bool,
     /// Whether this window is currently fullscreen.
     pub fullscreen: bool,
+    /// Saved floating bounds when present (for pinned floating windows or moved/resized windows
+    /// in floating layouts).
+    pub floating_rect: Option<Rect>,
 }
 
 /// Summary of a single workspace shown in the top-bar workspace switcher.
@@ -324,8 +327,7 @@ pub struct MasterFallbackLayout;
 impl LayoutEngine for MasterFallbackLayout {
     fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
         let mut poses = LayoutOutput::new();
-        let count = input.windows.len();
-        if count == 0 {
+        if input.windows.is_empty() {
             return Ok(poses);
         }
 
@@ -336,9 +338,56 @@ impl LayoutEngine for MasterFallbackLayout {
         let usable_w = (input.output_size.width - outer * 2).max(1);
         let usable_h = (input.output_size.height - top_inset - outer * 2).max(1);
 
+        if input.layout_id == FLOATING_LAYOUT_ID {
+            let count = input.windows.len();
+            let count_i32 = i32::try_from(count).unwrap_or(i32::MAX - 64);
+            let win_w =
+                ((usable_w as f32 * 0.68).round() as i32).clamp(160.min(usable_w), usable_w);
+            let win_h =
+                ((usable_h as f32 * 0.72).round() as i32).clamp(120.min(usable_h), usable_h);
+            let slack_x = (usable_w - win_w).max(0);
+            let slack_y = (usable_h - win_h).max(0);
+            let step = 36_i32;
+            let total_cx = slack_x.min(step.saturating_mul((count_i32 - 1).max(0)));
+            let total_cy = slack_y.min(step.saturating_mul((count_i32 - 1).max(0)));
+            let base_x = outer + (slack_x - total_cx) / 2;
+            let base_y = origin_y + (slack_y - total_cy) / 2;
+
+            for (idx, win) in input.windows.iter().enumerate() {
+                let idx_i32 = i32::try_from(idx).unwrap_or(0);
+                let offset_idx = idx_i32 % 6;
+                let rect = win.floating_rect.unwrap_or_else(|| {
+                    let x = (base_x + offset_idx * step).clamp(outer, outer + slack_x);
+                    let y = (base_y + offset_idx * step).clamp(origin_y, origin_y + slack_y);
+                    Rect::new(x as f32, y as f32, win_w as f32, win_h as f32)
+                });
+                let is_focused = win.focused || input.focused == Some(win.id);
+                let z_index = if is_focused {
+                    count_i32.saturating_add(10)
+                } else {
+                    idx_i32.saturating_add(1)
+                };
+                poses.insert(
+                    win.id,
+                    WindowPose {
+                        rect,
+                        z_index,
+                        decorations: DecorationStyle::FloatingTitlebar,
+                        hover_focusable: false,
+                        ..WindowPose::default()
+                    },
+                );
+            }
+            return Ok(poses);
+        }
+
+        let tiled: Vec<&LayoutWindow> = input.windows.iter().filter(|w| !w.floating).collect();
+        let floating: Vec<&LayoutWindow> = input.windows.iter().filter(|w| w.floating).collect();
+
+        let count = tiled.len();
         if count == 1 {
             poses.insert(
-                input.windows[0].id,
+                tiled[0].id,
                 WindowPose {
                     rect: Rect::new(
                         outer as f32,
@@ -348,63 +397,103 @@ impl LayoutEngine for MasterFallbackLayout {
                     ),
                     z_index: 0,
                     decorations: DecorationStyle::TilingBorder,
+                    hover_focusable: true,
                     ..WindowPose::default()
                 },
             );
-            return Ok(poses);
+        } else if count >= 2 {
+            let ratio = input.master_ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+            let avail_w = (usable_w - inner).max(2);
+            let master_w = ((avail_w as f32 * ratio).round() as i32).clamp(1, avail_w - 1);
+            let stack_w = (avail_w - master_w).max(1);
+            let stack_x = outer + master_w + inner;
+
+            poses.insert(
+                tiled[0].id,
+                WindowPose {
+                    rect: Rect::new(
+                        outer as f32,
+                        origin_y as f32,
+                        master_w as f32,
+                        usable_h as f32,
+                    ),
+                    z_index: 0,
+                    decorations: DecorationStyle::TilingBorder,
+                    hover_focusable: true,
+                    ..WindowPose::default()
+                },
+            );
+
+            let stack = &tiled[1..];
+            let stack_count = stack.len();
+            let stack_count_i32 = i32::try_from(stack_count).unwrap_or(i32::MAX);
+            let total_inner = inner.saturating_mul(stack_count_i32.saturating_sub(1));
+            let avail_h = (usable_h - total_inner).max(stack_count_i32);
+            let total_weight: f32 = stack
+                .iter()
+                .map(|w| w.weight.max(0.1))
+                .sum::<f32>()
+                .max(0.1);
+
+            let mut cur_y = origin_y;
+            for (idx, win) in stack.iter().enumerate() {
+                let idx_i32 = i32::try_from(idx).unwrap_or(0);
+                let h = if idx + 1 == stack_count {
+                    (origin_y + usable_h - cur_y).max(1)
+                } else {
+                    let frac = win.weight.max(0.1) / total_weight;
+                    ((avail_h as f32 * frac).round() as i32).max(1)
+                };
+                poses.insert(
+                    win.id,
+                    WindowPose {
+                        rect: Rect::new(stack_x as f32, cur_y as f32, stack_w as f32, h as f32),
+                        z_index: idx_i32.saturating_add(1),
+                        decorations: DecorationStyle::TilingBorder,
+                        hover_focusable: true,
+                        ..WindowPose::default()
+                    },
+                );
+                cur_y = cur_y.saturating_add(h).saturating_add(inner);
+            }
         }
 
-        let ratio = input.master_ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
-        let avail_w = (usable_w - inner).max(2);
-        let master_w = ((avail_w as f32 * ratio).round() as i32).clamp(1, avail_w - 1);
-        let stack_w = (avail_w - master_w).max(1);
-        let stack_x = outer + master_w + inner;
-
-        poses.insert(
-            input.windows[0].id,
-            WindowPose {
-                rect: Rect::new(
-                    outer as f32,
-                    origin_y as f32,
-                    master_w as f32,
-                    usable_h as f32,
-                ),
-                z_index: 0,
-                decorations: DecorationStyle::TilingBorder,
-                ..WindowPose::default()
-            },
-        );
-
-        let stack = &input.windows[1..];
-        let stack_count = stack.len();
-        let stack_count_i32 = i32::try_from(stack_count).unwrap_or(i32::MAX);
-        let total_inner = inner.saturating_mul(stack_count_i32.saturating_sub(1));
-        let avail_h = (usable_h - total_inner).max(stack_count_i32);
-        let total_weight: f32 = stack
-            .iter()
-            .map(|w| w.weight.max(0.1))
-            .sum::<f32>()
-            .max(0.1);
-
-        let mut cur_y = origin_y;
-        for (idx, win) in stack.iter().enumerate() {
+        // Pinned floating windows sit above tiled windows in tiling fallback mode.
+        let tiled_count_i32 = i32::try_from(tiled.len()).unwrap_or(0);
+        let float_count_i32 = i32::try_from(floating.len()).unwrap_or(0);
+        let float_base_z = FLOATING_BASE_Z.max(tiled_count_i32.saturating_add(10));
+        let default_fw =
+            ((usable_w as f32 * 0.65).round() as i32).clamp(160.min(usable_w), usable_w);
+        let default_fh =
+            ((usable_h as f32 * 0.68).round() as i32).clamp(120.min(usable_h), usable_h);
+        for (idx, win) in floating.iter().enumerate() {
             let idx_i32 = i32::try_from(idx).unwrap_or(0);
-            let h = if idx + 1 == stack_count {
-                (origin_y + usable_h - cur_y).max(1)
+            let rect = win.floating_rect.unwrap_or_else(|| {
+                Rect::new(
+                    (outer + (usable_w - default_fw) / 2) as f32,
+                    (origin_y + (usable_h - default_fh) / 2) as f32,
+                    default_fw as f32,
+                    default_fh as f32,
+                )
+            });
+            let is_focused = win.focused || input.focused == Some(win.id);
+            let z_index = if is_focused {
+                float_base_z
+                    .saturating_add(float_count_i32)
+                    .saturating_add(10)
             } else {
-                let frac = win.weight.max(0.1) / total_weight;
-                ((avail_h as f32 * frac).round() as i32).max(1)
+                float_base_z.saturating_add(idx_i32)
             };
             poses.insert(
                 win.id,
                 WindowPose {
-                    rect: Rect::new(stack_x as f32, cur_y as f32, stack_w as f32, h as f32),
-                    z_index: idx_i32.saturating_add(1),
-                    decorations: DecorationStyle::TilingBorder,
+                    rect,
+                    z_index,
+                    decorations: DecorationStyle::FloatingTitlebar,
+                    hover_focusable: true,
                     ..WindowPose::default()
                 },
             );
-            cur_y = cur_y.saturating_add(h).saturating_add(inner);
         }
 
         Ok(poses)
@@ -754,6 +843,12 @@ impl CompositorState {
             .unwrap_or(self.default_layout_id.as_str())
     }
 
+    /// Returns the map of explicit per-workspace layout selections (`workspace_id -> layout_id`).
+    #[must_use]
+    pub const fn workspace_layouts(&self) -> &BTreeMap<u32, String> {
+        &self.workspace_layouts
+    }
+
     /// Returns the active layout plugin ID for the currently visible workspace.
     #[must_use]
     pub fn active_layout_id(&self) -> &str {
@@ -897,22 +992,29 @@ impl CompositorState {
         None
     }
 
-    /// Builds a [`LayoutInput`] snapshot for all currently tiled windows on the active workspace.
+    /// Builds a [`LayoutInput`] snapshot for all windows on the active workspace (both tiled and
+    /// pinned floating so `.luau` layouts own focus and z-index behavior).
     #[must_use]
     pub fn layout_input(&self) -> LayoutInput {
         self.layout_input_for_workspace(self.active_workspace)
     }
 
-    /// Builds a [`LayoutInput`] snapshot for all currently tiled windows on `workspace`.
+    /// Builds a [`LayoutInput`] snapshot for all windows on `workspace` (both tiled and pinned
+    /// floating so `.luau` layouts own focus and z-index behavior).
     #[must_use]
     pub fn layout_input_for_workspace(&self, workspace: u32) -> LayoutInput {
         let mut windows = Vec::new();
         for &id in &self.order {
             if let Some(win) = self.windows.get(&id)
                 && win.workspace == workspace
-                && !win.floating
             {
                 let order = windows.len();
+                let floating_rect = win.floating_rect.or_else(|| {
+                    (win.floating
+                        && win.desired_pose.rect.width >= 1.0
+                        && win.desired_pose.rect.height >= 1.0)
+                        .then_some(win.desired_pose.rect)
+                });
                 windows.push(LayoutWindow {
                     id,
                     order,
@@ -923,6 +1025,7 @@ impl CompositorState {
                     title: win.title.clone(),
                     floating: win.floating,
                     fullscreen: win.fullscreen,
+                    floating_rect,
                 });
             }
         }
@@ -1165,7 +1268,7 @@ pub enum Action {
         fullscreen: bool,
     },
     /// Register the ordered list of discovered layout plugin IDs (and preferred default) used for
-    /// per-workspace layout cycling on repeated `Mod+<number>` presses.
+    /// Register discovered layout plugins (in canonical cycle order) and the default layout ID.
     SetAvailableLayouts {
         /// Ordered layout plugin IDs (e.g. `["kylver.master", "kylver.dwindle", "kylver.scroll"]`).
         layouts: Vec<String>,
@@ -1176,6 +1279,9 @@ pub enum Action {
     CycleWorkspaceLayout,
     /// Directly set the active workspace's layout to a registered layout plugin ID.
     SetWorkspaceLayout(String),
+    /// Replace per-workspace layout assignments (e.g. restoring or reloading persisted user
+    /// settings from `layouts.toml`). Entries for workspace `0` or unregistered layouts are ignored.
+    SetWorkspaceLayouts(BTreeMap<u32, String>),
     /// Float a window at an explicit logical rectangle (e.g. X11 dialogs/splashes or Steam popups).
     SetFloatingRect {
         /// Target window ID.
@@ -1373,7 +1479,6 @@ pub fn reduce_with_layout(
             switch_workspace_internal(
                 state,
                 target_ws,
-                true,
                 &mut layout,
                 &mut effects,
                 &mut layout_dirty,
@@ -1386,7 +1491,6 @@ pub fn reduce_with_layout(
             switch_workspace_internal(
                 state,
                 target_ws,
-                false,
                 &mut layout,
                 &mut effects,
                 &mut layout_dirty,
@@ -1397,7 +1501,6 @@ pub fn reduce_with_layout(
             switch_workspace_internal(
                 state,
                 target_ws,
-                false,
                 &mut layout,
                 &mut effects,
                 &mut layout_dirty,
@@ -1438,6 +1541,21 @@ pub fn reduce_with_layout(
                     .workspace_layouts
                     .insert(state.active_workspace, layout_id);
                 layout_dirty = true;
+            }
+        }
+        Action::SetWorkspaceLayouts(layouts) => {
+            let prev_active_layout = state.active_layout_id().to_owned();
+            let mut next = BTreeMap::new();
+            for (ws, layout_id) in layouts {
+                if ws >= 1 && state.available_layouts.iter().any(|id| id == &layout_id) {
+                    next.insert(ws, layout_id);
+                }
+            }
+            if state.workspace_layouts != next {
+                state.workspace_layouts = next;
+                if state.active_layout_id() != prev_active_layout {
+                    layout_dirty = true;
+                }
             }
         }
         Action::SetFloatingRect { id, rect } => {
@@ -1557,6 +1675,17 @@ pub fn reduce_with_layout(
                     state.drag_plugin_handled = false;
                     state.snap_tiled_springs = false;
                     state.drop_preview = None;
+                } else if let Some(ActiveGrab::Move { hovered_target, .. }) = &mut state.active_grab
+                    && *hovered_target == Some(id)
+                {
+                    *hovered_target = None;
+                } else if let Some(ActiveGrab::Resize { stack_divider, .. }) =
+                    &mut state.active_grab
+                    && stack_divider
+                        .as_ref()
+                        .is_some_and(|div| div.upper == id || div.lower == id)
+                {
+                    *stack_divider = None;
                 }
                 if was_focused {
                     state.focused = None;
@@ -1654,6 +1783,7 @@ pub fn reduce_with_layout(
                     .layout_input()
                     .windows
                     .into_iter()
+                    .filter(|w| !w.floating)
                     .map(|w| w.id)
                     .collect();
                 if let Some(idx) = tiled.iter().position(|id| *id == focused) {
@@ -1741,6 +1871,7 @@ pub fn reduce_with_layout(
                 .layout_input()
                 .windows
                 .into_iter()
+                .filter(|w| !w.floating)
                 .map(|w| w.id)
                 .collect();
             if tiled.len() >= 2
@@ -2355,7 +2486,6 @@ pub fn reduce_with_layout(
                 switch_workspace_internal(
                     state,
                     target_ws,
-                    false,
                     &mut layout,
                     &mut effects,
                     &mut layout_dirty,
@@ -2652,7 +2782,7 @@ fn apply_layout_effects(
     }
     if let Some(target) = fx.switch_workspace {
         let target_ws = target.resolve(state.active_workspace);
-        switch_workspace_internal(state, target_ws, false, layout, effects, layout_dirty);
+        switch_workspace_internal(state, target_ws, layout, effects, layout_dirty);
     }
     if let Some(focus_id) = fx.focus
         && state
@@ -2667,7 +2797,6 @@ fn apply_layout_effects(
 fn switch_workspace_internal(
     state: &mut CompositorState,
     target_ws: u32,
-    allow_cycle_if_same: bool,
     layout: &mut Option<&mut dyn LayoutEngine>,
     _effects: &mut Vec<Effect>,
     layout_dirty: &mut bool,
@@ -2724,10 +2853,6 @@ fn switch_workspace_internal(
             state.overview.manual_pan = false;
             state.overview.camera_x = 0.0;
         }
-        *layout_dirty = true;
-    } else if allow_cycle_if_same && !state.overview.active && state.available_layouts.len() > 1 {
-        // Pressing Mod+<number> for the already-active workspace cycles its layout!
-        cycle_active_workspace_layout(state);
         *layout_dirty = true;
     }
 }
@@ -2885,7 +3010,7 @@ fn close_overview_internal(
     restore_overview_saved_decorations(state);
 
     if state.active_workspace != target_ws {
-        switch_workspace_internal(state, target_ws, false, layout, effects, layout_dirty);
+        switch_workspace_internal(state, target_ws, layout, effects, layout_dirty);
     }
 
     if let Some(win_id) = target_win
@@ -3139,7 +3264,7 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
     }
 
     let input = state.layout_input();
-    let tiled_poses = if let Some(engine) = layout.as_deref_mut() {
+    let computed_poses = if let Some(engine) = layout.as_deref_mut() {
         match engine.compute(&input) {
             Ok(poses) => poses,
             Err(_) => MasterFallbackLayout.compute(&input).unwrap_or_default(),
@@ -3149,12 +3274,24 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
     };
 
     let is_floating_ws = state.is_floating_layout();
-    for (id, mut pose) in tiled_poses {
+    let mut handled_floating = BTreeSet::new();
+    for (id, mut pose) in computed_poses {
         if let Some(win) = state.windows.get_mut(&id)
-            && !win.floating
+            && win.workspace == state.active_workspace
         {
-            if is_floating_ws {
-                // Preserve user-dragged/resized floating bounds while honoring floating z-order.
+            if win.floating {
+                // Layout plugin explicitly owns pinned floating windows' pose (z_index,
+                // hover_focusable, decorations, rect).
+                if let Some(saved) = win.floating_rect
+                    && (pose.rect.width <= 1.0 || pose.rect.height <= 1.0)
+                {
+                    pose.rect = saved;
+                }
+                win.desired_pose = pose;
+                handled_floating.insert(id);
+            } else if is_floating_ws {
+                // Preserve user-dragged/resized floating bounds while honoring the layout's
+                // z-order, hover_focusable, and decorations.
                 if let Some(saved) = win.floating_rect {
                     pose.rect = saved;
                 }
@@ -3166,10 +3303,11 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
         }
     }
 
-    // Position floating windows on the active workspace above tiled windows.
-    let mut floating_z = FLOATING_BASE_Z;
+    // Fallback for custom/third-party layout plugins that omit poses for pinned floating windows.
+    let mut floating_z = if is_floating_ws { 1 } else { FLOATING_BASE_Z };
     for &id in &state.order {
-        if let Some(win) = state.windows.get_mut(&id)
+        if !handled_floating.contains(&id)
+            && let Some(win) = state.windows.get_mut(&id)
             && win.workspace == state.active_workspace
             && win.floating
             && !win.fullscreen
@@ -3184,6 +3322,7 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                 rect,
                 z_index: z,
                 decorations: DecorationStyle::FloatingTitlebar,
+                hover_focusable: !is_floating_ws,
                 ..WindowPose::default()
             };
             floating_z += 1;
@@ -3326,7 +3465,12 @@ fn compute_stack_divider_grab(
     start_rect: Rect,
     pointer_y: f32,
 ) -> Option<StackDividerGrab> {
-    let tiled = state.layout_input().windows;
+    let tiled: Vec<LayoutWindow> = state
+        .layout_input()
+        .windows
+        .into_iter()
+        .filter(|w| !w.floating)
+        .collect();
     if tiled.len() < 3 {
         // Need master + at least 2 stack windows to have a horizontal stack divider.
         return None;
@@ -3772,7 +3916,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_switch_workspace_cycles_per_workspace_layout_independently() {
+    fn switch_workspace_does_not_cycle_layout_and_cycle_action_is_per_workspace() {
         let mut state = CompositorState::new(Size::new(1000, 600));
         let _ = reduce(
             &mut state,
@@ -3788,8 +3932,12 @@ mod tests {
         assert_eq!(state.active_workspace(), 1);
         assert_eq!(state.active_layout_id(), "kylver.master");
 
-        // Repeated Mod+1 cycles workspace 1: master -> dwindle -> scroll -> master.
+        // Repeated Mod+1 (`SwitchWorkspace(1)`) must NOT cycle workspace 1's layout.
         let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // Explicit `CycleWorkspaceLayout` (bar icon click) cycles workspace 1 independently.
+        let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
         assert_eq!(state.active_layout_id(), "kylver.dwindle");
 
         // Switching to workspace 2 starts on default master without altering workspace 1.
@@ -3798,13 +3946,31 @@ mod tests {
         assert_eq!(state.active_layout_id(), "kylver.master");
         assert_eq!(state.workspace_layout_id(1), "kylver.dwindle");
 
-        // Returning to workspace 1 restores dwindle; repeating Mod+1 advances to scroll -> master.
+        // Returning to workspace 1 restores dwindle; repeating SwitchWorkspace(1) leaves it unchanged.
         let _ = reduce(&mut state, Action::SwitchWorkspace(1));
         assert_eq!(state.active_layout_id(), "kylver.dwindle");
         let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.dwindle");
+
+        // Explicit `CycleWorkspaceLayout` advances dwindle -> scroll -> master.
+        let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
         assert_eq!(state.active_layout_id(), "kylver.scroll");
-        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
         assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // `SetWorkspaceLayouts` restores persisted assignments and ignores unknown/ws-0 entries.
+        let mut restored = BTreeMap::new();
+        restored.insert(0, "kylver.scroll".to_owned());
+        restored.insert(1, "kylver.scroll".to_owned());
+        restored.insert(3, "kylver.dwindle".to_owned());
+        restored.insert(4, "kylver.unknown".to_owned());
+        let _ = reduce(&mut state, Action::SetWorkspaceLayouts(restored));
+        assert_eq!(state.workspace_layout_id(1), "kylver.scroll");
+        assert_eq!(state.workspace_layout_id(2), "kylver.master");
+        assert_eq!(state.workspace_layout_id(3), "kylver.dwindle");
+        assert_eq!(state.workspace_layout_id(4), "kylver.master");
+        assert!(!state.workspace_layouts().contains_key(&0));
+        assert!(!state.workspace_layouts().contains_key(&4));
     }
 
     #[test]
