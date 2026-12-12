@@ -78,6 +78,40 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   cargo test -p kylver-compositor --test headless_wayland "$@"
 '''
 
+[tasks.test-tear]
+description = "Run Tear model-based test suite across core, protocol, tokens, layout, workflow, extension, and service state machines"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --manifest-path tests/tear/Cargo.toml
+tear test --host ./tests/tear/target/debug/kylver-tear-models "$@"
+'''
+
+[tasks.test-tear-ui]
+description = "Run Tear model-based test suite across shell UI, settings, SSD, shell-core, and kit state machines"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --manifest-path tests/tear-ui/Cargo.toml
+tear test --host ./tests/tear-ui/target/debug/kylver-tear-ui "$@"
+'''
+
+[tasks.test-tear-compositor]
+description = "Run Tear model-based test suite across compositor and GPU state machines"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --manifest-path tests/tear-compositor/Cargo.toml
+tear test --host ./tests/tear-compositor/target/debug/kylver-tear-compositor "$@"
+'''
+
+[tasks.test-tear-all]
+description = "Run all Tear model-based test suites across the entire repository"
+depends = ["test-tear", "test-tear-ui", "test-tear-compositor"]
+
 [tasks.deny]
 description = "Check crate layering rules, licenses, advisories, and sources"
 run = "cargo deny --all-features --workspace check"
