@@ -171,6 +171,13 @@ pub fn run(mut config: CompositorConfig) -> anyhow::Result<()> {
         match session::run_session_entry(config.allow_systemd_session, Some(&signal_watcher))? {
             session::SessionEntryAction::ManagedSessionCompleted => return Ok(()),
             session::SessionEntryAction::RunInProcess => {
+                if let Some(sig) = signal_watcher.drain_signal() {
+                    info!(
+                        signal = %sig,
+                        "received shutdown signal during session bootstrap; exiting"
+                    );
+                    return Ok(());
+                }
                 // Drop bootstrap signal handlers before the backend registers its own watcher.
                 drop(signal_watcher);
                 if config.shell_ownership == ShellOwnershipMode::ExternalSystemd {
@@ -232,6 +239,7 @@ pub(crate) fn poll_shell_supervisor(
     state: &mut state::KylverState,
     socket_name: &str,
     extra_env: &[(String, String)],
+    notify_systemd: bool,
 ) -> bool {
     let now = Instant::now();
     let mut changed = false;
@@ -250,7 +258,9 @@ pub(crate) fn poll_shell_supervisor(
 
     let outcome = supervisor.poll(display_handle, socket_name, extra_env, now);
     if !matches!(outcome, SupervisorPollOutcome::Unchanged) {
-        if let SupervisorPollOutcome::CircuitOpened { crashes_in_window } = outcome {
+        if notify_systemd
+            && let SupervisorPollOutcome::CircuitOpened { crashes_in_window } = outcome
+        {
             kylver_protocol::ipc::sd_notify_status(&format!(
                 "kylver-shell circuit breaker open ({crashes_in_window} crashes); run `kylverctl shell restart`"
             ));

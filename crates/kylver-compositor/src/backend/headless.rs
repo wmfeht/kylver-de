@@ -874,38 +874,43 @@ fn run_loop(
         data.state.should_quit = true;
     }
 
-    while !data.state.should_quit {
-        let mut wait_timeout = Duration::from_millis(4);
-        if let Some(shell_wait) = shell_supervisor.next_wakeup(Instant::now()) {
-            wait_timeout = wait_timeout.min(shell_wait);
-        }
+    let notify_systemd = sd_notify.is_some();
+    let loop_result: anyhow::Result<()> = (|| {
+        while !data.state.should_quit {
+            let mut wait_timeout = Duration::from_millis(4);
+            if let Some(shell_wait) = shell_supervisor.next_wakeup(Instant::now()) {
+                wait_timeout = wait_timeout.min(shell_wait);
+            }
 
-        event_loop
-            .dispatch(Some(wait_timeout), &mut data)
-            .context("calloop dispatch error")?;
-        if data.state.should_quit {
-            break;
+            event_loop
+                .dispatch(Some(wait_timeout), &mut data)
+                .context("calloop dispatch error")?;
+            if data.state.should_quit {
+                break;
+            }
+            data.display
+                .dispatch_clients(&mut data.state)
+                .context("Wayland client dispatch failed")?;
+            data.state.ack_headless_shell_frames();
+            data.state.capture.process_headless_captures();
+            let _ = data.state.poll_capture_completions();
+            if let Some(ref mut srv) = data.ipc {
+                let _ = srv.poll(&mut data.state);
+            }
+            let _ = poll_shell_supervisor(
+                &mut shell_supervisor,
+                &data.display.handle(),
+                &mut data.state,
+                &ready.socket_name,
+                &session_env_pairs,
+                notify_systemd,
+            );
+            data.display
+                .flush_clients()
+                .context("Wayland client flush failed")?;
         }
-        data.display
-            .dispatch_clients(&mut data.state)
-            .context("Wayland client dispatch failed")?;
-        data.state.ack_headless_shell_frames();
-        data.state.capture.process_headless_captures();
-        let _ = data.state.poll_capture_completions();
-        if let Some(ref mut srv) = data.ipc {
-            let _ = srv.poll(&mut data.state);
-        }
-        let _ = poll_shell_supervisor(
-            &mut shell_supervisor,
-            &data.display.handle(),
-            &mut data.state,
-            &ready.socket_name,
-            &session_env_pairs,
-        );
-        data.display
-            .flush_clients()
-            .context("Wayland client flush failed")?;
-    }
+        Ok(())
+    })();
 
     // Deterministic teardown sequence:
     // 1. (XWayland is not hosted in the headless backend.)
@@ -924,5 +929,5 @@ fn run_loop(
     drop(signal_watcher);
 
     info!(wayland_display = %ready.socket_name, "kylver headless compositor stopped");
-    Ok(())
+    loop_result
 }
