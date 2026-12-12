@@ -1390,6 +1390,7 @@ impl<T: HostTransport> HostRuntime<T> {
 
         if config_changed || idle_changed || power_changed {
             let mut idle_actions = Vec::new();
+            let mut needs_rearm = false;
             if config_changed {
                 let mut timer_sink = TransportTimerSink(&mut self.wayland);
                 idle_actions.extend(
@@ -1398,10 +1399,17 @@ impl<T: HostTransport> HostRuntime<T> {
                 );
             }
             if idle_changed {
-                idle_actions.extend(self.idle_daemon.on_idle_snapshot(&snapshot.idle));
+                let (actions, rearm) = self.idle_daemon.on_idle_snapshot(&snapshot.idle);
+                idle_actions.extend(actions);
+                needs_rearm |= rearm;
             }
             if power_changed {
-                let _ = self.idle_daemon.on_power_snapshot(&snapshot.power);
+                let (_, rearm) = self.idle_daemon.on_power_snapshot(&snapshot.power);
+                needs_rearm |= rearm;
+            }
+            if needs_rearm {
+                let mut timer_sink = TransportTimerSink(&mut self.wayland);
+                self.idle_daemon.arm_timers(&mut timer_sink);
             }
             self.execute_idle_actions(&idle_actions);
             self.idle_daemon.sync_to_service(self.hub.idle());
@@ -2143,7 +2151,7 @@ impl<T: HostTransport> HostRuntime<T> {
             ShellAction::SimulateUserActivity => {
                 let actions = self.idle_daemon.on_simulate_user_activity();
                 self.execute_idle_actions(&actions);
-                self.idle_daemon.sync_to_service(self.hub.idle());
+                self.arm_idle_timers();
             }
             ShellAction::RequestRedraw => {
                 self.refresh_visible_panels();
@@ -5065,11 +5073,20 @@ return M
         assert!(lock_stat.secure);
         assert!(!lock_stat.dpms_on);
 
-        // SimulateUserActivity wakes DPMS without unlocking.
+        // SimulateUserActivity wakes DPMS without unlocking AND re-arms ext-idle-notify-v1 timers.
+        records.lock().expect("records").idle_timeouts.clear();
         runtime.handle_action(ShellAction::SimulateUserActivity);
         assert_eq!(
             records.lock().expect("records").dpms_calls,
             vec![(DpmsMode::Off, None), (DpmsMode::On, None)]
+        );
+        assert_eq!(
+            records.lock().expect("records").idle_timeouts,
+            vec![
+                (IdleNotificationKind::Dim, 150_000),
+                (IdleNotificationKind::Dpms, 300_000),
+                (IdleNotificationKind::Lock, 300_000),
+            ]
         );
 
         // Explicit RequestLock and SetDpms actions flow through HostTransport.
@@ -5096,6 +5113,53 @@ return M
         next_snap.config.idle.suspend_secs = 600;
         next_snap.slices.config += 1;
         runtime.apply_service_snapshot(Arc::new(next_snap));
+        assert_eq!(
+            records.lock().expect("records").idle_timeouts,
+            vec![
+                (IdleNotificationKind::Dim, 45_000),
+                (IdleNotificationKind::Dpms, 90_000),
+                (IdleNotificationKind::Lock, 120_000),
+                (IdleNotificationKind::Suspend, 600_000),
+            ]
+        );
+
+        // Inhibited -> uninhibited transition re-arms ext-idle-notify-v1 timers for a fresh cycle.
+        records.lock().expect("records").idle_timeouts.clear();
+        let mut inhibited_snap = (*runtime.latest_snapshot).clone();
+        inhibited_snap.idle.stay_awake = true;
+        inhibited_snap.slices.idle += 1;
+        runtime.apply_service_snapshot(Arc::new(inhibited_snap));
+        assert!(
+            records.lock().expect("records").idle_timeouts.is_empty(),
+            "entering inhibited state does not re-arm timers"
+        );
+
+        let mut uninhibited_snap = (*runtime.latest_snapshot).clone();
+        uninhibited_snap.idle.stay_awake = false;
+        uninhibited_snap.slices.idle += 1;
+        runtime.apply_service_snapshot(Arc::new(uninhibited_snap));
+        assert_eq!(
+            records.lock().expect("records").idle_timeouts,
+            vec![
+                (IdleNotificationKind::Dim, 45_000),
+                (IdleNotificationKind::Dpms, 90_000),
+                (IdleNotificationKind::Lock, 120_000),
+                (IdleNotificationKind::Suspend, 600_000),
+            ]
+        );
+
+        // Unplugging AC while already suspend-idled re-arms timers so auto-suspend can fire.
+        runtime.wayland.push_event(WaylandEvent::IdleChanged {
+            kind: IdleNotificationKind::Suspend,
+            idled: true,
+        });
+        runtime.process_wayland_events();
+        records.lock().expect("records").idle_timeouts.clear();
+
+        let mut battery_snap = (*runtime.latest_snapshot).clone();
+        battery_snap.power.on_battery = true;
+        battery_snap.slices.power += 1;
+        runtime.apply_service_snapshot(Arc::new(battery_snap));
         assert_eq!(
             records.lock().expect("records").idle_timeouts,
             vec![

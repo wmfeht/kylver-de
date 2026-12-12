@@ -47,7 +47,32 @@ pub const SCREENSAVER_LEGACY_OBJECT_PATH: &str = "/ScreenSaver";
 pub const SCREENSAVER_INTERFACE: &str = "org.freedesktop.ScreenSaver";
 
 const MAX_SCREENSAVER_INHIBITORS: usize = 256;
+const MAX_SCREENSAVER_INHIBITORS_PER_OWNER: usize = 32;
 const MAX_INHIBITOR_TEXT_BYTES: usize = 4096;
+
+/// Returns the vanishing D-Bus unique bus name (`Some(":1.42")`) when a
+/// `org.freedesktop.DBus.NameOwnerChanged` signal reports that a client connection exited.
+///
+/// Well-known bus name releases (such as `org.mpris.MediaPlayer2.firefox` transitioning to an
+/// empty new owner while `:1.42` remains connected) return `None` so live application inhibit
+/// leases are never spuriously purged.
+#[must_use]
+pub fn disconnected_unique_owner<'a>(
+    name: &'a str,
+    old_owner: Option<&'a str>,
+    new_owner: Option<&'a str>,
+) -> Option<&'a str> {
+    let new_is_empty = new_owner.is_none_or(str::is_empty);
+    if new_is_empty
+        && name.starts_with(':')
+        && let Some(old) = old_owner
+        && old == name
+    {
+        Some(old)
+    } else {
+        None
+    }
+}
 
 /// Reactive idle inhibition state exposed through [`crate::ShellSnapshot`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +127,8 @@ pub fn default_stay_awake_path() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("kylver-stay-awake"))
 }
 
-type IdleChangeCallback = Arc<dyn Fn(IdleSnapshot) + Send + Sync>;
+/// Shared callback invoked whenever [`IdleSnapshot`] changes.
+pub type IdleChangeCallback = Arc<dyn Fn(IdleSnapshot) + Send + Sync>;
 type ActivityCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct IdleServiceInner {
@@ -428,7 +454,7 @@ impl IdleService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         status.stay_awake = snap.stay_awake;
-        if status.app_inhibitors.is_empty() && !snap.app_inhibitors.is_empty() {
+        if self.is_local_screensaver_owned() || !snap.app_inhibitors.is_empty() {
             status.app_inhibitors = snap.app_inhibitors;
         }
         if inhibited {
@@ -752,12 +778,6 @@ impl IdleService {
         running: Arc<AtomicBool>,
         on_change: IdleChangeCallback,
     ) {
-        *self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
-
         let iface = self.screensaver_interface();
         let exported_primary = conn
             .object_server()
@@ -786,7 +806,27 @@ impl IdleService {
             Ok(proxy) => proxy,
             Err(err) => {
                 tracing::debug!(error = %err, "failed to create org.freedesktop.DBus proxy for ScreenSaver");
+                self.set_local_screensaver_owned(false);
+                self.inner
+                    .connection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
                 return;
+            }
+        };
+
+        // Subscribe to NameOwnerChanged BEFORE requesting `org.freedesktop.ScreenSaver` so no
+        // early client disconnect signal can be missed between claiming the bus name and entering
+        // the monitor loop.
+        let mut owner_stream = match dbus_proxy.receive_name_owner_changed().await {
+            Ok(stream) => Some(stream),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to subscribe to NameOwnerChanged for org.freedesktop.ScreenSaver"
+                );
+                None
             }
         };
 
@@ -820,43 +860,48 @@ impl IdleService {
             Err(_) => false,
         };
 
+        // Publish ownership BEFORE caching `conn` so concurrent `set_inhibited` callers never
+        // observe `connection = Some(..)` with `dbus_owned = false` and self-deadlock.
         self.set_local_screensaver_owned(claimed);
-
-        if !claimed && self.snapshot().stay_awake {
-            self.sync_dbus_inhibit(true).await;
-            let count = u32::try_from(self.inner.cookies.lock().await.len()).unwrap_or(u32::MAX);
-            let updated = {
-                let mut guard = self
-                    .inner
-                    .snapshot
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.active_inhibitors = count;
-                guard.clone()
-            };
-            on_change(updated);
-            return;
-        }
+        *self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
 
         if !claimed {
+            if self.snapshot().stay_awake {
+                self.sync_dbus_inhibit(true).await;
+                let count =
+                    u32::try_from(self.inner.cookies.lock().await.len()).unwrap_or(u32::MAX);
+                let updated = {
+                    let mut guard = self
+                        .inner
+                        .snapshot
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.active_inhibitors = count;
+                    guard.clone()
+                };
+                on_change(updated);
+            }
             return;
         }
 
-        let mut owner_stream = match dbus_proxy.receive_name_owner_changed().await {
-            Ok(stream) => stream,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to subscribe to NameOwnerChanged for org.freedesktop.ScreenSaver"
-                );
-                return;
-            }
+        let Some(ref mut stream) = owner_stream else {
+            self.set_local_screensaver_owned(false);
+            self.inner
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            return;
         };
 
         let my_unique = conn.unique_name().map(ToString::to_string);
 
         while running.load(Ordering::Acquire) {
-            let Some(signal) = owner_stream.next().await else {
+            let Some(signal) = stream.next().await else {
                 break;
             };
             let Ok(args) = signal.args() else {
@@ -869,13 +914,13 @@ impl IdleService {
             if name == SCREENSAVER_BUS_NAME {
                 let still_mine = my_unique.is_some() && new_owner == my_unique;
                 if !still_mine {
-                    self.set_local_screensaver_owned(false);
                     let cleared = self
                         .inner
                         .registry
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clear();
+                    self.set_local_screensaver_owned(false);
                     if cleared {
                         let next = self.inner.sync_registry_into_snapshot();
                         on_change(next);
@@ -885,14 +930,19 @@ impl IdleService {
                 continue;
             }
 
-            let new_is_empty = new_owner.as_deref().is_none_or(str::is_empty);
-            if new_is_empty
-                && let Some(disconnected_owner) = old_owner.as_deref()
-                && !disconnected_owner.is_empty()
+            if let Some(disconnected_owner) =
+                disconnected_unique_owner(name, old_owner.as_deref(), new_owner.as_deref())
             {
                 let _ = self.remove_screensaver_owner(disconnected_owner);
             }
         }
+
+        self.set_local_screensaver_owned(false);
+        self.inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     /// Stops the filesystem watcher and releases any cached session D-Bus connection.
@@ -1270,16 +1320,28 @@ impl ScreenSaverInhibitRegistry {
     /// Allocates a non-zero inhibit cookie owned by `owner`.
     ///
     /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] when the 256-inhibitor cap is reached.
+    /// Returns [`ServiceError::InvalidArgs`] when the global 256-inhibitor cap or per-owner
+    /// 32-inhibitor cap is reached.
     pub fn inhibit(
         &mut self,
         owner: impl Into<String>,
         app: &str,
         reason: &str,
     ) -> Result<u32, ServiceError> {
+        let owner = owner.into();
         if self.entries.len() >= MAX_SCREENSAVER_INHIBITORS {
             return Err(ServiceError::InvalidArgs(
                 "too many outstanding ScreenSaver inhibits".to_owned(),
+            ));
+        }
+        let owner_count = self
+            .entries
+            .values()
+            .filter(|entry| entry.owner == owner)
+            .count();
+        if owner_count >= MAX_SCREENSAVER_INHIBITORS_PER_OWNER {
+            return Err(ServiceError::InvalidArgs(
+                "per-owner ScreenSaver inhibit limit reached".to_owned(),
             ));
         }
         let cookie = self.allocate_cookie();
@@ -1288,7 +1350,7 @@ impl ScreenSaverInhibitRegistry {
             StoredInhibitor {
                 app: truncate_utf8(app, MAX_INHIBITOR_TEXT_BYTES),
                 reason: truncate_utf8(reason, MAX_INHIBITOR_TEXT_BYTES),
-                owner: owner.into(),
+                owner,
             },
         );
         Ok(cookie)
@@ -1668,6 +1730,20 @@ impl IdleStateMachine {
         (actions, timers_changed)
     }
 
+    /// Returns `true` when the suspend idle stage has already fired `idled` in the current cycle.
+    #[must_use]
+    pub const fn is_suspend_idle(&self) -> bool {
+        self.suspend_idle
+    }
+
+    fn clear_idle_flags(&mut self) {
+        self.dim_idle = false;
+        self.dpms_idle = false;
+        self.lock_idle = false;
+        self.suspend_idle = false;
+        self.suspend_triggered = false;
+    }
+
     /// Updates `stay_awake` and `active_inhibitors` from [`IdleSnapshot`]. Returns
     /// `(actions, changed)`.
     pub fn set_inhibit_state(
@@ -1675,6 +1751,7 @@ impl IdleStateMachine {
         stay_awake: bool,
         active_inhibitors: u32,
     ) -> (Vec<IdleAction>, bool) {
+        let was_inhibited = self.is_inhibited();
         let changed = self.stay_awake != stay_awake || self.active_inhibitors != active_inhibitors;
         self.stay_awake = stay_awake;
         self.active_inhibitors = active_inhibitors;
@@ -1687,6 +1764,9 @@ impl IdleStateMachine {
         let actions = if self.is_inhibited() {
             self.wake_display_actions()
         } else {
+            if was_inhibited {
+                self.clear_idle_flags();
+            }
             Vec::new()
         };
         let any = changed || !actions.is_empty();
@@ -1700,6 +1780,7 @@ impl IdleStateMachine {
         if !changed {
             return (Vec::new(), false);
         }
+        let was_inhibited = self.is_inhibited();
         let apps = if inhibitors.is_empty() {
             "none".to_owned()
         } else {
@@ -1714,6 +1795,9 @@ impl IdleStateMachine {
         let actions = if self.is_inhibited() {
             self.wake_display_actions()
         } else {
+            if was_inhibited {
+                self.clear_idle_flags();
+            }
             Vec::new()
         };
         (actions, true)
@@ -1726,6 +1810,10 @@ impl IdleStateMachine {
             return false;
         }
         self.on_battery = on_battery;
+        if on_battery && self.config.suspend_on_battery_only && self.suspend_idle {
+            self.suspend_idle = false;
+            self.suspend_triggered = false;
+        }
         self.record_event(if on_battery {
             "power: battery"
         } else {
@@ -2162,5 +2250,125 @@ mod tests {
         assert!(!off.stay_awake);
         assert!(!off.is_inhibited());
         assert!(!flag_path.exists());
+    }
+
+    #[test]
+    fn name_owner_changed_disconnect_predicate_ignores_well_known_bus_names() {
+        // Live app releasing an MPRIS well-known name must NOT purge its ScreenSaver cookies.
+        assert_eq!(
+            disconnected_unique_owner("org.mpris.MediaPlayer2.firefox", Some(":1.42"), Some(""),),
+            None
+        );
+        assert_eq!(
+            disconnected_unique_owner("org.mpris.MediaPlayer2.firefox", Some(":1.42"), None),
+            None
+        );
+        // Unique name still owned by another non-empty owner is not a disconnect.
+        assert_eq!(
+            disconnected_unique_owner(":1.42", Some(":1.42"), Some(":1.42")),
+            None
+        );
+        // Mismatched old_owner vs unique name is ignored.
+        assert_eq!(
+            disconnected_unique_owner(":1.42", Some(":1.99"), Some("")),
+            None
+        );
+        // Unique bus name vanishing with empty new_owner IS a client disconnect.
+        assert_eq!(
+            disconnected_unique_owner(":1.42", Some(":1.42"), Some("")),
+            Some(":1.42")
+        );
+        assert_eq!(
+            disconnected_unique_owner(":1.42", Some(":1.42"), None),
+            Some(":1.42")
+        );
+    }
+
+    #[test]
+    fn screensaver_registry_per_owner_cap_prevents_starving_other_clients() {
+        let mut reg = ScreenSaverInhibitRegistry::new(1);
+        for i in 0..MAX_SCREENSAVER_INHIBITORS_PER_OWNER {
+            let cookie = reg
+                .inhibit(":1.10", "spammy-app", &format!("lease-{i}"))
+                .expect("within per-owner cap");
+            assert!(cookie > 0);
+        }
+        // 33rd cookie from the same owner must fail.
+        assert!(reg.inhibit(":1.10", "spammy-app", "overflow").is_err());
+
+        // A second distinct owner can still allocate cookies without starvation.
+        let other_cookie = reg
+            .inhibit(":1.20", "mpv", "Playing film")
+            .expect("second owner must not be starved");
+        assert!(other_cookie > 0);
+        assert_eq!(reg.len(), MAX_SCREENSAVER_INHIBITORS_PER_OWNER + 1);
+    }
+
+    #[test]
+    fn state_machine_clears_idle_flags_on_inhibit_end_and_ac_to_battery_transition() {
+        let mut sm = IdleStateMachine::new(IdleMonitorConfig {
+            enabled: true,
+            screensaver_secs: 60,
+            dim_percent: 20,
+            dpms_secs: 120,
+            lock_secs: 180,
+            suspend_secs: 300,
+            suspend_on_battery_only: true,
+        });
+
+        // While inhibited, incoming idle notifications mark idle flags without emitting actions.
+        let _ = sm.set_inhibit_state(true, 0);
+        assert!(
+            sm.handle_notification(IdleNotificationKind::Dim, true)
+                .is_empty()
+        );
+        assert!(
+            sm.handle_notification(IdleNotificationKind::Dpms, true)
+                .is_empty()
+        );
+        assert!(sm.status().idle);
+
+        // Exiting inhibited state clears stale idle flags so re-armed timers start fresh.
+        let _ = sm.set_inhibit_state(false, 0);
+        assert!(!sm.status().idle);
+
+        // Same for app inhibitors ending.
+        let _ = sm.set_app_inhibitors(vec![AppInhibitor {
+            app: "mpv".to_owned(),
+            reason: "video".to_owned(),
+        }]);
+        assert!(
+            sm.handle_notification(IdleNotificationKind::Lock, true)
+                .is_empty()
+        );
+        assert!(sm.status().idle);
+        let _ = sm.set_app_inhibitors(Vec::new());
+        assert!(!sm.status().idle);
+
+        // AC -> battery while `suspend_idle` is set clears `suspend_idle`.
+        assert!(
+            sm.handle_notification(IdleNotificationKind::Suspend, true)
+                .is_empty()
+        );
+        assert!(sm.is_suspend_idle());
+        assert!(sm.set_on_battery(true));
+        assert!(!sm.is_suspend_idle());
+    }
+
+    #[test]
+    fn monitor_status_reflects_one_to_two_app_inhibitor_transition() {
+        let svc = IdleService::offline();
+        svc.set_local_screensaver_owned(true);
+        let iface = svc.screensaver_interface();
+
+        let _c1 = iface
+            .inhibit_for_owner(":1.10", "mpv", "Video 1")
+            .expect("c1");
+        assert_eq!(svc.monitor_status().app_inhibitors.len(), 1);
+
+        let _c2 = iface
+            .inhibit_for_owner(":1.20", "firefox", "Call")
+            .expect("c2");
+        assert_eq!(svc.monitor_status().app_inhibitors.len(), 2);
     }
 }

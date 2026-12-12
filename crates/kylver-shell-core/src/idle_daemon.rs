@@ -11,7 +11,9 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use kylver_services::idle::LockStatusSnapshot;
 use kylver_services::{
@@ -28,6 +30,8 @@ pub const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
 pub const LOGIND_OBJECT_PATH: &str = "/org/freedesktop/login1";
 /// System D-Bus interface name for `systemd-logind`'s manager interface.
 pub const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
+/// Bounded timeout for connecting to system D-Bus and invoking `login1.Manager.Suspend(true)`.
+pub const LOGIND_SUSPEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Tolerance (in percentage points) when comparing current sysfs brightness against our written
 /// dimmed percentage to absorb integer rounding on coarse backlight controllers.
@@ -44,30 +48,41 @@ pub fn is_power_on_battery(power: &PowerSnapshot) -> bool {
             ))
 }
 
-/// Requests system suspend via `org.freedesktop.login1.Manager.Suspend(true)` on system D-Bus.
+/// Requests system suspend via `org.freedesktop.login1.Manager.Suspend(true)` on system D-Bus
+/// within a bounded [`LOGIND_SUSPEND_TIMEOUT`].
 ///
 /// The compositor's `PrepareForSleep` handler locks the session before suspend completes when
 /// `lock.lock_on_sleep` is enabled.
 ///
 /// # Errors
-/// Returns a human-readable error if connecting to system D-Bus or calling `Suspend(true)` fails.
+/// Returns a human-readable error if connecting to system D-Bus, creating the proxy, or calling
+/// `Suspend(true)` fails or times out.
 pub async fn suspend_via_logind() -> Result<(), String> {
-    let conn = zbus::Connection::system()
+    tokio::time::timeout(LOGIND_SUSPEND_TIMEOUT, async {
+        let conn = zbus::Connection::system()
+            .await
+            .map_err(|err| format!("failed to connect to system D-Bus: {err}"))?;
+        let proxy = zbus::Proxy::new(
+            &conn,
+            LOGIND_BUS_NAME,
+            LOGIND_OBJECT_PATH,
+            LOGIND_MANAGER_INTERFACE,
+        )
         .await
-        .map_err(|err| format!("failed to connect to system D-Bus: {err}"))?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        LOGIND_BUS_NAME,
-        LOGIND_OBJECT_PATH,
-        LOGIND_MANAGER_INTERFACE,
-    )
+        .map_err(|err| format!("failed to create logind Manager proxy: {err}"))?;
+        proxy
+            .call_method("Suspend", &(true,))
+            .await
+            .map_err(|err| format!("logind Manager.Suspend(true) failed: {err}"))?;
+        Ok(())
+    })
     .await
-    .map_err(|err| format!("failed to create logind Manager proxy: {err}"))?;
-    proxy
-        .call_method("Suspend", &(true,))
-        .await
-        .map_err(|err| format!("logind Manager.Suspend(true) failed: {err}"))?;
-    Ok(())
+    .map_err(|_| {
+        format!(
+            "logind Manager.Suspend(true) timed out after {}s",
+            LOGIND_SUSPEND_TIMEOUT.as_secs()
+        )
+    })?
 }
 
 /// Abstraction over primary display backlight reads and writes for [`BacklightDimmer`].
@@ -103,12 +118,19 @@ struct DimRestoreState {
     dimmed_to_percent: Option<u32>,
 }
 
-/// Thread-safe backlight dimming helper that saves `pre_dim_percent` before dimming and restores
-/// it on user activity unless the user manually raised brightness higher in the meantime.
+/// Thread-safe, epoch-serialized backlight dimming helper that saves `pre_dim_percent` before
+/// dimming and restores it on user activity unless the user manually raised brightness higher in
+/// the meantime.
+///
+/// An [`AtomicU64`] epoch plus an internal I/O serialization mutex guarantee that a delayed
+/// background `dim_to` task spawned on the blocking pool can never race ahead of or overwrite a
+/// newer `restore` (or vice versa).
 #[derive(Clone)]
 pub struct BacklightDimmer {
     controller: Arc<dyn BacklightController>,
+    io_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<DimRestoreState>>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for BacklightDimmer {
@@ -120,6 +142,7 @@ impl std::fmt::Debug for BacklightDimmer {
         f.debug_struct("BacklightDimmer")
             .field("pre_dim_percent", &state.pre_dim_percent)
             .field("dimmed_to_percent", &state.dimmed_to_percent)
+            .field("epoch", &self.epoch.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -136,8 +159,22 @@ impl BacklightDimmer {
     pub fn new(controller: Arc<dyn BacklightController>) -> Self {
         Self {
             controller,
+            io_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(DimRestoreState::default())),
+            epoch: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Advances the operation epoch synchronously (called on the event-loop thread before
+    /// spawning a blocking backlight task) and returns the new epoch token.
+    pub fn advance_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    /// Returns the current operation epoch token.
+    #[must_use]
+    pub fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Returns the currently saved `pre_dim_percent`, if dimmed.
@@ -155,38 +192,53 @@ impl BacklightDimmer {
     /// No-ops cleanly when `!backlight.available`. Returns `Some(written_percent)` if brightness
     /// was lowered.
     pub fn dim_to(&self, target_percent: u32) -> Option<u32> {
+        let expected_epoch = self.advance_epoch();
+        self.dim_to_if_epoch(target_percent, expected_epoch)
+    }
+
+    /// Epoch-guarded, I/O-serialized dim operation executed on a blocking worker thread.
+    ///
+    /// Returns `None` immediately if a newer dim/restore superseded `expected_epoch`, if no
+    /// backlight is available, if brightness is already at or below `target_percent`, or if
+    /// writing brightness fails (without recording `pre_dim_percent` on failure).
+    pub fn dim_to_if_epoch(&self, target_percent: u32, expected_epoch: u64) -> Option<u32> {
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
         let current = self.controller.read_status();
         if !current.available {
             return None;
         }
         let clamped_target = target_percent.clamp(1, 100);
         let effective_target = current.percent.min(clamped_target);
-
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.pre_dim_percent.is_none() {
-                guard.pre_dim_percent = Some(current.percent);
-            }
-            guard.dimmed_to_percent = Some(effective_target);
+        if effective_target >= current.percent {
+            return None;
         }
 
-        if effective_target < current.percent {
-            match self.controller.set_percent(effective_target) {
-                Ok(updated) => Some(updated.percent),
-                Err(err) => {
-                    tracing::warn!(
-                        target = effective_target,
-                        error = %err,
-                        "failed to dim display backlight"
-                    );
-                    None
+        match self.controller.set_percent(effective_target) {
+            Ok(updated) => {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.pre_dim_percent.is_none() {
+                    guard.pre_dim_percent = Some(current.percent);
                 }
+                guard.dimmed_to_percent = Some(updated.percent);
+                Some(updated.percent)
             }
-        } else {
-            None
+            Err(err) => {
+                tracing::warn!(
+                    target = effective_target,
+                    error = %err,
+                    "failed to dim display backlight"
+                );
+                None
+            }
         }
     }
 
@@ -195,6 +247,23 @@ impl BacklightDimmer {
     ///
     /// Returns `Some(restored_percent)` when brightness was restored.
     pub fn restore(&self) -> Option<u32> {
+        let expected_epoch = self.advance_epoch();
+        self.restore_if_epoch(expected_epoch)
+    }
+
+    /// Epoch-guarded, I/O-serialized restore operation executed on a blocking worker thread.
+    ///
+    /// Serializes strictly after any in-flight `dim_to_if_epoch` and skips execution if a newer
+    /// dim/restore superseded `expected_epoch`.
+    pub fn restore_if_epoch(&self, expected_epoch: u64) -> Option<u32> {
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+
         let saved = {
             let mut guard = self
                 .state
@@ -360,8 +429,12 @@ impl IdleDaemon {
     }
 
     /// Synchronizes `stay_awake`, `active_inhibitors`, and `app_inhibitors` from [`IdleSnapshot`],
-    /// returning any immediate wake actions when inhibition becomes active while dimmed/DPMS-off.
-    pub fn on_idle_snapshot(&mut self, snapshot: &IdleSnapshot) -> Vec<IdleAction> {
+    /// returning `(actions, needs_rearm)`.
+    ///
+    /// `needs_rearm` is `true` whenever idle monitoring transitions from inhibited to uninhibited
+    /// so the caller immediately re-arms all `ext-idle-notify-v1` timers for a fresh idle period.
+    pub fn on_idle_snapshot(&mut self, snapshot: &IdleSnapshot) -> (Vec<IdleAction>, bool) {
+        let was_inhibited = self.state_machine.is_inhibited();
         let mut actions = Vec::new();
         let (inhibit_actions, _) = self
             .state_machine
@@ -371,14 +444,28 @@ impl IdleDaemon {
             .state_machine
             .set_app_inhibitors(snapshot.app_inhibitors.clone());
         actions.extend(app_actions);
-        actions
+        let needs_rearm = was_inhibited && !self.state_machine.is_inhibited();
+        (actions, needs_rearm)
     }
 
     /// Synchronizes live AC vs battery status from [`PowerSnapshot`] for
-    /// `suspend_on_battery_only`.
-    pub fn on_power_snapshot(&mut self, power: &PowerSnapshot) -> bool {
-        self.state_machine
-            .set_on_battery(is_power_on_battery(power))
+    /// `suspend_on_battery_only`, returning `(changed, needs_rearm)`.
+    ///
+    /// `needs_rearm` is `true` when unplugging AC (`false -> true`) while the suspend stage was
+    /// already `idled` on AC power so re-arming `ext-idle-notify-v1` timers gives a fresh suspend
+    /// countdown on battery.
+    pub fn on_power_snapshot(&mut self, power: &PowerSnapshot) -> (bool, bool) {
+        let was_on_battery = self.state_machine.is_on_battery();
+        let was_suspend_idle = self.state_machine.is_suspend_idle();
+        let on_battery = is_power_on_battery(power);
+        let changed = self.state_machine.set_on_battery(on_battery);
+        let cfg = self.state_machine.config();
+        let needs_rearm = !was_on_battery
+            && on_battery
+            && was_suspend_idle
+            && cfg.suspend_on_battery_only
+            && cfg.suspend_secs > 0;
+        (changed, needs_rearm)
     }
 
     /// Handles an `ext-idle-notify-v1` `idled` or `resumed` event for `kind`.
@@ -436,7 +523,8 @@ impl IdleDaemon {
     }
 
     /// Executes `actions` without blocking the Wayland loop: backlight dimming/restoration runs on
-    /// `hub`'s blocking thread pool while DPMS, lock, and async suspend dispatch through `sink`.
+    /// `hub`'s blocking thread pool with epoch-ordered serialization while DPMS, lock, and async
+    /// suspend dispatch through `sink`.
     pub fn execute_actions_async(
         &self,
         actions: &[IdleAction],
@@ -446,15 +534,17 @@ impl IdleDaemon {
         for &action in actions {
             match action {
                 IdleAction::DimBacklight { target_percent } => {
+                    let expected_epoch = self.dimmer.advance_epoch();
                     let dimmer = self.dimmer.clone();
                     drop(hub.spawn_blocking(move || {
-                        let _ = dimmer.dim_to(target_percent);
+                        let _ = dimmer.dim_to_if_epoch(target_percent, expected_epoch);
                     }));
                 }
                 IdleAction::RestoreBacklight => {
+                    let expected_epoch = self.dimmer.advance_epoch();
                     let dimmer = self.dimmer.clone();
                     drop(hub.spawn_blocking(move || {
-                        let _ = dimmer.restore();
+                        let _ = dimmer.restore_if_epoch(expected_epoch);
                     }));
                 }
                 IdleAction::DpmsOff => sink.set_dpms(DpmsMode::Off, None),
@@ -726,13 +816,18 @@ mod tests {
             },
             ..PowerSnapshot::default()
         };
-        assert!(daemon.on_power_snapshot(&battery_power));
+        let (power_changed, power_rearm) = daemon.on_power_snapshot(&battery_power);
+        assert!(power_changed);
+        assert!(
+            power_rearm,
+            "switching AC -> battery while suspend_idle must request timer re-arm"
+        );
         let a4_batt = daemon.on_idle_notification(IdleNotificationKind::Suspend, true);
         daemon.execute_actions_sync(&a4_batt, &mut cmd_sink);
         assert_eq!(cmd_sink.suspend_calls, 1);
 
         // App inhibitor wakes DPMS & restores backlight.
-        let wake = daemon.on_idle_snapshot(&IdleSnapshot {
+        let (wake, needs_rearm_on_inhibit) = daemon.on_idle_snapshot(&IdleSnapshot {
             stay_awake: false,
             active_inhibitors: 1,
             app_inhibitors: vec![AppInhibitor {
@@ -740,12 +835,81 @@ mod tests {
                 reason: "Video".to_owned(),
             }],
         });
+        assert!(!needs_rearm_on_inhibit);
         daemon.execute_actions_sync(&wake, &mut cmd_sink);
         assert_eq!(bl.current_percent(), 75);
         assert_eq!(
             cmd_sink.dpms_calls,
             vec![(DpmsMode::Off, None), (DpmsMode::On, None)]
         );
+
+        // Ending inhibition must request timer re-arm for a fresh idle cycle.
+        let (end_actions, needs_rearm_on_end) = daemon.on_idle_snapshot(&IdleSnapshot::default());
+        assert!(end_actions.is_empty());
+        assert!(needs_rearm_on_end);
+    }
+
+    #[test]
+    fn backlight_dimmer_skips_stale_epoch_and_does_not_save_on_write_failure() {
+        struct FailingBacklight {
+            fail_writes: Mutex<bool>,
+            state: Mutex<BacklightStatus>,
+            writes: Mutex<Vec<u32>>,
+        }
+
+        impl BacklightController for FailingBacklight {
+            fn read_status(&self) -> BacklightStatus {
+                self.state.lock().expect("state").clone()
+            }
+
+            fn set_percent(&self, percent: u32) -> Result<BacklightStatus, String> {
+                if *self.fail_writes.lock().expect("fail_writes") {
+                    return Err("permission denied".to_owned());
+                }
+                let mut guard = self.state.lock().expect("state");
+                guard.percent = percent.clamp(1, 100);
+                self.writes.lock().expect("writes").push(guard.percent);
+                Ok(guard.clone())
+            }
+        }
+
+        let bl = Arc::new(FailingBacklight {
+            fail_writes: Mutex::new(true),
+            state: Mutex::new(BacklightStatus {
+                available: true,
+                percent: 80,
+                device: Some("mock_bl0".to_owned()),
+            }),
+            writes: Mutex::new(Vec::new()),
+        });
+        let dimmer = BacklightDimmer::new(Arc::clone(&bl) as Arc<dyn BacklightController>);
+
+        // Failed `set_percent` must NOT record `pre_dim_percent`.
+        assert_eq!(dimmer.dim_to(20), None);
+        assert_eq!(dimmer.saved_pre_dim_percent(), None);
+        assert_eq!(bl.state.lock().expect("state").percent, 80);
+
+        // Now allow writes and simulate a dim task whose epoch is superseded by a newer restore.
+        *bl.fail_writes.lock().expect("fail_writes") = false;
+        let stale_dim_epoch = dimmer.advance_epoch();
+        let restore_epoch = dimmer.advance_epoch();
+        assert_eq!(dimmer.current_epoch(), restore_epoch);
+
+        // Restore runs first at `restore_epoch` (nothing dimmed yet).
+        assert_eq!(dimmer.restore_if_epoch(restore_epoch), None);
+        // Delayed stale dim task wakes up later and must be skipped without dimming!
+        assert_eq!(dimmer.dim_to_if_epoch(20, stale_dim_epoch), None);
+        assert_eq!(bl.state.lock().expect("state").percent, 80);
+        assert_eq!(dimmer.saved_pre_dim_percent(), None);
+        assert!(bl.writes.lock().expect("writes").is_empty());
+
+        // A valid current-epoch dim -> restore still succeeds cleanly.
+        let dim_epoch = dimmer.advance_epoch();
+        assert_eq!(dimmer.dim_to_if_epoch(20, dim_epoch), Some(20));
+        assert_eq!(dimmer.saved_pre_dim_percent(), Some(80));
+        let final_restore_epoch = dimmer.advance_epoch();
+        assert_eq!(dimmer.restore_if_epoch(final_restore_epoch), Some(80));
+        assert_eq!(bl.writes.lock().expect("writes").as_slice(), &[20, 80]);
     }
 
     #[test]

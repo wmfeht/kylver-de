@@ -16,8 +16,8 @@ pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
 pub use host::{BarDriverFactory, DEFAULT_LAUNCHER_PANEL_ID, ShellHost, ShellHostError};
 pub use idle_daemon::{
     BacklightController, BacklightDimmer, IdleCommandSink, IdleDaemon, IdleTimerSink,
-    LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE, LOGIND_OBJECT_PATH, SysfsBacklightController,
-    is_power_on_battery, suspend_via_logind,
+    LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE, LOGIND_OBJECT_PATH, LOGIND_SUSPEND_TIMEOUT,
+    SysfsBacklightController, is_power_on_battery, suspend_via_logind,
 };
 pub use luau_host::{
     ActiveModal, ActiveModalState, EXTENSION_EVENT_SLICES, ExtensionEventGuard,
