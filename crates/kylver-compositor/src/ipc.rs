@@ -763,6 +763,9 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
             },
         },
+        ControlRequest::NightLight { .. } => DispatchOutcome::Immediate(ControlResponse::err(
+            "night-light control is not yet wired in compositor",
+        )),
         ControlRequest::Quit => {
             state.dispatch(Action::Quit);
             DispatchOutcome::Immediate(ControlResponse::ok("Compositor shutdown requested"))
@@ -1053,6 +1056,7 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             x,
             y,
             mirror_of,
+            enabled: _,
         } => match state.apply_monitor_set(
             &name,
             width,

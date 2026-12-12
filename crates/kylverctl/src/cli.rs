@@ -740,6 +740,7 @@ impl MonitorSubcommand {
                 x: *x,
                 y: *y,
                 mirror_of: mirror_of.clone(),
+                enabled: None,
             },
         };
         ControlRequest::Monitor { command }
@@ -1744,6 +1745,7 @@ mod tests {
                     x: Some(0),
                     y: Some(0),
                     mirror_of: None,
+                    enabled: None,
                 },
             }
         );

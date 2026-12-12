@@ -505,11 +505,52 @@ pub enum MonitorCommand {
         /// Optional mirror target connector name (empty string clears mirroring).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mirror_of: Option<String>,
+        /// Optional enabled flag (`Some(false)` disables the head without physically unplugging it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+}
+
+/// Night Light inspection and live configuration subcommands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum NightLightCommand {
+    /// Return the current Night Light configuration and active color temperature status.
+    Get,
+    /// Enable Night Light.
+    On,
+    /// Disable Night Light and restore neutral 6500K color temperature.
+    Off,
+    /// Toggle Night Light enabled state.
+    Toggle,
+    /// Update one or more Night Light configuration parameters.
+    Set {
+        /// Optional nighttime target color temperature in Kelvin (`1700..=6500`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temperature_k: Option<u32>,
+        /// Optional scheduling mode (`"off"`, `"manual"`, `"schedule"`, `"auto-solar"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        /// Optional fixed schedule start time in minutes since local midnight (`0..1440`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_minute: Option<u16>,
+        /// Optional fixed schedule end time in minutes since local midnight (`0..1440`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_minute: Option<u16>,
+        /// Optional observer latitude in degrees (`-90.0..=90.0`) for `auto-solar` mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latitude_deg: Option<f64>,
+        /// Optional observer longitude in degrees (`-180.0..=180.0`) for `auto-solar` mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        longitude_deg: Option<f64>,
+        /// Optional twilight transition duration in minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_mins: Option<u16>,
     },
 }
 
 /// Control request sent over the `kylver` Unix domain socket (typically by `kylverctl`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum ControlRequest {
     /// Health check.
@@ -599,6 +640,11 @@ pub enum ControlRequest {
     Monitor {
         /// Monitor operation.
         command: MonitorCommand,
+    },
+    /// Query or configure compositor Night Light color temperature and schedule.
+    NightLight {
+        /// Night Light operation.
+        command: NightLightCommand,
     },
     /// List shell panels registered by `kylver-shell`.
     ShellList,
@@ -766,7 +812,7 @@ pub struct OutputModeSummary {
 }
 
 /// Summary of a connected display output in [`CompositorSnapshot`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputSummary {
     /// Wayland output connector name (e.g. `"DP-1"`).
     pub name: String,
@@ -807,6 +853,9 @@ pub struct OutputSummary {
     /// Optional monitor model string.
     #[serde(default)]
     pub model: String,
+    /// Optional monitor serial string parsed from EDID.
+    #[serde(default)]
+    pub serial: String,
     /// Human-readable display description.
     #[serde(default)]
     pub description: String,
@@ -816,6 +865,87 @@ pub struct OutputSummary {
     /// Supported display modes reported by the backend.
     #[serde(default)]
     pub available_modes: Vec<OutputModeSummary>,
+    /// Whether this output is enabled and participating in the active desktop layout.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 1-based workspace ID currently displayed on this output (`0` when disabled/mirrored).
+    #[serde(default)]
+    pub active_workspace: u32,
+    /// Whether an external `zwlr_gamma_control_v1` client currently owns this output's gamma LUT.
+    #[serde(default)]
+    pub gamma_controlled: bool,
+}
+
+impl Default for OutputSummary {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            width: 0,
+            height: 0,
+            refresh_mhz: 0,
+            scale_120: default_scale_120(),
+            focused: false,
+            x: 0,
+            y: 0,
+            transform: 0,
+            physical_width_mm: 0,
+            physical_height_mm: 0,
+            internal: false,
+            make: String::new(),
+            model: String::new(),
+            serial: String::new(),
+            description: String::new(),
+            mirror_of: None,
+            available_modes: Vec::new(),
+            enabled: true,
+            active_workspace: 0,
+            gamma_controlled: false,
+        }
+    }
+}
+
+/// Live Night Light color-temperature status embedded in [`CompositorSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NightLightSnapshot {
+    /// Whether Night Light is enabled in configuration.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether Night Light is currently actively warming the display.
+    #[serde(default)]
+    pub active: bool,
+    /// Active scheduling mode name (`"off"`, `"manual"`, `"schedule"`, `"auto-solar"`).
+    #[serde(default)]
+    pub mode: String,
+    /// Effective color temperature currently applied in Kelvin (`1700..=6500`).
+    #[serde(default = "default_night_light_day_kelvin")]
+    pub effective_kelvin: u32,
+    /// Configured nighttime target color temperature in Kelvin (`1700..=6500`).
+    #[serde(default = "default_night_light_night_kelvin")]
+    pub target_night_kelvin: u32,
+    /// Whether hardware CRTC CTM offload is currently active on at least one output.
+    #[serde(default)]
+    pub hardware_ctm_active: bool,
+    /// Connector names currently yielded to an external `zwlr_gamma_control_v1` client.
+    #[serde(default)]
+    pub yielded_outputs: Vec<String>,
+    /// UTC unix timestamp of the next scheduled transition boundary, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_transition_unix: Option<i64>,
+}
+
+impl Default for NightLightSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active: false,
+            mode: "off".to_owned(),
+            effective_kelvin: default_night_light_day_kelvin(),
+            target_night_kelvin: default_night_light_night_kelvin(),
+            hardware_ctm_active: false,
+            yielded_outputs: Vec::new(),
+            next_transition_unix: None,
+        }
+    }
 }
 
 /// Summary of a registered `kylver_shell_panel_v1` surface in [`CompositorSnapshot`].
@@ -890,6 +1020,9 @@ pub struct CompositorSnapshot {
     /// Live horizontal window overview state, present when overview mode is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overview: Option<OverviewSnapshot>,
+    /// Live Night Light color-temperature status, when reported by the compositor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub night_light: Option<NightLightSnapshot>,
     /// Recent compositor presented frame rate (frames per second).
     #[serde(default)]
     pub compositor_fps: u32,
@@ -917,6 +1050,14 @@ const fn default_scale_120() -> u32 {
 
 const fn default_roundness_percent() -> u16 {
     100
+}
+
+const fn default_night_light_day_kelvin() -> u32 {
+    6500
+}
+
+const fn default_night_light_night_kelvin() -> u32 {
+    4000
 }
 
 /// Computes the compositor control socket path for an optional runtime directory and
@@ -1226,6 +1367,30 @@ mod tests {
                     x: Some(0),
                     y: Some(0),
                     mirror_of: None,
+                    enabled: Some(true),
+                },
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::Get,
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::On,
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::Off,
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::Toggle,
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::Set {
+                    temperature_k: Some(3800),
+                    mode: Some("auto-solar".to_owned()),
+                    start_minute: Some(21 * 60),
+                    end_minute: Some(7 * 60),
+                    latitude_deg: Some(51.5074),
+                    longitude_deg: Some(-0.1278),
+                    transition_mins: Some(30),
                 },
             },
             ControlRequest::ShellList,
@@ -1321,6 +1486,9 @@ mod tests {
                 refresh_mhz: 240_000,
                 scale_120: 120,
                 focused: true,
+                serial: "SN-4242".to_owned(),
+                active_workspace: 2,
+                gamma_controlled: false,
                 available_modes: vec![OutputModeSummary {
                     width: 2560,
                     height: 1440,
@@ -1346,6 +1514,16 @@ mod tests {
                 filter_query: "term".to_owned(),
                 total_window_count: 5,
             }),
+            night_light: Some(NightLightSnapshot {
+                enabled: true,
+                active: true,
+                mode: "auto-solar".to_owned(),
+                effective_kelvin: 4100,
+                target_night_kelvin: 4000,
+                hardware_ctm_active: true,
+                yielded_outputs: vec!["HDMI-A-1".to_owned()],
+                next_transition_unix: Some(1_742_500_000),
+            }),
             compositor_fps: 144,
             compositor_cpu_tenths: 34,
             shell_ownership_mode: Some("compositor-owned".to_owned()),
@@ -1361,6 +1539,7 @@ mod tests {
 
         let inactive = CompositorSnapshot {
             overview: None,
+            night_light: None,
             shell_ownership_mode: None,
             shell_supervisor_state: None,
             shell_restart_count: None,
@@ -1373,6 +1552,7 @@ mod tests {
             "inactive overview must be omitted from JSON"
         );
         for omitted_key in [
+            "\"night_light\"",
             "\"shell_ownership_mode\"",
             "\"shell_supervisor_state\"",
             "\"shell_restart_count\"",
@@ -1387,25 +1567,36 @@ mod tests {
             serde_json::from_str(&inactive_json).expect("deserialize inactive snapshot");
         assert_eq!(parsed_inactive, inactive);
 
-        // Legacy CompositorSnapshot JSON omitting new supervision telemetry fields must
-        // deserialize cleanly with None defaults.
+        // Legacy CompositorSnapshot and OutputSummary JSON omitting new multi-output / night_light
+        // fields must deserialize cleanly with backwards-compatible defaults.
         let legacy_json = r#"{
             "wayland_display": "wayland-1",
             "active_workspace": 1,
             "active_layout": "master",
             "shell_connected": true,
             "theme_name": "kylver-dark",
-            "roundness_percent": 100
+            "roundness_percent": 100,
+            "outputs": [{
+                "name": "DP-1",
+                "width": 1920,
+                "height": 1080
+            }]
         }"#;
         let legacy: CompositorSnapshot =
             serde_json::from_str(legacy_json).expect("deserialize legacy snapshot");
         assert_eq!(legacy.wayland_display, "wayland-1");
         assert_eq!(legacy.active_workspace, 1);
         assert!(legacy.shell_connected);
+        assert_eq!(legacy.night_light, None);
         assert_eq!(legacy.shell_ownership_mode, None);
         assert_eq!(legacy.shell_supervisor_state, None);
         assert_eq!(legacy.shell_restart_count, None);
         assert_eq!(legacy.xwayland_restart_count, None);
+        assert_eq!(legacy.outputs.len(), 1);
+        assert!(legacy.outputs[0].enabled);
+        assert_eq!(legacy.outputs[0].serial, "");
+        assert_eq!(legacy.outputs[0].active_workspace, 0);
+        assert!(!legacy.outputs[0].gamma_controlled);
     }
 
     #[test]

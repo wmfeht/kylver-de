@@ -1858,6 +1858,7 @@ name = "kylver-core"
 version = "0.1.0"
 dependencies = [
  "kylver-tokens",
+ "serde",
 ]
 
 [[package]]
@@ -1928,6 +1929,7 @@ dependencies = [
  "chrono-tz",
  "futures-util",
  "image",
+ "kylver-core",
  "kylver-protocol",
  "kylver-tokens",
  "notify",

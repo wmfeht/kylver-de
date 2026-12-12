@@ -3,13 +3,19 @@
 //! reconciliation ([`SpringReconciler`]), inverse hit-testing, interactive move/resize grab state
 //! machines, and pluggable [`LayoutEngine`] support.
 
+pub mod astronomy;
 pub mod decoration;
 pub mod layout_contract;
+pub mod night_light;
+pub mod output;
 pub mod overview;
 pub mod spring;
 
 use std::collections::BTreeMap;
 
+pub use astronomy::{
+    DaylightKind, DaylightTimes, SolarPosition, daylight_times, solar_position, subsolar_point,
+};
 pub use decoration::{
     BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,
     BorderWidths, ColorRef, CompiledDecorationSet, CornerRadiusSpec, DecorationPatch,
@@ -24,6 +30,12 @@ pub use layout_contract::{
     Direction, DragKind, GesturePhase, LayoutEffects, LayoutEvent, LayoutValue, TabEntrySpec,
     TabPosition, TabStripSpec, WorkspaceTarget,
 };
+pub use night_light::{
+    DEFAULT_DAY_TEMP_K, DEFAULT_NIGHT_TEMP_K, DEFAULT_TRANSITION_MINS, MAX_NIGHT_LIGHT_TEMP_K,
+    MIN_NIGHT_LIGHT_TEMP_K, NightLightConfig, NightLightEvaluation, NightLightMode, clamp_kelvin,
+    evaluate_night_light_kelvin,
+};
+pub use output::{OutputCoreState, OutputId, OutputInsets};
 pub use overview::{
     DEFAULT_OVERVIEW_CARD_GAP, DEFAULT_OVERVIEW_LABEL_GAP, DEFAULT_OVERVIEW_LABEL_HEIGHT,
     DEFAULT_OVERVIEW_ZOOM, MAX_OVERVIEW_FILTER_CHARS, OVERVIEW_FILTER_HUD_INSET,
@@ -575,6 +587,10 @@ pub enum ActiveGrab {
         hovered_target: Option<WindowId>,
         /// Whether the window was already floating when the drag started.
         was_floating: bool,
+        /// Output owning the window when the drag began.
+        origin_output: OutputId,
+        /// Output currently hovered by the pointer during the drag, if any.
+        hovered_output: Option<OutputId>,
     },
     /// Interactive window resize (`Mod+RightClick-drag`).
     Resize {
@@ -635,6 +651,9 @@ pub struct WindowState {
 /// Pure compositor model driven by [`reduce`] / [`reduce_with_layout`].
 #[derive(Debug, Clone)]
 pub struct CompositorState {
+    outputs: BTreeMap<OutputId, OutputCoreState>,
+    focused_output: OutputId,
+    workspace_output: BTreeMap<u32, OutputId>,
     output_size: Size,
     top_inset: i32,
     outer_gap: i32,
@@ -659,10 +678,19 @@ pub struct CompositorState {
 }
 
 impl CompositorState {
-    /// Creates a new compositor state for an output of `output_size`.
+    /// Creates a new compositor state for a single default output ([`OutputId::DEFAULT`]) of
+    /// `output_size`.
     #[must_use]
     pub fn new(output_size: Size) -> Self {
+        let primary = OutputCoreState::default_primary(output_size);
+        let mut outputs = BTreeMap::new();
+        outputs.insert(OutputId::DEFAULT, primary);
+        let mut workspace_output = BTreeMap::new();
+        workspace_output.insert(1, OutputId::DEFAULT);
         Self {
+            outputs,
+            focused_output: OutputId::DEFAULT,
+            workspace_output,
             output_size,
             top_inset: 0,
             outer_gap: 12,
@@ -687,6 +715,128 @@ impl CompositorState {
         }
     }
 
+    /// Synchronizes cached focused-output accessors (`output_size`, `top_inset`,
+    /// `active_workspace`, `prev_workspace`) from `self.outputs[&self.focused_output]`.
+    fn sync_focused_output_cache(&mut self) {
+        if let Some(out) = self.outputs.get(&self.focused_output) {
+            self.output_size = out.logical_size();
+            self.top_inset = out.insets.top.max(0);
+            self.active_workspace = out.active_workspace.max(1);
+            self.prev_workspace = out.prev_workspace.max(1);
+        }
+    }
+
+    /// Returns all known outputs indexed by [`OutputId`].
+    #[must_use]
+    pub const fn outputs(&self) -> &BTreeMap<OutputId, OutputCoreState> {
+        &self.outputs
+    }
+
+    /// Returns the pure state of a specific output, if registered.
+    #[must_use]
+    pub fn output(&self, id: OutputId) -> Option<&OutputCoreState> {
+        self.outputs.get(&id)
+    }
+
+    /// Returns the currently focused [`OutputId`].
+    #[must_use]
+    pub const fn focused_output(&self) -> OutputId {
+        self.focused_output
+    }
+
+    /// Returns the [`OutputCoreState`] of the currently focused output, if present.
+    #[must_use]
+    pub fn focused_output_state(&self) -> Option<&OutputCoreState> {
+        self.outputs.get(&self.focused_output)
+    }
+
+    /// Returns the independent enabled [`OutputId`] containing global logical point `(px, py)`.
+    #[must_use]
+    pub fn output_at(&self, px: f32, py: f32) -> Option<OutputId> {
+        self.outputs
+            .values()
+            .find(|out| out.is_independent() && out.logical_rect.contains(px, py))
+            .map(|out| out.id)
+    }
+
+    /// Returns the owning [`OutputId`] for `workspace`, falling back to [`Self::focused_output`]
+    /// when the workspace has not yet been bound to a specific output.
+    #[must_use]
+    pub fn workspace_output(&self, workspace: u32) -> OutputId {
+        if let Some(&id) = self.workspace_output.get(&workspace)
+            && self
+                .outputs
+                .get(&id)
+                .is_some_and(OutputCoreState::is_independent)
+        {
+            return id;
+        }
+        if let Some(out) = self
+            .outputs
+            .values()
+            .find(|out| out.is_independent() && out.active_workspace == workspace)
+        {
+            return out.id;
+        }
+        self.focused_output
+    }
+
+    /// Returns the full workspace-to-output ownership map.
+    #[must_use]
+    pub const fn workspace_output_map(&self) -> &BTreeMap<u32, OutputId> {
+        &self.workspace_output
+    }
+
+    /// Returns the [`OutputId`] currently displaying `workspace`, if any independent output has it
+    /// active.
+    #[must_use]
+    pub fn output_displaying_workspace(&self, workspace: u32) -> Option<OutputId> {
+        self.outputs
+            .values()
+            .find(|out| out.is_independent() && out.active_workspace == workspace)
+            .map(|out| out.id)
+    }
+
+    /// Returns `true` if `workspace` is currently visible on at least one independent output.
+    #[must_use]
+    pub fn is_workspace_visible(&self, workspace: u32) -> bool {
+        if self.outputs.is_empty() {
+            return workspace == self.active_workspace;
+        }
+        self.output_displaying_workspace(workspace).is_some()
+    }
+
+    /// Returns the owning [`OutputId`] for window `id`, if the window exists.
+    #[must_use]
+    pub fn output_for_window(&self, id: WindowId) -> Option<OutputId> {
+        let win = self.windows.get(&id)?;
+        Some(self.workspace_output(win.workspace))
+    }
+
+    /// Returns the active workspace IDs across all independent enabled outputs, ordered by
+    /// [`OutputId`].
+    #[must_use]
+    pub fn active_workspaces(&self) -> Vec<u32> {
+        self.outputs
+            .values()
+            .filter(|out| out.is_independent())
+            .map(|out| out.active_workspace)
+            .collect()
+    }
+
+    /// Returns the global logical origin `(x, y)` of the output-local layout space for
+    /// `workspace` (`(output.logical_rect.x + insets.left, output.logical_rect.y)`), defaulting
+    /// to `(0.0, 0.0)` when no owning output is present.
+    #[must_use]
+    pub fn output_layout_origin(&self, workspace: u32) -> (f32, f32) {
+        self.outputs
+            .get(&self.workspace_output(workspace))
+            .map_or((0.0, 0.0), |out| {
+                let insets = out.insets.clamped();
+                (out.logical_rect.x + insets.left as f32, out.logical_rect.y)
+            })
+    }
+
     /// Allocates the next monotonic [`WindowId`].
     pub fn allocate_window_id(&mut self) -> WindowId {
         let id = WindowId(self.next_id);
@@ -694,25 +844,27 @@ impl CompositorState {
         id
     }
 
-    /// Returns the current logical output dimensions.
+    /// Returns the current logical output dimensions of the focused output.
     #[must_use]
     pub const fn output_size(&self) -> Size {
         self.output_size
     }
 
-    /// Returns the reserved top strut height (e.g. top status bar) in logical pixels.
+    /// Returns the reserved top strut height (e.g. top status bar) of the focused output in
+    /// logical pixels.
     #[must_use]
     pub const fn top_inset(&self) -> i32 {
         self.top_inset
     }
 
-    /// Returns the currently active 1-based workspace ID.
+    /// Returns the currently active 1-based workspace ID on the focused output.
     #[must_use]
     pub const fn active_workspace(&self) -> u32 {
         self.active_workspace
     }
 
-    /// Returns the previously active 1-based workspace ID (used by `FocusWorkspacePrevious`).
+    /// Returns the previously active 1-based workspace ID on the focused output (used by
+    /// `FocusWorkspacePrevious`).
     #[must_use]
     pub const fn prev_workspace(&self) -> u32 {
         self.prev_workspace
@@ -725,7 +877,8 @@ impl CompositorState {
         self.snap_tiled_springs
     }
 
-    /// Returns the optional drop-zone preview rectangle emitted by a stateful layout during drag.
+    /// Returns the optional drop-zone preview rectangle emitted by a stateful layout or
+    /// cross-output move drag.
     #[must_use]
     pub const fn drop_preview(&self) -> Option<Rect> {
         self.drop_preview
@@ -752,16 +905,23 @@ impl CompositorState {
             .unwrap_or(self.default_layout_id.as_str())
     }
 
-    /// Returns the active layout plugin ID for the currently visible workspace.
+    /// Returns the active layout plugin ID for the focused output's visible workspace.
     #[must_use]
     pub fn active_layout_id(&self) -> &str {
         self.workspace_layout_id(self.active_workspace)
     }
 
-    /// Returns `true` when the active workspace is using the free-floating layout plugin.
+    /// Returns `true` when the focused output's active workspace is using the free-floating layout
+    /// plugin.
     #[must_use]
     pub fn is_floating_layout(&self) -> bool {
         self.active_layout_id() == FLOATING_LAYOUT_ID
+    }
+
+    /// Returns `true` when `workspace` is using the free-floating layout plugin.
+    #[must_use]
+    pub fn is_workspace_floating_layout(&self, workspace: u32) -> bool {
+        self.workspace_layout_id(workspace) == FLOATING_LAYOUT_ID
     }
 
     /// Returns the ordered list of layout plugin IDs available for per-workspace cycling.
@@ -770,12 +930,27 @@ impl CompositorState {
         &self.available_layouts
     }
 
-    /// Returns `true` if any window on the active workspace is currently fullscreen.
+    /// Returns `true` if any window on the focused output's active workspace is currently
+    /// fullscreen.
     #[must_use]
     pub fn has_active_fullscreen(&self) -> bool {
         self.windows
             .values()
             .any(|w| w.workspace == self.active_workspace && w.fullscreen)
+    }
+
+    /// Returns `true` if any window on `output`'s active workspace is currently fullscreen.
+    #[must_use]
+    pub fn has_fullscreen_on_output(&self, output: OutputId) -> bool {
+        let Some(out) = self.outputs.get(&output) else {
+            return false;
+        };
+        if !out.is_independent() {
+            return false;
+        }
+        self.windows
+            .values()
+            .any(|w| w.workspace == out.active_workspace && w.fullscreen)
     }
 
     /// Returns ordered summaries of workspaces `1..=min_slots` plus any higher occupied/active
@@ -787,6 +962,9 @@ impl CompositorState {
             counts.insert(id, 0);
         }
         counts.entry(self.active_workspace).or_insert(0);
+        for out in self.outputs.values().filter(|o| o.is_independent()) {
+            counts.entry(out.active_workspace).or_insert(0);
+        }
         for win in self.windows.values() {
             *counts.entry(win.workspace).or_insert(0) += 1;
         }
@@ -795,7 +973,7 @@ impl CompositorState {
             .map(|(id, window_count)| WorkspaceSummary {
                 id,
                 window_count,
-                active: id == self.active_workspace,
+                active: self.is_workspace_visible(id),
             })
             .collect()
     }
@@ -850,14 +1028,34 @@ impl CompositorState {
         self.windows.get(&id)
     }
 
-    /// Returns all windows on the active workspace ordered by ascending `z_index`
-    /// (back-to-front for rendering).
+    /// Returns all currently visible windows across all independent outputs ordered by ascending
+    /// `z_index` (back-to-front for rendering).
     #[must_use]
     pub fn windows_back_to_front(&self) -> Vec<&WindowState> {
         let mut list: Vec<&WindowState> = self
             .windows
             .values()
-            .filter(|w| w.workspace == self.active_workspace)
+            .filter(|w| self.is_workspace_visible(w.workspace))
+            .collect();
+        list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
+        list
+    }
+
+    /// Returns all visible windows on `output`'s active workspace ordered by ascending `z_index`
+    /// (back-to-front for per-output rendering).
+    #[must_use]
+    pub fn windows_back_to_front_on_output(&self, output: OutputId) -> Vec<&WindowState> {
+        let Some(out) = self.outputs.get(&output) else {
+            return Vec::new();
+        };
+        if !out.is_independent() {
+            return Vec::new();
+        }
+        let ws = out.active_workspace;
+        let mut list: Vec<&WindowState> = self
+            .windows
+            .values()
+            .filter(|w| w.workspace == ws)
             .collect();
         list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
         list
@@ -883,7 +1081,7 @@ impl CompositorState {
             .collect()
     }
 
-    /// Hit-tests active-workspace windows front-to-back against a logical pointer position.
+    /// Hit-tests visible windows front-to-back against a global logical pointer position.
     #[must_use]
     pub fn window_at(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
         let mut list = self.windows_back_to_front();
@@ -895,13 +1093,15 @@ impl CompositorState {
         None
     }
 
-    /// Builds a [`LayoutInput`] snapshot for all currently tiled windows on the active workspace.
+    /// Builds an output-local [`LayoutInput`] snapshot for all currently tiled windows on the
+    /// focused output's active workspace.
     #[must_use]
     pub fn layout_input(&self) -> LayoutInput {
         self.layout_input_for_workspace(self.active_workspace)
     }
 
-    /// Builds a [`LayoutInput`] snapshot for all currently tiled windows on `workspace`.
+    /// Builds an output-local [`LayoutInput`] snapshot for all currently tiled windows on
+    /// `workspace`, sized to its owning output's logical dimensions and insets.
     #[must_use]
     pub fn layout_input_for_workspace(&self, workspace: u32) -> LayoutInput {
         let mut windows = Vec::new();
@@ -929,11 +1129,25 @@ impl CompositorState {
                 .get(id)
                 .is_some_and(|w| w.workspace == workspace)
         });
+        let (output_size, top_inset) = self.outputs.get(&self.workspace_output(workspace)).map_or(
+            (self.output_size, self.top_inset),
+            |out| {
+                let insets = out.insets.clamped();
+                let logical = out.logical_size();
+                (
+                    Size::new(
+                        (logical.width - insets.left - insets.right).max(1),
+                        (logical.height - insets.bottom).max(1),
+                    ),
+                    insets.top,
+                )
+            },
+        );
         LayoutInput {
             workspace,
             layout_id: self.workspace_layout_id(workspace).to_owned(),
-            output_size: self.output_size,
-            top_inset: self.top_inset,
+            output_size,
+            top_inset,
             outer_gap: self.outer_gap,
             inner_gap: self.inner_gap,
             master_ratio: self.master_ratio,
@@ -943,19 +1157,29 @@ impl CompositorState {
     }
 
     fn tiled_window_count(&self) -> usize {
+        self.tiled_window_count_on(self.active_workspace)
+    }
+
+    fn tiled_window_count_on(&self, workspace: u32) -> usize {
         self.windows
             .values()
-            .filter(|w| w.workspace == self.active_workspace && !w.floating)
+            .filter(|w| w.workspace == workspace && !w.floating)
             .count()
     }
 
-    fn tiled_slot_at(&self, px: f32, py: f32, exclude: WindowId) -> Option<WindowId> {
+    fn tiled_slot_at_on(
+        &self,
+        workspace: u32,
+        px: f32,
+        py: f32,
+        exclude: WindowId,
+    ) -> Option<WindowId> {
         for &id in &self.order {
             if id == exclude {
                 continue;
             }
             if let Some(win) = self.windows.get(&id)
-                && win.workspace == self.active_workspace
+                && win.workspace == workspace
                 && !win.floating
                 && win.tiled_rect.contains(px, py)
             {
@@ -963,6 +1187,44 @@ impl CompositorState {
             }
         }
         None
+    }
+
+    fn allocate_unused_workspace(&self, excluding_output: Option<OutputId>) -> u32 {
+        let mut candidate = 1_u32;
+        loop {
+            let active_elsewhere = self.outputs.values().any(|out| {
+                Some(out.id) != excluding_output
+                    && out.is_independent()
+                    && out.active_workspace == candidate
+            });
+            let owned_elsewhere = self
+                .workspace_output
+                .get(&candidate)
+                .is_some_and(|&owner| Some(owner) != excluding_output);
+            if !active_elsewhere && !owned_elsewhere {
+                return candidate;
+            }
+            candidate = candidate.saturating_add(1);
+            if candidate == u32::MAX {
+                break;
+            }
+        }
+        let mut fallback = 1_u32;
+        while self.outputs.values().any(|out| {
+            Some(out.id) != excluding_output
+                && out.is_independent()
+                && out.active_workspace == fallback
+        }) {
+            fallback = fallback.saturating_add(1);
+        }
+        fallback
+    }
+
+    fn fallback_independent_output(&self, excluding: OutputId) -> Option<OutputId> {
+        self.outputs
+            .values()
+            .find(|out| out.id != excluding && out.is_independent())
+            .map(|out| out.id)
     }
 }
 
@@ -1275,6 +1537,44 @@ pub enum Action {
     OverviewFilterClear,
     /// Replace the active overview filter query directly (used by IPC / `kylverctl`).
     OverviewSetFilter(String),
+    /// Register a newly connected or virtual display output.
+    OutputAdded(OutputCoreState),
+    /// Update geometry, scaling, transform, insets, mirroring, or enabled state for an output.
+    OutputUpdated(OutputCoreState),
+    /// Remove a disconnected display output and migrate its workspaces/windows to the remaining
+    /// primary output.
+    OutputRemoved {
+        /// Identifier of the removed output.
+        id: OutputId,
+    },
+    /// Focus a specific independent enabled display output.
+    FocusOutput {
+        /// Target output identifier.
+        id: OutputId,
+    },
+    /// Move focus to the nearest independent enabled display output in a spatial direction.
+    FocusOutputDirection(Direction),
+    /// Move a managed window onto the active workspace of `output`.
+    MoveWindowToOutput {
+        /// Target window identifier.
+        window: WindowId,
+        /// Destination output identifier.
+        output: OutputId,
+    },
+    /// Update all four exclusive edge insets on a specific output.
+    SetOutputInsets {
+        /// Target output identifier.
+        output: OutputId,
+        /// Updated per-edge exclusive insets in logical pixels.
+        insets: OutputInsets,
+    },
+    /// Switch `output` to `workspace` (or focus whichever other output already displays it).
+    SwitchWorkspaceOnOutput {
+        /// Target output identifier.
+        output: OutputId,
+        /// Target 1-based workspace identifier.
+        workspace: u32,
+    },
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -1330,6 +1630,21 @@ pub enum Effect {
     },
     /// Start or stop native compositor screen recording (`Mod+Shift+R`).
     ToggleScreenRecording,
+    /// Notify the host compositor that active output focus changed.
+    OutputFocusChanged {
+        /// Newly focused output identifier.
+        output: OutputId,
+    },
+    /// Notify the host compositor that workspaces migrated from a removed or disabled output onto
+    /// a fallback primary output.
+    WorkspacesMigrated {
+        /// Source output identifier that was removed or disabled.
+        from: OutputId,
+        /// Destination output identifier receiving ownership of the workspaces.
+        to: OutputId,
+        /// Sorted list of migrated 1-based workspace IDs.
+        workspaces: Vec<u32>,
+    },
 }
 
 /// Pure Elm-style reducer using the built-in [`MasterFallbackLayout`].
@@ -1356,6 +1671,10 @@ pub fn reduce_with_layout(
         Action::OutputResized(size) => {
             if state.output_size != size {
                 state.output_size = size;
+                if let Some(out) = state.outputs.get_mut(&state.focused_output) {
+                    out.logical_rect.width = size.width.max(1) as f32;
+                    out.logical_rect.height = size.height.max(1) as f32;
+                }
                 layout_dirty = true;
             }
         }
@@ -1363,8 +1682,61 @@ pub fn reduce_with_layout(
             let clamped = inset.max(0);
             if state.top_inset != clamped {
                 state.top_inset = clamped;
+                if let Some(out) = state.outputs.get_mut(&state.focused_output) {
+                    out.insets.top = clamped;
+                }
                 layout_dirty = true;
             }
+        }
+        Action::OutputAdded(spec) => {
+            handle_output_added(state, spec, &mut effects, &mut layout_dirty);
+        }
+        Action::OutputUpdated(spec) => {
+            handle_output_updated(state, spec, &mut effects, &mut layout_dirty);
+        }
+        Action::OutputRemoved { id } => {
+            handle_output_removed(state, id, &mut effects, &mut layout_dirty);
+        }
+        Action::FocusOutput { id } => {
+            focus_output_internal(state, id, &mut effects, &mut layout_dirty);
+        }
+        Action::FocusOutputDirection(dir) => {
+            if let Some(target_id) = find_output_in_direction(state, dir) {
+                focus_output_internal(state, target_id, &mut effects, &mut layout_dirty);
+            }
+        }
+        Action::MoveWindowToOutput { window, output } => {
+            handle_move_window_to_output(
+                state,
+                window,
+                output,
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
+        }
+        Action::SetOutputInsets { output, insets } => {
+            let clamped = insets.clamped();
+            if let Some(out) = state.outputs.get_mut(&output)
+                && out.insets != clamped
+            {
+                out.insets = clamped;
+                if output == state.focused_output {
+                    state.sync_focused_output_cache();
+                }
+                layout_dirty = true;
+            }
+        }
+        Action::SwitchWorkspaceOnOutput { output, workspace } => {
+            switch_workspace_on_output_internal(
+                state,
+                output,
+                workspace.max(1),
+                false,
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
         }
         Action::SwitchWorkspace(ws) => {
             let target_ws = ws.max(1);
@@ -1599,7 +1971,14 @@ pub fn reduce_with_layout(
             }
         }
         Action::FocusWindow { id } => {
-            if state.windows.contains_key(&id) {
+            if let Some(ws) = state.windows.get(&id).map(|w| w.workspace) {
+                if let Some(out_id) = state.output_displaying_workspace(ws)
+                    && out_id != state.focused_output
+                {
+                    state.focused_output = out_id;
+                    state.sync_focused_output_cache();
+                    effects.push(Effect::OutputFocusChanged { output: out_id });
+                }
                 state.focused = Some(id);
             }
         }
@@ -1674,6 +2053,7 @@ pub fn reduce_with_layout(
                 apply_layout_effects(
                     state,
                     &mut layout,
+                    ws,
                     fx,
                     false,
                     &mut effects,
@@ -1868,9 +2248,29 @@ pub fn reduce_with_layout(
             if let Some(win) = state.windows.get(&window) {
                 let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
-                let was_floating = win.floating || state.is_floating_layout();
+                let origin_output = state
+                    .output_displaying_workspace(ws)
+                    .unwrap_or_else(|| state.workspace_output(ws));
+                let hovered_output = state
+                    .output_at(pointer.0, pointer.1)
+                    .or(Some(origin_output));
+                let was_floating = win.floating || state.is_workspace_floating_layout(ws);
+                if origin_output != state.focused_output
+                    && state
+                        .outputs
+                        .get(&origin_output)
+                        .is_some_and(OutputCoreState::is_independent)
+                {
+                    state.focused_output = origin_output;
+                    state.sync_focused_output_cache();
+                    effects.push(Effect::OutputFocusChanged {
+                        output: origin_output,
+                    });
+                }
                 state.focused = Some(window);
                 let handled = if !was_floating {
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
                     dispatch_layout_event(
                         state,
                         &mut layout,
@@ -1878,7 +2278,7 @@ pub fn reduce_with_layout(
                         &LayoutEvent::DragBegin {
                             kind: DragKind::Move,
                             window,
-                            pointer,
+                            pointer: local_pointer,
                             edges: None,
                         },
                         &mut effects,
@@ -1895,6 +2295,8 @@ pub fn reduce_with_layout(
                     current_pointer: pointer,
                     hovered_target: None,
                     was_floating,
+                    origin_output,
+                    hovered_output,
                 });
                 if handled {
                     layout_dirty = true;
@@ -1912,11 +2314,28 @@ pub fn reduce_with_layout(
                 let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
                 let win_floating = win.floating;
-                let floating_layout = state.is_floating_layout();
+                let floating_layout = state.is_workspace_floating_layout(ws);
+                let origin_output = state
+                    .output_displaying_workspace(ws)
+                    .unwrap_or_else(|| state.workspace_output(ws));
+                if origin_output != state.focused_output
+                    && state
+                        .outputs
+                        .get(&origin_output)
+                        .is_some_and(OutputCoreState::is_independent)
+                {
+                    state.focused_output = origin_output;
+                    state.sync_focused_output_cache();
+                    effects.push(Effect::OutputFocusChanged {
+                        output: origin_output,
+                    });
+                }
                 let resolved_edges = edges
                     .filter(|e| !e.is_empty())
                     .unwrap_or_else(|| ResizeEdges::from_pointer(start_rect, pointer));
                 let handled = if !win_floating && !floating_layout {
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
                     dispatch_layout_event(
                         state,
                         &mut layout,
@@ -1924,7 +2343,7 @@ pub fn reduce_with_layout(
                         &LayoutEvent::DragBegin {
                             kind: DragKind::Resize,
                             window,
-                            pointer,
+                            pointer: local_pointer,
                             edges: Some(resolved_edges),
                         },
                         &mut effects,
@@ -1949,7 +2368,7 @@ pub fn reduce_with_layout(
                     layout_dirty = true;
                 } else {
                     let floating_mode =
-                        win_floating || floating_layout || state.tiled_window_count() <= 1;
+                        win_floating || floating_layout || state.tiled_window_count_on(ws) <= 1;
                     let stack_divider =
                         if floating_mode || !(resolved_edges.top || resolved_edges.bottom) {
                             None
@@ -1984,14 +2403,18 @@ pub fn reduce_with_layout(
         }
         Action::UpdateGrab { pointer } => {
             if state.drag_plugin_handled {
+                let hovered_out = state.output_at(pointer.0, pointer.1);
                 let drag_info = match &mut state.active_grab {
                     Some(ActiveGrab::Move {
                         window,
                         current_pointer,
+                        origin_output,
+                        hovered_output,
                         ..
                     }) => {
                         *current_pointer = pointer;
-                        Some((DragKind::Move, *window))
+                        *hovered_output = hovered_out;
+                        Some((DragKind::Move, *window, Some((*origin_output, hovered_out))))
                     }
                     Some(ActiveGrab::Resize {
                         window,
@@ -1999,12 +2422,17 @@ pub fn reduce_with_layout(
                         ..
                     }) => {
                         *current_pointer = pointer;
-                        Some((DragKind::Resize, *window))
+                        Some((DragKind::Resize, *window, None))
                     }
                     None => None,
                 };
-                if let Some((kind, window)) = drag_info {
-                    let ws = state.active_workspace;
+                if let Some((kind, window, cross_info)) = drag_info {
+                    let ws = state
+                        .windows
+                        .get(&window)
+                        .map_or(state.active_workspace, |w| w.workspace);
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
                     let _ = dispatch_layout_event(
                         state,
                         &mut layout,
@@ -2012,11 +2440,19 @@ pub fn reduce_with_layout(
                         &LayoutEvent::DragUpdate {
                             kind,
                             window,
-                            pointer,
+                            pointer: local_pointer,
                         },
                         &mut effects,
                         &mut layout_dirty,
                     );
+                    if let Some((origin_out, Some(target_out))) = cross_info
+                        && target_out != origin_out
+                    {
+                        state.drop_preview = state
+                            .outputs
+                            .get(&target_out)
+                            .map(OutputCoreState::usable_global_rect);
+                    }
                 }
             } else {
                 match state.active_grab.clone() {
@@ -2025,13 +2461,33 @@ pub fn reduce_with_layout(
                         start_pointer,
                         start_rect,
                         was_floating,
+                        origin_output,
                         ..
                     }) => {
+                        let hovered_output = state.output_at(pointer.0, pointer.1);
+                        let target_out = hovered_output.unwrap_or(origin_output);
+                        let target_ws = state
+                            .outputs
+                            .get(&target_out)
+                            .filter(|o| o.is_independent())
+                            .map_or(state.active_workspace, |o| o.active_workspace);
                         let hovered_target = if was_floating {
                             None
                         } else {
-                            state.tiled_slot_at(pointer.0, pointer.1, window)
+                            state.tiled_slot_at_on(target_ws, pointer.0, pointer.1, window)
                         };
+                        if !was_floating && target_out != origin_output {
+                            state.drop_preview = hovered_target
+                                .and_then(|tid| state.windows.get(&tid).map(|w| w.tiled_rect))
+                                .or_else(|| {
+                                    state
+                                        .outputs
+                                        .get(&target_out)
+                                        .map(OutputCoreState::usable_global_rect)
+                                });
+                        } else {
+                            state.drop_preview = None;
+                        }
                         state.active_grab = Some(ActiveGrab::Move {
                             window,
                             start_pointer,
@@ -2039,6 +2495,8 @@ pub fn reduce_with_layout(
                             current_pointer: pointer,
                             hovered_target,
                             was_floating,
+                            origin_output,
+                            hovered_output,
                         });
                         apply_active_move_pose(state);
                     }
@@ -2060,6 +2518,10 @@ pub fn reduce_with_layout(
                         }
                         let dx = pointer.0 - start_pointer.0;
                         let dy = pointer.1 - start_pointer.1;
+                        let ws = state
+                            .windows
+                            .get(&window)
+                            .map_or(state.active_workspace, |w| w.workspace);
                         if floating_mode {
                             let (new_x, new_w) = if edges.left && !edges.right {
                                 let w = (start_rect.width - dx).max(MIN_WINDOW_WIDTH);
@@ -2081,7 +2543,7 @@ pub fn reduce_with_layout(
                                 (start_rect.y, start_rect.height)
                             };
                             let new_rect = Rect::new(new_x, new_y, new_w, new_h);
-                            let keep_tiled_membership = state.is_floating_layout();
+                            let keep_tiled_membership = state.is_workspace_floating_layout(ws);
                             if let Some(win) = state.windows.get_mut(&window) {
                                 if !keep_tiled_membership {
                                     win.floating = true;
@@ -2092,10 +2554,23 @@ pub fn reduce_with_layout(
                             }
                             configure_dirty = true;
                         } else {
+                            let (out_size, out_top_inset) = state
+                                .outputs
+                                .get(&state.workspace_output(ws))
+                                .map_or((state.output_size, state.top_inset), |out| {
+                                    let insets = out.insets.clamped();
+                                    let logical = out.logical_size();
+                                    (
+                                        Size::new(
+                                            (logical.width - insets.left - insets.right).max(1),
+                                            (logical.height - insets.bottom).max(1),
+                                        ),
+                                        insets.top,
+                                    )
+                                });
                             // Tiled horizontal resize: exact 1:1 tracking when pulling left/right edges.
                             if edges.left || edges.right {
-                                let usable_w =
-                                    (state.output_size.width - state.outer_gap * 2).max(1);
+                                let usable_w = (out_size.width - state.outer_gap * 2).max(1);
                                 let avail_w = (usable_w - state.inner_gap).max(2) as f32;
                                 state.master_ratio = (start_master_ratio + dx / avail_w)
                                     .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
@@ -2105,10 +2580,8 @@ pub fn reduce_with_layout(
                             // stack windows sharing the moved horizontal divider so `total_weight`
                             // stays constant and the divider tracks `dy` 1:1 in both directions.
                             if let Some(div) = stack_divider {
-                                let usable_h = (state.output_size.height
-                                    - state.top_inset
-                                    - state.outer_gap * 2)
-                                    .max(1);
+                                let usable_h =
+                                    (out_size.height - out_top_inset - state.outer_gap * 2).max(1);
                                 let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
                                 let inner_total = state
                                     .inner_gap
@@ -2144,19 +2617,35 @@ pub fn reduce_with_layout(
                     state.drag_plugin_handled = false;
                     state.snap_tiled_springs = false;
                     state.drop_preview = None;
-                    let (kind, window, pointer) = match grab {
+                    let (kind, window, pointer, cross_target) = match grab {
                         ActiveGrab::Move {
                             window,
                             current_pointer,
+                            origin_output,
+                            hovered_output,
                             ..
-                        } => (DragKind::Move, window, current_pointer),
+                        } => {
+                            let target = hovered_output.filter(|&id| {
+                                id != origin_output
+                                    && state
+                                        .outputs
+                                        .get(&id)
+                                        .is_some_and(OutputCoreState::is_independent)
+                            });
+                            (DragKind::Move, window, current_pointer, target)
+                        }
                         ActiveGrab::Resize {
                             window,
                             current_pointer,
                             ..
-                        } => (DragKind::Resize, window, current_pointer),
+                        } => (DragKind::Resize, window, current_pointer, None),
                     };
-                    let ws = state.active_workspace;
+                    let ws = state
+                        .windows
+                        .get(&window)
+                        .map_or(state.active_workspace, |w| w.workspace);
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
                     let _ = dispatch_layout_event(
                         state,
                         &mut layout,
@@ -2164,16 +2653,32 @@ pub fn reduce_with_layout(
                         &LayoutEvent::DragEnd {
                             kind,
                             window,
-                            pointer,
-                            cancelled: false,
+                            pointer: local_pointer,
+                            cancelled: cross_target.is_some(),
                         },
                         &mut effects,
                         &mut layout_dirty,
                     );
+                    if let Some(target_out) = cross_target
+                        && let Some(target_ws) =
+                            state.outputs.get(&target_out).map(|o| o.active_workspace)
+                    {
+                        move_windows_to_workspace_internal(
+                            state,
+                            &[window],
+                            target_ws,
+                            &mut layout,
+                            &mut effects,
+                            &mut layout_dirty,
+                        );
+                        focus_output_internal(state, target_out, &mut effects, &mut layout_dirty);
+                        state.focused = Some(window);
+                    }
                     state.drop_preview = None;
                     state.snap_tiled_springs = false;
                     layout_dirty = true;
                 } else {
+                    state.drop_preview = None;
                     match grab {
                         ActiveGrab::Move {
                             window,
@@ -2182,6 +2687,8 @@ pub fn reduce_with_layout(
                             current_pointer,
                             hovered_target,
                             was_floating,
+                            origin_output,
+                            hovered_output,
                         } => {
                             let dx = current_pointer.0 - start_pointer.0;
                             let dy = current_pointer.1 - start_pointer.1;
@@ -2191,19 +2698,56 @@ pub fn reduce_with_layout(
                                 start_rect.width,
                                 start_rect.height,
                             );
+                            let cross_target = hovered_output.filter(|&id| {
+                                id != origin_output
+                                    && state
+                                        .outputs
+                                        .get(&id)
+                                        .is_some_and(OutputCoreState::is_independent)
+                            });
 
-                            if was_floating {
+                            if let Some(target_out) = cross_target {
+                                let target_ws = state.outputs[&target_out].active_workspace;
+                                move_windows_to_workspace_internal(
+                                    state,
+                                    &[window],
+                                    target_ws,
+                                    &mut layout,
+                                    &mut effects,
+                                    &mut layout_dirty,
+                                );
+                                if was_floating {
+                                    if let Some(win) = state.windows.get_mut(&window) {
+                                        win.floating_rect = Some(moved_rect);
+                                    }
+                                } else if let Some(target_win) = hovered_target {
+                                    swap_window_order(&mut state.order, window, target_win);
+                                }
+                                focus_output_internal(
+                                    state,
+                                    target_out,
+                                    &mut effects,
+                                    &mut layout_dirty,
+                                );
+                                state.focused = Some(window);
+                            } else if was_floating {
                                 if let Some(win) = state.windows.get_mut(&window) {
                                     win.floating_rect = Some(moved_rect);
                                 }
                             } else if let Some(target) = hovered_target {
                                 swap_window_order(&mut state.order, window, target);
-                            } else if state.tiled_window_count() <= 1
-                                && dx.hypot(dy) >= DETACH_DRAG_THRESHOLD_PX
-                                && let Some(win) = state.windows.get_mut(&window)
-                            {
-                                win.floating = true;
-                                win.floating_rect = Some(moved_rect);
+                            } else {
+                                let ws = state
+                                    .windows
+                                    .get(&window)
+                                    .map_or(state.active_workspace, |w| w.workspace);
+                                if state.tiled_window_count_on(ws) <= 1
+                                    && dx.hypot(dy) >= DETACH_DRAG_THRESHOLD_PX
+                                    && let Some(win) = state.windows.get_mut(&window)
+                                {
+                                    win.floating = true;
+                                    win.floating_rect = Some(moved_rect);
+                                }
                             }
                             layout_dirty = true;
                         }
@@ -2469,11 +3013,21 @@ pub fn reduce_with_layout(
     // CRITICAL INVARIANT: While overview is active, never emit `ConfigureWindow` size changes
     // so windows scale smoothly via GPU transforms with zero client reflows.
     if configure_dirty && !state.overview.active {
-        let is_floating_layout = state.is_floating_layout();
+        let visible_workspaces: Vec<u32> = if state.outputs.is_empty() {
+            vec![state.active_workspace]
+        } else {
+            state.active_workspaces()
+        };
+        let floating_ws: Vec<u32> = visible_workspaces
+            .iter()
+            .copied()
+            .filter(|&ws| state.is_workspace_floating_layout(ws))
+            .collect();
         for &id in &state.order {
             if let Some(win) = state.windows.get_mut(&id)
-                && win.workspace == state.active_workspace
+                && visible_workspaces.contains(&win.workspace)
             {
+                let is_floating_layout = floating_ws.contains(&win.workspace);
                 let should_activate = state.focused == Some(id);
                 let should_tile = !win.floating && !win.fullscreen && !is_floating_layout;
                 let should_fullscreen = win.fullscreen;
@@ -2548,13 +3102,22 @@ fn dispatch_layout_event(
             | LayoutEvent::DragEnd { .. }
     );
     let handled = fx.handled;
-    apply_layout_effects(state, layout, fx, is_drag_event, effects, layout_dirty);
+    apply_layout_effects(
+        state,
+        layout,
+        workspace,
+        fx,
+        is_drag_event,
+        effects,
+        layout_dirty,
+    );
     handled
 }
 
 fn apply_layout_effects(
     state: &mut CompositorState,
     layout: &mut Option<&mut dyn LayoutEngine>,
+    workspace: u32,
     fx: LayoutEffects,
     is_drag_event: bool,
     effects: &mut Vec<Effect>,
@@ -2564,7 +3127,12 @@ fn apply_layout_effects(
         state.snap_tiled_springs = fx.snap_springs;
     }
     if fx.drop_preview.is_some() || (is_drag_event && fx.handled) {
-        state.drop_preview = fx.drop_preview;
+        let (ox, oy) = state.output_layout_origin(workspace);
+        state.drop_preview = fx.drop_preview.map(|mut r| {
+            r.x += ox;
+            r.y += oy;
+            r
+        });
     }
     if fx.handled {
         *layout_dirty = true;
@@ -2625,55 +3193,427 @@ fn apply_layout_effects(
     }
 }
 
+fn resolve_focus_for_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
+    state
+        .last_tiled_focus
+        .get(&ws)
+        .copied()
+        .filter(|id| state.windows.get(id).is_some_and(|w| w.workspace == ws))
+        .or_else(|| {
+            state
+                .last_floating_focus
+                .get(&ws)
+                .copied()
+                .filter(|id| state.windows.get(id).is_some_and(|w| w.workspace == ws))
+        })
+        .or_else(|| state.workspace_window_order(ws).last().copied())
+}
+
+fn translate_rect_between_outputs(rect: Rect, from: Rect, to: Rect) -> Rect {
+    let rel_x = rect.x - from.x;
+    let rel_y = rect.y - from.y;
+    let max_x = (to.width - rect.width).max(0.0);
+    let max_y = (to.height - rect.height).max(0.0);
+    Rect::new(
+        to.x + rel_x.clamp(0.0, max_x),
+        to.y + rel_y.clamp(0.0, max_y),
+        rect.width,
+        rect.height,
+    )
+}
+
+fn close_overview_abruptly(state: &mut CompositorState) {
+    if state.overview.active {
+        state.overview.active = false;
+        state.overview.selected = None;
+        state.overview.hovered = None;
+        state.overview.filter_query.clear();
+        state.overview.items.clear();
+        state.overview.all_items.clear();
+        state.overview.cards.clear();
+        state.overview.manual_pan = false;
+    }
+}
+
+fn handle_output_added(
+    state: &mut CompositorState,
+    mut spec: OutputCoreState,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    spec.insets = spec.insets.clamped();
+    spec.active_workspace = spec.active_workspace.max(1);
+    spec.prev_workspace = spec.prev_workspace.max(1);
+
+    if spec.is_independent() {
+        let collision = state.outputs.values().any(|other| {
+            other.id != spec.id
+                && other.is_independent()
+                && other.active_workspace == spec.active_workspace
+        });
+        if collision {
+            let assigned = state.allocate_unused_workspace(Some(spec.id));
+            spec.active_workspace = assigned;
+            spec.prev_workspace = assigned;
+        }
+        state
+            .workspace_output
+            .insert(spec.active_workspace, spec.id);
+    }
+
+    let added_id = spec.id;
+    let is_indep = spec.is_independent();
+    state.outputs.insert(added_id, spec);
+
+    let focused_is_valid = state
+        .outputs
+        .get(&state.focused_output)
+        .is_some_and(OutputCoreState::is_independent);
+    if !focused_is_valid && is_indep {
+        state.focused_output = added_id;
+        state.sync_focused_output_cache();
+        state.focused = resolve_focus_for_workspace(state, state.active_workspace);
+        effects.push(Effect::OutputFocusChanged { output: added_id });
+    } else {
+        state.sync_focused_output_cache();
+    }
+    *layout_dirty = true;
+}
+
+fn handle_output_updated(
+    state: &mut CompositorState,
+    mut spec: OutputCoreState,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    spec.insets = spec.insets.clamped();
+    let Some(prev) = state.outputs.get(&spec.id).cloned() else {
+        handle_output_added(state, spec, effects, layout_dirty);
+        return;
+    };
+
+    let was_independent = prev.is_independent();
+    let now_independent = spec.is_independent();
+
+    if spec.active_workspace == 0 {
+        spec.active_workspace = prev.active_workspace.max(1);
+    }
+    if spec.prev_workspace == 0 {
+        spec.prev_workspace = prev.prev_workspace.max(1);
+    }
+
+    if now_independent {
+        let collision = state.outputs.values().any(|other| {
+            other.id != spec.id
+                && other.is_independent()
+                && other.active_workspace == spec.active_workspace
+        });
+        if collision {
+            spec.active_workspace = if !was_independent {
+                state.allocate_unused_workspace(Some(spec.id))
+            } else {
+                prev.active_workspace.max(1)
+            };
+        }
+        state
+            .workspace_output
+            .insert(spec.active_workspace, spec.id);
+    }
+
+    let id = spec.id;
+    state.outputs.insert(id, spec);
+
+    if was_independent && !now_independent {
+        migrate_output_workspaces(state, id, &prev, effects);
+    }
+
+    let focused_is_valid = state
+        .outputs
+        .get(&state.focused_output)
+        .is_some_and(OutputCoreState::is_independent);
+    if !focused_is_valid && now_independent {
+        state.focused_output = id;
+        state.sync_focused_output_cache();
+        state.focused = resolve_focus_for_workspace(state, state.active_workspace);
+        effects.push(Effect::OutputFocusChanged { output: id });
+    } else {
+        state.sync_focused_output_cache();
+    }
+    *layout_dirty = true;
+}
+
+fn handle_output_removed(
+    state: &mut CompositorState,
+    id: OutputId,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let Some(removed) = state.outputs.remove(&id) else {
+        return;
+    };
+
+    migrate_output_workspaces(state, id, &removed, effects);
+
+    if let Some(ActiveGrab::Move { origin_output, .. }) = state.active_grab
+        && origin_output == id
+    {
+        state.active_grab = None;
+        state.drag_plugin_handled = false;
+        state.snap_tiled_springs = false;
+        state.drop_preview = None;
+    }
+
+    state.sync_focused_output_cache();
+    *layout_dirty = true;
+}
+
+fn migrate_output_workspaces(
+    state: &mut CompositorState,
+    from: OutputId,
+    removed: &OutputCoreState,
+    effects: &mut Vec<Effect>,
+) {
+    let fallback_id = state.fallback_independent_output(from);
+
+    let mut migrated: Vec<u32> = state
+        .workspace_output
+        .iter()
+        .filter_map(|(&ws, &owner)| (owner == from).then_some(ws))
+        .collect();
+    if removed.is_independent() && !migrated.contains(&removed.active_workspace) {
+        migrated.push(removed.active_workspace);
+    }
+    migrated.sort_unstable();
+    migrated.dedup();
+
+    if state.focused_output == from {
+        close_overview_abruptly(state);
+    }
+
+    if let Some(to) = fallback_id {
+        let target_rect = state.outputs[&to].logical_rect;
+        for &ws in &migrated {
+            state.workspace_output.insert(ws, to);
+        }
+        for win in state.windows.values_mut() {
+            if migrated.contains(&win.workspace)
+                && let Some(rect) = win.floating_rect
+            {
+                let translated =
+                    translate_rect_between_outputs(rect, removed.logical_rect, target_rect);
+                win.floating_rect = Some(translated);
+                win.desired_pose.rect = translated;
+            }
+        }
+        if !migrated.is_empty() {
+            effects.push(Effect::WorkspacesMigrated {
+                from,
+                to,
+                workspaces: migrated,
+            });
+        }
+        if state.focused_output == from {
+            state.focused_output = to;
+            state.sync_focused_output_cache();
+            state.focused = resolve_focus_for_workspace(state, state.active_workspace);
+            effects.push(Effect::OutputFocusChanged { output: to });
+        }
+    } else {
+        state.workspace_output.retain(|_, owner| *owner != from);
+    }
+}
+
+fn focus_output_internal(
+    state: &mut CompositorState,
+    id: OutputId,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let Some(target) = state.outputs.get(&id) else {
+        return;
+    };
+    if !target.is_independent() {
+        return;
+    }
+    if state.focused_output != id {
+        state.focused_output = id;
+        state.sync_focused_output_cache();
+        state.focused = resolve_focus_for_workspace(state, state.active_workspace);
+        effects.push(Effect::OutputFocusChanged { output: id });
+        *layout_dirty = true;
+    }
+}
+
+fn find_output_in_direction(state: &CompositorState, dir: Direction) -> Option<OutputId> {
+    let current = state.outputs.get(&state.focused_output)?;
+    let (cx, cy) = current.center();
+    let mut best: Option<(f32, OutputId)> = None;
+
+    for other in state.outputs.values() {
+        if other.id == current.id || !other.is_independent() {
+            continue;
+        }
+        let (ox, oy) = other.center();
+        let (primary, cross) = match dir {
+            Direction::Left => (cx - ox, (oy - cy).abs()),
+            Direction::Right => (ox - cx, (oy - cy).abs()),
+            Direction::Up => (cy - oy, (ox - cx).abs()),
+            Direction::Down => (oy - cy, (ox - cx).abs()),
+        };
+        if primary <= 0.0 {
+            continue;
+        }
+        let score = primary + cross * 2.0;
+        let is_better = match best {
+            None => true,
+            Some((best_score, best_id)) => {
+                score < best_score
+                    || ((score - best_score).abs() <= f32::EPSILON && other.id < best_id)
+            }
+        };
+        if is_better {
+            best = Some((score, other.id));
+        }
+    }
+
+    best.map(|(_, id)| id)
+}
+
+fn handle_move_window_to_output(
+    state: &mut CompositorState,
+    window: WindowId,
+    output: OutputId,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let Some(target_out) = state.outputs.get(&output).filter(|o| o.is_independent()) else {
+        return;
+    };
+    let target_ws = target_out.active_workspace;
+    let target_rect = target_out.logical_rect;
+
+    let Some((src_ws, src_floating_rect)) = state
+        .windows
+        .get(&window)
+        .map(|w| (w.workspace, w.floating_rect))
+    else {
+        return;
+    };
+    if src_ws == target_ws {
+        return;
+    }
+
+    let src_out_rect = state
+        .outputs
+        .get(&state.workspace_output(src_ws))
+        .map(|o| o.logical_rect);
+    if let (Some(src_rect), Some(float_rect)) = (src_out_rect, src_floating_rect)
+        && let Some(win) = state.windows.get_mut(&window)
+    {
+        let translated = translate_rect_between_outputs(float_rect, src_rect, target_rect);
+        win.floating_rect = Some(translated);
+        win.desired_pose.rect = translated;
+    }
+
+    move_windows_to_workspace_internal(state, &[window], target_ws, layout, effects, layout_dirty);
+}
+
 fn switch_workspace_internal(
     state: &mut CompositorState,
     target_ws: u32,
     allow_cycle_if_same: bool,
     layout: &mut Option<&mut dyn LayoutEngine>,
-    _effects: &mut Vec<Effect>,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let focused_output = state.focused_output;
+    switch_workspace_on_output_internal(
+        state,
+        focused_output,
+        target_ws,
+        allow_cycle_if_same,
+        layout,
+        effects,
+        layout_dirty,
+    );
+}
+
+fn switch_workspace_on_output_internal(
+    state: &mut CompositorState,
+    output: OutputId,
+    target_ws: u32,
+    allow_cycle_if_same: bool,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    effects: &mut Vec<Effect>,
     layout_dirty: &mut bool,
 ) {
     let target_ws = target_ws.max(1);
-    if state.active_workspace != target_ws {
-        let old_ws = state.active_workspace;
+
+    let current_ws = if let Some(out) = state.outputs.get(&output) {
+        if !out.is_independent() {
+            return;
+        }
+        out.active_workspace
+    } else if state.outputs.is_empty() && output == state.focused_output {
+        state.active_workspace
+    } else {
+        return;
+    };
+
+    // If another independent output already displays `target_ws`, focus that output rather than
+    // duplicating the workspace on two screens.
+    if let Some(other_output) = state.output_displaying_workspace(target_ws)
+        && other_output != output
+    {
+        focus_output_internal(state, other_output, effects, layout_dirty);
+        return;
+    }
+
+    if current_ws != target_ws {
+        let old_ws = current_ws;
         if let Some(engine) = layout.as_deref_mut() {
             let old_input = state.layout_input_for_workspace(old_ws);
             let _ = engine.on_event(old_ws, &LayoutEvent::WorkspaceDeactivated, &old_input);
         }
-        state.prev_workspace = old_ws;
-        state.active_grab = None;
-        state.drag_plugin_handled = false;
-        state.snap_tiled_springs = false;
-        state.drop_preview = None;
-        state.active_workspace = target_ws;
-        state.focused = state
-            .last_tiled_focus
-            .get(&target_ws)
-            .copied()
-            .filter(|id| {
-                state
-                    .windows
-                    .get(id)
-                    .is_some_and(|w| w.workspace == target_ws)
-            })
-            .or_else(|| {
-                state
-                    .last_floating_focus
-                    .get(&target_ws)
-                    .copied()
-                    .filter(|id| {
-                        state
-                            .windows
-                            .get(id)
-                            .is_some_and(|w| w.workspace == target_ws)
-                    })
-            })
-            .or_else(|| state.active_workspace_window_order().last().copied());
+        if let Some(&prev_owner) = state.workspace_output.get(&target_ws)
+            && prev_owner != output
+            && let (Some(prev_rect), Some(new_rect)) = (
+                state.outputs.get(&prev_owner).map(|o| o.logical_rect),
+                state.outputs.get(&output).map(|o| o.logical_rect),
+            )
+        {
+            for win in state.windows.values_mut() {
+                if win.workspace == target_ws
+                    && let Some(rect) = win.floating_rect
+                {
+                    let translated = translate_rect_between_outputs(rect, prev_rect, new_rect);
+                    win.floating_rect = Some(translated);
+                    win.desired_pose.rect = translated;
+                }
+            }
+        }
+        if let Some(out) = state.outputs.get_mut(&output) {
+            out.prev_workspace = old_ws;
+            out.active_workspace = target_ws;
+        }
+        state.workspace_output.insert(target_ws, output);
+
+        if output == state.focused_output {
+            state.prev_workspace = old_ws;
+            state.active_grab = None;
+            state.drag_plugin_handled = false;
+            state.snap_tiled_springs = false;
+            state.drop_preview = None;
+            state.active_workspace = target_ws;
+            state.focused = resolve_focus_for_workspace(state, target_ws);
+        }
+
         if let Some(engine) = layout.as_deref_mut() {
             let new_input = state.layout_input_for_workspace(target_ws);
             let _ = engine.on_event(target_ws, &LayoutEvent::WorkspaceActivated, &new_input);
         }
-        if state.overview.active {
+        if output == state.focused_output && state.overview.active {
             state.overview.workspace = target_ws;
             state.overview.filter_query.clear();
             refresh_overview_items(state, layout);
@@ -2686,7 +3626,11 @@ fn switch_workspace_internal(
             state.overview.camera_x = 0.0;
         }
         *layout_dirty = true;
-    } else if allow_cycle_if_same && !state.overview.active && state.available_layouts.len() > 1 {
+    } else if allow_cycle_if_same
+        && output == state.focused_output
+        && !state.overview.active
+        && state.available_layouts.len() > 1
+    {
         // Pressing Mod+<number> for the already-active workspace cycles its layout!
         cycle_active_workspace_layout(state);
         *layout_dirty = true;
@@ -3041,9 +3985,24 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
         let ov = plugin_ov.unwrap_or_else(|| {
             compute_overview_poses(&state.overview, &sizes, state.output_size, state.top_inset)
         });
+        let (ov_origin_x, ov_origin_y) = state
+            .focused_output_state()
+            .map_or((0.0, 0.0), |out| (out.logical_rect.x, out.logical_rect.y));
         state.overview.camera_x = ov.camera_x;
-        state.overview.cards = ov.cards;
-        for (id, pose) in ov.poses {
+        state.overview.cards = ov
+            .cards
+            .into_iter()
+            .map(|mut card| {
+                card.visual_rect.x += ov_origin_x;
+                card.visual_rect.y += ov_origin_y;
+                card.label_rect.x += ov_origin_x;
+                card.label_rect.y += ov_origin_y;
+                card
+            })
+            .collect();
+        for (id, mut pose) in ov.poses {
+            pose.rect.x += ov_origin_x;
+            pose.rect.y += ov_origin_y;
             if let Some(win) = state.windows.get_mut(&id) {
                 win.desired_pose = pose;
             }
@@ -3077,79 +4036,107 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                 win.desired_pose.tab_strip = None;
             }
         }
-        return;
     }
 
-    let input = state.layout_input();
-    let tiled_poses = if let Some(engine) = layout.as_deref_mut() {
-        match engine.compute(&input) {
-            Ok(poses) => poses,
-            Err(_) => MasterFallbackLayout.compute(&input).unwrap_or_default(),
-        }
+    let targets: Vec<(u32, Rect, OutputInsets)> = if state.outputs.is_empty() {
+        vec![(
+            state.active_workspace,
+            Rect::new(
+                0.0,
+                0.0,
+                state.output_size.width.max(1) as f32,
+                state.output_size.height.max(1) as f32,
+            ),
+            OutputInsets::new(state.top_inset, 0, 0, 0),
+        )]
     } else {
-        MasterFallbackLayout.compute(&input).unwrap_or_default()
+        state
+            .outputs
+            .values()
+            .filter(|out| out.is_independent())
+            .map(|out| (out.active_workspace, out.logical_rect, out.insets.clamped()))
+            .collect()
     };
 
-    let is_floating_ws = state.is_floating_layout();
-    for (id, mut pose) in tiled_poses {
-        if let Some(win) = state.windows.get_mut(&id)
-            && !win.floating
-        {
-            if is_floating_ws {
-                // Preserve user-dragged/resized floating bounds while honoring floating z-order.
-                if let Some(saved) = win.floating_rect {
-                    pose.rect = saved;
+    for (ws, out_rect, insets) in targets {
+        if state.overview.active && ws == state.overview.workspace {
+            continue;
+        }
+        let input = state.layout_input_for_workspace(ws);
+        let tiled_poses = if let Some(engine) = layout.as_deref_mut() {
+            match engine.compute(&input) {
+                Ok(poses) => poses,
+                Err(_) => MasterFallbackLayout.compute(&input).unwrap_or_default(),
+            }
+        } else {
+            MasterFallbackLayout.compute(&input).unwrap_or_default()
+        };
+
+        let offset_x = out_rect.x + insets.left as f32;
+        let offset_y = out_rect.y;
+        let is_floating_ws = state.is_workspace_floating_layout(ws);
+        for (id, mut pose) in tiled_poses {
+            pose.rect.x += offset_x;
+            pose.rect.y += offset_y;
+            if let Some(win) = state.windows.get_mut(&id)
+                && !win.floating
+            {
+                if is_floating_ws {
+                    // Preserve user-dragged/resized floating bounds while honoring floating z-order.
+                    if let Some(saved) = win.floating_rect {
+                        pose.rect = saved;
+                    }
+                    win.desired_pose = pose;
+                } else {
+                    win.tiled_rect = pose.rect;
+                    win.desired_pose = pose;
                 }
-                win.desired_pose = pose;
-            } else {
-                win.tiled_rect = pose.rect;
-                win.desired_pose = pose;
             }
         }
-    }
 
-    // Position floating windows on the active workspace above tiled windows.
-    let mut floating_z = FLOATING_BASE_Z;
-    for &id in &state.order {
-        if let Some(win) = state.windows.get_mut(&id)
-            && win.workspace == state.active_workspace
-            && win.floating
-            && !win.fullscreen
-        {
-            let rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
-            let z = if state.focused == Some(id) {
-                floating_z + 50
-            } else {
-                floating_z
-            };
-            win.desired_pose = WindowPose {
-                rect,
-                z_index: z,
-                decorations: DecorationStyle::FloatingTitlebar,
-                ..WindowPose::default()
-            };
-            floating_z += 1;
+        // Position floating windows on this workspace above tiled windows.
+        let mut floating_z = FLOATING_BASE_Z;
+        for &id in &state.order {
+            if let Some(win) = state.windows.get_mut(&id)
+                && win.workspace == ws
+                && win.floating
+                && !win.fullscreen
+            {
+                let rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
+                let z = if state.focused == Some(id) {
+                    floating_z + 50
+                } else {
+                    floating_z
+                };
+                win.desired_pose = WindowPose {
+                    rect,
+                    z_index: z,
+                    decorations: DecorationStyle::FloatingTitlebar,
+                    ..WindowPose::default()
+                };
+                floating_z += 1;
+            }
         }
-    }
 
-    // Fullscreen windows cover the entire output (including the top status bar).
-    let out_rect = Rect::new(
-        0.0,
-        0.0,
-        state.output_size.width.max(1) as f32,
-        state.output_size.height.max(1) as f32,
-    );
-    for &id in &state.order {
-        if let Some(win) = state.windows.get_mut(&id)
-            && win.workspace == state.active_workspace
-            && win.fullscreen
-        {
-            win.desired_pose = WindowPose {
-                rect: out_rect,
-                z_index: FULLSCREEN_Z,
-                decorations: DecorationStyle::None,
-                ..WindowPose::default()
-            };
+        // Fullscreen windows cover the entire output (including the top status bar).
+        let fs_rect = Rect::new(
+            out_rect.x,
+            out_rect.y,
+            out_rect.width.max(1.0),
+            out_rect.height.max(1.0),
+        );
+        for &id in &state.order {
+            if let Some(win) = state.windows.get_mut(&id)
+                && win.workspace == ws
+                && win.fullscreen
+            {
+                win.desired_pose = WindowPose {
+                    rect: fs_rect,
+                    z_index: FULLSCREEN_Z,
+                    decorations: DecorationStyle::None,
+                    ..WindowPose::default()
+                };
+            }
         }
     }
 }
@@ -3268,7 +4255,8 @@ fn compute_stack_divider_grab(
     start_rect: Rect,
     pointer_y: f32,
 ) -> Option<StackDividerGrab> {
-    let tiled = state.layout_input().windows;
+    let ws = state.windows.get(&window)?.workspace;
+    let tiled = state.layout_input_for_workspace(ws).windows;
     if tiled.len() < 3 {
         // Need master + at least 2 stack windows to have a horizontal stack divider.
         return None;
@@ -4974,5 +5962,475 @@ mod tests {
         engine.mode = Mode::RuntimeError;
         let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
         assert_eq!(state.overview().cards.len(), 1);
+    }
+
+    fn make_output(
+        id: u32,
+        name: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        ws: u32,
+    ) -> OutputCoreState {
+        OutputCoreState {
+            id: OutputId(id),
+            name: name.to_owned(),
+            logical_rect: Rect::new(x, y, w, h),
+            scale_120: 120,
+            transform: 0,
+            insets: OutputInsets::default(),
+            active_workspace: ws,
+            prev_workspace: ws,
+            mirror_of: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn multi_output_isolates_workspaces_and_translates_poses_globally() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        // Adding a second output requesting workspace 1 must automatically assign distinct ws 2.
+        let out2 = make_output(2, "HDMI-A-1", 1920.0, 0.0, 1280.0, 720.0, 1);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        assert_eq!(state.outputs().len(), 2);
+        assert_eq!(state.output(OutputId(1)).expect("out1").active_workspace, 1);
+        assert_eq!(state.output(OutputId(2)).expect("out2").active_workspace, 2);
+        assert_eq!(state.focused_output(), OutputId(1));
+
+        // Add window w1 on output 1 (ws 1), then focus output 2 and add w2 (ws 2).
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let focus_fx = reduce(&mut state, Action::FocusOutputDirection(Direction::Right));
+        assert!(focus_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        assert_eq!(state.focused_output(), OutputId(2));
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.output_size(), Size::new(1280, 720));
+
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        // Output 1's window stays in [0..1920], while output 2's window is translated to [1920..3200].
+        let r1 = state.window(w1).expect("w1").desired_pose.rect;
+        let r2 = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r1.x, 12.0);
+        assert_eq!(r1.width, 1896.0);
+        assert_eq!(r2.x, 1920.0 + 12.0);
+        assert_eq!(r2.width, 1256.0);
+
+        // Global hit-testing resolves both windows independently.
+        assert_eq!(state.window_at(500.0, 400.0).map(|(id, _, _)| id), Some(w1));
+        assert_eq!(
+            state.window_at(2400.0, 400.0).map(|(id, _, _)| id),
+            Some(w2)
+        );
+
+        // Switching output 2 to workspace 1 (already visible on output 1) focuses output 1
+        // rather than duplicating workspace 1 on two outputs.
+        let sw_fx = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert!(sw_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(1)
+        }));
+        assert_eq!(state.focused_output(), OutputId(1));
+        assert_eq!(state.output(OutputId(1)).expect("out1").active_workspace, 1);
+        assert_eq!(state.output(OutputId(2)).expect("out2").active_workspace, 2);
+
+        // Per-output insets (all 4 edges) shrink usable layout area while translating left inset.
+        let _ = reduce(
+            &mut state,
+            Action::SetOutputInsets {
+                output: OutputId(2),
+                insets: OutputInsets::new(30, 40, 50, 20),
+            },
+        );
+        let r2_inset = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r2_inset.x, 1920.0 + 50.0 + 12.0);
+        assert_eq!(r2_inset.y, 30.0 + 12.0);
+        assert_eq!(r2_inset.width, 1280.0 - 50.0 - 20.0 - 24.0);
+        assert_eq!(r2_inset.height, 720.0 - 30.0 - 40.0 - 24.0);
+    }
+
+    #[test]
+    fn output_removal_migrates_workspaces_and_floating_windows_to_primary() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let out2 = make_output(2, "DP-2", 1920.0, 0.0, 1920.0, 1080.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w2,
+                rect: Rect::new(2020.0, 100.0, 600.0, 400.0),
+            },
+        );
+        // Also switch output 2 to workspace 4 so output 2 owns multiple workspaces (2 and 4).
+        let _ = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(2),
+                workspace: 4,
+            },
+        );
+
+        let remove_fx = reduce(&mut state, Action::OutputRemoved { id: OutputId(2) });
+        assert!(remove_fx.contains(&Effect::WorkspacesMigrated {
+            from: OutputId(2),
+            to: OutputId(1),
+            workspaces: vec![2, 4],
+        }));
+        assert!(remove_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(1)
+        }));
+        assert_eq!(state.focused_output(), OutputId(1));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert_eq!(state.workspace_output(2), OutputId(1));
+        assert_eq!(state.workspace_output(4), OutputId(1));
+
+        // Floating window on migrated workspace 2 was translated from x=2020 back into [0..1920].
+        let w2_rect = state
+            .window(w2)
+            .expect("w2")
+            .floating_rect
+            .expect("floating rect");
+        assert_eq!(w2_rect.x, 100.0);
+        assert_eq!(w2_rect.y, 100.0);
+    }
+
+    #[test]
+    fn cross_output_move_grab_previews_and_transfers_window_on_release() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let out2 = make_output(2, "DP-2", 1000.0, 0.0, 1000.0, 600.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        assert_eq!(state.window(w1).expect("w1").workspace, 1);
+
+        // Begin move grab on output 1 and drag pointer onto output 2.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (500.0, 300.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (1400.0, 300.0),
+            },
+        );
+        // Live drop preview covers output 2's usable global rect while crossing.
+        let preview = state.drop_preview().expect("cross-output drop preview");
+        assert_eq!(preview.x, 1000.0);
+        assert_eq!(preview.width, 1000.0);
+
+        // Release transfers window to output 2's active workspace (2) and focuses output 2.
+        let end_fx = reduce(&mut state, Action::EndGrab);
+        assert_eq!(state.drop_preview(), None);
+        assert_eq!(state.window(w1).expect("w1").workspace, 2);
+        assert_eq!(state.focused_output(), OutputId(2));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(end_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        let r1 = state.window(w1).expect("w1").desired_pose.rect;
+        assert_eq!(r1.x, 1012.0);
+        assert_eq!(r1.width, 976.0);
+
+        // MoveWindowToOutput transfers it cleanly back to output 1 (workspace 1).
+        let _ = reduce(
+            &mut state,
+            Action::MoveWindowToOutput {
+                window: w1,
+                output: OutputId(1),
+            },
+        );
+        assert_eq!(state.window(w1).expect("w1").workspace, 1);
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect.x, 12.0);
+    }
+
+    #[test]
+    fn stateful_layout_drag_and_drop_preview_translate_for_non_origin_output() {
+        struct RecordingDragLayout {
+            recorded_pointers: Vec<(f32, f32)>,
+        }
+
+        impl LayoutEngine for RecordingDragLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                _workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                match event {
+                    LayoutEvent::DragBegin { pointer, .. } => {
+                        self.recorded_pointers.push(*pointer);
+                        Ok(LayoutEffects {
+                            handled: true,
+                            drop_preview: Some(Rect::new(20.0, 40.0, 300.0, 200.0)),
+                            ..LayoutEffects::default()
+                        })
+                    }
+                    LayoutEvent::DragUpdate { pointer, .. } => {
+                        self.recorded_pointers.push(*pointer);
+                        Ok(LayoutEffects {
+                            handled: true,
+                            drop_preview: Some(Rect::new(100.0, 60.0, 320.0, 240.0)),
+                            ..LayoutEffects::default()
+                        })
+                    }
+                    LayoutEvent::DragEnd { pointer, .. } => {
+                        self.recorded_pointers.push(*pointer);
+                        Ok(LayoutEffects {
+                            handled: true,
+                            ..LayoutEffects::default()
+                        })
+                    }
+                    _ => Ok(LayoutEffects::default()),
+                }
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let mut out2 = make_output(2, "DP-2", 1920.0, 100.0, 1280.0, 720.0, 2);
+        out2.insets = OutputInsets::new(0, 0, 40, 0);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let mut engine = RecordingDragLayout {
+            recorded_pointers: Vec::new(),
+        };
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+
+        // Origin for workspace 2 layout space is (1920 + 40, 100) = (1960, 100).
+        assert_eq!(state.output_layout_origin(2), (1960.0, 100.0));
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (2060.0, 250.0),
+            },
+            Some(&mut engine),
+        );
+        // Drop preview emitted in output-local (20, 40) must be translated to global (1980, 140).
+        assert_eq!(
+            state.drop_preview(),
+            Some(Rect::new(1980.0, 140.0, 300.0, 200.0))
+        );
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (2260.0, 310.0),
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(
+            state.drop_preview(),
+            Some(Rect::new(2060.0, 160.0, 320.0, 240.0))
+        );
+
+        let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut engine));
+        assert_eq!(
+            engine.recorded_pointers,
+            vec![(100.0, 150.0), (300.0, 210.0), (300.0, 210.0)]
+        );
+    }
+
+    #[test]
+    fn mirror_output_excluded_from_workspaces_hit_test_focus_and_switch() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let mut mirror = make_output(2, "HDMI-A-1", 1920.0, 0.0, 1920.0, 1080.0, 2);
+        mirror.mirror_of = Some(OutputId(1));
+        let _ = reduce(&mut state, Action::OutputAdded(mirror));
+
+        assert_eq!(state.active_workspaces(), vec![1]);
+        assert_eq!(state.output_at(2100.0, 400.0), None);
+
+        let fx_focus = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+        assert_eq!(state.focused_output(), OutputId(1));
+        assert!(fx_focus.is_empty());
+
+        // SwitchWorkspaceOnOutput targeting a mirrored output must be ignored (must not steal
+        // focus or switch anything).
+        let fx_switch = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(2),
+                workspace: 1,
+            },
+        );
+        assert_eq!(state.focused_output(), OutputId(1));
+        assert!(fx_switch.is_empty());
+    }
+
+    #[test]
+    fn removing_sole_remaining_output_does_not_panic_and_closes_overview() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert!(state.is_overview_active());
+
+        let _ = reduce(&mut state, Action::OutputRemoved { id: OutputId(1) });
+        assert!(state.outputs().is_empty());
+        assert!(!state.is_overview_active());
+
+        // Subsequent actions with zero outputs remain safe and panic-free.
+        let _ = reduce(&mut state, Action::Relayout);
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.active_workspace(), 2);
+
+        // Plugging in a fresh output cleanly adopts focus and restores focused window.
+        let out2 = make_output(2, "DP-1", 0.0, 0.0, 1920.0, 1080.0, 1);
+        let add_fx = reduce(&mut state, Action::OutputAdded(out2));
+        assert!(add_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        assert_eq!(state.focused_output(), OutputId(2));
+        assert_eq!(state.focused_window(), Some(w1));
+    }
+
+    #[test]
+    fn unmirroring_output_after_primary_disconnect_recovers_focus_and_emits_effect() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let mut mirror = make_output(2, "HDMI-A-1", 0.0, 0.0, 1920.0, 1080.0, 1);
+        mirror.mirror_of = Some(OutputId(1));
+        let _ = reduce(&mut state, Action::OutputAdded(mirror.clone()));
+
+        // Disconnect primary output 1 while output 2 is still mirrored (no independent fallback).
+        let _ = reduce(&mut state, Action::OutputRemoved { id: OutputId(1) });
+        assert_eq!(state.focused_output(), OutputId(1));
+
+        // Now un-mirror output 2 via OutputUpdated -> must adopt focus and emit OutputFocusChanged.
+        mirror.mirror_of = None;
+        let update_fx = reduce(&mut state, Action::OutputUpdated(mirror));
+        assert!(update_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        assert_eq!(state.focused_output(), OutputId(2));
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(w1));
+    }
+
+    #[test]
+    fn begin_resize_focuses_secondary_output_and_workspace_switch_translates_floating_rects() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let out2 = make_output(2, "DP-2", 1000.0, 0.0, 1000.0, 600.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        // Create 3 tiled windows (master + 2 stack) on output 2 (workspace 2).
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+        let master = state.allocate_window_id();
+        let top = state.allocate_window_id();
+        let bottom = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: master });
+        let _ = reduce(&mut state, Action::WindowAdded { id: top });
+        let _ = reduce(&mut state, Action::WindowAdded { id: bottom });
+
+        let top_h0 = state.window(top).expect("top").desired_pose.rect.height;
+
+        // Focus back to output 1, then begin vertical stack resize directly on `top` (on output 2).
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(1) });
+        assert_eq!(state.focused_output(), OutputId(1));
+
+        let begin_fx = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: top,
+                pointer: (1750.0, 150.0),
+                edges: Some(ResizeEdges::BOTTOM),
+            },
+        );
+        assert!(begin_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        assert_eq!(state.focused_output(), OutputId(2));
+
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (1750.0, 230.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let top_h1 = state.window(top).expect("top").desired_pose.rect.height;
+        assert!(
+            (top_h1 - (top_h0 + 80.0)).abs() <= 2.0,
+            "stack divider resize on secondary output should track +80px, got {} -> {}",
+            top_h0,
+            top_h1
+        );
+
+        // Add a floating window on workspace 5 owned by output 2, then pull workspace 5 onto output 1.
+        let _ = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(2),
+                workspace: 5,
+            },
+        );
+        let float_w = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: float_w });
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: float_w,
+                rect: Rect::new(1150.0, 80.0, 400.0, 300.0),
+            },
+        );
+        // Move output 2 back to workspace 2 so workspace 5 is hidden (still owned by output 2).
+        let _ = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(2),
+                workspace: 2,
+            },
+        );
+        // Switch output 1 onto workspace 5 -> floating rect must translate from x=1150 to x=150!
+        let _ = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(1),
+                workspace: 5,
+            },
+        );
+        let moved_rect = state
+            .window(float_w)
+            .expect("float_w")
+            .floating_rect
+            .expect("floating_rect");
+        assert_eq!(moved_rect.x, 150.0);
+        assert_eq!(moved_rect.y, 80.0);
     }
 }

@@ -1209,6 +1209,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         description: selected.name.clone(),
         mirror_of: initial_mirror,
         available_modes: available_mode_summaries,
+        ..OutputSummary::default()
     });
     state.pointer_location = (
         f64::from(logical_size.width) * 0.5,
