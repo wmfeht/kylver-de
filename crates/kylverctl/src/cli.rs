@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
-    DecorationCommand, LauncherAction, MonitorCommand, NightLightCommand, OverviewAction,
-    ThemeCommand, WallpaperCommand, default_socket_path,
+    DecorationCommand, DpmsAction, LauncherAction, LockAction, MonitorCommand, NightLightCommand,
+    OverviewAction, ThemeCommand, WallpaperCommand, default_socket_path,
 };
 use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
 
@@ -180,6 +180,24 @@ pub enum Command {
         command: CaptureSubcommand,
     },
 
+    /// Lock the session, query session lock status, or wake displays without unlocking.
+    Lock {
+        /// Optional lock subcommand (defaults to locking the session immediately).
+        #[command(subcommand)]
+        command: Option<LockSubcommand>,
+    },
+
+    /// Control display power management (DPMS) on, off, toggle, or status.
+    Dpms {
+        /// Optional output connector name to target (e.g. `DP-1`, `eDP-1`).
+        #[arg(long, global = true, value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
+
+        /// DPMS power action to run.
+        #[command(subcommand)]
+        command: DpmsSubcommand,
+    },
+
     /// Ask the compositor session to shut down cleanly.
     Quit,
 
@@ -214,6 +232,11 @@ impl Command {
             Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
             Self::Workflow { command } => command.to_request(),
             Self::Capture { command } => command.to_request(),
+            Self::Lock { command } => command.as_ref().map_or(
+                LockSubcommand::Lock.to_request(),
+                LockSubcommand::to_request,
+            ),
+            Self::Dpms { output, command } => command.to_request(output.clone()),
             Self::Quit => ControlRequest::Quit,
             Self::Doctor { .. } => return None,
         })
@@ -1299,6 +1322,62 @@ impl CaptureSubcommand {
             Self::Status => CaptureAction::Status,
         };
         ControlRequest::Capture { action }
+    }
+}
+
+/// Subcommands under `kylverctl lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum LockSubcommand {
+    /// Lock the session immediately.
+    Lock,
+
+    /// Query live session lock phase, readiness, and DPMS status.
+    Status,
+
+    /// Wake sleeping displays from DPMS off without unlocking the session.
+    Wake,
+}
+
+impl LockSubcommand {
+    /// Converts this lock subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub const fn to_request(&self) -> ControlRequest {
+        let action = match self {
+            Self::Lock => LockAction::Lock,
+            Self::Status => LockAction::Status,
+            Self::Wake => LockAction::Wake,
+        };
+        ControlRequest::Lock { action }
+    }
+}
+
+/// Subcommands under `kylverctl dpms`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DpmsSubcommand {
+    /// Power display output(s) on.
+    On,
+
+    /// Power display output(s) off.
+    Off,
+
+    /// Toggle current display power state.
+    Toggle,
+
+    /// Query current display power (DPMS) status.
+    Status,
+}
+
+impl DpmsSubcommand {
+    /// Converts this DPMS subcommand and optional target connector name into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self, output: Option<String>) -> ControlRequest {
+        let action = match self {
+            Self::On => DpmsAction::On,
+            Self::Off => DpmsAction::Off,
+            Self::Toggle => DpmsAction::Toggle,
+            Self::Status => DpmsAction::Status,
+        };
+        ControlRequest::Dpms { action, output }
     }
 }
 
@@ -2397,6 +2476,98 @@ mod tests {
             assert!(
                 parse(case).is_err(),
                 "expected parse failure for invalid night-light argv: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_lock_and_dpms_subcommands() {
+        assert_eq!(
+            parse(&["lock"])
+                .expect("bare lock")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Lock {
+                action: LockAction::Lock,
+            }
+        );
+        assert_eq!(
+            parse(&["lock", "lock"])
+                .expect("explicit lock")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Lock {
+                action: LockAction::Lock,
+            }
+        );
+        let lock_status = parse(&["lock", "status", "--json"]).expect("lock status --json");
+        assert!(lock_status.json);
+        assert_eq!(
+            lock_status.to_request().expect("ipc request"),
+            ControlRequest::Lock {
+                action: LockAction::Status,
+            }
+        );
+        assert_eq!(
+            parse(&["lock", "wake"])
+                .expect("lock wake")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Lock {
+                action: LockAction::Wake,
+            }
+        );
+
+        assert_eq!(
+            parse(&["dpms", "on"])
+                .expect("dpms on")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Dpms {
+                action: DpmsAction::On,
+                output: None,
+            }
+        );
+        assert_eq!(
+            parse(&["dpms", "off", "--output", "DP-1"])
+                .expect("dpms off --output DP-1")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Dpms {
+                action: DpmsAction::Off,
+                output: Some("DP-1".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse(&["dpms", "--output", "eDP-1", "toggle"])
+                .expect("dpms --output eDP-1 toggle")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Dpms {
+                action: DpmsAction::Toggle,
+                output: Some("eDP-1".to_owned()),
+            }
+        );
+        let dpms_status =
+            parse(&["dpms", "status", "--output", "HDMI-A-1", "--json"]).expect("dpms status");
+        assert!(dpms_status.json);
+        assert_eq!(
+            dpms_status.to_request().expect("ipc request"),
+            ControlRequest::Dpms {
+                action: DpmsAction::Status,
+                output: Some("HDMI-A-1".to_owned()),
+            }
+        );
+
+        for invalid in [
+            &["dpms"][..],
+            &["dpms", "off", "--output", "   "][..],
+            &["dpms", "invalid"][..],
+            &["lock", "unlock"][..],
+        ] {
+            assert!(
+                parse(invalid).is_err(),
+                "expected parse failure for invalid lock/dpms argv: {invalid:?}"
             );
         }
     }

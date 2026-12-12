@@ -71,6 +71,13 @@ pub fn format_response(
         ControlRequest::Capture {
             action: CaptureAction::Status,
         } => format_capture_status(message.as_deref(), data.as_ref()),
+        ControlRequest::Lock {
+            action: LockAction::Status,
+        } => format_lock_status(message.as_deref(), data.as_ref()),
+        ControlRequest::Dpms {
+            action: DpmsAction::Status,
+            ..
+        } => format_dpms_status(message.as_deref(), data.as_ref()),
         _ => format_action_confirmation(request, message.as_deref(), data.as_ref()),
     };
 
@@ -270,6 +277,14 @@ fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
         "Theme:      {theme_name} (roundness: {}%)",
         snapshot.roundness_percent
     );
+
+    let lock_state = if snapshot.locked {
+        "locked"
+    } else {
+        "unlocked"
+    };
+    let dpms_state = if snapshot.dpms_on { "on" } else { "off" };
+    let _ = writeln!(out, "Session:    {lock_state} (DPMS: {dpms_state})");
 
     if let Some(ref nl) = snapshot.night_light {
         let nl_state = if !nl.enabled {
@@ -967,6 +982,51 @@ fn format_capture_status(message: Option<&str>, data: Option<&Value>) -> String 
         let _ = writeln!(out, "Last Video:  {rec}");
     }
     out.trim_end().to_owned()
+}
+
+fn format_lock_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(obj) = data.and_then(Value::as_object) else {
+        return fallback_text(message, data, "Session lock status ok");
+    };
+    let locked = obj.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    let phase = obj
+        .get("phase")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if locked { "locked" } else { "unlocked" });
+    let secure = obj.get("secure").and_then(Value::as_bool);
+    let dpms_on = obj.get("dpms_on").and_then(Value::as_bool).unwrap_or(true);
+
+    let mut out = String::new();
+    if locked {
+        let secure_label = if secure.unwrap_or(false) { "yes" } else { "no" };
+        let _ = writeln!(
+            out,
+            "Locked:     yes (phase: {phase}, secure: {secure_label})"
+        );
+    } else {
+        let _ = writeln!(out, "Locked:     no (phase: {phase})");
+    }
+    let dpms_label = if dpms_on { "on" } else { "off" };
+    let _ = writeln!(out, "DPMS:       {dpms_label}");
+    out.trim_end().to_owned()
+}
+
+fn format_dpms_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(obj) = data.and_then(Value::as_object) else {
+        return fallback_text(message, data, "DPMS status ok");
+    };
+    let dpms_on = obj.get("dpms_on").and_then(Value::as_bool).unwrap_or(true);
+    let state_label = if dpms_on { "on" } else { "off" };
+    if let Some(output) = obj
+        .get("output")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        format!("DPMS:       {state_label} (output: {output})")
+    } else {
+        format!("DPMS:       {state_label}")
+    }
 }
 
 fn format_focused_window(focused_id: Option<u64>, windows: &[WindowSummary]) -> String {
@@ -1751,5 +1811,83 @@ mod tests {
             .expect("night-light toggle"),
             "Toggled Night Light"
         );
+    }
+
+    #[test]
+    fn formats_lock_dpms_and_status_session_state() {
+        let status_snap = CompositorSnapshot {
+            wayland_display: "wayland-2".to_owned(),
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            theme_name: "kylver-dark".to_owned(),
+            roundness_percent: 100,
+            locked: true,
+            dpms_on: false,
+            ..CompositorSnapshot::default()
+        };
+        let status_resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&status_snap).expect("serialize snapshot"),
+        );
+        let rendered_status =
+            format_response(&ControlRequest::Status, &status_resp, false).expect("format status");
+        assert!(rendered_status.contains("Session:    locked (DPMS: off)"));
+
+        let lock_req = ControlRequest::Lock {
+            action: LockAction::Status,
+        };
+        let lock_resp = ControlResponse::ok_data(
+            "lock-status",
+            json!({
+                "locked": true,
+                "phase": "locked",
+                "secure": true,
+                "dpms_on": true,
+            }),
+        );
+        let rendered_lock =
+            format_response(&lock_req, &lock_resp, false).expect("format lock status");
+        assert!(rendered_lock.contains("Locked:     yes (phase: locked, secure: yes)"));
+        assert!(rendered_lock.contains("DPMS:       on"));
+
+        let unlocked_resp = ControlResponse::ok_data(
+            "lock-status",
+            json!({
+                "locked": false,
+                "phase": "unlocked",
+                "secure": false,
+                "dpms_on": true,
+            }),
+        );
+        let rendered_unlocked =
+            format_response(&lock_req, &unlocked_resp, false).expect("format unlocked status");
+        assert!(rendered_unlocked.contains("Locked:     no (phase: unlocked)"));
+
+        let dpms_req = ControlRequest::Dpms {
+            action: DpmsAction::Status,
+            output: Some("DP-2".to_owned()),
+        };
+        let dpms_resp = ControlResponse::ok_data(
+            "dpms-status",
+            json!({
+                "dpms_on": false,
+                "output": "DP-2",
+            }),
+        );
+        let rendered_dpms =
+            format_response(&dpms_req, &dpms_resp, false).expect("format dpms status");
+        assert_eq!(rendered_dpms, "DPMS:       off (output: DP-2)");
+
+        let dpms_global = ControlResponse::ok_data("dpms-status", json!({ "dpms_on": true }));
+        let rendered_global = format_response(
+            &ControlRequest::Dpms {
+                action: DpmsAction::Status,
+                output: None,
+            },
+            &dpms_global,
+            false,
+        )
+        .expect("format global dpms status");
+        assert_eq!(rendered_global, "DPMS:       on");
     }
 }

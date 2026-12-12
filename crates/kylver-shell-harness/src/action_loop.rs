@@ -404,6 +404,9 @@ impl HarnessActionLoop {
             | ShellAction::CaptureRequest { .. }
             | ShellAction::OpenSettings(_)
             | ShellAction::SetNightLight { .. }
+            | ShellAction::SetDpms { .. }
+            | ShellAction::RequestLock
+            | ShellAction::SimulateUserActivity
             | ShellAction::RequestRedraw
             | ShellAction::Quit
             | ShellAction::QuitSession => {}
@@ -497,6 +500,15 @@ fn action_to_json(action: &ShellAction) -> Value {
                 "mode": mode,
             })
         }
+        ShellAction::SetDpms { mode, output_name } => {
+            json!({
+                "kind": "SetDpms",
+                "mode": mode,
+                "output_name": output_name,
+            })
+        }
+        ShellAction::RequestLock => json!({ "kind": "RequestLock" }),
+        ShellAction::SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),
         ShellAction::RequestRedraw => json!({ "kind": "RequestRedraw" }),
         ShellAction::Quit => json!({ "kind": "Quit" }),
         ShellAction::QuitSession => json!({ "kind": "QuitSession" }),

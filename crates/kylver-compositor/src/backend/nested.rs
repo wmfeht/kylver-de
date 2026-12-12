@@ -44,7 +44,8 @@ use winit::{
 };
 
 use crate::{
-    CompositorConfig, SdNotifyGuard, ShellOwnershipMode, ShellSupervisor,
+    CompositorConfig, LockerPollOutcome, LockerSupervisor, SdNotifyGuard, ShellOwnershipMode,
+    ShellSupervisor,
     autostart::AutostartRunner,
     backend::scene::{OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost},
     build_session_env,
@@ -54,6 +55,7 @@ use crate::{
         should_wake_on_input,
     },
     ipc::{IpcServer, resolve_control_socket_path},
+    logind::{LogindBridge, LogindConfig, SleepInhibitState},
     monitors::logical_output_size,
     poll_shell_supervisor,
     session::SessionEnvSync,
@@ -1759,6 +1761,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut shell_supervisor =
         ShellSupervisor::with_defaults(config.shell_ownership, config.shell_binary.clone());
+    let mut locker_supervisor = LockerSupervisor::with_defaults(config.shell_binary.clone());
+    let mut logind = LogindBridge::try_start(LogindConfig::load_default(), None);
     state.sync_shell_supervisor_telemetry(
         shell_supervisor.mode(),
         shell_supervisor.status(),
@@ -1837,6 +1841,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         dpms.register_output(&primary.info.name, OutputPowerState::On);
     }
     let mut last_core_dpms_on = state.core.is_dpms_on();
+    let mut locked_frame_submitted = false;
     let mut needs_redraw = true;
     let mut dpms_black_presented = false;
     let mut dpms_force_black_repaint = false;
@@ -1979,6 +1984,27 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 needs_redraw = true;
             }
 
+            let poll_now = Instant::now();
+            if state.poll_session_lock() {
+                needs_redraw = true;
+            }
+            state.poll_idle_notifications(poll_now);
+            if !state.is_session_lock_secure() {
+                locked_frame_submitted = false;
+            }
+            if logind
+                .poll(&mut state, locked_frame_submitted, poll_now)
+                .handled_any
+            {
+                needs_redraw = true;
+            }
+            if !matches!(
+                locker_supervisor.poll(&mut state, &socket_name, &session_env_pairs, poll_now),
+                LockerPollOutcome::Unchanged
+            ) {
+                needs_redraw = true;
+            }
+
             if state.tick_night_light() {
                 needs_redraw = true;
             }
@@ -1994,6 +2020,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 needs_redraw = true;
             }
 
+            if let Some((powered, _target_output)) = state.take_pending_dpms_apply() {
+                last_core_dpms_on = state.core.is_dpms_on();
+                let mode = if powered { DpmsMode::On } else { DpmsMode::Off };
+                let _ = dpms.apply_mode(mode, Instant::now());
+                if powered {
+                    dpms.clear_wake_key_swallow();
+                }
+            }
             let dpms_on = state.core.is_dpms_on();
             if dpms_on != last_core_dpms_on {
                 last_core_dpms_on = dpms_on;
@@ -2219,6 +2253,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                     panel_host.advance_frame();
                                     let _ = panel_host.reclaim_idle_renderers(120);
                                     state.record_presented_frame();
+                                    locked_frame_submitted = state.is_session_lock_secure();
+                                    if locked_frame_submitted
+                                        && matches!(
+                                            logind.sleep_state(),
+                                            SleepInhibitState::WaitingForLock { .. }
+                                        )
+                                    {
+                                        let _ = logind.poll(&mut state, true, Instant::now());
+                                    }
                                     state.send_frame_callbacks();
                                     state.shell.flush_frame_dones();
                                     state.rune_surfaces.flush_frame_dones();
@@ -2258,6 +2301,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             } else {
                 if !dpms_on {
                     state.ack_headless_shell_frames();
+                    if dpms_black_presented && state.is_session_lock_secure() {
+                        locked_frame_submitted = true;
+                    }
                 }
                 state.shell.flush_frame_dones();
                 state.rune_surfaces.flush_frame_dones();
@@ -2306,18 +2352,20 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             } else {
                 NESTED_FRAME_INTERVAL
             };
-            let mut target_interval = match state.capture.next_recording_wait() {
-                Some(rec_wait) => base_interval.min(rec_wait),
-                None => base_interval,
-            };
-            if let Some(shell_wait) = shell_supervisor.next_wakeup(now) {
-                target_interval = target_interval.min(shell_wait);
-            }
-            if let Some(xw_wait) = xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)) {
-                target_interval = target_interval.min(xw_wait);
-            }
-            if let Some(nl_wait) = state.night_light.next_wakeup(now) {
-                target_interval = target_interval.min(nl_wait);
+            let target_interval = compute_nested_wait_interval(
+                base_interval,
+                &[
+                    state.capture.next_recording_wait(),
+                    shell_supervisor.next_wakeup(now),
+                    xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
+                    state.night_light.next_wakeup(now),
+                    state.next_idle_deadline(now),
+                    logind.next_deadline(now),
+                    locker_supervisor.next_deadline(now),
+                ],
+            );
+            if let Some(wake_at) = now.checked_add(target_interval) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
             }
             if let Some(remaining) = target_interval.checked_sub(loop_start.elapsed()) {
                 std::thread::sleep(remaining);
@@ -2331,7 +2379,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     if let Some(ref mut xw) = xwayland {
         xw.shutdown(&mut state);
     }
-    // 2. Gracefully stop any compositor-owned kylver-shell child process.
+    // 2. Gracefully stop any compositor-owned kylver-shell and built-in locker child processes.
+    locker_supervisor.shutdown(Duration::from_secs(2));
     shell_supervisor.shutdown(Duration::from_secs(2));
     // 3. (DRM-only CTM and explicit-sync release cleanup is N/A in nested backend.)
     // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.
@@ -2347,6 +2396,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     info!(wayland_display = %socket_name, "kylver Stage B nested dev compositor exited");
     loop_result
+}
+
+/// Computes the earliest wakeup interval for the nested event loop across the base frame pace
+/// and all optional subsystem deadlines (capture, shell supervisor, XWayland, Night Light,
+/// `ext-idle-notify-v1`, `logind`, and locker backoff).
+#[must_use]
+fn compute_nested_wait_interval(base: Duration, deadlines: &[Option<Duration>]) -> Duration {
+    let mut interval = base;
+    for wait in deadlines.iter().flatten() {
+        interval = interval.min(*wait);
+    }
+    interval
 }
 
 #[cfg(test)]
@@ -3916,5 +3977,24 @@ mod tests {
             "explicit printable character after 150 ms grace must pass through"
         );
         assert!(after_grace_outcome.needs_redraw);
+    }
+
+    #[test]
+    fn nested_wait_interval_picks_earliest_idle_logind_or_locker_deadline() {
+        use super::compute_nested_wait_interval;
+
+        let base = Duration::from_millis(16);
+        assert_eq!(compute_nested_wait_interval(base, &[None, None]), base);
+        assert_eq!(
+            compute_nested_wait_interval(
+                base,
+                &[
+                    Some(Duration::from_millis(200)),
+                    Some(Duration::from_millis(5)),
+                    Some(Duration::from_millis(12)),
+                ],
+            ),
+            Duration::from_millis(5)
+        );
     }
 }
