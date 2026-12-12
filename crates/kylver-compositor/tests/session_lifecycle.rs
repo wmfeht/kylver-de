@@ -17,7 +17,7 @@
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     os::{
         fd::OwnedFd,
         unix::{
@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_compositor::shell_protocol::resolve_shell_binary;
+use kylver_compositor::{shell_protocol::resolve_shell_binary, signals::ShutdownSignalWatcher};
 use kylver_protocol::{
     ipc::{CompositorSnapshot, ControlRequest, ControlResponse, send_request},
     wayland::client::kylver_shell_manager_v1::{Event as ClientManagerEvent, KylverShellManagerV1},
@@ -43,7 +43,11 @@ use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, protocol::wl
 
 const POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_STEP: Duration = Duration::from_millis(20);
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_MEMFD_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+const HELPER_ACTIVE_ENV: &str = "KYLVER_TEST_CRASH_LOOP_HELPER";
+const HELPER_LOG_ENV: &str = "KYLVER_TEST_SPAWNS_LOG";
+const HELPER_STAY_ALIVE_ENV: &str = "KYLVER_TEST_STAY_ALIVE_FLAG";
 
 static KYLVER_BIN_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SHELL_BIN_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -274,31 +278,57 @@ impl ChildGuard {
 
     fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
         let deadline = Instant::now() + timeout;
-        let child = self.child.as_mut().expect("child still owned");
         loop {
-            match child.try_wait().expect("poll child exit status") {
-                Some(status) => {
-                    let _ = self.child.take();
-                    return status;
-                }
-                None => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = self.child.take();
-                        panic!("child process did not exit within {}s", timeout.as_secs());
-                    }
-                    thread::sleep(POLL_STEP);
-                }
+            let status = self
+                .child
+                .as_mut()
+                .expect("child still owned")
+                .try_wait()
+                .expect("poll child exit status");
+            if let Some(status) = status {
+                let _ = self.child.take();
+                return status;
             }
+            if Instant::now() >= deadline {
+                self.kill_and_wait();
+                panic!("child process did not exit within {}s", timeout.as_secs());
+            }
+            thread::sleep(POLL_STEP);
         }
     }
 
     fn kill_and_wait(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
         }
+
+        let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+        if let Some(pid) = pid {
+            let _ = kill_process(pid, Signal::TERM);
+        }
+
+        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(POLL_STEP);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        if let Some(pid) = pid {
+            if kill_process(pid, Signal::KILL).is_err() {
+                let _ = child.kill();
+            }
+        } else {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
     }
 }
 
@@ -552,6 +582,80 @@ fn real_logout_quit_session_exits_cleanly_removes_sockets_and_notifies_stopping(
     );
 }
 
+/// In-binary Wayland-connected mock `kylver-shell` helper invoked by
+/// [`shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_restart`] via a
+/// minimal `exec` wrapper that preserves the inherited pre-authenticated `WAYLAND_SOCKET` fd.
+///
+/// Safe no-op when invoked directly via `cargo test -- --ignored` without `HELPER_ACTIVE_ENV`.
+#[test]
+#[ignore = "internal helper process invoked by shell_crash_loop_supervision test"]
+fn crash_loop_wayland_shell_helper() {
+    if std::env::var_os(HELPER_ACTIVE_ENV).is_none() {
+        return;
+    }
+
+    let log_path = PathBuf::from(
+        std::env::var_os(HELPER_LOG_ENV).expect("KYLVER_TEST_SPAWNS_LOG must be set"),
+    );
+    let stay_alive_path = PathBuf::from(
+        std::env::var_os(HELPER_STAY_ALIVE_ENV).expect("KYLVER_TEST_STAY_ALIVE_FLAG must be set"),
+    );
+
+    let conn =
+        Connection::connect_to_env().expect("helper must connect via inherited WAYLAND_SOCKET");
+    let mut queue: EventQueue<ShellV2Client> = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut state = ShellV2Client::new(true);
+
+    let _registry = conn.display().get_registry(&qh, ());
+    queue
+        .roundtrip(&mut state)
+        .expect("helper initial Wayland registry roundtrip");
+    assert_eq!(
+        state.advertised_manager_version,
+        Some(2),
+        "CompositorOwned WAYLAND_SOCKET must advertise kylver_shell_manager_v1 v2"
+    );
+    assert!(
+        state.manager.is_some(),
+        "helper must bind kylver_shell_manager_v1 v2"
+    );
+    poll_until(
+        "helper receives initial state_snapshot and theme_changed",
+        Duration::from_secs(5),
+        || {
+            queue.roundtrip(&mut state).ok()?;
+            (!state.snapshots.is_empty() && state.theme_updates >= 1).then_some(())
+        },
+    );
+
+    let stay_alive = stay_alive_path.exists();
+    let watcher = if stay_alive {
+        Some(ShutdownSignalWatcher::new().expect("install helper SIGTERM watcher"))
+    } else {
+        None
+    };
+
+    let mut log_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .expect("open spawns.log for append");
+    writeln!(log_file, "bound").expect("append bound marker to spawns.log");
+    drop(log_file);
+
+    let Some(watcher) = watcher else {
+        std::process::exit(1);
+    };
+
+    while watcher.drain_signal().is_none() {
+        if queue.roundtrip(&mut state).is_err() {
+            break;
+        }
+        thread::sleep(POLL_STEP);
+    }
+}
+
 #[test]
 fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_restart() {
     let env = IsolatedEnv::new();
@@ -562,24 +666,24 @@ fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_rest
 
     let spawns_log = env.path().join("spawns.log");
     let stay_alive_flag = env.path().join("stay_alive");
-    let stub_script = env.path().join("shell-stub.sh");
+    let current_exe = std::env::current_exe().expect("resolve current test executable");
+    let stub_script = env.path().join("shell-helper-wrapper.sh");
     let script_body = format!(
         "#!/bin/sh\n\
-         printf 'spawn\\n' >> '{log}'\n\
-         if [ -f '{flag}' ]; then\n\
-             trap 'kill \"$child\" 2>/dev/null; exit 0' TERM INT\n\
-             sleep 30 &\n\
-             child=$!\n\
-             wait \"$child\"\n\
-             exit 0\n\
-         fi\n\
-         exit 1\n",
+         export {active}=1\n\
+         export {log_var}='{log}'\n\
+         export {flag_var}='{flag}'\n\
+         exec '{exe}' --ignored --exact crash_loop_wayland_shell_helper --nocapture\n",
+        active = HELPER_ACTIVE_ENV,
+        log_var = HELPER_LOG_ENV,
         log = spawns_log.display(),
+        flag_var = HELPER_STAY_ALIVE_ENV,
         flag = stay_alive_flag.display(),
+        exe = current_exe.display(),
     );
-    fs::write(&stub_script, script_body).expect("write shell-stub.sh");
+    fs::write(&stub_script, script_body).expect("write shell-helper-wrapper.sh");
     fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod 0755 shell-stub.sh");
+        .expect("chmod 0755 shell-helper-wrapper.sh");
 
     let stub_str = stub_script.to_string_lossy().into_owned();
     let mut compositor = spawn_kylver_headless(
@@ -592,7 +696,7 @@ fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_rest
 
     notify.wait_for_containing("READY=1", POLL_TIMEOUT);
 
-    // Wait for 5 immediate crashes (~250ms + 500ms + 1s + 2s = ~3.75s) to trip the circuit breaker.
+    // Wait for 5 crashes (~250ms + 500ms + 1s + 2s = ~3.75s) to trip the circuit breaker.
     let mut saw_intermediate_restart = false;
     let opened_snap = poll_until(
         "shell supervisor opens circuit breaker after 5 crashes",
@@ -618,10 +722,14 @@ fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_rest
         Some(4),
         "1 initial launch + 4 automatic respawns = 5 crashes before circuit opens"
     );
+    assert!(
+        !opened_snap.shell_connected,
+        "shell_connected must be false while circuit breaker is open"
+    );
     assert_eq!(
         count_lines(&spawns_log),
         5,
-        "stub must have been spawned exactly 5 times before circuit breaker opened"
+        "Wayland helper must have bound kylver_shell_manager_v1 and exited 5 times before circuit breaker opened"
     );
     notify.wait_for_containing("circuit breaker open (5 crashes)", Duration::from_secs(3));
 
@@ -633,6 +741,7 @@ fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_rest
         Some("circuit-open")
     );
     assert_eq!(still_open.shell_restart_count, Some(4));
+    assert!(!still_open.shell_connected);
     assert_eq!(count_lines(&spawns_log), 5);
 
     // Enable healthy stay-alive mode and trigger recovery via `ControlRequest::ShellRestart`.
@@ -644,23 +753,29 @@ fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_rest
     );
 
     let recovered = poll_until(
-        "shell supervisor resets circuit breaker and enters running state",
+        "shell supervisor resets circuit breaker, enters running state, and shell binds protocol",
         POLL_TIMEOUT,
         || {
             let snap = fetch_status(&control_sock);
             (snap.shell_supervisor_state.as_deref() == Some("running")
+                && snap.shell_connected
                 && snap.shell_restart_count == Some(5)
                 && count_lines(&spawns_log) == 6)
                 .then_some(snap)
         },
     );
     assert_eq!(recovered.shell_supervisor_state.as_deref(), Some("running"));
+    assert!(
+        recovered.shell_connected,
+        "recovered Wayland shell helper must stay connected to kylver_shell_manager_v1"
+    );
     assert_eq!(recovered.shell_restart_count, Some(5));
 
-    // Verify recovered child remains healthy.
+    // Verify recovered Wayland shell helper remains healthy and connected.
     thread::sleep(Duration::from_millis(250));
     let steady = fetch_status(&control_sock);
     assert_eq!(steady.shell_supervisor_state.as_deref(), Some("running"));
+    assert!(steady.shell_connected);
     assert_eq!(count_lines(&spawns_log), 6);
 
     // Clean teardown via `ControlRequest::Quit`.

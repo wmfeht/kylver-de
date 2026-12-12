@@ -49,7 +49,7 @@
 | `crates/kylver-shell` | `kylver-shell` | `kylver-luau`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui` |
 | `crates/kylver-settings` | `kylver-settings` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-tokens` |
 | `crates/kylver-shell-harness` | `kylver-shell-harness` | `kylver-kit`, `kylver-luau`, `kylver-protocol`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-tokens` (dev-only headless Rune bar/widget test harness) |
-| `crates/kylverctl` | `kylverctl` | `kylver-protocol` (`client`), `kylver-tokens` (includes `doctor` diagnostics and `shell restart`) |
+| `crates/kylverctl` | `kylverctl` | `kylver-protocol` (`default-features = false`), `kylver-tokens` (includes `doctor` diagnostics and `shell restart`) |
 | `crates/xtask` | `xtask` | none (standalone pure-Rust installer, uninstaller, and FHS staging packager for `mise run install-local` / `install-destdir`) |
 
 ## Dependency Graph
@@ -93,6 +93,7 @@ flowchart BT
     ssd --> comp
     tokens --> comp
     comp --> b_kylver
+    core --> b_kylver
 
     proto --> svc
     tokens --> svc
@@ -146,7 +147,7 @@ flowchart BT
 2. **Process isolation in Cargo too:** `kylver-shell`, `kylver-settings`, and `kylverctl` never depend on `kylver-gpu`, `kylver-ssd`, or `kylver-compositor`. `kylver-shell` and `kylver-settings` stay GPU-free at runtime (`FontSmoothing::Off`, zero Vulkan/`wgpu` initialization).
 3. **`kylverctl` stays tiny:** `kylverctl` depends only on `kylver-protocol`, `kylver-tokens`, and lightweight CLI/serialization crates—never `tokio`, `zbus`, Rune, Smithay, `mlua`, or GPU crates (even with `doctor`).
 4. **Quarantined `unsafe` & zero GLES/EGL:** Workspace lints set `unsafe_code = "deny"` and `multiple_unsafe_ops_per_block = "deny"`. All GPU/Vulkan/DMA-BUF/explicit-sync/`wgpu-hal` `unsafe` is strictly quarantined to targeted submodules inside `kylver-gpu` via `#[expect(unsafe_code, reason = "...")]` with mandatory `// SAFETY:` comments. Both `backend/drm.rs` and `backend/nested.rs` are 100% safe Rust with zero `GlesRenderer`/EGL usage; the only non-GPU `unsafe` in `kylver-compositor` consists of two minimal `wl_shm` byte-copy helpers (`copy_wl_shm_buffer_bytes` in `backend/scene.rs` and `write_rgba_to_shm_argb8888` in `capture.rs`) required by Smithay 0.7's raw-pointer `with_buffer_contents` / `with_buffer_contents_mut` API.
-5. **Self-contained Rune pin:** `anomalyco/rune` and `rune-kit` are pinned to a single git rev in the root `Cargo.toml` alongside their required `[patch.crates-io]` entries (`wgpu-hal`, `naga`, `winit`). `kylver-kit` is self-contained (no sibling repo path dependencies).
+5. **Self-contained Rune pin:** `anomalyco/rune` and `rune-kit` are pinned to a single git rev in the root `Cargo.toml` alongside their required `[patch.crates-io]` entries (`wgpu-hal`, `naga`, `winit`, `parley_engine`). `kylver-kit` is self-contained (no sibling repo path dependencies).
 
 ## Non-Crate Directories
 
@@ -155,7 +156,7 @@ flowchart BT
 - `layouts/` — Bundled `--!strict` `.luau` compositor layouts
 - `decorations/` — Bundled `--!strict` `.luau` window decoration packs
 - `workflows/` — Bundled `--!strict` `.luau` keybind & workflow scripts
-- `types/` — `kylver-shell.d.luau`, `kylver-layout.d.luau`, and `kylver-workflow.d.luau` type definitions
+- `types/` — `kylver-shell.d.luau`, `kylver-layout.d.luau`, `kylver-decoration.d.luau`, and `kylver-workflow.d.luau` type definitions
 - `data/` — Immutable `/usr/share/kylver/` defaults (TOML themes/tokens, D-Bus activation templates, desktop entries)
 - `systemd/` — `kylver.service`, `kylver-shell.service`, `kylver-session.target`
 - `packaging/` — Distro packaging recipes (e.g. `packaging/arch/PKGBUILD`)
