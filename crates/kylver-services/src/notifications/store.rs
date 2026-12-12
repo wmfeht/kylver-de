@@ -13,7 +13,7 @@ use crate::config::{kylver_state_dir, write_file_atomic_private};
 
 use super::images::{NotificationImageData, NotificationImageResolver, RawImageData};
 use super::markup::{MarkupSpan, parse_body};
-use super::rules::{RuleMatchContext, evaluate_rules};
+use super::rules::{RuleMatchContext, evaluate_rules, strip_desktop_suffix};
 use super::{
     MAX_NOTIFICATION_TIMEOUT_MS, MIN_NOTIFICATION_TIMEOUT_MS, NotificationUrgency,
     NotificationsConfig,
@@ -613,19 +613,21 @@ impl NotificationStore {
 
     /// Adds or removes an application from the runtime mute set.
     pub fn set_app_muted(&mut self, app_name: &str, muted: bool) -> bool {
-        let key = app_name.trim().to_ascii_lowercase();
+        let key = strip_desktop_suffix(app_name).to_ascii_lowercase();
         if key.is_empty() {
             return false;
         }
         if muted {
             self.runtime_muted_apps.insert(key)
         } else {
-            let removed_rt = self.runtime_muted_apps.remove(&key);
-            let before = self.config.muted_apps.len();
+            let before_rt = self.runtime_muted_apps.len();
+            self.runtime_muted_apps
+                .retain(|m| !strip_desktop_suffix(m).eq_ignore_ascii_case(&key));
+            let before_cfg = self.config.muted_apps.len();
             self.config
                 .muted_apps
-                .retain(|m| !m.trim().eq_ignore_ascii_case(&key));
-            removed_rt || self.config.muted_apps.len() != before
+                .retain(|m| !strip_desktop_suffix(m).eq_ignore_ascii_case(&key));
+            self.runtime_muted_apps.len() != before_rt || self.config.muted_apps.len() != before_cfg
         }
     }
 
@@ -1203,10 +1205,15 @@ impl NotificationStore {
             .muted_apps
             .iter()
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !strip_desktop_suffix(s).is_empty())
             .collect();
         for rt in &self.runtime_muted_apps {
-            if !muted_set.iter().any(|m| m.eq_ignore_ascii_case(rt)) {
+            let rt_stem = strip_desktop_suffix(rt);
+            if !rt_stem.is_empty()
+                && !muted_set
+                    .iter()
+                    .any(|m| strip_desktop_suffix(m).eq_ignore_ascii_case(rt_stem))
+            {
                 muted_set.insert(rt.clone());
             }
         }
