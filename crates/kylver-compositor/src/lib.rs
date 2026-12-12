@@ -14,6 +14,7 @@ pub mod gamma_control;
 pub mod ipc;
 pub mod keyring;
 pub mod monitors;
+pub mod night_light;
 pub mod output_management;
 pub mod output_registry;
 pub mod perf;

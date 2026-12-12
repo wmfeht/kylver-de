@@ -131,6 +131,17 @@ impl ColorTransformMatrix {
     pub fn to_drm_ctm_blob(&self) -> [u8; DRM_CTM_BLOB_BYTE_LEN] {
         drm_ctm_words_to_blob(self.to_drm_ctm_words())
     }
+
+    /// Converts this 3×3 matrix into row-major `f32` entries for GPU shader CTM fallback
+    /// (`kylver_gpu::SceneFrame::color_matrix` / `OutputRenderTargetSpec::color_matrix`).
+    #[must_use]
+    pub fn to_f32_array(&self) -> [f32; 9] {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "GPU shader CTM uniforms intentionally narrow f64 matrix gains to f32"
+        )]
+        self.matrix.map(|v| v as f32)
+    }
 }
 
 /// Serializes 9 encoded Linux DRM S31.32 words into the 72-byte little-endian kernel blob payload.
@@ -501,7 +512,10 @@ impl DrmCtmController {
     }
 
     #[cfg(test)]
-    fn from_probed_property_for_test(prop: property::Handle, initial_is_identity: bool) -> Self {
+    pub(crate) fn from_probed_property_for_test(
+        prop: property::Handle,
+        initial_is_identity: bool,
+    ) -> Self {
         Self {
             ctm_property: Some(prop),
             active_blob: None,

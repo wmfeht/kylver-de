@@ -1354,13 +1354,14 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 temperature_k,
                 mode,
             } => {
-                debug!(
+                info!(
                     client_id = ?client.id(),
-                    enabled,
+                    enabled = enabled != 0,
                     temperature_k,
                     mode = %mode,
-                    "ignoring kylver_shell_manager_v1.set_night_light until WP-03-7 wires Night Light"
+                    "updating Night Light via kylver_shell_manager_v1.set_night_light"
                 );
+                state.apply_shell_night_light(enabled != 0, temperature_k, &mode);
             }
             kylver_shell_manager_v1::Request::Destroy => {
                 state.shell.remove_manager(resource);

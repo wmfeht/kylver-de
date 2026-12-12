@@ -101,16 +101,19 @@ use tracing::{debug, info, warn};
 use crate::{
     CompositorConfig, SdNotifyGuard, ShellOwnershipMode, ShellSupervisor,
     autostart::AutostartRunner,
-    backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, StageBRenderOptions, StageBSceneHost},
+    backend::scene::{
+        CURSOR_HEIGHT, CURSOR_WIDTH, OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost,
+    },
     build_session_env,
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
-    ctm::DrmCtmController,
+    ctm::{ColorTransformMatrix, DrmCtmController},
     cursor_theme::{CursorThemeCache, ssd_cursor_to_cursor_icon},
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
     monitors::{
         MonitorConfigStore, PendingOutputChange, is_internal_connector, logical_output_size,
     },
+    night_light::apply_output_color_plan,
     poll_shell_supervisor,
     session::SessionEnvSync,
     shell_protocol::{ExternalShellTrustConfig, ShellPanelRecord, classify_accepted_client},
@@ -949,6 +952,9 @@ struct DrmRuntime {
     active_overlay_planes: Vec<plane::Handle>,
     hw_cursor: DrmHardwareCursor,
     ctm: DrmCtmController,
+    shader_ctm: Option<ColorTransformMatrix>,
+    has_ctm_color_override: bool,
+    hw_ctm_failure_logged: bool,
     supports_in_fence: bool,
     scanout_config: ScanoutFormatSelection,
     gbm_swapchain: Swapchain<GbmAllocator<DrmDeviceFd>>,
@@ -1264,6 +1270,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 info!("libseat session paused; suspending libinput and DRM");
                 rt.hw_cursor.release();
                 rt.ctm.reset(&rt.drm, rt.crtc);
+                rt.shader_ctm = None;
+                rt.has_ctm_color_override = false;
+                let _ = rt.state.night_light.set_hardware_ctm_active(false);
                 rt.libinput_context.suspend();
                 rt.drm.pause();
                 rt.session_active = false;
@@ -1303,6 +1312,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
                 let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
                 rt.session_active = true;
+                sync_drm_night_light(rt);
                 rt.vblank_pending = false;
                 rt.needs_redraw = true;
                 rt.first_frame = true;
@@ -1524,6 +1534,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         active_overlay_planes: Vec::new(),
         hw_cursor,
         ctm,
+        shader_ctm: None,
+        has_ctm_color_override: false,
+        hw_ctm_failure_logged: false,
         supports_in_fence,
         scanout_config,
         gbm_swapchain,
@@ -1552,6 +1565,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     };
     rt.hw_cursor
         .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
+    sync_drm_night_light(&mut rt);
 
     let mut clients = Vec::new();
     let mut animating = false;
@@ -1622,6 +1636,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             if let Some(xw_wait) = xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)) {
                 wait_timeout = wait_timeout.min(xw_wait);
             }
+            if let Some(nl_wait) = rt.state.night_light.next_wakeup(now) {
+                wait_timeout = wait_timeout.min(nl_wait);
+            }
 
             event_loop
                 .dispatch(Some(wait_timeout), &mut rt)
@@ -1681,6 +1698,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             rt.state.poll_plugin_reloads();
             let _ = rt.state.poll_capture_completions();
+            if rt.state.tick_night_light() {
+                rt.needs_redraw = true;
+            }
+            if rt.session_active {
+                sync_drm_night_light(&mut rt);
+            }
             if !rt.pending_release_syncs.is_empty() {
                 let _ = rt.pending_release_syncs.poll_completed();
             }
@@ -1901,6 +1924,43 @@ fn register_pending_syncobj_sources(rt: &mut DrmRuntime) {
     }
 }
 
+fn sync_drm_night_light(rt: &mut DrmRuntime) {
+    let resumed = !rt
+        .state
+        .gamma_control
+        .take_night_light_resume_needed()
+        .is_empty();
+    let output_id = rt
+        .state
+        .primary_output()
+        .map_or_else(|| rt.state.core.focused_output(), |o| o.id);
+    let gamma_owner_active = rt.state.gamma_control.has_active_lut(output_id);
+    let kelvin = rt.state.night_light.effective_kelvin();
+    let applied = apply_output_color_plan(
+        &rt.drm,
+        rt.crtc,
+        &mut rt.ctm,
+        output_id,
+        gamma_owner_active,
+        kelvin,
+        &mut rt.hw_ctm_failure_logged,
+    );
+    let prev_shader = rt.shader_ctm;
+    let prev_override = rt.has_ctm_color_override;
+    rt.shader_ctm = applied.plan.shader_ctm;
+    rt.has_ctm_color_override = applied.plan.has_ctm_color_override;
+    if resumed || rt.shader_ctm != prev_shader || rt.has_ctm_color_override != prev_override {
+        rt.needs_redraw = true;
+    }
+    if rt
+        .state
+        .night_light
+        .set_hardware_ctm_active(applied.hardware_ctm_active)
+    {
+        rt.state.push_shell_state_snapshot();
+    }
+}
+
 fn render_drm_frame(rt: &mut DrmRuntime) {
     if rt.panel_host.gpu_lost() {
         recover_drm_gpu_lost(rt);
@@ -1952,7 +2012,7 @@ fn render_drm_frame(rt: &mut DrmRuntime) {
             primary_plane_formats: rt.primary_plane_formats.clone(),
             supports_explicit_sync: rt.supports_in_fence && rt.explicit_sync.is_explicit(),
             has_hardware_cursor: rt.hw_cursor.is_active(),
-            has_ctm_color_override: false,
+            has_ctm_color_override: rt.has_ctm_color_override,
         };
         evaluate_drm_multi_plane_scanout(
             &rt.state,
@@ -2400,14 +2460,17 @@ fn render_composited_dmabuf_frame(rt: &mut DrmRuntime) -> Result<(), CompositedF
     let scanout_source_key = Some((slot_key, scanout_slot.generation()));
 
     // Single-pass Stage B scene composite (dirty Rune panels + Rune SSD + client surfaces +
-    // scissor-clipped frosted-glass blur + optional software cursor when HW cursor is inactive).
-    let render_res = rt.scene.render_frame_into_view_with_cmds(
+    // scissor-clipped frosted-glass blur + optional software cursor + optional shader CTM fallback).
+    let mut target_spec =
+        OutputRenderTargetSpec::unscaled(rt.state.core.focused_output(), output_u32);
+    target_spec.color_matrix = rt.shader_ctm.map(|ctm| ctm.to_f32_array());
+    let render_res = rt.scene.render_output_frame_into_view_with_cmds(
         &mut rt.state,
         &mut rt.panel_host,
         scanout_slot.view(),
         Some(scanout_slot.texture()),
         scanout_slot.format(),
-        output_u32,
+        target_spec,
         StageBRenderOptions {
             include_cursor: !rt.hw_cursor.is_active(),
             exclude_capture_ui: false,
@@ -2582,13 +2645,16 @@ fn render_composited_cpu_fallback_frame(rt: &mut DrmRuntime) -> Result<(), GpuEr
         );
     }
 
-    let render_res = rt.scene.render_frame_into_view(
+    let mut target_spec =
+        OutputRenderTargetSpec::unscaled(rt.state.core.focused_output(), (out_w, out_h));
+    target_spec.color_matrix = rt.shader_ctm.map(|ctm| ctm.to_f32_array());
+    let render_res = rt.scene.render_output_frame_into_view(
         &mut rt.state,
         &mut rt.panel_host,
         target_view,
         Some(target_tex),
         format,
-        (out_w, out_h),
+        target_spec,
         StageBRenderOptions {
             include_cursor: !rt.hw_cursor.is_active(),
             exclude_capture_ui: false,
@@ -4499,6 +4565,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
     rt.hw_cursor
         .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
+    sync_drm_night_light(rt);
     rt.needs_redraw = true;
     info!(
         connector = %change.name,

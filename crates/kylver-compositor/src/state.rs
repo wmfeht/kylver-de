@@ -23,7 +23,8 @@ use kylver_luau::{
 use kylver_protocol::{
     ipc::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
-        CompositorSnapshot, OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
+        CompositorSnapshot, NightLightCommand, NightLightSnapshot, OutputSummary, OverviewSnapshot,
+        WindowSummary, WorkspaceSnapshot,
     },
     wayland::server::{
         kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
@@ -147,6 +148,7 @@ use crate::{
     focus::FocusTarget,
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig},
+    night_light::NightLightManager,
     output_management::{self, OutputManagementState},
     output_registry::{ManagedOutput, OutputRegistry},
     perf::PerfMonitor,
@@ -453,6 +455,8 @@ pub struct KylverState {
     pub gamma_control: GammaControlState,
     /// Pure Gamma ↔ Night Light arbitration policy evaluator.
     pub color_arbiter: ColorControlArbiter,
+    /// Compositor Night Light scheduler, persisted `night_light.toml` store, and toggle ramp.
+    pub night_light: NightLightManager,
     /// Whether this compositor instance is running in `--backend headless` (no Vulkan/GPU context).
     pub headless_mode: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
@@ -744,7 +748,7 @@ impl KylverState {
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
-            display_handle.create_global::<Self, KylverShellManagerV1, ()>(2, ());
+            display_handle.create_global::<Self, KylverShellManagerV1, ()>(3, ());
         let _rune_surface_manager_global =
             display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
@@ -820,6 +824,7 @@ impl KylverState {
         let output_management = OutputManagementState::from_registry(&outputs);
         let gamma_control = GammaControlState::new();
         let color_arbiter = ColorControlArbiter;
+        let night_light = NightLightManager::load_default();
         Ok(Self {
             core,
             reconciler: SpringReconciler::new(spring_config),
@@ -853,6 +858,7 @@ impl KylverState {
             output_management,
             gamma_control,
             color_arbiter,
+            night_light,
             headless_mode: false,
             state_revision: 1,
             default_top_inset: 0,
@@ -1322,7 +1328,7 @@ impl KylverState {
             panels: self.shell.panel_summaries(),
             capture: self.capture.status_snapshot(),
             overview,
-            night_light: None,
+            night_light: Some(self.night_light_snapshot()),
             compositor_fps: perf_snap.fps,
             compositor_cpu_tenths: perf_snap.cpu_tenths,
             shell_ownership_mode: Some(self.shell_ownership_mode.as_str().to_owned()),
@@ -3082,6 +3088,74 @@ impl KylverState {
             night_light_kelvin,
             hw_ctm_supported,
         )
+    }
+
+    /// Resolves the deterministic Gamma ↔ Night Light [`OutputColorPlan`] for output `id` using
+    /// the current live color temperature from [`Self::night_light`].
+    #[must_use]
+    pub fn resolve_output_color_policy_for_night_light(
+        &self,
+        id: OutputId,
+        hw_ctm_supported: bool,
+    ) -> OutputColorPlan {
+        self.resolve_output_color_policy(id, self.night_light.effective_kelvin(), hw_ctm_supported)
+    }
+
+    /// Returns the connector names of all outputs currently yielded to an active
+    /// `zwlr_gamma_control_v1` client LUT.
+    #[must_use]
+    pub fn night_light_yielded_outputs(&self) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter(|managed| self.gamma_control.has_active_lut(managed.id))
+            .map(|managed| managed.info.name.clone())
+            .collect()
+    }
+
+    /// Builds a live [`NightLightSnapshot`] combining [`Self::night_light`] state with currently
+    /// yielded `zwlr_gamma_control_v1` outputs.
+    #[must_use]
+    pub fn night_light_snapshot(&self) -> NightLightSnapshot {
+        self.night_light
+            .snapshot(self.night_light_yielded_outputs())
+    }
+
+    /// Executes a [`NightLightCommand`] (control IPC / `kylverctl`), refreshing shell snapshots
+    /// and marking a redraw on any state change.
+    ///
+    /// # Errors
+    /// Returns a human-readable validation error if command arguments are invalid.
+    pub fn apply_night_light_command(
+        &mut self,
+        command: NightLightCommand,
+    ) -> Result<NightLightSnapshot, String> {
+        let mutated = self.night_light.apply_command(command)?;
+        if mutated {
+            self.push_shell_state_snapshot();
+            self.needs_redraw = true;
+        }
+        Ok(self.night_light_snapshot())
+    }
+
+    /// Applies a `kylver_shell_manager_v1.set_night_light` update from `kylver-shell`, pushing an
+    /// updated [`CompositorSnapshot`] and marking a redraw.
+    pub fn apply_shell_night_light(&mut self, enabled: bool, temperature_k: u32, mode: &str) {
+        self.night_light
+            .apply_shell_set(enabled, temperature_k, mode);
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+    }
+
+    /// Advances the Night Light toggle ramp and adaptive schedule evaluator, pushing an updated
+    /// [`CompositorSnapshot`] and marking a redraw whenever the effective color temperature or
+    /// schedule state changes.
+    pub fn tick_night_light(&mut self) -> bool {
+        let changed = self.night_light.tick();
+        if changed {
+            self.push_shell_state_snapshot();
+            self.needs_redraw = true;
+        }
+        changed
     }
 
     /// Updates primary output geometry and runs layout/panel synchronization.
