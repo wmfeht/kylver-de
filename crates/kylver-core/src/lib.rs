@@ -3175,7 +3175,10 @@ pub fn reduce_with_layout(
         state.focused = None;
     }
 
-    if (state.focused != prev_focus || force_focus_event) && !state.overview.active {
+    if (state.focused != prev_focus || force_focus_event)
+        && !state.overview.active
+        && !state.is_locked()
+    {
         let ws = state.active_workspace;
         let _ = dispatch_layout_event(
             state,
@@ -3190,6 +3193,12 @@ pub fn reduce_with_layout(
         );
         // Focus-driven layouts (e.g. `kylver.scroll`) shift window poses when focus changes.
         layout_dirty = true;
+    }
+
+    // Defense-in-depth: never allow layout hooks or post-action logic to assign window focus
+    // while locked.
+    if state.is_locked() {
+        state.focused = None;
     }
 
     // Track last focused tiled/floating window per workspace AFTER `WindowFocused` dispatch so
@@ -3213,6 +3222,10 @@ pub fn reduce_with_layout(
             apply_active_move_pose(state);
         }
         configure_dirty = true;
+    }
+
+    if state.is_locked() {
+        state.focused = None;
     }
 
     if focus_changed {
@@ -3333,6 +3346,12 @@ fn apply_layout_effects(
     effects: &mut Vec<Effect>,
     layout_dirty: &mut bool,
 ) {
+    if state.is_locked() {
+        if fx.handled {
+            *layout_dirty = true;
+        }
+        return;
+    }
     if fx.handled || fx.snap_springs {
         state.snap_tiled_springs = fx.snap_springs;
     }
@@ -6873,5 +6892,217 @@ mod tests {
         let locked_on_fx = reduce(&mut state, Action::SetDpms(DpmsMode::On));
         assert!(state.is_dpms_on());
         assert_eq!(locked_on_fx, vec![Effect::ApplyDpms { powered: true }]);
+    }
+
+    #[test]
+    fn layout_engine_effects_cannot_bypass_session_lock_lockdown() {
+        struct AdversarialLayout {
+            target_window: WindowId,
+            focused_events_while_armed: usize,
+            armed: bool,
+        }
+
+        impl LayoutEngine for AdversarialLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                _workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                if !self.armed {
+                    return Ok(LayoutEffects::default());
+                }
+                if matches!(event, LayoutEvent::WindowFocused { .. }) {
+                    self.focused_events_while_armed += 1;
+                }
+                match event {
+                    LayoutEvent::WindowFocused { .. }
+                    | LayoutEvent::WindowAdded { .. }
+                    | LayoutEvent::WindowRemoved { .. } => Ok(LayoutEffects {
+                        handled: true,
+                        focus: Some(self.target_window),
+                        close: vec![self.target_window],
+                        toggle_floating: Some(self.target_window),
+                        set_fullscreen: Some((self.target_window, true)),
+                        move_to_workspace: Some((vec![self.target_window], WorkspaceTarget::Id(3))),
+                        switch_workspace: Some(WorkspaceTarget::Id(2)),
+                        snap_springs: true,
+                        drop_preview: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
+                    }),
+                    _ => Ok(LayoutEffects::default()),
+                }
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let mut engine = AdversarialLayout {
+            target_window: w1,
+            focused_events_while_armed: 0,
+            armed: false,
+        };
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w2));
+        assert_eq!(state.active_workspace(), 1);
+
+        // Arm adversarial layout right before locking: LockSession must skip WindowFocused
+        // dispatch, keep focused == None, preserve workspace 1, and emit LockSession +
+        // SetKeyboardFocus { id: None }.
+        engine.armed = true;
+        let lock_fx = reduce_with_layout(&mut state, Action::LockSession, Some(&mut engine));
+        assert!(state.is_locked());
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(engine.focused_events_while_armed, 0);
+        assert!(lock_fx.contains(&Effect::LockSession));
+        assert!(lock_fx.contains(&Effect::SetKeyboardFocus { id: None }));
+        assert!(
+            !lock_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) }))
+        );
+        assert!(
+            !lock_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::CloseWindow { .. }))
+        );
+        assert!(!state.window(w1).expect("w1").floating);
+        assert!(!state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.window(w1).expect("w1").workspace, 1);
+
+        let _ = reduce_with_layout(&mut state, Action::SessionLockConfirmed, Some(&mut engine));
+
+        // Background WindowAdded while locked: adversarial layout effects must all be ignored.
+        let w3 = state.allocate_window_id();
+        let add_fx = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w3 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.active_workspace(), 1);
+        assert!(!state.window(w1).expect("w1").floating);
+        assert!(!state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.window(w1).expect("w1").workspace, 1);
+        assert!(
+            !add_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) }))
+        );
+        assert!(
+            !add_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::CloseWindow { .. }))
+        );
+
+        // Background WindowRemoved while locked: adversarial layout effects must all be ignored.
+        let remove_fx = reduce_with_layout(
+            &mut state,
+            Action::WindowRemoved { id: w3 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.active_workspace(), 1);
+        assert!(
+            !remove_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) }))
+        );
+        assert!(
+            !remove_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::CloseWindow { .. }))
+        );
+
+        // Background SetFullscreen while locked: never focuses a window or changes workspace.
+        let fs_fx = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w2,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.active_workspace(), 1);
+        assert!(
+            !fs_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) }))
+        );
+    }
+
+    #[test]
+    fn session_unlocked_falls_back_when_pre_lock_window_removed_or_workspace_empty() {
+        // Case 1: pre_lock_focus window exits while locked, another live window remains.
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.focused_window(), Some(w2));
+
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w2 });
+        assert_eq!(state.focused_window(), None);
+
+        let unlock_fallback_fx = reduce(&mut state, Action::SessionUnlocked);
+        assert!(!state.is_locked());
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(unlock_fallback_fx.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+
+        // Case 2: sole remaining window exits while locked -> workspace is empty on unlock,
+        // and SessionUnlocked explicitly emits SetKeyboardFocus { id: None }.
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        assert!(state.active_workspace_window_order().is_empty());
+
+        let unlock_empty_fx = reduce(&mut state, Action::SessionUnlocked);
+        assert!(!state.is_locked());
+        assert_eq!(state.focused_window(), None);
+        assert!(unlock_empty_fx.contains(&Effect::SetKeyboardFocus { id: None }));
+    }
+
+    #[test]
+    fn set_fullscreen_while_locked_never_steals_keyboard_focus() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        assert_eq!(state.focused_window(), None);
+
+        let fs_fx = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.focused_window(), None);
+        assert!(
+            !fs_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) })),
+            "SetFullscreen while locked must never emit SetKeyboardFocus(Some(_)), got {fs_fx:?}"
+        );
     }
 }
