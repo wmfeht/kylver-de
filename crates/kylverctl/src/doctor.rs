@@ -136,6 +136,7 @@ impl DoctorReport {
     /// - `Warn` with `strict == false` -> `ExitCode::SUCCESS`
     /// - `Warn` with `strict == true` -> `ExitCode::FAILURE`
     /// - `Fail` -> `ExitCode::FAILURE`
+    #[must_use = "propagate the doctor exit code to the process"]
     pub const fn exit_code(&self, strict: bool) -> ExitCode {
         match self.overall {
             CheckStatus::Pass => ExitCode::SUCCESS,
@@ -1053,7 +1054,7 @@ fn check_seat_provider(
     libseat_backend: Option<&str>,
 ) -> DoctorCheck {
     let has_logind = systemd_seats_dir.is_dir();
-    let has_seatd = fs::symlink_metadata(seatd_socket_path).is_ok();
+    let has_seatd = fs::metadata(seatd_socket_path).is_ok_and(|meta| !meta.is_dir());
 
     let mut providers = Vec::new();
     if has_logind {
@@ -1318,7 +1319,10 @@ fn check_user_theme_toml(xdg_env: &XdgEnv) -> DoctorCheck {
     };
 
     let theme_path = config_dir.join("theme.toml");
-    if !theme_path.exists() {
+    if matches!(
+        fs::symlink_metadata(&theme_path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
         return DoctorCheck {
             id: "assets_config.theme_toml",
             category: "assets_config",
@@ -1365,7 +1369,10 @@ fn check_user_shell_toml(xdg_env: &XdgEnv) -> DoctorCheck {
     };
 
     let shell_path = config_dir.join("shell.toml");
-    if !shell_path.exists() {
+    if matches!(
+        fs::symlink_metadata(&shell_path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
         let data_default = kylver_data_file_candidates(xdg_env, "shell.toml")
             .into_iter()
             .rev()
@@ -2197,6 +2204,81 @@ mod tests {
         );
         assert_eq!(
             find_check(&report, "hardware_seat.vulkan_icd").status,
+            CheckStatus::Pass
+        );
+    }
+
+    #[test]
+    fn dangling_symlink_or_dir_at_seatd_socket_does_not_pass() {
+        use std::os::unix::fs::symlink;
+
+        let (_root, mut ctx) = build_healthy_fixture();
+        let base = ctx.path_dirs[0].parent().expect("parent");
+        ctx.systemd_seats_dir = base.join("no-logind");
+
+        // Dangling symlink at seatd_socket_path must warn (not falsely pass).
+        symlink(
+            base.join("nonexistent-seatd-target"),
+            &ctx.seatd_socket_path,
+        )
+        .expect("create dangling seatd symlink");
+        let report_dangling = run_doctor(&ctx);
+        let seat_dangling = find_check(&report_dangling, "hardware_seat.seat_provider");
+        assert_eq!(seat_dangling.status, CheckStatus::Warn);
+
+        // A directory at seatd_socket_path must also not pass as a seatd socket.
+        fs::remove_file(&ctx.seatd_socket_path).expect("remove dangling symlink");
+        fs::create_dir_all(&ctx.seatd_socket_path).expect("create dir at seatd path");
+        let report_dir = run_doctor(&ctx);
+        let seat_dir = find_check(&report_dir, "hardware_seat.seat_provider");
+        assert_eq!(seat_dir.status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn theme_and_shell_toml_fail_on_dangling_symlinks_and_pass_on_valid_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (_root, ctx) = build_healthy_fixture();
+        let base = ctx.path_dirs[0].parent().expect("parent");
+        let config_dir = ctx.xdg_env.kylver_config_dir().expect("config dir");
+        let theme_path = config_dir.join("theme.toml");
+        let shell_path = config_dir.join("shell.toml");
+
+        // Replace both config files with dangling symlinks -> both must report Fail.
+        fs::remove_file(&theme_path).expect("remove theme.toml");
+        fs::remove_file(&shell_path).expect("remove shell.toml");
+        symlink(base.join("missing-theme.toml"), &theme_path)
+            .expect("create dangling theme.toml symlink");
+        symlink(base.join("missing-shell.toml"), &shell_path)
+            .expect("create dangling shell.toml symlink");
+
+        let report_broken = run_doctor(&ctx);
+        let theme_broken = find_check(&report_broken, "assets_config.theme_toml");
+        assert_eq!(theme_broken.status, CheckStatus::Fail);
+        assert!(theme_broken.detail.is_some());
+
+        let shell_broken = find_check(&report_broken, "assets_config.shell_toml");
+        assert_eq!(shell_broken.status, CheckStatus::Fail);
+        assert!(shell_broken.detail.is_some());
+
+        // Point both symlinks at valid target files -> both must Pass.
+        let real_theme = base.join("dotfiles-theme.toml");
+        let real_shell = base.join("dotfiles-shell.toml");
+        fs::write(&real_theme, "preset = \"nord\"\nroundness = 1.0\n")
+            .expect("write target theme.toml");
+        fs::write(&real_shell, "[bar]\nheight = 32\n").expect("write target shell.toml");
+        fs::remove_file(&theme_path).expect("remove broken theme symlink");
+        fs::remove_file(&shell_path).expect("remove broken shell symlink");
+        symlink(&real_theme, &theme_path).expect("create valid theme.toml symlink");
+        symlink(&real_shell, &shell_path).expect("create valid shell.toml symlink");
+
+        let report_valid = run_doctor(&ctx);
+        assert_eq!(
+            find_check(&report_valid, "assets_config.theme_toml").status,
+            CheckStatus::Pass
+        );
+        assert_eq!(
+            find_check(&report_valid, "assets_config.shell_toml").status,
             CheckStatus::Pass
         );
     }
