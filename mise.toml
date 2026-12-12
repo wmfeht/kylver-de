@@ -85,7 +85,8 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 cargo build --manifest-path tests/tear/Cargo.toml
-tear test --host ./tests/tear/target/debug/kylver-tear-models "$@"
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
+tear test --host "${target_dir}/debug/kylver-tear-models" "$@"
 '''
 
 [tasks.test-tear-ui]
@@ -95,7 +96,8 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 cargo build --manifest-path tests/tear-ui/Cargo.toml
-tear test --host ./tests/tear-ui/target/debug/kylver-tear-ui "$@"
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-ui/target}"
+tear test --host "${target_dir}/debug/kylver-tear-ui" "$@"
 '''
 
 [tasks.test-tear-compositor]
@@ -105,7 +107,8 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 cargo build --manifest-path tests/tear-compositor/Cargo.toml
-tear test --host ./tests/tear-compositor/target/debug/kylver-tear-compositor "$@"
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-compositor/target}"
+tear test --host "${target_dir}/debug/kylver-tear-compositor" "$@"
 '''
 
 [tasks.test-tear-all]
