@@ -292,7 +292,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 /// directory and backup/rollback swap.
 ///
 /// Stale files in `dst` are removed completely while ensuring `dst` is restored if the swap fails.
+/// If both the swap and rollback fail, the backup directory is preserved on disk and its path is
+/// included in the returned error.
 pub fn atomic_sync_dir(src: &Path, dst: &Path) -> Result<()> {
+    atomic_sync_dir_with_rename(src, dst, |from, to| fs::rename(from, to))
+}
+
+fn atomic_sync_dir_with_rename<F>(src: &Path, dst: &Path, mut rename: F) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     if !src.is_dir() {
         bail!("source directory does not exist: {}", src.display());
     }
@@ -313,36 +322,50 @@ pub fn atomic_sync_dir(src: &Path, dst: &Path) -> Result<()> {
         let backup_parent = create_unique_temp_dir(parent, stem, "bak")?;
         let backup_prev = backup_parent.join("prev");
 
-        fs::rename(dst, &backup_prev).with_context(|| {
-            format!(
-                "move existing {} to backup {}",
-                dst.display(),
-                backup_prev.display()
-            )
-        })?;
+        if let Err(err) = rename(dst, &backup_prev) {
+            let _ = fs::remove_dir(&backup_parent);
+            return Err(err).with_context(|| {
+                format!(
+                    "move existing {} to backup {}",
+                    dst.display(),
+                    backup_prev.display()
+                )
+            });
+        }
 
-        match fs::rename(&staging, dst) {
+        match rename(&staging, dst) {
             Ok(()) => {
                 staging_guard.disarm();
                 fs::remove_dir_all(&backup_parent).with_context(|| {
                     format!("remove backup directory {}", backup_parent.display())
                 })?;
             }
-            Err(err) => {
-                // Roll back the previous directory so the destination is never left missing.
-                let _ = fs::rename(&backup_prev, dst);
-                let _ = fs::remove_dir_all(&backup_parent);
-                return Err(err).with_context(|| {
-                    format!(
-                        "swap staged directory {} into {}",
+            Err(swap_err) => match rename(&backup_prev, dst) {
+                Ok(()) => {
+                    let _ = fs::remove_dir_all(&backup_parent);
+                    return Err(swap_err).with_context(|| {
+                        format!(
+                            "swap staged directory {} into {} (previous contents restored)",
+                            staging.display(),
+                            dst.display()
+                        )
+                    });
+                }
+                Err(rollback_err) => {
+                    bail!(
+                        "swap staged directory {} into {} failed ({swap_err}); \
+                         rollback from {} also failed ({rollback_err}); \
+                         previous contents preserved at {}",
                         staging.display(),
-                        dst.display()
-                    )
-                });
-            }
+                        dst.display(),
+                        backup_prev.display(),
+                        backup_prev.display()
+                    );
+                }
+            },
         }
     } else {
-        fs::rename(&staging, dst).with_context(|| {
+        rename(&staging, dst).with_context(|| {
             format!(
                 "move staged directory {} into {}",
                 staging.display(),
@@ -365,5 +388,134 @@ pub fn join_destdir(destdir: &Path, prefix: &Path) -> PathBuf {
         destdir.to_path_buf()
     } else {
         destdir.join(stripped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    fn sibling_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .expect("read parent dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn atomic_sync_dir_initial_rename_failure_cleans_up_staging_and_backup_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src = temp.path().join("src");
+        let parent = temp.path().join("dest");
+        let dst = parent.join("extensions");
+        fs::create_dir_all(&src).expect("create src");
+        fs::write(src.join("new.luau"), "-- new\n").expect("write src file");
+        fs::create_dir_all(&dst).expect("create dst");
+        fs::write(dst.join("old.luau"), "-- old\n").expect("write dst file");
+
+        let err = atomic_sync_dir_with_rename(&src, &dst, |_from, _to| {
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "simulated initial rename failure",
+            ))
+        })
+        .expect_err("initial rename failure should error");
+        assert!(err.to_string().contains("move existing"));
+        assert_eq!(
+            fs::read_to_string(dst.join("old.luau")).expect("original dst preserved"),
+            "-- old\n"
+        );
+        assert_eq!(sibling_names(&parent), vec!["extensions".to_owned()]);
+    }
+
+    #[test]
+    fn atomic_sync_dir_swap_failure_restores_dst_and_cleans_up_temp_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src = temp.path().join("src");
+        let parent = temp.path().join("dest");
+        let dst = parent.join("extensions");
+        fs::create_dir_all(&src).expect("create src");
+        fs::write(src.join("new.luau"), "-- new\n").expect("write src file");
+        fs::create_dir_all(&dst).expect("create dst");
+        fs::write(dst.join("old.luau"), "-- old\n").expect("write dst file");
+
+        let mut call_index = 0usize;
+        let err = atomic_sync_dir_with_rename(&src, &dst, |from, to| {
+            call_index += 1;
+            if call_index == 2 {
+                return Err(io::Error::other("simulated swap failure"));
+            }
+            fs::rename(from, to)
+        })
+        .expect_err("swap failure should error");
+
+        assert_eq!(call_index, 3, "expected backup, failed swap, and rollback");
+        assert!(err.to_string().contains("swap staged directory"));
+        assert_eq!(
+            fs::read_to_string(dst.join("old.luau")).expect("dst rolled back"),
+            "-- old\n"
+        );
+        assert!(!dst.join("new.luau").exists());
+        assert_eq!(sibling_names(&parent), vec!["extensions".to_owned()]);
+    }
+
+    #[test]
+    fn atomic_sync_dir_swap_and_rollback_double_failure_preserves_backup_prev() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src = temp.path().join("src");
+        let parent = temp.path().join("dest");
+        let dst = parent.join("extensions");
+        fs::create_dir_all(&src).expect("create src");
+        fs::write(src.join("new.luau"), "-- new\n").expect("write src file");
+        fs::create_dir_all(&dst).expect("create dst");
+        fs::write(dst.join("old.luau"), "-- old\n").expect("write dst file");
+
+        let mut call_index = 0usize;
+        let mut recorded_backup_prev = None;
+        let err = atomic_sync_dir_with_rename(&src, &dst, |from, to| {
+            call_index += 1;
+            match call_index {
+                1 => {
+                    recorded_backup_prev = Some(to.to_path_buf());
+                    fs::rename(from, to)
+                }
+                2 => Err(io::Error::other("simulated swap failure")),
+                3 => Err(io::Error::other("simulated rollback failure")),
+                _ => unreachable!("unexpected rename call"),
+            }
+        })
+        .expect_err("double failure should error");
+
+        let backup_prev = recorded_backup_prev.expect("backup_prev path recorded");
+        let msg = err.to_string();
+        assert!(msg.contains("simulated swap failure"), "msg: {msg}");
+        assert!(msg.contains("simulated rollback failure"), "msg: {msg}");
+        assert!(
+            msg.contains(&backup_prev.display().to_string()),
+            "error must report preserved backup_prev path, got: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(backup_prev.join("old.luau")).expect("backup_prev intact"),
+            "-- old\n"
+        );
+        let names = sibling_names(&parent);
+        assert!(
+            !names.iter().any(|name| name.contains(".tmp.")),
+            "staging temp dir must still be cleaned up, got: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.contains(".bak.")),
+            "backup dir must be preserved on rollback failure, got: {names:?}"
+        );
     }
 }

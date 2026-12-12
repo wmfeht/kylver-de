@@ -177,7 +177,7 @@ impl Sandbox {
 
     fn env_paths(&self) -> EnvPaths {
         EnvPaths {
-            home: self.home.clone(),
+            home: Some(self.home.clone()),
             bin_dir: Some(self.bin_dir.clone()),
             xdg_config_home: Some(self.config_home.clone()),
             xdg_data_home: Some(self.data_home.clone()),
@@ -617,7 +617,9 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
         "expected POSIX-quoted Exec in D-Bus activation file:\n{notif_text}"
     );
 
-    // Managed kylver-settings.desktop quotes and escapes `"`, `%` properly
+    // Managed kylver-settings.desktop applies two-layer Freedesktop escaping (layer-2 Exec
+    // quoting/escaping followed by layer-1 key-file string escaping: `\` -> `\\\\`, `"` -> `\\"`,
+    // `%` -> `%%`).
     let settings_desktop =
         fs::read_to_string(sb.data_home.join("applications/kylver-settings.desktop"))
             .expect("read settings desktop");
@@ -625,12 +627,12 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
         .bin_dir
         .join("kylver-settings")
         .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+        .replace('\\', "\\\\\\\\")
+        .replace('"', "\\\\\"")
         .replace('%', "%%");
     assert!(
         settings_desktop.contains(&format!("Exec=\"{expected_desktop_settings}\"")),
-        "expected desktop-escaped Exec in kylver-settings.desktop:\n{settings_desktop}"
+        "expected two-layer desktop-escaped Exec in kylver-settings.desktop:\n{settings_desktop}"
     );
 
     // Uninstall removes managed files while leaving all three unmanaged files untouched!
@@ -994,4 +996,94 @@ fn arch_pkgbuild_and_mise_tasks_match_packaging_contract() {
     assert!(mise.contains("[tasks.install-local]"));
     assert!(mise.contains("[tasks.uninstall-local]"));
     assert!(mise.contains("[tasks.install-destdir]"));
+}
+
+#[test]
+fn destdir_packaging_succeeds_in_clean_chroot_without_home() {
+    let sb = Sandbox::new();
+    let pkgdir = sb.root.join("chroot-pkgdir");
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    // 1. CLI `--destdir --dry-run` with HOME/XDG_* completely unset succeeds and never prints
+    //    `(preserving ...)`.
+    let dry_out = Command::new(xtask_bin)
+        .args([
+            "install",
+            "--destdir",
+            pkgdir.to_str().expect("utf8 pkgdir"),
+            "--prefix",
+            "/usr",
+            "--skip-build",
+            "--dry-run",
+        ])
+        .env_remove("HOME")
+        .env_remove("BIN_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("CARGO_TARGET_DIR", &sb.target_dir)
+        .output()
+        .expect("run xtask destdir dry-run without HOME");
+    assert!(
+        dry_out.status.success(),
+        "destdir --dry-run without HOME failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(
+        !dry_stdout.contains("(preserving "),
+        "--destdir dry-run must not mention user config preservation:\n{dry_stdout}"
+    );
+    assert!(!pkgdir.exists());
+
+    // 2. CLI `--destdir` real install with HOME/XDG_* completely unset succeeds.
+    let inst_out = Command::new(xtask_bin)
+        .args([
+            "install",
+            "--destdir",
+            pkgdir.to_str().expect("utf8 pkgdir"),
+            "--prefix",
+            "/usr",
+            "--skip-build",
+        ])
+        .env_remove("HOME")
+        .env_remove("BIN_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("CARGO_TARGET_DIR", &sb.target_dir)
+        .output()
+        .expect("run xtask destdir install without HOME");
+    assert!(
+        inst_out.status.success(),
+        "destdir install without HOME failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&inst_out.stdout),
+        String::from_utf8_lossy(&inst_out.stderr)
+    );
+    assert!(pkgdir.join("usr/bin/kylver").is_file());
+    assert!(
+        pkgdir
+            .join("usr/share/wayland-sessions/kylver.desktop")
+            .is_file()
+    );
+    assert!(pkgdir.join("usr/lib/systemd/user/kylver.service").is_file());
+
+    // 3. `--local` without HOME (and without XDG_*/BIN_DIR overrides) still fails with a clear error.
+    let local_out = Command::new(xtask_bin)
+        .args(["install", "--local", "--skip-build", "--dry-run"])
+        .env_remove("HOME")
+        .env_remove("BIN_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("CARGO_TARGET_DIR", &sb.target_dir)
+        .output()
+        .expect("run xtask local install without HOME");
+    assert!(
+        !local_out.status.success(),
+        "--local without HOME should fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&local_out.stderr).contains("HOME"),
+        "expected HOME error message, got: {}",
+        String::from_utf8_lossy(&local_out.stderr)
+    );
 }

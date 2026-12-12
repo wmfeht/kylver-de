@@ -158,10 +158,11 @@ pub struct UninstallArgs {
 }
 
 /// Process environment paths consulted when resolving local install/uninstall destinations.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EnvPaths {
-    /// User home directory (`$HOME`).
-    pub home: PathBuf,
+    /// Optional user home directory (`$HOME`); required only for `--local` operations when the
+    /// corresponding `XDG_*` or `BIN_DIR` overrides are unset.
+    pub home: Option<PathBuf>,
     /// Optional binary directory override (`$BIN_DIR`).
     pub bin_dir: Option<PathBuf>,
     /// Optional XDG config root (`$XDG_CONFIG_HOME`).
@@ -173,41 +174,47 @@ pub struct EnvPaths {
 }
 
 impl EnvPaths {
-    /// Reads environment variables from the current process.
-    pub fn from_env() -> Result<Self> {
-        let home = read_non_empty_path("HOME")
-            .ok_or_else(|| anyhow::anyhow!("`HOME` environment variable is not set or empty"))?;
-        Ok(Self {
-            home,
+    /// Reads environment variables from the current process without requiring `$HOME` to be set
+    /// (allowing clean-chroot `--destdir` builds where `$HOME` is unset).
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            home: read_non_empty_path("HOME"),
             bin_dir: read_non_empty_path("BIN_DIR"),
             xdg_config_home: read_non_empty_path("XDG_CONFIG_HOME"),
             xdg_data_home: read_non_empty_path("XDG_DATA_HOME"),
             cargo_target_dir: read_non_empty_path("CARGO_TARGET_DIR"),
-        })
+        }
+    }
+
+    fn require_home(&self) -> Result<&Path> {
+        self.home
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("`HOME` environment variable is not set or empty"))
     }
 
     /// Resolves `$XDG_CONFIG_HOME` or `$HOME/.config`.
-    #[must_use]
-    pub fn config_home(&self) -> PathBuf {
-        self.xdg_config_home
-            .clone()
-            .unwrap_or_else(|| self.home.join(".config"))
+    pub fn config_home(&self) -> Result<PathBuf> {
+        if let Some(dir) = &self.xdg_config_home {
+            return Ok(dir.clone());
+        }
+        Ok(self.require_home()?.join(".config"))
     }
 
     /// Resolves `$XDG_DATA_HOME` or `$HOME/.local/share`.
-    #[must_use]
-    pub fn data_home(&self) -> PathBuf {
-        self.xdg_data_home
-            .clone()
-            .unwrap_or_else(|| self.home.join(".local/share"))
+    pub fn data_home(&self) -> Result<PathBuf> {
+        if let Some(dir) = &self.xdg_data_home {
+            return Ok(dir.clone());
+        }
+        Ok(self.require_home()?.join(".local/share"))
     }
 
     /// Resolves `$BIN_DIR` or `$HOME/.local/bin`.
-    #[must_use]
-    pub fn default_bin_dir(&self) -> PathBuf {
-        self.bin_dir
-            .clone()
-            .unwrap_or_else(|| self.home.join(".local/bin"))
+    pub fn default_bin_dir(&self) -> Result<PathBuf> {
+        if let Some(dir) = &self.bin_dir {
+            return Ok(dir.clone());
+        }
+        Ok(self.require_home()?.join(".local/bin"))
     }
 }
 
@@ -252,12 +259,11 @@ struct InstallLayout {
     wayland_sessions_dir: Option<PathBuf>,
     systemd_user_dir: PathBuf,
     dbus_services_dir: PathBuf,
-    user_config_dir: PathBuf,
+    user_config_dir: Option<PathBuf>,
 }
 
 impl InstallLayout {
-    fn resolve(args: &InstallArgs, env_paths: &EnvPaths) -> Self {
-        let user_config_dir = env_paths.config_home().join("kylver");
+    fn resolve(args: &InstallArgs, env_paths: &EnvPaths) -> Result<Self> {
         if let Some(destdir) = &args.destdir {
             let raw_prefix = args.prefix.clone().unwrap_or_else(|| PathBuf::from("/usr"));
             let runtime_prefix = if raw_prefix.is_absolute() {
@@ -266,7 +272,7 @@ impl InstallLayout {
                 Path::new("/").join(&raw_prefix)
             };
             let staged_prefix = join_destdir(destdir, &raw_prefix);
-            Self {
+            Ok(Self {
                 is_local: false,
                 install_bin_dir: staged_prefix.join("bin"),
                 runtime_bin_dir: runtime_prefix.join("bin"),
@@ -276,17 +282,18 @@ impl InstallLayout {
                 wayland_sessions_dir: Some(staged_prefix.join("share/wayland-sessions")),
                 systemd_user_dir: staged_prefix.join("lib/systemd/user"),
                 dbus_services_dir: staged_prefix.join("share/dbus-1/services"),
-                user_config_dir,
-            }
+                user_config_dir: None,
+            })
         } else {
-            let bin_dir = args
-                .bin_dir
-                .clone()
-                .unwrap_or_else(|| env_paths.default_bin_dir());
-            let data_home = env_paths.data_home();
-            let config_home = env_paths.config_home();
+            let bin_dir = match &args.bin_dir {
+                Some(dir) => dir.clone(),
+                None => env_paths.default_bin_dir()?,
+            };
+            let data_home = env_paths.data_home()?;
+            let config_home = env_paths.config_home()?;
             let kylver_data = data_home.join("kylver");
-            Self {
+            let user_config_dir = config_home.join("kylver");
+            Ok(Self {
                 is_local: true,
                 install_bin_dir: bin_dir.clone(),
                 runtime_bin_dir: bin_dir,
@@ -296,8 +303,8 @@ impl InstallLayout {
                 wayland_sessions_dir: None,
                 systemd_user_dir: config_home.join("systemd/user"),
                 dbus_services_dir: data_home.join("dbus-1/services"),
-                user_config_dir,
-            }
+                user_config_dir: Some(user_config_dir),
+            })
         }
     }
 }
@@ -319,7 +326,7 @@ pub struct TaskContext<'a> {
 /// Parses process arguments and executes the selected `xtask` subcommand.
 pub fn run_cli() -> Result<()> {
     let cli = Cli::parse();
-    let env_paths = EnvPaths::from_env()?;
+    let env_paths = EnvPaths::from_env();
     let mut systemctl = ProcessSystemctlRunner;
     let mut builder = CargoBuildRunner;
     let mut stdout = std::io::stdout().lock();
@@ -389,7 +396,7 @@ fn validate_install_sources(repo_root: &Path, source_bin_dir: &Path) -> Result<(
 pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> {
     let repo_root = resolve_repo_root(args.repo_root.as_deref())?;
     let source_bin_dir = resolve_source_bin_dir(args, &repo_root, ctx.env_paths);
-    let layout = InstallLayout::resolve(args, ctx.env_paths);
+    let layout = InstallLayout::resolve(args, ctx.env_paths)?;
 
     if args.dry_run {
         if !args.skip_build {
@@ -409,13 +416,22 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
             )?;
         }
         for (rel_src, dest_subdir) in BUNDLED_ASSET_DIRS {
-            writeln!(
-                ctx.stdout,
-                "[dry-run] Would atomically sync directory: {} -> {} (preserving {})",
-                repo_root.join(rel_src).display(),
-                layout.install_kylver_data_dir.join(dest_subdir).display(),
-                layout.user_config_dir.display()
-            )?;
+            if let Some(user_config_dir) = &layout.user_config_dir {
+                writeln!(
+                    ctx.stdout,
+                    "[dry-run] Would atomically sync directory: {} -> {} (preserving {})",
+                    repo_root.join(rel_src).display(),
+                    layout.install_kylver_data_dir.join(dest_subdir).display(),
+                    user_config_dir.display()
+                )?;
+            } else {
+                writeln!(
+                    ctx.stdout,
+                    "[dry-run] Would atomically sync directory: {} -> {}",
+                    repo_root.join(rel_src).display(),
+                    layout.install_kylver_data_dir.join(dest_subdir).display()
+                )?;
+            }
         }
         writeln!(
             ctx.stdout,
@@ -620,12 +636,12 @@ fn install_managed_with_warning(
 
 /// Executes `xtask uninstall` using the supplied [`UninstallArgs`] and [`TaskContext`].
 pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> {
-    let bin_dir = args
-        .bin_dir
-        .clone()
-        .unwrap_or_else(|| ctx.env_paths.default_bin_dir());
-    let data_home = ctx.env_paths.data_home();
-    let config_home = ctx.env_paths.config_home();
+    let bin_dir = match &args.bin_dir {
+        Some(dir) => dir.clone(),
+        None => ctx.env_paths.default_bin_dir()?,
+    };
+    let data_home = ctx.env_paths.data_home()?;
+    let config_home = ctx.env_paths.config_home()?;
 
     let kylver_data_dir = data_home.join("kylver");
     let kylver_config_dir = config_home.join("kylver");

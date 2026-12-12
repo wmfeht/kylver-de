@@ -66,10 +66,41 @@ pub fn shell_quote_if_needed(raw: &str) -> String {
     }
 }
 
-/// Formats an executable path for a Freedesktop `.desktop` `Exec=` key.
-///
-/// Clean paths remain unquoted; paths containing spaces, quotes, `%`, or desktop-entry reserved
-/// characters are double-quoted and escaped per the Freedesktop Desktop Entry Specification.
+/// Escapes a value as a Freedesktop `.desktop` key-file `string` (layer-1 escaping):
+/// - `\` -> `\\`
+/// - `\n` -> `\n` (literal backslash + `n`)
+/// - `\r` -> `\r` (literal backslash + `r`)
+/// - `\t` -> `\t` (literal backslash + `t`)
+/// - leading ASCII spaces -> `\s` so key-file whitespace trimming does not strip them.
+#[must_use]
+pub fn escape_desktop_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut at_leading_spaces = true;
+    for ch in raw.chars() {
+        if at_leading_spaces && ch == ' ' {
+            out.push_str("\\s");
+            continue;
+        }
+        at_leading_spaces = false;
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Formats an executable path for a Freedesktop `.desktop` `Exec=` key using the full two-layer
+/// escaping defined by the Desktop Entry Specification:
+/// 1. Clean paths matching `[A-Za-z0-9_./:@+-]+` remain unquoted.
+/// 2. Paths with spaces, quotes, `%`, backslashes, or reserved characters are first wrapped in
+///    `Exec=` double quotes with layer-2 escaping (`\` -> `\\`, `"` -> `\"`, `` ` `` -> `` \` ``,
+///    `$` -> `\$`, `%` -> `%%`) and then encoded with layer-1 key-file `string` escaping
+///    ([`escape_desktop_string`], producing `\` -> `\\\\`, `"` -> `\\"`, `` ` `` -> `` \\` ``,
+///    `$` -> `\\$`, `%` -> `%%`, and `\t`/`\n`/`\r`).
 #[must_use]
 pub fn format_desktop_exec_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
@@ -81,20 +112,20 @@ pub fn format_desktop_exec_path(path: &Path) -> String {
         return raw.into_owned();
     }
 
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
+    let mut layer2 = String::with_capacity(raw.len() + 2);
+    layer2.push('"');
     for ch in raw.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '`' => out.push_str("\\`"),
-            '$' => out.push_str("\\$"),
-            '%' => out.push_str("%%"),
-            other => out.push(other),
+            '\\' => layer2.push_str("\\\\"),
+            '"' => layer2.push_str("\\\""),
+            '`' => layer2.push_str("\\`"),
+            '$' => layer2.push_str("\\$"),
+            '%' => layer2.push_str("%%"),
+            other => layer2.push(other),
         }
     }
-    out.push('"');
-    out
+    layer2.push('"');
+    escape_desktop_string(&layer2)
 }
 
 /// Parameters used when rendering systemd user units.
@@ -270,7 +301,7 @@ pub fn render_dbus_service(template: &str, bin_dir: &Path) -> String {
 pub fn render_wayland_session_desktop(template: &str, bin_dir: &Path) -> String {
     let kylver_bin = bin_dir.join("kylver");
     let exec_path = format_desktop_exec_path(&kylver_bin);
-    let try_exec = kylver_bin.to_string_lossy();
+    let try_exec = escape_desktop_string(&kylver_bin.to_string_lossy());
 
     let lines: Vec<String> = template
         .lines()
@@ -322,6 +353,98 @@ pub fn render_settings_desktop(template: &str, bin_dir: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// Layer-1 Freedesktop `.desktop` key-file `string` unescaper (`\s`, `\n`, `\t`, `\r`, `\\`).
+    fn unescape_desktop_string(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('s') => out.push(' '),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => panic!("invalid layer-1 desktop escape \\{other} in `{raw}`"),
+                    None => panic!("trailing backslash in layer-1 desktop string `{raw}`"),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Layer-2 Freedesktop `Exec=` argument unescaper (splits argv, handles `"..."` quoting,
+    /// `\"`, `` \` ``, `\$`, `\\`, and `%%` field-code unescaping).
+    fn unescape_desktop_exec_args(layer1_decoded: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut in_token = false;
+        let mut chars = layer1_decoded.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                match ch {
+                    '"' => in_quotes = false,
+                    '\\' => match chars.next() {
+                        Some(esc @ ('"' | '`' | '$' | '\\')) => current.push(esc),
+                        Some(other) => {
+                            panic!(
+                                "invalid layer-2 quoted Exec escape \\{other} in `{layer1_decoded}`"
+                            )
+                        }
+                        None => panic!("unterminated escape inside quotes in `{layer1_decoded}`"),
+                    },
+                    '%' => {
+                        assert_eq!(
+                            chars.next(),
+                            Some('%'),
+                            "unescaped `%` field code in `{layer1_decoded}`"
+                        );
+                        current.push('%');
+                    }
+                    other => current.push(other),
+                }
+            } else {
+                match ch {
+                    ' ' | '\t' => {
+                        if in_token {
+                            args.push(std::mem::take(&mut current));
+                            in_token = false;
+                        }
+                    }
+                    '"' => {
+                        in_quotes = true;
+                        in_token = true;
+                    }
+                    '%' => {
+                        assert_eq!(
+                            chars.next(),
+                            Some('%'),
+                            "unescaped `%` field code in `{layer1_decoded}`"
+                        );
+                        in_token = true;
+                        current.push('%');
+                    }
+                    other => {
+                        in_token = true;
+                        current.push(other);
+                    }
+                }
+            }
+        }
+        assert!(
+            !in_quotes,
+            "unterminated double quote in `{layer1_decoded}`"
+        );
+        if in_token {
+            args.push(current);
+        }
+        args
+    }
+
     #[test]
     fn systemd_escaping_handles_backslash_quote_percent_and_spaces() {
         assert_eq!(escape_systemd_quoted(r#"a\b"c%d"#), r#"a\\b\"c%%d"#);
@@ -332,6 +455,59 @@ mod tests {
         assert_eq!(
             format_systemd_exec_path(Path::new(r#"/tmp/my dir 100%/a"b\c/kylver"#)),
             r#""/tmp/my dir 100%%/a\"b\\c/kylver""#
+        );
+    }
+
+    #[test]
+    fn desktop_exec_and_try_exec_round_trip_through_two_layer_freedesktop_unescaping() {
+        assert_eq!(
+            format_desktop_exec_path(Path::new("/usr/bin/kylver")),
+            "/usr/bin/kylver"
+        );
+
+        let tricky = "/tmp/my dir \"quoted\" \\slash\\ `tick` $var 100%\t\n\r/kylver";
+        let encoded_exec = format_desktop_exec_path(Path::new(tricky));
+        assert_eq!(
+            encoded_exec,
+            r#""/tmp/my dir \\"quoted\\" \\\\slash\\\\ \\`tick\\` \\$var 100%%\t\n\r/kylver""#
+        );
+
+        // Two-pass decode: layer-1 key-file unescape followed by layer-2 Exec argument parsing.
+        let exec_line_val = format!("{encoded_exec} --session");
+        let pass1 = unescape_desktop_string(&exec_line_val);
+        let argv = unescape_desktop_exec_args(&pass1);
+        assert_eq!(argv, vec![tricky.to_owned(), "--session".to_owned()]);
+
+        // TryExec uses layer-1 key-file string escaping including leading space `\s`.
+        let leading_space_bin = Path::new("  /opt/a\\b\tc\nd\re");
+        let tpl = "[Desktop Entry]\nExec=/usr/bin/kylver --session\nTryExec=/usr/bin/kylver\n";
+        let rendered = render_wayland_session_desktop(tpl, leading_space_bin);
+        let exec_val = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix("Exec="))
+            .expect("Exec= line");
+        let try_exec_val = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix("TryExec="))
+            .expect("TryExec= line");
+
+        assert!(
+            try_exec_val.starts_with(r"\s\s/opt/a\\b\tc\nd\re/kylver"),
+            "unexpected TryExec encoding: {try_exec_val}"
+        );
+        assert_eq!(
+            unescape_desktop_string(try_exec_val),
+            leading_space_bin.join("kylver").to_string_lossy()
+        );
+        assert_eq!(
+            unescape_desktop_exec_args(&unescape_desktop_string(exec_val)),
+            vec![
+                leading_space_bin
+                    .join("kylver")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--session".to_owned(),
+            ]
         );
     }
 
