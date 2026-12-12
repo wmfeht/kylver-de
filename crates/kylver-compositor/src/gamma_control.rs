@@ -1,0 +1,1491 @@
+//! Standard `zwlr_gamma_control_v1` (v1) protocol server and pure Gamma ↔ Night Light
+//! [`ColorControlArbiter`].
+//!
+//! This module implements:
+//! - Safe [`GammaLut`] storage with identity ramp construction and Linux DRM/KMS
+//!   `struct drm_color_lut` blob serialization (`8` bytes/entry).
+//! - Exclusive per-[`OutputId`] `zwlr_gamma_control_v1` ownership, bounded non-blocking `set_gamma`
+//!   file-descriptor validation (`MAX_GAMMA_LUT_SIZE = 4096`), and automatic reset/Night Light
+//!   resume notifications on destroy, client disconnect, or output disable/removal.
+//! - Pure [`resolve_output_color_policy`] / [`ColorControlArbiter`] arbitrating between external
+//!   gamma clients (`wlsunset`, `gammastep`, `colord`) and built-in Night Light (`CTM` hardware
+//!   offload vs GPU shader fallback).
+//!
+//! This module is 100% safe Rust (zero `unsafe`).
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
+    fs::File,
+    io,
+    os::{fd::OwnedFd, unix::fs::FileExt},
+};
+
+use kylver_core::OutputId;
+use rustix::{
+    fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat},
+    io::{Errno, read as rustix_read},
+};
+use smithay::reexports::{
+    wayland_protocols_wlr::gamma_control::v1::server::{
+        zwlr_gamma_control_manager_v1::{self, ZwlrGammaControlManagerV1},
+        zwlr_gamma_control_v1::{self, Error as GammaControlError, ZwlrGammaControlV1},
+    },
+    wayland_server::{
+        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, backend::ClientId,
+    },
+};
+use tracing::{debug, warn};
+
+use crate::{
+    ctm::{ColorTransformMatrix, NEUTRAL_TEMPERATURE_K},
+    state::KylverState,
+};
+
+/// Upper safety bound on the number of entries per RGB channel ramp accepted by `set_gamma`.
+pub const MAX_GAMMA_LUT_SIZE: usize = 4096;
+
+/// Default gamma LUT ramp length advertised when an output has not had a hardware CRTC
+/// `"GAMMA_LUT_SIZE"` explicitly reported (e.g. headless/nested backends).
+pub const DEFAULT_GAMMA_LUT_SIZE: u32 = 256;
+
+/// Byte size of a single Linux KMS `struct drm_color_lut { __u16 red, green, blue, reserved; }`.
+pub const DRM_COLOR_LUT_ENTRY_BYTES: usize = 8;
+
+/// Monotonic identifier assigned to each `zwlr_gamma_control_v1` protocol resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GammaControlId(u64);
+
+/// 16-bit per-channel RGB gamma lookup table (`red`, `green`, `blue` ramps of equal length `size`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GammaLut {
+    /// Number of entries in each channel ramp (`1..=MAX_GAMMA_LUT_SIZE`).
+    pub size: usize,
+    /// Red channel 16-bit ramp values.
+    pub red: Vec<u16>,
+    /// Green channel 16-bit ramp values.
+    pub green: Vec<u16>,
+    /// Blue channel 16-bit ramp values.
+    pub blue: Vec<u16>,
+}
+
+/// Validation or I/O error returned while decoding a `zwlr_gamma_control_v1::set_gamma` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GammaLutError {
+    /// Ramp size is zero or exceeds [`MAX_GAMMA_LUT_SIZE`].
+    InvalidSize {
+        /// Requested ramp size.
+        size: usize,
+    },
+    /// Supplied byte buffer or file descriptor length did not equal `3 * size * 2` bytes.
+    InvalidByteLength {
+        /// Expected exact payload length in bytes.
+        expected: usize,
+        /// Observed byte length.
+        actual: usize,
+    },
+    /// Non-regular file descriptor would block before supplying all required gamma bytes.
+    WouldBlock,
+    /// Underlying OS error while inspecting or reading the gamma table file descriptor.
+    Io(String),
+}
+
+impl fmt::Display for GammaLutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSize { size } => write!(
+                f,
+                "invalid gamma LUT size {size} (must be 1..={MAX_GAMMA_LUT_SIZE})"
+            ),
+            Self::InvalidByteLength { expected, actual } => write!(
+                f,
+                "invalid gamma LUT payload length: expected {expected} bytes, got {actual}"
+            ),
+            Self::WouldBlock => {
+                f.write_str("gamma LUT file descriptor blocked before delivering complete table")
+            }
+            Self::Io(msg) => write!(f, "failed to read gamma LUT file descriptor: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for GammaLutError {}
+
+impl GammaLut {
+    /// Builds a linear identity gamma lookup table of length `size` spanning `0..=65535`.
+    ///
+    /// For `size == 0`, returns an empty LUT. For `size == 1`, returns `[u16::MAX]` per channel.
+    /// For `size >= 2`, linearly interpolates from `0` at index `0` to `u16::MAX` at index
+    /// `size - 1` with nearest-integer rounding (exact `i * 257` for `size == 256`).
+    #[must_use]
+    pub fn identity(size: usize) -> Self {
+        if size == 0 {
+            return Self {
+                size: 0,
+                red: Vec::new(),
+                green: Vec::new(),
+                blue: Vec::new(),
+            };
+        }
+
+        let mut ramp = Vec::with_capacity(size);
+        if size == 1 {
+            ramp.push(u16::MAX);
+        } else {
+            let denom = u64::try_from(size - 1).unwrap_or(u64::MAX);
+            for i in 0..size {
+                let idx = u64::try_from(i).unwrap_or(0);
+                let val = (idx.saturating_mul(u64::from(u16::MAX)) + (denom / 2)) / denom;
+                let sample = u16::try_from(val).unwrap_or(u16::MAX);
+                ramp.push(sample);
+            }
+        }
+
+        Self {
+            size,
+            red: ramp.clone(),
+            green: ramp.clone(),
+            blue: ramp,
+        }
+    }
+
+    /// Parses a raw `zwlr_gamma_control_v1` byte payload (`red`, `green`, `blue` contiguous native
+    /// `u16` arrays totaling exactly `3 * size * 2` bytes) into a [`GammaLut`].
+    ///
+    /// # Errors
+    /// Returns [`GammaLutError::InvalidSize`] if `size == 0` or `size > MAX_GAMMA_LUT_SIZE`, or
+    /// [`GammaLutError::InvalidByteLength`] if `bytes.len() != 3 * size * 2`.
+    pub fn from_bytes(size: usize, bytes: &[u8]) -> Result<Self, GammaLutError> {
+        let expected = expected_gamma_byte_len(size)?;
+        if bytes.len() != expected {
+            return Err(GammaLutError::InvalidByteLength {
+                expected,
+                actual: bytes.len(),
+            });
+        }
+
+        let channel_bytes = size * 2;
+        let red = decode_u16_channel(&bytes[..channel_bytes], size);
+        let green = decode_u16_channel(&bytes[channel_bytes..channel_bytes * 2], size);
+        let blue = decode_u16_channel(&bytes[channel_bytes * 2..], size);
+
+        Ok(Self {
+            size,
+            red,
+            green,
+            blue,
+        })
+    }
+
+    /// Serializes this lookup table into the exact Linux KMS `GAMMA_LUT` property blob payload
+    /// (`struct drm_color_lut { __u16 red, green, blue, reserved; }`, 8 little-endian bytes per
+    /// entry with `reserved = 0`).
+    #[must_use]
+    pub fn to_drm_lut_blob(&self) -> Vec<u8> {
+        let count = self
+            .size
+            .min(self.red.len())
+            .min(self.green.len())
+            .min(self.blue.len());
+        let mut blob = Vec::with_capacity(count.saturating_mul(DRM_COLOR_LUT_ENTRY_BYTES));
+        for i in 0..count {
+            blob.extend_from_slice(&self.red[i].to_le_bytes());
+            blob.extend_from_slice(&self.green[i].to_le_bytes());
+            blob.extend_from_slice(&self.blue[i].to_le_bytes());
+            blob.extend_from_slice(&0_u16.to_le_bytes());
+        }
+        blob
+    }
+}
+
+/// Computes the exact required wire byte length (`3 * size * 2`) for a gamma table of `size`
+/// entries, enforcing `1 <= size <= MAX_GAMMA_LUT_SIZE`.
+fn expected_gamma_byte_len(size: usize) -> Result<usize, GammaLutError> {
+    if size == 0 || size > MAX_GAMMA_LUT_SIZE {
+        return Err(GammaLutError::InvalidSize { size });
+    }
+    size.checked_mul(6)
+        .ok_or(GammaLutError::InvalidSize { size })
+}
+
+fn decode_u16_channel(bytes: &[u8], count: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(count);
+    for &chunk in bytes.as_chunks::<2>().0 {
+        out.push(u16::from_ne_bytes(chunk));
+    }
+    out
+}
+
+/// Safely reads and validates a `zwlr_gamma_control_v1::set_gamma` file descriptor without ever
+/// blocking the compositor main loop or allocating beyond [`MAX_GAMMA_LUT_SIZE`].
+///
+/// - Regular files / `memfd`s are checked via `fstat` for exact byte length `3 * size * 2` and
+///   read starting at offset `0` via `FileExt::read_at` (independent of the caller's seek cursor),
+///   plus a trailing 1-byte probe to reject concurrent growth.
+/// - Non-regular descriptors (e.g. pipes) are switched to `O_NONBLOCK` and read with a strict
+///   `expected + 1` byte bound.
+///
+/// # Errors
+/// Returns a [`GammaLutError`] if `size` is invalid, the descriptor is short/oversized/blocking,
+/// or reading fails.
+pub fn read_gamma_lut_from_fd(fd: OwnedFd, size: usize) -> Result<GammaLut, GammaLutError> {
+    let expected = expected_gamma_byte_len(size)?;
+    let stat = fstat(&fd).map_err(|err| GammaLutError::Io(err.to_string()))?;
+    let file_type = FileType::from_raw_mode(stat.st_mode);
+
+    if file_type == FileType::RegularFile {
+        let actual_u64 =
+            u64::try_from(stat.st_size).map_err(|_| GammaLutError::InvalidByteLength {
+                expected,
+                actual: 0,
+            })?;
+        let expected_u64 = u64::try_from(expected).unwrap_or(u64::MAX);
+        if actual_u64 != expected_u64 {
+            return Err(GammaLutError::InvalidByteLength {
+                expected,
+                actual: usize::try_from(actual_u64).unwrap_or(usize::MAX),
+            });
+        }
+
+        let file = File::from(fd);
+        let mut buf = vec![0_u8; expected];
+        let mut offset = 0usize;
+        while offset < expected {
+            match file.read_at(
+                &mut buf[offset..],
+                u64::try_from(offset).unwrap_or(u64::MAX),
+            ) {
+                Ok(0) => {
+                    return Err(GammaLutError::InvalidByteLength {
+                        expected,
+                        actual: offset,
+                    });
+                }
+                Ok(n) => offset += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(GammaLutError::Io(err.to_string())),
+            }
+        }
+
+        // Probe one byte past `expected` so a concurrently grown memfd cannot slip past `fstat`.
+        let mut extra = [0_u8; 1];
+        loop {
+            match file.read_at(&mut extra, expected_u64) {
+                Ok(0) => break,
+                Ok(n) => {
+                    return Err(GammaLutError::InvalidByteLength {
+                        expected,
+                        actual: expected.saturating_add(n),
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(GammaLutError::Io(err.to_string())),
+            }
+        }
+
+        return GammaLut::from_bytes(size, &buf);
+    }
+
+    // Non-regular descriptor: enforce `O_NONBLOCK` and bounded read of `expected + 1` bytes.
+    let flags = fcntl_getfl(&fd).map_err(|err| GammaLutError::Io(err.to_string()))?;
+    if !flags.contains(OFlags::NONBLOCK) {
+        fcntl_setfl(&fd, flags | OFlags::NONBLOCK)
+            .map_err(|err| GammaLutError::Io(err.to_string()))?;
+    }
+
+    let mut buf = vec![0_u8; expected + 1];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match rustix_read(&fd, &mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) => {
+                if total < expected {
+                    return Err(GammaLutError::WouldBlock);
+                }
+                break;
+            }
+            Err(err) => return Err(GammaLutError::Io(err.to_string())),
+        }
+    }
+
+    if total != expected {
+        return Err(GammaLutError::InvalidByteLength {
+            expected,
+            actual: total,
+        });
+    }
+
+    GammaLut::from_bytes(size, &buf[..expected])
+}
+
+/// Hardware gamma LUT update queued on [`GammaControlState`] for the active backend to apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingGammaUpdate {
+    /// Apply a client-uploaded RGB gamma lookup table to the output's CRTC.
+    Set(GammaLut),
+    /// Restore the output's CRTC gamma table back to identity (and allow Night Light to resume).
+    Reset,
+}
+
+/// Hardware gamma LUT ownership policy selected by [`resolve_output_color_policy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GammaLutPolicy {
+    /// Keep/reset the CRTC gamma LUT at identity.
+    Identity,
+    /// Program the active `zwlr_gamma_control_v1` client's custom gamma LUT.
+    ClientLut,
+}
+
+/// Deterministic per-output color pipeline plan produced by [`resolve_output_color_policy`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutputColorPlan {
+    /// Target output identifier.
+    pub output_id: OutputId,
+    /// Hardware CRTC gamma LUT ownership policy.
+    pub gamma_lut: GammaLutPolicy,
+    /// Hardware DRM CRTC `"CTM"` matrix (`IDENTITY` when yielded, unsupported, or neutral).
+    pub ctm_matrix: ColorTransformMatrix,
+    /// Optional GPU fragment-shader CTM matrix when Night Light is active without hardware CTM.
+    pub shader_ctm: Option<ColorTransformMatrix>,
+    /// `true` when GPU shader CTM fallback is active and fullscreen Direct Scanout must bypass.
+    pub has_ctm_color_override: bool,
+}
+
+/// Pure arbiter coordinating exclusive `zwlr_gamma_control_v1` ownership and built-in Night Light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorControlArbiter;
+
+impl ColorControlArbiter {
+    /// Resolves the per-output color pipeline plan for `output_id`.
+    #[must_use]
+    pub fn resolve(
+        &self,
+        output_id: OutputId,
+        gamma_owner_active: bool,
+        night_light_kelvin: u32,
+        hw_ctm_supported: bool,
+    ) -> OutputColorPlan {
+        resolve_output_color_policy(
+            output_id,
+            gamma_owner_active,
+            night_light_kelvin,
+            hw_ctm_supported,
+        )
+    }
+}
+
+/// Pure arbitration function between external `zwlr_gamma_control_v1` clients and built-in Night
+/// Light.
+///
+/// Policy contract:
+/// - When `gamma_owner_active == true`: `gamma_lut = ClientLut`, `ctm_matrix = IDENTITY` (Night
+///   Light yields so external tools such as `wlsunset`, `gammastep`, or `colord` have uncorrupted
+///   control), `shader_ctm = None`, `has_ctm_color_override = false`.
+/// - When `gamma_owner_active == false` and `night_light_kelvin != 6500`: `gamma_lut = Identity`;
+///   if `hw_ctm_supported`, `ctm_matrix = ColorTransformMatrix::from_kelvin(night_light_kelvin)`,
+///   `shader_ctm = None`, `has_ctm_color_override = false` (keeping Direct Scanout eligible);
+///   otherwise `ctm_matrix = IDENTITY`, `shader_ctm = Some(from_kelvin)`,
+///   `has_ctm_color_override = true`.
+/// - When neutral (`6500 K`) and no gamma client owns the output: `gamma_lut = Identity`,
+///   `ctm_matrix = IDENTITY`, `shader_ctm = None`, `has_ctm_color_override = false`.
+#[must_use]
+pub fn resolve_output_color_policy(
+    output_id: OutputId,
+    gamma_owner_active: bool,
+    night_light_kelvin: u32,
+    hw_ctm_supported: bool,
+) -> OutputColorPlan {
+    if gamma_owner_active {
+        return OutputColorPlan {
+            output_id,
+            gamma_lut: GammaLutPolicy::ClientLut,
+            ctm_matrix: ColorTransformMatrix::IDENTITY,
+            shader_ctm: None,
+            has_ctm_color_override: false,
+        };
+    }
+
+    let ctm = ColorTransformMatrix::from_kelvin(night_light_kelvin);
+    if night_light_kelvin == NEUTRAL_TEMPERATURE_K || ctm.is_identity() {
+        return OutputColorPlan {
+            output_id,
+            gamma_lut: GammaLutPolicy::Identity,
+            ctm_matrix: ColorTransformMatrix::IDENTITY,
+            shader_ctm: None,
+            has_ctm_color_override: false,
+        };
+    }
+
+    if hw_ctm_supported {
+        OutputColorPlan {
+            output_id,
+            gamma_lut: GammaLutPolicy::Identity,
+            ctm_matrix: ctm,
+            shader_ctm: None,
+            has_ctm_color_override: false,
+        }
+    } else {
+        OutputColorPlan {
+            output_id,
+            gamma_lut: GammaLutPolicy::Identity,
+            ctm_matrix: ColorTransformMatrix::IDENTITY,
+            shader_ctm: Some(ctm),
+            has_ctm_color_override: true,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActiveGammaOwner {
+    id: GammaControlId,
+    resource: ZwlrGammaControlV1,
+    applied_lut: Option<GammaLut>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GammaControlRecord {
+    output_id: Option<OutputId>,
+    gamma_size: usize,
+    inert: bool,
+}
+
+/// Compositor-side server state for `zwlr_gamma_control_v1`.
+#[derive(Debug)]
+pub struct GammaControlState {
+    next_id: u64,
+    default_gamma_size: u32,
+    output_gamma_sizes: BTreeMap<OutputId, u32>,
+    active_owners: BTreeMap<OutputId, ActiveGammaOwner>,
+    controls: HashMap<GammaControlId, GammaControlRecord>,
+    pending_updates: BTreeMap<OutputId, PendingGammaUpdate>,
+    night_light_resume_needed: BTreeSet<OutputId>,
+}
+
+impl Default for GammaControlState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GammaControlState {
+    /// Creates a new [`GammaControlState`] advertising [`DEFAULT_GAMMA_LUT_SIZE`] (`256`) for
+    /// outputs without an explicit hardware CRTC `GAMMA_LUT_SIZE` override.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            default_gamma_size: DEFAULT_GAMMA_LUT_SIZE,
+            output_gamma_sizes: BTreeMap::new(),
+            active_owners: BTreeMap::new(),
+            controls: HashMap::new(),
+            pending_updates: BTreeMap::new(),
+            night_light_resume_needed: BTreeSet::new(),
+        }
+    }
+
+    /// Sets the hardware gamma LUT ramp length for `output_id` (`0` marks gamma control as
+    /// unsupported on that output, causing `get_gamma_control` to immediately emit `failed`).
+    pub fn set_output_gamma_size(&mut self, output_id: OutputId, gamma_size: u32) {
+        self.output_gamma_sizes.insert(output_id, gamma_size);
+        if gamma_size == 0 || usize::try_from(gamma_size).unwrap_or(usize::MAX) > MAX_GAMMA_LUT_SIZE
+        {
+            let _ = self.revoke_owner(output_id);
+        }
+    }
+
+    /// Returns the advertised gamma ramp length for `output_id`.
+    #[must_use]
+    pub fn gamma_size_for(&self, output_id: OutputId) -> u32 {
+        self.output_gamma_sizes
+            .get(&output_id)
+            .copied()
+            .unwrap_or(self.default_gamma_size)
+    }
+
+    /// Returns `true` if a live `zwlr_gamma_control_v1` client currently holds exclusive gamma
+    /// ownership on `output_id`.
+    #[must_use]
+    pub fn has_owner(&self, output_id: OutputId) -> bool {
+        self.active_owners.contains_key(&output_id)
+    }
+
+    /// Returns `true` if an active `zwlr_gamma_control_v1` owner has uploaded a custom gamma LUT
+    /// on `output_id`.
+    #[must_use]
+    pub fn has_active_lut(&self, output_id: OutputId) -> bool {
+        self.active_owners
+            .get(&output_id)
+            .is_some_and(|owner| owner.applied_lut.is_some())
+    }
+
+    /// Returns the most recently uploaded client [`GammaLut`] for `output_id`, if any.
+    #[must_use]
+    pub fn active_lut(&self, output_id: OutputId) -> Option<&GammaLut> {
+        self.active_owners
+            .get(&output_id)
+            .and_then(|owner| owner.applied_lut.as_ref())
+    }
+
+    /// Drains all queued [`PendingGammaUpdate`]s across all outputs.
+    #[must_use]
+    pub fn take_pending_updates(&mut self) -> BTreeMap<OutputId, PendingGammaUpdate> {
+        std::mem::take(&mut self.pending_updates)
+    }
+
+    /// Drains the queued [`PendingGammaUpdate`] for a single `output_id`, if any.
+    #[must_use]
+    pub fn take_pending_update_for(&mut self, output_id: OutputId) -> Option<PendingGammaUpdate> {
+        self.pending_updates.remove(&output_id)
+    }
+
+    /// Returns `true` if any output released gamma ownership and requires Night Light re-evaluation.
+    #[must_use]
+    pub fn is_night_light_resume_needed(&self) -> bool {
+        !self.night_light_resume_needed.is_empty()
+    }
+
+    /// Drains the ordered list of [`OutputId`]s whose Night Light policy should be re-evaluated
+    /// after releasing `zwlr_gamma_control_v1` control.
+    #[must_use]
+    pub fn take_night_light_resume_needed(&mut self) -> Vec<OutputId> {
+        std::mem::take(&mut self.night_light_resume_needed)
+            .into_iter()
+            .collect()
+    }
+
+    /// Handles an output being disabled: revokes any active exclusive gamma owner (sending
+    /// `failed`), queues [`PendingGammaUpdate::Reset`], and marks Night Light resume needed.
+    ///
+    /// Returns `true` if an active owner was revoked.
+    pub fn handle_output_disabled(&mut self, output_id: OutputId) -> bool {
+        self.revoke_owner(output_id)
+    }
+
+    /// Handles an output being removed/unplugged: revokes any active owner and forgets its
+    /// configured hardware gamma size.
+    ///
+    /// Returns `true` if an active owner was revoked.
+    pub fn handle_output_removed(&mut self, output_id: OutputId) -> bool {
+        self.output_gamma_sizes.remove(&output_id);
+        self.revoke_owner(output_id)
+    }
+
+    fn allocate_id(&mut self) -> GammaControlId {
+        let id = GammaControlId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn revoke_owner(&mut self, output_id: OutputId) -> bool {
+        let Some(owner) = self.active_owners.remove(&output_id) else {
+            return false;
+        };
+        if let Some(rec) = self.controls.get_mut(&owner.id) {
+            rec.inert = true;
+            rec.output_id = None;
+        }
+        owner.resource.failed();
+        self.pending_updates
+            .insert(output_id, PendingGammaUpdate::Reset);
+        self.night_light_resume_needed.insert(output_id);
+        true
+    }
+}
+
+fn release_gamma_control(state: &mut KylverState, control_id: GammaControlId) {
+    let Some(record) = state.gamma_control.controls.remove(&control_id) else {
+        return;
+    };
+    let Some(output_id) = record.output_id else {
+        return;
+    };
+    if record.inert {
+        return;
+    }
+
+    let is_owner = state
+        .gamma_control
+        .active_owners
+        .get(&output_id)
+        .is_some_and(|owner| owner.id == control_id);
+    if !is_owner {
+        return;
+    }
+
+    state.gamma_control.active_owners.remove(&output_id);
+    if let Some(managed) = state.outputs.get_mut(output_id) {
+        managed.info.gamma_controlled = false;
+    }
+    state
+        .gamma_control
+        .pending_updates
+        .insert(output_id, PendingGammaUpdate::Reset);
+    state
+        .gamma_control
+        .night_light_resume_needed
+        .insert(output_id);
+    state.push_shell_state_snapshot();
+    state.needs_redraw = true;
+    debug!(
+        ?output_id,
+        "released zwlr_gamma_control_v1 ownership; queued gamma reset and Night Light resume"
+    );
+}
+
+// ============================================================================
+// Standard `zwlr_gamma_control_manager_v1` (v1) Wayland Global & Dispatch
+// ============================================================================
+
+impl GlobalDispatch<ZwlrGammaControlManagerV1, ()> for KylverState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwlrGammaControlManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwlrGammaControlManagerV1, ()> for KylverState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwlrGammaControlManagerV1,
+        request: zwlr_gamma_control_manager_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_gamma_control_manager_v1::Request::GetGammaControl { id, output } => {
+                let control_id = state.gamma_control.allocate_id();
+                let control_res = data_init.init(id, control_id);
+
+                let target = state
+                    .outputs
+                    .output_by_resource(&output)
+                    .filter(|managed| managed.enabled)
+                    .map(|managed| managed.id);
+
+                let Some(output_id) = target else {
+                    state.gamma_control.controls.insert(
+                        control_id,
+                        GammaControlRecord {
+                            output_id: None,
+                            gamma_size: 0,
+                            inert: true,
+                        },
+                    );
+                    control_res.failed();
+                    return;
+                };
+
+                let gamma_size_u32 = state.gamma_control.gamma_size_for(output_id);
+                let gamma_size = usize::try_from(gamma_size_u32).unwrap_or(usize::MAX);
+                let unsupported = gamma_size == 0 || gamma_size > MAX_GAMMA_LUT_SIZE;
+                let already_owned = state.gamma_control.active_owners.contains_key(&output_id);
+
+                if unsupported || already_owned {
+                    debug!(
+                        ?output_id,
+                        gamma_size_u32,
+                        already_owned,
+                        "rejecting zwlr_gamma_control_v1 request with failed event"
+                    );
+                    state.gamma_control.controls.insert(
+                        control_id,
+                        GammaControlRecord {
+                            output_id: None,
+                            gamma_size: 0,
+                            inert: true,
+                        },
+                    );
+                    control_res.failed();
+                    return;
+                }
+
+                state.gamma_control.controls.insert(
+                    control_id,
+                    GammaControlRecord {
+                        output_id: Some(output_id),
+                        gamma_size,
+                        inert: false,
+                    },
+                );
+                state.gamma_control.active_owners.insert(
+                    output_id,
+                    ActiveGammaOwner {
+                        id: control_id,
+                        resource: control_res.clone(),
+                        applied_lut: None,
+                    },
+                );
+                control_res.gamma_size(gamma_size_u32);
+                debug!(
+                    ?output_id,
+                    gamma_size_u32, "granted exclusive zwlr_gamma_control_v1 ownership"
+                );
+            }
+            zwlr_gamma_control_manager_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrGammaControlV1, GammaControlId> for KylverState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwlrGammaControlV1,
+        request: zwlr_gamma_control_v1::Request,
+        control_id: &GammaControlId,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_gamma_control_v1::Request::SetGamma { fd } => {
+                let Some(record) = state.gamma_control.controls.get(control_id).copied() else {
+                    return;
+                };
+                if record.inert {
+                    return;
+                }
+                let Some(output_id) = record.output_id else {
+                    return;
+                };
+                let is_owner = state
+                    .gamma_control
+                    .active_owners
+                    .get(&output_id)
+                    .is_some_and(|owner| owner.id == *control_id);
+                if !is_owner {
+                    return;
+                }
+
+                match read_gamma_lut_from_fd(fd, record.gamma_size) {
+                    Ok(lut) => {
+                        if let Some(owner) = state.gamma_control.active_owners.get_mut(&output_id) {
+                            owner.applied_lut = Some(lut.clone());
+                        }
+                        if let Some(managed) = state.outputs.get_mut(output_id) {
+                            managed.info.gamma_controlled = true;
+                        }
+                        state
+                            .gamma_control
+                            .pending_updates
+                            .insert(output_id, PendingGammaUpdate::Set(lut));
+                        state
+                            .gamma_control
+                            .night_light_resume_needed
+                            .remove(&output_id);
+                        state.push_shell_state_snapshot();
+                        state.needs_redraw = true;
+                        debug!(
+                            ?output_id,
+                            size = record.gamma_size,
+                            "accepted zwlr_gamma_control_v1 LUT update"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            ?output_id,
+                            error = %err,
+                            "rejecting malformed zwlr_gamma_control_v1 set_gamma payload"
+                        );
+                        resource.post_error(GammaControlError::InvalidGamma, err.to_string());
+                    }
+                }
+            }
+            zwlr_gamma_control_v1::Request::Destroy => {
+                release_gamma_control(state, *control_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client_id: ClientId,
+        _resource: &ZwlrGammaControlV1,
+        control_id: &GammaControlId,
+    ) {
+        release_gamma_control(state, *control_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::CString,
+        fs::File,
+        io::Write,
+        os::{
+            fd::{AsRawFd, OwnedFd},
+            unix::net::UnixStream,
+        },
+        sync::{Arc, Mutex},
+    };
+
+    use kylver_core::{OutputId, Size};
+    use rustix::fs::{MemfdFlags, memfd_create};
+    use smithay::reexports::{
+        wayland_protocols_wlr::gamma_control::v1::server::{
+            zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1 as ServerGammaMgr,
+            zwlr_gamma_control_v1::ZwlrGammaControlV1 as ServerGammaCtrl,
+        },
+        wayland_server::{Display, Resource},
+    };
+    use wayland_client::backend::protocol::{Argument, Message};
+    use wayland_client::{
+        Connection, Dispatch, Proxy, QueueHandle,
+        backend::{Backend, ObjectData, ObjectId as ClientObjectId},
+        protocol::{wl_output as c_wl_output, wl_registry},
+    };
+
+    use super::{
+        ColorControlArbiter, DEFAULT_GAMMA_LUT_SIZE, DRM_COLOR_LUT_ENTRY_BYTES, GammaLut,
+        GammaLutError, GammaLutPolicy, MAX_GAMMA_LUT_SIZE, PendingGammaUpdate,
+        read_gamma_lut_from_fd, resolve_output_color_policy,
+    };
+    use crate::{
+        ctm::{ColorTransformMatrix, NEUTRAL_TEMPERATURE_K},
+        state::{ClientState, KylverState},
+    };
+
+    fn make_memfd_with_bytes(name: &str, bytes: &[u8]) -> OwnedFd {
+        let fd = memfd_create(name, MemfdFlags::CLOEXEC).expect("memfd_create");
+        let mut file = File::from(fd);
+        file.write_all(bytes).expect("write memfd");
+        // Intentionally do NOT seek back to 0 to verify offset-independent `pread` handling.
+        OwnedFd::from(file)
+    }
+
+    #[test]
+    fn gamma_lut_identity_and_drm_blob_encoding() {
+        let lut = GammaLut::identity(256);
+        assert_eq!(lut.size, 256);
+        assert_eq!(lut.red.len(), 256);
+        assert_eq!(lut.green.len(), 256);
+        assert_eq!(lut.blue.len(), 256);
+        assert_eq!(lut.red[0], 0);
+        assert_eq!(lut.red[1], 257);
+        assert_eq!(lut.red[128], 128 * 257);
+        assert_eq!(lut.red[255], u16::MAX);
+        assert_eq!(lut.green, lut.red);
+        assert_eq!(lut.blue, lut.red);
+
+        let blob = lut.to_drm_lut_blob();
+        assert_eq!(blob.len(), 256 * DRM_COLOR_LUT_ENTRY_BYTES);
+        // Entry 0: (0, 0, 0, 0)
+        assert_eq!(&blob[0..8], &[0, 0, 0, 0, 0, 0, 0, 0]);
+        // Entry 255: (0xFFFF, 0xFFFF, 0xFFFF, 0x0000)
+        let last = 255 * 8;
+        assert_eq!(
+            &blob[last..last + 8],
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]
+        );
+
+        // Edge sizes: 0 and 1.
+        let empty = GammaLut::identity(0);
+        assert!(empty.to_drm_lut_blob().is_empty());
+        let single = GammaLut::identity(1);
+        assert_eq!(single.red, vec![u16::MAX]);
+        assert_eq!(single.to_drm_lut_blob().len(), 8);
+    }
+
+    #[test]
+    fn read_gamma_lut_validates_exact_length_and_safety_bounds() {
+        let expected = GammaLut::identity(16);
+        let mut raw = Vec::with_capacity(16 * 6);
+        for &v in &expected.red {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        for &v in &expected.green {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        for &v in &expected.blue {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+
+        // Exact match succeeds even without rewinding fd cursor.
+        let ok_fd = make_memfd_with_bytes("gamma-ok", &raw);
+        let parsed = read_gamma_lut_from_fd(ok_fd, 16).expect("valid gamma memfd");
+        assert_eq!(parsed, expected);
+
+        // Short payload rejected.
+        let short_fd = make_memfd_with_bytes("gamma-short", &raw[..raw.len() - 2]);
+        assert!(matches!(
+            read_gamma_lut_from_fd(short_fd, 16),
+            Err(GammaLutError::InvalidByteLength {
+                expected: 96,
+                actual: 94
+            })
+        ));
+
+        // Oversized payload rejected.
+        let mut oversized = raw.clone();
+        oversized.extend_from_slice(&[0, 0]);
+        let over_fd = make_memfd_with_bytes("gamma-over", &oversized);
+        assert!(matches!(
+            read_gamma_lut_from_fd(over_fd, 16),
+            Err(GammaLutError::InvalidByteLength {
+                expected: 96,
+                actual: 98
+            })
+        ));
+
+        // Size above MAX_GAMMA_LUT_SIZE rejected before reading.
+        let cap_fd = make_memfd_with_bytes("gamma-cap", &[]);
+        assert!(matches!(
+            read_gamma_lut_from_fd(cap_fd, MAX_GAMMA_LUT_SIZE + 1),
+            Err(GammaLutError::InvalidSize { .. })
+        ));
+    }
+
+    #[test]
+    fn color_control_arbiter_matches_gamma_and_night_light_policy_contract() {
+        let arbiter = ColorControlArbiter;
+        let out = OutputId(1);
+        let warm = ColorTransformMatrix::from_kelvin(3400);
+
+        // 1. External gamma owner active -> Night Light yields regardless of Kelvin/hw CTM.
+        let plan_gamma_hw = arbiter.resolve(out, true, 3400, true);
+        assert_eq!(plan_gamma_hw.output_id, out);
+        assert_eq!(plan_gamma_hw.gamma_lut, GammaLutPolicy::ClientLut);
+        assert_eq!(plan_gamma_hw.ctm_matrix, ColorTransformMatrix::IDENTITY);
+        assert_eq!(plan_gamma_hw.shader_ctm, None);
+        assert!(!plan_gamma_hw.has_ctm_color_override);
+
+        let plan_gamma_sw = resolve_output_color_policy(out, true, 3400, false);
+        assert_eq!(plan_gamma_sw, plan_gamma_hw);
+
+        // 2. No gamma owner + Night Light active + HW CTM supported -> HW CTM, zero Direct Scanout bypass.
+        let plan_hw = resolve_output_color_policy(out, false, 3400, true);
+        assert_eq!(plan_hw.gamma_lut, GammaLutPolicy::Identity);
+        assert_eq!(plan_hw.ctm_matrix, warm);
+        assert_eq!(plan_hw.shader_ctm, None);
+        assert!(!plan_hw.has_ctm_color_override);
+
+        // 3. No gamma owner + Night Light active + no HW CTM -> shader CTM fallback + bypass flag.
+        let plan_sw = resolve_output_color_policy(out, false, 3400, false);
+        assert_eq!(plan_sw.gamma_lut, GammaLutPolicy::Identity);
+        assert_eq!(plan_sw.ctm_matrix, ColorTransformMatrix::IDENTITY);
+        assert_eq!(plan_sw.shader_ctm, Some(warm));
+        assert!(plan_sw.has_ctm_color_override);
+
+        // 4. Neutral 6500K + no gamma owner -> both identity, no override.
+        let plan_neutral = resolve_output_color_policy(out, false, NEUTRAL_TEMPERATURE_K, false);
+        assert_eq!(plan_neutral.gamma_lut, GammaLutPolicy::Identity);
+        assert_eq!(plan_neutral.ctm_matrix, ColorTransformMatrix::IDENTITY);
+        assert_eq!(plan_neutral.shader_ctm, None);
+        assert!(!plan_neutral.has_ctm_color_override);
+    }
+
+    #[derive(Default)]
+    struct GammaCtrlLog {
+        gamma_size: Option<u32>,
+        failed: bool,
+    }
+
+    struct GammaCtrlObjData(Arc<Mutex<GammaCtrlLog>>);
+
+    impl ObjectData for GammaCtrlObjData {
+        fn event(
+            self: Arc<Self>,
+            _backend: &Backend,
+            msg: Message<ClientObjectId, OwnedFd>,
+        ) -> Option<Arc<dyn ObjectData>> {
+            let mut log = self.0.lock().expect("lock gamma log");
+            match msg.opcode {
+                0 => {
+                    if let [Argument::Uint(size)] = msg.args.as_slice() {
+                        log.gamma_size = Some(*size);
+                    }
+                }
+                1 => {
+                    log.failed = true;
+                }
+                _ => {}
+            }
+            None
+        }
+
+        fn destroyed(&self, _: ClientObjectId) {}
+    }
+
+    struct NoopObjData;
+    impl ObjectData for NoopObjData {
+        fn event(
+            self: Arc<Self>,
+            _: &Backend,
+            _: Message<ClientObjectId, OwnedFd>,
+        ) -> Option<Arc<dyn ObjectData>> {
+            None
+        }
+        fn destroyed(&self, _: ClientObjectId) {}
+    }
+
+    #[derive(Default)]
+    struct GammaTestClient {
+        output: Option<c_wl_output::WlOutput>,
+        gamma_mgr_global: Option<(u32, u32)>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for GammaTestClient {
+        fn event(
+            s: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_output" if s.output.is_none() => {
+                        s.output = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                    "zwlr_gamma_control_manager_v1" => {
+                        s.gamma_mgr_global = Some((name, version.min(1)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<c_wl_output::WlOutput, ()> for GammaTestClient {
+        fn event(
+            _: &mut Self,
+            _: &c_wl_output::WlOutput,
+            _: c_wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    struct ClientHarness {
+        conn: Connection,
+        queue: wayland_client::EventQueue<GammaTestClient>,
+        state: GammaTestClient,
+        registry: wl_registry::WlRegistry,
+    }
+
+    impl ClientHarness {
+        fn connect(display: &mut Display<KylverState>) -> Self {
+            let (server_sock, client_sock) = UnixStream::pair().expect("unix socket pair");
+            display
+                .handle()
+                .insert_client(server_sock, Arc::new(ClientState::default()))
+                .expect("insert wayland client");
+            let conn = Connection::from_socket(client_sock).expect("connect client");
+            let queue = conn.new_event_queue::<GammaTestClient>();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
+            Self {
+                conn,
+                queue,
+                state: GammaTestClient::default(),
+                registry,
+            }
+        }
+
+        fn pump(&mut self, display: &mut Display<KylverState>, comp: &mut KylverState) {
+            for _ in 0..6 {
+                let _ = self.conn.flush();
+                display.dispatch_clients(comp).expect("server dispatch");
+                display.flush_clients().expect("server flush");
+                if let Some(guard) = self.conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                self.queue
+                    .dispatch_pending(&mut self.state)
+                    .expect("client dispatch");
+            }
+        }
+
+        fn bind_gamma_manager(&self) -> ClientObjectId {
+            let (name, ver) = self
+                .state
+                .gamma_mgr_global
+                .expect("zwlr_gamma_control_manager_v1 global advertised");
+            self.conn
+                .backend()
+                .send_request(
+                    Message {
+                        sender_id: self.registry.id(),
+                        opcode: 0,
+                        args: [
+                            Argument::Uint(name),
+                            Argument::Str(Some(Box::new(
+                                CString::new("zwlr_gamma_control_manager_v1").expect("cstring"),
+                            ))),
+                            Argument::Uint(ver),
+                            Argument::NewId(ClientObjectId::null()),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    },
+                    Some(Arc::new(NoopObjData)),
+                    Some((ServerGammaMgr::interface(), ver)),
+                )
+                .expect("bind zwlr_gamma_control_manager_v1")
+        }
+
+        fn get_gamma_control(
+            &self,
+            mgr_id: ClientObjectId,
+        ) -> (ClientObjectId, Arc<Mutex<GammaCtrlLog>>) {
+            let output = self.state.output.as_ref().expect("wl_output bound");
+            let log = Arc::new(Mutex::new(GammaCtrlLog::default()));
+            let ctrl_id = self
+                .conn
+                .backend()
+                .send_request(
+                    Message {
+                        sender_id: mgr_id,
+                        opcode: 0, // get_gamma_control(id, output)
+                        args: [
+                            Argument::NewId(ClientObjectId::null()),
+                            Argument::Object(output.id()),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    },
+                    Some(Arc::new(GammaCtrlObjData(Arc::clone(&log)))),
+                    Some((ServerGammaCtrl::interface(), 1)),
+                )
+                .expect("get_gamma_control");
+            (ctrl_id, log)
+        }
+    }
+
+    #[test]
+    fn wayland_gamma_control_exclusive_ownership_lut_upload_night_light_yield_and_reset() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-gamma-wire-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let out_id = comp.primary_output().expect("primary output").id;
+
+        let mut c1 = ClientHarness::connect(&mut display);
+        let mut c2 = ClientHarness::connect(&mut display);
+        c1.pump(&mut display, &mut comp);
+        c2.pump(&mut display, &mut comp);
+
+        let mgr1 = c1.bind_gamma_manager();
+        let (ctrl1, log1) = c1.get_gamma_control(mgr1);
+        c1.pump(&mut display, &mut comp);
+
+        assert_eq!(
+            log1.lock().expect("lock").gamma_size,
+            Some(DEFAULT_GAMMA_LUT_SIZE)
+        );
+        assert!(!log1.lock().expect("lock").failed);
+
+        // Second competing client must immediately receive `failed`!
+        let mgr2 = c2.bind_gamma_manager();
+        let (_ctrl2, log2) = c2.get_gamma_control(mgr2);
+        c2.pump(&mut display, &mut comp);
+        assert!(
+            log2.lock().expect("lock").failed,
+            "second competing gamma control client must receive failed"
+        );
+        assert_eq!(log2.lock().expect("lock").gamma_size, None);
+
+        // First client uploads a valid warm RGB ramp via memfd.
+        let size = DEFAULT_GAMMA_LUT_SIZE as usize;
+        let mut red = Vec::with_capacity(size);
+        let mut green = Vec::with_capacity(size);
+        let mut blue = Vec::with_capacity(size);
+        for i in 0..size {
+            let base = u16::try_from(i * 257).unwrap_or(u16::MAX);
+            red.push(base);
+            green.push(base / 2);
+            blue.push(base / 4);
+        }
+        let expected_lut = GammaLut {
+            size,
+            red,
+            green,
+            blue,
+        };
+        let mut raw = Vec::with_capacity(size * 6);
+        for &v in &expected_lut.red {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        for &v in &expected_lut.green {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        for &v in &expected_lut.blue {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        let fd = make_memfd_with_bytes("gamma-ramp", &raw);
+        let _ = c1
+            .conn
+            .backend()
+            .send_request(
+                Message {
+                    sender_id: ctrl1.clone(),
+                    opcode: 0, // set_gamma(fd)
+                    args: [Argument::Fd(fd.as_raw_fd())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send set_gamma");
+        c1.pump(&mut display, &mut comp);
+        drop(fd);
+
+        // Pending update queued, output summary reflects `gamma_controlled = true`, and Night Light yields.
+        assert_eq!(
+            comp.take_pending_gamma_update_for(out_id),
+            Some(PendingGammaUpdate::Set(expected_lut))
+        );
+        assert!(
+            comp.compositor_snapshot()
+                .outputs
+                .iter()
+                .find(|o| o.name == "kylver-0")
+                .expect("output in snapshot")
+                .gamma_controlled
+        );
+        let yielded = comp.resolve_output_color_policy(out_id, 3400, true);
+        assert_eq!(yielded.gamma_lut, GammaLutPolicy::ClientLut);
+        assert_eq!(yielded.ctm_matrix, ColorTransformMatrix::IDENTITY);
+        assert_eq!(yielded.shader_ctm, None);
+        assert!(!yielded.has_ctm_color_override);
+
+        // Destroy control handle -> ownership released, gamma_controlled cleared, Reset queued,
+        // Night Light immediately resumes!
+        let _ = c1
+            .conn
+            .backend()
+            .send_request(
+                Message {
+                    sender_id: ctrl1,
+                    opcode: 1, // destroy
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("send destroy");
+        c1.pump(&mut display, &mut comp);
+
+        assert!(!comp.gamma_control.has_owner(out_id));
+        assert_eq!(
+            comp.take_pending_gamma_update_for(out_id),
+            Some(PendingGammaUpdate::Reset)
+        );
+        assert_eq!(
+            comp.gamma_control.take_night_light_resume_needed(),
+            vec![out_id]
+        );
+        assert!(
+            !comp
+                .compositor_snapshot()
+                .outputs
+                .iter()
+                .find(|o| o.name == "kylver-0")
+                .expect("output in snapshot")
+                .gamma_controlled
+        );
+        let resumed = comp.resolve_output_color_policy(out_id, 3400, true);
+        assert_eq!(resumed.gamma_lut, GammaLutPolicy::Identity);
+        assert_eq!(resumed.ctm_matrix, ColorTransformMatrix::from_kelvin(3400));
+        assert!(!resumed.has_ctm_color_override);
+    }
+
+    #[test]
+    fn wayland_gamma_control_rejects_zero_gamma_size_and_malformed_payload() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-gamma-err-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let out_id = comp.primary_output().expect("primary output").id;
+
+        // 1. Output with gamma_size == 0 receives `failed`.
+        comp.gamma_control.set_output_gamma_size(out_id, 0);
+        let mut c1 = ClientHarness::connect(&mut display);
+        c1.pump(&mut display, &mut comp);
+        let mgr1 = c1.bind_gamma_manager();
+        let (_ctrl1, log1) = c1.get_gamma_control(mgr1);
+        c1.pump(&mut display, &mut comp);
+        assert!(log1.lock().expect("lock").failed);
+
+        // 2. Restore gamma_size and send truncated payload -> protocol error InvalidGamma disconnects client
+        //    and releases ownership cleanly.
+        comp.gamma_control.set_output_gamma_size(out_id, 64);
+        let mut c2 = ClientHarness::connect(&mut display);
+        c2.pump(&mut display, &mut comp);
+        let mgr2 = c2.bind_gamma_manager();
+        let (ctrl2, log2) = c2.get_gamma_control(mgr2);
+        c2.pump(&mut display, &mut comp);
+        assert_eq!(log2.lock().expect("lock").gamma_size, Some(64));
+
+        let bad_fd = make_memfd_with_bytes("gamma-bad", &[1, 2, 3, 4]);
+        let _ = c2
+            .conn
+            .backend()
+            .send_request(
+                Message {
+                    sender_id: ctrl2,
+                    opcode: 0, // set_gamma
+                    args: [Argument::Fd(bad_fd.as_raw_fd())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send bad set_gamma");
+        let _ = c2.conn.flush();
+        drop(bad_fd);
+        display.dispatch_clients(&mut comp).expect("dispatch");
+        display.flush_clients().expect("flush");
+        if let Some(guard) = c2.conn.prepare_read() {
+            let _ = guard.read();
+        }
+        assert!(
+            c2.conn.protocol_error().is_some(),
+            "malformed set_gamma must trigger protocol error InvalidGamma"
+        );
+    }
+
+    #[test]
+    fn read_gamma_lut_returns_would_block_on_empty_pipe() {
+        let (read_end, _write_end) = smithay::reexports::rustix::pipe::pipe().expect("pipe");
+        assert_eq!(
+            read_gamma_lut_from_fd(read_end, 16),
+            Err(GammaLutError::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn wayland_gamma_control_releases_on_disconnect_and_revokes_on_output_disable() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-gamma-lifecycle-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let out1 = comp.primary_output().expect("primary output").id;
+        let out2 = comp.add_output(kylver_protocol::ipc::OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            x: 1920,
+            y: 0,
+            enabled: true,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        });
+
+        // 1. Client acquires control on out1, uploads a valid LUT, then disconnects abruptly.
+        let mut c1 = ClientHarness::connect(&mut display);
+        c1.pump(&mut display, &mut comp);
+        let mgr1 = c1.bind_gamma_manager();
+        let (ctrl1, _log1) = c1.get_gamma_control(mgr1);
+        c1.pump(&mut display, &mut comp);
+
+        let lut = GammaLut::identity(DEFAULT_GAMMA_LUT_SIZE as usize);
+        let mut raw = Vec::with_capacity(lut.size * 6);
+        for &v in &lut.red {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        for &v in &lut.green {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        for &v in &lut.blue {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        let fd = make_memfd_with_bytes("gamma-drop", &raw);
+        let _ = c1
+            .conn
+            .backend()
+            .send_request(
+                Message {
+                    sender_id: ctrl1,
+                    opcode: 0,
+                    args: [Argument::Fd(fd.as_raw_fd())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send set_gamma");
+        c1.pump(&mut display, &mut comp);
+        drop(fd);
+        assert!(comp.gamma_control.has_active_lut(out1));
+        let _ = comp.take_pending_gamma_updates();
+
+        // Drop client without sending destroy -> server releases ownership and queues Reset.
+        drop(c1);
+        for _ in 0..4 {
+            display.dispatch_clients(&mut comp).expect("dispatch");
+            display.flush_clients().expect("flush");
+        }
+        assert!(!comp.gamma_control.has_owner(out1));
+        assert_eq!(
+            comp.take_pending_gamma_update_for(out1),
+            Some(PendingGammaUpdate::Reset)
+        );
+        assert!(comp.gamma_control.is_night_light_resume_needed());
+        let _ = comp.gamma_control.take_night_light_resume_needed();
+
+        // 2. Client acquires control, then out1 is disabled (while out2 stays active) -> client gets `failed`.
+        let mut c2 = ClientHarness::connect(&mut display);
+        c2.pump(&mut display, &mut comp);
+        let mgr2 = c2.bind_gamma_manager();
+        let (_ctrl2, log2) = c2.get_gamma_control(mgr2);
+        c2.pump(&mut display, &mut comp);
+        assert!(comp.gamma_control.has_owner(out1));
+        assert!(!log2.lock().expect("lock").failed);
+
+        let mut disabled_out1 = comp.outputs.get(out1).expect("out1").info.clone();
+        disabled_out1.enabled = false;
+        comp.reconfigure_output(out1, disabled_out1)
+            .expect("disable out1");
+        c2.pump(&mut display, &mut comp);
+
+        assert!(
+            log2.lock().expect("lock").failed,
+            "disabling an output must send failed to its active gamma owner"
+        );
+        assert!(!comp.gamma_control.has_owner(out1));
+        assert_eq!(
+            comp.take_pending_gamma_update_for(out1),
+            Some(PendingGammaUpdate::Reset)
+        );
+        assert!(comp.outputs.get(out2).expect("out2").enabled);
+    }
+}

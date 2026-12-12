@@ -76,7 +76,11 @@ use smithay::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::xdg_toplevel,
         },
-        wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+        wayland_protocols_wlr::{
+            gamma_control::v1::server::zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
+            output_management::v1::server::zwlr_output_manager_v1::ZwlrOutputManagerV1,
+            screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+        },
         wayland_server::{
             Client, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
@@ -141,7 +145,9 @@ use tracing::{debug, info, warn};
 use crate::{
     capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
+    gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig},
+    output_management::{self, OutputManagementState},
     output_registry::{ManagedOutput, OutputRegistry},
     perf::PerfMonitor,
     rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
@@ -441,6 +447,12 @@ pub struct KylverState {
     pub monitor_store: MonitorConfigStore,
     /// Multi-output registry owning all connected Smithay `wl_output` globals and logical geometry.
     pub outputs: OutputRegistry,
+    /// Standard `zwlr_output_management_v1` (v4) protocol server state.
+    pub output_management: OutputManagementState,
+    /// Standard `zwlr_gamma_control_v1` (v1) protocol server state and queued [`PendingGammaUpdate`]s.
+    pub gamma_control: GammaControlState,
+    /// Pure Gamma ↔ Night Light arbitration policy evaluator.
+    pub color_arbiter: ColorControlArbiter,
     /// Whether this compositor instance is running in `--backend headless` (no Vulkan/GPU context).
     pub headless_mode: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
@@ -737,6 +749,10 @@ impl KylverState {
             display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
             display_handle.create_global::<Self, ZwlrScreencopyManagerV1, ()>(3, ());
+        let _output_management_global =
+            display_handle.create_global::<Self, ZwlrOutputManagerV1, ()>(4, ());
+        let _gamma_control_global =
+            display_handle.create_global::<Self, ZwlrGammaControlManagerV1, ()>(1, ());
         let popups = PopupManager::default();
         let shell = ShellProtocolState::new();
         let rune_surfaces = RuneSurfaceState::new();
@@ -801,6 +817,9 @@ impl KylverState {
             workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
             ..SpringConfig::default()
         };
+        let output_management = OutputManagementState::from_registry(&outputs);
+        let gamma_control = GammaControlState::new();
+        let color_arbiter = ColorControlArbiter;
         Ok(Self {
             core,
             reconciler: SpringReconciler::new(spring_config),
@@ -831,6 +850,9 @@ impl KylverState {
             perf: PerfMonitor::new(),
             monitor_store: MonitorConfigStore::load_default(),
             outputs,
+            output_management,
+            gamma_control,
+            color_arbiter,
             headless_mode: false,
             state_revision: 1,
             default_top_inset: 0,
@@ -2858,6 +2880,7 @@ impl KylverState {
             let core_spec = managed.to_core_state(1, 1, OutputInsets::default());
             self.dispatch(Action::OutputAdded(core_spec));
         }
+        self.sync_output_management();
         self.sync_shell_exclusive_zone();
         self.sync_all_window_output_memberships();
         self.push_shell_state_snapshot();
@@ -2875,6 +2898,7 @@ impl KylverState {
         }
 
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
+        let _ = self.gamma_control.handle_output_removed(id);
 
         for other_id in unmirrored {
             self.sync_output_to_core(other_id);
@@ -2886,6 +2910,7 @@ impl KylverState {
         self.reanchor_unpinned_panels_to(new_focused);
 
         self.pointer_location = self.clamp_pointer(self.pointer_location);
+        self.sync_output_management();
         self.sync_all_window_output_memberships();
         self.sync_shell_exclusive_zone();
         if !closed_panels.is_empty() {
@@ -2926,6 +2951,14 @@ impl KylverState {
                 unmirrored,
             )
         };
+
+        if !enabled {
+            let _ = self.gamma_control.handle_output_disabled(id);
+        }
+        let gamma_active = enabled && self.gamma_control.has_active_lut(id);
+        if let Some(managed) = self.outputs.get_mut(id) {
+            managed.info.gamma_controlled = gamma_active;
+        }
 
         if let Some(old_out) = old_wl_output
             && ((was_enabled && !enabled) || name_changed)
@@ -2983,6 +3016,7 @@ impl KylverState {
         }
 
         self.pointer_location = self.clamp_pointer(self.pointer_location);
+        self.sync_output_management();
         self.sync_all_window_output_memberships();
         self.sync_shell_exclusive_zone();
         let time_ms = self.elapsed_ms();
@@ -2995,6 +3029,43 @@ impl KylverState {
             .into_iter()
             .find(|o| o.name == updated_summary.name)
             .unwrap_or(updated_summary))
+    }
+
+    /// Broadcasts any pending `OutputRegistry` topology/mode/scale/transform/enable changes to
+    /// bound `zwlr_output_manager_v1` clients and bumps the monotonic configuration serial.
+    pub fn sync_output_management(&mut self) {
+        output_management::sync_outputs(self);
+    }
+
+    /// Drains all queued per-output [`PendingGammaUpdate`]s produced by `zwlr_gamma_control_v1`.
+    #[must_use]
+    pub fn take_pending_gamma_updates(
+        &mut self,
+    ) -> std::collections::BTreeMap<OutputId, PendingGammaUpdate> {
+        self.gamma_control.take_pending_updates()
+    }
+
+    /// Drains the queued [`PendingGammaUpdate`] for a single output `id`, if any.
+    #[must_use]
+    pub fn take_pending_gamma_update_for(&mut self, id: OutputId) -> Option<PendingGammaUpdate> {
+        self.gamma_control.take_pending_update_for(id)
+    }
+
+    /// Resolves the deterministic Gamma ↔ Night Light [`OutputColorPlan`] for output `id` using
+    /// live `zwlr_gamma_control_v1` ownership state and [`Self::color_arbiter`].
+    #[must_use]
+    pub fn resolve_output_color_policy(
+        &self,
+        id: OutputId,
+        night_light_kelvin: u32,
+        hw_ctm_supported: bool,
+    ) -> OutputColorPlan {
+        self.color_arbiter.resolve(
+            id,
+            self.gamma_control.has_active_lut(id),
+            night_light_kelvin,
+            hw_ctm_supported,
+        )
     }
 
     /// Updates primary output geometry and runs layout/panel synchronization.
