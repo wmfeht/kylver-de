@@ -1123,13 +1123,18 @@ impl NotificationService {
 
     /// Applies updated [`NotificationsConfig`].
     pub fn update_config(&self, config: NotificationsConfig) {
+        self.update_config_at(config, Instant::now());
+    }
+
+    /// Applies updated [`NotificationsConfig`] at an explicit monotonic instant `now`.
+    pub fn update_config_at(&self, config: NotificationsConfig, now: Instant) {
         let (snap, dirty) = {
             let mut store = self
                 .inner
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed = store.update_config(config);
+            let changed = store.update_config_at(config, now);
             let dirty = store.has_pending_persistence();
             (changed.then(|| store.snapshot()), dirty)
         };
@@ -1598,5 +1603,46 @@ mod tests {
         assert_eq!(reloaded_snap.history.len(), 1);
         assert_eq!(reloaded_snap.history[0].id, other.id);
         assert_eq!(reloaded_snap.unread_count, 1);
+    }
+
+    #[test]
+    fn service_update_config_at_resumes_paused_timers_relative_to_virtual_now() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = NotificationsConfig {
+            pause_on_hover: true,
+            default_timeout_ms: 5_000,
+            ..NotificationsConfig::default()
+        };
+        let svc = NotificationService::offline(cfg.clone(), dir.path());
+
+        let t0 = Instant::now();
+        let outcome = svc.ingest_at(
+            IncomingNotification {
+                app_name: "Mail".to_owned(),
+                summary: "Virtual clock check".to_owned(),
+                expire_timeout: 5_000,
+                ..IncomingNotification::default()
+            },
+            t0,
+        );
+        assert!(outcome.shown_toast);
+
+        svc.pause_timers_at(t0 + Duration::from_secs(2));
+        assert!(svc.next_expiry_deadline().is_none());
+
+        let t_resume = t0 + Duration::from_secs(60);
+        cfg.pause_on_hover = false;
+        svc.update_config_at(cfg, t_resume);
+
+        let deadline = svc
+            .next_expiry_deadline()
+            .expect("disabling pause_on_hover should resume paused timers");
+        assert!(deadline > t_resume);
+        assert_eq!(deadline, t_resume + Duration::from_secs(3));
+        assert!(svc.expire_due_at(t_resume).is_empty());
+        assert_eq!(
+            svc.expire_due_at(t_resume + Duration::from_secs(3)),
+            vec![outcome.id]
+        );
     }
 }

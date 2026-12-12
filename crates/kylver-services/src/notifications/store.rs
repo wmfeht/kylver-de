@@ -556,8 +556,16 @@ impl NotificationStore {
     }
 
     /// Updates runtime configuration (clamping values, reconciling runtime mute overrides, and
-    /// enforcing updated history limit).
+    /// enforcing updated history limit) using the current monotonic clock if paused timers need
+    /// to be resumed.
     pub fn update_config(&mut self, next: NotificationsConfig) -> bool {
+        self.update_config_at(next, Instant::now())
+    }
+
+    /// Updates runtime configuration (clamping values, reconciling runtime mute overrides, and
+    /// enforcing updated history limit), resuming any paused expiry timers relative to `now`
+    /// when `pause_on_hover` is disabled.
+    pub fn update_config_at(&mut self, next: NotificationsConfig, now: Instant) -> bool {
         let clamped = next.clamped();
         let config_changed = self.config != clamped;
         let had_runtime_mutes = !self.runtime_muted_apps.is_empty();
@@ -576,7 +584,7 @@ impl NotificationStore {
                 self.history_dirty = true;
             }
             if !self.config.pause_on_hover && self.timers_paused {
-                self.resume_timers(Instant::now());
+                self.resume_timers(now);
             }
         }
         true
@@ -1229,5 +1237,109 @@ impl NotificationStore {
             muted_apps: muted_set.into_iter().collect(),
             config: self.config.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_config_at_resumes_paused_timers_relative_to_virtual_now() {
+        let mut cfg = NotificationsConfig {
+            pause_on_hover: true,
+            default_timeout_ms: 5_000,
+            ..NotificationsConfig::default()
+        };
+        let mut store = NotificationStore::new(cfg.clone(), NotificationPaths::in_memory());
+        let resolver = NotificationImageResolver::new();
+
+        let t0 = Instant::now();
+        let outcome = store.ingest(
+            IncomingNotification {
+                app_name: "Mail".to_owned(),
+                summary: "Hello".to_owned(),
+                expire_timeout: 5_000,
+                ..IncomingNotification::default()
+            },
+            &resolver,
+            t0,
+        );
+        assert!(outcome.shown_toast);
+        assert_eq!(
+            store.next_expiry_deadline(),
+            Some(t0 + Duration::from_secs(5))
+        );
+
+        // Pause 2s into the 5s timeout -> 3s remaining.
+        let t_pause = t0 + Duration::from_secs(2);
+        assert!(store.pause_timers(t_pause));
+        assert!(store.snapshot().timers_paused);
+        assert!(store.next_expiry_deadline().is_none());
+
+        // Advance to a virtual clock well ahead of wall-clock Instant::now(), then disable
+        // `pause_on_hover` via `update_config_at`.
+        let t_resume = t0 + Duration::from_secs(60);
+        cfg.pause_on_hover = false;
+        assert!(store.update_config_at(cfg, t_resume));
+        assert!(!store.snapshot().timers_paused);
+
+        let deadline = store
+            .next_expiry_deadline()
+            .expect("resumed toast should have an expiry deadline");
+        assert!(
+            deadline > t_resume,
+            "resumed deadline must be strictly after virtual now"
+        );
+        assert_eq!(deadline, t_resume + Duration::from_secs(3));
+
+        // Must not prematurely expire at `t_resume` or just before the remaining 3s elapses.
+        assert!(store.expire_due(t_resume).is_empty());
+        assert!(
+            store
+                .expire_due(t_resume + Duration::from_millis(2_999))
+                .is_empty()
+        );
+        assert_eq!(store.snapshot().active_toasts.len(), 1);
+
+        // Expires deterministically at `t_resume + 3s`.
+        let expired = store.expire_due(t_resume + Duration::from_secs(3));
+        assert_eq!(expired, vec![outcome.id]);
+        assert!(store.snapshot().active_toasts.is_empty());
+    }
+
+    #[test]
+    fn update_config_at_keeps_timers_paused_when_pause_on_hover_stays_enabled() {
+        let mut cfg = NotificationsConfig {
+            pause_on_hover: true,
+            ..NotificationsConfig::default()
+        };
+        let mut store = NotificationStore::new(cfg.clone(), NotificationPaths::in_memory());
+        let resolver = NotificationImageResolver::new();
+
+        let t0 = Instant::now();
+        let outcome = store.ingest(
+            IncomingNotification {
+                app_name: "Chat".to_owned(),
+                summary: "Ping".to_owned(),
+                expire_timeout: 4_000,
+                ..IncomingNotification::default()
+            },
+            &resolver,
+            t0,
+        );
+        assert!(outcome.shown_toast);
+        assert!(store.pause_timers(t0 + Duration::from_secs(1)));
+
+        cfg.history_limit = 50;
+        let t_update = t0 + Duration::from_secs(60);
+        assert!(store.update_config_at(cfg, t_update));
+        assert!(store.snapshot().timers_paused);
+        assert!(store.next_expiry_deadline().is_none());
+        assert!(
+            store
+                .expire_due(t_update + Duration::from_secs(10))
+                .is_empty()
+        );
     }
 }
