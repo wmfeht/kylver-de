@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use kylver_core::Action;
+use kylver_core::{Action, DpmsMode};
 use kylver_protocol::ipc::CompositorSnapshot;
 use kylver_tokens::SemanticTokens;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
@@ -301,8 +301,8 @@ fn normalize_rgb_channel(channel: f32) -> f64 {
     }
 }
 
-/// Compositor control commands received via `org.kylver.Compositor` and drained non-blockingly
-/// on the compositor main loop.
+/// Compositor control commands received via D-Bus bridges and drained non-blockingly on the
+/// compositor main loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbusCommand {
     /// Switch focus to a 1-based workspace ID.
@@ -315,9 +315,23 @@ pub enum DbusCommand {
     ToggleLauncher(String),
     /// Reload layered TOML theme configuration and broadcast updates.
     ReloadTheme,
+    /// Lock the session immediately (`Action::LockSession`).
+    LockSession,
+    /// Administrative session unlock originating exclusively from trusted `systemd-logind`
+    /// (`org.freedesktop.login1.Session.Unlock` / `loginctl unlock-session`).
+    ///
+    /// Never exposed on the session-bus `org.kylver.Compositor` interface and never honored by
+    /// untrusted [`apply_dbus_command`].
+    UnlockSession,
+    /// System suspend notification (`org.freedesktop.login1.Manager.PrepareForSleep(true)`).
+    PrepareForSleep,
+    /// System resume notification (`org.freedesktop.login1.Manager.PrepareForSleep(false)`).
+    SystemResume,
 }
 
-type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+/// Thread-safe wakeup callback invoked by background D-Bus/logind tasks to nudge the compositor's
+/// main event loop (e.g. a `calloop::ping::Ping` or `winit` event proxy).
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct CompositorDbusInterface {
     snapshot: Arc<RwLock<CompositorSnapshot>>,
@@ -369,6 +383,11 @@ impl CompositorDbusInterface {
     #[zbus(name = "ReloadTheme")]
     fn reload_theme(&self) {
         self.send_cmd(DbusCommand::ReloadTheme);
+    }
+
+    #[zbus(name = "LockSession")]
+    fn lock_session(&self) {
+        self.send_cmd(DbusCommand::LockSession);
     }
 }
 
@@ -706,8 +725,20 @@ impl Drop for DbusBridge {
     }
 }
 
-/// Applies a single inbound [`DbusCommand`] to [`KylverState`].
+/// Applies a single inbound session-bus [`DbusCommand`] to [`KylverState`].
+///
+/// While `state.core.is_locked()` is `true`, **all** untrusted session D-Bus commands are
+/// rejected immediately. Administrative session unlock (`DbusCommand::UnlockSession`) is **never**
+/// executed through this untrusted session-bus entrypoint; only the trusted system-bus
+/// [`crate::logind::LogindBridge`] may invoke [`KylverState::admin_unlock_from_logind`].
 pub fn apply_dbus_command(state: &mut KylverState, cmd: DbusCommand) {
+    if matches!(cmd, DbusCommand::UnlockSession) {
+        warn!(
+            locked = state.core.is_locked(),
+            "rejecting untrusted D-Bus UnlockSession; only trusted systemd-logind may unlock"
+        );
+        return;
+    }
     if state.core.is_locked() {
         debug!(?cmd, "ignoring D-Bus command while session is locked");
         return;
@@ -737,6 +768,13 @@ pub fn apply_dbus_command(state: &mut KylverState, cmd: DbusCommand) {
         DbusCommand::ReloadTheme => {
             let _ = state.reload_theme();
         }
+        DbusCommand::LockSession | DbusCommand::PrepareForSleep => {
+            state.dispatch(Action::LockSession);
+        }
+        DbusCommand::SystemResume => {
+            state.dispatch(Action::SetDpms(DpmsMode::On));
+        }
+        DbusCommand::UnlockSession => {}
     }
 }
 
@@ -1551,5 +1589,73 @@ mod tests {
         }
         apply_dbus_command(&mut state, DbusCommand::SwitchWorkspace(2));
         assert_eq!(state.core.active_workspace(), 2);
+    }
+
+    #[test]
+    fn untrusted_dbus_unlock_is_rejected_and_lock_sleep_commands_work_safely() {
+        use std::sync::atomic::AtomicUsize;
+
+        use kylver_core::{Action, DpmsMode, SessionLockPhase, Size};
+        use smithay::reexports::wayland_server::Display;
+
+        let display = Display::<KylverState>::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "test-dbus-lock-cmd".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // CompositorDbusInterface::lock_session queues LockSession and invokes wake callback.
+        let snapshot = Arc::new(RwLock::new(state.public_compositor_snapshot()));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let iface = CompositorDbusInterface {
+            snapshot,
+            cmd_tx,
+            waker: Some(Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::Relaxed);
+            })),
+        };
+        iface.lock_session();
+        assert_eq!(cmd_rx.try_recv().ok(), Some(DbusCommand::LockSession));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        // Unlocked -> LockSession transitions to Locking.
+        assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+        apply_dbus_command(&mut state, DbusCommand::LockSession);
+        assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+
+        // Security invariant: untrusted session-bus UnlockSession MUST NEVER unlock the session.
+        apply_dbus_command(&mut state, DbusCommand::UnlockSession);
+        assert!(
+            state.core.is_locked(),
+            "untrusted apply_dbus_command(UnlockSession) must never bypass session lock"
+        );
+        state.dispatch(Action::SessionLockConfirmed);
+        apply_dbus_command(&mut state, DbusCommand::UnlockSession);
+        assert_eq!(
+            state.core.session_lock_phase(),
+            SessionLockPhase::Locked,
+            "untrusted apply_dbus_command(UnlockSession) must remain locked when Locked"
+        );
+
+        // SystemResume is ignored via untrusted session D-Bus while locked.
+        state.dispatch(Action::SetDpms(DpmsMode::Off));
+        assert!(!state.core.is_dpms_on());
+        apply_dbus_command(&mut state, DbusCommand::SystemResume);
+        assert!(!state.core.is_dpms_on());
+
+        // Once unlocked, SystemResume wakes DPMS and PrepareForSleep triggers LockSession.
+        state.dispatch(Action::SessionUnlocked);
+        apply_dbus_command(&mut state, DbusCommand::SystemResume);
+        assert!(state.core.is_dpms_on());
+        apply_dbus_command(&mut state, DbusCommand::PrepareForSleep);
+        assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
     }
 }

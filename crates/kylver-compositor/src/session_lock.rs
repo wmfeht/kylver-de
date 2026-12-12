@@ -942,6 +942,44 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
+    /// Administratively unlocks the session in response to a trusted `systemd-logind`
+    /// `org.freedesktop.login1.Session.Unlock` signal (`loginctl unlock-session`).
+    ///
+    /// Terminates any active `ext_session_lock_v1` resource cleanly by marking its lock flag
+    /// inactive and emitting `ext_session_lock_v1.finished`, clears `ActiveLockSession`,
+    /// dispatches [`Action::SessionUnlocked`], restores keyboard/pointer focus, and marks
+    /// `needs_redraw = true`.
+    ///
+    /// Returns `true` if a locked session (or stale lock handle) was unlocked, or `false` if the
+    /// session was already unlocked.
+    pub fn admin_unlock_from_logind(&mut self) -> bool {
+        if !self.core.is_locked() && self.session_lock.active.is_none() {
+            return false;
+        }
+
+        let client_id = self.session_lock.active_client_id();
+        if let Some(active) = self.session_lock.active.take() {
+            if let Some(user_data) = active.lock_resource.data::<SessionLockUserData>() {
+                user_data.locked.store(false, Ordering::Release);
+            }
+            if active.lock_resource.is_alive() {
+                active.lock_resource.finished();
+            }
+        }
+
+        self.dispatch(Action::SessionUnlocked);
+        self.sync_shell_keyboard_focus();
+        self.refresh_pointer_focus(self.elapsed_ms());
+        self.needs_redraw = true;
+
+        info!(
+            ?client_id,
+            phase = self.core.session_lock_phase().as_str(),
+            "administratively unlocked session via trusted systemd-logind"
+        );
+        true
+    }
+
     /// Removes a destroyed `ext_session_lock_surface_v1` resource from the active lock session and
     /// immediately resyncs lock focus and redraw so the output falls back to solid black.
     fn remove_lock_surface_resource(&mut self, lock_surface_id: &ObjectId) {
@@ -3317,6 +3355,128 @@ mod tests {
             // 5. Legitimate unlock from Locker 1 still succeeds cleanly.
             l1_lock.unlock_and_destroy();
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+        }
+
+        #[test]
+        fn admin_unlock_from_logind_sends_finished_clears_lock_and_restores_focus() {
+            let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+            let mut state = KylverState::new(
+                display.handle(),
+                "test-logind-admin-unlock".to_owned(),
+                Size::new(640, 480),
+                false,
+                None,
+                None,
+                None,
+            )
+            .expect("init KylverState");
+
+            // Unlocked session: admin unlock is an idempotent no-op.
+            assert!(!state.admin_unlock_from_logind());
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+            // Connect a background app client so focus restoration can be verified.
+            let (srv_app, cli_app) = UnixStream::pair().expect("app socket pair");
+            display
+                .handle()
+                .insert_client(srv_app, Arc::new(ClientState::default()))
+                .expect("insert app");
+            let app_conn = Connection::from_socket(cli_app).expect("app conn");
+            let mut app_queue = app_conn.new_event_queue::<TestAppClient>();
+            let app_qh = app_queue.handle();
+            let _app_reg = app_conn.display().get_registry(&app_qh, ());
+            let mut app = TestAppClient::default();
+            pump_pair(
+                &mut display,
+                &mut state,
+                &app_conn,
+                &mut app_queue,
+                &mut app,
+            );
+            let app_comp = app.compositor.clone().expect("app wl_compositor");
+            let app_wm = app.wm_base.clone().expect("app xdg_wm_base");
+            let app_surf = app_comp.create_surface(&app_qh, ());
+            let app_xdg = app_wm.get_xdg_surface(&app_surf, &app_qh, ());
+            let _app_top = app_xdg.get_toplevel(&app_qh, ());
+            app_surf.commit();
+            pump_pair(
+                &mut display,
+                &mut state,
+                &app_conn,
+                &mut app_queue,
+                &mut app,
+            );
+            assert!(matches!(
+                state.keyboard.current_focus(),
+                Some(FocusTarget::Wayland(_))
+            ));
+
+            // Connect locker, acquire confirmed lock, and commit a lock surface.
+            let (srv_l1, cli_l1) = UnixStream::pair().expect("locker pair");
+            display
+                .handle()
+                .insert_client(srv_l1, Arc::new(ClientState::default()))
+                .expect("insert locker");
+            let l1_conn = Connection::from_socket(cli_l1).expect("locker conn");
+            let mut l1_queue = l1_conn.new_event_queue::<TestLockerClient>();
+            let l1_qh = l1_queue.handle();
+            let _l1_reg = l1_conn.display().get_registry(&l1_qh, ());
+            let mut l1 = TestLockerClient::default();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+
+            let l1_mgr = l1.lock_manager.clone().expect("lock manager");
+            let l1_comp = l1.compositor.clone().expect("compositor");
+            let l1_shm = l1.shm.clone().expect("wl_shm");
+            let l1_out = l1.output.clone().expect("wl_output");
+            let l1_lock = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 1);
+            assert_eq!(l1.finished_events, 0);
+
+            let l1_surf = l1_comp.create_surface(&l1_qh, ());
+            let l1_role = l1_lock.get_lock_surface(&l1_surf, &l1_out, &l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            let &(serial, w, h) = l1.configures.last().expect("configure");
+            let (_f, _p, buf) = create_solid_shm_buffer(&l1_shm, &l1_qh, w, h, [10, 20, 30, 255]);
+            l1_role.ack_configure(serial);
+            l1_surf.attach(Some(&buf), 0, 0);
+            l1_surf.commit();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert!(state.is_session_lock_secure());
+            assert!(matches!(
+                state.keyboard.current_focus(),
+                Some(FocusTarget::LockSurface(_))
+            ));
+
+            // Trusted logind admin unlock: sends `finished()` to locker, clears ActiveLockSession,
+            // transitions to Unlocked, restores focus to desktop window, and marks needs_redraw.
+            state.needs_redraw = false;
+            assert!(state.admin_unlock_from_logind());
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+            assert!(state.session_lock.active.is_none());
+            assert!(!state.is_session_lock_secure());
+            assert!(state.needs_redraw);
+            assert!(matches!(
+                state.keyboard.current_focus(),
+                Some(FocusTarget::Wayland(_))
+            ));
+
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.finished_events, 1,
+                "active ExtSessionLockV1 must receive finished() on admin logind unlock"
+            );
+
+            // Locker destroying its finished lock object must succeed cleanly without protocol
+            // errors or transitioning into LockedCrashed.
+            l1_role.destroy();
+            l1_lock.destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert!(
+                l1_conn.protocol_error().is_none(),
+                "destroying a finished ExtSessionLockV1 after admin unlock must not post InvalidDestroy"
+            );
             assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
         }
     }

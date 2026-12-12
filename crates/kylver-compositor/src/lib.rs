@@ -14,6 +14,7 @@ pub mod focus;
 pub mod gamma_control;
 pub mod ipc;
 pub mod keyring;
+pub mod logind;
 pub mod monitors;
 pub mod night_light;
 pub mod output_management;
