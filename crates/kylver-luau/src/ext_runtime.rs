@@ -630,9 +630,17 @@ impl ExtensionManager {
 
     /// Reloads an already-known extension from disk (re-evaluating user-over-bundled precedence).
     ///
+    /// Extensions currently in [`ExtensionStatus::Disabled`] refresh their manifest, directory,
+    /// and source metadata without instantiating a Luau VM or flipping back to
+    /// [`ExtensionStatus::Active`].
+    ///
     /// # Errors
     /// Returns [`LuauError`] if the extension is unknown or fails to reload cleanly.
     pub fn reload_extension(&mut self, ext_id: &str) -> Result<(), LuauError> {
+        let was_disabled = matches!(
+            self.extensions.get(ext_id).map(|e| &e.status),
+            Some(ExtensionStatus::Disabled)
+        );
         let (target_dir, target_source) = self.resolve_extension_location(ext_id)?;
 
         self.destroy_extension(ext_id);
@@ -645,10 +653,12 @@ impl ExtensionManager {
             Err(err) => {
                 if let Some(existing) = self.extensions.get_mut(ext_id) {
                     existing.lua = None;
-                    existing.status = ExtensionStatus::Error {
-                        message: err.to_string(),
-                        traceback: String::new(),
-                    };
+                    if !was_disabled {
+                        existing.status = ExtensionStatus::Error {
+                            message: err.to_string(),
+                            traceback: String::new(),
+                        };
+                    }
                     existing.diagnostics.errors += 1;
                     existing.dirty = true;
                     existing.bar_cache.clear();
@@ -663,6 +673,23 @@ impl ExtensionManager {
             .extensions
             .get(ext_id)
             .map_or(0, |old| old.diagnostics.reloads);
+
+        if was_disabled {
+            if let Some(existing) = self.extensions.get_mut(ext_id) {
+                existing.manifest = manifest;
+                existing.source = target_source;
+                existing.dir = target_dir;
+                existing.lua = None;
+                existing.bindings = Arc::new(Mutex::new(ExtensionBindings::default()));
+                existing.status = ExtensionStatus::Disabled;
+                existing.diagnostics.reloads = prev_reloads + 1;
+                existing.bar_cache.clear();
+                existing.last_panel_open.clear();
+                existing.dirty = true;
+            }
+            self.bump_state_revision();
+            return Ok(());
+        }
 
         let (mut instance, reload_err) =
             self.instantiate_extension(manifest, target_source, target_dir);
@@ -2202,4 +2229,465 @@ fn resolve_sandboxed_module_path(
     Err(mlua::Error::RuntimeError(format!(
         "require('{module_name}') not found inside extension directory"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::host_bridge::{HostResult, NoopHostBridge};
+
+    fn write_ext(dir: &Path, manifest: &str, init_luau: &str) {
+        std::fs::create_dir_all(dir).expect("create extension directory");
+        std::fs::write(dir.join("manifest.toml"), manifest).expect("write manifest.toml");
+        std::fs::write(dir.join("init.luau"), init_luau).expect("write init.luau");
+    }
+
+    #[derive(Default)]
+    struct InitCountingHostBridge {
+        init_calls: AtomicUsize,
+    }
+
+    impl InitCountingHostBridge {
+        fn init_calls(&self) -> usize {
+            self.init_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HostBridge for InitCountingHostBridge {
+        fn compositor_call(
+            &self,
+            _ext_id: &str,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> HostResult<serde_json::Value> {
+            if method == "workspaces" {
+                self.init_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!([]))
+        }
+    }
+
+    #[test]
+    fn reload_extension_preserves_disabled_status_and_updates_metadata_until_reenabled() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bundled_dir = tmp.path().join("bundled");
+        let user_dir = tmp.path().join("user");
+        let bundled_ext_dir = bundled_dir.join("perf");
+
+        write_ext(
+            &bundled_ext_dir,
+            r#"
+id = "kylver.perf"
+name = "Perf Bundled"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor", "timer", "ipc"]
+"#,
+            r#"
+local M = {}
+function M.init(ctx)
+    shell.compositor.workspaces()
+    shell.timer.every_ms(10, "perf.tick")
+    shell.ipc.register("perf-ctl", function(_action, _args, _state)
+        return "v1"
+    end)
+    return { label = "v1:" .. ctx.version, ticks = 0 }
+end
+function M.on_event(state, topic)
+    if topic == "perf.tick" then
+        state.ticks += 1
+        return true
+    end
+    return false
+end
+function M.render_bar(state)
+    return ui.text(state.label)
+end
+return M
+"#,
+        );
+
+        let host = Arc::new(InitCountingHostBridge::default());
+        let mut mgr =
+            ExtensionManager::with_dirs(host.clone(), Some(bundled_dir), Some(user_dir.clone()));
+        let errs = mgr.discover_and_load();
+        assert!(errs.is_empty(), "unexpected load errors: {errs:?}");
+        assert_eq!(host.init_calls(), 1);
+        assert_eq!(
+            mgr.extension_status("kylver.perf"),
+            Some(&ExtensionStatus::Active)
+        );
+        assert_eq!(
+            mgr.on_ipc("perf-ctl", "ping", Vec::new())
+                .expect("ipc active"),
+            serde_json::json!("v1")
+        );
+
+        mgr.set_enabled("kylver.perf", false)
+            .expect("disable extension");
+        assert_eq!(
+            mgr.extension_status("kylver.perf"),
+            Some(&ExtensionStatus::Disabled)
+        );
+        assert!(
+            mgr.extensions
+                .get("kylver.perf")
+                .expect("ext")
+                .lua
+                .is_none()
+        );
+
+        // Add a user override with a newer manifest and script while disabled.
+        let user_ext_dir = user_dir.join("perf");
+        write_ext(
+            &user_ext_dir,
+            r#"
+id = "kylver.perf"
+name = "Perf Override"
+version = "0.2.0"
+kinds = ["bar"]
+capabilities = ["compositor", "timer", "ipc"]
+"#,
+            r#"
+local M = {}
+function M.init(ctx)
+    shell.compositor.workspaces()
+    shell.timer.every_ms(10, "perf.tick")
+    shell.ipc.register("perf-ctl", function(_action, _args, _state)
+        return "v2"
+    end)
+    return { label = "v2:" .. ctx.version, ticks = 0 }
+end
+function M.on_event(state, topic)
+    if topic == "perf.tick" then
+        state.ticks += 1
+        return true
+    end
+    return false
+end
+function M.render_bar(state)
+    return ui.text(state.label)
+end
+return M
+"#,
+        );
+
+        let rev_before = mgr.state_revision();
+        mgr.reload_extension("kylver.perf")
+            .expect("reload disabled extension");
+
+        assert_eq!(
+            mgr.extension_status("kylver.perf"),
+            Some(&ExtensionStatus::Disabled)
+        );
+        assert!(
+            mgr.extensions
+                .get("kylver.perf")
+                .expect("ext")
+                .lua
+                .is_none(),
+            "disabled reload must not instantiate a Luau VM"
+        );
+        assert_eq!(host.init_calls(), 1, "disabled reload must not run M.init");
+        assert_eq!(
+            mgr.extension_source("kylver.perf"),
+            Some(ManifestSource::User)
+        );
+        assert_eq!(
+            mgr.extensions.get("kylver.perf").expect("ext").dir,
+            user_ext_dir
+        );
+        let manifest = mgr
+            .extension_manifest("kylver.perf")
+            .expect("reloaded manifest");
+        assert_eq!(manifest.name, "Perf Override");
+        assert_eq!(manifest.version, "0.2.0");
+        assert_eq!(mgr.diagnostics("kylver.perf").expect("diag").reloads, 1);
+        assert!(mgr.state_revision() > rev_before);
+        assert!(
+            mgr.render_bar("kylver.perf", &MonitorCtx::default())
+                .is_none()
+        );
+        assert!(
+            mgr.tick_timers(Instant::now() + Duration::from_secs(60))
+                .is_empty()
+        );
+        assert!(matches!(
+            mgr.on_ipc("perf-ctl", "ping", Vec::new()),
+            Err(LuauError::IpcTargetNotFound(_))
+        ));
+
+        // Re-enabling activates the reloaded user override manifest and script.
+        mgr.set_enabled("kylver.perf", true)
+            .expect("re-enable reloaded extension");
+        assert_eq!(
+            mgr.extension_status("kylver.perf"),
+            Some(&ExtensionStatus::Active)
+        );
+        assert_eq!(host.init_calls(), 2);
+        assert_eq!(mgr.diagnostics("kylver.perf").expect("diag").reloads, 1);
+        let node = mgr
+            .render_bar("kylver.perf", &MonitorCtx::default())
+            .expect("render after re-enable");
+        assert!(matches!(node, ViewNode::Text { text, .. } if text == "v2:0.2.0"));
+        assert_eq!(
+            mgr.on_ipc("perf-ctl", "ping", Vec::new())
+                .expect("ipc after re-enable"),
+            serde_json::json!("v2")
+        );
+        let ticked = mgr.tick_timers(Instant::now() + Duration::from_secs(60));
+        assert_eq!(ticked, vec!["kylver.perf".to_owned()]);
+    }
+
+    #[test]
+    fn reload_all_preserves_disabled_extensions_while_reloading_active_ones() {
+        let tmp = TempDir::new().expect("tempdir");
+        let active_dir = tmp.path().join("active_ext");
+        let disabled_dir = tmp.path().join("disabled_ext");
+
+        write_ext(
+            &active_dir,
+            r#"
+id = "kylver.active"
+name = "Active"
+version = "1.0.0"
+kinds = ["bar"]
+"#,
+            r#"
+local M = {}
+function M.render_bar()
+    return ui.text("active-v1")
+end
+return M
+"#,
+        );
+        write_ext(
+            &disabled_dir,
+            r#"
+id = "kylver.disabled"
+name = "Disabled"
+version = "1.0.0"
+kinds = ["bar"]
+capabilities = ["compositor", "timer"]
+"#,
+            r#"
+local M = {}
+function M.init()
+    shell.compositor.workspaces()
+    shell.timer.every_ms(10, "disabled.tick")
+    return {}
+end
+function M.render_bar()
+    return ui.text("disabled-v1")
+end
+return M
+"#,
+        );
+
+        let host = Arc::new(InitCountingHostBridge::default());
+        let mut mgr = ExtensionManager::new(host.clone());
+        mgr.load_extension_dir(&active_dir, ManifestSource::User)
+            .expect("load active");
+        mgr.load_extension_dir(&disabled_dir, ManifestSource::User)
+            .expect("load disabled");
+        assert_eq!(host.init_calls(), 1);
+
+        mgr.set_enabled("kylver.disabled", false)
+            .expect("disable kylver.disabled");
+
+        // Update both extensions on disk.
+        write_ext(
+            &active_dir,
+            r#"
+id = "kylver.active"
+name = "Active"
+version = "2.0.0"
+kinds = ["bar"]
+"#,
+            r#"
+local M = {}
+function M.render_bar()
+    return ui.text("active-v2")
+end
+return M
+"#,
+        );
+        write_ext(
+            &disabled_dir,
+            r#"
+id = "kylver.disabled"
+name = "Disabled Updated"
+version = "2.0.0"
+kinds = ["bar"]
+capabilities = ["compositor", "timer"]
+"#,
+            r#"
+local M = {}
+function M.init()
+    shell.compositor.workspaces()
+    shell.timer.every_ms(10, "disabled.tick")
+    return {}
+end
+function M.render_bar()
+    return ui.text("disabled-v2")
+end
+return M
+"#,
+        );
+
+        let errs = mgr.reload_all();
+        assert!(errs.is_empty(), "unexpected reload_all errors: {errs:?}");
+
+        // Active extension reloaded and renders new output.
+        assert_eq!(
+            mgr.extension_status("kylver.active"),
+            Some(&ExtensionStatus::Active)
+        );
+        assert_eq!(mgr.diagnostics("kylver.active").expect("diag").reloads, 1);
+        let active_node = mgr
+            .render_bar("kylver.active", &MonitorCtx::default())
+            .expect("active render");
+        assert!(matches!(active_node, ViewNode::Text { text, .. } if text == "active-v2"));
+
+        // Disabled extension stayed Disabled, did not run M.init or timers, and refreshed manifest.
+        assert_eq!(
+            mgr.extension_status("kylver.disabled"),
+            Some(&ExtensionStatus::Disabled)
+        );
+        assert!(
+            mgr.extensions
+                .get("kylver.disabled")
+                .expect("ext")
+                .lua
+                .is_none()
+        );
+        assert_eq!(host.init_calls(), 1);
+        assert_eq!(
+            mgr.extension_manifest("kylver.disabled")
+                .expect("manifest")
+                .version,
+            "2.0.0"
+        );
+        assert_eq!(mgr.diagnostics("kylver.disabled").expect("diag").reloads, 1);
+        assert!(
+            mgr.render_bar("kylver.disabled", &MonitorCtx::default())
+                .is_none()
+        );
+        assert!(
+            mgr.tick_timers(Instant::now() + Duration::from_secs(60))
+                .is_empty()
+        );
+
+        // Re-enabling loads the updated v2 script.
+        mgr.set_enabled("kylver.disabled", true)
+            .expect("re-enable disabled");
+        assert_eq!(
+            mgr.extension_status("kylver.disabled"),
+            Some(&ExtensionStatus::Active)
+        );
+        assert_eq!(host.init_calls(), 2);
+        let disabled_node = mgr
+            .render_bar("kylver.disabled", &MonitorCtx::default())
+            .expect("disabled render after re-enable");
+        assert!(matches!(disabled_node, ViewNode::Text { text, .. } if text == "disabled-v2"));
+    }
+
+    #[test]
+    fn reload_extension_keeps_disabled_status_on_invalid_manifest() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("broken_manifest_ext");
+
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.broken"
+name = "Broken"
+version = "0.1.0"
+kinds = ["bar"]
+"#,
+            r#"
+local M = {}
+function M.render_bar()
+    return ui.text("ok")
+end
+return M
+"#,
+        );
+
+        let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+            .expect("load");
+        mgr.set_enabled("kylver.broken", false).expect("disable");
+
+        // Break manifest.toml while disabled.
+        std::fs::write(ext_dir.join("manifest.toml"), "not = [valid toml")
+            .expect("write invalid manifest");
+
+        let rev_before = mgr.state_revision();
+        assert!(mgr.reload_extension("kylver.broken").is_err());
+        assert_eq!(
+            mgr.extension_status("kylver.broken"),
+            Some(&ExtensionStatus::Disabled),
+            "invalid manifest reload while disabled must keep Disabled status"
+        );
+        assert!(
+            mgr.extensions
+                .get("kylver.broken")
+                .expect("ext")
+                .lua
+                .is_none()
+        );
+        assert!(
+            mgr.render_bar("kylver.broken", &MonitorCtx::default())
+                .is_none(),
+            "disabled extension must not render an error badge"
+        );
+        assert_eq!(mgr.diagnostics("kylver.broken").expect("diag").errors, 1);
+        assert!(mgr.state_revision() > rev_before);
+
+        // Fix manifest.toml, reload, then re-enable.
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.broken"
+name = "Fixed"
+version = "0.2.0"
+kinds = ["bar"]
+"#,
+            r#"
+local M = {}
+function M.render_bar()
+    return ui.text("fixed")
+end
+return M
+"#,
+        );
+        mgr.reload_extension("kylver.broken")
+            .expect("reload fixed manifest");
+        assert_eq!(
+            mgr.extension_status("kylver.broken"),
+            Some(&ExtensionStatus::Disabled)
+        );
+        assert_eq!(
+            mgr.extension_manifest("kylver.broken")
+                .expect("manifest")
+                .version,
+            "0.2.0"
+        );
+
+        mgr.set_enabled("kylver.broken", true)
+            .expect("re-enable fixed extension");
+        assert_eq!(
+            mgr.extension_status("kylver.broken"),
+            Some(&ExtensionStatus::Active)
+        );
+        let node = mgr
+            .render_bar("kylver.broken", &MonitorCtx::default())
+            .expect("render fixed");
+        assert!(matches!(node, ViewNode::Text { text, .. } if text == "fixed"));
+    }
 }
