@@ -29,6 +29,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     shell_protocol::ShellCommandReply,
+    shell_supervisor::ShellOwnershipMode,
     state::{KylverState, SettingsLaunchOutcome},
 };
 
@@ -680,10 +681,20 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
             args,
         } => relay_shell_command(state, &target, &action, &args),
         ControlRequest::ShellReload => relay_shell_command(state, "shell", "reload", &[]),
-        // Wired to `ShellSupervisor::force_restart` in WP-01-7.
-        ControlRequest::ShellRestart => DispatchOutcome::Immediate(ControlResponse::err(
-            "shell restart supervision is not enabled in this build",
-        )),
+        ControlRequest::ShellRestart => match state.shell_ownership_mode {
+            ShellOwnershipMode::CompositorOwned => {
+                state.pending_shell_restart = true;
+                DispatchOutcome::Immediate(ControlResponse::ok("kylver-shell restarted"))
+            }
+            ShellOwnershipMode::ExternalSystemd => {
+                DispatchOutcome::Immediate(ControlResponse::err(
+                    "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`",
+                ))
+            }
+            ShellOwnershipMode::Disabled => DispatchOutcome::Immediate(ControlResponse::err(
+                "kylver-shell is disabled (--no-shell)",
+            )),
+        },
         ControlRequest::Settings { page } => {
             let clean_page = page
                 .as_deref()
@@ -1829,5 +1840,71 @@ mod tests {
         let decoded: serde_json::Value =
             serde_json::from_str(received.trim()).expect("valid focus JSON");
         assert_eq!(decoded, json!({ "op": "focus", "page": "notifications" }));
+    }
+
+    #[test]
+    fn shell_restart_request_dispatches_across_all_ownership_modes() {
+        use kylver_core::Size;
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::shell_supervisor::SupervisorStatus;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-shell-restart-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // 1. Disabled mode refuses restart and does not queue a pending restart.
+        state.sync_shell_supervisor_telemetry(
+            ShellOwnershipMode::Disabled,
+            SupervisorStatus::Disabled,
+            0,
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+            handle_request(&mut state, ControlRequest::ShellRestart)
+        else {
+            panic!("expected Err response for ShellRestart in Disabled mode");
+        };
+        assert_eq!(message, "kylver-shell is disabled (--no-shell)");
+        assert!(!state.pending_shell_restart);
+
+        // 2. ExternalSystemd mode returns a clear systemctl hint and does not queue a restart.
+        state.sync_shell_supervisor_telemetry(
+            ShellOwnershipMode::ExternalSystemd,
+            SupervisorStatus::External,
+            0,
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+            handle_request(&mut state, ControlRequest::ShellRestart)
+        else {
+            panic!("expected Err response for ShellRestart in ExternalSystemd mode");
+        };
+        assert_eq!(
+            message,
+            "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`"
+        );
+        assert!(!state.pending_shell_restart);
+
+        // 3. CompositorOwned mode queues `pending_shell_restart` and responds Ok.
+        state.sync_shell_supervisor_telemetry(
+            ShellOwnershipMode::CompositorOwned,
+            SupervisorStatus::Idle,
+            0,
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, .. }) =
+            handle_request(&mut state, ControlRequest::ShellRestart)
+        else {
+            panic!("expected Ok response for ShellRestart in CompositorOwned mode");
+        };
+        assert_eq!(message.as_deref(), Some("kylver-shell restarted"));
+        assert!(state.take_pending_shell_restart());
+        assert!(!state.take_pending_shell_restart());
     }
 }

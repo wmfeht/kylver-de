@@ -57,7 +57,7 @@ impl TestHarness {
             workflows_dir: Some(workflows_dir),
             control_socket: Some(control_sock),
             user_theme_path: Some(tmp.path().join("theme.toml")),
-            spawn_shell: false,
+            shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
             ..CompositorConfig::default()
         };
         let handle = spawn_headless(config).expect("spawn headless compositor");

@@ -28,10 +28,12 @@ pub mod xwayland;
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 
 use anyhow::Context;
 use kylver_core::Size;
+use smithay::reexports::wayland_server::DisplayHandle;
 use tracing::{info, warn};
 
 pub use backend::headless::{
@@ -106,8 +108,24 @@ pub struct CompositorConfig {
     /// Optional explicit path for `kylver-settings`'s single-instance Unix socket (primarily for
     /// isolated tests; when `None`, uses `$XDG_RUNTIME_DIR/kylver-settings.sock`).
     pub settings_socket_path: Option<PathBuf>,
-    /// Whether to automatically spawn the trusted out-of-process `kylver-shell` daemon on startup.
-    pub spawn_shell: bool,
+    /// Ownership and trust policy for the out-of-process `kylver-shell` daemon.
+    pub shell_ownership: ShellOwnershipMode,
+    /// Optional explicit path to the `kylver-shell` executable used for spawning
+    /// ([`ShellOwnershipMode::CompositorOwned`]) and `SO_PEERCRED` canonical path verification
+    /// ([`ShellOwnershipMode::ExternalSystemd`]).
+    pub shell_binary: Option<PathBuf>,
+    /// Whether `kylver` was launched as a full login session entrypoint (`--session`).
+    pub session_mode: bool,
+    /// Whether `systemd --user` supervision (`kylver-session.target`) may be used when
+    /// [`Self::session_mode`] is `true`.
+    pub allow_systemd_session: bool,
+    /// Whether to run the native Freedesktop XDG autostart runner after readiness in non-headless
+    /// standalone sessions (skipped automatically if `xdg-desktop-autostart.target` is active).
+    pub enable_autostart: bool,
+    /// Whether to probe/unlock `gnome-keyring-daemon` on startup and merge whitelisted environment
+    /// variables (`GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, `SSH_AUTH_SOCK`) into
+    /// [`session::SessionEnv`].
+    pub enable_keyring: bool,
 }
 
 impl Default for CompositorConfig {
@@ -125,16 +143,43 @@ impl Default for CompositorConfig {
             user_theme_path: None,
             keybinds_path: None,
             settings_socket_path: None,
-            spawn_shell: false,
+            shell_ownership: ShellOwnershipMode::Disabled,
+            shell_binary: None,
+            session_mode: false,
+            allow_systemd_session: false,
+            enable_autostart: false,
+            enable_keyring: false,
         }
     }
 }
 
 /// Runs the compositor on the current thread until shutdown.
 ///
+/// When [`CompositorConfig::session_mode`] is `true`, delegates first to
+/// [`session::run_session_entry`]: if `systemd --user` and `kylver.service` are available (and
+/// [`CompositorConfig::allow_systemd_session`] is `true`), supervises `kylver-session.target`
+/// until exit; otherwise falls through to standalone in-process execution with
+/// [`ShellOwnershipMode::CompositorOwned`].
+///
 /// # Errors
-/// Returns an error if the selected backend fails to initialize or encounters a fatal loop error.
-pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
+/// Returns an error if session bootstrap or the selected backend fails to initialize or encounters
+/// a fatal loop error.
+pub fn run(mut config: CompositorConfig) -> anyhow::Result<()> {
+    if config.session_mode {
+        let signal_watcher = signals::ShutdownSignalWatcher::new()
+            .context("failed to register POSIX shutdown signal watcher for session bootstrap")?;
+        match session::run_session_entry(config.allow_systemd_session, Some(&signal_watcher))? {
+            session::SessionEntryAction::ManagedSessionCompleted => return Ok(()),
+            session::SessionEntryAction::RunInProcess => {
+                // Drop bootstrap signal handlers before the backend registers its own watcher.
+                drop(signal_watcher);
+                if config.shell_ownership == ShellOwnershipMode::ExternalSystemd {
+                    config.shell_ownership = ShellOwnershipMode::CompositorOwned;
+                }
+            }
+        }
+    }
+
     match config.backend {
         BackendKind::Drm => backend::drm::run(config),
         BackendKind::Nested => backend::nested::run(config),
@@ -162,20 +207,77 @@ pub(crate) fn write_ready_file(path: &Path, socket_name: &str) -> anyhow::Result
         .with_context(|| format!("failed to write ready file {}", path.display()))
 }
 
-pub(crate) fn spawn_initial_command(cmd: &[String], socket_name: &str) {
+pub(crate) fn build_session_env(
+    socket_name: &str,
+    control_socket: Option<&Path>,
+    enable_keyring: bool,
+) -> session::SessionEnv {
+    let keyring_env = if enable_keyring {
+        keyring::try_unlock_keyring_from_env()
+    } else {
+        Vec::new()
+    };
+    session::SessionEnv::for_compositor(
+        socket_name,
+        control_socket,
+        cursor_theme::effective_cursor_theme_name(),
+        cursor_theme::effective_cursor_size(),
+        keyring_env,
+    )
+}
+
+pub(crate) fn poll_shell_supervisor(
+    supervisor: &mut ShellSupervisor,
+    display_handle: &DisplayHandle,
+    state: &mut state::KylverState,
+    socket_name: &str,
+    extra_env: &[(String, String)],
+) -> bool {
+    let now = Instant::now();
+    let mut changed = false;
+
+    if state.take_pending_shell_restart() {
+        match supervisor.force_restart(display_handle, socket_name, extra_env, now) {
+            Ok(()) => {
+                info!("restarted supervised kylver-shell via control IPC");
+            }
+            Err(err) => {
+                warn!(error = %err, "forced kylver-shell restart failed");
+            }
+        }
+        changed = true;
+    }
+
+    let outcome = supervisor.poll(display_handle, socket_name, extra_env, now);
+    if !matches!(outcome, SupervisorPollOutcome::Unchanged) {
+        if let SupervisorPollOutcome::CircuitOpened { crashes_in_window } = outcome {
+            kylver_protocol::ipc::sd_notify_status(&format!(
+                "kylver-shell circuit breaker open ({crashes_in_window} crashes); run `kylverctl shell restart`"
+            ));
+        }
+        changed = true;
+    }
+
+    state.sync_shell_supervisor_telemetry(
+        supervisor.mode(),
+        supervisor.status(),
+        supervisor.restart_count(),
+    );
+    if changed {
+        state.push_shell_state_snapshot();
+    }
+    changed
+}
+
+pub(crate) fn spawn_initial_command(cmd: &[String], session_env: &session::SessionEnv) {
     let Some((program, args)) = cmd.split_first() else {
         return;
     };
-    info!(
-        program,
-        ?args,
-        wayland_display = socket_name,
-        "spawning startup command"
-    );
+    let wayland_display = session_env.get("WAYLAND_DISPLAY").unwrap_or("");
+    info!(program, ?args, wayland_display, "spawning startup command");
     if let Err(err) = Command::new(program)
         .args(args)
-        .env("WAYLAND_DISPLAY", socket_name)
-        .env("XDG_SESSION_TYPE", "wayland")
+        .envs(session_env.as_map())
         .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY")
         .spawn()

@@ -321,7 +321,7 @@ fn two_process_kylver_shell_lifecycle_ipc_and_crash_recovery() {
         layouts_dir: Some(layouts_dir),
         workflows_dir: Some(workflows_dir),
         control_socket: Some(control_sock.clone()),
-        spawn_shell: false,
+        shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
         ..CompositorConfig::default()
     };
     let handle = spawn_headless(config).expect("spawn headless compositor");
@@ -532,7 +532,7 @@ fn kylver_shell_survives_oversized_state_snapshot_over_4kib() {
         initial_size: Size::new(2560, 1440),
         layouts_dir: Some(layouts_dir),
         control_socket: Some(control_sock.clone()),
-        spawn_shell: false,
+        shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
         ..CompositorConfig::default()
     };
 

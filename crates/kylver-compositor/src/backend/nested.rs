@@ -44,16 +44,22 @@ use winit::{
 };
 
 use crate::{
-    CompositorConfig, SdNotifyGuard,
+    CompositorConfig, SdNotifyGuard, ShellOwnershipMode, ShellSupervisor,
+    autostart::AutostartRunner,
     backend::scene::{StageBRenderOptions, StageBSceneHost},
+    build_session_env,
     dbus::DbusBridge,
     ipc::{IpcServer, resolve_control_socket_path},
-    shell_protocol::spawn_trusted_shell,
+    poll_shell_supervisor,
+    session::SessionEnvSync,
+    shell_protocol::{ExternalShellTrustConfig, classify_accepted_client},
+    signals::ShutdownSignalWatcher,
+    spawn_initial_command,
     ssd_input::{
         SsdCursorIcon, SsdHoverState, SsdPointerOutcome, hit_test_windows_ssd_with_policy,
         route_ssd_button_press_with_policy,
     },
-    state::{ClientState, KylverState},
+    state::KylverState,
     write_ready_file,
     xwayland::{ManagedWindow, XWaylandHost},
 };
@@ -1362,6 +1368,9 @@ fn recover_nested_gpu(
 /// Returns an error if the `winit` event loop/window, [`VulkanHostContext`], `wgpu::Surface`,
 /// [`StageBSceneHost`], Wayland display/socket, or `GPU_LOST` recovery fails.
 pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
+    let signal_watcher =
+        ShutdownSignalWatcher::new().context("failed to register POSIX shutdown signal watcher")?;
+
     let mut display: Display<KylverState> =
         Display::new().context("failed to create Wayland display")?;
     let display_handle = display.handle();
@@ -1461,29 +1470,61 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let mut dbus_bridge = DbusBridge::try_start(&state);
 
+    let external_trust = (config.shell_ownership == ShellOwnershipMode::ExternalSystemd)
+        .then(|| ExternalShellTrustConfig::for_current_user(config.shell_binary.as_deref()));
+
+    let session_env = build_session_env(
+        &socket_name,
+        ipc_server.as_ref().map(IpcServer::socket_path),
+        config.enable_keyring,
+    );
+    let session_env_pairs = session_env.as_pairs();
+    let session_env_sync = SessionEnvSync::new();
+    let session_env_published = if !state.headless_mode {
+        let report = session_env_sync.publish_startup(&session_env);
+        debug!(
+            systemd_updated = report.systemd_updated,
+            dbus_updated = report.dbus_updated,
+            "published compositor startup session environment"
+        );
+        report.systemd_updated
+    } else {
+        false
+    };
+
+    let mut shell_supervisor =
+        ShellSupervisor::with_defaults(config.shell_ownership, config.shell_binary.clone());
+    state.sync_shell_supervisor_telemetry(
+        shell_supervisor.mode(),
+        shell_supervisor.status(),
+        shell_supervisor.restart_count(),
+    );
+
     if let Some(path) = config.ready_file.as_deref() {
         write_ready_file(path, &socket_name)?;
     }
 
-    let mut shell_child = None;
-    if config.spawn_shell {
-        match spawn_trusted_shell(&display.handle(), None, &socket_name) {
-            Ok((_client, child)) => {
-                shell_child = Some(child);
-            }
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to spawn trusted kylver-shell; continuing without shell chrome"
-                );
-            }
-        }
-    }
+    let sd_notify = SdNotifyGuard::notify_ready(&format!(
+        "kylver nested compositor listening on {socket_name}"
+    ));
+
+    shell_supervisor.start_initial(
+        &display.handle(),
+        &socket_name,
+        &session_env_pairs,
+        Instant::now(),
+    );
+    state.sync_shell_supervisor_telemetry(
+        shell_supervisor.mode(),
+        shell_supervisor.status(),
+        shell_supervisor.restart_count(),
+    );
 
     let caps = panel_host.context().capabilities();
     info!(
         wayland_display = %socket_name,
         control_socket = ?ipc_server.as_ref().map(IpcServer::socket_path),
+        shell_ownership = shell_supervisor.mode().as_str(),
         adapter = %caps.adapter_name,
         software_vulkan = caps.is_software_rasterizer,
         surface_format = ?surface_host.format(),
@@ -1495,10 +1536,20 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         workflows = ?state.workflow_registry.loaded_ids(),
         "kylver Stage B nested dev compositor started (Mod+Return: terminal, Mod+W: close, Mod+Arrows/Mod+Shift+HJKL: resize, Mod+LeftDrag: move/swap, Mod+RightDrag: resize, Mod+F: float, Mod+Tab: focus, Mod+Shift+E: quit)"
     );
-    crate::spawn_initial_command(&config.spawn_command, &socket_name);
-    let _sd_notify = SdNotifyGuard::notify_ready(&format!(
-        "kylver nested compositor listening on {socket_name}"
-    ));
+    spawn_initial_command(&config.spawn_command, &session_env);
+
+    if config.enable_autostart && !state.headless_mode {
+        let systemd_autostart_active = session_env_sync.is_systemd_autostart_active();
+        let report =
+            AutostartRunner::launch_if_not_systemd_managed(&session_env, systemd_autostart_active);
+        debug!(
+            skipped_systemd = report.skipped_systemd,
+            launched = report.launched_immediate.len(),
+            delayed = report.scheduled_delayed.len(),
+            failed = report.failed.len(),
+            "completed XDG autostart evaluation"
+        );
+    }
 
     let mut clients = Vec::new();
     let mut input_adapter = NestedInputAdapter::new(initial_w, initial_h, is_x11);
@@ -1507,7 +1558,24 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut surface_recovery = SurfaceRecoveryState::new();
     let mut needs_redraw = true;
 
+    if let Some(sig) = signal_watcher.drain_signal() {
+        info!(
+            signal = %sig,
+            "received shutdown signal during startup; stopping nested compositor"
+        );
+        state.should_quit = true;
+    }
+
     while !state.should_quit {
+        if let Some(sig) = signal_watcher.drain_signal() {
+            info!(
+                signal = %sig,
+                "received shutdown signal; stopping nested compositor"
+            );
+            state.should_quit = true;
+            break;
+        }
+
         let loop_start = Instant::now();
 
         pending_events.clear();
@@ -1552,9 +1620,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
         // Accept any pending Wayland client connections.
         while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
+            let client_state =
+                classify_accepted_client(&stream, config.shell_ownership, external_trust.as_ref());
             match display
                 .handle()
-                .insert_client(stream, Arc::new(ClientState::default()))
+                .insert_client(stream, Arc::new(client_state))
             {
                 Ok(client) => clients.push(client),
                 Err(err) => warn!(error = %err, "failed to insert Wayland client"),
@@ -1576,6 +1646,16 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         if let Some(ref mut srv) = ipc_server
             && srv.poll(&mut state)
         {
+            needs_redraw = true;
+        }
+
+        if poll_shell_supervisor(
+            &mut shell_supervisor,
+            &display.handle(),
+            &mut state,
+            &socket_name,
+            &session_env_pairs,
+        ) {
             needs_redraw = true;
         }
 
@@ -1793,40 +1873,49 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         state.shell.flush_frame_dones();
         state.rune_surfaces.flush_frame_dones();
 
-        if let Some(child) = shell_child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    warn!(
-                        ?status,
-                        "trusted kylver-shell process exited in nested mode"
-                    );
-                    shell_child = None;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(error = %err, "failed to poll trusted kylver-shell exit status");
-                    shell_child = None;
-                }
-            }
-        }
-
         display
             .flush_clients()
             .context("Wayland client flush failed")?;
 
+        let now = Instant::now();
         let base_interval = if ipc_server.as_ref().is_some_and(IpcServer::has_active_io) {
             Duration::from_millis(4)
         } else {
             NESTED_FRAME_INTERVAL
         };
-        let target_interval = match state.capture.next_recording_wait() {
+        let mut target_interval = match state.capture.next_recording_wait() {
             Some(rec_wait) => base_interval.min(rec_wait),
             None => base_interval,
         };
+        if let Some(shell_wait) = shell_supervisor.next_wakeup(now) {
+            target_interval = target_interval.min(shell_wait);
+        }
+        if let Some(xw_wait) = xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)) {
+            target_interval = target_interval.min(xw_wait);
+        }
         if let Some(remaining) = target_interval.checked_sub(loop_start.elapsed()) {
             std::thread::sleep(remaining);
         }
     }
+
+    // Deterministic teardown sequence:
+    // 1. Stop XWayland first (suppresses automatic restarts during shutdown).
+    if let Some(ref mut xw) = xwayland {
+        xw.shutdown(&mut state);
+    }
+    // 2. Gracefully stop any compositor-owned kylver-shell child process.
+    shell_supervisor.shutdown(Duration::from_secs(2));
+    // 3. (DRM-only CTM and explicit-sync release cleanup is N/A in nested backend.)
+    // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.
+    drop(ipc_server.take());
+    drop(listener);
+    // 5. Unset exported systemd user session environment keys if published on startup.
+    if session_env_published {
+        let _ = session_env_sync.unset_session_env();
+    }
+    // 6. Emit STOPPING=1 via SdNotifyGuard drop.
+    drop(sd_notify);
+    drop(signal_watcher);
 
     info!(wayland_display = %socket_name, "kylver Stage B nested dev compositor exited");
     Ok(())
@@ -1845,6 +1934,8 @@ mod tests {
         event::{ElementState, MouseButton, MouseScrollDelta},
         keyboard::{KeyCode, NativeKeyCode, PhysicalKey},
     };
+
+    use crate::state::ClientState;
 
     use super::*;
 
