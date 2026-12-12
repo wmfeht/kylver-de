@@ -151,6 +151,14 @@ impl DecorationAnimator {
         Self::default()
     }
 
+    fn refresh_any_continuous(&mut self, animations_enabled: bool) {
+        self.any_continuous = animations_enabled
+            && self
+                .windows
+                .values()
+                .any(|w| w.last_resolved.has_continuous_animation());
+    }
+
     /// Removes animation state for closed windows using a caller-supplied liveness predicate.
     /// Returns `true` if at least one window was removed.
     pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) -> bool {
@@ -158,10 +166,7 @@ impl DecorationAnimator {
         self.windows.retain(|&id, _| is_live(id));
         let removed = self.windows.len() != before;
         if removed && self.any_continuous {
-            self.any_continuous = self
-                .windows
-                .values()
-                .any(|w| w.last_resolved.has_continuous_animation());
+            self.refresh_any_continuous(true);
         }
         removed
     }
@@ -173,19 +178,23 @@ impl DecorationAnimator {
     }
 
     /// Updates a window's target [`ResolvedDecoration`], starting or snapping its spring
-    /// transition as appropriate. Returns `true` if the window's target or settled state changed.
+    /// transition as appropriate. Returns `true` if the window's target, settled state, or active
+    /// continuous animation state changed.
     pub fn set_target(
         &mut self,
         window_id: WindowId,
         target: ResolvedDecoration,
         animations_enabled: bool,
     ) -> bool {
-        if let Some(entry) = self.windows.get_mut(&window_id) {
+        let prev_any_continuous = self.any_continuous;
+        let changed = if let Some(entry) = self.windows.get_mut(&window_id) {
             entry.set_target(target, animations_enabled)
         } else {
             self.windows.insert(window_id, WindowAnimState::new(target));
             true
-        }
+        };
+        self.refresh_any_continuous(animations_enabled);
+        changed || self.any_continuous != prev_any_continuous
     }
 
     /// Advances all active window decoration springs and the continuous animation clock by
@@ -448,5 +457,327 @@ fn blend_border(a: &ResolvedBorderLayer, b: &ResolvedBorderLayer, t: f32) -> Res
         paint,
         dash: b.dash,
         opacity: lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use kylver_core::{
+        BorderDashSpec, BorderPlacement, GlowPlacement, GlowPulseSpec, GradientKind, WindowId,
+    };
+    use rune::Color;
+
+    use super::*;
+
+    fn static_decoration(transition_enabled: bool) -> ResolvedDecoration {
+        ResolvedDecoration {
+            enabled: true,
+            radii: [8.0; 4],
+            continuous_corners: true,
+            borders: vec![ResolvedBorderLayer {
+                widths: [2.0; 4],
+                placement: BorderPlacement::Outside,
+                inset: 0.0,
+                paint: ResolvedBorderPaint::Solid(Color::WHITE),
+                dash: None,
+                opacity: 1.0,
+            }],
+            shadows: Vec::new(),
+            glows: Vec::new(),
+            transition_enabled,
+            spring_stiffness: 420.0,
+            spring_damping: 34.0,
+        }
+    }
+
+    fn conic_decoration(transition_enabled: bool) -> ResolvedDecoration {
+        ResolvedDecoration {
+            enabled: true,
+            radii: [8.0; 4],
+            continuous_corners: true,
+            borders: vec![ResolvedBorderLayer {
+                widths: [3.0; 4],
+                placement: BorderPlacement::Outside,
+                inset: 0.0,
+                paint: ResolvedBorderPaint::Gradient {
+                    kind: GradientKind::Conic,
+                    angle_deg: 0.0,
+                    speed_deg_per_sec: 45.0,
+                    stops: vec![
+                        ResolvedGradientStop {
+                            pos: 0.0,
+                            color: Color::WHITE,
+                        },
+                        ResolvedGradientStop {
+                            pos: 1.0,
+                            color: Color::BLACK,
+                        },
+                    ],
+                },
+                dash: None,
+                opacity: 1.0,
+            }],
+            shadows: Vec::new(),
+            glows: Vec::new(),
+            transition_enabled,
+            spring_stiffness: 420.0,
+            spring_damping: 34.0,
+        }
+    }
+
+    fn dashed_decoration(transition_enabled: bool) -> ResolvedDecoration {
+        ResolvedDecoration {
+            enabled: true,
+            radii: [8.0; 4],
+            continuous_corners: true,
+            borders: vec![ResolvedBorderLayer {
+                widths: [2.0; 4],
+                placement: BorderPlacement::Outside,
+                inset: 0.0,
+                paint: ResolvedBorderPaint::Solid(Color::WHITE),
+                dash: Some(BorderDashSpec {
+                    dash: 8.0,
+                    gap: 4.0,
+                    phase: 0.0,
+                    speed: 24.0,
+                }),
+                opacity: 1.0,
+            }],
+            shadows: Vec::new(),
+            glows: Vec::new(),
+            transition_enabled,
+            spring_stiffness: 420.0,
+            spring_damping: 34.0,
+        }
+    }
+
+    fn pulse_glow_decoration(transition_enabled: bool) -> ResolvedDecoration {
+        ResolvedDecoration {
+            enabled: true,
+            radii: [8.0; 4],
+            continuous_corners: true,
+            borders: Vec::new(),
+            shadows: Vec::new(),
+            glows: vec![ResolvedGlowLayer {
+                placement: GlowPlacement::Outer,
+                x: 0.0,
+                y: 0.0,
+                blur: 14.0,
+                spread: 2.0,
+                color: Color::WHITE,
+                opacity: 0.6,
+                pulse: Some(GlowPulseSpec {
+                    period_secs: 2.0,
+                    min_opacity: 0.2,
+                    max_opacity: 0.9,
+                }),
+            }],
+            transition_enabled,
+            spring_stiffness: 420.0,
+            spring_damping: 34.0,
+        }
+    }
+
+    #[test]
+    fn new_window_with_continuous_decoration_sets_any_continuous_immediately() {
+        for (name, dec) in [
+            ("conic", conic_decoration(true)),
+            ("dashed", dashed_decoration(true)),
+            ("pulse_glow", pulse_glow_decoration(true)),
+        ] {
+            let mut animator = DecorationAnimator::new();
+            let id = WindowId(1);
+            assert!(animator.set_target(id, dec.clone(), true));
+            assert!(
+                animator.any_continuous,
+                "{name}: any_continuous must be true immediately after set_target"
+            );
+            assert!(
+                animator.is_animating(),
+                "{name}: is_animating() must be true immediately for new continuous window"
+            );
+            assert!(
+                animator.is_window_transitioning(id, true),
+                "{name}: is_window_transitioning(id, true) must match is_animating()"
+            );
+
+            // When animations are disabled, a brand-new continuous window must not animate.
+            let mut disabled_animator = DecorationAnimator::new();
+            assert!(disabled_animator.set_target(id, dec, false));
+            assert!(
+                !disabled_animator.any_continuous,
+                "{name}: any_continuous must remain false when animations_enabled is false"
+            );
+            assert!(!disabled_animator.is_animating());
+            assert!(!disabled_animator.is_window_transitioning(id, false));
+        }
+    }
+
+    #[test]
+    fn updating_settled_window_between_static_and_continuous_keeps_any_continuous_exact() {
+        let mut animator = DecorationAnimator::new();
+        let w1 = WindowId(1);
+        let w2 = WindowId(2);
+
+        // Start settled with static decoration.
+        assert!(animator.set_target(w1, static_decoration(false), true));
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
+
+        // 1. Snapped update (transition_enabled = false): no spring, yet is_animating() must
+        //    immediately become true via any_continuous.
+        assert!(animator.set_target(w1, conic_decoration(false), true));
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+        assert!(animator.is_window_transitioning(w1, true));
+
+        // 2. Snapped update back to static on the sole continuous window must immediately clear
+        //    any_continuous and is_animating().
+        assert!(animator.set_target(w1, static_decoration(false), true));
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
+        assert!(!animator.is_window_transitioning(w1, true));
+
+        // 3. Updating from disabled -> continuous (snapped) also activates any_continuous.
+        assert!(animator.set_target(w1, ResolvedDecoration::disabled(), true));
+        assert!(!animator.is_animating());
+        assert!(animator.set_target(w1, dashed_decoration(true), true));
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+        // Updating continuous -> disabled (snapped) clears any_continuous immediately.
+        assert!(animator.set_target(w1, ResolvedDecoration::disabled(), true));
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
+
+        // 4. Spring-transitioned update static -> continuous -> static:
+        assert!(animator.set_target(w1, static_decoration(true), true));
+        assert!(!animator.is_animating());
+        assert!(animator.set_target(w1, pulse_glow_decoration(true), true));
+        assert!(
+            animator.is_animating(),
+            "spring transition into continuous decoration must animate immediately"
+        );
+        // Settle the spring; continuous glow must keep is_animating() true afterward.
+        for _ in 0..180 {
+            assert!(animator.step(1.0 / 60.0, true));
+        }
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+
+        // Add a second continuous window w2, then spring w1 back to static.
+        assert!(animator.set_target(w2, conic_decoration(false), true));
+        assert!(animator.set_target(w1, static_decoration(true), true));
+        assert!(animator.is_animating());
+        for _ in 0..180 {
+            assert!(animator.step(1.0 / 60.0, true));
+        }
+        // w2 is still continuous -> must remain animating.
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+
+        // Snapping w2 back to static leaves zero continuous or springing windows.
+        assert!(animator.set_target(w2, static_decoration(false), true));
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
+    }
+
+    #[test]
+    fn spring_from_continuous_to_static_animates_until_settled_then_clears_any_continuous() {
+        let mut animator = DecorationAnimator::new();
+        let w1 = WindowId(7);
+
+        assert!(animator.set_target(w1, conic_decoration(true), true));
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+
+        // Spring back to static decoration (transition_enabled = true).
+        assert!(animator.set_target(w1, static_decoration(true), true));
+        assert!(animator.is_animating());
+
+        // On first step, conic border blends to solid target so continuous drops while spring
+        // remains in flight until settled.
+        assert!(animator.step(1.0 / 60.0, true));
+        assert!(!animator.any_continuous);
+        assert!(
+            animator.is_animating(),
+            "in-flight spring must keep is_animating() true even after continuous effect ends"
+        );
+
+        let mut settled = false;
+        for _ in 0..240 {
+            if !animator.step(1.0 / 60.0, true) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "spring must settle to idle");
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
+    }
+
+    #[test]
+    fn toggling_animations_enabled_via_set_target_updates_any_continuous_and_reports_change() {
+        let mut animator = DecorationAnimator::new();
+        let w1 = WindowId(1);
+        let conic = conic_decoration(false);
+
+        assert!(animator.set_target(w1, conic.clone(), true));
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+
+        // Same target with animations disabled must clear any_continuous and report change.
+        assert!(animator.set_target(w1, conic.clone(), false));
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
+
+        // Repeating with animations still disabled is a no-op.
+        assert!(!animator.set_target(w1, conic.clone(), false));
+
+        // Re-enabling animations with same target must restore any_continuous and report change.
+        assert!(animator.set_target(w1, conic.clone(), true));
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+        assert!(!animator.set_target(w1, conic, true));
+    }
+
+    #[test]
+    fn pruning_windows_updates_any_continuous_accurately() {
+        let mut animator = DecorationAnimator::new();
+        let w_static = WindowId(1);
+        let w_conic = WindowId(2);
+        let w_pulse = WindowId(3);
+
+        assert!(animator.set_target(w_static, static_decoration(false), true));
+        assert!(animator.set_target(w_conic, conic_decoration(false), true));
+        assert!(animator.set_target(w_pulse, pulse_glow_decoration(false), true));
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+
+        // Pruning a static window leaves continuous windows active.
+        let live: HashSet<WindowId> = [w_conic, w_pulse].into_iter().collect();
+        assert!(animator.prune_closed(&live));
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+
+        // Pruning one of two continuous windows keeps any_continuous true.
+        assert!(animator.prune_closed_with(|id| id == w_pulse));
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+
+        // Pruning the last continuous window immediately clears any_continuous.
+        assert!(animator.prune_closed_with(|_| false));
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
+
+        // When animations are disabled, pruning another window must not spuriously activate
+        // any_continuous even though a remaining window has a continuous decoration.
+        assert!(animator.set_target(w_static, static_decoration(false), false));
+        assert!(animator.set_target(w_conic, conic_decoration(false), false));
+        assert!(!animator.any_continuous);
+        assert!(animator.prune_closed_with(|id| id == w_conic));
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
     }
 }
