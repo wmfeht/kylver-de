@@ -298,7 +298,7 @@ pub fn compute_scissor_rect(
 
 fn sanitize_output_scale(output_scale: f32) -> f32 {
     if output_scale.is_finite() && output_scale > 0.0 {
-        output_scale
+        output_scale.clamp(0.5, 4.0)
     } else {
         1.0
     }
@@ -331,9 +331,9 @@ fn resolve_logical_size(
 /// into physical framebuffer coordinates (`0..phys_size`) under `output_scale` and `transform`.
 ///
 /// Uses the exact same orientation convention as [`crate::SceneCompositor`] and Wayland
-/// `wl_output::Transform` across all 8 [`OutputTransform`] variants (`Normal`, `Rotate90`,
-/// `Rotate180`, `Rotate270`, `Flipped*`) so [`BackdropBlurPipeline`] scissor bounds and SDF
-/// regions align subpixel-accurately with composited panels at any fractional scale.
+/// `wl_output::Transform` (counter-clockwise) across all 8 [`OutputTransform`] variants (`Normal`,
+/// `Rotate90`, `Rotate180`, `Rotate270`, `Flipped*`) so [`BackdropBlurPipeline`] scissor bounds
+/// and SDF regions align subpixel-accurately with composited panels at any fractional scale.
 ///
 /// Returns an empty zero-sized [`Rect`] if `phys_size` has a zero dimension or `rect` is
 /// non-finite or non-positive.
@@ -368,23 +368,23 @@ pub fn logical_rect_to_physical_transformed(
 
     let (px0, px1, py0, py1) = match transform {
         OutputTransform::Normal => (sx0 * pw, sx1 * pw, sy0 * ph, sy1 * ph),
-        OutputTransform::Rotate90 => ((1.0 - sy1) * pw, (1.0 - sy0) * pw, sx0 * ph, sx1 * ph),
+        OutputTransform::Rotate90 => (sy0 * pw, sy1 * pw, (1.0 - sx1) * ph, (1.0 - sx0) * ph),
         OutputTransform::Rotate180 => (
             (1.0 - sx1) * pw,
             (1.0 - sx0) * pw,
             (1.0 - sy1) * ph,
             (1.0 - sy0) * ph,
         ),
-        OutputTransform::Rotate270 => (sy0 * pw, sy1 * pw, (1.0 - sx1) * ph, (1.0 - sx0) * ph),
+        OutputTransform::Rotate270 => ((1.0 - sy1) * pw, (1.0 - sy0) * pw, sx0 * ph, sx1 * ph),
         OutputTransform::Flipped => ((1.0 - sx1) * pw, (1.0 - sx0) * pw, sy0 * ph, sy1 * ph),
-        OutputTransform::Flipped90 => (
+        OutputTransform::Flipped90 => (sy0 * pw, sy1 * pw, sx0 * ph, sx1 * ph),
+        OutputTransform::Flipped180 => (sx0 * pw, sx1 * pw, (1.0 - sy1) * ph, (1.0 - sy0) * ph),
+        OutputTransform::Flipped270 => (
             (1.0 - sy1) * pw,
             (1.0 - sy0) * pw,
             (1.0 - sx1) * ph,
             (1.0 - sx0) * ph,
         ),
-        OutputTransform::Flipped180 => (sx0 * pw, sx1 * pw, (1.0 - sy1) * ph, (1.0 - sy0) * ph),
-        OutputTransform::Flipped270 => (sy0 * pw, sy1 * pw, sx0 * ph, sx1 * ph),
     };
 
     Rect::new(px0, py0, (px1 - px0).max(0.0), (py1 - py0).max(0.0))
@@ -416,13 +416,13 @@ fn transform_logical_offset_to_physical(
 
     match transform {
         OutputTransform::Normal => [dx * (pw / lw), dy * (ph / lh)],
-        OutputTransform::Rotate90 => [-dy * (pw / lh), dx * (ph / lw)],
+        OutputTransform::Rotate90 => [dy * (pw / lh), -dx * (ph / lw)],
         OutputTransform::Rotate180 => [-dx * (pw / lw), -dy * (ph / lh)],
-        OutputTransform::Rotate270 => [dy * (pw / lh), -dx * (ph / lw)],
+        OutputTransform::Rotate270 => [-dy * (pw / lh), dx * (ph / lw)],
         OutputTransform::Flipped => [-dx * (pw / lw), dy * (ph / lh)],
-        OutputTransform::Flipped90 => [-dy * (pw / lh), -dx * (ph / lw)],
+        OutputTransform::Flipped90 => [dy * (pw / lh), dx * (ph / lw)],
         OutputTransform::Flipped180 => [dx * (pw / lw), -dy * (ph / lh)],
-        OutputTransform::Flipped270 => [dy * (pw / lh), dx * (ph / lw)],
+        OutputTransform::Flipped270 => [-dy * (pw / lh), -dx * (ph / lw)],
     }
 }
 
@@ -3139,7 +3139,7 @@ mod tests {
             "Normal",
         );
 
-        // Rotate90: px = 1920 - y*1.5, py = x*1.5 -> x in [1920-120, 1920-30] = [1800, 1890], y in [60, 360]
+        // Rotate90 (CCW): px = y*1.5 -> [30, 120], py = 1080 - x*1.5 -> [720, 1020]
         assert_rect_close(
             logical_rect_to_physical_transformed(
                 rect_swapped,
@@ -3148,7 +3148,7 @@ mod tests {
                 scale,
                 OutputTransform::Rotate90,
             ),
-            Rect::new(1800.0, 60.0, 90.0, 300.0),
+            Rect::new(30.0, 720.0, 90.0, 300.0),
             "Rotate90",
         );
 
@@ -3165,7 +3165,7 @@ mod tests {
             "Rotate180",
         );
 
-        // Rotate270: px = y*1.5 -> [30, 120], py = 1080 - x*1.5 -> [720, 1020]
+        // Rotate270 (CCW): px = 1920 - y*1.5 -> [1800, 1890], py = x*1.5 -> [60, 360]
         assert_rect_close(
             logical_rect_to_physical_transformed(
                 rect_swapped,
@@ -3174,7 +3174,7 @@ mod tests {
                 scale,
                 OutputTransform::Rotate270,
             ),
-            Rect::new(30.0, 720.0, 90.0, 300.0),
+            Rect::new(1800.0, 60.0, 90.0, 300.0),
             "Rotate270",
         );
 
@@ -3191,7 +3191,7 @@ mod tests {
             "Flipped",
         );
 
-        // Flipped90: px = 1920 - y*1.5 -> [1800, 1890], py = 1080 - x*1.5 -> [720, 1020]
+        // Flipped90 (CCW): px = y*1.5 -> [30, 120], py = x*1.5 -> [60, 360]
         assert_rect_close(
             logical_rect_to_physical_transformed(
                 rect_swapped,
@@ -3200,7 +3200,7 @@ mod tests {
                 scale,
                 OutputTransform::Flipped90,
             ),
-            Rect::new(1800.0, 720.0, 90.0, 300.0),
+            Rect::new(30.0, 60.0, 90.0, 300.0),
             "Flipped90",
         );
 
@@ -3217,7 +3217,7 @@ mod tests {
             "Flipped180",
         );
 
-        // Flipped270: px = y*1.5 -> [30, 120], py = x*1.5 -> [60, 360]
+        // Flipped270 (CCW): px = 1920 - y*1.5 -> [1800, 1890], py = 1080 - x*1.5 -> [720, 1020]
         assert_rect_close(
             logical_rect_to_physical_transformed(
                 rect_swapped,
@@ -3226,7 +3226,7 @@ mod tests {
                 scale,
                 OutputTransform::Flipped270,
             ),
-            Rect::new(30.0, 60.0, 90.0, 300.0),
+            Rect::new(1800.0, 720.0, 90.0, 300.0),
             "Flipped270",
         );
 
@@ -3253,8 +3253,32 @@ mod tests {
                 scale,
                 OutputTransform::Rotate90,
             ),
-            Rect::new(1800.0, 60.0, 90.0, 300.0),
+            Rect::new(30.0, 720.0, 90.0, 300.0),
             "Rotate90 derived logical_size",
+        );
+
+        // Out-of-range scales clamp to [0.5, 4.0] matching compute_output_ndc_basis.
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                Rect::new(10.0, 20.0, 30.0, 40.0),
+                [0.0, 0.0],
+                (1920, 1080),
+                0.25,
+                OutputTransform::Normal,
+            ),
+            Rect::new(5.0, 10.0, 15.0, 20.0),
+            "scale clamped to 0.5",
+        );
+        assert_rect_close(
+            logical_rect_to_physical_transformed(
+                Rect::new(10.0, 20.0, 30.0, 40.0),
+                [0.0, 0.0],
+                (1920, 1080),
+                8.0,
+                OutputTransform::Normal,
+            ),
+            Rect::new(40.0, 80.0, 120.0, 160.0),
+            "scale clamped to 4.0",
         );
 
         // Shadow offset, corner radius, blur radius, and shadow spread transform consistently.
@@ -3276,14 +3300,14 @@ mod tests {
         );
         assert_rect_close(
             phys_region.rect,
-            Rect::new(1800.0, 60.0, 90.0, 300.0),
+            Rect::new(30.0, 720.0, 90.0, 300.0),
             "region rect",
         );
         assert!((phys_region.corner_radius_px - 12.0).abs() < 1e-3);
         assert_eq!(phys_region.blur_px, 15);
         assert!((phys_region.shadow_radius_px - 18.0).abs() < 1e-3);
-        assert!((phys_region.shadow_offset[0] - (-9.0)).abs() < 1e-3);
-        assert!((phys_region.shadow_offset[1] - 3.0).abs() < 1e-3);
+        assert!((phys_region.shadow_offset[0] - 9.0).abs() < 1e-3);
+        assert!((phys_region.shadow_offset[1] - (-3.0)).abs() < 1e-3);
     }
 
     #[test]
@@ -3294,7 +3318,7 @@ mod tests {
             return;
         };
 
-        // Physical target: 192 x 120 @ scale 1.5, Rotate90 -> logical portrait 80 x 128.
+        // Physical target: 192 x 120 @ scale 1.5, Rotate90 (CCW) -> logical portrait 80 x 128.
         let phys_w = 192_u32;
         let phys_h = 120_u32;
         let logical_size = [80.0_f32, 128.0_f32];
@@ -3305,9 +3329,9 @@ mod tests {
         let (scene_tex, scene_view) = create_scene_texture(&ctx, phys_w, phys_h, &stripes);
 
         // Logical panel at top-left of portrait space: (8, 8, 40, 32).
-        // Under Rotate90 @ 1.5x:
-        //   px in [192 - 40*1.5, 192 - 8*1.5] = [132, 180] (width 48)
-        //   py in [8*1.5, 48*1.5] = [12, 72] (height 60)
+        // Under Wayland CCW Rotate90 @ 1.5x:
+        //   px in [8*1.5, 40*1.5] = [12, 60] (width 48)
+        //   py in [120 - 48*1.5, 120 - 8*1.5] = [48, 108] (height 60)
         let logical_panel = BackdropBlurRegion {
             rect: Rect::new(8.0, 8.0, 40.0, 32.0),
             corner_radius_px: 0.0,
@@ -3355,22 +3379,22 @@ mod tests {
             )
             .expect("readback rotated/scaled blur");
 
-        // Inside the physical transformed region [132..180, 12..72], high-contrast 0/255 stripes
+        // Inside the physical transformed region [12..60, 48..108], high-contrast 0/255 stripes
         // must be blurred to intermediate gray values.
-        let inside = pixel_at(&captured.rgba, phys_w, 156, 42);
+        let inside = pixel_at(&captured.rgba, phys_w, 36, 78);
         assert!(
             inside[0] > 40 && inside[0] < 215,
-            "pixel inside Rotate90@1.5x panel must be blurred gray, got {inside:?}"
+            "pixel inside CCW Rotate90@1.5x panel must be blurred gray, got {inside:?}"
         );
 
         // Outside the physical transformed region (including logical (8, 8) unrotated area [12, 12]
-        // and bottom-left [20, 100]), pixels must remain bit-exact crisp stripes (0 or 255).
-        for &(ox, oy) in &[(12_u32, 12_u32), (20, 100), (100, 42), (156, 95)] {
+        // and the opposite clockwise-rotated area [156, 42]), pixels must remain bit-exact stripes.
+        for &(ox, oy) in &[(12_u32, 12_u32), (156, 42), (100, 78), (36, 20)] {
             let outside = pixel_at(&captured.rgba, phys_w, ox, oy);
             let orig = pixel_at(&stripes, phys_w, ox, oy);
             assert_eq!(
                 outside, orig,
-                "pixel ({ox}, {oy}) outside transformed Rotate90@1.5x region must stay untouched"
+                "pixel ({ox}, {oy}) outside transformed CCW Rotate90@1.5x region must stay untouched"
             );
         }
     }

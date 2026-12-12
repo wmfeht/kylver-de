@@ -17,7 +17,7 @@ use std::{
 
 use kylver_core::{
     Anchor, DecorationStyle, GradientKind, OVERVIEW_FILTER_HUD_INSET, OutputId, Rect, Size,
-    TabStripSpec, WindowId, WindowPose,
+    TabStripSpec, WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{
     AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, CaptureCropRect,
@@ -469,6 +469,7 @@ struct DecorationSyncKey {
     theme_rev: u64,
     animations_enabled: bool,
     out_w: u32,
+    outputs_hash: u64,
     live_window_count: usize,
     overview_active: bool,
     overview_selected: Option<WindowId>,
@@ -739,7 +740,33 @@ impl StageBSceneHost {
         let overview_workspace = overview.workspace;
         let overview_matched_count = overview.items.len();
         let overview_total_count = overview.all_items.len();
-        let out_w = u32::try_from(state.core.output_size().width.max(1)).unwrap_or(1);
+        let overview_output_id = state.core.workspace_output(overview_workspace);
+        let out_w = state
+            .core
+            .output(overview_output_id)
+            .map(|out| out.logical_rect.width.round().max(1.0) as u32)
+            .unwrap_or_else(|| u32::try_from(state.core.output_size().width.max(1)).unwrap_or(1));
+
+        let mut outputs_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_u64 = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for out in state.core.outputs().values() {
+            if !out.is_independent() {
+                continue;
+            }
+            mix_u64(&mut outputs_hash, u64::from(out.id.0));
+            mix_u64(&mut outputs_hash, u64::from(out.active_workspace));
+            mix_u64(
+                &mut outputs_hash,
+                u64::from(out.logical_rect.width.to_bits()),
+            );
+            mix_u64(
+                &mut outputs_hash,
+                state.core.windows_back_to_front_on_output(out.id).len() as u64,
+            );
+        }
 
         let mut sync_key = DecorationSyncKey {
             ctx_gen,
@@ -749,6 +776,7 @@ impl StageBSceneHost {
             theme_rev,
             animations_enabled,
             out_w,
+            outputs_hash,
             live_window_count: state.windows.len(),
             overview_active,
             overview_selected,
@@ -785,6 +813,7 @@ impl StageBSceneHost {
             id: WindowId,
             vis_w: u32,
             vis_h: u32,
+            output_logical_w: u32,
             in_overview: bool,
             outgoing: bool,
             title: String,
@@ -793,7 +822,8 @@ impl StageBSceneHost {
             tab_strip: Option<TabStripSpec>,
         }
 
-        let entries: Vec<SyncWindowEntry> = state
+        let mut seen_ids = HashSet::new();
+        let mut entries: Vec<SyncWindowEntry> = state
             .reconciler
             .visible_windows(&state.core)
             .into_iter()
@@ -802,6 +832,12 @@ impl StageBSceneHost {
                     return None;
                 }
                 let win = state.core.window(entry.id)?;
+                seen_ids.insert(entry.id);
+                let output_logical_w = state
+                    .core
+                    .output(state.core.workspace_output(win.workspace))
+                    .map(|out| out.logical_rect.width.round().max(1.0) as u32)
+                    .unwrap_or(out_w);
                 let vis_w = (entry.pose.rect.width * entry.pose.scale).round().max(1.0) as u32;
                 let vis_h = (entry.pose.rect.height * entry.pose.scale).round().max(1.0) as u32;
                 let (app_id, title) = if entry.in_overview {
@@ -827,6 +863,7 @@ impl StageBSceneHost {
                     id: entry.id,
                     vis_w,
                     vis_h,
+                    output_logical_w,
                     in_overview: entry.in_overview,
                     outgoing: entry.outgoing,
                     title,
@@ -836,6 +873,136 @@ impl StageBSceneHost {
                 })
             })
             .collect();
+
+        // Also include active windows on all independent secondary outputs so secondary monitors
+        // render Luau borders, shadows, labels, and tab strips using each output's logical width
+        // even though `reconciler.visible_windows` only tracks the focused output's workspace.
+        let multi_output = state.core.outputs().len() > 1;
+        if multi_output {
+            let focused_output = state.core.focused_output();
+            let sliding = state.reconciler.is_workspace_sliding();
+            let focused_id = state.core.focused_window();
+            let grabbed_id = state.core.grabbed_window();
+            let drop_target_id = state.core.active_drop_target();
+
+            let independent_outputs: Vec<(OutputId, u32, u32)> = state
+                .core
+                .outputs()
+                .values()
+                .filter(|out| out.is_independent())
+                .map(|out| {
+                    (
+                        out.id,
+                        out.active_workspace,
+                        out.logical_rect.width.round().max(1.0) as u32,
+                    )
+                })
+                .collect();
+
+            for (output_id, active_ws, output_logical_w) in independent_outputs {
+                if sliding && output_id == focused_output {
+                    continue;
+                }
+                let output_in_overview = overview_active && overview_workspace == active_ws;
+                let output_wins: Vec<(WindowId, u32, bool, bool, String, String, WindowPose)> =
+                    state
+                        .core
+                        .windows_back_to_front_on_output(output_id)
+                        .into_iter()
+                        .filter(|win| !seen_ids.contains(&win.id))
+                        .map(|win| {
+                            let pose = state
+                                .visual_pose(win.id)
+                                .unwrap_or_else(|| win.desired_pose.clone());
+                            (
+                                win.id,
+                                win.workspace,
+                                win.floating,
+                                win.fullscreen,
+                                win.app_id.clone(),
+                                win.title.clone(),
+                                pose,
+                            )
+                        })
+                        .collect();
+                let window_count = state.core.windows_back_to_front_on_output(output_id).len();
+
+                for (win_id, workspace, floating, fullscreen, win_app_id, win_title, pose) in
+                    output_wins
+                {
+                    if pose.hidden || pose.opacity <= 0.01 {
+                        continue;
+                    }
+                    seen_ids.insert(win_id);
+
+                    let layout_id = state.core.workspace_layout_id(workspace);
+                    let xwayland =
+                        matches!(state.windows.get(&win_id), Some(ManagedWindow::X11(_)));
+                    let deco_ctx = WindowDecorationContext {
+                        window_id: win_id,
+                        focused: focused_id == Some(win_id),
+                        grabbed: grabbed_id == Some(win_id),
+                        drop_target: drop_target_id == Some(win_id),
+                        floating,
+                        fullscreen,
+                        urgent: false,
+                        xwayland,
+                        is_light: snap.tokens.is_light,
+                        decoration_style: pose.decorations,
+                        layout_id,
+                        workspace,
+                        window_count,
+                        app_id: &win_app_id,
+                        title: &win_title,
+                        in_overview: output_in_overview,
+                        overview_selected: output_in_overview && overview_selected == Some(win_id),
+                        overview_hovered: output_in_overview && overview_hovered == Some(win_id),
+                        scale: pose.scale,
+                        tab_strip: pose.tab_strip.as_ref(),
+                    };
+                    state.ssd_engine.update_window(
+                        &mut state.decoration_registry,
+                        &deco_ctx,
+                        &snap.tokens,
+                        theme_rev,
+                    );
+
+                    let vis_w = (pose.rect.width * pose.scale).round().max(1.0) as u32;
+                    let vis_h = (pose.rect.height * pose.scale).round().max(1.0) as u32;
+                    let (app_id, title) = if output_in_overview {
+                        state
+                            .windows
+                            .get(&win_id)
+                            .map(managed_window_metadata)
+                            .unwrap_or_else(|| (win_app_id, win_title))
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    let badge = if output_in_overview {
+                        state.overview_badge_for_window(win_id)
+                    } else {
+                        None
+                    };
+                    let tab_strip = if output_in_overview {
+                        None
+                    } else {
+                        pose.tab_strip.clone()
+                    };
+                    entries.push(SyncWindowEntry {
+                        id: win_id,
+                        vis_w,
+                        vis_h,
+                        output_logical_w,
+                        in_overview: output_in_overview,
+                        outgoing: false,
+                        title,
+                        app_id,
+                        badge,
+                        tab_strip,
+                    });
+                }
+            }
+        }
 
         let mut updated = false;
         let mut next_plans = HashMap::new();
@@ -893,7 +1060,7 @@ impl StageBSceneHost {
                     title: entry.title,
                     app_id: entry.app_id,
                     badge: entry.badge,
-                    max_width: entry.vis_w,
+                    max_width: entry.vis_w.min(entry.output_logical_w).max(1),
                     height: DEFAULT_LABEL_HEIGHT,
                     selected: !entry.outgoing && overview_selected == Some(entry.id),
                     hovered: !entry.outgoing && overview_hovered == Some(entry.id),
@@ -4242,8 +4409,8 @@ fn logical_to_physical_scanout_rect(local_rect: Rect, caps: &OutputScanoutCaps) 
     match caps.transform {
         OutputTransform::Normal => scaled,
         OutputTransform::Rotate90 => Rect::new(
-            pw - scaled.y - scaled.height,
-            scaled.x,
+            scaled.y,
+            ph - scaled.x - scaled.width,
             scaled.height,
             scaled.width,
         ),
@@ -4254,8 +4421,8 @@ fn logical_to_physical_scanout_rect(local_rect: Rect, caps: &OutputScanoutCaps) 
             scaled.height,
         ),
         OutputTransform::Rotate270 => Rect::new(
-            scaled.y,
-            ph - scaled.x - scaled.width,
+            pw - scaled.y - scaled.height,
+            scaled.x,
             scaled.height,
             scaled.width,
         ),
@@ -4265,19 +4432,19 @@ fn logical_to_physical_scanout_rect(local_rect: Rect, caps: &OutputScanoutCaps) 
             scaled.width,
             scaled.height,
         ),
-        OutputTransform::Flipped90 => Rect::new(
-            pw - scaled.y - scaled.height,
-            ph - scaled.x - scaled.width,
-            scaled.height,
-            scaled.width,
-        ),
+        OutputTransform::Flipped90 => Rect::new(scaled.y, scaled.x, scaled.height, scaled.width),
         OutputTransform::Flipped180 => Rect::new(
             scaled.x,
             ph - scaled.y - scaled.height,
             scaled.width,
             scaled.height,
         ),
-        OutputTransform::Flipped270 => Rect::new(scaled.y, scaled.x, scaled.height, scaled.width),
+        OutputTransform::Flipped270 => Rect::new(
+            pw - scaled.y - scaled.height,
+            ph - scaled.x - scaled.width,
+            scaled.height,
+            scaled.width,
+        ),
     }
 }
 
@@ -4336,8 +4503,12 @@ fn collect_visible_windows_for_output_into(
         });
     }
 
-    // Fallback for freshly added windows in tests before `tick_animations` populates `reconciler`.
-    if !state.reconciler.is_workspace_sliding() {
+    // Populate secondary-output active windows (since `reconciler.visible_windows` only tracks
+    // the focused output) and freshly added windows in tests before `tick_animations`. Only
+    // suppress this fallback on the output currently running a workspace slide animation.
+    let sliding_this_output = state.reconciler.is_workspace_sliding()
+        && (!multi_output || state.core.focused_output() == output_id);
+    if !sliding_this_output {
         let in_overview = state.core.is_overview_active()
             && (!multi_output || state.core.overview().workspace == target_workspace);
         let fallback_windows = if multi_output {
@@ -8243,12 +8414,38 @@ mod tests {
         assert!((phys_full.width - 1920.0).abs() < 1e-3);
         assert!((phys_full.height - 1080.0).abs() < 1e-3);
 
-        // Non-fullscreen logical rect (0, 0, 720, 640) maps to right half [960..1920, 0..1080].
+        // Non-fullscreen logical rect (0, 0, 720, 640) on Wayland CCW Rotate90 maps to left half
+        // px = [0..960], py = [0..1080].
         let phys_half = logical_to_physical_scanout_rect(Rect::new(0.0, 0.0, 720.0, 640.0), &caps);
-        assert!((phys_half.x - 960.0).abs() < 1e-3);
+        assert!((phys_half.x - 0.0).abs() < 1e-3);
         assert!((phys_half.y - 0.0).abs() < 1e-3);
         assert!((phys_half.width - 960.0).abs() < 1e-3);
         assert!((phys_half.height - 1080.0).abs() < 1e-3);
+
+        // Smaller logical rect (40, 20, 200, 60) across swapped CCW transforms:
+        // scaled = (60, 30, 300, 90) on 1920x1080 physical output.
+        let sample = Rect::new(40.0, 20.0, 200.0, 60.0);
+        let r90 = logical_to_physical_scanout_rect(sample, &caps);
+        assert!((r90.x - 30.0).abs() < 1e-3 && (r90.y - 720.0).abs() < 1e-3);
+        assert!((r90.width - 90.0).abs() < 1e-3 && (r90.height - 300.0).abs() < 1e-3);
+
+        let mut caps_270 = caps.clone();
+        caps_270.transform = OutputTransform::Rotate270;
+        let r270 = logical_to_physical_scanout_rect(sample, &caps_270);
+        assert!((r270.x - 1800.0).abs() < 1e-3 && (r270.y - 60.0).abs() < 1e-3);
+        assert!((r270.width - 90.0).abs() < 1e-3 && (r270.height - 300.0).abs() < 1e-3);
+
+        let mut caps_f90 = caps.clone();
+        caps_f90.transform = OutputTransform::Flipped90;
+        let f90 = logical_to_physical_scanout_rect(sample, &caps_f90);
+        assert!((f90.x - 30.0).abs() < 1e-3 && (f90.y - 60.0).abs() < 1e-3);
+        assert!((f90.width - 90.0).abs() < 1e-3 && (f90.height - 300.0).abs() < 1e-3);
+
+        let mut caps_f270 = caps;
+        caps_f270.transform = OutputTransform::Flipped270;
+        let f270 = logical_to_physical_scanout_rect(sample, &caps_f270);
+        assert!((f270.x - 1800.0).abs() < 1e-3 && (f270.y - 720.0).abs() < 1e-3);
+        assert!((f270.width - 90.0).abs() < 1e-3 && (f270.height - 300.0).abs() < 1e-3);
     }
 
     #[test]
@@ -8348,5 +8545,127 @@ mod tests {
         assert!((i32::from(center[1]) - exp_g).abs() <= 2);
         assert!((i32::from(center[2]) - exp_b).abs() <= 2);
         assert_eq!(center[3], 255);
+    }
+
+    #[test]
+    fn secondary_output_windows_and_decorations_persist_during_primary_workspace_slide() {
+        use kylver_core::{Action, OutputCoreState, OutputInsets, reduce};
+
+        use super::collect_visible_windows_for_output_into;
+
+        let display = Display::<KylverState>::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-wp032-multi-output-slide-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Add a second independent output positioned at x = 1280 with its own active workspace 2.
+        let secondary_id = OutputId(2);
+        let secondary_output = OutputCoreState {
+            id: secondary_id,
+            name: "DP-2".to_owned(),
+            logical_rect: Rect::new(1280.0, 0.0, 1920.0, 1080.0),
+            scale_120: 180,
+            transform: 0,
+            insets: OutputInsets::default(),
+            active_workspace: 2,
+            prev_workspace: 2,
+            mirror_of: None,
+            enabled: true,
+        };
+        let _ = reduce(&mut state.core, Action::OutputAdded(secondary_output));
+
+        // Add primary window on OutputId::DEFAULT (ws 1) and secondary window on OutputId(2) (ws 2).
+        let w_primary = WindowId(101);
+        let w_secondary = WindowId(202);
+        let _ = reduce(&mut state.core, Action::WindowAdded { id: w_primary });
+        let _ = reduce(&mut state.core, Action::WindowAdded { id: w_secondary });
+        let _ = reduce(
+            &mut state.core,
+            Action::MoveWindowToOutput {
+                window: w_secondary,
+                output: secondary_id,
+            },
+        );
+        // Ensure primary output is focused before initiating a workspace slide on it.
+        let _ = reduce(
+            &mut state.core,
+            Action::FocusOutput {
+                id: OutputId::DEFAULT,
+            },
+        );
+        state.reconciler.reconcile(&state.core, 0.016);
+
+        // Start a workspace slide on the focused primary output (workspace 1 -> 3).
+        let _ = reduce(&mut state.core, Action::SwitchWorkspace(3));
+        state.reconciler.reconcile(&state.core, 0.016);
+        assert!(
+            state.reconciler.is_workspace_sliding(),
+            "primary output workspace switch must initiate a workspace slide"
+        );
+        assert_eq!(state.core.focused_output(), OutputId::DEFAULT);
+
+        // Secondary output MUST keep its active window visible with local origin (1280, 0) subtracted.
+        let secondary_ws = state
+            .core
+            .output(secondary_id)
+            .expect("secondary output")
+            .active_workspace;
+        let mut visible = Vec::new();
+        let mut seen = HashSet::new();
+        collect_visible_windows_for_output_into(
+            &state,
+            secondary_id,
+            secondary_ws,
+            (1280.0, 0.0),
+            None,
+            &mut visible,
+            &mut seen,
+        );
+        let sec_entry = visible
+            .iter()
+            .find(|w| w.id == w_secondary)
+            .expect("secondary-output window must stay visible during primary workspace slide");
+        assert!(
+            sec_entry.pose.rect.x >= -1.0 && sec_entry.pose.rect.x < 1920.0,
+            "secondary-output window must have output origin subtracted, got rect {:?}",
+            sec_entry.pose.rect
+        );
+        assert!(
+            !visible.iter().any(|w| w.id == w_primary),
+            "primary-output window must not leak onto secondary output"
+        );
+
+        // Verify `sync_window_decorations` compiles Luau decoration plans for secondary-output
+        // windows (even while the primary output is focused and sliding).
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+        let _ = host.sync_window_decorations(
+            panel_host.context(),
+            panel_host.context_generation(),
+            &mut state,
+        );
+        assert!(
+            host.window_decorations.contains_key(&w_secondary),
+            "sync_window_decorations must produce a decoration plan for secondary-output windows"
+        );
+        // Second unchanged call must hit the O(1) fast-path skip.
+        assert!(
+            !host.sync_window_decorations(
+                panel_host.context(),
+                panel_host.context_generation(),
+                &mut state,
+            ),
+            "unchanged multi-output frame must hit sync_window_decorations fast-path skip"
+        );
     }
 }

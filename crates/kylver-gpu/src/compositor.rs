@@ -157,8 +157,8 @@ pub struct OutputNdcBasis {
     pub ndc_origin: [f32; 2],
     /// Sanitized logical output dimensions `[width, height]` used to construct this basis.
     pub effective_logical_size: [f32; 2],
-    /// Sanitized fractional output scale factor clamped to `[0.5, 4.0]` when derived or positive
-    /// finite when supplied.
+    /// Sanitized fractional output scale factor clamped to `[0.5, 4.0]` (or `1.0` when the
+    /// supplied scale is non-finite or non-positive).
     pub effective_output_scale: f32,
 }
 
@@ -176,7 +176,7 @@ impl OutputNdcBasis {
 
 /// Computes the [`OutputNdcBasis`] mapping output-local logical coordinates (`0..logical_size`)
 /// onto the physical `(output_width, output_height)` framebuffer under `output_scale` and all 8
-/// [`OutputTransform`] orientations.
+/// Wayland `wl_output::Transform` (counter-clockwise) [`OutputTransform`] orientations.
 ///
 /// When either component of `logical_size` is non-positive or non-finite, derives logical
 /// dimensions from `(output_width, output_height)` divided by `output_scale` (swapping axes for
@@ -216,13 +216,13 @@ pub fn compute_output_ndc_basis(
 
     let (ndc_origin, ndc_x_axis, ndc_y_axis) = match transform {
         OutputTransform::Normal => ([-1.0, 1.0], [dx, 0.0], [0.0, -dy]),
-        OutputTransform::Rotate90 => ([1.0, 1.0], [0.0, -dx], [-dy, 0.0]),
+        OutputTransform::Rotate90 => ([-1.0, -1.0], [0.0, dx], [dy, 0.0]),
         OutputTransform::Rotate180 => ([1.0, -1.0], [-dx, 0.0], [0.0, dy]),
-        OutputTransform::Rotate270 => ([-1.0, -1.0], [0.0, dx], [dy, 0.0]),
+        OutputTransform::Rotate270 => ([1.0, 1.0], [0.0, -dx], [-dy, 0.0]),
         OutputTransform::Flipped => ([1.0, 1.0], [-dx, 0.0], [0.0, -dy]),
-        OutputTransform::Flipped90 => ([1.0, -1.0], [0.0, dx], [-dy, 0.0]),
+        OutputTransform::Flipped90 => ([-1.0, 1.0], [0.0, -dx], [dy, 0.0]),
         OutputTransform::Flipped180 => ([-1.0, -1.0], [dx, 0.0], [0.0, dy]),
-        OutputTransform::Flipped270 => ([-1.0, 1.0], [0.0, -dx], [dy, 0.0]),
+        OutputTransform::Flipped270 => ([1.0, -1.0], [0.0, dx], [-dy, 0.0]),
     };
 
     OutputNdcBasis {
@@ -4406,7 +4406,8 @@ mod tests {
         };
 
         // Check corner mapping of logical top-left (0, 0), top-right (lw, 0), bottom-left (0, lh)
-        // for all 8 transforms at fractional scale 1.5 on a 1920x1080 physical target.
+        // for all 8 Wayland CCW wl_output::Transform orientations at fractional scale 1.5 on a
+        // 1920x1080 physical target.
         let cases = &[
             (
                 OutputTransform::Normal,
@@ -4418,9 +4419,9 @@ mod tests {
             (
                 OutputTransform::Rotate90,
                 [720.0, 1280.0],
-                (1.0, 0.0),
-                (1.0, 1.0),
+                (0.0, 1.0),
                 (0.0, 0.0),
+                (1.0, 1.0),
             ),
             (
                 OutputTransform::Rotate180,
@@ -4432,9 +4433,9 @@ mod tests {
             (
                 OutputTransform::Rotate270,
                 [720.0, 1280.0],
-                (0.0, 1.0),
-                (0.0, 0.0),
+                (1.0, 0.0),
                 (1.0, 1.0),
+                (0.0, 0.0),
             ),
             (
                 OutputTransform::Flipped,
@@ -4446,9 +4447,9 @@ mod tests {
             (
                 OutputTransform::Flipped90,
                 [720.0, 1280.0],
-                (1.0, 1.0),
-                (1.0, 0.0),
+                (0.0, 0.0),
                 (0.0, 1.0),
+                (1.0, 0.0),
             ),
             (
                 OutputTransform::Flipped180,
@@ -4460,9 +4461,9 @@ mod tests {
             (
                 OutputTransform::Flipped270,
                 [720.0, 1280.0],
-                (0.0, 0.0),
-                (0.0, 1.0),
+                (1.0, 1.0),
                 (1.0, 0.0),
+                (0.0, 1.0),
             ),
         ];
 
@@ -4661,24 +4662,31 @@ mod tests {
             color: [1.0, 0.0, 0.0, 1.0],
         }];
 
-        // Expected physical sample inside the red marker and an opposite corner sample (black)
-        // for all 8 OutputTransform orientations.
+        // Expected physical sample inside the red 24x16 marker (chosen near the long 24px edge so
+        // axis-swapped vs unswapped orientations at the same corner are uniquely distinguished)
+        // and an opposite corner sample (black) for all 8 Wayland CCW OutputTransform orientations.
         let cases = &[
-            (OutputTransform::Normal, [96.0, 64.0], (8, 8), (88, 56)),
-            // Rotate90: logical TL -> physical TR: x in [96-16, 96] = [80, 96], y in [0, 24]
-            (OutputTransform::Rotate90, [64.0, 96.0], (88, 8), (8, 56)),
-            // Rotate180: logical TL -> physical BR: x in [72, 96], y in [48, 64]
-            (OutputTransform::Rotate180, [96.0, 64.0], (88, 56), (8, 8)),
-            // Rotate270: logical TL -> physical BL: x in [0, 16], y in [40, 64]
-            (OutputTransform::Rotate270, [64.0, 96.0], (8, 56), (88, 8)),
-            // Flipped: logical TL -> physical TR: x in [72, 96], y in [0, 16]
-            (OutputTransform::Flipped, [96.0, 64.0], (88, 8), (8, 56)),
-            // Flipped90: logical TL -> physical BR: x in [80, 96], y in [40, 64]
-            (OutputTransform::Flipped90, [64.0, 96.0], (88, 56), (8, 8)),
-            // Flipped180: logical TL -> physical BL: x in [0, 24], y in [48, 64]
-            (OutputTransform::Flipped180, [96.0, 64.0], (8, 56), (88, 8)),
-            // Flipped270: logical TL -> physical TL: x in [0, 16], y in [0, 24]
-            (OutputTransform::Flipped270, [64.0, 96.0], (8, 8), (88, 56)),
+            // Normal: px in [0, 24], py in [0, 16]
+            (OutputTransform::Normal, [96.0, 64.0], (20, 8), (8, 20)),
+            // Rotate90 (CCW): px in [0, 16], py in [40, 64]
+            (OutputTransform::Rotate90, [64.0, 96.0], (8, 44), (20, 56)),
+            // Rotate180: px in [72, 96], py in [48, 64]
+            (OutputTransform::Rotate180, [96.0, 64.0], (76, 56), (88, 44)),
+            // Rotate270 (CCW): px in [80, 96], py in [0, 24]
+            (OutputTransform::Rotate270, [64.0, 96.0], (88, 20), (76, 8)),
+            // Flipped: px in [72, 96], py in [0, 16]
+            (OutputTransform::Flipped, [96.0, 64.0], (76, 8), (88, 20)),
+            // Flipped90 (CCW): px in [0, 16], py in [0, 24]
+            (OutputTransform::Flipped90, [64.0, 96.0], (8, 20), (20, 8)),
+            // Flipped180: px in [0, 24], py in [48, 64]
+            (OutputTransform::Flipped180, [96.0, 64.0], (20, 56), (8, 44)),
+            // Flipped270 (CCW): px in [80, 96], py in [40, 64]
+            (
+                OutputTransform::Flipped270,
+                [64.0, 96.0],
+                (88, 44),
+                (76, 56),
+            ),
         ];
 
         for &(transform, logical_size, red_px, black_px) in cases {
