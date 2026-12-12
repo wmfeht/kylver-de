@@ -116,7 +116,14 @@ fn hint_i32(hints: &HashMap<String, OwnedValue>, key: &str) -> Option<i32> {
         Value::U16(v) => Some(i32::from(*v)),
         Value::I64(v) => i32::try_from(*v).ok(),
         Value::U64(v) => i32::try_from(*v).ok(),
-        Value::F64(v) if v.is_finite() => Some(v.round() as i32),
+        Value::F64(v) if v.is_finite() => {
+            let rounded = v.round();
+            if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+                Some(rounded as i32)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -196,11 +203,9 @@ pub fn parse_dbus_hints(hints: &HashMap<String, OwnedValue>) -> ParsedDbusHints 
     let category = hint_str(hints, "category");
     let action_icons = hint_bool(hints, "action-icons").unwrap_or(false);
 
-    let image_data = hints
-        .get("image-data")
-        .or_else(|| hints.get("image_data"))
-        .or_else(|| hints.get("icon_data"))
-        .and_then(parse_image_data_value);
+    let image_data = ["image-data", "image_data", "icon_data"]
+        .into_iter()
+        .find_map(|key| hints.get(key).and_then(parse_image_data_value));
     let image_path = hint_str(hints, "image-path").or_else(|| hint_str(hints, "image_path"));
     let sender_pid = hint_u32(hints, "sender-pid");
     let sound_name = hint_str(hints, "sound-name");
@@ -563,4 +568,196 @@ pub(crate) async fn run_dbus_server(
 
     service.set_connection(None);
     service.set_dbus_ownership(false, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned<T>(val: T) -> OwnedValue
+    where
+        Value<'static>: From<T>,
+    {
+        OwnedValue::try_from(Value::from(val)).expect("owned value")
+    }
+
+    fn valid_image_value(pixel: [u8; 4]) -> OwnedValue {
+        owned((1_i32, 1_i32, 4_i32, true, 8_i32, 4_i32, pixel.to_vec()))
+    }
+
+    fn invalid_header_image_value() -> OwnedValue {
+        // Oversized dimensions with empty payload fails header validation.
+        owned((
+            4096_i32,
+            4096_i32,
+            4096_i32 * 4,
+            true,
+            8_i32,
+            4_i32,
+            Vec::<u8>::new(),
+        ))
+    }
+
+    #[test]
+    fn image_data_falls_back_when_higher_priority_hint_is_malformed() {
+        // Wrong D-Bus variant type in `image-data` falls back to valid `image_data`.
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_owned(), owned("not-an-image"));
+        hints.insert(
+            "image_data".to_owned(),
+            valid_image_value([10, 20, 30, 255]),
+        );
+        hints.insert("icon_data".to_owned(), valid_image_value([99, 99, 99, 255]));
+        let parsed = parse_dbus_hints(&hints);
+        let img = parsed.image_data.expect("fallback to image_data");
+        assert_eq!(img.data, vec![10, 20, 30, 255]);
+
+        // Structurally shaped but invalid `image-data` header also falls back to `image_data`.
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_owned(), invalid_header_image_value());
+        hints.insert(
+            "image_data".to_owned(),
+            valid_image_value([11, 22, 33, 255]),
+        );
+        let parsed = parse_dbus_hints(&hints);
+        let img = parsed.image_data.expect("fallback past invalid header");
+        assert_eq!(img.data, vec![11, 22, 33, 255]);
+
+        // Malformed `image-data` with no `image_data` falls back to valid `icon_data`.
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_owned(), owned(123_i32));
+        hints.insert("icon_data".to_owned(), valid_image_value([40, 50, 60, 255]));
+        let parsed = parse_dbus_hints(&hints);
+        let img = parsed.image_data.expect("fallback to icon_data");
+        assert_eq!(img.data, vec![40, 50, 60, 255]);
+
+        // Both `image-data` and `image_data` malformed falls back to valid `icon_data`.
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_owned(), owned("bad"));
+        hints.insert("image_data".to_owned(), invalid_header_image_value());
+        hints.insert("icon_data".to_owned(), valid_image_value([70, 80, 90, 255]));
+        let parsed = parse_dbus_hints(&hints);
+        let img = parsed.image_data.expect("fallback past two bad hints");
+        assert_eq!(img.data, vec![70, 80, 90, 255]);
+
+        // All three malformed yields None.
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_owned(), owned("bad"));
+        hints.insert("image_data".to_owned(), owned(0_u8));
+        hints.insert("icon_data".to_owned(), invalid_header_image_value());
+        assert!(parse_dbus_hints(&hints).image_data.is_none());
+    }
+
+    #[test]
+    fn image_data_respects_spec_priority_when_valid() {
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_owned(), valid_image_value([1, 2, 3, 255]));
+        hints.insert("image_data".to_owned(), valid_image_value([4, 5, 6, 255]));
+        hints.insert("icon_data".to_owned(), valid_image_value([7, 8, 9, 255]));
+        let parsed = parse_dbus_hints(&hints);
+        let img = parsed.image_data.expect("image-data wins");
+        assert_eq!(img.data, vec![1, 2, 3, 255]);
+
+        hints.remove("image-data");
+        let parsed = parse_dbus_hints(&hints);
+        let img = parsed.image_data.expect("image_data wins over icon_data");
+        assert_eq!(img.data, vec![4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn string_hint_fallbacks_skip_wrong_variant_types() {
+        let mut hints = HashMap::new();
+        hints.insert("image-path".to_owned(), owned(42_i32));
+        hints.insert("image_path".to_owned(), owned("/tmp/fallback.png"));
+        hints.insert("x-canonical-private-synchronous".to_owned(), owned(1_u32));
+        hints.insert("synchronous".to_owned(), owned(false));
+        hints.insert("x-dunst-stack-tag".to_owned(), owned("volume"));
+
+        let parsed = parse_dbus_hints(&hints);
+        assert_eq!(parsed.image_path.as_deref(), Some("/tmp/fallback.png"));
+        assert_eq!(parsed.sync_tag.as_deref(), Some("volume"));
+    }
+
+    #[test]
+    fn hint_i32_rejects_non_finite_and_out_of_range_values() {
+        let rejected_f64s = [
+            1e20_f64,
+            -1e20_f64,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from(i32::MAX) + 1.0,
+            f64::from(i32::MIN) - 1.0,
+            f64::from(i32::MAX) + 0.5,
+            f64::from(i32::MIN) - 0.5,
+        ];
+        for v in rejected_f64s {
+            let mut hints = HashMap::new();
+            hints.insert("value".to_owned(), owned(v));
+            assert_eq!(
+                parse_dbus_hints(&hints).value,
+                None,
+                "expected f64 {v:?} to be rejected"
+            );
+        }
+
+        let rejected_ints: Vec<OwnedValue> = vec![
+            owned(i64::MAX),
+            owned(i64::MIN),
+            owned(i64::from(i32::MAX) + 1),
+            owned(i64::from(i32::MIN) - 1),
+            owned(u64::MAX),
+            owned(u32::MAX),
+            owned(u32::try_from(i32::MAX).expect("i32::MAX fits in u32") + 1),
+        ];
+        for val in rejected_ints {
+            let mut hints = HashMap::new();
+            hints.insert("value".to_owned(), val);
+            assert_eq!(parse_dbus_hints(&hints).value, None);
+        }
+    }
+
+    #[test]
+    fn hint_i32_accepts_valid_in_range_floats_and_integers() {
+        let valid_f64s = [
+            (0.0_f64, 0_i32),
+            (-0.0_f64, 0_i32),
+            (42.0_f64, 42_i32),
+            (-7.0_f64, -7_i32),
+            (42.6_f64, 43_i32),
+            (-7.4_f64, -7_i32),
+            (f64::from(i32::MIN), i32::MIN),
+            (f64::from(i32::MAX), i32::MAX),
+        ];
+        for (input, expected) in valid_f64s {
+            let mut hints = HashMap::new();
+            hints.insert("value".to_owned(), owned(input));
+            assert_eq!(
+                parse_dbus_hints(&hints).value,
+                Some(expected),
+                "expected f64 {input:?} to parse as {expected}"
+            );
+        }
+
+        let valid_ints: Vec<(OwnedValue, i32)> = vec![
+            (owned(i32::MIN), i32::MIN),
+            (owned(i32::MAX), i32::MAX),
+            (owned(0_u8), 0),
+            (owned(255_u8), 255),
+            (owned(-12_i16), -12),
+            (owned(512_u16), 512),
+            (owned(100_u32), 100),
+            (owned(i64::from(i32::MIN)), i32::MIN),
+            (owned(i64::from(i32::MAX)), i32::MAX),
+            (
+                owned(u64::try_from(i32::MAX).expect("i32::MAX fits in u64")),
+                i32::MAX,
+            ),
+        ];
+        for (val, expected) in valid_ints {
+            let mut hints = HashMap::new();
+            hints.insert("value".to_owned(), val);
+            assert_eq!(parse_dbus_hints(&hints).value, Some(expected));
+        }
+    }
 }
