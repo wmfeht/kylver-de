@@ -1017,22 +1017,36 @@ fn clamp_region_to_crop(region: [i32; 4], out_w: u32, out_h: u32) -> CaptureCrop
 /// optional single-window isolation [`WindowId`].
 ///
 /// When `even_dimensions` is `true` (required for H.264 YUV420P video encoding), width and height
-/// are rounded down to the nearest even integer `>= 2`.
+/// are adjusted to even integers `>= 2` while remaining strictly within `output_size`.
 ///
 /// # Errors
-/// Returns an error if a target window does not exist or has empty geometry, or if the clamped
-/// region is empty.
+/// Returns an error if `output_size` is non-positive (or smaller than `2x2` when
+/// `even_dimensions` is `true`), if a target window does not exist or has empty geometry, if a
+/// target region has zero width or height, or if the target does not intersect `output_size`.
 pub fn resolve_target_region(
     target: CaptureTarget,
     output_size: CoreSize,
     windows: &[WindowSummary],
     even_dimensions: bool,
 ) -> Result<([i32; 4], Option<WindowId>), String> {
-    let out_w = output_size.width.max(2);
-    let out_h = output_size.height.max(2);
+    let out_w = output_size.width;
+    let out_h = output_size.height;
+    if out_w <= 0 || out_h <= 0 {
+        return Err(format!(
+            "capture output dimensions must be positive (got {out_w}x{out_h})"
+        ));
+    }
+    if even_dimensions && (out_w < 2 || out_h < 2) {
+        return Err(format!(
+            "capture output dimensions must be at least 2x2 for even-dimension video capture (got {out_w}x{out_h})"
+        ));
+    }
 
-    let (raw_rect, only_window) = match target {
-        CaptureTarget::FullScreen => ([0, 0, out_w, out_h], None),
+    let out_w_i64 = i64::from(out_w);
+    let out_h_i64 = i64::from(out_h);
+
+    let (raw_bounds, only_window) = match target {
+        CaptureTarget::FullScreen => ([0_i64, 0_i64, out_w_i64, out_h_i64], None),
         CaptureTarget::Region {
             x,
             y,
@@ -1042,13 +1056,10 @@ pub fn resolve_target_region(
             if width == 0 || height == 0 {
                 return Err("capture region width and height must be positive".to_owned());
             }
+            let rx0 = i64::from(x);
+            let ry0 = i64::from(y);
             (
-                [
-                    x,
-                    y,
-                    i32::try_from(width).unwrap_or(out_w),
-                    i32::try_from(height).unwrap_or(out_h),
-                ],
+                [rx0, ry0, rx0 + i64::from(width), ry0 + i64::from(height)],
                 None,
             )
         }
@@ -1060,23 +1071,44 @@ pub fn resolve_target_region(
             if win.geometry[2] <= 0 || win.geometry[3] <= 0 {
                 return Err(format!("window {id} has no visible geometry to capture"));
             }
-            (win.geometry, Some(WindowId(id)))
+            let rx0 = i64::from(win.geometry[0]);
+            let ry0 = i64::from(win.geometry[1]);
+            (
+                [
+                    rx0,
+                    ry0,
+                    rx0 + i64::from(win.geometry[2]),
+                    ry0 + i64::from(win.geometry[3]),
+                ],
+                Some(WindowId(id)),
+            )
         }
     };
 
-    let x0 = raw_rect[0].clamp(0, out_w - 1);
-    let y0 = raw_rect[1].clamp(0, out_h - 1);
-    let x1 = raw_rect[0].saturating_add(raw_rect[2]).clamp(x0 + 1, out_w);
-    let y1 = raw_rect[1].saturating_add(raw_rect[3]).clamp(y0 + 1, out_h);
+    let ix0 = raw_bounds[0].max(0);
+    let iy0 = raw_bounds[1].max(0);
+    let ix1 = raw_bounds[2].min(out_w_i64);
+    let iy1 = raw_bounds[3].min(out_h_i64);
 
-    let mut w = (x1 - x0).max(1);
-    let mut h = (y1 - y0).max(1);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return Err("capture target does not intersect output bounds".to_owned());
+    }
+
+    let x0 =
+        i32::try_from(ix0).map_err(|_| "resolved capture origin x out of i32 range".to_owned())?;
+    let y0 =
+        i32::try_from(iy0).map_err(|_| "resolved capture origin y out of i32 range".to_owned())?;
+    let mut w = i32::try_from(ix1 - ix0)
+        .map_err(|_| "resolved capture width out of i32 range".to_owned())?;
+    let mut h = i32::try_from(iy1 - iy0)
+        .map_err(|_| "resolved capture height out of i32 range".to_owned())?;
+
     if even_dimensions {
         w = (w & !1).max(2);
         h = (h & !1).max(2);
         let x = x0.min(out_w - w);
         let y = y0.min(out_h - h);
-        return Ok(([x.max(0), y.max(0), w, h], only_window));
+        return Ok(([x, y, w, h], only_window));
     }
     Ok(([x0, y0, w, h], only_window))
 }
@@ -1689,6 +1721,294 @@ mod tests {
                 .expect("window should resolve");
         assert_eq!(rect, [12, 48, 940, 1020]);
         assert_eq!(win, Some(WindowId(42)));
+    }
+
+    fn assert_valid_crop(rect: [i32; 4], out: CoreSize) {
+        let crop = CaptureCropRect::new(
+            u32::try_from(rect[0]).expect("x must be non-negative"),
+            u32::try_from(rect[1]).expect("y must be non-negative"),
+            u32::try_from(rect[2]).expect("width must be positive"),
+            u32::try_from(rect[3]).expect("height must be positive"),
+        );
+        let src_size = (
+            u32::try_from(out.width).expect("output width must be positive"),
+            u32::try_from(out.height).expect("output height must be positive"),
+        );
+        crop.validate(src_size)
+            .expect("resolved region must pass CaptureCropRect::validate");
+    }
+
+    fn window_with_geometry(id: u64, geometry: [i32; 4]) -> WindowSummary {
+        WindowSummary {
+            id,
+            app_id: "foot".to_owned(),
+            title: "Terminal".to_owned(),
+            workspace_id: 1,
+            focused: true,
+            floating: false,
+            fullscreen: false,
+            geometry,
+        }
+    }
+
+    #[test]
+    fn resolve_target_region_handles_1x1_and_small_outputs() {
+        let one_by_one = CoreSize::new(1, 1);
+        let (rect, win) = resolve_target_region(CaptureTarget::FullScreen, one_by_one, &[], false)
+            .expect("1x1 fullscreen screenshot should resolve");
+        assert_eq!(rect, [0, 0, 1, 1]);
+        assert!(win.is_none());
+        assert_valid_crop(rect, one_by_one);
+
+        // Even-dimension video capture requires at least 2x2 output bounds.
+        for small in [
+            CoreSize::new(1, 1),
+            CoreSize::new(1, 100),
+            CoreSize::new(100, 1),
+        ] {
+            let err = resolve_target_region(CaptureTarget::FullScreen, small, &[], true)
+                .expect_err("sub-2x2 output must fail when even_dimensions is true");
+            assert!(err.contains("2x2"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn resolve_target_region_rejects_non_positive_outputs() {
+        for invalid in [
+            CoreSize::new(0, 0),
+            CoreSize::new(0, 1080),
+            CoreSize::new(1920, 0),
+            CoreSize::new(-10, 1080),
+            CoreSize::new(1920, -10),
+            CoreSize::new(i32::MIN, i32::MIN),
+        ] {
+            for even_dimensions in [false, true] {
+                assert!(
+                    resolve_target_region(
+                        CaptureTarget::FullScreen,
+                        invalid,
+                        &[],
+                        even_dimensions,
+                    )
+                    .is_err(),
+                    "non-positive output {invalid:?} (even={even_dimensions}) must fail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_target_region_rejects_disjoint_and_touching_regions() {
+        let out = CoreSize::new(1920, 1080);
+        let disjoint_regions = [
+            // Completely off-screen in every direction
+            (-500, 100, 100, 100),
+            (5000, 100, 100, 100),
+            (100, -500, 100, 100),
+            (100, 5000, 100, 100),
+            (-500, -500, 100, 100),
+            (5000, 5000, 100, 100),
+            // Touching output edges with zero overlap
+            (-100, 0, 100, 100),
+            (0, -100, 100, 100),
+            (1920, 0, 100, 100),
+            (0, 1080, 100, 100),
+            // Large u32 width that still terminates right at x = 0
+            (i32::MIN, 0, 0x8000_0000, 100),
+            // Positive overflow beyond i32::MAX while starting past out_w
+            (i32::MAX - 10, 0, u32::MAX, 100),
+        ];
+
+        for (x, y, width, height) in disjoint_regions {
+            for even_dimensions in [false, true] {
+                let res = resolve_target_region(
+                    CaptureTarget::Region {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    out,
+                    &[],
+                    even_dimensions,
+                );
+                assert!(
+                    res.is_err(),
+                    "disjoint region ({x}, {y}, {width}, {height}) (even={even_dimensions}) must fail, got {res:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_target_region_rejects_offscreen_windows_and_clips_partial_windows() {
+        let out = CoreSize::new(1920, 1080);
+        let offscreen_geometries = [
+            [-400, 100, 300, 200],
+            [2000, 100, 300, 200],
+            [100, -400, 300, 200],
+            [100, 1200, 300, 200],
+            [-300, 0, 300, 200],
+            [1920, 0, 300, 200],
+        ];
+        for (idx, geom) in offscreen_geometries.into_iter().enumerate() {
+            let id = u64::try_from(idx + 1).expect("index fits in u64");
+            let windows = vec![window_with_geometry(id, geom)];
+            for even_dimensions in [false, true] {
+                let res = resolve_target_region(
+                    CaptureTarget::Window { id },
+                    out,
+                    &windows,
+                    even_dimensions,
+                );
+                assert!(
+                    res.is_err(),
+                    "off-screen window {geom:?} (even={even_dimensions}) must fail, got {res:?}"
+                );
+            }
+        }
+
+        // Partially overlapping window clips to its visible intersection.
+        let windows = vec![window_with_geometry(7, [-100, 50, 300, 200])];
+        let (rect, win) =
+            resolve_target_region(CaptureTarget::Window { id: 7 }, out, &windows, false)
+                .expect("partially visible window should resolve");
+        assert_eq!(rect, [0, 50, 200, 200]);
+        assert_eq!(win, Some(WindowId(7)));
+        assert_valid_crop(rect, out);
+    }
+
+    #[test]
+    fn resolve_target_region_handles_u32_max_spans_without_truncation() {
+        let out = CoreSize::new(1920, 1080);
+        for even_dimensions in [false, true] {
+            let (rect, win) = resolve_target_region(
+                CaptureTarget::Region {
+                    x: -100,
+                    y: -50,
+                    width: u32::MAX,
+                    height: u32::MAX,
+                },
+                out,
+                &[],
+                even_dimensions,
+            )
+            .expect("negative origin with u32::MAX span should cover full output");
+            assert_eq!(rect, [0, 0, 1920, 1080]);
+            assert!(win.is_none());
+            assert_valid_crop(rect, out);
+        }
+
+        let (rect_min, _) = resolve_target_region(
+            CaptureTarget::Region {
+                x: i32::MIN,
+                y: i32::MIN,
+                width: u32::MAX,
+                height: u32::MAX,
+            },
+            out,
+            &[],
+            false,
+        )
+        .expect("i32::MIN origin with u32::MAX span should cover full output");
+        assert_eq!(rect_min, [0, 0, 1920, 1080]);
+        assert_valid_crop(rect_min, out);
+
+        let (rect_pos, _) = resolve_target_region(
+            CaptureTarget::Region {
+                x: 10,
+                y: 20,
+                width: u32::MAX,
+                height: u32::MAX,
+            },
+            out,
+            &[],
+            false,
+        )
+        .expect("positive origin with u32::MAX span should clamp to output edge");
+        assert_eq!(rect_pos, [10, 20, 1910, 1060]);
+        assert_valid_crop(rect_pos, out);
+    }
+
+    #[test]
+    fn resolve_target_region_even_dimensions_near_edges_stays_in_bounds() {
+        let out = CoreSize::new(1920, 1080);
+        // 1px overlap at bottom-right corner shifts left/up by 1 to produce an in-bounds 2x2 rect.
+        let (corner, _) = resolve_target_region(
+            CaptureTarget::Region {
+                x: 1919,
+                y: 1079,
+                width: 100,
+                height: 100,
+            },
+            out,
+            &[],
+            true,
+        )
+        .expect("1px corner overlap should adjust to in-bounds 2x2");
+        assert_eq!(corner, [1918, 1078, 2, 2]);
+        assert_valid_crop(corner, out);
+
+        // Odd region near bottom-right corner rounds down to even dimensions without shifting past edge.
+        let (near_edge, _) = resolve_target_region(
+            CaptureTarget::Region {
+                x: 1917,
+                y: 1077,
+                width: 3,
+                height: 3,
+            },
+            out,
+            &[],
+            true,
+        )
+        .expect("3x3 region at edge should round down to 2x2");
+        assert_eq!(near_edge, [1917, 1077, 2, 2]);
+        assert_valid_crop(near_edge, out);
+
+        // 1px overlap at top-left corner expands to [0, 0, 2, 2].
+        let (top_left, _) = resolve_target_region(
+            CaptureTarget::Region {
+                x: -5,
+                y: -5,
+                width: 6,
+                height: 6,
+            },
+            out,
+            &[],
+            true,
+        )
+        .expect("1px top-left overlap should adjust to [0, 0, 2, 2]");
+        assert_eq!(top_left, [0, 0, 2, 2]);
+        assert_valid_crop(top_left, out);
+
+        // Odd 3x3 output with FullScreen and corner 1x1 region.
+        let odd_out = CoreSize::new(3, 3);
+        let (odd_full_even, _) =
+            resolve_target_region(CaptureTarget::FullScreen, odd_out, &[], true)
+                .expect("3x3 fullscreen with even_dimensions should resolve to 2x2");
+        assert_eq!(odd_full_even, [0, 0, 2, 2]);
+        assert_valid_crop(odd_full_even, odd_out);
+
+        let (odd_full_raw, _) =
+            resolve_target_region(CaptureTarget::FullScreen, odd_out, &[], false)
+                .expect("3x3 fullscreen without even_dimensions should resolve to 3x3");
+        assert_eq!(odd_full_raw, [0, 0, 3, 3]);
+        assert_valid_crop(odd_full_raw, odd_out);
+
+        let (odd_corner, _) = resolve_target_region(
+            CaptureTarget::Region {
+                x: 2,
+                y: 2,
+                width: 1,
+                height: 1,
+            },
+            odd_out,
+            &[],
+            true,
+        )
+        .expect("1x1 corner on 3x3 output with even_dimensions should shift to [1, 1, 2, 2]");
+        assert_eq!(odd_corner, [1, 1, 2, 2]);
+        assert_valid_crop(odd_corner, odd_out);
     }
 
     #[test]
