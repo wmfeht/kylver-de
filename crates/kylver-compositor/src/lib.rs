@@ -2,6 +2,7 @@
 //! Luau layout plugins (`kylver-luau`), in-compositor Rune SSD (`kylver-ssd`), `kylver_shell_v1`
 //! server (`kylver-protocol`), and the single-pass Vulkan/`wgpu` pipeline (`kylver-gpu`).
 
+pub mod autostart;
 pub mod backend;
 pub mod capture;
 pub mod ctm;
@@ -9,11 +10,14 @@ pub mod cursor_theme;
 pub mod dbus;
 pub mod focus;
 pub mod ipc;
+pub mod keyring;
 pub mod monitors;
 pub mod perf;
 pub mod rune_surface;
+pub mod session;
 pub mod shell_protocol;
 pub mod shell_supervisor;
+pub mod signals;
 pub mod ssd_input;
 pub mod state;
 pub mod syncobj;
