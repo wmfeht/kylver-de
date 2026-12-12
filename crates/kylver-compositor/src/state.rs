@@ -508,6 +508,9 @@ pub struct KylverState {
     pub xwayland_client: Option<Client>,
     /// Calloop handle for the XWayland event loop (used by `X11Wm::send_selection`).
     pub xwayland_loop_handle: Option<LoopHandle<'static, Self>>,
+    /// Set by `XWaylandEvent::Error` or `XwmHandler::disconnected` when XWayland needs a
+    /// supervised restart.
+    pub xwayland_needs_restart: bool,
     /// Smithay `xdg_popup` tracker, geometry unconstrainer, and grab manager.
     pub popups: PopupManager,
     /// Primary Wayland seat.
@@ -877,6 +880,7 @@ impl KylverState {
             xwayland_display: None,
             xwayland_client: None,
             xwayland_loop_handle: None,
+            xwayland_needs_restart: false,
             popups,
             seat,
             keyboard,
