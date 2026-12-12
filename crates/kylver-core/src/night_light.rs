@@ -622,4 +622,48 @@ mod tests {
         assert_eq!(polar_night.effective_kelvin, 3500);
         assert_eq!(polar_night.progress, 1.0);
     }
+
+    #[test]
+    fn auto_solar_zero_transition_acts_as_clean_step_function() {
+        let cfg = NightLightConfig {
+            enabled: true,
+            mode: NightLightMode::AutoSolar {
+                latitude_deg: 51.5074,
+                longitude_deg: -0.1278,
+            },
+            day_temp_k: 6500,
+            night_temp_k: 3600,
+            transition_mins: 0,
+        };
+        let dl = daylight_times(EQUINOX_2025_NOON, 51.5074, -0.1278);
+        let sunrise = dl.sunrise_unix.expect("sunrise");
+        let sunset = dl.sunset_unix.expect("sunset");
+
+        // 1s before sunrise -> full night, next transition at exact sunrise.
+        let pre_rise = evaluate_night_light_kelvin(&cfg, sunrise - 1, 0);
+        assert!(pre_rise.active);
+        assert_eq!(pre_rise.effective_kelvin, 3600);
+        assert_eq!(pre_rise.progress, 1.0);
+        assert_eq!(pre_rise.next_transition_unix, Some(sunrise));
+
+        // Exact sunrise -> full day, next transition at exact sunset.
+        let at_rise = evaluate_night_light_kelvin(&cfg, sunrise, 0);
+        assert!(!at_rise.active);
+        assert_eq!(at_rise.effective_kelvin, 6500);
+        assert_eq!(at_rise.progress, 0.0);
+        assert_eq!(at_rise.next_transition_unix, Some(sunset));
+
+        // 1s before sunset -> still full day.
+        let pre_set = evaluate_night_light_kelvin(&cfg, sunset - 1, 0);
+        assert!(!pre_set.active);
+        assert_eq!(pre_set.effective_kelvin, 6500);
+        assert_eq!(pre_set.next_transition_unix, Some(sunset));
+
+        // Exact sunset -> full night.
+        let at_set = evaluate_night_light_kelvin(&cfg, sunset, 0);
+        assert!(at_set.active);
+        assert_eq!(at_set.effective_kelvin, 3600);
+        assert_eq!(at_set.progress, 1.0);
+        assert!(at_set.next_transition_unix.is_some_and(|t| t > sunset));
+    }
 }
