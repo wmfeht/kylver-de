@@ -2471,9 +2471,10 @@ pub fn reduce_with_layout(
     if configure_dirty && !state.overview.active {
         let is_floating_layout = state.is_floating_layout();
         for &id in &state.order {
-            if let Some(win) = state.windows.get_mut(&id)
-                && win.workspace == state.active_workspace
-            {
+            let Some(win) = state.windows.get_mut(&id) else {
+                continue;
+            };
+            if win.workspace == state.active_workspace {
                 let should_activate = state.focused == Some(id);
                 let should_tile = !win.floating && !win.fullscreen && !is_floating_layout;
                 let should_fullscreen = win.fullscreen;
@@ -2498,6 +2499,15 @@ pub fn reduce_with_layout(
                         fullscreen: should_fullscreen,
                     });
                 }
+            } else if win.activated {
+                win.activated = false;
+                effects.push(Effect::ConfigureWindow {
+                    id,
+                    size: win.configured_size,
+                    activated: false,
+                    tiled: win.configured_tiled,
+                    fullscreen: win.configured_fullscreen,
+                });
             }
         }
     }
@@ -4974,5 +4984,224 @@ mod tests {
         engine.mode = Mode::RuntimeError;
         let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
         assert_eq!(state.overview().cards.len(), 1);
+    }
+
+    #[test]
+    fn switching_workspaces_deactivates_off_workspace_windows() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(state.window(w1).expect("w1").configured_tiled);
+        assert!(!state.window(w1).expect("w1").configured_fullscreen);
+
+        // Switching to an empty workspace must deactivate w1 and preserve its size/tiled/fullscreen.
+        let fx = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), None);
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+        }));
+
+        // Switching to another empty workspace does not re-emit ConfigureWindow for already-inactive w1.
+        let fx_ws3 = reduce(&mut state, Action::SwitchWorkspace(3));
+        assert!(
+            !fx_ws3
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+
+        // Add a fullscreen window on ws 3, then leave via FocusWorkspacePrevious -> deactivates while preserving fullscreen.
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w2,
+                fullscreen: true,
+            },
+        );
+        let w2_size = state.window(w2).expect("w2").configured_size;
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(!state.window(w2).expect("w2").configured_tiled);
+        assert!(state.window(w2).expect("w2").configured_fullscreen);
+
+        let fx_prev = reduce(&mut state, Action::FocusWorkspacePrevious);
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), None);
+        assert!(!state.window(w2).expect("w2").activated);
+        assert!(fx_prev.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: w2_size,
+            activated: false,
+            tiled: false,
+            fullscreen: true,
+        }));
+
+        // Switching back to ws 1 via FocusWorkspaceDelta reactivates w1.
+        let fx_back = reduce(&mut state, Action::FocusWorkspaceDelta(-1));
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(fx_back.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+        }));
+
+        // Switching directly from ws 1 (w1 active) to ws 3 (w2 present) deactivates w1 and activates w2.
+        let fx_direct = reduce(&mut state, Action::SwitchWorkspace(3));
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(fx_direct.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+        }));
+        assert!(fx_direct.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: w2_size,
+            activated: true,
+            tiled: false,
+            fullscreen: true,
+        }));
+    }
+
+    #[test]
+    fn moving_focused_window_off_active_workspace_deactivates_it() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        assert!(state.window(w1).expect("w1").activated);
+
+        // MoveFocusedToWorkspace leaves ws 1 empty and deactivates w1.
+        let fx = reduce(&mut state, Action::MoveFocusedToWorkspace(2));
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.window(w1).expect("w1").workspace, 2);
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+        }));
+
+        // MoveWindowsToWorkspace moving focused w3 off ws 1 deactivates w3 and activates remaining w2.
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let w3_size = state.window(w3).expect("w3").configured_size;
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(state.window(w3).expect("w3").activated);
+        assert!(!state.window(w2).expect("w2").activated);
+
+        let fx_move = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w3],
+                workspace: 2,
+            },
+        );
+        assert_eq!(state.focused_window(), Some(w2));
+        assert_eq!(state.window(w3).expect("w3").workspace, 2);
+        assert!(!state.window(w3).expect("w3").activated);
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(fx_move.contains(&Effect::ConfigureWindow {
+            id: w3,
+            size: w3_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+        }));
+        assert!(fx_move.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                activated: true,
+                ..
+            } if *id == w2
+        )));
+    }
+
+    #[test]
+    fn overview_workspace_switch_emits_zero_configure_windows_until_confirmed() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        let w2_size = state.window(w2).expect("w2").configured_size;
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(!state.window(w2).expect("w2").activated);
+
+        // Open overview and switch to ws 2: zero ConfigureWindow events emitted.
+        let open_fx = reduce(&mut state, Action::OpenOverview);
+        assert!(
+            !open_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let ws_fx = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert!(
+            !ws_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert!(state.window(w1).expect("w1").activated);
+
+        // Cancel overview -> restores ws 1 with zero ConfigureWindow events.
+        let cancel_fx = reduce(&mut state, Action::CloseOverview { confirm: false });
+        assert!(
+            !cancel_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(!state.window(w2).expect("w2").activated);
+
+        // Re-open overview, switch to ws 2, and confirm -> deactivates w1 and activates w2.
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let ws_fx2 = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert!(
+            !ws_fx2
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let confirm_fx = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(confirm_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+        }));
+        assert!(confirm_fx.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: w2_size,
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+        }));
     }
 }
