@@ -1039,6 +1039,7 @@ impl KylverState {
         self.sync_lock_keyboard_focus();
         self.refresh_pointer_focus(self.elapsed_ms());
         self.sync_lock_state_broadcast();
+        self.recompute_idle_inhibition(std::time::Instant::now());
         self.needs_redraw = true;
         true
     }
@@ -1123,6 +1124,7 @@ impl KylverState {
             self.sync_lock_keyboard_focus();
             self.refresh_pointer_focus(self.elapsed_ms());
             self.sync_lock_state_broadcast();
+            self.recompute_idle_inhibition(std::time::Instant::now());
         }
         self.needs_redraw = true;
     }

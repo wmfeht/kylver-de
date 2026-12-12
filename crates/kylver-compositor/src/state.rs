@@ -558,6 +558,8 @@ pub struct KylverState {
     pending_dpms_apply: Option<(bool, Option<String>)>,
     /// Last `(locked, secure)` tuple broadcast via `kylver_shell_manager_v1.lock_state_changed`.
     last_broadcast_lock_state: (bool, bool),
+    /// Last DPMS power state broadcast per output name via `kylver_shell_manager_v1.dpms_changed`.
+    last_broadcast_dpms: HashMap<String, bool>,
     /// `xwayland_shell_v1` global state associating X11 windows with `wl_surface`s.
     pub xwayland_shell_state: XWaylandShellState,
     /// `zwp_xwayland_keyboard_grab_manager_v1` global state (for X11 games / Steam).
@@ -949,6 +951,7 @@ impl KylverState {
             pending_dpms_target_output: None,
             pending_dpms_apply: None,
             last_broadcast_lock_state: (false, false),
+            last_broadcast_dpms: HashMap::new(),
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             xwm: None,
@@ -2139,54 +2142,64 @@ impl KylverState {
             .is_some_and(|w| self.core.is_workspace_visible(w.workspace))
     }
 
-    /// Resolves the managed [`WindowId`] owning `surface`, walking subsurface parents and
-    /// `xdg_popup` chains when needed.
+    /// Maximum parent-chain traversal depth when resolving a surface's root across alternating
+    /// `wl_subsurface` and `xdg_popup` ancestors.
+    const MAX_SURFACE_PARENT_DEPTH: usize = 64;
+
+    /// Walks alternating `wl_subsurface` parents and `xdg_popup` roots up to
+    /// [`Self::MAX_SURFACE_PARENT_DEPTH`] steps, returning `None` if the parent chain exceeds the
+    /// safety bound.
     #[must_use]
-    fn window_id_for_surface(&self, surface: &WlSurface) -> Option<WindowId> {
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
-        if let Some(&win_id) = self.surface_to_window.get(&root.id()) {
-            return Some(win_id);
-        }
-        if let Some(popup) = self.popups.find_popup(&root)
-            && let Ok(mut toplevel_root) = find_popup_root_surface(&popup)
-        {
-            while let Some(parent) = get_parent(&toplevel_root) {
-                toplevel_root = parent;
+    fn resolve_surface_root(&self, surface: &WlSurface) -> Option<WlSurface> {
+        let mut cur = surface.clone();
+        for _ in 0..Self::MAX_SURFACE_PARENT_DEPTH {
+            let next = if let Some(parent) = get_parent(&cur) {
+                parent
+            } else if let Some(popup) = self.popups.find_popup(&cur)
+                && let Ok(popup_root) = find_popup_root_surface(&popup)
+            {
+                popup_root
+            } else {
+                return Some(cur);
+            };
+            if next == cur {
+                return Some(cur);
             }
-            if let Some(&win_id) = self.surface_to_window.get(&toplevel_root.id()) {
-                return Some(win_id);
-            }
+            cur = next;
         }
         None
+    }
+
+    /// Resolves the managed [`WindowId`] owning `surface`, walking subsurface parents and
+    /// `xdg_popup` chains up to [`Self::MAX_SURFACE_PARENT_DEPTH`] steps.
+    #[must_use]
+    fn window_id_for_surface(&self, surface: &WlSurface) -> Option<WindowId> {
+        let root = self.resolve_surface_root(surface)?;
+        self.surface_to_window.get(&root.id()).copied()
     }
 
     /// Evaluates whether `surface` is currently visible on an active output for
     /// `zwp_idle_inhibit_manager_v1` purposes.
     ///
     /// While the session is locked, background windows and desktop shell panels are censored and
-    /// never inhibit idle; only a live `ext_session_lock_surface_v1` that explicitly created an
-    /// inhibitor counts as visible.
+    /// never inhibit idle; only a committed, live `ext_session_lock_surface_v1` that explicitly
+    /// created an inhibitor counts as visible.
     #[must_use]
     pub fn is_surface_visible_for_idle_inhibit(&self, surface: &WlSurface) -> bool {
         if !surface.is_alive() {
             return false;
         }
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
+        let Some(root) = self.resolve_surface_root(surface) else {
+            return false;
+        };
 
         if self.core.is_locked() {
-            return self
-                .session_lock
-                .live_surfaces()
-                .any(|entry| entry.lock_surface.wl_surface().id() == root.id());
+            return self.session_lock.live_surfaces().any(|entry| {
+                entry.committed_frame && entry.lock_surface.wl_surface().id() == root.id()
+            });
         }
 
-        if let Some(win_id) = self.window_id_for_surface(&root) {
+        if let Some(&win_id) = self.surface_to_window.get(&root.id()) {
             return self.core.window(win_id).is_some_and(|w| {
                 self.core.is_workspace_visible(w.workspace)
                     && !w.desired_pose.hidden
@@ -2194,26 +2207,12 @@ impl KylverState {
             });
         }
 
-        let panel_root = self
-            .popups
-            .find_popup(&root)
-            .and_then(|popup| find_popup_root_surface(&popup).ok())
-            .map(|mut r| {
-                while let Some(parent) = get_parent(&r) {
-                    r = parent;
-                }
-                r
-            })
-            .unwrap_or(root);
-
-        self.shell
-            .panel_for_surface(&panel_root)
-            .is_some_and(|panel| {
-                panel.visible
-                    && panel
-                        .output_id
-                        .is_none_or(|oid| self.outputs.get(oid).is_none_or(|out| out.enabled))
-            })
+        self.shell.panel_for_surface(&root).is_some_and(|panel| {
+            panel.visible
+                && panel
+                    .output_id
+                    .is_none_or(|oid| self.outputs.get(oid).is_some_and(|out| out.enabled))
+        })
     }
 
     /// Prunes dead `zwp_idle_inhibit_manager_v1` surfaces, recomputes effective visibility across
@@ -2256,6 +2255,18 @@ impl KylverState {
     pub fn request_dpms(&mut self, mode: DpmsMode, target_output: Option<String>) {
         self.pending_dpms_target_output = target_output;
         self.dispatch(Action::SetDpms(mode));
+        self.pending_dpms_target_output = None;
+    }
+
+    /// Broadcasts `kylver_shell_manager_v1.dpms_changed(output_name, powered)` to v4+ shell
+    /// managers only when the effective power state for `output_name` changed.
+    fn broadcast_dpms_if_changed(&mut self, output_name: &str, powered: bool) {
+        if self.last_broadcast_dpms.get(output_name) == Some(&powered) {
+            return;
+        }
+        self.last_broadcast_dpms
+            .insert(output_name.to_owned(), powered);
+        self.shell.broadcast_dpms_changed(output_name, powered);
     }
 
     /// Takes the latest pending `(powered, optional_output_name)` DPMS power state transition
@@ -2988,7 +2999,7 @@ impl KylverState {
                 let target_output = self.pending_dpms_target_output.take();
                 self.pending_dpms_apply = Some((powered, target_output.clone()));
                 if let Some(ref output_name) = target_output {
-                    self.shell.broadcast_dpms_changed(output_name, powered);
+                    self.broadcast_dpms_if_changed(output_name, powered);
                 } else {
                     let output_names: Vec<String> = self
                         .outputs
@@ -2997,17 +3008,17 @@ impl KylverState {
                         .map(|out| out.info.name.clone())
                         .collect();
                     if output_names.is_empty() {
-                        self.shell.broadcast_dpms_changed("", powered);
+                        self.broadcast_dpms_if_changed("", powered);
                     } else {
                         for output_name in output_names {
-                            self.shell.broadcast_dpms_changed(&output_name, powered);
+                            self.broadcast_dpms_if_changed(&output_name, powered);
                         }
                     }
                 }
                 debug!(
                     powered,
                     target_output = ?target_output,
-                    "applied Effect::ApplyDpms and broadcast v4 dpms_changed"
+                    "applied Effect::ApplyDpms and synced v4 dpms_changed"
                 );
                 self.needs_redraw = true;
             }
@@ -3177,6 +3188,8 @@ impl KylverState {
         let closed_panels = self.shell.close_panels_for_output(id);
         let new_focused = self.core.focused_output();
         self.reanchor_unpinned_panels_to(new_focused);
+        self.last_broadcast_dpms.remove(&removed.info.name);
+        self.recompute_idle_inhibition(Instant::now());
 
         self.pointer_location = self.clamp_pointer(self.pointer_location);
         self.sync_output_management();
@@ -3287,6 +3300,7 @@ impl KylverState {
                 include_unpinned,
             );
         }
+        self.recompute_idle_inhibition(Instant::now());
 
         self.pointer_location = self.clamp_pointer(self.pointer_location);
         self.sync_output_management();
@@ -4958,12 +4972,31 @@ impl KylverState {
         }
     }
 
+    /// Returns `true` if a key event represents a hardware power/sleep/suspend/hibernate key that
+    /// MUST NOT wake idle timers or DPMS when pressed.
+    #[must_use]
+    const fn is_idle_wake_suppressed_key(raw_xkb_keycode: u32, raw_sym: u32, mod_sym: u32) -> bool {
+        // Raw Linux evdev KEY_POWER (116), KEY_SLEEP (142), KEY_SUSPEND (205) + XKB offset 8.
+        matches!(raw_xkb_keycode, 124 | 150 | 213)
+            || matches!(
+                raw_sym,
+                xkb::keysyms::KEY_XF86PowerOff
+                    | xkb::keysyms::KEY_XF86Sleep
+                    | xkb::keysyms::KEY_XF86Suspend
+                    | xkb::keysyms::KEY_XF86Hibernate
+            )
+            || matches!(
+                mod_sym,
+                xkb::keysyms::KEY_XF86PowerOff
+                    | xkb::keysyms::KEY_XF86Sleep
+                    | xkb::keysyms::KEY_XF86Suspend
+                    | xkb::keysyms::KEY_XF86Hibernate
+            )
+    }
+
     /// Processes a raw XKB keycode press or release through the seat keyboard, VT switcher,
     /// overview keyboard interceptor, and Luau workflow keybind registry.
     pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
-        if key_state == KeyState::Pressed {
-            self.notify_user_activity(Instant::now());
-        }
         if self.core.is_locked() {
             let _ = self.poll_session_lock();
             self.sync_lock_keyboard_focus();
@@ -4972,6 +5005,7 @@ impl KylverState {
         let keyboard = self.keyboard.clone();
         let mut cancel_dnd = false;
         let mut overview_close_window: Option<WindowId> = None;
+        let mut suppress_idle_wake = matches!(keycode.raw(), 124 | 150 | 213);
 
         let intercepted_actions = keyboard.input::<Vec<Action>, _>(
             self,
@@ -4981,6 +5015,21 @@ impl KylverState {
             time,
             |state, modifiers, keysym_handle| {
                 state.modifiers = *modifiers;
+                if key_state == KeyState::Pressed {
+                    let raw_sym = keysym_handle
+                        .raw_syms()
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| keysym_handle.modified_sym());
+                    let mod_sym = keysym_handle.modified_sym();
+                    if Self::is_idle_wake_suppressed_key(
+                        keycode.raw(),
+                        raw_sym.raw(),
+                        mod_sym.raw(),
+                    ) {
+                        suppress_idle_wake = true;
+                    }
+                }
                 if state.core.is_locked() {
                     if key_state == KeyState::Pressed {
                         if state.session_lock.policy.allow_vt_switch_while_locked
@@ -5079,6 +5128,10 @@ impl KylverState {
                 FilterResult::Forward
             },
         );
+
+        if key_state == KeyState::Pressed && !suppress_idle_wake {
+            self.notify_user_activity(Instant::now());
+        }
 
         if cancel_dnd {
             self.cancel_dnd(serial, time);
@@ -5986,6 +6039,14 @@ impl CompositorHandler for KylverState {
             self.sync_window_output_membership(win_id);
         }
 
+        if self.idle_tracker.inhibitor_surface_count() > 0
+            && (get_parent(surface).is_some()
+                || commit_buffer_kind == PendingBufferCommitKind::Removed
+                || self.idle_tracker.is_inhibited())
+        {
+            self.recompute_idle_inhibition(Instant::now());
+        }
+
         if let Some(panel_target) = self
             .shell
             .panels()
@@ -6193,11 +6254,13 @@ impl XdgShellHandler for KylverState {
         if let Err(err) = surface.send_configure() {
             warn!(error = %err, "failed to configure xdg_popup");
         }
+        self.recompute_idle_inhibition(Instant::now());
         self.needs_redraw = true;
     }
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
         self.popups.cleanup();
+        self.recompute_idle_inhibition(Instant::now());
         self.needs_redraw = true;
     }
 

@@ -1288,11 +1288,18 @@ mod tests {
         state.handle_key_event(Keycode::new(38), KeyState::Released, 11);
         // Pointer button RELEASED MUST NOT wake idle.
         state.apply_pointer_button(0x110, ButtonState::Released, 12);
+        // Hardware power/sleep/suspend keys (evdev 116/142/205 + XKB 8) MUST NOT wake idle.
+        state.handle_key_event(Keycode::new(124), KeyState::Pressed, 13);
+        state.handle_key_event(Keycode::new(124), KeyState::Released, 14);
+        state.handle_key_event(Keycode::new(150), KeyState::Pressed, 15);
+        state.handle_key_event(Keycode::new(150), KeyState::Released, 16);
+        state.handle_key_event(Keycode::new(213), KeyState::Pressed, 17);
+        state.handle_key_event(Keycode::new(213), KeyState::Released, 18);
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert_eq!(
             client.regular_events,
             vec![NotifEvent::Idled],
-            "lid close, key release, and button release must NOT emit resumed"
+            "lid close, key/button releases, and power/sleep/suspend keys must NOT emit resumed"
         );
 
         // Lid OPENED (`SwitchState::Off`) MUST wake idle.
@@ -1324,6 +1331,278 @@ mod tests {
         state.apply_pointer_button(0x110, ButtonState::Pressed, 40);
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert_eq!(client.regular_events.last(), Some(&NotifEvent::Resumed));
+    }
+
+    #[test]
+    fn uncommitted_lock_surface_cannot_inhibit_idle_until_frame_committed() {
+        use std::os::fd::AsFd;
+
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
+        use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
+            self, ExtSessionLockSurfaceV1,
+        };
+
+        #[derive(Default)]
+        struct LockInhibitClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
+            output: Option<wl_output::WlOutput>,
+            inhibit_mgr: Option<ZwpIdleInhibitManagerV1>,
+            lock_mgr: Option<ExtSessionLockManagerV1>,
+            configured: Option<(u32, u32)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for LockInhibitClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "wl_output" => {
+                            state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                        }
+                        "zwp_idle_inhibit_manager_v1" => {
+                            state.inhibit_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "ext_session_lock_manager_v1" => {
+                            state.lock_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm::WlShm, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm::WlShm,
+                _: wl_shm::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm_pool::WlShmPool, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm_pool::WlShmPool,
+                _: wl_shm_pool::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_output::WlOutput, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_output::WlOutput,
+                _: wl_output::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpIdleInhibitManagerV1, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpIdleInhibitManagerV1,
+                _: zwp_idle_inhibit_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpIdleInhibitorV1, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpIdleInhibitorV1,
+                _: zwp_idle_inhibitor_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtSessionLockManagerV1, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtSessionLockManagerV1,
+                _: ext_session_lock_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtSessionLockV1, ()> for LockInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtSessionLockV1,
+                _: ext_session_lock_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtSessionLockSurfaceV1, ()> for LockInhibitClient {
+            fn event(
+                state: &mut Self,
+                surf: &ExtSessionLockSurfaceV1,
+                event: ext_session_lock_surface_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_session_lock_surface_v1::Event::Configure {
+                    serial,
+                    width,
+                    height,
+                } = event
+                {
+                    surf.ack_configure(serial);
+                    state.configured = Some((width, height));
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-idle-lock-commit-test".to_owned(),
+            Size::new(320, 240),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (srv, cli) = UnixStream::pair().expect("socket pair");
+        let _srv_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<LockInhibitClient>();
+        let qh = queue.handle();
+        let mut client = LockInhibitClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump_cli = |display: &mut Display<KylverState>,
+                        state: &mut KylverState,
+                        conn: &Connection,
+                        queue: &mut wayland_client::EventQueue<LockInhibitClient>,
+                        client: &mut LockInhibitClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("compositor");
+        let shm = client.shm.clone().expect("shm");
+        let output = client.output.clone().expect("output");
+        let inhibit_mgr = client.inhibit_mgr.clone().expect("inhibit_mgr");
+        let lock_mgr = client.lock_mgr.clone().expect("lock_mgr");
+
+        let lock = lock_mgr.lock(&qh, ());
+        let lock_wl = compositor.create_surface(&qh, ());
+        let _lock_surf = lock.get_lock_surface(&lock_wl, &output, &qh, ());
+        let _inhibitor = inhibit_mgr.create_inhibitor(&lock_wl, &qh, ());
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(state.core.is_locked());
+        assert!(
+            !state.idle_tracker.is_inhibited(),
+            "uncommitted black-censored lock surface must NOT inhibit idle"
+        );
+
+        let (w, h) = client.configured.expect("lock surface configure");
+        let stride = (w * 4) as i32;
+        let byte_len = (w * h * 4) as usize;
+        let fd = memfd_create(c"kylver-lock-inhibit-test", MemfdFlags::CLOEXEC).expect("memfd");
+        let file = std::fs::File::from(fd);
+        file.set_len(byte_len as u64).expect("set_len");
+        let pool = shm.create_pool(file.as_fd(), byte_len as i32, &qh, ());
+        let buf = pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+        lock_wl.attach(Some(&buf), 0, 0);
+        lock_wl.commit();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(
+            state.idle_tracker.is_inhibited(),
+            "committed lock surface with explicit inhibitor must inhibit idle"
+        );
     }
 
     #[test]

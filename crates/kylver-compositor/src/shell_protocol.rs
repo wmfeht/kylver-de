@@ -1193,6 +1193,9 @@ impl GlobalDispatch<KylverShellManagerV1, ()> for KylverState {
         if !theme_toml.is_empty() {
             send_theme_changed(&manager, &theme_toml);
         }
+        if manager.version() >= 4 && state.core.is_locked() {
+            manager.lock_state_changed(1, u32::from(state.is_session_lock_secure()));
+        }
     }
 
     fn can_view(client: Client, _global_data: &()) -> bool {
@@ -1411,7 +1414,8 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                     output_name = %output_name,
                     "trusted kylver-shell requested DPMS update via kylver_shell_manager_v1.set_dpms"
                 );
-                let target_output = (!output_name.trim().is_empty()).then_some(output_name);
+                let trimmed = output_name.trim();
+                let target_output = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 state.request_dpms(core_mode, target_output);
             }
             kylver_shell_manager_v1::Request::RequestLock => {
@@ -3102,5 +3106,140 @@ mod tests {
             ]
         );
         assert!(v3_client.lock_events.is_empty());
+    }
+
+    #[test]
+    fn manager_v4_deduplicates_dpms_trims_output_name_and_delivers_initial_lock_state_on_bind() {
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::DpmsMode as ClientDpmsMode;
+
+        #[derive(Default)]
+        struct V4Client {
+            manager: Option<ClientManager>,
+            dpms_events: Vec<(String, bool)>,
+            lock_events: Vec<(bool, bool)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for V4Client {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    state.manager =
+                        Some(registry.bind::<ClientManager, _, _>(name, version.min(4), qh, ()));
+                }
+            }
+        }
+
+        impl Dispatch<ClientManager, ()> for V4Client {
+            fn event(
+                state: &mut Self,
+                _: &ClientManager,
+                event: ClientManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    ClientManagerEvent::DpmsChanged {
+                        output_name,
+                        powered,
+                    } => state.dpms_events.push((output_name, powered != 0)),
+                    ClientManagerEvent::LockStateChanged { locked, secure } => {
+                        state.lock_events.push((locked != 0, secure != 0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shell-v4-dedup-test".to_owned(),
+            Size::new(640, 480),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (srv, cli) = UnixStream::pair().expect("socket pair");
+        let _handle = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+        let conn = Connection::from_socket(cli).expect("connect shell");
+        let mut queue = conn.new_event_queue::<V4Client>();
+        let qh = queue.handle();
+        let mut client = V4Client::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<V4Client>,
+                    client: &mut V4Client| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let mgr = client.manager.clone().expect("v4 manager");
+
+        // Repeated identical SetDpms(Off) with whitespace-padded output_name must trim to "DP-1"
+        // and emit only ONE dpms_changed event.
+        mgr.set_dpms(ClientDpmsMode::Off, "  DP-1  ".to_owned());
+        mgr.set_dpms(ClientDpmsMode::Off, "DP-1".to_owned());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.dpms_events, vec![("DP-1".to_owned(), false)]);
+
+        // Repeated identical SetDpms(On) must also emit only ONE dpms_changed event.
+        mgr.set_dpms(ClientDpmsMode::On, "DP-1".to_owned());
+        mgr.set_dpms(ClientDpmsMode::On, "  DP-1\t".to_owned());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.dpms_events,
+            vec![("DP-1".to_owned(), false), ("DP-1".to_owned(), true)]
+        );
+
+        // Lock the session, then bind a second v4 shell client -> must immediately receive initial
+        // lock_state_changed(true, false) upon bind.
+        state.dispatch(kylver_core::Action::LockSession);
+        let (srv2, cli2) = UnixStream::pair().expect("socket pair 2");
+        let _handle2 = display
+            .handle()
+            .insert_client(srv2, Arc::new(ClientState::trusted_shell()))
+            .expect("insert second trusted shell");
+        let conn2 = Connection::from_socket(cli2).expect("connect second shell");
+        let mut queue2 = conn2.new_event_queue::<V4Client>();
+        let qh2 = queue2.handle();
+        let mut client2 = V4Client::default();
+        let _reg2 = conn2.display().get_registry(&qh2, ());
+        pump(&mut display, &mut state, &conn2, &mut queue2, &mut client2);
+
+        assert_eq!(
+            client2.lock_events,
+            vec![(true, false)],
+            "v4 manager binding while locked must immediately receive initial lock_state_changed"
+        );
     }
 }
