@@ -90,6 +90,12 @@ impl ShutdownSignalWatcher {
         Self::with_signals(Some(SIGTERM), Some(SIGINT), Some(SIGHUP))
     }
 
+    /// Registers a single custom signal as `ReceivedSignal::Term` for hermetic cross-module tests.
+    #[cfg(test)]
+    pub(crate) fn for_test_signal(sig: i32) -> anyhow::Result<Self> {
+        Self::with_signals(Some(sig), None, None)
+    }
+
     /// Registers handlers for optional custom signal numbers (used by [`Self::new`] for
     /// `SIGTERM`/`SIGINT`/`SIGHUP` and by hermetic unit tests with `SIGUSR1`/`SIGUSR2`).
     fn with_signals(
@@ -214,12 +220,13 @@ fn configure_pipe_end(stream: &UnixStream, role: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Serializes unit tests across modules that send real process-wide `SIGUSR1` / `SIGUSR2` signals.
+#[cfg(test)]
+pub(crate) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::Mutex,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
 
     use rustix::{
         io::{FdFlags, fcntl_getfd},
@@ -231,10 +238,7 @@ mod tests {
         rustix::event::{PollFd, PollFlags, Timespec, poll as rustix_poll},
     };
 
-    use super::{ReceivedSignal, ShutdownSignalWatcher};
-
-    /// Serializes tests that send real process-wide `SIGUSR1` / `SIGUSR2` signals.
-    static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use super::{ReceivedSignal, SIGNAL_TEST_LOCK, ShutdownSignalWatcher};
 
     #[test]
     fn default_watcher_initializes_cloexec_nonblocking_and_drains_empty() {

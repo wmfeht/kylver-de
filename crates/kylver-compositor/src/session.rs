@@ -10,6 +10,7 @@ use std::{
     io::{ErrorKind, Read},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -75,6 +76,11 @@ const MAX_COMMAND_OUTPUT_BYTES: u64 = 64 * 1024;
 
 /// Polling granularity while waiting on a bounded child process.
 const CHILD_POLL_STEP: Duration = Duration::from_millis(5);
+
+/// Maximum time spent draining `stderr` after the direct child process has already exited, so a
+/// daemonized grandchild (such as `gnome-keyring-daemon --start`) holding `stderr` open never
+/// hangs or burns the full command timeout budget.
+const POST_EXIT_STDERR_DRAIN_CAP: Duration = Duration::from_millis(100);
 
 /// Number of initial polls tolerated while waiting for `kylver.service` to transition out of
 /// `inactive` after `systemctl --user start --no-block kylver-session.target`.
@@ -307,29 +313,41 @@ impl CommandRunner for SystemCommandRunner {
             .stderr(Stdio::piped())
             .spawn()?;
 
-        let stdout_handle = child.stdout.take().map(|out| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = out.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).into_owned()
-            })
+        let stdout_rx = child.stdout.take().map(|out| {
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new()
+                .name("kylver-cmd-stdout".to_owned())
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = out.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
+                    let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                });
+            rx
         });
-        let stderr_handle = child.stderr.take().map(|err| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = err.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).into_owned()
-            })
+        let stderr_rx = child.stderr.take().map(|err| {
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new()
+                .name("kylver-cmd-stderr".to_owned())
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = err.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
+                    let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                });
+            rx
         });
 
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait()? {
-                let stdout = stdout_handle
-                    .and_then(|handle| handle.join().ok())
+                let stdout_wait = deadline.saturating_duration_since(Instant::now());
+                let stdout = stdout_rx
+                    .and_then(|rx| rx.recv_timeout(stdout_wait).ok())
                     .unwrap_or_default();
-                let stderr = stderr_handle
-                    .and_then(|handle| handle.join().ok())
+                let stderr_wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(POST_EXIT_STDERR_DRAIN_CAP);
+                let stderr = stderr_rx
+                    .and_then(|rx| rx.recv_timeout(stderr_wait).ok())
                     .unwrap_or_default();
                 return Ok(CommandOutput {
                     status_code: status.code(),
@@ -1516,5 +1534,149 @@ mod tests {
         assert_eq!(calls.len(), 6);
         assert_eq!(&calls[4].args[..2], &["--user", "stop"]);
         assert_eq!(&calls[5].args[..2], &["--user", "unset-environment"]);
+    }
+
+    #[test]
+    fn system_command_runner_returns_stdout_promptly_when_grandchild_holds_stderr_open() {
+        let runner = SystemCommandRunner;
+        let started = std::time::Instant::now();
+        let out = runner
+            .run_with_timeout(
+                "/bin/sh",
+                &[
+                    "-c",
+                    "printf 'GNOME_KEYRING_CONTROL=/run/user/1000/keyring\\n'; (sleep 2 >/dev/null &) ; exit 0",
+                ],
+                &BTreeMap::new(),
+                Duration::from_secs(2),
+            )
+            .expect("spawn child with daemonized grandchild");
+        let elapsed = started.elapsed();
+
+        assert!(
+            out.success(),
+            "child exited 0 and must report success (got {out:?})"
+        );
+        assert_eq!(out.status_code, Some(0));
+        assert_eq!(
+            out.stdout.trim(),
+            "GNOME_KEYRING_CONTROL=/run/user/1000/keyring"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "post-exit stderr drain must not hang or burn the 2s budget (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn bootstrap_stops_target_and_unsets_env_on_live_shutdown_signal() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        use rustix::process::{Signal, getpid, kill_process};
+        use signal_hook::consts::signal::SIGUSR1;
+
+        use crate::signals::{SIGNAL_TEST_LOCK, ShutdownSignalWatcher};
+
+        struct ActiveSignalingRunner {
+            inner: MockRunner,
+            notified: AtomicBool,
+            notify_tx: Mutex<Option<mpsc::SyncSender<()>>>,
+        }
+
+        impl CommandRunner for ActiveSignalingRunner {
+            fn run_with_timeout(
+                &self,
+                program: &str,
+                args: &[&str],
+                envs: &BTreeMap<String, String>,
+                timeout: Duration,
+            ) -> std::io::Result<CommandOutput> {
+                let result = self.inner.run_with_timeout(program, args, envs, timeout);
+                if args.get(1) == Some(&"show")
+                    && !self.notified.swap(true, Ordering::AcqRel)
+                    && let Some(tx) = self.notify_tx.lock().expect("lock notify_tx").take()
+                {
+                    let _ = tx.send(());
+                }
+                result
+            }
+
+            fn spawn_detached(
+                &self,
+                program: &str,
+                args: &[&str],
+                envs: &BTreeMap<String, String>,
+            ) -> std::io::Result<()> {
+                self.inner.spawn_detached(program, args, envs)
+            }
+        }
+
+        let _guard = SIGNAL_TEST_LOCK.lock().expect("lock signal test");
+        let watcher = ShutdownSignalWatcher::for_test_signal(SIGUSR1)
+            .expect("register SIGUSR1 test shutdown watcher");
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let signal_thread = std::thread::spawn(move || {
+            if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                std::thread::sleep(Duration::from_millis(15));
+                kill_process(getpid(), Signal::USR1).expect("send SIGUSR1 to self");
+            }
+        });
+
+        let runner = ActiveSignalingRunner {
+            inner: MockRunner::with_responses([
+                ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
+                ok_out(""),                             // set-environment
+                ok_out(""),                             // reset-failed
+                ok_out(""),                             // start --no-block kylver-session.target
+                ok_out("active\n"),                     // show ActiveState -> active
+                ok_out(""),                             // stop targets
+                ok_out(""),                             // unset-environment
+            ]),
+            notified: AtomicBool::new(false),
+            notify_tx: Mutex::new(Some(tx)),
+        };
+
+        let bootstrap = SessionSupervisorBootstrap::with_runner(
+            SessionBootstrapConfig {
+                allow_systemd: true,
+                poll_interval: Duration::from_secs(5),
+                command_timeout: SESSION_COMMAND_TIMEOUT,
+            },
+            runner,
+        );
+
+        let started = std::time::Instant::now();
+        let action = bootstrap
+            .run_with_env_and_signals(&BTreeMap::new(), Some(&watcher))
+            .expect("signal-interrupted bootstrap");
+        let elapsed = started.elapsed();
+        signal_thread.join().expect("join signal helper thread");
+
+        assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown signal must interrupt poll_interval immediately (took {elapsed:?})"
+        );
+
+        let calls = bootstrap.runner.inner.calls();
+        assert_eq!(calls.len(), 7);
+        assert_eq!(
+            calls[5].args,
+            vec![
+                "--user",
+                "stop",
+                "kylver-session.target",
+                "graphical-session.target",
+                "xdg-desktop-autostart.target",
+            ]
+        );
+        assert_eq!(&calls[6].args[..2], &["--user", "unset-environment"]);
+        for &key in SESSION_ENV_KEYS {
+            assert!(calls[6].args.contains(&key.to_owned()));
+        }
     }
 }

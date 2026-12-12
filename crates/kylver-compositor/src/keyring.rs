@@ -120,7 +120,12 @@ pub fn try_unlock_keyring_with<R: CommandRunner>(
         KEYRING_UNLOCK_TIMEOUT,
     ) {
         Ok(output) if output.success() => {
-            let parsed = parse_keyring_env_output(&output.stdout);
+            let mut parsed = parse_keyring_env_output(&output.stdout);
+            if existing_ssh_auth_sock {
+                // An already-running pam_gnome_keyring daemon may still echo SSH_AUTH_SOCK even
+                // when `--components=pkcs11,secrets` is passed; never clobber a pre-existing agent.
+                parsed.retain(|(key, _)| key != "SSH_AUTH_SOCK");
+            }
             debug!(
                 exported_keys = parsed.len(),
                 existing_ssh_auth_sock, "gnome-keyring-daemon initialized"
@@ -360,5 +365,31 @@ GNOME_KEYRING_CONTROL=/run/user/1000/keyring-v2
             timed_out: false,
         }));
         assert!(try_unlock_keyring_with(&failed_runner, Some(&path_env), true).is_empty());
+    }
+
+    #[test]
+    fn try_unlock_keyring_strips_ssh_auth_sock_when_existing_agent_present() {
+        let bin_dir = TempDir::new().expect("create bin dir");
+        let path_env = create_fake_keyring_bin(&bin_dir);
+        let runner = RecordingRunner::with_output(Ok(CommandOutput {
+            status_code: Some(0),
+            stdout: "GNOME_KEYRING_CONTROL=/run/user/1000/keyring\nSSH_AUTH_SOCK=/run/user/1000/keyring/ssh\n".to_owned(),
+            stderr: String::new(),
+            timed_out: false,
+        }));
+
+        let out = try_unlock_keyring_with(&runner, Some(&path_env), true);
+        assert_eq!(
+            out,
+            vec![(
+                "GNOME_KEYRING_CONTROL".to_owned(),
+                "/run/user/1000/keyring".to_owned(),
+            )]
+        );
+
+        let calls = runner.calls.lock().expect("lock calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "gnome-keyring-daemon");
+        assert_eq!(calls[0].1, vec!["--start", "--components=pkcs11,secrets"]);
     }
 }
