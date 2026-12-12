@@ -1694,9 +1694,10 @@ mod tests {
         };
 
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
-        assert_eq!(
-            client.advertised_version, 3,
-            "kylver_shell_manager_v1 must advertise v3 for set_night_light"
+        assert!(
+            client.advertised_version >= 3,
+            "kylver_shell_manager_v1 must advertise >= v3 for set_night_light, got {}",
+            client.advertised_version
         );
         let mgr = client
             .manager

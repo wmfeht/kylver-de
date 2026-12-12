@@ -939,6 +939,8 @@ impl KylverState {
             self.dispatch(Action::SessionLockCrashed);
         }
         self.clear_seat_focus_for_lock();
+        self.sync_lock_state_broadcast();
+        self.recompute_idle_inhibition(std::time::Instant::now());
         self.needs_redraw = true;
     }
 
@@ -952,6 +954,8 @@ impl KylverState {
         {
             self.sync_lock_keyboard_focus();
             self.refresh_pointer_focus(self.elapsed_ms());
+            self.sync_lock_state_broadcast();
+            self.recompute_idle_inhibition(std::time::Instant::now());
             self.needs_redraw = true;
         }
     }
@@ -1034,6 +1038,8 @@ impl KylverState {
         }
         self.sync_lock_keyboard_focus();
         self.refresh_pointer_focus(self.elapsed_ms());
+        self.sync_lock_state_broadcast();
+        self.recompute_idle_inhibition(std::time::Instant::now());
         self.needs_redraw = true;
         true
     }
@@ -1066,6 +1072,8 @@ impl KylverState {
             if self.core.is_locked() {
                 self.sync_lock_keyboard_focus();
                 self.refresh_pointer_focus(self.elapsed_ms());
+                self.sync_lock_state_broadcast();
+                self.recompute_idle_inhibition(std::time::Instant::now());
                 self.needs_redraw = true;
             }
         }
@@ -1115,6 +1123,8 @@ impl KylverState {
         if became_committed {
             self.sync_lock_keyboard_focus();
             self.refresh_pointer_focus(self.elapsed_ms());
+            self.sync_lock_state_broadcast();
+            self.recompute_idle_inhibition(std::time::Instant::now());
         }
         self.needs_redraw = true;
     }
@@ -1325,6 +1335,8 @@ impl KylverState {
             self.refresh_pointer_focus(self.elapsed_ms());
             self.needs_redraw = true;
         }
+        self.sync_lock_state_broadcast();
+        self.recompute_idle_inhibition(std::time::Instant::now());
     }
 }
 

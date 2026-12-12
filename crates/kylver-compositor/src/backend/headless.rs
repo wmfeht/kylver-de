@@ -966,9 +966,13 @@ fn run_loop(
     let notify_systemd = sd_notify.is_some();
     let loop_result: anyhow::Result<()> = (|| {
         while !data.state.should_quit {
+            let now = Instant::now();
             let mut wait_timeout = Duration::from_millis(4);
-            if let Some(shell_wait) = shell_supervisor.next_wakeup(Instant::now()) {
+            if let Some(shell_wait) = shell_supervisor.next_wakeup(now) {
                 wait_timeout = wait_timeout.min(shell_wait);
+            }
+            if let Some(idle_wait) = data.state.next_idle_deadline(now) {
+                wait_timeout = wait_timeout.min(idle_wait);
             }
 
             event_loop
@@ -980,6 +984,7 @@ fn run_loop(
             data.display
                 .dispatch_clients(&mut data.state)
                 .context("Wayland client dispatch failed")?;
+            data.state.poll_idle_notifications(Instant::now());
             data.state.ack_headless_shell_frames();
             if !data.state.core.is_locked() {
                 data.state.capture.process_headless_captures();
