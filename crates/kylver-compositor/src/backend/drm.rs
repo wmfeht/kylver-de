@@ -1478,22 +1478,44 @@ impl DrmHardwareCursor {
             )
         };
 
-        let force_default_cursor =
-            state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active();
-        let pointer_locked = state.is_pointer_locked();
+        let session_locked = state.core.is_locked();
+        let active_lock_client = session_locked
+            .then(|| state.session_lock.active_client_id())
+            .flatten();
+        let force_default_cursor = if session_locked {
+            active_lock_client.is_none()
+        } else {
+            state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active()
+        };
+        let pointer_locked = !session_locked && state.is_pointer_locked();
         let local_x = state.pointer_location.x - f64::from(logical_rect.x);
         let local_y = state.pointer_location.y - f64::from(logical_rect.y);
         let scale = f64::from(scale_120.max(60)) / 120.0;
         let pointer_pos =
             map_point_logical_to_physical(local_x, local_y, scale, physical_size, output_transform);
 
-        let ssd_override_icon = (!force_default_cursor
+        let ssd_override_icon = (!session_locked
+            && !force_default_cursor
             && ssd_cursor != SsdCursorIcon::Default
             && !pointer_obstructed_above_windows(state))
         .then(|| ssd_cursor_to_cursor_icon(ssd_cursor));
 
         let effective_status = if let Some(icon) = ssd_override_icon {
             CursorImageStatus::Named(icon)
+        } else if session_locked {
+            match &state.cursor_status {
+                CursorImageStatus::Surface(surface) => {
+                    let owned_by_locker = active_lock_client.as_ref().is_some_and(|lock_client| {
+                        surface.client().is_some_and(|c| c.id() == *lock_client)
+                    });
+                    if owned_by_locker {
+                        state.cursor_status.clone()
+                    } else {
+                        CursorImageStatus::default_named()
+                    }
+                }
+                other => other.clone(),
+            }
         } else {
             state.cursor_status.clone()
         };
@@ -3981,8 +4003,12 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
         slot.mirror_of.is_none() && pointer_belongs_to_output(&rt.state, output_id);
 
     // 1. Evaluate zero-copy Direct Scanout & multi-plane KMS overlay eligibility (independent
-    //    non-mirrored outputs only).
-    let decision = if slot.mirror_of.is_none()
+    //    non-mirrored outputs only). NEVER engage direct scanout while the session is locked.
+    let decision = if rt.state.core.is_locked() {
+        MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::SessionLocked,
+        }
+    } else if slot.mirror_of.is_none()
         && has_potential_direct_scanout_candidate_for_output(&rt.state, output_id, logical_rect)
     {
         let caps = OutputScanoutCaps {
@@ -4013,12 +4039,13 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
     rt.scene.scanout_stats.record_multi_plane(&decision);
 
     // 2. Direct Scanout Fast Path (0 wgpu composite passes, 0 blur passes).
-    if let MultiPlaneScanoutDecision::DirectScanout {
-        window_id,
-        buffer_id,
-        format,
-        overlays,
-    } = decision
+    if !rt.state.core.is_locked()
+        && let MultiPlaneScanoutDecision::DirectScanout {
+            window_id,
+            buffer_id,
+            format,
+            overlays,
+        } = decision
     {
         match try_direct_scanout_frame_for_slot(
             rt,
@@ -5948,6 +5975,9 @@ fn has_potential_direct_scanout_candidate_for_output(
     output_id: OutputId,
     logical_rect: Rect,
 ) -> bool {
+    if state.core.is_locked() {
+        return false;
+    }
     if state.core.is_overview_active()
         || state.reconciler.is_workspace_sliding()
         || state.core.active_grab().is_some()
@@ -6008,6 +6038,12 @@ fn evaluate_drm_multi_plane_scanout(
     caps: &OutputScanoutCaps,
     overlay_planes: &[OverlayPlaneCaps],
 ) -> MultiPlaneScanoutDecision {
+    if state.core.is_locked() {
+        return MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::SessionLocked,
+        };
+    }
+
     let mut candidates = Vec::new();
     let mut blockers = Vec::new();
     let mut promotable_overlays = Vec::new();
@@ -9119,6 +9155,101 @@ mod tests {
         assert_eq!(
             classify_disabled_slot_reconcile_action(hdmi1, c2, &keep_disabled),
             DisabledSlotReconcileAction::KeepDisabled
+        );
+    }
+
+    #[test]
+    fn evaluate_drm_multi_plane_scanout_blocks_with_session_locked_when_locked() {
+        use kylver_core::{Action, Rect, Size};
+        use kylver_gpu::{
+            DirectScanoutFallbackReason, MemfdPanelHost, MultiPlaneScanoutDecision,
+            OutputScanoutCaps, OutputTransform, ScanoutFormatModifier, VulkanHostContext,
+        };
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::backend::scene::StageBSceneHost;
+        use crate::state::KylverState;
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let panel_host = MemfdPanelHost::new(ctx);
+        let scene = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+        let display = Display::<KylverState>::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "test-drm-lock-scanout".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        let output_id = state.outputs.primary_output().expect("primary output").id;
+        let logical_rect = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+
+        // Map a fullscreen window covering the primary output so direct scanout would normally
+        // have a candidate.
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: win_id,
+            app_id: "org.kylver.Game".to_owned(),
+            title: "Fullscreen Game".to_owned(),
+        });
+        state.dispatch(Action::ToggleFullscreen);
+        assert!(
+            super::has_potential_direct_scanout_candidate_for_output(
+                &state,
+                output_id,
+                logical_rect
+            ),
+            "unlocked fullscreen window should be a potential direct scanout candidate"
+        );
+
+        // Enter locked state -> BOTH pre-check and full multi-plane scanout MUST fail closed
+        // with `SessionLocked`.
+        state.dispatch(Action::LockSession);
+        state.dispatch(Action::SessionLockConfirmed);
+        assert!(state.core.is_locked());
+
+        assert!(
+            !super::has_potential_direct_scanout_candidate_for_output(
+                &state,
+                output_id,
+                logical_rect
+            ),
+            "locked session must never report a direct scanout candidate"
+        );
+
+        let caps = OutputScanoutCaps {
+            output_size: Size::new(1920, 1080),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: vec![ScanoutFormatModifier::new(
+                super::DRM_FORMAT_XRGB8888,
+                super::DRM_FORMAT_MOD_LINEAR,
+            )],
+            supports_explicit_sync: false,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+        };
+        let decision = super::evaluate_drm_multi_plane_scanout(
+            &state,
+            &scene,
+            &panel_host,
+            output_id,
+            logical_rect,
+            true,
+            &caps,
+            &[],
+        );
+        assert_eq!(
+            decision,
+            MultiPlaneScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::SessionLocked,
+            }
         );
     }
 }

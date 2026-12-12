@@ -745,7 +745,7 @@ impl XWaylandShellHandler for KylverState {
         if let Some(&win_id) = self.x11_to_window.get(&surface.window_id()) {
             self.surface_to_window.insert(wl_surface.id(), win_id);
             self.sync_window_output_membership(win_id);
-            if self.core.focused_window() == Some(win_id) {
+            if !self.core.is_locked() && self.core.focused_window() == Some(win_id) {
                 if let Some(xwm) = self.xwm.as_mut() {
                     let _ = xwm.raise_window(&surface);
                 }
@@ -769,6 +769,9 @@ impl XWaylandShellHandler for KylverState {
 
 impl XWaylandKeyboardGrabHandler for KylverState {
     fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<Self::KeyboardFocus> {
+        if self.core.is_locked() {
+            return None;
+        }
         if let Some(&win_id) = self.surface_to_window.get(&surface.id())
             && let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id)
         {

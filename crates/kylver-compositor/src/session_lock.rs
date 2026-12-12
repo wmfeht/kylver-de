@@ -1,29 +1,224 @@
-//! Compositor `ext-session-lock-v1` server runtime, per-output lock surface tracking,
-//! commit-readiness evaluation, dead-man crash detection, and exclusive lock input routing.
+//! Compositor `ext-session-lock-v1` server runtime, direct protocol dispatch, per-output lock
+//! surface tracking, commit-readiness evaluation, dead-man crash detection, and exclusive lock
+//! input routing.
+//!
+//! We implement `ext-session-lock-v1` directly on [`KylverState`] rather than delegating through
+//! Smithay 0.7.0's `SessionLockManagerState`, because Smithay 0.7.0's `UnlockAndDestroy` handler
+//! omits `return;` after posting `Error::InvalidUnlock` and its `GetLockSurface` handler does not
+//! validate active lock ownership or prune dead outputs across crashes.
 
 use std::collections::HashMap;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use kylver_core::{Action, OutputId, SessionLockPhase};
 use smithay::{
+    backend::renderer::buffer_dimensions,
     desktop::PopupManager,
-    input::{keyboard::xkb, pointer::MotionEvent},
+    input::{
+        keyboard::xkb,
+        pointer::{CursorImageStatus, MotionEvent},
+    },
     reexports::{
-        wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1,
+        wayland_protocols::ext::session_lock::v1::server::{
+            ext_session_lock_manager_v1::{self, ExtSessionLockManagerV1},
+            ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
+            ext_session_lock_v1::{self, ExtSessionLockV1},
+        },
         wayland_server::{
-            Resource,
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
             backend::{ClientId, ObjectId},
-            protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+            protocol::wl_surface::WlSurface,
         },
     },
-    utils::{IsAlive, Logical, Point, SERIAL_COUNTER},
+    utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial, Size},
     wayland::{
+        compositor::{self, BufferAssignment, SurfaceAttributes},
         selection::{data_device::set_data_device_focus, primary_selection::set_primary_focus},
-        session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker},
+        viewporter::ViewportCachedState,
     },
 };
 use tracing::{debug, info, warn};
 
 use crate::{focus::FocusTarget, state::KylverState, xwayland::ManagedWindow};
+
+/// Wayland surface role name assigned to `ext_session_lock_surface_v1` surfaces.
+pub const LOCK_SURFACE_ROLE: &str = "ext_session_lock_surface_v1";
+
+/// Protocol version advertised for `ext_session_lock_manager_v1`.
+const SESSION_LOCK_MANAGER_VERSION: u32 = 1;
+
+/// Registers the `ext_session_lock_manager_v1` Wayland global on `display_handle`.
+pub fn register_session_lock_global(display_handle: &DisplayHandle) {
+    display_handle.create_global::<KylverState, ExtSessionLockManagerV1, ()>(
+        SESSION_LOCK_MANAGER_VERSION,
+        (),
+    );
+}
+
+/// User data attached to each `ext_session_lock_v1` Wayland resource.
+#[derive(Debug)]
+pub struct SessionLockUserData {
+    locked: AtomicBool,
+}
+
+impl SessionLockUserData {
+    fn new(locked: bool) -> Self {
+        Self {
+            locked: AtomicBool::new(locked),
+        }
+    }
+}
+
+/// User data attached to each `ext_session_lock_surface_v1` Wayland resource.
+#[derive(Debug)]
+pub struct LockSurfaceUserData {
+    surface: Weak<WlSurface>,
+    active: bool,
+}
+
+impl LockSurfaceUserData {
+    fn active(surface: Weak<WlSurface>) -> Self {
+        Self {
+            surface,
+            active: true,
+        }
+    }
+
+    fn inert(surface: Weak<WlSurface>) -> Self {
+        Self {
+            surface,
+            active: false,
+        }
+    }
+}
+
+/// Configure state sent to an `ext_session_lock_surface_v1`.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct LockSurfaceState {
+    /// Configured logical `(width, height)` for the lock surface.
+    pub size: Option<Size<u32, Logical>>,
+}
+
+/// A pending configure event tracked for `ext_session_lock_surface_v1.ack_configure` validation.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct LockSurfaceConfigure {
+    /// Logical size communicated by the configure event.
+    pub state: LockSurfaceState,
+    /// Protocol serial sent in `ext_session_lock_surface_v1.configure`.
+    pub serial: Serial,
+}
+
+impl LockSurfaceConfigure {
+    fn new(state: LockSurfaceState) -> Self {
+        Self {
+            serial: SERIAL_COUNTER.next_serial(),
+            state,
+        }
+    }
+}
+
+/// Per-`wl_surface` `ext_session_lock_surface_v1` state stored in Smithay's `SurfaceData::data_map`.
+#[derive(Debug)]
+struct LockSurfaceAttributes {
+    surface: ExtSessionLockSurfaceV1,
+    configure_serial: Option<Serial>,
+    pending_configures: Vec<LockSurfaceConfigure>,
+    last_acked: Option<LockSurfaceState>,
+    current: LockSurfaceState,
+}
+
+impl LockSurfaceAttributes {
+    fn new(surface: ExtSessionLockSurfaceV1) -> Self {
+        Self {
+            surface,
+            configure_serial: None,
+            pending_configures: Vec::new(),
+            last_acked: None,
+            current: LockSurfaceState::default(),
+        }
+    }
+
+    fn ack_configure(&mut self, serial: Serial) -> Option<LockSurfaceConfigure> {
+        let pos = self
+            .pending_configures
+            .iter()
+            .position(|configure| configure.serial == serial)?;
+        let configure = self.pending_configures[pos];
+        self.pending_configures.drain(..=pos);
+        self.last_acked = Some(configure.state);
+        self.configure_serial = Some(serial);
+        Some(configure)
+    }
+}
+
+/// Handle wrapping an active `ext_session_lock_surface_v1` resource and its underlying `wl_surface`.
+#[derive(Clone, Debug)]
+pub struct LockSurface {
+    shell_surface: ExtSessionLockSurfaceV1,
+    surface: WlSurface,
+}
+
+impl PartialEq for LockSurface {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.surface == other.surface && self.shell_surface == other.shell_surface
+    }
+}
+
+impl LockSurface {
+    fn new(surface: WlSurface, shell_surface: ExtSessionLockSurfaceV1) -> Self {
+        Self {
+            shell_surface,
+            surface,
+        }
+    }
+
+    /// Returns `true` while both the `wl_surface` and its `ext_session_lock_surface_v1` role
+    /// resource are alive.
+    #[inline]
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        self.surface.alive() && self.shell_surface.is_alive()
+    }
+
+    /// Accesses the underlying [`WlSurface`].
+    #[inline]
+    #[must_use]
+    pub fn wl_surface(&self) -> &WlSurface {
+        &self.surface
+    }
+
+    /// Accesses the underlying [`ExtSessionLockSurfaceV1`] role resource.
+    #[inline]
+    #[must_use]
+    pub fn shell_surface(&self) -> &ExtSessionLockSurfaceV1 {
+        &self.shell_surface
+    }
+
+    /// Records a pending configure for `(width, height)` and sends
+    /// `ext_session_lock_surface_v1.configure`.
+    pub fn send_configure_size(&self, width: u32, height: u32) {
+        let next_state = LockSurfaceState {
+            size: Some(Size::from((width, height))),
+        };
+        let serial = compositor::with_states(&self.surface, |states| {
+            let attrs_lock = states.data_map.get::<Mutex<LockSurfaceAttributes>>()?;
+            let mut attrs = attrs_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let configure = LockSurfaceConfigure::new(next_state);
+            let serial = configure.serial;
+            attrs.pending_configures.push(configure);
+            Some(serial)
+        });
+        if let Some(serial) = serial {
+            self.shell_surface.configure(serial.into(), width, height);
+        }
+    }
+}
 
 /// Runtime compositor policy controlling which hardware keys remain active while locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +288,7 @@ pub const fn classify_locked_media_key(raw_keysym: u32) -> Option<LockedMediaKey
 /// Per-output `ext_session_lock_surface_v1` tracking record owned by an [`ActiveLockSession`].
 #[derive(Debug, Clone)]
 pub struct LockSurfaceEntry {
-    /// Smithay handle wrapping the `ext_session_lock_surface_v1` resource and its `wl_surface`.
+    /// Handle wrapping the `ext_session_lock_surface_v1` resource and its `wl_surface`.
     pub lock_surface: LockSurface,
     /// Stable compositor output identifier owning this lock surface.
     pub output_id: OutputId,
@@ -146,6 +341,17 @@ impl SessionLockRuntime {
         self.active
             .as_ref()
             .is_some_and(|session| session.confirmed && session.lock_resource.is_alive())
+    }
+
+    /// Returns `true` iff `lock` is the exact live `ext_session_lock_v1` resource owning the
+    /// active confirmed lock session.
+    #[must_use]
+    pub fn active_lock_matches(&self, lock: &ExtSessionLockV1) -> bool {
+        self.active.as_ref().is_some_and(|session| {
+            session.confirmed
+                && session.lock_resource.is_alive()
+                && session.lock_resource.id() == lock.id()
+        })
     }
 
     /// Returns the Wayland [`ClientId`] of the currently live owning locker, if any.
@@ -256,7 +462,8 @@ impl SessionLockRuntime {
             .filter(|entry| entry.lock_surface.alive())
     }
 
-    /// Prunes any lock surface entries whose underlying `wl_surface` is no longer alive.
+    /// Prunes any lock surface entries whose underlying `wl_surface` or role resource is no longer
+    /// alive.
     ///
     /// Returns `true` if any dead entries were removed.
     pub fn prune_dead_surfaces(&mut self) -> bool {
@@ -267,6 +474,20 @@ impl SessionLockRuntime {
         session
             .surfaces
             .retain(|_, entry| entry.lock_surface.alive());
+        session.surfaces.len() != before
+    }
+
+    /// Removes the lock surface entry matching the given `ext_session_lock_surface_v1` resource ID.
+    ///
+    /// Returns `true` if an entry was removed.
+    pub fn remove_surface_by_resource(&mut self, lock_surface_id: &ObjectId) -> bool {
+        let Some(session) = self.active.as_mut() else {
+            return false;
+        };
+        let before = session.surfaces.len();
+        session
+            .surfaces
+            .retain(|_, entry| entry.lock_surface.shell_surface().id() != *lock_surface_id);
         session.surfaces.len() != before
     }
 
@@ -286,158 +507,455 @@ impl SessionLockRuntime {
     }
 }
 
-impl SessionLockHandler for KylverState {
-    fn lock_state(&mut self) -> &mut SessionLockManagerState {
-        &mut self.session_lock_state
+impl GlobalDispatch<ExtSessionLockManagerV1, ()> for KylverState {
+    fn bind(
+        _state: &mut Self,
+        _display: &DisplayHandle,
+        _client: &Client,
+        resource: New<ExtSessionLockManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
     }
+}
 
-    fn lock(&mut self, confirmation: SessionLocker) {
-        // Reconcile any dead previous locker before deciding whether the lock is occupied.
-        let _ = self.poll_session_lock();
+impl Dispatch<ExtSessionLockManagerV1, ()> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _manager: &ExtSessionLockManagerV1,
+        request: ext_session_lock_manager_v1::Request,
+        _data: &(),
+        _display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_session_lock_manager_v1::Request::Lock { id } => {
+                // Reconcile any dead previous locker before deciding whether the lock is occupied.
+                let _ = state.poll_session_lock();
 
-        if self.session_lock.has_live_lock() {
-            debug!("rejecting competing ext-session-lock-v1 lock request while already locked");
-            drop(confirmation);
-            return;
-        }
+                if state.session_lock.has_live_lock() {
+                    debug!(
+                        client_id = ?client.id(),
+                        "rejecting competing ext-session-lock-v1 lock request while already locked"
+                    );
+                    let lock = data_init.init(id, SessionLockUserData::new(false));
+                    lock.finished();
+                    return;
+                }
 
-        let lock_resource = confirmation.ext_session_lock().clone();
-        let Some(client_id) = lock_resource.client().map(|client| client.id()) else {
-            debug!("rejecting ext-session-lock-v1 lock request from disconnected client");
-            drop(confirmation);
-            return;
-        };
+                let client_id = client.id();
+                let lock = data_init.init(id, SessionLockUserData::new(true));
 
-        // Ensure pure core state enters `Locking` first when an external locker locks directly
-        // from `Unlocked`, so `pre_lock_focus` is preserved and overview/grabs are torn down.
-        if self.core.session_lock_phase() == SessionLockPhase::Unlocked {
-            self.dispatch(Action::LockSession);
-        }
-        // Always enforce full compositor lockdown (grabs, popups, DnD, constraints, selection,
-        // screencopy/recording) across `Unlocked`, `Locking`, and `LockedCrashed` recovery paths.
-        self.enforce_lock_entry_lockdown();
+                // Ensure pure core state enters `Locking` first when an external locker locks
+                // directly from `Unlocked`, so `pre_lock_focus` is preserved and overview/grabs
+                // are torn down.
+                if state.core.session_lock_phase() == SessionLockPhase::Unlocked {
+                    state.dispatch(Action::LockSession);
+                }
+                // Always enforce full compositor lockdown (grabs, popups, DnD, constraints,
+                // selection, cursor reset, screencopy/recording) across `Unlocked`, `Locking`,
+                // and `LockedCrashed` recovery paths.
+                state.enforce_lock_entry_lockdown();
 
-        self.session_lock.active = Some(ActiveLockSession {
-            lock_resource,
-            client_id: client_id.clone(),
-            confirmed: true,
-            surfaces: HashMap::new(),
-        });
+                state.session_lock.active = Some(ActiveLockSession {
+                    lock_resource: lock.clone(),
+                    client_id: client_id.clone(),
+                    confirmed: true,
+                    surfaces: HashMap::new(),
+                });
 
-        confirmation.lock();
-        self.dispatch(Action::SessionLockConfirmed);
-        self.clear_seat_focus_for_lock();
-        self.needs_redraw = true;
+                lock.locked();
+                state.dispatch(Action::SessionLockConfirmed);
+                state.clear_seat_focus_for_lock();
+                state.needs_redraw = true;
 
-        info!(
-            ?client_id,
-            phase = self.core.session_lock_phase().as_str(),
-            "confirmed ext-session-lock-v1 session lock"
-        );
-    }
-
-    fn unlock(&mut self) {
-        // Guard against stray/invalid `unlock_and_destroy` calls when no confirmed lock session
-        // is active (including `Locking` or `LockedCrashed` states).
-        let Some(active) = self.session_lock.active.as_ref() else {
-            warn!("ignoring ext-session-lock-v1 unlock without an active lock session");
-            return;
-        };
-        if !active.confirmed {
-            warn!("ignoring ext-session-lock-v1 unlock for unconfirmed lock session");
-            return;
-        }
-
-        let client_id = active.client_id.clone();
-        self.session_lock.clear();
-        self.dispatch(Action::SessionUnlocked);
-        self.sync_shell_keyboard_focus();
-        self.refresh_pointer_focus(self.elapsed_ms());
-        self.needs_redraw = true;
-
-        info!(
-            ?client_id,
-            phase = self.core.session_lock_phase().as_str(),
-            "unlocked ext-session-lock-v1 session"
-        );
-    }
-
-    fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
-        let Some(active_client_id) = self.session_lock.active_client_id() else {
-            warn!("ignoring ext_session_lock_surface_v1 without an active confirmed lock");
-            return;
-        };
-        let surface_client_id = surface.wl_surface().client().map(|client| client.id());
-        if surface_client_id.as_ref() != Some(&active_client_id) {
-            warn!(
-                ?surface_client_id,
-                ?active_client_id,
-                "ignoring ext_session_lock_surface_v1 from non-owning client"
-            );
-            return;
-        }
-
-        let Some(managed) = self.outputs.output_by_resource(&output) else {
-            warn!("ignoring ext_session_lock_surface_v1 for unknown wl_output resource");
-            return;
-        };
-        let output_id = managed.id;
-        let output_name = managed.info.name.clone();
-        let logical_rect = managed.logical_rect;
-        let logical = managed.logical_size();
-        let width = u32::try_from(logical.width.max(1)).unwrap_or(1);
-        let height = u32::try_from(logical.height.max(1)).unwrap_or(1);
-
-        surface.with_pending_state(|state| {
-            state.size = Some((width, height).into());
-        });
-        surface.send_configure();
-
-        self.sync_surface_outputs_for_lock(surface.wl_surface(), logical_rect, output_id);
-
-        if let Some(active) = self.session_lock.active.as_mut() {
-            active.surfaces.insert(
-                output_id,
-                LockSurfaceEntry {
-                    lock_surface: surface.clone(),
-                    output_id,
-                    output_name: output_name.clone(),
-                    configured_size: (width, height),
-                    committed_frame: false,
-                },
-            );
-        }
-
-        // Immediately focus the new lock surface if no live lock surface holds keyboard focus.
-        let already_focused_lock = matches!(
-            self.keyboard.current_focus(),
-            Some(FocusTarget::LockSurface(ref surf)) if surf.alive()
-        );
-        if !already_focused_lock {
-            let keyboard = self.keyboard.clone();
-            if keyboard.is_grabbed() {
-                keyboard.unset_grab(self);
+                info!(
+                    ?client_id,
+                    phase = state.core.session_lock_phase().as_str(),
+                    "confirmed ext-session-lock-v1 session lock"
+                );
             }
-            let serial = SERIAL_COUNTER.next_serial();
-            keyboard.set_focus(
-                self,
-                Some(FocusTarget::LockSurface(surface.wl_surface().clone())),
-                serial,
-            );
+            ext_session_lock_manager_v1::Request::Destroy => {}
+            _ => {}
         }
+    }
+}
 
-        self.needs_redraw = true;
-        debug!(
-            output = %output_name,
-            output_id = output_id.0,
-            width,
-            height,
-            "configured ext_session_lock_surface_v1 for output"
-        );
+impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        lock: &ExtSessionLockV1,
+        request: ext_session_lock_v1::Request,
+        data: &SessionLockUserData,
+        _display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_session_lock_v1::Request::GetLockSurface {
+                id,
+                surface,
+                output,
+            } => {
+                // Reject competing or inactive locks immediately without touching active state.
+                if !data.locked.load(Ordering::Acquire)
+                    || !state.session_lock.active_lock_matches(lock)
+                {
+                    let _ = data_init.init(id, LockSurfaceUserData::inert(surface.downgrade()));
+                    debug!(
+                        "ignoring ext_session_lock_v1.get_lock_surface on inactive/competing lock"
+                    );
+                    return;
+                }
+
+                // Prune any destroyed surfaces first so duplicate-output checks only consider
+                // live lock surfaces owned by the active lock.
+                let _ = state.session_lock.prune_dead_surfaces();
+
+                // Assign role and ensure the surface never had another role before.
+                if compositor::give_role(&surface, LOCK_SURFACE_ROLE).is_err() {
+                    let _ = data_init.init(id, LockSurfaceUserData::inert(surface.downgrade()));
+                    lock.post_error(
+                        ext_session_lock_v1::Error::Role,
+                        "surface already has a role",
+                    );
+                    return;
+                }
+
+                // Ensure the surface has no existing pending or committed buffer attached.
+                let has_buffer = compositor::with_states(&surface, |states| {
+                    let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                    let pending =
+                        matches!(guard.pending().buffer, Some(BufferAssignment::NewBuffer(_)));
+                    let current =
+                        matches!(guard.current().buffer, Some(BufferAssignment::NewBuffer(_)));
+                    pending || current
+                });
+                if has_buffer {
+                    let _ = data_init.init(id, LockSurfaceUserData::inert(surface.downgrade()));
+                    lock.post_error(
+                        ext_session_lock_v1::Error::AlreadyConstructed,
+                        "surface already has a buffer attached or committed",
+                    );
+                    return;
+                }
+
+                // Resolve output and enforce per-output uniqueness strictly against live surfaces.
+                let Some(managed) = state.outputs.output_by_resource(&output) else {
+                    let _ = data_init.init(id, LockSurfaceUserData::inert(surface.downgrade()));
+                    warn!("ignoring ext_session_lock_surface_v1 for unknown wl_output resource");
+                    return;
+                };
+                let output_id = managed.id;
+                let output_name = managed.info.name.clone();
+                let logical_rect = managed.logical_rect;
+                let logical = managed.logical_size();
+                let width = u32::try_from(logical.width.max(1)).unwrap_or(1);
+                let height = u32::try_from(logical.height.max(1)).unwrap_or(1);
+
+                if state.session_lock.surface_for_output(output_id).is_some() {
+                    let _ = data_init.init(id, LockSurfaceUserData::inert(surface.downgrade()));
+                    lock.post_error(
+                        ext_session_lock_v1::Error::DuplicateOutput,
+                        "output already has an active ext_session_lock_surface_v1",
+                    );
+                    return;
+                }
+
+                let lock_surface_res =
+                    data_init.init(id, LockSurfaceUserData::active(surface.downgrade()));
+
+                // Initialize surface-local configure tracking attributes.
+                compositor::with_states(&surface, |states| {
+                    let inserted = states.data_map.insert_if_missing_threadsafe(|| {
+                        Mutex::new(LockSurfaceAttributes::new(lock_surface_res.clone()))
+                    });
+                    if !inserted
+                        && let Some(attrs_lock) =
+                            states.data_map.get::<Mutex<LockSurfaceAttributes>>()
+                    {
+                        let mut attrs = attrs_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        attrs.surface = lock_surface_res.clone();
+                        attrs.pending_configures.clear();
+                        attrs.last_acked = None;
+                        attrs.configure_serial = None;
+                        attrs.current = LockSurfaceState::default();
+                    }
+                });
+
+                // Validate commit-time protocol invariants (`CommitBeforeFirstAck`, `NullBuffer`,
+                // and `DimensionsMismatch`) without panicking.
+                compositor::add_pre_commit_hook::<Self, _>(&surface, |_state, _dh, surf| {
+                    compositor::with_states(surf, |states| {
+                        let Some(attrs_lock) =
+                            states.data_map.get::<Mutex<LockSurfaceAttributes>>()
+                        else {
+                            return;
+                        };
+                        let attrs = attrs_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !attrs.surface.is_alive() {
+                            return;
+                        }
+
+                        let Some(acked_state) = attrs.last_acked else {
+                            attrs.surface.post_error(
+                                ext_session_lock_surface_v1::Error::CommitBeforeFirstAck,
+                                "committed lock surface before first ack_configure",
+                            );
+                            return;
+                        };
+
+                        let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                        let surface_attrs = guard.pending();
+                        if let Some(assignment) = surface_attrs.buffer.as_ref() {
+                            match assignment {
+                                BufferAssignment::Removed => {
+                                    attrs.surface.post_error(
+                                        ext_session_lock_surface_v1::Error::NullBuffer,
+                                        "lock surface committed with a null buffer",
+                                    );
+                                }
+                                BufferAssignment::NewBuffer(buffer) => {
+                                    if let Some(buf_size) = buffer_dimensions(buffer) {
+                                        let viewport_dst = states
+                                            .cached_state
+                                            .get::<ViewportCachedState>()
+                                            .pending()
+                                            .dst;
+                                        let surface_size = if let Some(dest) = viewport_dst {
+                                            Size::from((
+                                                u32::try_from(dest.w.max(0)).unwrap_or(0),
+                                                u32::try_from(dest.h.max(0)).unwrap_or(0),
+                                            ))
+                                        } else {
+                                            let scale = surface_attrs.buffer_scale;
+                                            let transform = surface_attrs.buffer_transform.into();
+                                            let logical_size =
+                                                buf_size.to_logical(scale, transform);
+                                            Size::from((
+                                                u32::try_from(logical_size.w.max(0)).unwrap_or(0),
+                                                u32::try_from(logical_size.h.max(0)).unwrap_or(0),
+                                            ))
+                                        };
+
+                                        if Some(surface_size) != acked_state.size {
+                                            attrs.surface.post_error(
+                                                ext_session_lock_surface_v1::Error::DimensionsMismatch,
+                                                "lock surface dimensions do not match acked configure",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+
+                compositor::add_post_commit_hook::<Self, _>(&surface, |_state, _dh, surf| {
+                    compositor::with_states(surf, |states| {
+                        let Some(attrs_lock) =
+                            states.data_map.get::<Mutex<LockSurfaceAttributes>>()
+                        else {
+                            return;
+                        };
+                        let mut attrs = attrs_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(acked_state) = attrs.last_acked {
+                            attrs.current = acked_state;
+                        }
+                    });
+                });
+
+                let lock_surface = LockSurface::new(surface.clone(), lock_surface_res);
+                lock_surface.send_configure_size(width, height);
+                state.sync_surface_outputs_for_lock(&surface, logical_rect, output_id);
+
+                if let Some(active) = state.session_lock.active.as_mut() {
+                    active.surfaces.insert(
+                        output_id,
+                        LockSurfaceEntry {
+                            lock_surface,
+                            output_id,
+                            output_name: output_name.clone(),
+                            configured_size: (width, height),
+                            committed_frame: false,
+                        },
+                    );
+                }
+
+                // Immediately focus the new lock surface if no live lock surface holds keyboard
+                // focus.
+                let already_focused_lock = matches!(
+                    state.keyboard.current_focus(),
+                    Some(FocusTarget::LockSurface(ref surf))
+                        if surf.alive() && state.session_lock.contains_surface(&surf.id())
+                );
+                if !already_focused_lock {
+                    let keyboard = state.keyboard.clone();
+                    if keyboard.is_grabbed() {
+                        keyboard.unset_grab(state);
+                    }
+                    let serial = SERIAL_COUNTER.next_serial();
+                    keyboard.set_focus(state, Some(FocusTarget::LockSurface(surface)), serial);
+                }
+
+                state.needs_redraw = true;
+                debug!(
+                    output = %output_name,
+                    output_id = output_id.0,
+                    width,
+                    height,
+                    "configured ext_session_lock_surface_v1 for output"
+                );
+            }
+            ext_session_lock_v1::Request::UnlockAndDestroy => {
+                // CRITICAL SECURITY INVARIANT: ONLY the exact active, confirmed `ext_session_lock_v1`
+                // resource may unlock the session. Competing or rejected lock objects MUST receive
+                // `Error::InvalidUnlock` and return immediately without touching lock state.
+                if !data.locked.load(Ordering::Acquire)
+                    || !state.session_lock.active_lock_matches(lock)
+                {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidUnlock,
+                        "cannot unlock session: lock is not active",
+                    );
+                    return;
+                }
+
+                data.locked.store(false, Ordering::Release);
+                let client_id = state.session_lock.active_client_id();
+                state.session_lock.clear();
+                state.dispatch(Action::SessionUnlocked);
+                state.sync_shell_keyboard_focus();
+                state.refresh_pointer_focus(state.elapsed_ms());
+                state.needs_redraw = true;
+
+                info!(
+                    ?client_id,
+                    phase = state.core.session_lock_phase().as_str(),
+                    "unlocked ext-session-lock-v1 session"
+                );
+            }
+            ext_session_lock_v1::Request::Destroy
+                if data.locked.load(Ordering::Acquire)
+                    && state.session_lock.active_lock_matches(lock) =>
+            {
+                lock.post_error(
+                    ext_session_lock_v1::Error::InvalidDestroy,
+                    "cannot destroy active session lock without unlock_and_destroy",
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ExtSessionLockV1,
+        data: &SessionLockUserData,
+    ) {
+        if data.locked.swap(false, Ordering::AcqRel)
+            && state
+                .session_lock
+                .active
+                .as_ref()
+                .is_some_and(|active| active.lock_resource.id() == resource.id())
+        {
+            state.handle_active_lock_crash();
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockSurfaceV1, LockSurfaceUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        request: ext_session_lock_surface_v1::Request,
+        data: &LockSurfaceUserData,
+        _display: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_session_lock_surface_v1::Request::AckConfigure { serial } => {
+                if !data.active {
+                    return;
+                }
+                let Ok(surface) = data.surface.upgrade() else {
+                    return;
+                };
+                let serial = Serial::from(serial);
+                let configure = compositor::with_states(&surface, |states| {
+                    let attrs_lock = states.data_map.get::<Mutex<LockSurfaceAttributes>>()?;
+                    let mut attrs = attrs_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    attrs.ack_configure(serial)
+                });
+                if configure.is_none() {
+                    lock_surface.post_error(
+                        ext_session_lock_surface_v1::Error::InvalidSerial,
+                        format!("invalid configure serial: {}", u32::from(serial)),
+                    );
+                }
+            }
+            ext_session_lock_surface_v1::Request::Destroy => {
+                state.remove_lock_surface_resource(&lock_surface.id());
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ExtSessionLockSurfaceV1,
+        _data: &LockSurfaceUserData,
+    ) {
+        state.remove_lock_surface_resource(&resource.id());
     }
 }
 
 impl KylverState {
+    /// Transitions the compositor into [`SessionLockPhase::LockedCrashed`] when the owning
+    /// `ext_session_lock_v1` client dies without issuing `unlock_and_destroy`.
+    fn handle_active_lock_crash(&mut self) {
+        warn!(
+            phase = self.core.session_lock_phase().as_str(),
+            "owning ext-session-lock-v1 client died without unlock_and_destroy; entering LockedCrashed"
+        );
+        self.session_lock.clear();
+        if self.core.session_lock_phase() == SessionLockPhase::Locked
+            || self.core.session_lock_phase() == SessionLockPhase::Locking
+        {
+            self.dispatch(Action::SessionLockCrashed);
+        }
+        self.clear_seat_focus_for_lock();
+        self.needs_redraw = true;
+    }
+
+    /// Removes a destroyed `ext_session_lock_surface_v1` resource from the active lock session and
+    /// immediately resyncs lock focus and redraw so the output falls back to solid black.
+    fn remove_lock_surface_resource(&mut self, lock_surface_id: &ObjectId) {
+        if self
+            .session_lock
+            .remove_surface_by_resource(lock_surface_id)
+            && self.core.is_locked()
+        {
+            self.sync_lock_keyboard_focus();
+            self.refresh_pointer_focus(self.elapsed_ms());
+            self.needs_redraw = true;
+        }
+    }
+
     /// Returns `true` when the active session lock is confirmed, the owning locker is alive, at
     /// least one independent output is enabled, and every independent enabled output has a live
     /// committed lock surface (`wl_buffer` or matching `kylver_rune_surface_v1` frame).
@@ -539,18 +1057,7 @@ impl KylverState {
             .is_some_and(|active| !active.lock_resource.is_alive());
 
         if lock_died {
-            warn!(
-                phase = self.core.session_lock_phase().as_str(),
-                "owning ext-session-lock-v1 client died without unlock_and_destroy; entering LockedCrashed"
-            );
-            self.session_lock.clear();
-            if self.core.session_lock_phase() == SessionLockPhase::Locked
-                || self.core.session_lock_phase() == SessionLockPhase::Locking
-            {
-                self.dispatch(Action::SessionLockCrashed);
-            }
-            self.clear_seat_focus_for_lock();
-            self.needs_redraw = true;
+            self.handle_active_lock_crash();
             return true;
         }
 
@@ -614,8 +1121,9 @@ impl KylverState {
 
     /// Enforces all compositor-side security lockdown invariants upon entering a locked phase:
     /// cancels grabs, popups, DnD, pointer constraints, overview/swipe state, clears
-    /// `wl_data_device` & primary selection focus, aborts pending `zwlr_screencopy` frames &
-    /// screenshots, stops active screen recordings, and strips keyboard/pointer focus.
+    /// `wl_data_device` & primary selection focus, resets cursor state, aborts pending
+    /// `zwlr_screencopy` frames & screenshots, stops active screen recordings, and strips
+    /// keyboard/pointer focus.
     pub(crate) fn enforce_lock_entry_lockdown(&mut self) {
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
@@ -670,7 +1178,7 @@ impl KylverState {
         self.deactivate_pointer_constraint();
         self.clear_lock_transient_input_state();
 
-        // 4. Clear keyboard, pointer, clipboard (`wl_data_device`), and primary selection focus.
+        // 4. Clear keyboard, pointer, cursor bitmap, clipboard, and primary selection focus.
         self.clear_seat_focus_for_lock();
 
         // 5. Abort pending `zwlr_screencopy` frames, drop queued screenshots, and stop any active
@@ -682,7 +1190,8 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    /// Strips seat keyboard, pointer, clipboard, and primary selection focus while locked.
+    /// Strips seat keyboard, pointer, cursor bitmap, clipboard, and primary selection focus while
+    /// locked.
     pub(crate) fn clear_seat_focus_for_lock(&mut self) {
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
@@ -703,6 +1212,10 @@ impl KylverState {
             },
         );
         pointer.frame(self);
+
+        // Reset cursor image so a pre-lock background client's custom cursor bitmap or hidden
+        // cursor never persists onto the lock screen.
+        self.cursor_status = CursorImageStatus::default_named();
 
         set_data_device_focus(&self.display_handle, &self.seat, None);
         set_primary_focus(&self.display_handle, &self.seat, None);
@@ -791,10 +1304,7 @@ impl KylverState {
                 let h = u32::try_from(logical.height.max(1)).unwrap_or(1);
                 if entry.configured_size != (w, h) {
                     entry.configured_size = (w, h);
-                    entry.lock_surface.with_pending_state(|state| {
-                        state.size = Some((w, h).into());
-                    });
-                    entry.lock_surface.send_configure();
+                    entry.lock_surface.send_configure_size(w, h);
                     updates.push((
                         output_id,
                         w,
@@ -2084,7 +2594,7 @@ mod tests {
             display
                 .dispatch_clients(&mut state)
                 .expect("dispatch rune locker crash");
-            assert!(state.poll_session_lock());
+            let _ = state.poll_session_lock();
             assert_eq!(
                 state.core.session_lock_phase(),
                 SessionLockPhase::LockedCrashed
@@ -2510,10 +3020,7 @@ mod tests {
             display
                 .dispatch_clients(&mut state)
                 .expect("dispatch crash");
-            assert!(
-                state.poll_session_lock(),
-                "poll_session_lock must detect crashed locker"
-            );
+            let _ = state.poll_session_lock();
             assert_eq!(
                 state.core.session_lock_phase(),
                 SessionLockPhase::LockedCrashed,
@@ -2591,6 +3098,226 @@ mod tests {
                 ),
                 "unlock after crash recovery must cleanly restore desktop focus"
             );
+        }
+
+        #[test]
+        fn competing_client_pipelined_unlock_and_get_lock_surface_cannot_bypass_lock() {
+            use smithay::input::SeatHandler;
+
+            let mut display = Display::<KylverState>::new().expect("wayland display");
+            let mut state = KylverState::new(
+                display.handle(),
+                "test-lock-adv".to_owned(),
+                kylver_core::Size::new(1280, 720),
+                false,
+                None,
+                None,
+                None,
+            )
+            .expect("init KylverState");
+
+            // Connect a background app client and simulate it holding a custom cursor surface
+            // prior to lock entry.
+            let (srv_app, cli_app) = UnixStream::pair().expect("app socket pair");
+            display
+                .handle()
+                .insert_client(srv_app, Arc::new(ClientState::default()))
+                .expect("insert app");
+            let app_conn = Connection::from_socket(cli_app).expect("app conn");
+            let mut app_queue = app_conn.new_event_queue::<TestAppClient>();
+            let app_qh = app_queue.handle();
+            let _app_reg = app_conn.display().get_registry(&app_qh, ());
+            let mut app = TestAppClient::default();
+            pump_pair(
+                &mut display,
+                &mut state,
+                &app_conn,
+                &mut app_queue,
+                &mut app,
+            );
+            let app_comp = app.compositor.clone().expect("app wl_compositor");
+            let app_wm = app.wm_base.clone().expect("app xdg_wm_base");
+            let app_surf = app_comp.create_surface(&app_qh, ());
+            let app_xdg = app_wm.get_xdg_surface(&app_surf, &app_qh, ());
+            let _app_top = app_xdg.get_toplevel(&app_qh, ());
+            app_surf.commit();
+            pump_pair(
+                &mut display,
+                &mut state,
+                &app_conn,
+                &mut app_queue,
+                &mut app,
+            );
+
+            // Set custom surface cursor from background app before lock.
+            let app_server_surf = match state.keyboard.current_focus() {
+                Some(FocusTarget::Wayland(surf)) => surf,
+                other => panic!("expected Wayland app focus, got {other:?}"),
+            };
+            let seat = state.seat.clone();
+            state.cursor_image(&seat, CursorImageStatus::Surface(app_server_surf.clone()));
+            assert!(matches!(state.cursor_status, CursorImageStatus::Surface(_)));
+
+            // 1. Connect Locker 1, acquire session lock, and commit a valid lock surface.
+            let (srv_l1, cli_l1) = UnixStream::pair().expect("locker 1 pair");
+            display
+                .handle()
+                .insert_client(srv_l1, Arc::new(ClientState::default()))
+                .expect("insert locker 1");
+            let l1_conn = Connection::from_socket(cli_l1).expect("l1 conn");
+            let mut l1_queue = l1_conn.new_event_queue::<TestLockerClient>();
+            let l1_qh = l1_queue.handle();
+            let _l1_reg = l1_conn.display().get_registry(&l1_qh, ());
+            let mut l1 = TestLockerClient::default();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+
+            let l1_mgr = l1.lock_manager.clone().expect("l1 lock manager");
+            let l1_lock = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+
+            // Pre-lock app cursor MUST have been cleared back to default named cursor!
+            assert_eq!(state.cursor_status, CursorImageStatus::default_named());
+            // Background app attempting to set a custom cursor surface while locked MUST be ignored!
+            state.cursor_image(&seat, CursorImageStatus::Surface(app_server_surf));
+            assert_eq!(
+                state.cursor_status,
+                CursorImageStatus::default_named(),
+                "non-locker client cursor surface must be rejected while locked"
+            );
+
+            let l1_client_id = state
+                .session_lock
+                .active_client_id()
+                .expect("locker 1 must be active_client_id");
+
+            let l1_comp = l1.compositor.clone().expect("l1 comp");
+            let l1_shm = l1.shm.clone().expect("l1 shm");
+            let l1_out = l1.output.clone().expect("l1 out");
+            let l1_surf = l1_comp.create_surface(&l1_qh, ());
+            let l1_role = l1_lock.get_lock_surface(&l1_surf, &l1_out, &l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            let &(l1_serial, l1_w, l1_h) = l1.configures.last().expect("l1 configure");
+            let (_lf, _lp, l1_buf) =
+                create_solid_shm_buffer(&l1_shm, &l1_qh, l1_w, l1_h, [15, 25, 35, 255]);
+            l1_role.ack_configure(l1_serial);
+            l1_surf.attach(Some(&l1_buf), 0, 0);
+            l1_surf.commit();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert!(
+                state.is_session_lock_secure(),
+                "locker 1 must hold a secure lock before adversarial attacks"
+            );
+
+            // 2. Adversarial Client 2: pipelines `mgr.lock()` + `unlock_and_destroy()` in the
+            //    same flush (the exact Smithay 0.7.0 missing-return 0-day exploit!).
+            let (srv_c2, cli_c2) = UnixStream::pair().expect("rogue client 2 pair");
+            display
+                .handle()
+                .insert_client(srv_c2, Arc::new(ClientState::default()))
+                .expect("insert rogue client 2");
+            let c2_conn = Connection::from_socket(cli_c2).expect("c2 conn");
+            let mut c2_queue = c2_conn.new_event_queue::<TestLockerClient>();
+            let c2_qh = c2_queue.handle();
+            let _c2_reg = c2_conn.display().get_registry(&c2_qh, ());
+            let mut c2 = TestLockerClient::default();
+            pump_pair(&mut display, &mut state, &c2_conn, &mut c2_queue, &mut c2);
+
+            let c2_mgr = c2.lock_manager.clone().expect("c2 lock manager");
+            let rogue_lock = c2_mgr.lock(&c2_qh, ());
+            rogue_lock.unlock_and_destroy();
+            let _ = c2_conn.flush();
+            display
+                .dispatch_clients(&mut state)
+                .expect("dispatch rogue unlock_and_destroy");
+            display
+                .flush_clients()
+                .expect("flush rogue unlock_and_destroy");
+
+            // Session MUST remain strictly Locked, secure, and owned exclusively by Locker 1!
+            assert_eq!(
+                state.core.session_lock_phase(),
+                SessionLockPhase::Locked,
+                "competing client pipelined lock()+unlock_and_destroy() must NEVER unlock session"
+            );
+            assert!(
+                state.is_session_lock_secure(),
+                "is_session_lock_secure() must remain true after competing InvalidUnlock attack"
+            );
+            assert_eq!(
+                state.session_lock.active_client_id(),
+                Some(l1_client_id.clone()),
+                "Locker 1 must retain exclusive lock ownership"
+            );
+
+            // 3. Adversarial Client 3: pipelines `mgr.lock()` + `get_lock_surface()` in the same
+            //    flush to try to hijack Locker 1's output or poison duplicate-output tracking.
+            let (srv_c3, cli_c3) = UnixStream::pair().expect("rogue client 3 pair");
+            display
+                .handle()
+                .insert_client(srv_c3, Arc::new(ClientState::default()))
+                .expect("insert rogue client 3");
+            let c3_conn = Connection::from_socket(cli_c3).expect("c3 conn");
+            let mut c3_queue = c3_conn.new_event_queue::<TestLockerClient>();
+            let c3_qh = c3_queue.handle();
+            let _c3_reg = c3_conn.display().get_registry(&c3_qh, ());
+            let mut c3 = TestLockerClient::default();
+            pump_pair(&mut display, &mut state, &c3_conn, &mut c3_queue, &mut c3);
+
+            let c3_mgr = c3.lock_manager.clone().expect("c3 lock manager");
+            let c3_comp = c3.compositor.clone().expect("c3 comp");
+            let c3_out = c3.output.clone().expect("c3 out");
+            let rogue_lock2 = c3_mgr.lock(&c3_qh, ());
+            let rogue_wl_surf = c3_comp.create_surface(&c3_qh, ());
+            let _rogue_role = rogue_lock2.get_lock_surface(&rogue_wl_surf, &c3_out, &c3_qh, ());
+            pump_pair(&mut display, &mut state, &c3_conn, &mut c3_queue, &mut c3);
+
+            assert_eq!(
+                c3.finished_events, 1,
+                "competing client 3 must receive Finished"
+            );
+            assert_eq!(c3.locked_events, 0);
+            assert!(
+                c3.configures.is_empty(),
+                "competing client 3 inert lock surface must never receive configure"
+            );
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+            assert!(state.is_session_lock_secure());
+            assert_eq!(state.session_lock.active_client_id(), Some(l1_client_id));
+
+            // 4. Locker 1 destroys its lock surface and recreates a new one on the SAME output:
+            //    dead surfaces must be pruned cleanly without false DuplicateOutput errors.
+            l1_role.destroy();
+            l1_surf.destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert!(
+                !state.is_session_lock_secure(),
+                "destroying active lock surface must drop lock security back to solid black"
+            );
+
+            let l1_surf2 = l1_comp.create_surface(&l1_qh, ());
+            let l1_role2 = l1_lock.get_lock_surface(&l1_surf2, &l1_out, &l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            let &(l1_serial2, l1_w2, l1_h2) = l1
+                .configures
+                .last()
+                .expect("recreated lock surface on same output must receive configure");
+            let (_lf2, _lp2, l1_buf2) =
+                create_solid_shm_buffer(&l1_shm, &l1_qh, l1_w2, l1_h2, [40, 50, 60, 255]);
+            l1_role2.ack_configure(l1_serial2);
+            l1_surf2.attach(Some(&l1_buf2), 0, 0);
+            l1_surf2.commit();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert!(
+                state.is_session_lock_secure(),
+                "recreated lock surface on pruned output must restore secure lock"
+            );
+
+            // 5. Legitimate unlock from Locker 1 still succeeds cleanly.
+            l1_lock.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
         }
     }
 }

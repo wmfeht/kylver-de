@@ -465,13 +465,7 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
     match request {
         ControlRequest::Ping => DispatchOutcome::Immediate(ControlResponse::ok("pong")),
         ControlRequest::Status => {
-            let mut snapshot = state.compositor_snapshot();
-            if state.core.is_locked() {
-                snapshot.windows.clear();
-                snapshot.focused_window_id = None;
-                snapshot.overview = None;
-                snapshot.locked = true;
-            }
+            let snapshot = state.public_compositor_snapshot();
             match serde_json::to_value(&snapshot) {
                 Ok(data) => DispatchOutcome::Immediate(ControlResponse::ok_data("status", data)),
                 Err(err) => DispatchOutcome::Immediate(ControlResponse::err(format!(

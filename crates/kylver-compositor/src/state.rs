@@ -54,8 +54,8 @@ use smithay::{
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
     delegate_drm_syncobj, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
-    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_session_lock,
-    delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_keyboard_grab,
     delegate_xwayland_shell,
     desktop::{
@@ -124,7 +124,6 @@ use smithay::{
                 PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
             },
         },
-        session_lock::SessionLockManagerState,
         shell::xdg::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
             XdgShellState, XdgToplevelSurfaceData,
@@ -540,8 +539,6 @@ pub struct KylverState {
     pub relative_pointer_state: RelativePointerManagerState,
     /// `zwp_pointer_constraints_v1` global state (pointer lock & confinement for games).
     pub pointer_constraints_state: PointerConstraintsState,
-    /// `ext_session_lock_manager_v1` global state for compositor-enforced screen locking.
-    pub session_lock_state: SessionLockManagerState,
     /// Runtime `ext-session-lock-v1` session tracker, per-output lock surfaces, and locked key
     /// policy.
     pub session_lock: SessionLockRuntime,
@@ -784,8 +781,7 @@ impl KylverState {
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
-        let session_lock_state =
-            SessionLockManagerState::new::<Self, _>(&display_handle, |_client| true);
+        crate::session_lock::register_session_lock_global(&display_handle);
         let session_lock = SessionLockRuntime::new();
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
@@ -928,7 +924,6 @@ impl KylverState {
             cursor_shape_state,
             relative_pointer_state,
             pointer_constraints_state,
-            session_lock_state,
             session_lock,
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
@@ -1385,6 +1380,24 @@ impl KylverState {
             locked: self.core.is_locked(),
             dpms_on: self.core.is_dpms_on(),
         }
+    }
+
+    /// Builds a security-redacted [`CompositorSnapshot`] suitable for external control IPC and
+    /// session D-Bus consumers.
+    ///
+    /// While the session is locked (`Locking`, `Locked`, or `LockedCrashed`), open window titles,
+    /// app IDs, focused window ID, and overview state are redacted so background processes cannot
+    /// enumerate desktop contents.
+    #[must_use]
+    pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
+        let mut snapshot = self.compositor_snapshot();
+        if self.core.is_locked() {
+            snapshot.windows.clear();
+            snapshot.focused_window_id = None;
+            snapshot.overview = None;
+            snapshot.locked = true;
+        }
+        snapshot
     }
 
     /// Synchronizes live [`crate::shell_supervisor::ShellSupervisor`] ownership mode, status, and
@@ -5992,6 +6005,10 @@ impl XdgShellHandler for KylverState {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.core.is_locked() {
+            surface.send_popup_done();
+            return;
+        }
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };
@@ -6193,6 +6210,16 @@ impl SeatHandler for KylverState {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        if self.core.is_locked() {
+            let Some(lock_client) = self.session_lock.active_client_id() else {
+                return;
+            };
+            if let CursorImageStatus::Surface(ref surf) = image
+                && !surf.client().is_some_and(|c| c.id() == lock_client)
+            {
+                return;
+            }
+        }
         self.cursor_status = image;
         self.needs_redraw = true;
     }
@@ -6297,8 +6324,20 @@ impl ClientDndGrabHandler for KylverState {
         &mut self,
         _source: Option<WlDataSource>,
         icon: Option<WlSurface>,
-        _seat: Seat<Self>,
+        seat: Seat<Self>,
     ) {
+        if self.core.is_locked() {
+            if let Some(pointer) = seat.get_pointer() {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time_ms = self.elapsed_ms();
+                pointer.unset_grab(self, serial, time_ms);
+            }
+            self.dnd_active = false;
+            self.dnd_icon = None;
+            self.needs_redraw = true;
+            debug!("rejected Wayland DnD grab while session is locked");
+            return;
+        }
         self.deactivate_pointer_constraint();
         self.dnd_active = true;
         self.dnd_icon = icon.map(|surface| DndIcon {
@@ -6406,7 +6445,6 @@ delegate_output!(KylverState);
 delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
 delegate_seat!(KylverState);
-delegate_session_lock!(KylverState);
 delegate_data_device!(KylverState);
 delegate_primary_selection!(KylverState);
 delegate_viewporter!(KylverState);

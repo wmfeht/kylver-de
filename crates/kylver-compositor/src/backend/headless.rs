@@ -981,7 +981,9 @@ fn run_loop(
                 .dispatch_clients(&mut data.state)
                 .context("Wayland client dispatch failed")?;
             data.state.ack_headless_shell_frames();
-            data.state.capture.process_headless_captures();
+            if !data.state.core.is_locked() {
+                data.state.capture.process_headless_captures();
+            }
             let _ = data.state.poll_capture_completions();
             if let Some(ref mut srv) = data.ipc {
                 let _ = srv.poll(&mut data.state);
