@@ -1,0 +1,65 @@
+[package]
+name = "kylver-tear-compositor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ash = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+kylver-compositor = { path = "../../crates/kylver-compositor" }
+kylver-core = { path = "../../crates/kylver-core" }
+kylver-gpu = { path = "../../crates/kylver-gpu" }
+kylver-protocol = { path = "../../crates/kylver-protocol", features = ["client", "server"] }
+kylver-ssd = { path = "../../crates/kylver-ssd" }
+kylver-tokens = { path = "../../crates/kylver-tokens" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smithay = { version = "0.7", default-features = false, features = [
+    "wayland_frontend",
+    "desktop",
+    "backend_drm",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "xwayland",
+] }
+tear-host = { git = "https://github.com/anomalyco/tear", tag = "v0.3.1" }
+tempfile = "3"
+wgpu = { version = "30.0", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.rune]
+opt-level = 0
+
+[profile.dev.package.rune-kit]
+opt-level = 0
+
+[profile.dev.package.smithay]
+opt-level = 0
+
+[profile.dev.package.kylver-compositor]
+opt-level = 0
+
+[profile.dev.package.kylver-gpu]
+opt-level = 0
+
+[profile.dev.package.kylver-kit]
+opt-level = 0
+
+[profile.dev.package.kylver-ssd]
+opt-level = 0
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
