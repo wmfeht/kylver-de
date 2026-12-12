@@ -7,7 +7,7 @@
 //! [`kylver_core::Action`] values for the compositor reducer.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -551,8 +551,12 @@ fn build_kylver_api(
     let bind_fn = lua.create_function(move |lua_ctx, (spec, handler): (String, Function)| {
         let chord = KeyChord::parse(&spec).map_err(mlua::Error::RuntimeError)?;
         let key = lua_ctx.create_registry_value(handler)?;
-        if let Ok(mut guard) = bind_pending.lock() {
-            guard.insert(chord, key);
+        let unused_key = match bind_pending.lock() {
+            Ok(mut guard) => guard.insert(chord, key),
+            Err(_) => Some(key),
+        };
+        if let Some(old_key) = unused_key {
+            let _ = lua_ctx.remove_registry_value(old_key);
         }
         Ok(())
     })?;
@@ -563,15 +567,26 @@ fn build_kylver_api(
     let bind_if_unbound_fn =
         lua.create_function(move |lua_ctx, (spec, handler): (String, Function)| {
             let chord = KeyChord::parse(&spec).map_err(mlua::Error::RuntimeError)?;
-            let already_bound = pending_bindings
-                .lock()
-                .is_ok_and(|guard| guard.contains_key(&chord));
-            if already_bound {
+            let skip = match pending_bindings.lock() {
+                Ok(guard) => guard.contains_key(&chord),
+                Err(_) => true,
+            };
+            if skip {
                 return Ok(());
             }
             let key = lua_ctx.create_registry_value(handler)?;
-            if let Ok(mut guard) = pending_bindings.lock() {
-                guard.entry(chord).or_insert(key);
+            let unused_key = match pending_bindings.lock() {
+                Ok(mut guard) => match guard.entry(chord) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(key);
+                        None
+                    }
+                    Entry::Occupied(_) => Some(key),
+                },
+                Err(_) => Some(key),
+            };
+            if let Some(dropped_key) = unused_key {
+                let _ = lua_ctx.remove_registry_value(dropped_key);
             }
             Ok(())
         })?;
