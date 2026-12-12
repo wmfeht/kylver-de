@@ -1607,4 +1607,44 @@ mod tests {
             "quit_session must return false when kylver_shell_manager_v1 is unbound"
         );
     }
+
+    #[test]
+    fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
+        use std::os::unix::net::UnixStream;
+
+        for (advertised_version, expected_bound, expected_quit_session) in
+            [(1_u32, 1_u32, false), (2, 2, true), (3, 2, true)]
+        {
+            let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+            let conn = Connection::from_socket(client_sock).expect("wayland connection");
+            let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+            let qh = queue.handle();
+            let mut state = WaylandShellState::new(qh.clone());
+            let registry = conn.display().get_registry(&qh, ());
+
+            <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name: 1,
+                    interface: "kylver_shell_manager_v1".to_owned(),
+                    version: advertised_version,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+
+            assert_eq!(
+                state.manager_version(),
+                expected_bound,
+                "advertised version {advertised_version} should negotiate manager_version={expected_bound}"
+            );
+            assert_eq!(
+                state.quit_session(),
+                expected_quit_session,
+                "advertised version {advertised_version} should return quit_session={expected_quit_session}"
+            );
+        }
+    }
 }

@@ -161,11 +161,25 @@ impl ShutdownSignalWatcher {
     /// pending [`ReceivedSignal`], if any.
     #[must_use]
     pub fn drain_signal(&self) -> Option<ReceivedSignal> {
+        self.drain_signal_status().0
+    }
+
+    /// Drains all queued wakeup bytes from the self-pipe and returns `(signal, eof)`.
+    ///
+    /// `eof` is `true` when the write end of the pipe has been closed (`read` returned `0`),
+    /// allowing level-triggered `calloop` sources to return `PostAction::Remove` instead of
+    /// busy-spinning.
+    #[must_use]
+    pub fn drain_signal_status(&self) -> (Option<ReceivedSignal>, bool) {
         let mut drained_any = false;
+        let mut eof = false;
         let mut buf = [0_u8; 64];
         loop {
             match (&self.read_end).read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
                 Ok(_) => drained_any = true,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -173,19 +187,18 @@ impl ShutdownSignalWatcher {
             }
         }
 
-        if self.term.swap(false, Ordering::AcqRel) {
-            return Some(ReceivedSignal::Term);
-        }
-        if self.int.swap(false, Ordering::AcqRel) {
-            return Some(ReceivedSignal::Int);
-        }
-        if self.hup.swap(false, Ordering::AcqRel) {
-            return Some(ReceivedSignal::Hup);
-        }
-        if drained_any {
-            return Some(ReceivedSignal::Term);
-        }
-        None
+        let signal = if self.term.swap(false, Ordering::AcqRel) {
+            Some(ReceivedSignal::Term)
+        } else if self.int.swap(false, Ordering::AcqRel) {
+            Some(ReceivedSignal::Int)
+        } else if self.hup.swap(false, Ordering::AcqRel) {
+            Some(ReceivedSignal::Hup)
+        } else if drained_any {
+            Some(ReceivedSignal::Term)
+        } else {
+            None
+        };
+        (signal, eof)
     }
 }
 
@@ -275,5 +288,13 @@ mod tests {
         let _fd = watcher.poll_fd().expect("clone poll_fd");
         assert_eq!(watcher.drain_signal(), None);
         drop(watcher);
+    }
+
+    #[test]
+    fn dropped_trigger_reports_eof_without_spurious_signal() {
+        let (watcher, trigger) = ShutdownSignalWatcher::new_pipe_only().expect("pipe-only watcher");
+        assert_eq!(watcher.drain_signal_status(), (None, false));
+        drop(trigger);
+        assert_eq!(watcher.drain_signal_status(), (None, true));
     }
 }
