@@ -1,0 +1,5 @@
+# managed-by: kylver
+[D-BUS Service]
+Name=org.kylver.Compositor
+Exec=/usr/bin/false
+SystemdService=kylver.service

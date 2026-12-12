@@ -1,20 +1,23 @@
 [Unit]
 Description=Kylver Wayland Compositor
 Documentation=https://github.com/wmfeht/kylver-de
-PartOf=kylver-session.target
-Before=kylver-session.target
+PartOf=graphical-session.target
+Before=graphical-session.target kylver-session.target xdg-desktop-autostart.target
+Wants=graphical-session-pre.target
 After=graphical-session-pre.target
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/kylver
+ExecStart=/usr/bin/kylver --external-shell
+ExecStopPost=-/usr/bin/systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY KYLVER_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE
 Restart=on-failure
-RestartSec=1
-TimeoutStartSec=15
-TimeoutStopSec=10
+RestartSec=1s
+TimeoutStartSec=15s
+TimeoutStopSec=10s
 Environment=XDG_CURRENT_DESKTOP=kylver
 Environment=XDG_SESSION_TYPE=wayland
 Environment=XDG_SESSION_DESKTOP=kylver
+Environment=RUST_LOG=kylver=info,kylver_compositor=info,kylver_gpu=info,kylver_luau=info
 
 [Install]
 WantedBy=kylver-session.target

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Kylver
 Comment=Kylver Wayland Desktop Environment
-Exec=/usr/bin/kylver
+Exec=/usr/bin/kylver --session
 TryExec=/usr/bin/kylver
 Type=Application
 DesktopNames=kylver

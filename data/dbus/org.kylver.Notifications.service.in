@@ -1,0 +1,5 @@
+# managed-by: kylver
+[D-BUS Service]
+Name=org.freedesktop.Notifications
+Exec=@SHELL_BIN@
+SystemdService=kylver-shell.service

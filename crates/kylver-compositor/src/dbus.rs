@@ -1297,6 +1297,16 @@ mod tests {
             target_wants.contains(&"kylver-shell.service"),
             "kylver-session.target must Want kylver-shell.service"
         );
+        assert!(
+            target_wants.contains(&"xdg-desktop-autostart.target"),
+            "kylver-session.target must Want xdg-desktop-autostart.target"
+        );
+        assert!(
+            ini_values(&target, "Unit", "Before").iter().any(|v| v
+                .split_whitespace()
+                .any(|tok| tok == "xdg-desktop-autostart.target")),
+            "kylver-session.target must declare Before=xdg-desktop-autostart.target"
+        );
 
         // 2. systemd/kylver.service
         let compositor_raw = fs::read_to_string(repo_root.join("systemd/kylver.service"))
@@ -1306,17 +1316,24 @@ mod tests {
         assert!(compositor.contains_key("Service"));
         assert_eq!(
             ini_values(&compositor, "Unit", "PartOf"),
-            vec!["kylver-session.target"]
+            vec!["graphical-session.target"]
         );
         assert_eq!(ini_values(&compositor, "Service", "Type"), vec!["notify"]);
         assert_eq!(
             ini_values(&compositor, "Service", "ExecStart"),
-            vec!["/usr/bin/kylver"]
+            vec!["/usr/bin/kylver --external-shell"]
+        );
+        assert!(
+            ini_values(&compositor, "Service", "ExecStopPost")
+                .iter()
+                .any(|v| v.contains("unset-environment") && v.contains("WAYLAND_DISPLAY")),
+            "kylver.service must unset session environment variables in ExecStopPost"
         );
         assert_eq!(
             ini_values(&compositor, "Service", "Restart"),
             vec!["on-failure"]
         );
+        assert_eq!(ini_values(&compositor, "Service", "RestartSec"), vec!["1s"]);
 
         // 3. systemd/kylver-shell.service
         let shell_raw = fs::read_to_string(repo_root.join("systemd/kylver-shell.service"))
@@ -1340,13 +1357,37 @@ mod tests {
                 .any(|v| v.split_whitespace().any(|tok| tok == "kylver.service")),
             "kylver-shell.service must declare BindsTo=kylver.service"
         );
+        let shell_conflicts: Vec<&str> = ini_values(&shell, "Unit", "Conflicts")
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .collect();
+        for conflict in [
+            "mako.service",
+            "dunst.service",
+            "swaync.service",
+            "hokum.service",
+        ] {
+            assert!(
+                shell_conflicts.contains(&conflict),
+                "kylver-shell.service must declare Conflicts with {conflict}"
+            );
+        }
         assert_eq!(ini_values(&shell, "Service", "Type"), vec!["notify"]);
         assert_eq!(
             ini_values(&shell, "Service", "ExecStart"),
             vec!["/usr/bin/kylver-shell"]
         );
         assert_eq!(ini_values(&shell, "Service", "Restart"), vec!["on-failure"]);
-        assert_eq!(ini_values(&shell, "Service", "RestartSec"), vec!["1"]);
+        assert_eq!(ini_values(&shell, "Service", "RestartSec"), vec!["1s"]);
+        let shell_envs = ini_values(&shell, "Service", "Environment");
+        assert!(
+            shell_envs.contains(&"MALLOC_ARENA_MAX=2"),
+            "kylver-shell.service must set MALLOC_ARENA_MAX=2"
+        );
+        assert!(
+            shell_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
+            "kylver-shell.service must set MALLOC_MMAP_THRESHOLD_=131072"
+        );
 
         // 4. data/kylver.desktop
         let desktop_raw = fs::read_to_string(repo_root.join("data/kylver.desktop"))
@@ -1359,6 +1400,10 @@ mod tests {
         );
         assert_eq!(
             ini_values(&desktop, "Desktop Entry", "Exec"),
+            vec!["/usr/bin/kylver --session"]
+        );
+        assert_eq!(
+            ini_values(&desktop, "Desktop Entry", "TryExec"),
             vec!["/usr/bin/kylver"]
         );
         assert_eq!(
@@ -1368,6 +1413,33 @@ mod tests {
         assert_eq!(
             ini_values(&desktop, "Desktop Entry", "DesktopNames"),
             vec!["kylver"]
+        );
+
+        // 5. data/dbus/*.service.in
+        let notif_dbus_raw =
+            fs::read_to_string(repo_root.join("data/dbus/org.kylver.Notifications.service.in"))
+                .expect("read data/dbus/org.kylver.Notifications.service.in");
+        let notif_dbus = parse_ini_sections(&notif_dbus_raw);
+        assert_eq!(
+            ini_values(&notif_dbus, "D-BUS Service", "Name"),
+            vec!["org.freedesktop.Notifications"]
+        );
+        assert_eq!(
+            ini_values(&notif_dbus, "D-BUS Service", "SystemdService"),
+            vec!["kylver-shell.service"]
+        );
+
+        let comp_dbus_raw =
+            fs::read_to_string(repo_root.join("data/dbus/org.kylver.Compositor.service.in"))
+                .expect("read data/dbus/org.kylver.Compositor.service.in");
+        let comp_dbus = parse_ini_sections(&comp_dbus_raw);
+        assert_eq!(
+            ini_values(&comp_dbus, "D-BUS Service", "Name"),
+            vec!["org.kylver.Compositor"]
+        );
+        assert_eq!(
+            ini_values(&comp_dbus, "D-BUS Service", "SystemdService"),
+            vec!["kylver.service"]
         );
     }
 }

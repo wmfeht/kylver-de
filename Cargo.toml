@@ -27,6 +27,9 @@ members = [
     "crates/kylver-settings",
     "crates/kylver-shell-harness",
     "crates/kylverctl",
+
+    # Workspace tooling — Pure-Rust installer & packaging tasks
+    "crates/xtask",
 ]
 
 [workspace.package]
