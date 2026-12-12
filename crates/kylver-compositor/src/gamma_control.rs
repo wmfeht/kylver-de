@@ -86,6 +86,9 @@ pub enum GammaLutError {
     },
     /// Non-regular file descriptor would block before supplying all required gamma bytes.
     WouldBlock,
+    /// File descriptor refers to an unsupported file type (e.g. character/block device, directory,
+    /// or symlink) rather than a regular file, `memfd`, pipe, or socket.
+    UnsupportedFileType,
     /// Underlying OS error while inspecting or reading the gamma table file descriptor.
     Io(String),
 }
@@ -104,6 +107,9 @@ impl fmt::Display for GammaLutError {
             Self::WouldBlock => {
                 f.write_str("gamma LUT file descriptor blocked before delivering complete table")
             }
+            Self::UnsupportedFileType => f.write_str(
+                "gamma LUT file descriptor must be a regular file, memfd, pipe, or socket",
+            ),
             Self::Io(msg) => write!(f, "failed to read gamma LUT file descriptor: {msg}"),
         }
     }
@@ -219,105 +225,117 @@ fn decode_u16_channel(bytes: &[u8], count: usize) -> Vec<u16> {
 /// Safely reads and validates a `zwlr_gamma_control_v1::set_gamma` file descriptor without ever
 /// blocking the compositor main loop or allocating beyond [`MAX_GAMMA_LUT_SIZE`].
 ///
-/// - Regular files / `memfd`s are checked via `fstat` for exact byte length `3 * size * 2` and
-///   read starting at offset `0` via `FileExt::read_at` (independent of the caller's seek cursor),
-///   plus a trailing 1-byte probe to reject concurrent growth.
-/// - Non-regular descriptors (e.g. pipes) are switched to `O_NONBLOCK` and read with a strict
-///   `expected + 1` byte bound.
+/// Only the following descriptor types are accepted:
+/// - `FileType::RegularFile` (`memfd` / regular files): checked via `fstat` for exact byte length
+///   `3 * size * 2` and read starting at offset `0` via `FileExt::read_at` (independent of the
+///   caller's seek cursor), plus a trailing 1-byte probe to reject concurrent growth.
+/// - `FileType::Fifo | FileType::Socket` (pipes / Unix sockets): switched to `O_NONBLOCK` and read
+///   with a strict `expected + 1` byte bound.
+/// - All other file types (`CharacterDevice`, `BlockDevice`, `Directory`, `Symlink`, `Unknown`)
+///   are rejected immediately with [`GammaLutError::UnsupportedFileType`] before any `fcntl` or
+///   `read` syscall.
 ///
 /// # Errors
-/// Returns a [`GammaLutError`] if `size` is invalid, the descriptor is short/oversized/blocking,
-/// or reading fails.
+/// Returns a [`GammaLutError`] if `size` is invalid, the descriptor has an unsupported file type,
+/// is short/oversized/blocking, or reading fails.
 pub fn read_gamma_lut_from_fd(fd: OwnedFd, size: usize) -> Result<GammaLut, GammaLutError> {
     let expected = expected_gamma_byte_len(size)?;
     let stat = fstat(&fd).map_err(|err| GammaLutError::Io(err.to_string()))?;
     let file_type = FileType::from_raw_mode(stat.st_mode);
 
-    if file_type == FileType::RegularFile {
-        let actual_u64 =
-            u64::try_from(stat.st_size).map_err(|_| GammaLutError::InvalidByteLength {
-                expected,
-                actual: 0,
-            })?;
-        let expected_u64 = u64::try_from(expected).unwrap_or(u64::MAX);
-        if actual_u64 != expected_u64 {
-            return Err(GammaLutError::InvalidByteLength {
-                expected,
-                actual: usize::try_from(actual_u64).unwrap_or(usize::MAX),
-            });
-        }
-
-        let file = File::from(fd);
-        let mut buf = vec![0_u8; expected];
-        let mut offset = 0usize;
-        while offset < expected {
-            match file.read_at(
-                &mut buf[offset..],
-                u64::try_from(offset).unwrap_or(u64::MAX),
-            ) {
-                Ok(0) => {
-                    return Err(GammaLutError::InvalidByteLength {
-                        expected,
-                        actual: offset,
-                    });
-                }
-                Ok(n) => offset += n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(GammaLutError::Io(err.to_string())),
+    match file_type {
+        FileType::RegularFile => {
+            let actual_u64 =
+                u64::try_from(stat.st_size).map_err(|_| GammaLutError::InvalidByteLength {
+                    expected,
+                    actual: 0,
+                })?;
+            let expected_u64 = u64::try_from(expected).unwrap_or(u64::MAX);
+            if actual_u64 != expected_u64 {
+                return Err(GammaLutError::InvalidByteLength {
+                    expected,
+                    actual: usize::try_from(actual_u64).unwrap_or(usize::MAX),
+                });
             }
-        }
 
-        // Probe one byte past `expected` so a concurrently grown memfd cannot slip past `fstat`.
-        let mut extra = [0_u8; 1];
-        loop {
-            match file.read_at(&mut extra, expected_u64) {
-                Ok(0) => break,
-                Ok(n) => {
-                    return Err(GammaLutError::InvalidByteLength {
-                        expected,
-                        actual: expected.saturating_add(n),
-                    });
+            let file = File::from(fd);
+            let mut buf = vec![0_u8; expected];
+            let mut offset = 0usize;
+            while offset < expected {
+                match file.read_at(
+                    &mut buf[offset..],
+                    u64::try_from(offset).unwrap_or(u64::MAX),
+                ) {
+                    Ok(0) => {
+                        return Err(GammaLutError::InvalidByteLength {
+                            expected,
+                            actual: offset,
+                        });
+                    }
+                    Ok(n) => offset += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(GammaLutError::Io(err.to_string())),
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(GammaLutError::Io(err.to_string())),
             }
-        }
 
-        return GammaLut::from_bytes(size, &buf);
-    }
-
-    // Non-regular descriptor: enforce `O_NONBLOCK` and bounded read of `expected + 1` bytes.
-    let flags = fcntl_getfl(&fd).map_err(|err| GammaLutError::Io(err.to_string()))?;
-    if !flags.contains(OFlags::NONBLOCK) {
-        fcntl_setfl(&fd, flags | OFlags::NONBLOCK)
-            .map_err(|err| GammaLutError::Io(err.to_string()))?;
-    }
-
-    let mut buf = vec![0_u8; expected + 1];
-    let mut total = 0usize;
-    while total < buf.len() {
-        match rustix_read(&fd, &mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(Errno::INTR) => continue,
-            Err(Errno::AGAIN) => {
-                if total < expected {
-                    return Err(GammaLutError::WouldBlock);
+            // Probe one byte past `expected` so a concurrently grown memfd cannot slip past `fstat`.
+            let mut extra = [0_u8; 1];
+            loop {
+                match file.read_at(&mut extra, expected_u64) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        return Err(GammaLutError::InvalidByteLength {
+                            expected,
+                            actual: expected.saturating_add(n),
+                        });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(GammaLutError::Io(err.to_string())),
                 }
-                break;
             }
-            Err(err) => return Err(GammaLutError::Io(err.to_string())),
+
+            GammaLut::from_bytes(size, &buf)
         }
-    }
+        FileType::Fifo | FileType::Socket => {
+            // Stream descriptor: enforce `O_NONBLOCK` and bounded read of `expected + 1` bytes.
+            let flags = fcntl_getfl(&fd).map_err(|err| GammaLutError::Io(err.to_string()))?;
+            if !flags.contains(OFlags::NONBLOCK) {
+                fcntl_setfl(&fd, flags | OFlags::NONBLOCK)
+                    .map_err(|err| GammaLutError::Io(err.to_string()))?;
+            }
 
-    if total != expected {
-        return Err(GammaLutError::InvalidByteLength {
-            expected,
-            actual: total,
-        });
-    }
+            let mut buf = vec![0_u8; expected + 1];
+            let mut total = 0usize;
+            while total < buf.len() {
+                match rustix_read(&fd, &mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(Errno::INTR) => continue,
+                    Err(Errno::AGAIN) => {
+                        if total < expected {
+                            return Err(GammaLutError::WouldBlock);
+                        }
+                        break;
+                    }
+                    Err(err) => return Err(GammaLutError::Io(err.to_string())),
+                }
+            }
 
-    GammaLut::from_bytes(size, &buf[..expected])
+            if total != expected {
+                return Err(GammaLutError::InvalidByteLength {
+                    expected,
+                    actual: total,
+                });
+            }
+
+            GammaLut::from_bytes(size, &buf[..expected])
+        }
+        FileType::CharacterDevice
+        | FileType::BlockDevice
+        | FileType::Directory
+        | FileType::Symlink
+        | FileType::Unknown => Err(GammaLutError::UnsupportedFileType),
+    }
 }
 
 /// Hardware gamma LUT update queued on [`GammaControlState`] for the active backend to apply.
@@ -487,12 +505,24 @@ impl GammaControlState {
 
     /// Sets the hardware gamma LUT ramp length for `output_id` (`0` marks gamma control as
     /// unsupported on that output, causing `get_gamma_control` to immediately emit `failed`).
-    pub fn set_output_gamma_size(&mut self, output_id: OutputId, gamma_size: u32) {
+    ///
+    /// Revokes the active `zwlr_gamma_control_v1` owner (sending `failed`, queueing
+    /// [`PendingGammaUpdate::Reset`], and marking Night Light resume needed) whenever `gamma_size`
+    /// is unsupported (`0` or `> MAX_GAMMA_LUT_SIZE`) or differs from the ramp size previously
+    /// advertised to that owner. Returns `true` if an active owner was revoked.
+    pub fn set_output_gamma_size(&mut self, output_id: OutputId, gamma_size: u32) -> bool {
         self.output_gamma_sizes.insert(output_id, gamma_size);
-        if gamma_size == 0 || usize::try_from(gamma_size).unwrap_or(usize::MAX) > MAX_GAMMA_LUT_SIZE
-        {
-            let _ = self.revoke_owner(output_id);
+        let new_size = usize::try_from(gamma_size).unwrap_or(usize::MAX);
+        let unsupported = new_size == 0 || new_size > MAX_GAMMA_LUT_SIZE;
+        let owner_size_mismatch = self
+            .active_owners
+            .get(&output_id)
+            .and_then(|owner| self.controls.get(&owner.id))
+            .is_some_and(|rec| rec.gamma_size != new_size);
+        if unsupported || owner_size_mismatch {
+            return self.revoke_owner(output_id);
         }
+        false
     }
 
     /// Returns the advertised gamma ramp length for `output_id`.
@@ -1487,5 +1517,120 @@ mod tests {
             Some(PendingGammaUpdate::Reset)
         );
         assert!(comp.outputs.get(out2).expect("out2").enabled);
+    }
+
+    #[test]
+    fn read_gamma_lut_rejects_character_device_and_directory_fds_immediately() {
+        // `/dev/zero` is an infinite CharacterDevice and must be rejected before fcntl/read.
+        let dev_zero = File::open("/dev/zero").expect("open /dev/zero");
+        assert_eq!(
+            read_gamma_lut_from_fd(OwnedFd::from(dev_zero), 256),
+            Err(GammaLutError::UnsupportedFileType)
+        );
+
+        // A directory FD must also be rejected immediately with UnsupportedFileType.
+        let dir = File::open("/tmp").expect("open /tmp directory");
+        assert_eq!(
+            read_gamma_lut_from_fd(OwnedFd::from(dir), 256),
+            Err(GammaLutError::UnsupportedFileType)
+        );
+    }
+
+    #[test]
+    fn wayland_gamma_control_revokes_owner_when_gamma_size_changes() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-gamma-resize-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let out_id = comp.primary_output().expect("primary output").id;
+
+        let mut c1 = ClientHarness::connect(&mut display);
+        c1.pump(&mut display, &mut comp);
+        let mgr1 = c1.bind_gamma_manager();
+        let (ctrl1, log1) = c1.get_gamma_control(mgr1);
+        c1.pump(&mut display, &mut comp);
+        assert_eq!(
+            log1.lock().expect("lock").gamma_size,
+            Some(DEFAULT_GAMMA_LUT_SIZE)
+        );
+
+        // Upload a valid 256-entry LUT so `gamma_controlled` is `true`.
+        let lut = GammaLut::identity(DEFAULT_GAMMA_LUT_SIZE as usize);
+        let mut raw = Vec::with_capacity(lut.size * 6);
+        for &v in &lut.red {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        for &v in &lut.green {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        for &v in &lut.blue {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        let fd = make_memfd_with_bytes("gamma-256", &raw);
+        let _ = c1
+            .conn
+            .backend()
+            .send_request(
+                Message {
+                    sender_id: ctrl1,
+                    opcode: 0,
+                    args: [Argument::Fd(fd.as_raw_fd())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send set_gamma");
+        c1.pump(&mut display, &mut comp);
+        drop(fd);
+
+        assert!(comp.outputs.get(out_id).expect("out").info.gamma_controlled);
+        let _ = comp.take_pending_gamma_updates();
+
+        // Changing hardware gamma size from 256 -> 1024 must revoke the active 256-entry owner.
+        comp.set_output_gamma_size(out_id, 1024);
+        c1.pump(&mut display, &mut comp);
+
+        assert!(
+            log1.lock().expect("lock").failed,
+            "gamma_size change 256 -> 1024 must send failed to active owner"
+        );
+        assert!(!comp.gamma_control.has_owner(out_id));
+        assert!(
+            !comp.outputs.get(out_id).expect("out").info.gamma_controlled,
+            "gamma_controlled must be cleared on revocation"
+        );
+        assert!(
+            !comp
+                .compositor_snapshot()
+                .outputs
+                .iter()
+                .find(|o| o.name == "kylver-0")
+                .expect("snapshot output")
+                .gamma_controlled
+        );
+        assert_eq!(
+            comp.take_pending_gamma_update_for(out_id),
+            Some(PendingGammaUpdate::Reset)
+        );
+        assert_eq!(
+            comp.gamma_control.take_night_light_resume_needed(),
+            vec![out_id]
+        );
+
+        // A new client immediately receives the updated 1024 gamma_size.
+        let mut c2 = ClientHarness::connect(&mut display);
+        c2.pump(&mut display, &mut comp);
+        let mgr2 = c2.bind_gamma_manager();
+        let (_ctrl2, log2) = c2.get_gamma_control(mgr2);
+        c2.pump(&mut display, &mut comp);
+        assert_eq!(log2.lock().expect("lock").gamma_size, Some(1024));
+        assert!(!log2.lock().expect("lock").failed);
     }
 }

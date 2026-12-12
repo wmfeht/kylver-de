@@ -3037,6 +3037,22 @@ impl KylverState {
         output_management::sync_outputs(self);
     }
 
+    /// Updates the advertised hardware CRTC gamma LUT size for output `id` (`0` marks gamma
+    /// control unsupported on that output).
+    ///
+    /// If an active `zwlr_gamma_control_v1` client is revoked because `gamma_size` is unsupported
+    /// or changed from the ramp size previously advertised to that client, clears
+    /// `gamma_controlled`, refreshes shell snapshots, and marks a redraw.
+    pub fn set_output_gamma_size(&mut self, id: OutputId, gamma_size: u32) {
+        if self.gamma_control.set_output_gamma_size(id, gamma_size) {
+            if let Some(managed) = self.outputs.get_mut(id) {
+                managed.info.gamma_controlled = false;
+            }
+            self.push_shell_state_snapshot();
+            self.needs_redraw = true;
+        }
+    }
+
     /// Drains all queued per-output [`PendingGammaUpdate`]s produced by `zwlr_gamma_control_v1`.
     #[must_use]
     pub fn take_pending_gamma_updates(

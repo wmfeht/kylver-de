@@ -4,7 +4,13 @@
 //!
 //! This module is 100% safe Rust (zero `unsafe`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use kylver_core::OutputId;
 use kylver_protocol::ipc::{OutputModeSummary, OutputSummary};
@@ -44,12 +50,17 @@ pub struct OutputManagerId(u64);
 pub struct OutputConfigId(u64);
 
 /// Wayland resource user data attached to each `zwlr_output_head_v1`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct OutputHeadData {
     /// Owning manager instance.
     pub manager_id: OutputManagerId,
     /// Stable compositor output identifier represented by this head.
     pub output_id: OutputId,
+    /// Monotonic generation uniquely identifying this head instance even if `output_id` is
+    /// recreated after an identity change.
+    pub head_generation: u64,
+    /// Set to `true` once `zwlr_output_head_v1::finished` has been emitted for this head.
+    finished: Arc<AtomicBool>,
 }
 
 /// Canonical `(width, height, refresh_mhz)` tuple identifying a single `zwlr_output_mode_v1`.
@@ -70,6 +81,8 @@ pub struct OutputModeData {
     pub manager_id: OutputManagerId,
     /// Stable compositor output identifier owning this mode.
     pub output_id: OutputId,
+    /// Head generation owning this mode resource.
+    pub head_generation: u64,
     /// Physical mode dimensions and refresh rate.
     pub spec: ModeSpec,
 }
@@ -83,6 +96,8 @@ pub struct OutputConfigHeadData {
     pub manager_id: OutputManagerId,
     /// Target compositor output identifier.
     pub output_id: OutputId,
+    /// Target head generation (for validating `set_mode` ownership).
+    pub head_generation: u64,
 }
 
 /// Converts a positive Wayland fixed-point output scale into Kylver's 1/120th `scale_120` unit
@@ -224,6 +239,8 @@ struct BoundMode {
 
 struct BoundHead {
     resource: ZwlrOutputHeadV1,
+    head_generation: u64,
+    finished: Arc<AtomicBool>,
     modes: Vec<BoundMode>,
     last_sent: OutputHeadSnapshot,
 }
@@ -264,6 +281,7 @@ struct PendingConfiguration {
     serial: u32,
     used: bool,
     foreign_head_error: bool,
+    stale_head_error: bool,
     heads: BTreeMap<OutputId, ConfiguredHead>,
 }
 
@@ -272,6 +290,7 @@ pub struct OutputManagementState {
     serial: u32,
     next_manager_id: u64,
     next_config_id: u64,
+    next_head_generation: u64,
     suppress_sync: bool,
     last_snapshot: BTreeMap<OutputId, OutputHeadSnapshot>,
     managers: HashMap<OutputManagerId, BoundManager>,
@@ -293,6 +312,7 @@ impl OutputManagementState {
             serial: 1,
             next_manager_id: 1,
             next_config_id: 1,
+            next_head_generation: 1,
             suppress_sync: false,
             last_snapshot: BTreeMap::new(),
             managers: HashMap::new(),
@@ -329,6 +349,12 @@ impl OutputManagementState {
         self.managers.len()
     }
 
+    /// Returns the number of currently tracked live `zwlr_output_configuration_v1` objects.
+    #[must_use]
+    pub fn active_config_count(&self) -> usize {
+        self.configs.len()
+    }
+
     fn bump_serial(&mut self) -> u32 {
         let next = self.serial.wrapping_add(1);
         self.serial = if next == 0 { 1 } else { next };
@@ -345,6 +371,12 @@ impl OutputManagementState {
         let id = OutputConfigId(self.next_config_id);
         self.next_config_id = self.next_config_id.wrapping_add(1).max(1);
         id
+    }
+
+    fn allocate_head_generation(&mut self) -> u64 {
+        let gen_id = self.next_head_generation;
+        self.next_head_generation = self.next_head_generation.wrapping_add(1).max(1);
+        gen_id
     }
 }
 
@@ -366,6 +398,7 @@ pub fn sync_outputs(state: &mut KylverState) {
     let serial = state.output_management.bump_serial();
     state.output_management.last_snapshot = current.clone();
     let dhandle = state.display_handle.clone();
+    let mut next_head_gen = state.output_management.next_head_generation;
 
     let mut disconnected = Vec::new();
     for (&manager_id, bound) in &mut state.output_management.managers {
@@ -374,16 +407,27 @@ pub fn sync_outputs(state: &mut KylverState) {
             continue;
         };
 
-        sync_single_manager(manager_id, bound, &current, &dhandle, &client, serial);
+        sync_single_manager(
+            manager_id,
+            bound,
+            &current,
+            &dhandle,
+            &client,
+            serial,
+            &mut next_head_gen,
+        );
     }
+    state.output_management.next_head_generation = next_head_gen;
 
     for manager_id in disconnected {
         state.output_management.managers.remove(&manager_id);
-        state
-            .output_management
-            .configs
-            .retain(|_, cfg| cfg.manager_id != manager_id);
     }
+    // Only drop configurations whose client actually disconnected; configurations created before
+    // `zwlr_output_manager_v1::stop` remain live until tested/applied/destroyed.
+    state
+        .output_management
+        .configs
+        .retain(|_, cfg| cfg.resource.client().is_some());
 }
 
 fn sync_single_manager(
@@ -393,6 +437,7 @@ fn sync_single_manager(
     dhandle: &DisplayHandle,
     client: &Client,
     serial: u32,
+    next_head_gen: &mut u64,
 ) {
     let mut changed = false;
 
@@ -410,6 +455,7 @@ fn sync_single_manager(
 
     for out_id in to_remove {
         if let Some(existing) = bound.heads.remove(&out_id) {
+            existing.finished.store(true, Ordering::Relaxed);
             for mode in existing.modes {
                 mode.resource.finished();
             }
@@ -424,11 +470,21 @@ fn sync_single_manager(
             if update_bound_head(manager_id, out_id, existing, snap, dhandle, client) {
                 changed = true;
             }
-        } else if let Some(new_head) =
-            create_bound_head(manager_id, out_id, &bound.resource, snap, dhandle, client)
-        {
-            bound.heads.insert(out_id, new_head);
-            changed = true;
+        } else {
+            let head_generation = *next_head_gen;
+            *next_head_gen = next_head_gen.wrapping_add(1).max(1);
+            if let Some(new_head) = create_bound_head(
+                manager_id,
+                out_id,
+                head_generation,
+                &bound.resource,
+                snap,
+                dhandle,
+                client,
+            ) {
+                bound.heads.insert(out_id, new_head);
+                changed = true;
+            }
         }
     }
 
@@ -440,12 +496,14 @@ fn sync_single_manager(
 fn create_bound_head(
     manager_id: OutputManagerId,
     output_id: OutputId,
+    head_generation: u64,
     manager: &ZwlrOutputManagerV1,
     snap: &OutputHeadSnapshot,
     dhandle: &DisplayHandle,
     client: &Client,
 ) -> Option<BoundHead> {
     let head_version = manager.version();
+    let finished = Arc::new(AtomicBool::new(false));
     let head_res = client
         .create_resource::<ZwlrOutputHeadV1, OutputHeadData, KylverState>(
             dhandle,
@@ -453,6 +511,8 @@ fn create_bound_head(
             OutputHeadData {
                 manager_id,
                 output_id,
+                head_generation,
+                finished: Arc::clone(&finished),
             },
         )
         .ok()?;
@@ -483,6 +543,7 @@ fn create_bound_head(
         if let Some(bm) = create_bound_mode(
             manager_id,
             output_id,
+            head_generation,
             &head_res,
             spec,
             idx == 0,
@@ -509,6 +570,8 @@ fn create_bound_head(
 
     Some(BoundHead {
         resource: head_res,
+        head_generation,
+        finished,
         modes: bound_modes,
         last_sent: snap.clone(),
     })
@@ -521,6 +584,7 @@ fn create_bound_head(
 fn create_bound_mode(
     manager_id: OutputManagerId,
     output_id: OutputId,
+    head_generation: u64,
     head_res: &ZwlrOutputHeadV1,
     spec: ModeSpec,
     preferred: bool,
@@ -535,6 +599,7 @@ fn create_bound_mode(
             OutputModeData {
                 manager_id,
                 output_id,
+                head_generation,
                 spec,
             },
         )
@@ -589,6 +654,7 @@ fn update_bound_head(
                 && let Some(bm) = create_bound_mode(
                     manager_id,
                     output_id,
+                    existing.head_generation,
                     &existing.resource,
                     spec,
                     idx == 0,
@@ -654,6 +720,12 @@ enum ValidationOutcome {
 fn validate_configuration(state: &KylverState, config: &PendingConfiguration) -> ValidationOutcome {
     if config.serial != state.output_management.serial {
         return ValidationOutcome::Cancelled;
+    }
+
+    if config.stale_head_error {
+        return ValidationOutcome::Failed(
+            "configuration referenced a finished or stale head".to_owned(),
+        );
     }
 
     // Spec: omitting any currently known head is a protocol error (`unconfigured_head`).
@@ -848,6 +920,82 @@ fn validate_configuration(state: &KylverState, config: &PendingConfiguration) ->
     ValidationOutcome::Valid(planned)
 }
 
+/// Returns the dependency-safe ordering rank for applying or rolling back an output summary:
+/// 1. `0`: independent enabled heads (`enabled && mirror_of.is_none()`),
+/// 2. `1`: mirrored enabled heads (`enabled && mirror_of.is_some()`),
+/// 3. `2`: disabled heads (`!enabled`).
+///
+/// Applying or restoring heads in ascending rank guarantees that independent outputs are always
+/// active before mirrors attach to them and before other outputs are disabled, avoiding transient
+/// "cannot disable the last active monitor" or "cannot mirror disabled monitor" errors mid-batch.
+fn restoration_order_rank(summary: &OutputSummary) -> u8 {
+    if summary.enabled && summary.mirror_of.is_none() {
+        0
+    } else if summary.enabled {
+        1
+    } else {
+        2
+    }
+}
+
+/// Applies `planned` output reconfigurations atomically in dependency order, rolling back any
+/// already-applied heads in dependency-safe [`restoration_order_rank`] order on partial failure.
+///
+/// Returns the pre-apply `(OutputId, OutputSummary)` snapshots on success so the caller can diff
+/// which outputs changed.
+fn apply_planned_outputs(
+    state: &mut KylverState,
+    planned: &mut [PlannedHeadUpdate],
+) -> Result<Vec<(OutputId, OutputSummary)>, String> {
+    planned.sort_by_key(|p| restoration_order_rank(&p.next_summary));
+
+    let rollback: Vec<(OutputId, OutputSummary)> = planned
+        .iter()
+        .filter_map(|p| {
+            state
+                .outputs
+                .get(p.output_id)
+                .map(|m| (p.output_id, m.info.clone()))
+        })
+        .collect();
+
+    state.output_management.suppress_sync = true;
+    let mut apply_err: Option<String> = None;
+    let mut applied_ids: Vec<OutputId> = Vec::with_capacity(planned.len());
+
+    for item in planned.iter() {
+        if let Err(err) = state.reconfigure_output(item.output_id, item.next_summary.clone()) {
+            apply_err = Some(err);
+            break;
+        }
+        applied_ids.push(item.output_id);
+    }
+
+    if let Some(err) = apply_err {
+        warn!(error = %err, "atomic zwlr_output_configuration_v1::apply failed; rolling back");
+        let applied_set: BTreeSet<OutputId> = applied_ids.into_iter().collect();
+        let mut to_restore: Vec<(OutputId, OutputSummary)> = rollback
+            .into_iter()
+            .filter(|(id, _)| applied_set.contains(id))
+            .collect();
+        to_restore.sort_by_key(|(_, prev)| restoration_order_rank(prev));
+        for (out_id, prev_summary) in to_restore {
+            if let Err(rb_err) = state.reconfigure_output(out_id, prev_summary) {
+                warn!(
+                    ?out_id,
+                    error = %rb_err,
+                    "unexpected failure while rolling back output during zwlr_output_configuration_v1::apply"
+                );
+            }
+        }
+        state.output_management.suppress_sync = false;
+        return Err(err);
+    }
+
+    state.output_management.suppress_sync = false;
+    Ok(rollback)
+}
+
 fn handle_config_commit(
     state: &mut KylverState,
     resource: &ZwlrOutputConfigurationV1,
@@ -895,43 +1043,13 @@ fn handle_config_commit(
                 return;
             }
 
-            // Apply enabled heads first, then disabled heads so swapping the sole active monitor
-            // never trips the "cannot disable last active monitor" guard mid-batch.
-            planned.sort_by_key(|p| !p.next_summary.enabled);
-
-            let rollback: Vec<(OutputId, OutputSummary)> = planned
-                .iter()
-                .filter_map(|p| {
-                    state
-                        .outputs
-                        .get(p.output_id)
-                        .map(|m| (p.output_id, m.info.clone()))
-                })
-                .collect();
-
-            state.output_management.suppress_sync = true;
-            let mut apply_err: Option<String> = None;
-            let mut applied_count = 0usize;
-
-            for item in &planned {
-                if let Err(err) =
-                    state.reconfigure_output(item.output_id, item.next_summary.clone())
-                {
-                    apply_err = Some(err);
-                    break;
+            let rollback = match apply_planned_outputs(state, &mut planned) {
+                Ok(rollback) => rollback,
+                Err(_) => {
+                    resource.failed();
+                    return;
                 }
-                applied_count += 1;
-            }
-
-            if let Some(err) = apply_err {
-                warn!(error = %err, "atomic zwlr_output_configuration_v1::apply failed; rolling back");
-                for (out_id, prev_summary) in rollback.into_iter().take(applied_count) {
-                    let _ = state.reconfigure_output(out_id, prev_summary);
-                }
-                state.output_management.suppress_sync = false;
-                resource.failed();
-                return;
-            }
+            };
 
             for item in &planned {
                 let changed = rollback
@@ -973,7 +1091,6 @@ fn handle_config_commit(
                 }
             }
 
-            state.output_management.suppress_sync = false;
             resource.succeeded();
             sync_outputs(state);
         }
@@ -993,6 +1110,10 @@ impl GlobalDispatch<ZwlrOutputManagerV1, ()> for KylverState {
         _global_data: &(),
         data_init: &mut DataInit<'_, Self>,
     ) {
+        // Flush any pending output changes to already-bound managers before binding the new
+        // manager so existing clients are never starved.
+        sync_outputs(state);
+
         let manager_id = state.output_management.allocate_manager_id();
         let manager_res = data_init.init(resource, manager_id);
 
@@ -1002,9 +1123,16 @@ impl GlobalDispatch<ZwlrOutputManagerV1, ()> for KylverState {
 
         let mut heads = BTreeMap::new();
         for (&out_id, snap) in &current {
-            if let Some(bound_head) =
-                create_bound_head(manager_id, out_id, &manager_res, snap, handle, client)
-            {
+            let head_generation = state.output_management.allocate_head_generation();
+            if let Some(bound_head) = create_bound_head(
+                manager_id,
+                out_id,
+                head_generation,
+                &manager_res,
+                snap,
+                handle,
+                client,
+            ) {
                 heads.insert(out_id, bound_head);
             }
         }
@@ -1042,6 +1170,7 @@ impl Dispatch<ZwlrOutputManagerV1, OutputManagerId> for KylverState {
                         serial,
                         used: false,
                         foreign_head_error: false,
+                        stale_head_error: false,
                         heads: BTreeMap::new(),
                     },
                 );
@@ -1060,11 +1189,9 @@ impl Dispatch<ZwlrOutputManagerV1, OutputManagerId> for KylverState {
         _resource: &ZwlrOutputManagerV1,
         manager_id: &OutputManagerId,
     ) {
+        // Keep live `zwlr_output_configuration_v1` objects created prior to `stop()`; each
+        // configuration cleans up via `ZwlrOutputConfigurationV1::destroyed` / `Request::Destroy`.
         state.output_management.managers.remove(manager_id);
-        state
-            .output_management
-            .configs
-            .retain(|_, cfg| cfg.manager_id != *manager_id);
     }
 }
 
@@ -1103,10 +1230,28 @@ impl Dispatch<ZwlrOutputModeV1, OutputModeData> for KylverState {
         if matches!(request, zwlr_output_mode_v1::Request::Release)
             && let Some(bound) = state.output_management.managers.get_mut(&data.manager_id)
             && let Some(head) = bound.heads.get_mut(&data.output_id)
+            && head.head_generation == data.head_generation
         {
             head.modes.retain(|m| m.resource.id() != resource.id());
         }
     }
+}
+
+fn is_head_stale(
+    state: &KylverState,
+    manager_id: OutputManagerId,
+    head: &ZwlrOutputHeadV1,
+    head_data: &OutputHeadData,
+) -> bool {
+    if head_data.finished.load(Ordering::Relaxed) {
+        return true;
+    }
+    if let Some(bound) = state.output_management.managers.get(&manager_id) {
+        return !bound.heads.get(&head_data.output_id).is_some_and(|h| {
+            h.resource.id() == head.id() && h.head_generation == head_data.head_generation
+        });
+    }
+    false
 }
 
 impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigId> for KylverState {
@@ -1121,21 +1266,34 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigId> for KylverState {
     ) {
         match request {
             zwlr_output_configuration_v1::Request::EnableHead { id, head } => {
-                let head_data = head
-                    .data::<OutputHeadData>()
-                    .copied()
-                    .unwrap_or(OutputHeadData {
-                        manager_id: OutputManagerId(0),
-                        output_id: OutputId(0),
-                    });
+                let head_data =
+                    head.data::<OutputHeadData>()
+                        .cloned()
+                        .unwrap_or_else(|| OutputHeadData {
+                            manager_id: OutputManagerId(0),
+                            output_id: OutputId(0),
+                            head_generation: 0,
+                            finished: Arc::new(AtomicBool::new(true)),
+                        });
                 let _cfg_head = data_init.init(
                     id,
                     OutputConfigHeadData {
                         config_id: *config_id,
                         manager_id: head_data.manager_id,
                         output_id: head_data.output_id,
+                        head_generation: head_data.head_generation,
                     },
                 );
+
+                let Some(cfg_manager_id) = state
+                    .output_management
+                    .configs
+                    .get(config_id)
+                    .map(|c| c.manager_id)
+                else {
+                    return;
+                };
+                let stale_head = is_head_stale(state, cfg_manager_id, &head, &head_data);
 
                 let Some(cfg) = state.output_management.configs.get_mut(config_id) else {
                     return;
@@ -1151,6 +1309,10 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigId> for KylverState {
                     cfg.foreign_head_error = true;
                     return;
                 }
+                if stale_head {
+                    cfg.stale_head_error = true;
+                    return;
+                }
                 if cfg.heads.contains_key(&head_data.output_id) {
                     resource.post_error(
                         ConfigError::AlreadyConfiguredHead,
@@ -1164,9 +1326,19 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigId> for KylverState {
                 );
             }
             zwlr_output_configuration_v1::Request::DisableHead { head } => {
-                let Some(head_data) = head.data::<OutputHeadData>().copied() else {
+                let Some(head_data) = head.data::<OutputHeadData>().cloned() else {
                     return;
                 };
+                let Some(cfg_manager_id) = state
+                    .output_management
+                    .configs
+                    .get(config_id)
+                    .map(|c| c.manager_id)
+                else {
+                    return;
+                };
+                let stale_head = is_head_stale(state, cfg_manager_id, &head, &head_data);
+
                 let Some(cfg) = state.output_management.configs.get_mut(config_id) else {
                     return;
                 };
@@ -1179,6 +1351,10 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigId> for KylverState {
                 }
                 if head_data.manager_id != cfg.manager_id {
                     cfg.foreign_head_error = true;
+                    return;
+                }
+                if stale_head {
+                    cfg.stale_head_error = true;
                     return;
                 }
                 if cfg.heads.contains_key(&head_data.output_id) {
@@ -1251,7 +1427,9 @@ impl Dispatch<ZwlrOutputConfigurationHeadV1, OutputConfigHeadData> for KylverSta
                     resource.post_error(ConfigHeadError::InvalidMode, "mode resource is unknown");
                     return;
                 };
-                if mode_data.manager_id != data.manager_id || mode_data.output_id != data.output_id
+                if mode_data.manager_id != data.manager_id
+                    || mode_data.output_id != data.output_id
+                    || mode_data.head_generation != data.head_generation
                 {
                     resource.post_error(
                         ConfigHeadError::InvalidMode,
@@ -2345,6 +2523,330 @@ mod tests {
         assert!(
             c2.conn.protocol_error().is_some(),
             "scale <= 0 must post protocol error invalid_scale"
+        );
+    }
+
+    #[test]
+    fn apply_planned_outputs_rolls_back_multi_head_enable_disable_swap_in_dependency_order() {
+        use kylver_core::OutputId;
+
+        use super::{PlannedHeadUpdate, apply_planned_outputs};
+        use crate::monitors::PendingOutputChange;
+
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-om-rollback-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        // Initial state:
+        // - DP-1: enabled, independent
+        // - DP-2: disabled
+        // - DP-3: enabled, mirroring DP-1
+        comp.configure_primary_output(OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+        let dp1_id = comp.outputs.output_by_name("DP-1").expect("DP-1").id;
+        let dp2_id = comp.add_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1920,
+            y: 0,
+            enabled: false,
+            ..OutputSummary::default()
+        });
+        let dp3_id = comp.add_output(OutputSummary {
+            name: "DP-3".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            enabled: true,
+            mirror_of: Some("DP-1".to_owned()),
+            ..OutputSummary::default()
+        });
+
+        // Build a batch that swaps DP-2 -> enabled (rank 0), DP-3 -> independent enabled (rank 0),
+        // DP-1 -> disabled (rank 2), and then injects a failing step (unknown OutputId(999), rank 2)
+        // AFTER DP-2, DP-3, and DP-1 have already been mutated!
+        let mut next_dp2 = comp.outputs.get(dp2_id).expect("DP-2").info.clone();
+        next_dp2.enabled = true;
+        let mut next_dp3 = comp.outputs.get(dp3_id).expect("DP-3").info.clone();
+        next_dp3.mirror_of = None;
+        let mut next_dp1 = comp.outputs.get(dp1_id).expect("DP-1").info.clone();
+        next_dp1.enabled = false;
+        let failing_unknown = OutputSummary {
+            name: "BOGUS-1".to_owned(),
+            width: 1280,
+            height: 720,
+            refresh_mhz: 60_000,
+            enabled: false,
+            ..OutputSummary::default()
+        };
+
+        let make_update = |output_id: OutputId, next_summary: OutputSummary| PlannedHeadUpdate {
+            output_id,
+            pending_change: PendingOutputChange {
+                name: next_summary.name.clone(),
+                width: next_summary.width,
+                height: next_summary.height,
+                refresh_mhz: next_summary.refresh_mhz,
+                scale_120: next_summary.scale_120,
+                transform: next_summary.transform,
+                x: next_summary.x,
+                y: next_summary.y,
+                enabled: next_summary.enabled,
+                mirror_of: next_summary.mirror_of.clone(),
+            },
+            next_summary,
+        };
+
+        let mut planned = vec![
+            make_update(dp2_id, next_dp2),
+            make_update(dp3_id, next_dp3),
+            make_update(dp1_id, next_dp1),
+            make_update(OutputId(999), failing_unknown),
+        ];
+
+        let err = apply_planned_outputs(&mut comp, &mut planned)
+            .expect_err("unknown OutputId must fail mid-batch and trigger rollback");
+        assert!(err.contains("unknown output id"));
+
+        // Verify rollback restored exact prior state in dependency order:
+        // DP-1 independent enabled first, DP-3 mirroring DP-1 second, DP-2 disabled last.
+        let dp1_after = comp.outputs.get(dp1_id).expect("DP-1");
+        let dp2_after = comp.outputs.get(dp2_id).expect("DP-2");
+        let dp3_after = comp.outputs.get(dp3_id).expect("DP-3");
+        assert!(dp1_after.enabled && dp1_after.mirror_of.is_none());
+        assert!(!dp2_after.enabled);
+        assert!(dp3_after.enabled && dp3_after.mirror_of == Some(dp1_id));
+        assert_eq!(dp3_after.info.mirror_of.as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn wayland_output_management_config_survives_manager_stop_and_disconnect_leaks_zero_state() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-om-stop-cfg-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        // 1. Client creates configuration, calls `manager.stop()`, and STILL completes `apply`!
+        let mut c1 = OmHarness::connect(&mut display);
+        c1.pump(&mut display, &mut comp);
+        let (mgr1, log1) = c1.bind_manager();
+        c1.pump(&mut display, &mut comp);
+        let (serial1, head1) = {
+            let log = log1.lock().expect("lock");
+            (
+                log.done_serials[0],
+                log.heads.keys().next().expect("head").clone(),
+            )
+        };
+
+        let (cfg1, res1) = c1.create_config(&mgr1, serial1);
+        let ch1 = c1.enable_head(&cfg1, &head1);
+        let backend1 = c1.conn.backend();
+        let _ = backend1
+            .send_request(
+                Message {
+                    sender_id: ch1,
+                    opcode: 4, // set_scale(1.5 -> 384 fixed)
+                    args: [Argument::Fixed(384)].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("set_scale");
+        // Stop manager BEFORE sending `apply` on the already-created configuration!
+        let _ = backend1
+            .send_request(
+                Message {
+                    sender_id: mgr1,
+                    opcode: 1, // stop
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("stop");
+        c1.pump(&mut display, &mut comp);
+        assert!(log1.lock().expect("lock").finished);
+        assert_eq!(comp.output_management.bound_manager_count(), 0);
+        assert_eq!(comp.output_management.active_config_count(), 1);
+
+        let _ = backend1
+            .send_request(
+                Message {
+                    sender_id: cfg1.clone(),
+                    opcode: 2, // apply
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("apply after stop");
+        c1.pump(&mut display, &mut comp);
+        assert!(
+            res1.lock().expect("lock").succeeded,
+            "config created before manager.stop() must still complete apply with succeeded"
+        );
+        assert_eq!(comp.primary_output().expect("primary").info.scale_120, 180);
+
+        let _ = backend1
+            .send_request(
+                Message {
+                    sender_id: cfg1,
+                    opcode: 4, // destroy
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("destroy config");
+        c1.pump(&mut display, &mut comp);
+        assert_eq!(comp.output_management.active_config_count(), 0);
+
+        // 2. Abrupt client disconnect while holding both manager and config leaks zero entries.
+        let mut c2 = OmHarness::connect(&mut display);
+        c2.pump(&mut display, &mut comp);
+        let (mgr2, log2) = c2.bind_manager();
+        c2.pump(&mut display, &mut comp);
+        let serial2 = log2.lock().expect("lock").done_serials[0];
+        let (_cfg2, _res2) = c2.create_config(&mgr2, serial2);
+        c2.pump(&mut display, &mut comp);
+        assert_eq!(comp.output_management.bound_manager_count(), 1);
+        assert_eq!(comp.output_management.active_config_count(), 1);
+
+        drop(c2);
+        for _ in 0..4 {
+            display.dispatch_clients(&mut comp).expect("dispatch");
+            display.flush_clients().expect("flush");
+        }
+        assert_eq!(comp.output_management.bound_manager_count(), 0);
+        assert_eq!(comp.output_management.active_config_count(), 0);
+    }
+
+    #[test]
+    fn wayland_output_management_rejects_stale_finished_head_and_old_generation_mode() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-om-head-gen-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let mut client = OmHarness::connect(&mut display);
+        client.pump(&mut display, &mut comp);
+        let (mgr_id, mgr_log) = client.bind_manager();
+        client.pump(&mut display, &mut comp);
+
+        let (old_head_id, old_mode_id) = {
+            let log = mgr_log.lock().expect("lock");
+            let head = log.heads.values().next().expect("initial head");
+            (head.id.clone().expect("old head id"), head.modes[0].clone())
+        };
+
+        // Rename output ("kylver-0" -> "DP-1"): same OutputId, but immutable identity changed,
+        // so server emits `finished` on old head/mode and creates a new head generation!
+        comp.configure_primary_output(OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+        client.pump(&mut display, &mut comp);
+
+        let (new_serial, new_head_id) = {
+            let log = mgr_log.lock().expect("lock");
+            assert!(
+                log.heads.get(&old_head_id).expect("old head").finished,
+                "old head must be marked finished after identity change"
+            );
+            let new_head = log
+                .heads
+                .values()
+                .find(|h| h.name == "DP-1" && !h.finished)
+                .expect("recreated DP-1 head");
+            (
+                *log.done_serials.last().expect("new serial"),
+                new_head.id.clone().expect("new head id"),
+            )
+        };
+
+        // 1. Passing the OLD finished head on the NEW serial must fail cleanly (not match DP-1).
+        let (stale_head_cfg, stale_head_res) = client.create_config(&mgr_id, new_serial);
+        let _ = client.enable_head(&stale_head_cfg, &old_head_id);
+        let backend = client.conn.backend();
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: stale_head_cfg,
+                    opcode: 3, // test
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("test stale head");
+        client.pump(&mut display, &mut comp);
+        assert!(
+            stale_head_res.lock().expect("lock").failed,
+            "stale finished head on fresh serial must emit failed"
+        );
+
+        // 2. Passing an OLD-generation mode to the NEW head on the same OutputId must post InvalidMode.
+        let (bad_mode_cfg, _bad_mode_res) = client.create_config(&mgr_id, new_serial);
+        let ch = client.enable_head(&bad_mode_cfg, &new_head_id);
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: ch,
+                    opcode: 0, // set_mode(old_mode_id)
+                    args: [Argument::Object(old_mode_id)].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("set_mode old generation");
+        let _ = client.conn.flush();
+        display.dispatch_clients(&mut comp).expect("dispatch");
+        display.flush_clients().expect("flush");
+        if let Some(g) = client.conn.prepare_read() {
+            let _ = g.read();
+        }
+        assert!(
+            client.conn.protocol_error().is_some(),
+            "mode from finished head generation must trigger protocol error InvalidMode"
         );
     }
 }
