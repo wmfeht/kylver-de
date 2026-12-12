@@ -20,6 +20,7 @@ kylver-protocol = { workspace = true, features = ["client"] }
 kylver-tokens.workspace = true
 libc.workspace = true
 notify.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

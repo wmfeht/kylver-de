@@ -28,6 +28,8 @@ pub mod network;
 pub mod notifications;
 pub mod pam;
 pub mod pipewire;
+pub mod polkit;
+pub mod portal_picker;
 pub mod power;
 pub mod theme;
 pub mod thumbnails;
@@ -126,6 +128,22 @@ pub use pam::{
 pub use pipewire::{
     AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireNode, PipeWireService,
     PipeWireSnapshot,
+};
+pub use polkit::{
+    DEFAULT_POLKIT_HELPER_PATH, DEFAULT_UDISKSCTL_PROGRAM, DRIVE_UNLOCK_ACTION_ID, HelperLine,
+    POLKIT_AGENT_INTERFACE, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_INTERFACE, POLKIT_AUTHORITY_PATH,
+    POLKIT_BUS_NAME, POLKIT_HELPER_CANDIDATE_PATHS, POLKIT_HELPER_ENV_VAR, PolkitAgent,
+    PolkitDbusError, PolkitHelperConfig, PolkitIdentity, PolkitPrompt, PolkitPromptKind,
+    PolkitPromptStatus, PolkitSnapshot, SecretBytes, SubmitOutcome, lookup_username_by_uid,
+    parse_helper_line, parse_polkit_identities, parse_username_from_passwd,
+    resolve_polkit_helper_path, resolve_polkit_helper_path_with, validate_block_device_path,
+    validate_polkit_cookie, validate_polkit_username,
+};
+pub use portal_picker::{
+    PORTAL_PICKER_BUS_NAME, PORTAL_PICKER_INTERFACE, PORTAL_PICKER_OBJECT_PATH, PortalCandidate,
+    PortalPickerDbusError, PortalPickerOptions, PortalPickerReply, PortalPickerRequest,
+    PortalPickerService, PortalPickerSnapshot, PortalSourceKind, parse_pick_sources_payload,
+    validate_request_id,
 };
 pub use power::{
     BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket,
@@ -239,11 +257,15 @@ pub enum ServiceSlice {
     Capture,
     /// Per-connector display brightness (sysfs backlight and external DDC/CI monitors).
     Monitors,
+    /// Native PolicyKit1 authentication agent and LUKS drive unlock prompts.
+    Polkit,
+    /// Session D-Bus XDG Desktop Portal ScreenCast source picker requests.
+    PortalPicker,
 }
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::Compositor,
         Self::Theme,
         Self::Clock,
@@ -261,6 +283,8 @@ impl ServiceSlice {
         Self::Notifications,
         Self::Capture,
         Self::Monitors,
+        Self::Polkit,
+        Self::PortalPicker,
     ];
 }
 
@@ -301,6 +325,10 @@ pub struct SliceRevisions {
     pub capture: u64,
     /// Revision counter for [`ServiceSlice::Monitors`].
     pub monitors: u64,
+    /// Revision counter for [`ServiceSlice::Polkit`].
+    pub polkit: u64,
+    /// Revision counter for [`ServiceSlice::PortalPicker`].
+    pub portal_picker: u64,
 }
 
 impl SliceRevisions {
@@ -325,6 +353,8 @@ impl SliceRevisions {
             notifications: 1,
             capture: 1,
             monitors: 1,
+            polkit: 1,
+            portal_picker: 1,
         }
     }
 
@@ -348,6 +378,8 @@ impl SliceRevisions {
             ServiceSlice::Notifications => &mut self.notifications,
             ServiceSlice::Capture => &mut self.capture,
             ServiceSlice::Monitors => &mut self.monitors,
+            ServiceSlice::Polkit => &mut self.polkit,
+            ServiceSlice::PortalPicker => &mut self.portal_picker,
         };
         *slot = slot.saturating_add(1);
     }
@@ -373,6 +405,8 @@ impl SliceRevisions {
             ServiceSlice::Notifications => self.notifications,
             ServiceSlice::Capture => self.capture,
             ServiceSlice::Monitors => self.monitors,
+            ServiceSlice::Polkit => self.polkit,
+            ServiceSlice::PortalPicker => self.portal_picker,
         }
     }
 
@@ -464,6 +498,10 @@ pub struct ShellSnapshot {
     pub capture: CaptureServiceSnapshot,
     /// Per-connector display brightness state (sysfs backlights and external DDC/CI displays).
     pub brightness_by_connector: BTreeMap<String, DisplayBrightnessInfo>,
+    /// Native PolicyKit1 authentication agent registration status and active/queued prompts.
+    pub polkit: PolkitSnapshot,
+    /// Session D-Bus ScreenCast source picker active request and queue depth.
+    pub portal_picker: PortalPickerSnapshot,
     /// Per-slice monotonic revision counters.
     pub slices: SliceRevisions,
     /// Global monotonically increasing snapshot revision.
@@ -679,6 +717,8 @@ struct ServiceHubInner {
     clipboard: ClipboardHistoryService,
     idle: IdleService,
     monitors: MonitorBrightnessService,
+    polkit: PolkitAgent,
+    portal_picker: PortalPickerService,
     thumbnails: ThumbnailManager,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
@@ -696,6 +736,8 @@ impl ServiceHubInner {
         self.idle.stop();
         self.fcitx5.stop();
         self.monitors.stop();
+        self.polkit.cancel_all();
+        self.portal_picker.stop();
         self.notifications.stop();
         self.clipboard.stop_watchers();
         self.thumbnails.shutdown();
@@ -1088,6 +1130,8 @@ impl ServiceHub {
                 .map(|d| d.join("thumbnails"))
                 .unwrap_or_default(),
         );
+        let polkit = PolkitAgent::offline();
+        let portal_picker = PortalPickerService::offline();
 
         let initial = ShellSnapshot {
             compositor,
@@ -1107,6 +1151,8 @@ impl ServiceHub {
             notifications: notifications.snapshot(),
             capture: CaptureServiceSnapshot::default(),
             brightness_by_connector: monitors.snapshot(),
+            polkit: polkit.snapshot(),
+            portal_picker: portal_picker.snapshot(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -1127,6 +1173,8 @@ impl ServiceHub {
             clipboard,
             idle,
             monitors,
+            polkit,
+            portal_picker,
             thumbnails,
             paths,
             running: Arc::new(AtomicBool::new(false)),
@@ -1136,8 +1184,9 @@ impl ServiceHub {
             tasks: Mutex::new(Vec::new()),
         });
 
-        // Wire direct in-process mutations on clipboard, notification, & monitor brightness
-        // services into ShellSnapshot using Weak references so ServiceHubInner can drop cleanly.
+        // Wire direct in-process mutations on clipboard, notification, monitor brightness,
+        // PolicyKit1, & portal source picker services into ShellSnapshot using Weak references so
+        // ServiceHubInner can drop cleanly.
         {
             let weak = Arc::downgrade(&inner);
             inner.clipboard.subscribe(move |entries| {
@@ -1178,6 +1227,38 @@ impl ServiceHub {
                     hub_inner.mutate_slice(ServiceSlice::Monitors, |snap| {
                         if snap.brightness_by_connector != next {
                             snap.brightness_by_connector = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.polkit.subscribe(move |polkit_snap| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = polkit_snap.clone();
+                    hub_inner.mutate_slice(ServiceSlice::Polkit, |snap| {
+                        if snap.polkit != next {
+                            snap.polkit = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.portal_picker.subscribe(move |picker_snap| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = picker_snap.clone();
+                    hub_inner.mutate_slice(ServiceSlice::PortalPicker, |snap| {
+                        if snap.portal_picker != next {
+                            snap.portal_picker = next;
                             true
                         } else {
                             false
@@ -1295,6 +1376,18 @@ impl ServiceHub {
     #[must_use]
     pub fn monitors(&self) -> &MonitorBrightnessService {
         &self.inner.monitors
+    }
+
+    /// Returns the native PolicyKit1 authentication agent & LUKS drive-unlock handle.
+    #[must_use]
+    pub fn polkit(&self) -> &PolkitAgent {
+        &self.inner.polkit
+    }
+
+    /// Returns the session D-Bus XDG Desktop Portal ScreenCast source picker service handle.
+    #[must_use]
+    pub fn portal_picker(&self) -> &PortalPickerService {
+        &self.inner.portal_picker
     }
 
     /// Returns the cached [`DisplayBrightnessInfo`] for `connector`, if known.
@@ -1842,6 +1935,8 @@ impl ServiceHub {
         let clipboard = self.inner.clipboard.list();
         let notifications = self.inner.notifications.snapshot();
         let brightness_by_connector = self.inner.monitors.snapshot();
+        let polkit = self.inner.polkit.snapshot();
+        let portal_picker = self.inner.portal_picker.snapshot();
 
         self.inner.mutate_slices(|snap| {
             let mut changed = Vec::new();
@@ -1888,6 +1983,14 @@ impl ServiceHub {
             if snap.brightness_by_connector != brightness_by_connector {
                 snap.brightness_by_connector = brightness_by_connector;
                 changed.push(ServiceSlice::Monitors);
+            }
+            if snap.polkit != polkit {
+                snap.polkit = polkit;
+                changed.push(ServiceSlice::Polkit);
+            }
+            if snap.portal_picker != portal_picker {
+                snap.portal_picker = portal_picker;
+                changed.push(ServiceSlice::PortalPicker);
             }
             changed
         });
@@ -2300,6 +2403,90 @@ impl ServiceHub {
             .monitors
             .start(&rt, Arc::clone(&running), initial_outputs);
         self.record_task(monitor_task);
+
+        // 12. Native PolicyKit1 AuthenticationAgent registration with bounded backoff (5 attempts:
+        //     immediate, then 1s -> 2s -> 4s -> 4s) so early login before polkitd starts succeeds
+        //     without blocking the shell. Snapshot updates flow via subscribe().
+        {
+            const MAX_POLKIT_ATTEMPTS: u32 = 5;
+            const POLKIT_BACKOFF_SECS: [u64; 4] = [1, 2, 4, 4];
+            let weak = Arc::downgrade(&self.inner);
+            let running_flag = Arc::clone(&running);
+            let rt_for_polkit = rt.clone();
+            let polkit_task = rt.spawn(async move {
+                for attempt in 1..=MAX_POLKIT_ATTEMPTS {
+                    if !running_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    match inner.polkit.register(&rt_for_polkit).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                attempt,
+                                "registered native PolicyKit1 authentication agent"
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            let err_str = err.to_string();
+                            if attempt == MAX_POLKIT_ATTEMPTS {
+                                tracing::warn!(
+                                    attempt,
+                                    error = %err_str,
+                                    "failed to register native PolicyKit1 authentication agent after {MAX_POLKIT_ATTEMPTS} attempts"
+                                );
+                                return;
+                            }
+                            let delay_secs = POLKIT_BACKOFF_SECS
+                                .get(usize::try_from(attempt - 1).unwrap_or(0))
+                                .copied()
+                                .unwrap_or(4);
+                            if err_str.contains("AlreadyExists") {
+                                tracing::warn!(
+                                    attempt,
+                                    delay_secs,
+                                    error = %err_str,
+                                    "another PolicyKit1 authentication agent is already registered; retrying"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    attempt,
+                                    delay_secs,
+                                    error = %err_str,
+                                    "PolicyKit1 registration failed; retrying after backoff"
+                                );
+                            }
+                            drop(inner);
+                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                        }
+                    }
+                }
+            });
+            self.record_task(polkit_task);
+        }
+
+        // 13. Session D-Bus ScreenCast source picker (org.kylver.Shell.PortalPicker).
+        {
+            let weak = Arc::downgrade(&self.inner);
+            let picker_task =
+                self.inner
+                    .portal_picker
+                    .start(&rt, Arc::clone(&running), move |next| {
+                        if let Some(inner) = weak.upgrade() {
+                            inner.mutate_slice(ServiceSlice::PortalPicker, |snap| {
+                                if snap.portal_picker != next {
+                                    snap.portal_picker = next;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                    });
+            self.record_task(picker_task);
+        }
     }
 
     /// Stops all active background watchers, session services, and tasks cleanly without blocking.
@@ -2555,7 +2742,7 @@ mod tests {
 
     #[test]
     fn slice_revisions_covers_all_slice2_domains() {
-        assert_eq!(ServiceSlice::ALL.len(), 17);
+        assert_eq!(ServiceSlice::ALL.len(), 19);
         let initial = SliceRevisions::initial();
         for slice in ServiceSlice::ALL {
             assert_eq!(initial.get(slice), 1);
@@ -2574,11 +2761,13 @@ mod tests {
             ServiceSlice::Notifications,
             ServiceSlice::Capture,
             ServiceSlice::Monitors,
+            ServiceSlice::Polkit,
+            ServiceSlice::PortalPicker,
         ] {
             next.bump(slice);
             assert_eq!(next.get(slice), 2);
         }
-        assert_eq!(next.changed_slices(&initial).len(), 12);
+        assert_eq!(next.changed_slices(&initial).len(), 14);
         assert!(!next.any_changed(
             &initial,
             &[
@@ -2605,6 +2794,10 @@ mod tests {
         assert!(!snap.bluetooth.available);
         assert!(snap.clipboard.is_empty());
         assert!(snap.notifications.active_toasts.is_empty());
+        assert!(!snap.polkit.registered);
+        assert!(snap.polkit.active.is_none());
+        assert!(snap.portal_picker.active.is_none());
+        assert_eq!(snap.portal_picker.queue_len, 0);
 
         // Accessors return valid offline service handles.
         assert!(hub.tray().snapshot().items.is_empty());
@@ -2615,11 +2808,15 @@ mod tests {
         assert!(!hub.bluetooth().snapshot().available);
         assert!(!hub.fcitx5().snapshot().available);
         assert!(!hub.idle().snapshot().stay_awake);
+        assert!(!hub.polkit().snapshot().registered);
+        assert!(hub.portal_picker().snapshot().active.is_none());
         assert_eq!(hub.thumbnails().cache_dir(), Path::new(""));
 
         let notif_hits = Arc::new(AtomicUsize::new(0));
         let clip_hits = Arc::new(AtomicUsize::new(0));
         let comp_hits = Arc::new(AtomicUsize::new(0));
+        let polkit_hits = Arc::new(AtomicUsize::new(0));
+        let picker_hits = Arc::new(AtomicUsize::new(0));
 
         let n_cb = Arc::clone(&notif_hits);
         hub.subscribe_slices(&[ServiceSlice::Notifications], move |_| {
@@ -2632,6 +2829,14 @@ mod tests {
         let comp_cb = Arc::clone(&comp_hits);
         hub.subscribe_slices(&[ServiceSlice::Compositor], move |_| {
             comp_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        let p_cb = Arc::clone(&polkit_hits);
+        hub.subscribe_slices(&[ServiceSlice::Polkit], move |_| {
+            p_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        let pk_cb = Arc::clone(&picker_hits);
+        hub.subscribe_slices(&[ServiceSlice::PortalPicker], move |_| {
+            pk_cb.fetch_add(1, Ordering::AcqRel);
         });
 
         // Ingesting a notification updates ShellSnapshot::notifications and wakes ONLY
@@ -2671,6 +2876,65 @@ mod tests {
             hub.snapshot().clipboard[0].text.as_deref(),
             Some("hello kylver")
         );
+
+        // Enqueuing a Polkit prompt wakes ONLY Polkit subscribers.
+        let _polkit_rx = hub.polkit().enqueue_test_prompt(
+            "hub-cookie-1",
+            "org.freedesktop.policykit.exec",
+            "Authenticate",
+            "security-high",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        assert_eq!(polkit_hits.load(Ordering::Acquire), 1);
+        assert_eq!(picker_hits.load(Ordering::Acquire), 0);
+        assert_eq!(
+            hub.snapshot()
+                .polkit
+                .active
+                .as_ref()
+                .map(|p| p.cookie.as_str()),
+            Some("hub-cookie-1")
+        );
+        assert!(hub.polkit().cancel("hub-cookie-1"));
+        assert_eq!(polkit_hits.load(Ordering::Acquire), 2);
+        assert!(hub.snapshot().polkit.active.is_none());
+
+        // Enqueuing a PortalPicker request wakes ONLY PortalPicker subscribers.
+        let mut picker_rx = hub
+            .portal_picker()
+            .enqueue_test_request(PortalPickerRequest {
+                request_id: "hub-pick-1".to_owned(),
+                app_id: "org.mozilla.firefox".to_owned(),
+                allow_monitors: true,
+                allow_windows: true,
+                multiple: false,
+                allow_persist: false,
+                cursor_mode: 1,
+                candidates: vec![PortalCandidate {
+                    id: "DP-1".to_owned(),
+                    kind: PortalSourceKind::Monitor,
+                    title: "DP-1".to_owned(),
+                    subtitle: "2560x1440".to_owned(),
+                    app_id: None,
+                    width: 2560,
+                    height: 1440,
+                    thumbnail_path: None,
+                }],
+            });
+        assert_eq!(picker_hits.load(Ordering::Acquire), 1);
+        assert_eq!(polkit_hits.load(Ordering::Acquire), 2);
+        assert_eq!(hub.snapshot().portal_picker.queue_len, 1);
+
+        // Stopping the hub cancels pending portal picker requests cleanly.
+        hub.stop();
+        assert!(matches!(
+            picker_rx.try_recv().expect("picker stop reply"),
+            Err(PortalPickerDbusError::Cancelled(_))
+        ));
     }
 
     #[test]

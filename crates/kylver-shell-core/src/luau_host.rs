@@ -3524,6 +3524,7 @@ pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
         ServiceSlice::Notifications => ServiceDomain::Notifications,
         ServiceSlice::Capture => ServiceDomain::Capture,
         ServiceSlice::Monitors => ServiceDomain::Compositor,
+        ServiceSlice::Polkit | ServiceSlice::PortalPicker => ServiceDomain::Config,
     }
 }
 
@@ -3548,6 +3549,8 @@ pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
         ServiceSlice::Notifications => "notifications.changed",
         ServiceSlice::Capture => "capture.changed",
         ServiceSlice::Monitors => "compositor.brightness",
+        ServiceSlice::Polkit => "polkit.changed",
+        ServiceSlice::PortalPicker => "portal.changed",
     }
 }
 
