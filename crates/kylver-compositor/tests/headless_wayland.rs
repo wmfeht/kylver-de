@@ -13,22 +13,27 @@ use std::{
 use kylver_compositor::{
     BackendKind, CompositorConfig, HeadlessHandle, HeadlessWindowPose, spawn_headless,
 };
-use kylver_core::{DEFAULT_OVERVIEW_LABEL_GAP, KeyChord, Size, WindowId};
+use kylver_core::{DEFAULT_OVERVIEW_LABEL_GAP, KeyChord, OutputId, Size, WindowId};
+use kylver_protocol::ipc::OutputSummary;
 use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine};
 use kylver_tokens::SemanticTokens;
 use rustix::fs::MemfdFlags;
 use tempfile::TempDir;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    backend::ObjectId,
     protocol::{
         wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
         wl_data_source, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
         wl_surface,
     },
 };
-use wayland_protocols::xdg::{
-    decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
-    shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
+use wayland_protocols::{
+    wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+    xdg::{
+        decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
+        shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
+    },
 };
 
 struct TestHarness {
@@ -1800,4 +1805,467 @@ fn w1_cleanup_noop(
 ) -> Result<(), String> {
     let _ = queue.roundtrip(state);
     Ok(())
+}
+
+#[derive(Default)]
+struct FractionalScaleTestClient {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    outputs: Vec<wl_output::WlOutput>,
+    output_names: HashMap<ObjectId, String>,
+    entered_outputs: Vec<String>,
+    left_outputs: Vec<String>,
+    preferred_scales: Vec<u32>,
+    preferred_buffer_scales: Vec<i32>,
+    preferred_buffer_transforms: Vec<wl_output::Transform>,
+    pending_configure_serial: Option<u32>,
+}
+
+impl FractionalScaleTestClient {
+    fn connect(handle: &HeadlessHandle) -> (Connection, EventQueue<Self>, Self) {
+        let stream =
+            UnixStream::connect(handle.socket_path()).expect("connect fractional scale client");
+        let conn = Connection::from_socket(stream).expect("create Wayland connection");
+        let mut queue = conn.new_event_queue::<Self>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut state = Self::default();
+        queue.roundtrip(&mut state).expect("registry roundtrip 1");
+        queue.roundtrip(&mut state).expect("registry roundtrip 2");
+        (conn, queue, state)
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(6),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_shm" => {
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                        name,
+                        version.min(5),
+                        qh,
+                        (),
+                    ));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_manager = Some(
+                        registry.bind::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "wl_output" => {
+                    let out =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                    state.outputs.push(out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            state.output_names.insert(output.id(), name);
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                state.entered_outputs.push(name);
+            }
+            wl_surface::Event::Leave { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                state.left_outputs.push(name);
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                state.preferred_buffer_scales.push(factor);
+            }
+            wl_surface::Event::PreferredBufferTransform {
+                transform: WEnum::Value(t),
+            } => {
+                state.preferred_buffer_transforms.push(t);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.preferred_scales.push(scale);
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for FractionalScaleTestClient {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.pending_configure_serial = Some(serial);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore xdg_toplevel::XdgToplevel);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+fn pump_fractional_until(
+    queue: &mut EventQueue<FractionalScaleTestClient>,
+    state: &mut FractionalScaleTestClient,
+    timeout: Duration,
+    mut predicate: impl FnMut(&FractionalScaleTestClient) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        queue.roundtrip(state).expect("fractional scale roundtrip");
+        if predicate(state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!(
+        "timed out waiting for fractional scale event: scales={:?}, buffer_scales={:?}, \
+         transforms={:?}, entered={:?}, left={:?}",
+        state.preferred_scales,
+        state.preferred_buffer_scales,
+        state.preferred_buffer_transforms,
+        state.entered_outputs,
+        state.left_outputs,
+    );
+}
+
+#[test]
+fn fractional_scale_sends_150_immediately_on_1_25x_output_and_live_updates_to_240() {
+    let harness = TestHarness::start(Size::new(1920, 1080));
+
+    // Configure primary output to 1.25x (scale_120 = 150) before client binds/maps surface.
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 150,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 1.25x");
+
+    let (_conn, mut queue, mut client) = FractionalScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    // (a) Client binding wp_fractional_scale_manager_v1 receives preferred_scale(150) immediately.
+    let surface = compositor.create_surface(&qh, ());
+    let fractional = fs_mgr.get_fractional_scale(&surface, &qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    surface.commit();
+
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.preferred_scales.last() == Some(&150)
+            && c.preferred_buffer_scales.last() == Some(&2)
+            && c.entered_outputs.iter().any(|n| n == "kylver-0")
+    });
+
+    // (b) Reconfigure output to 1.0x (120) then 2.0x (240) + Rotate90 without recreating surface:
+    //     pushes preferred_scale(120) + preferred_buffer_scale(1), then preferred_scale(240) +
+    //     preferred_buffer_scale(2) + preferred_buffer_transform(_90).
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 120,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 1.0x");
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.preferred_scales.last() == Some(&120) && c.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 240,
+                transform: 1,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 2.0x rotated 90");
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.preferred_scales.last() == Some(&240)
+            && c.preferred_buffer_scales.last() == Some(&2)
+            && c.preferred_buffer_transforms.last() == Some(&wl_output::Transform::_90)
+    });
+
+    fractional.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean fractional scale shutdown");
+}
+
+#[test]
+fn moving_window_from_1x_output_to_1_5x_output_sends_leave_enter_and_preferred_scale_180() {
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.floating"));
+
+    // Add second output DP-2 to the right of kylver-0 at 1.5x (1920x1080 -> logical 1280x720).
+    let out2_id = harness
+        .handle
+        .add_virtual_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 120_000,
+            scale_120: 180,
+            transform: 0,
+            x: 1280,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        })
+        .expect("add DP-2 at 1.5x");
+    assert_eq!(out2_id, OutputId(2));
+
+    let (_conn, mut queue, mut client) = FractionalScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    let surface = compositor.create_surface(&qh, ());
+    let fractional = fs_mgr.get_fractional_scale(&surface, &qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+
+    let fd =
+        rustix::fs::memfd_create("kylver-fs-move-buf", MemfdFlags::CLOEXEC).expect("create memfd");
+    let mut memfd = File::from(fd);
+    let stride = 4 * 4;
+    memfd
+        .write_all(&vec![0xff_u8; (stride * 4) as usize])
+        .expect("write shm bytes");
+    let pool = shm.create_pool(memfd.as_fd(), stride * 4, &qh, ());
+    let buffer = pool.create_buffer(0, 4, 4, stride, wl_shm::Format::Argb8888, &qh, ());
+
+    surface.commit();
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+            && c.preferred_scales.last() == Some(&120)
+            && c.entered_outputs.iter().any(|n| n == "kylver-0")
+    });
+    if let Some(serial) = client.pending_configure_serial.take() {
+        xdg_surface.ack_configure(serial);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        queue.roundtrip(&mut client).expect("roundtrip attach");
+    }
+
+    // Wait for the open fade-in animation to make the window hit-testable (`opacity > 0.5`),
+    // then Mod+LeftClick drag it completely onto DP-2.
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query window poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for floating window fade-in opacity > 0.5"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let start_x = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let start_y = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    let target_x = start_x + 1280.0;
+
+    const KEY_LEFTMETA: u32 = 125;
+    const BTN_LEFT: u32 = 0x110;
+    harness
+        .handle
+        .send_pointer_motion(start_x, start_y)
+        .expect("move pointer onto window");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, true)
+        .expect("press Mod");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("begin Mod+LeftClick move");
+    harness
+        .handle
+        .send_pointer_motion(target_x, start_y)
+        .expect("drag window onto DP-2");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("end Mod+LeftClick move");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, false)
+        .expect("release Mod");
+
+    let snap_after = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snap after drag");
+    let poses_after = harness.handle.window_poses().expect("poses after drag");
+    assert_eq!(
+        snap_after.active_workspace, 2,
+        "dragging window onto DP-2 must migrate it to workspace 2 (poses_before={pose:?}, poses_after={poses_after:?}, snap_after={snap_after:?})"
+    );
+
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.left_outputs.iter().any(|n| n == "kylver-0")
+            && c.entered_outputs.iter().any(|n| n == "DP-2")
+            && c.preferred_scales.last() == Some(&180)
+            && c.preferred_buffer_scales.last() == Some(&2)
+    });
+
+    fractional.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    buffer.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean cross-output move shutdown");
 }
