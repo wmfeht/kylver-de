@@ -1442,10 +1442,15 @@ pub fn reduce_with_layout(
         }
         Action::SetFloatingRect { id, rect } => {
             if let Some(win) = state.windows.get_mut(&id) {
+                let on_active_ws = win.workspace == state.active_workspace;
                 win.floating = true;
                 win.floating_rect = Some(rect);
-                win.desired_pose.rect = rect;
-                layout_dirty = true;
+                if !state.overview.active {
+                    win.desired_pose.rect = rect;
+                    if on_active_ws {
+                        layout_dirty = true;
+                    }
+                }
             }
         }
         Action::WindowMetadataChanged { id, app_id, title } => {
@@ -1603,7 +1608,11 @@ pub fn reduce_with_layout(
             }
         }
         Action::FocusWindow { id } => {
-            if state.windows.contains_key(&id) {
+            if state
+                .windows
+                .get(&id)
+                .is_some_and(|w| w.workspace == state.active_workspace)
+            {
                 state.focused = Some(id);
             }
         }
@@ -1760,7 +1769,9 @@ pub fn reduce_with_layout(
                     &mut effects,
                     &mut layout_dirty,
                 );
-                layout_dirty = true;
+                if ws == state.active_workspace {
+                    layout_dirty = true;
+                }
             }
         }
         Action::ToggleFocusedFloating => {
@@ -1869,7 +1880,10 @@ pub fn reduce_with_layout(
             effects.push(Effect::QuitCompositor);
         }
         Action::BeginMove { window, pointer } => {
-            if let Some(win) = state.windows.get(&window) {
+            if !state.overview.active
+                && let Some(win) = state.windows.get(&window)
+                && win.workspace == state.active_workspace
+            {
                 let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
                 let was_floating = win.floating || state.is_floating_layout();
@@ -1912,7 +1926,10 @@ pub fn reduce_with_layout(
             pointer,
             edges,
         } => {
-            if let Some(win) = state.windows.get(&window) {
+            if !state.overview.active
+                && let Some(win) = state.windows.get(&window)
+                && win.workspace == state.active_workspace
+            {
                 let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
                 let win_floating = win.floating;
@@ -2243,11 +2260,14 @@ pub fn reduce_with_layout(
             if let Some(win) = state.windows.get_mut(&id)
                 && win.fullscreen != fullscreen
             {
+                let on_active_ws = win.workspace == state.active_workspace;
                 win.fullscreen = fullscreen;
-                if fullscreen {
-                    state.focused = Some(id);
+                if on_active_ws && !state.overview.active {
+                    if fullscreen {
+                        state.focused = Some(id);
+                    }
+                    layout_dirty = true;
                 }
-                layout_dirty = true;
             }
         }
         Action::ToggleOverview => {
@@ -2602,17 +2622,22 @@ fn apply_layout_effects(
                 &input,
             );
         }
-        *layout_dirty = true;
+        if ws == state.active_workspace {
+            *layout_dirty = true;
+        }
     }
     if let Some((fs_id, fullscreen)) = fx.set_fullscreen
         && let Some(win) = state.windows.get_mut(&fs_id)
         && win.fullscreen != fullscreen
     {
+        let on_active_ws = win.workspace == state.active_workspace;
         win.fullscreen = fullscreen;
-        if fullscreen {
-            state.focused = Some(fs_id);
+        if on_active_ws && !state.overview.active {
+            if fullscreen {
+                state.focused = Some(fs_id);
+            }
+            *layout_dirty = true;
         }
-        *layout_dirty = true;
     }
     if let Some((win_ids, target)) = fx.move_to_workspace {
         let target_ws = target.resolve(state.active_workspace);
@@ -5392,5 +5417,321 @@ mod tests {
             tiled: true,
             fullscreen: false,
         }));
+    }
+
+    #[test]
+    fn off_workspace_and_overview_grabs_are_ignored_without_stealing_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // BeginMove and BeginResize targeting w1 (on ws 1) while active_workspace == 2 must be
+        // ignored completely (no grab, no focus theft, no floating mutation, no DragBegin event).
+        engine.events.clear();
+        let move_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (200.0, 200.0),
+            },
+            Some(&mut engine),
+        );
+        assert!(move_fx.is_empty());
+        assert_eq!(state.active_grab(), None);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(engine.events.is_empty());
+
+        let resize_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (200.0, 200.0),
+                edges: Some(ResizeEdges::RIGHT),
+            },
+            Some(&mut engine),
+        );
+        assert!(resize_fx.is_empty());
+        assert_eq!(state.active_grab(), None);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(!state.window(w1).expect("w1").floating);
+        assert!(engine.events.is_empty());
+
+        // While overview is active, BeginMove / BeginResize must be ignored even for windows on
+        // the active workspace (and after switching workspaces inside overview).
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        assert!(state.is_overview_active());
+        engine.events.clear();
+
+        let ov_move_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w2,
+                pointer: (300.0, 300.0),
+            },
+            Some(&mut engine),
+        );
+        let ov_resize_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginResize {
+                window: w2,
+                pointer: (300.0, 300.0),
+                edges: None,
+            },
+            Some(&mut engine),
+        );
+        assert!(ov_move_fx.is_empty());
+        assert!(ov_resize_fx.is_empty());
+        assert_eq!(state.active_grab(), None);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(engine.events.is_empty());
+
+        // Repro: OpenOverview on ws 1 -> OverviewSwitchWorkspaceDelta(1) to empty ws 3 -> BeginMove(w1).
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OverviewSwitchWorkspaceDelta(1),
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 3);
+        assert_eq!(state.focused_window(), None);
+        engine.events.clear();
+
+        let cross_ov_move_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (100.0, 100.0),
+            },
+            Some(&mut engine),
+        );
+        assert!(cross_ov_move_fx.is_empty());
+        assert_eq!(state.active_grab(), None);
+        assert_eq!(state.focused_window(), None);
+        assert!(engine.events.is_empty());
+    }
+
+    #[test]
+    fn off_workspace_and_overview_fullscreen_updates_flag_without_stealing_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Background client w1 on ws 1 requests fullscreen while ws 2 is active:
+        // flag updates, but focus stays on w2 and zero effects are emitted.
+        let bg_fx = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(bg_fx.is_empty());
+
+        // LayoutEffects::set_fullscreen targeting off-workspace w1 must also not steal focus.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: false,
+            },
+            Some(&mut engine),
+        );
+        assert!(!state.window(w1).expect("w1").fullscreen);
+        engine.next_effects = Some(LayoutEffects {
+            handled: true,
+            set_fullscreen: Some((w1, true)),
+            ..LayoutEffects::default()
+        });
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::LayoutCommand {
+                command: "bg_fullscreen".to_owned(),
+                args: BTreeMap::new(),
+            },
+            Some(&mut engine),
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Switching back to ws 1 applies fullscreen pose and configures w1 as fullscreen.
+        let sw_fx = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(sw_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1280, 720),
+            activated: true,
+            tiled: false,
+            fullscreen: true,
+        }));
+
+        // Repro with overview active: OpenOverview -> SwitchWorkspace(3) -> SetFullscreen(w1).
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: false,
+            },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut engine));
+        assert_eq!(state.active_workspace(), 3);
+        assert_eq!(state.focused_window(), None);
+
+        let ov_bg_fx = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.focused_window(), None);
+        assert!(ov_bg_fx.is_empty());
+
+        // On-workspace SetFullscreen during overview updates flag without stealing focus or
+        // emitting ConfigureWindow, and applies cleanly once overview closes.
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let w3 = state.allocate_window_id();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w3 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w3));
+
+        let ov_active_fx = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w2,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert!(state.window(w2).expect("w2").fullscreen);
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(ov_active_fx.is_empty());
+
+        let close_fx = reduce_with_layout(
+            &mut state,
+            Action::CloseOverview { confirm: true },
+            Some(&mut engine),
+        );
+        assert!(!state.is_overview_active());
+        assert!(close_fx.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                size: Size {
+                    width: 1280,
+                    height: 720,
+                },
+                fullscreen: true,
+                ..
+            } if *id == w2
+        )));
+    }
+
+    #[test]
+    fn off_workspace_focus_window_is_ignored_and_overview_set_floating_rect_preserves_size() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Direct FocusWindow for w1 (on ws 1) while ws 2 is active must be ignored.
+        let focus_fx = reduce(&mut state, Action::FocusWindow { id: w1 });
+        assert!(focus_fx.is_empty());
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // SetFloatingRect on an off-workspace window updates its floating rect without affecting
+        // active workspace focus or emitting active-workspace effects.
+        let off_rect = Rect::new(100.0, 120.0, 500.0, 320.0);
+        let off_float_fx = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: off_rect,
+            },
+        );
+        assert!(off_float_fx.is_empty());
+        assert!(state.window(w1).expect("w1").floating);
+        assert_eq!(state.window(w1).expect("w1").floating_rect, Some(off_rect));
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // SetFloatingRect during overview must not alter desired_pose.rect or emit ConfigureWindow
+        // until overview exits.
+        let w2_before = state.window(w2).expect("w2").desired_pose.rect;
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let target_rect = Rect::new(200.0, 150.0, 480.0, 300.0);
+        let ov_float_fx = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w2,
+                rect: target_rect,
+            },
+        );
+        assert!(ov_float_fx.is_empty());
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.rect.width,
+            w2_before.width
+        );
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.rect.height,
+            w2_before.height
+        );
+
+        let close_fx = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, target_rect);
+        assert!(close_fx.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                size: Size {
+                    width: 480,
+                    height: 300,
+                },
+                tiled: false,
+                ..
+            } if *id == w2
+        )));
     }
 }
