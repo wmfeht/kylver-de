@@ -15,6 +15,7 @@ pub mod gamma_control;
 pub mod idle;
 pub mod ipc;
 pub mod keyring;
+pub mod locker_supervisor;
 pub mod logind;
 pub mod monitors;
 pub mod night_light;
@@ -47,6 +48,10 @@ use tracing::{info, warn};
 
 pub use backend::headless::{
     HeadlessHandle, HeadlessPanelInfo, HeadlessRuneSurfaceInfo, HeadlessWindowPose, spawn_headless,
+};
+pub use locker_supervisor::{
+    LockerDecision, LockerPollOutcome, LockerSupervisor, LockerSupervisorPolicy,
+    LockerSupervisorStatus, LockerSupervisorTracker,
 };
 pub use shell_supervisor::{
     ShellOwnershipMode, ShellSupervisor, SupervisorPolicy, SupervisorPollOutcome, SupervisorStatus,

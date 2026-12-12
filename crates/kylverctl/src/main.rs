@@ -892,4 +892,141 @@ mod tests {
 
         server.join().expect("server thread finished");
     }
+
+    #[test]
+    fn mock_socket_lock_and_dpms_commands() {
+        use kylver_protocol::ipc::{DpmsAction, LockAction};
+
+        let lock_status_reply = ControlResponse::ok_data(
+            "lock-status",
+            json!({
+                "locked": true,
+                "phase": "locked",
+                "secure": true,
+                "dpms_on": false,
+            }),
+        );
+        let dpms_status_reply = ControlResponse::ok_data(
+            "dpms-status",
+            json!({
+                "dpms_on": false,
+                "output": "DP-1",
+            }),
+        );
+
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Lock {
+                    action: LockAction::Lock,
+                },
+                ControlResponse::ok("session lock requested"),
+            ),
+            (
+                ControlRequest::Lock {
+                    action: LockAction::Status,
+                },
+                lock_status_reply.clone(),
+            ),
+            (
+                ControlRequest::Lock {
+                    action: LockAction::Status,
+                },
+                lock_status_reply.clone(),
+            ),
+            (
+                ControlRequest::Lock {
+                    action: LockAction::Wake,
+                },
+                ControlResponse::ok("displays woken"),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::Off,
+                    output: Some("DP-1".to_owned()),
+                },
+                ControlResponse::ok("dpms off"),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::On,
+                    output: None,
+                },
+                ControlResponse::ok("dpms on"),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::Toggle,
+                    output: None,
+                },
+                ControlResponse::ok("dpms toggled"),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::Status,
+                    output: Some("DP-1".to_owned()),
+                },
+                dpms_status_reply.clone(),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::Status,
+                    output: Some("DP-1".to_owned()),
+                },
+                dpms_status_reply.clone(),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["lock"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "session lock requested");
+
+        let (code, out, err) = run_cli(&sock_path, &["lock", "status"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Locked:     yes (phase: locked, secure: yes)"));
+        assert!(out.contains("DPMS:       off"));
+
+        let (code, out, err) = run_cli(&sock_path, &["lock", "status", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid lock status JSON");
+        assert_eq!(parsed, lock_status_reply);
+
+        let (code, out, err) = run_cli(&sock_path, &["lock", "wake"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "displays woken");
+
+        let (code, out, err) = run_cli(&sock_path, &["dpms", "off", "--output", "DP-1"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "dpms off");
+
+        let (code, out, err) = run_cli(&sock_path, &["dpms", "on"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "dpms on");
+
+        let (code, out, err) = run_cli(&sock_path, &["dpms", "toggle"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "dpms toggled");
+
+        let (code, out, err) = run_cli(&sock_path, &["dpms", "status", "--output", "DP-1"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("DPMS:       off (output: DP-1)"));
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &["dpms", "status", "--output", "DP-1", "--json"],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid dpms status JSON");
+        assert_eq!(parsed, dpms_status_reply);
+
+        server.join().expect("server thread finished");
+    }
 }

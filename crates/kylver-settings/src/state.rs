@@ -10,7 +10,7 @@ use kylver_luau::{MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, format_key_chord, vali
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
     BarBackgroundMode, BarLayoutConfig, BarPosition, BarZone, EditorTarget, LauncherLayout,
-    NotificationsConfig, PinnedLayout, ShellConfig,
+    LidCloseAction, NotificationsConfig, PinnedLayout, PowerButtonAction, ShellConfig,
 };
 use kylver_tokens::{
     MotionOverride, SurfaceEffectsOverride, ThemeOverride, ThemeSnapshot, TransparencyOverride,
@@ -1346,10 +1346,58 @@ impl SettingsState {
         self.update_shell_config(|cfg| cfg.idle.screensaver_secs = clamped);
     }
 
+    /// Updates `[idle] dim_percent` (`5..=80`%).
+    pub fn set_dim_percent(&mut self, percent: u32) {
+        let clamped = percent.clamp(5, 80);
+        self.update_shell_config(|cfg| cfg.idle.dim_percent = clamped);
+    }
+
+    /// Updates `[idle] dpms_secs` (`0..=86400`, `0` disables).
+    pub fn set_dpms_timeout_secs(&mut self, secs: u64) {
+        let clamped = secs.min(86_400);
+        self.update_shell_config(|cfg| cfg.idle.dpms_secs = clamped);
+    }
+
     /// Updates `[idle] lock_secs` (`0..=7200`, `0` disables).
     pub fn set_lock_timeout_secs(&mut self, secs: u64) {
         let clamped = secs.min(7200);
         self.update_shell_config(|cfg| cfg.idle.lock_secs = clamped);
+    }
+
+    /// Updates `[idle] suspend_secs` (`0..=86400`, `0` disables).
+    pub fn set_suspend_timeout_secs(&mut self, secs: u64) {
+        let clamped = secs.min(86_400);
+        self.update_shell_config(|cfg| cfg.idle.suspend_secs = clamped);
+    }
+
+    /// Updates `[idle] suspend_on_battery_only`.
+    pub fn set_suspend_on_battery_only(&mut self, enabled: bool) {
+        self.update_shell_config(|cfg| cfg.idle.suspend_on_battery_only = enabled);
+    }
+
+    /// Updates `[lock] lock_on_sleep`.
+    pub fn set_lock_on_sleep(&mut self, enabled: bool) {
+        self.update_shell_config(|cfg| cfg.lock.lock_on_sleep = enabled);
+    }
+
+    /// Updates `[lock] lock_on_vt_return`.
+    pub fn set_lock_on_vt_return(&mut self, enabled: bool) {
+        self.update_shell_config(|cfg| cfg.lock.lock_on_vt_return = enabled);
+    }
+
+    /// Updates `[lock] allow_media_keys`.
+    pub fn set_allow_media_keys_on_lock(&mut self, enabled: bool) {
+        self.update_shell_config(|cfg| cfg.lock.allow_media_keys = enabled);
+    }
+
+    /// Updates `[lock] lid_close_action`.
+    pub fn set_lid_close_action(&mut self, action: LidCloseAction) {
+        self.update_shell_config(|cfg| cfg.lock.lid_close_action = action);
+    }
+
+    /// Updates `[lock] power_button_action`.
+    pub fn set_power_button_action(&mut self, action: PowerButtonAction) {
+        self.update_shell_config(|cfg| cfg.lock.power_button_action = action);
     }
 
     /// Updates `[general] editor` (blank collapses to `None` for automatic detection).
@@ -1575,5 +1623,106 @@ fn char_to_chord_key(ch: char, shift: bool) -> Option<String> {
         '\\' | '|' => Some("Backslash".to_owned()),
         c if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase().to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kylver_services::{LidCloseAction, PowerButtonAction, ShellConfig};
+    use tempfile::TempDir;
+
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
+    use crate::pages;
+    use crate::state::{SettingsPage, SettingsState};
+
+    #[test]
+    fn system_idle_and_lock_setters_clamp_persist_and_round_trip_shell_toml() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> = host;
+        let mut state = SettingsState::new(trait_host, SettingsPage::System);
+
+        state.set_screensaver_timeout_secs(120);
+        state.set_dim_percent(35);
+        state.set_dpms_timeout_secs(240);
+        state.set_lock_timeout_secs(360);
+        state.set_suspend_timeout_secs(1800);
+        state.set_suspend_on_battery_only(false);
+        state.set_lock_on_sleep(false);
+        state.set_lock_on_vt_return(true);
+        state.set_allow_media_keys_on_lock(false);
+        state.set_lid_close_action(LidCloseAction::DisableInternalPanel);
+        state.set_power_button_action(PowerButtonAction::Lock);
+
+        assert_eq!(state.shell_config.idle.screensaver_secs, 120);
+        assert_eq!(state.shell_config.idle.dim_percent, 35);
+        assert_eq!(state.shell_config.idle.dpms_secs, 240);
+        assert_eq!(state.shell_config.idle.lock_secs, 360);
+        assert_eq!(state.shell_config.idle.suspend_secs, 1800);
+        assert!(!state.shell_config.idle.suspend_on_battery_only);
+        assert!(!state.shell_config.lock.lock_on_sleep);
+        assert!(state.shell_config.lock.lock_on_vt_return);
+        assert!(!state.shell_config.lock.allow_media_keys);
+        assert_eq!(
+            state.shell_config.lock.lid_close_action,
+            LidCloseAction::DisableInternalPanel
+        );
+        assert_eq!(
+            state.shell_config.lock.power_button_action,
+            PowerButtonAction::Lock
+        );
+
+        // Verify clamping bounds for dim_percent (5%..=80%) and timeouts.
+        state.set_dim_percent(1);
+        assert_eq!(state.shell_config.idle.dim_percent, 5);
+        state.set_dim_percent(99);
+        assert_eq!(state.shell_config.idle.dim_percent, 80);
+        state.set_dim_percent(25);
+        state.set_dpms_timeout_secs(100_000);
+        assert_eq!(state.shell_config.idle.dpms_secs, 86_400);
+        state.set_suspend_timeout_secs(100_000);
+        assert_eq!(state.shell_config.idle.suspend_secs, 86_400);
+        state.set_dpms_timeout_secs(300);
+        state.set_suspend_timeout_secs(900);
+
+        // Atomic shell.toml save + reload round-trip preserves every idle & lock field.
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("shell.toml");
+        state
+            .shell_config
+            .save_atomic(&cfg_path)
+            .expect("atomic save shell.toml");
+        let reloaded = ShellConfig::load_from_path(&cfg_path).expect("reload shell.toml");
+        assert_eq!(reloaded.idle, state.shell_config.idle);
+        assert_eq!(reloaded.lock, state.shell_config.lock);
+
+        // System page builds cleanly both unfiltered and for targeted search queries.
+        let full_sections = pages::system::build(&state);
+        assert!(
+            full_sections.len() >= 4,
+            "expected idle/lock/power and editor/integrations sections"
+        );
+        for needle in [
+            "dpms",
+            "suspend",
+            "battery",
+            "brightness",
+            "vt",
+            "media keys",
+            "lid",
+            "power button",
+        ] {
+            assert!(
+                pages::system::matches_search(&state, needle),
+                "System page search must match `{needle}`"
+            );
+            state.search_query = rune::TextEdit::new(needle.to_owned());
+            let filtered = pages::system::build(&state);
+            assert!(
+                !filtered.is_empty(),
+                "System page filtered build for `{needle}` must produce visible controls"
+            );
+        }
     }
 }

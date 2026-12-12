@@ -503,7 +503,7 @@ fn action_to_json(action: &ShellAction) -> Value {
         ShellAction::SetDpms { mode, output_name } => {
             json!({
                 "kind": "SetDpms",
-                "mode": format!("{mode:?}"),
+                "mode": mode,
                 "output_name": output_name,
             })
         }
