@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureStatusSnapshot, CompositorSnapshot, ControlRequest,
-    ControlResponse, DecorationCommand, DpmsAction, IpcError, LauncherAction, LockAction,
-    MonitorCommand, NightLightCommand, NightLightSnapshot, OutputSummary, OverviewAction,
-    PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
+    ControlResponse, DecorationCommand, DpmsAction, InputCommand, IpcError, LauncherAction,
+    LockAction, MonitorCommand, NightLightCommand, NightLightSnapshot, OutputSummary,
+    OverviewAction, PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
@@ -886,6 +886,19 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             DpmsAction::Off => "Displays powered off".to_owned(),
             DpmsAction::Toggle => "Display power toggled".to_owned(),
             DpmsAction::Status => "DPMS status ok".to_owned(),
+        },
+        ControlRequest::Input { command } => match command {
+            InputCommand::Status => "Input status ok".to_owned(),
+            InputCommand::Devices => "Input devices listed".to_owned(),
+            InputCommand::Reload => "Input configuration reloaded".to_owned(),
+            InputCommand::LayoutGet => "Keyboard layout ok".to_owned(),
+            InputCommand::LayoutNext => "Switched to next keyboard layout".to_owned(),
+            InputCommand::LayoutPrev => "Switched to previous keyboard layout".to_owned(),
+            InputCommand::LayoutSet { target } => format!("Keyboard layout set to {target}"),
+            InputCommand::KeyboardSet { .. } => "Keyboard settings updated".to_owned(),
+            InputCommand::TouchpadSet { .. } => "Touchpad settings updated".to_owned(),
+            InputCommand::PointerSet { .. } => "Pointer settings updated".to_owned(),
+            InputCommand::CursorSet { .. } => "Cursor settings updated".to_owned(),
         },
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }

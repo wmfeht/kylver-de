@@ -1426,6 +1426,22 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 );
                 state.dispatch(Action::LockSession);
             }
+            kylver_shell_manager_v1::Request::SwitchKeyboardLayout { delta } => {
+                debug!(
+                    client_id = ?client.id(),
+                    delta,
+                    "trusted kylver-shell requested keyboard layout cycle via kylver_shell_manager_v1.switch_keyboard_layout"
+                );
+                state.dispatch(Action::CycleKeyboardLayout { delta });
+            }
+            kylver_shell_manager_v1::Request::SetKeyboardLayoutIndex { index } => {
+                debug!(
+                    client_id = ?client.id(),
+                    index,
+                    "trusted kylver-shell requested keyboard layout index via kylver_shell_manager_v1.set_keyboard_layout_index"
+                );
+                state.dispatch(Action::SetKeyboardLayoutIndex(index));
+            }
             kylver_shell_manager_v1::Request::Destroy => {
                 state.shell.remove_manager(resource);
             }

@@ -20,8 +20,8 @@ use std::{
 use anyhow::Context;
 use kylver_core::{Action, DpmsMode, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
-    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, DpmsAction, LockAction,
-    MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
+    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, DpmsAction, InputCommand,
+    LockAction, MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
     bind_listener, socket_path_for_display,
 };
 use kylver_tokens::WallpaperFit;
@@ -457,6 +457,12 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 | ControlRequest::Status
                 | ControlRequest::Lock { .. }
                 | ControlRequest::Dpms { .. }
+                | ControlRequest::Input {
+                    command: InputCommand::LayoutGet
+                        | InputCommand::LayoutNext
+                        | InputCommand::LayoutPrev
+                        | InputCommand::LayoutSet { .. }
+                }
         )
     {
         return DispatchOutcome::Immediate(ControlResponse::err("session is locked"));
@@ -852,6 +858,63 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                     "dpms-status",
                     json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
                 ),
+            };
+            DispatchOutcome::Immediate(resp)
+        }
+        ControlRequest::Input { command } => {
+            let resp = match command {
+                InputCommand::Status => {
+                    let input = state.public_compositor_snapshot().input;
+                    match serde_json::to_value(&input) {
+                        Ok(data) => ControlResponse::ok_data("input-status", data),
+                        Err(err) => {
+                            ControlResponse::err(format!("failed to serialize input status: {err}"))
+                        }
+                    }
+                }
+                InputCommand::Devices => {
+                    let devices = state.public_compositor_snapshot().input.devices;
+                    match serde_json::to_value(&devices) {
+                        Ok(data) => ControlResponse::ok_data("input-devices", data),
+                        Err(err) => ControlResponse::err(format!(
+                            "failed to serialize input devices: {err}"
+                        )),
+                    }
+                }
+                InputCommand::LayoutGet => {
+                    let keyboard = state.public_compositor_snapshot().input.keyboard;
+                    match serde_json::to_value(&keyboard) {
+                        Ok(data) => ControlResponse::ok_data("keyboard-layout", data),
+                        Err(err) => ControlResponse::err(format!(
+                            "failed to serialize keyboard layout: {err}"
+                        )),
+                    }
+                }
+                InputCommand::LayoutNext => {
+                    state.dispatch(Action::CycleKeyboardLayout { delta: 1 });
+                    ControlResponse::ok("keyboard layout cycle (+1) dispatched")
+                }
+                InputCommand::LayoutPrev => {
+                    state.dispatch(Action::CycleKeyboardLayout { delta: -1 });
+                    ControlResponse::ok("keyboard layout cycle (-1) dispatched")
+                }
+                InputCommand::LayoutSet { target } => {
+                    if let Ok(index) = target.trim().parse::<u32>() {
+                        state.dispatch(Action::SetKeyboardLayoutIndex(index));
+                        ControlResponse::ok(format!("keyboard layout index {index} dispatched"))
+                    } else {
+                        ControlResponse::err(
+                            "named keyboard layout targeting is not yet wired (WP-04-5)",
+                        )
+                    }
+                }
+                InputCommand::Reload
+                | InputCommand::KeyboardSet { .. }
+                | InputCommand::TouchpadSet { .. }
+                | InputCommand::PointerSet { .. }
+                | InputCommand::CursorSet { .. } => {
+                    ControlResponse::err("input runtime reconfiguration is not yet wired (WP-04-5)")
+                }
             };
             DispatchOutcome::Immediate(resp)
         }
@@ -2130,6 +2193,34 @@ mod tests {
         );
         assert!(locked_snap.focused_window_id.is_none());
         assert!(locked_snap.overview.is_none());
+        assert!(
+            locked_snap.input.devices.is_empty(),
+            "locked Status must redact connected input devices"
+        );
+        assert!(
+            state.public_compositor_snapshot().input.devices.is_empty(),
+            "public_compositor_snapshot must redact connected input devices while locked"
+        );
+
+        // Safe keyboard layout query/switch commands remain allowed while locked so users can pick
+        // their XKB layout when entering their lock password.
+        for allowed_input_cmd in [
+            InputCommand::LayoutGet,
+            InputCommand::LayoutNext,
+            InputCommand::LayoutPrev,
+            InputCommand::LayoutSet {
+                target: "0".to_owned(),
+            },
+        ] {
+            let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+                &mut state,
+                ControlRequest::Input {
+                    command: allowed_input_cmd.clone(),
+                },
+            ) else {
+                panic!("{allowed_input_cmd:?} must remain allowed while locked");
+            };
+        }
 
         let DispatchOutcome::Immediate(ControlResponse::Ok {
             data: Some(lock_status_data),
@@ -2283,6 +2374,56 @@ mod tests {
                 },
                 ControlRequest::NightLight {
                     command: NightLightCommand::Get,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Status,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Devices,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Reload,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::KeyboardSet {
+                        layout: Some("us".to_owned()),
+                        variant: None,
+                        model: None,
+                        options: None,
+                        repeat_delay: None,
+                        repeat_rate: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::TouchpadSet {
+                        tap: Some(false),
+                        tap_button_map: None,
+                        natural_scroll: None,
+                        click_method: None,
+                        scroll_method: None,
+                        dwt: None,
+                        accel_speed: None,
+                        accel_profile: None,
+                        middle_emulation: None,
+                        left_handed: None,
+                        scroll_factor: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::PointerSet {
+                        accel_speed: Some(0.0),
+                        accel_profile: None,
+                        natural_scroll: None,
+                        left_handed: None,
+                        middle_emulation: None,
+                        scroll_factor: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::CursorSet {
+                        theme: Some("Adwaita".to_owned()),
+                        size: None,
+                    },
                 },
                 ControlRequest::Quit,
             ];

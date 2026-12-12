@@ -15,7 +15,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="4">
+  <interface name="kylver_shell_manager_v1" version="5">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -209,6 +209,22 @@
         Asks the compositor to immediately lock the user session, censor outputs,
         and ensure a session locker is active.
       </description>
+    </request>
+
+    <request name="switch_keyboard_layout" since="5">
+      <description summary="cycle the active XKB keyboard layout by a signed delta">
+        Requests the compositor to advance or step back the active XKB keyboard
+        layout group by `delta` (`+1` for next layout, `-1` for previous layout).
+      </description>
+      <arg name="delta" type="int" summary="signed layout group delta (+1 next, -1 previous)"/>
+    </request>
+
+    <request name="set_keyboard_layout_index" since="5">
+      <description summary="activate a specific zero-based XKB keyboard layout group">
+        Requests the compositor to switch directly to the configured XKB layout
+        slot identified by zero-based `index`.
+      </description>
+      <arg name="index" type="uint" summary="zero-based XKB layout group index"/>
     </request>
 
     <event name="state_snapshot">

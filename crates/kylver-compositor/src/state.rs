@@ -23,8 +23,8 @@ use kylver_luau::{
 use kylver_protocol::{
     ipc::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
-        CompositorSnapshot, NightLightCommand, NightLightSnapshot, OutputSummary, OverviewSnapshot,
-        WindowSummary, WorkspaceSnapshot,
+        CompositorSnapshot, InputSnapshot, NightLightCommand, NightLightSnapshot, OutputSummary,
+        OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
     wayland::server::{
         kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
@@ -1456,6 +1456,7 @@ impl KylverState {
             xwayland_restart_count: Some(self.xwayland_restart_count),
             locked: self.core.is_locked(),
             dpms_on: self.core.is_dpms_on(),
+            input: InputSnapshot::default(),
         }
     }
 
@@ -1463,8 +1464,9 @@ impl KylverState {
     /// session D-Bus consumers.
     ///
     /// While the session is locked (`Locking`, `Locked`, or `LockedCrashed`), open window titles,
-    /// app IDs, focused window ID, and overview state are redacted so background processes cannot
-    /// enumerate desktop contents.
+    /// app IDs, focused window ID, overview state, and connected input devices are redacted so
+    /// background processes cannot enumerate desktop contents or attached hardware (keyboard layout
+    /// state remains available for lock-screen indicators).
     #[must_use]
     pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
         let mut snapshot = self.compositor_snapshot();
@@ -1472,6 +1474,7 @@ impl KylverState {
             snapshot.windows.clear();
             snapshot.focused_window_id = None;
             snapshot.overview = None;
+            snapshot.input.devices.clear();
             snapshot.locked = true;
         }
         snapshot
@@ -3078,6 +3081,18 @@ impl KylverState {
                     "applied Effect::ApplyDpms and synced v4 dpms_changed"
                 );
                 self.needs_redraw = true;
+            }
+            Effect::CycleKeyboardLayout { delta } => {
+                debug!(
+                    delta,
+                    "received Effect::CycleKeyboardLayout (runtime XKB layout switching wired in WP-04-5)"
+                );
+            }
+            Effect::SetKeyboardLayoutIndex(index) => {
+                debug!(
+                    index,
+                    "received Effect::SetKeyboardLayoutIndex (runtime XKB layout switching wired in WP-04-5)"
+                );
             }
         }
     }

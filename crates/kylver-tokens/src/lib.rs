@@ -5,6 +5,7 @@
 
 pub mod color;
 pub mod error;
+pub mod input;
 pub mod loader;
 pub mod paths;
 pub mod presets;
@@ -13,6 +14,17 @@ pub mod wallpaper;
 
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
 pub use error::TokenError;
+pub use input::{
+    AccelProfile, ClickMethod, CursorConfig, CursorConfigOverride, DEFAULT_ACCEL_SPEED,
+    DEFAULT_CURSOR_SIZE, DEFAULT_OVERVIEW_SWIPE_FINGERS, DEFAULT_REPEAT_DELAY_MS,
+    DEFAULT_REPEAT_RATE, DEFAULT_SCROLL_FACTOR, DEFAULT_WORKSPACE_SWIPE_FINGERS,
+    DeviceOverrideConfig, GesturesConfig, GesturesConfigOverride, InputConfig, InputConfigOverride,
+    InputConfigSnapshot, InputConfigStore, KeyboardConfig, KeyboardConfigOverride, MAX_ACCEL_SPEED,
+    MAX_CURSOR_SIZE, MAX_REPEAT_DELAY_MS, MAX_REPEAT_RATE, MAX_SCROLL_FACTOR, MIN_ACCEL_SPEED,
+    MIN_CURSOR_SIZE, MIN_REPEAT_DELAY_MS, MIN_REPEAT_RATE, MIN_SCROLL_FACTOR, PointerConfig,
+    PointerConfigOverride, SYSTEM_INPUT_PATH, ScrollMethod, TapButtonMap, TouchpadConfig,
+    TouchpadConfigOverride, device_pattern_matches, user_input_path, user_input_path_with_env,
+};
 pub use loader::{
     BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, SpaceOverride,
     SurfaceEffectsOverride, SurfaceOverride, TextOverride, ThemeCatalogInfo, ThemeOverride,
