@@ -180,6 +180,9 @@ impl OutputRegistry {
     /// Validates and applies updated metadata/mode/scale/position/transform/mirroring/enabled
     /// state to existing output `id`.
     ///
+    /// Returns the updated [`ManagedOutput`] alongside any [`OutputId`]s whose `mirror_of` target
+    /// was cleared because `id` was disabled.
+    ///
     /// # Errors
     /// Returns a human-readable validation error if `id` is unknown, `mirror_of` targets an
     /// unknown/disabled output or would form a cycle, or disabling/mirroring `id` would leave no
@@ -189,7 +192,7 @@ impl OutputRegistry {
         dh: &DisplayHandle,
         id: OutputId,
         info: OutputSummary,
-    ) -> Result<&ManagedOutput, String> {
+    ) -> Result<(&ManagedOutput, Vec<OutputId>), String> {
         self.reap_retired_globals(dh, GLOBAL_REAP_GRACE);
         if !self.outputs.contains_key(&id) {
             return Err(format!("unknown output id {}", id.0));
@@ -212,6 +215,7 @@ impl OutputRegistry {
         }
 
         let mut retired_global = None;
+        let name_changed;
         {
             let Some(managed) = self.outputs.get_mut(&id) else {
                 return Err(format!("unknown output id {}", id.0));
@@ -219,7 +223,7 @@ impl OutputRegistry {
 
             // Recreate the Smithay `Output` global if the connector name changed (e.g. startup
             // placeholder `"kylver-0"` promoted to real DRM connector `"DP-1"`).
-            let name_changed = managed.info.name != normalized.name;
+            name_changed = managed.info.name != normalized.name;
             if name_changed {
                 retired_global = managed.global.take();
                 managed.wl_output = create_smithay_output(&normalized);
@@ -247,28 +251,39 @@ impl OutputRegistry {
             .and_then(|tid| self.outputs.get(&tid).map(|t| t.info.name.clone()))
             .or(normalized.mirror_of);
 
+        let new_name = normalized.name.clone();
+        let new_enabled = normalized.enabled;
         let logical_rect = compute_logical_rect(&normalized);
         let Some(managed) = self.outputs.get_mut(&id) else {
             return Err(format!("unknown output id {}", id.0));
         };
         managed.logical_rect = logical_rect;
         managed.mirror_of = mirror_of;
-        managed.enabled = normalized.enabled;
+        managed.enabled = new_enabled;
         managed.info = normalized;
 
         // If this output was disabled, clear any mirrors targeting it so they do not point to a
-        // disabled head.
-        if !managed.enabled {
+        // disabled head; otherwise keep mirrored connector names in sync if `id` was renamed.
+        let mut unmirrored = Vec::new();
+        if !new_enabled {
             for other in self.outputs.values_mut() {
                 if other.mirror_of == Some(id) {
                     other.mirror_of = None;
                     other.info.mirror_of = None;
+                    unmirrored.push(other.id);
+                }
+            }
+        } else if name_changed {
+            for other in self.outputs.values_mut() {
+                if other.mirror_of == Some(id) {
+                    other.info.mirror_of = Some(new_name.clone());
                 }
             }
         }
 
         self.outputs
             .get(&id)
+            .map(|out| (out, unmirrored))
             .ok_or_else(|| format!("unknown output id {}", id.0))
     }
 
@@ -283,6 +298,12 @@ impl OutputRegistry {
                 true
             }
         });
+    }
+
+    /// Returns the number of disabled `wl_output` globals awaiting grace-period reaping.
+    #[must_use]
+    pub fn retired_global_count(&self) -> usize {
+        self.retired_globals.len()
     }
 
     fn retire_global(&mut self, dh: &DisplayHandle, global: GlobalId) {
@@ -444,6 +465,34 @@ impl OutputRegistry {
         clamp_pointer_to_rects(&rects, pos, prev_pos)
     }
 
+    /// Returns the combined global logical bounding rectangle spanning all independent enabled
+    /// outputs, or `None` when no independent outputs are registered.
+    #[must_use]
+    pub fn independent_bounding_rect(&self) -> Option<Rect> {
+        let mut iter = self
+            .outputs
+            .values()
+            .filter(|out| out.is_independent())
+            .map(|out| out.logical_rect);
+        let first = iter.next()?;
+        let mut min_x = first.x;
+        let mut min_y = first.y;
+        let mut max_x = first.x + first.width.max(1.0);
+        let mut max_y = first.y + first.height.max(1.0);
+        for r in iter {
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max(r.x + r.width.max(1.0));
+            max_y = max_y.max(r.y + r.height.max(1.0));
+        }
+        Some(Rect::new(
+            min_x,
+            min_y,
+            (max_x - min_x).max(1.0),
+            (max_y - min_y).max(1.0),
+        ))
+    }
+
     /// Computes a default `(x, y)` logical placement directly to the right of the rightmost
     /// independent enabled output (or `(0, 0)` when no independent outputs exist).
     #[must_use]
@@ -540,13 +589,17 @@ impl OutputRegistry {
 
 /// Pure multi-rectangle pointer clamping with smooth edge-sliding.
 ///
-/// 1. If `pos` already lies inside any rectangle in `rects`, returns `pos` unchanged.
-/// 2. Otherwise, traces the movement segment `prev_pos -> pos` across all rectangles in `rects`
-///    and clamps `pos` onto the last rectangle visited along that segment. This lets fast motion
-///    cross shared edges cleanly while keeping cursor movement into dead-zones sliding smoothly
-///    along the active monitor's edge without teleporting across gaps.
-/// 3. If `prev_pos` is outside every rectangle (e.g. after a monitor unplug), clamps `pos` to the
-///    nearest point across all rectangles in `rects`.
+/// 1. Non-finite (`NaN` / `±Inf`) coordinates in `pos` and `prev_pos` are sanitized against the
+///    finite bounding box of `rects` so clamping always produces a finite coordinate on a valid
+///    output (replacing `NaN` with finite `prev_pos` or `rects[0]` origin, and clamping `±Inf`
+///    just outside the bounding box so ray-segment edge-sliding stays on `prev_pos`'s monitor).
+/// 2. If `pos` already lies inside any rectangle in `rects`, returns `pos` unchanged.
+/// 3. Otherwise (when `prev_pos` is finite), traces the movement segment `prev_pos -> pos` across
+///    all rectangles in `rects` and clamps `pos` onto the last rectangle visited along that
+///    segment. This lets fast motion cross shared edges cleanly while keeping cursor movement into
+///    dead-zones sliding smoothly along the active monitor's edge without teleporting across gaps.
+/// 4. If `prev_pos` is non-finite or outside every rectangle (e.g. after a monitor unplug), clamps
+///    `pos` to the nearest point across all rectangles in `rects`.
 #[must_use]
 pub fn clamp_pointer_to_rects(
     rects: &[Rect],
@@ -554,33 +607,83 @@ pub fn clamp_pointer_to_rects(
     prev_pos: Point<f64, Logical>,
 ) -> Point<f64, Logical> {
     if rects.is_empty() {
-        return pos;
+        let sx = if pos.x.is_finite() {
+            pos.x
+        } else if prev_pos.x.is_finite() {
+            prev_pos.x
+        } else {
+            0.0
+        };
+        let sy = if pos.y.is_finite() {
+            pos.y
+        } else if prev_pos.y.is_finite() {
+            prev_pos.y
+        } else {
+            0.0
+        };
+        return (sx, sy).into();
     }
+
+    let mut min_x = f64::from(rects[0].x);
+    let mut min_y = f64::from(rects[0].y);
+    let mut max_x = min_x + f64::from(rects[0].width.max(1.0));
+    let mut max_y = min_y + f64::from(rects[0].height.max(1.0));
+    for &r in &rects[1..] {
+        let rx0 = f64::from(r.x);
+        let ry0 = f64::from(r.y);
+        let rx1 = rx0 + f64::from(r.width.max(1.0));
+        let ry1 = ry0 + f64::from(r.height.max(1.0));
+        min_x = min_x.min(rx0);
+        min_y = min_y.min(ry0);
+        max_x = max_x.max(rx1);
+        max_y = max_y.max(ry1);
+    }
+
+    let sanitize_axis = |v: f64, prev: f64, rect0_origin: f64, lo: f64, hi: f64| -> f64 {
+        if v.is_nan() {
+            if prev.is_finite() { prev } else { rect0_origin }
+        } else if v.is_finite() {
+            v
+        } else if v.is_sign_positive() {
+            hi + 1.0
+        } else {
+            lo - 1.0
+        }
+    };
+
+    let pos: Point<f64, Logical> = (
+        sanitize_axis(pos.x, prev_pos.x, f64::from(rects[0].x), min_x, max_x),
+        sanitize_axis(pos.y, prev_pos.y, f64::from(rects[0].y), min_y, max_y),
+    )
+        .into();
 
     // 1. Already inside a valid output rect.
     if rects.iter().any(|&r| rect_contains_point(r, pos)) {
         return pos;
     }
 
-    // 2. Find the last rect visited along the segment `prev_pos -> pos`.
-    let mut best_visited: Option<(f64, Rect)> = None;
-    for &rect in rects {
-        if let Some(t_exit) = segment_last_t_in_rect(prev_pos, pos, rect) {
-            let replace = match best_visited {
-                None => true,
-                Some((best_t, _)) => t_exit > best_t,
-            };
-            if replace {
-                best_visited = Some((t_exit, rect));
+    // 2. Find the last rect visited along the segment `prev_pos -> pos` (only when `prev_pos` is
+    //    finite).
+    if prev_pos.x.is_finite() && prev_pos.y.is_finite() {
+        let mut best_visited: Option<(f64, Rect)> = None;
+        for &rect in rects {
+            if let Some(t_exit) = segment_last_t_in_rect(prev_pos, pos, rect) {
+                let replace = match best_visited {
+                    None => true,
+                    Some((best_t, _)) => t_exit > best_t,
+                };
+                if replace {
+                    best_visited = Some((t_exit, rect));
+                }
             }
         }
-    }
-    if let Some((_, rect)) = best_visited {
-        return clamp_point_to_rect(rect, pos);
+        if let Some((_, rect)) = best_visited {
+            return clamp_point_to_rect(rect, pos);
+        }
     }
 
-    // 3. Fallback when `prev_pos` is no longer on any output (e.g. disconnected head): pick the
-    //    nearest clamped point across all remaining rects.
+    // 3. Fallback when `prev_pos` is non-finite or no longer on any output (e.g. disconnected
+    //    head): pick the nearest clamped point across all remaining rects.
     let mut best_point = clamp_point_to_rect(rects[0], pos);
     let mut best_dist_sq = squared_distance(pos, best_point);
     for &rect in &rects[1..] {
@@ -607,7 +710,17 @@ fn clamp_point_to_rect(rect: Rect, pt: Point<f64, Logical>) -> Point<f64, Logica
     let min_y = f64::from(rect.y);
     let max_x = (min_x + f64::from(rect.width.max(1.0)) - 1.0).max(min_x);
     let max_y = (min_y + f64::from(rect.height.max(1.0)) - 1.0).max(min_y);
-    (pt.x.clamp(min_x, max_x), pt.y.clamp(min_y, max_y)).into()
+    let x = if pt.x.is_nan() {
+        min_x
+    } else {
+        pt.x.clamp(min_x, max_x)
+    };
+    let y = if pt.y.is_nan() {
+        min_y
+    } else {
+        pt.y.clamp(min_y, max_y)
+    };
+    (x, y).into()
 }
 
 fn squared_distance(a: Point<f64, Logical>, b: Point<f64, Logical>) -> f64 {
@@ -921,5 +1034,399 @@ mod tests {
         let ordered = reg.ordered_summaries(id1, &core);
         let names: Vec<&str> = ordered.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, vec!["DP-1", "DP-2", "HDMI-A-1"]);
+    }
+
+    #[test]
+    fn clamps_non_finite_pointer_coordinates_and_empty_rects_safely() {
+        let left = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        let right = Rect::new(2560.0, 360.0, 1920.0, 1080.0);
+        let rects = [left, right];
+
+        // 1. NaN pos falls back to finite prev_pos.
+        let nan_pos =
+            clamp_pointer_to_rects(&rects, (f64::NAN, 200.0).into(), (500.0, 100.0).into());
+        assert_eq!(nan_pos, (500.0, 200.0).into());
+
+        // 2. NaN pos AND NaN prev_pos fall back to rects[0] origin cleanly.
+        let all_nan = clamp_pointer_to_rects(
+            &rects,
+            (f64::NAN, f64::NAN).into(),
+            (f64::NAN, f64::NAN).into(),
+        );
+        assert_eq!(all_nan, (0.0, 0.0).into());
+
+        // 3. +Inf X from upper-left of `left` (y=100, above `right`) stays on `left`'s right edge
+        //    rather than producing NaN or teleporting down onto `right`.
+        let pos_inf_upper =
+            clamp_pointer_to_rects(&rects, (f64::INFINITY, 100.0).into(), (500.0, 100.0).into());
+        assert_eq!(pos_inf_upper, (2559.0, 100.0).into());
+
+        // 4. -Inf X and -Inf Y clamp cleanly to (0, 0).
+        let neg_inf = clamp_pointer_to_rects(
+            &rects,
+            (f64::NEG_INFINITY, f64::NEG_INFINITY).into(),
+            (500.0, 500.0).into(),
+        );
+        assert_eq!(neg_inf, (0.0, 0.0).into());
+
+        // 5. Non-finite prev_pos skips ray-segment step and clamps to nearest valid rect.
+        let inf_prev = clamp_pointer_to_rects(
+            &rects,
+            (3000.0, 100.0).into(),
+            (f64::INFINITY, f64::NAN).into(),
+        );
+        assert!(inf_prev.x.is_finite() && inf_prev.y.is_finite());
+        assert!(rects.iter().any(|&r| rect_contains_point(r, inf_prev)));
+
+        // 6. Empty rects sanitizes non-finite coords to finite values without panicking.
+        assert_eq!(
+            clamp_pointer_to_rects(&[], (42.0, 84.0).into(), (0.0, 0.0).into()),
+            (42.0, 84.0).into()
+        );
+        assert_eq!(
+            clamp_pointer_to_rects(&[], (f64::NAN, f64::INFINITY).into(), (10.0, 20.0).into()),
+            (10.0, 20.0).into()
+        );
+        assert_eq!(
+            clamp_pointer_to_rects(
+                &[],
+                (f64::NAN, f64::NEG_INFINITY).into(),
+                (f64::NAN, f64::INFINITY).into(),
+            ),
+            (0.0, 0.0).into()
+        );
+    }
+
+    #[test]
+    fn reap_retired_globals_destroys_removed_output_globals_after_grace_period() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let dh = display.handle();
+        let mut reg = OutputRegistry::new();
+
+        let id1 = reg.register_output(&dh, summary("DP-1", 0, 0, 1920, 1080));
+        let id2 = reg.register_output(&dh, summary("DP-2", 1920, 0, 1920, 1080));
+        assert_eq!(reg.retired_global_count(), 0);
+
+        let _ = reg.remove_output(&dh, id2).expect("remove DP-2");
+        assert_eq!(reg.retired_global_count(), 1);
+
+        // Long grace period retains the recently retired global.
+        reg.reap_retired_globals(&dh, Duration::from_secs(60));
+        assert_eq!(reg.retired_global_count(), 1);
+
+        // Zero grace period immediately reaps and destroys the retired global.
+        reg.reap_retired_globals(&dh, Duration::ZERO);
+        assert_eq!(reg.retired_global_count(), 0);
+        assert!(reg.get(id1).is_some());
+    }
+
+    #[test]
+    fn disabling_mirrored_target_promotes_mirror_to_independent_with_workspace_in_core_and_registry()
+     {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-mirror-disable-test".to_owned(),
+            Size::new(2560, 1440),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Primary is A (kylver-0, OutputId(1)). Add B (DP-2, mirroring A) and C (HDMI-A-1, independent).
+        let id_a = OutputId(1);
+        let id_b = state.add_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 2560,
+            y: 0,
+            mirror_of: Some("kylver-0".to_owned()),
+            ..OutputSummary::default()
+        });
+        let id_c = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 4480,
+            y: 0,
+            ..OutputSummary::default()
+        });
+
+        assert_eq!(state.outputs.get(id_b).expect("B").mirror_of, Some(id_a));
+        assert!(!state.core.output(id_b).expect("core B").is_independent());
+
+        // Renaming A while enabled keeps B's `info.mirror_of` synchronized.
+        let mut a_renamed = state.outputs.get(id_a).expect("A").info.clone();
+        a_renamed.name = "DP-1".to_owned();
+        state
+            .reconfigure_output(id_a, a_renamed)
+            .expect("rename A to DP-1");
+        assert_eq!(
+            state
+                .outputs
+                .get(id_b)
+                .expect("B")
+                .info
+                .mirror_of
+                .as_deref(),
+            Some("DP-1")
+        );
+
+        // Disable A (C remains independent) -> B must be promoted to independent in BOTH
+        // OutputRegistry and CoreState with a valid non-zero active_workspace distinct from C.
+        let mut a_disabled = state.outputs.get(id_a).expect("A").info.clone();
+        a_disabled.enabled = false;
+        state
+            .reconfigure_output(id_a, a_disabled)
+            .expect("disable mirrored target A");
+
+        let reg_b = state.outputs.get(id_b).expect("registry B");
+        assert!(reg_b.is_independent());
+        assert_eq!(reg_b.mirror_of, None);
+        assert_eq!(reg_b.info.mirror_of, None);
+
+        let core_b = state.core.output(id_b).expect("core B");
+        let core_c = state.core.output(id_c).expect("core C");
+        assert!(core_b.is_independent());
+        assert_eq!(core_b.mirror_of, None);
+        assert!(core_b.active_workspace > 0);
+        assert_ne!(core_b.active_workspace, core_c.active_workspace);
+
+        let snap_b = state
+            .ordered_output_summaries()
+            .into_iter()
+            .find(|o| o.name == "DP-2")
+            .expect("snapshot B");
+        assert_eq!(snap_b.mirror_of, None);
+        assert_eq!(snap_b.active_workspace, core_b.active_workspace);
+    }
+
+    #[test]
+    fn move_window_to_output_action_updates_wl_output_enter_and_leave() {
+        use std::{collections::HashMap, os::unix::net::UnixStream, sync::Arc};
+
+        use kylver_core::Action;
+        use wayland_client::{
+            Connection, Dispatch, Proxy, QueueHandle,
+            protocol::{wl_compositor, wl_output, wl_registry, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        use crate::state::ClientState;
+
+        #[derive(Default)]
+        struct OutputMembershipClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            output_names_by_obj: HashMap<wayland_client::backend::ObjectId, String>,
+            entered_outputs: Vec<String>,
+            left_outputs: Vec<String>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for OutputMembershipClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_output" => {
+                            let _out: wl_output::WlOutput =
+                                registry.bind(name, version.min(4), qh, ());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for OutputMembershipClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_output::WlOutput, ()> for OutputMembershipClient {
+            fn event(
+                state: &mut Self,
+                proxy: &wl_output::WlOutput,
+                event: wl_output::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_output::Event::Name { name } = event {
+                    state.output_names_by_obj.insert(proxy.id(), name);
+                }
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for OutputMembershipClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_surface::WlSurface,
+                event: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    wl_surface::Event::Enter { output } => {
+                        if let Some(name) = state.output_names_by_obj.get(&output.id()).cloned() {
+                            state.entered_outputs.push(name);
+                        }
+                    }
+                    wl_surface::Event::Leave { output } => {
+                        if let Some(name) = state.output_names_by_obj.get(&output.id()).cloned() {
+                            state.left_outputs.push(name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for OutputMembershipClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for OutputMembershipClient {
+            fn event(
+                _: &mut Self,
+                xdg_surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for OutputMembershipClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-move-output-membership-test".to_owned(),
+            Size::new(1440, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        let out2_id = state.add_output(summary("DP-2", 1440, 0, 1920, 1080));
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _srv = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect");
+        let mut queue = conn.new_event_queue::<OutputMembershipClient>();
+        let qh = queue.handle();
+        let mut client = OutputMembershipClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<OutputMembershipClient>,
+                    client: &mut OutputMembershipClient| {
+            for _ in 0..5 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.output_names_by_obj.len(), 2);
+
+        let comp = client.compositor.clone().expect("compositor");
+        let wm = client.wm_base.clone().expect("wm_base");
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let _top = xdg.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let win_id = *state.windows.keys().next().expect("window registered");
+        assert!(
+            client.entered_outputs.iter().any(|n| n == "kylver-0"),
+            "window must initially enter kylver-0: {:?}",
+            client.entered_outputs
+        );
+        client.entered_outputs.clear();
+        client.left_outputs.clear();
+
+        // Dispatch MoveWindowToOutput -> must emit wl_surface::leave(kylver-0) and enter(DP-2).
+        state.dispatch(Action::MoveWindowToOutput {
+            window: win_id,
+            output: out2_id,
+        });
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(
+            client.left_outputs.iter().any(|n| n == "kylver-0"),
+            "moving window to DP-2 must leave kylver-0: {:?}",
+            client.left_outputs
+        );
+        assert!(
+            client.entered_outputs.iter().any(|n| n == "DP-2"),
+            "moving window to DP-2 must enter DP-2: {:?}",
+            client.entered_outputs
+        );
     }
 }

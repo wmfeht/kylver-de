@@ -1171,6 +1171,7 @@ impl KylverState {
             .reconcile_with_animations(&self.core, 0.0, animations_enabled);
         self.sync_x11_geometries();
         if should_broadcast {
+            self.sync_all_window_output_memberships();
             self.push_shell_state_snapshot();
         }
         self.decorations_dirty = true;
@@ -2912,8 +2913,9 @@ impl KylverState {
         let old_wl_output = self.outputs.get(id).map(|out| out.wl_output.clone());
         let old_name = self.outputs.get(id).map(|out| out.info.name.clone());
 
-        let (updated_summary, logical, scale_120, enabled, name_changed) = {
-            let managed = self.outputs.update_output(&self.display_handle, id, info)?;
+        let (updated_summary, logical, scale_120, enabled, name_changed, unmirrored) = {
+            let (managed, unmirrored) =
+                self.outputs.update_output(&self.display_handle, id, info)?;
             let name_changed = old_name.as_deref() != Some(managed.info.name.as_str());
             (
                 managed.info.clone(),
@@ -2921,6 +2923,7 @@ impl KylverState {
                 managed.info.scale_120.max(60),
                 managed.enabled,
                 name_changed,
+                unmirrored,
             )
         };
 
@@ -2936,6 +2939,31 @@ impl KylverState {
         }
 
         self.sync_output_to_core(id);
+        for other_id in unmirrored {
+            self.sync_output_to_core(other_id);
+            if let Some((other_logical, other_scale, other_name)) = self
+                .outputs
+                .get(other_id)
+                .filter(|out| out.enabled)
+                .map(|out| {
+                    (
+                        out.logical_size(),
+                        out.info.scale_120.max(60),
+                        out.info.name.clone(),
+                    )
+                })
+            {
+                let include_unpinned = other_id == self.core.focused_output();
+                self.shell.configure_panels_for_output(
+                    other_id,
+                    u32::try_from(other_logical.width.max(1)).unwrap_or(1),
+                    u32::try_from(other_logical.height.max(1)).unwrap_or(1),
+                    other_scale,
+                    &other_name,
+                    include_unpinned,
+                );
+            }
+        }
 
         if !enabled {
             let _ = self.shell.close_panels_for_output(id);
@@ -4304,8 +4332,16 @@ impl KylverState {
                 );
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let out_size = self.core.output_size();
-                let pos = event.position_transformed((out_size.width, out_size.height).into());
+                let pos: Point<f64, Logical> =
+                    if let Some(bounds) = self.outputs.independent_bounding_rect() {
+                        let span_w = (bounds.width.round() as i32).max(1);
+                        let span_h = (bounds.height.round() as i32).max(1);
+                        let rel = event.position_transformed((span_w, span_h).into());
+                        (f64::from(bounds.x) + rel.x, f64::from(bounds.y) + rel.y).into()
+                    } else {
+                        let out_size = self.core.output_size();
+                        event.position_transformed((out_size.width, out_size.height).into())
+                    };
                 self.apply_pointer_motion(pos, event.time_msec());
             }
             InputEvent::PointerButton { event } => {
@@ -5164,21 +5200,35 @@ impl CompositorHandler for KylverState {
                     win_id,
                     kylver_ssd::SsdNegotiationPolicy::default(),
                 );
-                let out = self.core.output_size();
-                let top = self.core.top_inset();
-                let max_w = (out.width as f32).max(1.0);
-                let max_h = ((out.height - top).max(1)) as f32;
+                let usable = self
+                    .core
+                    .output_for_window(win_id)
+                    .and_then(|oid| self.core.output(oid))
+                    .map(kylver_core::OutputCoreState::usable_global_rect)
+                    .unwrap_or_else(|| {
+                        let out = self.core.output_size();
+                        let top = self.core.top_inset();
+                        Rect::new(
+                            0.0,
+                            top as f32,
+                            (out.width as f32).max(1.0),
+                            ((out.height - top).max(1)) as f32,
+                        )
+                    });
+                let max_w = usable.width.max(1.0);
+                let max_h = usable.height.max(1.0);
                 let target_outer_w = (min_w as f32 + insets.left + insets.right).min(max_w);
                 let target_outer_h = (min_h as f32 + insets.top + insets.bottom).min(max_h);
                 let cur_rect = win.desired_pose.rect;
                 if (cur_rect.width - target_outer_w).abs() > 0.5
                     || (cur_rect.height - target_outer_h).abs() > 0.5
                 {
-                    let x = cur_rect.x.clamp(0.0, (max_w - target_outer_w).max(0.0));
-                    let y = cur_rect.y.clamp(
-                        top as f32,
-                        (out.height as f32 - target_outer_h).max(top as f32),
-                    );
+                    let min_x = usable.x;
+                    let max_x = (usable.x + max_w - target_outer_w).max(min_x);
+                    let min_y = usable.y;
+                    let max_y = (usable.y + max_h - target_outer_h).max(min_y);
+                    let x = cur_rect.x.clamp(min_x, max_x);
+                    let y = cur_rect.y.clamp(min_y, max_y);
                     self.dispatch(Action::SetFloatingRect {
                         id: win_id,
                         rect: Rect::new(x, y, target_outer_w, target_outer_h),
