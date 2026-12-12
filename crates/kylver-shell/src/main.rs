@@ -287,6 +287,8 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
             }
 
             host.set_extensions(Arc::clone(&ext_mgr));
+            host.attach_polkit_auto_modal();
+            host.attach_portal_picker_auto_modal();
 
             ext_event_guard = Some(wire_service_events_to_extensions(
                 &hub,

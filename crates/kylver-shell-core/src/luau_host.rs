@@ -31,12 +31,14 @@ use kylver_services::io_host::{
     self, HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec, TcpSocketManager, UnixSocketManager,
 };
 use kylver_services::notifications::{IncomingNotification, InvokeTarget, NotificationUrgency};
+use kylver_services::polkit::SubmitOutcome;
 use kylver_services::{
     ExtensionsConfig, ServiceError, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions,
     ThemeService, tz,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle as TokioJoinHandle;
+use zeroize::Zeroize;
 
 use crate::overlay_host::{
     BarAnchorRegistry, BarSection, LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec,
@@ -2223,6 +2225,333 @@ impl RealHostBridge {
         }
     }
 
+    fn handle_polkit_call(&self, method: &str, mut params: Value) -> HostResult<Value> {
+        match method {
+            "snapshot" | "state" | "status" => serialize_json(&self.hub.polkit().snapshot()),
+            "active" => serialize_json(&self.hub.polkit().snapshot().active),
+            "queue" => serialize_json(&self.hub.polkit().snapshot().queue),
+            "select_identity" => {
+                let (cookie, username) = match &params {
+                    Value::String(u) => {
+                        let cookie = self
+                            .hub
+                            .polkit()
+                            .snapshot()
+                            .active
+                            .map(|p| p.cookie)
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "polkit.select_identity requires active prompt or cookie"
+                                        .to_owned(),
+                                )
+                            })?;
+                        (cookie, u.as_str())
+                    }
+                    Value::Array(arr) if arr.len() == 1 => {
+                        let username = arr[0].as_str().ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "polkit.select_identity requires username".to_owned(),
+                            )
+                        })?;
+                        let cookie = self
+                            .hub
+                            .polkit()
+                            .snapshot()
+                            .active
+                            .map(|p| p.cookie)
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "polkit.select_identity requires active prompt or cookie"
+                                        .to_owned(),
+                                )
+                            })?;
+                        (cookie, username)
+                    }
+                    _ => {
+                        let cookie = extract_str_at(&params, &["cookie"], 0)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie))
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "polkit.select_identity requires cookie".to_owned(),
+                                )
+                            })?;
+                        let username = extract_str_at(&params, &["username", "user"], 1)
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "polkit.select_identity requires username".to_owned(),
+                                )
+                            })?;
+                        (cookie, username)
+                    }
+                };
+                Ok(Value::Bool(
+                    self.hub.polkit().select_identity(&cookie, username),
+                ))
+            }
+            "submit" | "respond" => {
+                let extracted = self.extract_polkit_submit_args(&mut params);
+                zeroize_json_value(&mut params);
+                let (cookie, username, mut password) = extracted?;
+                let res = self.try_block_on(self.hub.polkit().submit(
+                    &cookie,
+                    &username,
+                    std::mem::take(&mut password),
+                ));
+                password.zeroize();
+                let outcome = res?.map_err(service_err_to_host)?;
+                Ok(match outcome {
+                    SubmitOutcome::Succeeded => json!({
+                        "ok": true,
+                        "outcome": "succeeded",
+                    }),
+                    SubmitOutcome::Failed(msg) => json!({
+                        "ok": false,
+                        "outcome": "failed",
+                        "error": msg,
+                    }),
+                    SubmitOutcome::Cancelled => json!({
+                        "ok": false,
+                        "outcome": "cancelled",
+                    }),
+                })
+            }
+            "cancel" => {
+                let cookie = extract_str(&params, &["cookie"])
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie));
+                let cancelled = cookie
+                    .as_deref()
+                    .is_some_and(|c| self.hub.polkit().cancel(c));
+                Ok(Value::Bool(cancelled))
+            }
+            "unlock_drive" => {
+                let device = extract_str_at(&params, &["device", "block_device"], 0)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("polkit.unlock_drive requires device".to_owned())
+                    })?;
+                let label = extract_str_at(&params, &["label"], 1)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(device);
+                let cookie = self
+                    .hub
+                    .polkit()
+                    .unlock_drive(device, label)
+                    .map_err(service_err_to_host)?;
+                Ok(Value::String(cookie))
+            }
+            other => Err(HostError::Unsupported(format!("service.polkit.{other}"))),
+        }
+    }
+
+    fn extract_polkit_submit_args(
+        &self,
+        params: &mut Value,
+    ) -> HostResult<(String, String, String)> {
+        match params {
+            Value::Object(map) => {
+                let cookie = map
+                    .get("cookie")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "polkit.submit requires active prompt or cookie".to_owned(),
+                        )
+                    })?;
+                let username = map
+                    .get("username")
+                    .or_else(|| map.get("user"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let password = match map.remove("password") {
+                    Some(Value::String(pw)) => pw,
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "polkit.submit requires password".to_owned(),
+                        ));
+                    }
+                };
+                Ok((cookie, username, password))
+            }
+            Value::Array(arr) if arr.len() >= 3 => {
+                let cookie = arr[0]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("polkit.submit requires cookie".to_owned())
+                    })?;
+                let username = arr[1].as_str().unwrap_or("").to_owned();
+                let password = match std::mem::replace(&mut arr[2], Value::Null) {
+                    Value::String(pw) => pw,
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "polkit.submit requires password".to_owned(),
+                        ));
+                    }
+                };
+                Ok((cookie, username, password))
+            }
+            Value::Array(arr) if arr.len() == 2 => {
+                let cookie = arr[0]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("polkit.submit requires cookie".to_owned())
+                    })?;
+                let password = match std::mem::replace(&mut arr[1], Value::Null) {
+                    Value::String(pw) => pw,
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "polkit.submit requires password".to_owned(),
+                        ));
+                    }
+                };
+                Ok((cookie, String::new(), password))
+            }
+            Value::Array(arr) if arr.len() == 1 => {
+                let cookie = self
+                    .hub
+                    .polkit()
+                    .snapshot()
+                    .active
+                    .map(|p| p.cookie)
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("no active polkit prompt".to_owned())
+                    })?;
+                let password = match std::mem::replace(&mut arr[0], Value::Null) {
+                    Value::String(pw) => pw,
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "polkit.submit requires password".to_owned(),
+                        ));
+                    }
+                };
+                Ok((cookie, String::new(), password))
+            }
+            Value::String(_) => {
+                let cookie = self
+                    .hub
+                    .polkit()
+                    .snapshot()
+                    .active
+                    .map(|p| p.cookie)
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("no active polkit prompt".to_owned())
+                    })?;
+                let password = match std::mem::take(params) {
+                    Value::String(pw) => pw,
+                    _ => unreachable!(),
+                };
+                Ok((cookie, String::new(), password))
+            }
+            _ => Err(HostError::InvalidArgument(
+                "polkit.submit requires (cookie, username?, password)".to_owned(),
+            )),
+        }
+    }
+
+    fn handle_portal_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        match method {
+            "snapshot" | "state" | "status" => serialize_json(&self.hub.portal_picker().snapshot()),
+            "active" => serialize_json(&self.hub.portal_picker().snapshot().active),
+            "confirm" => {
+                let (request_id, selected_ids, persist) = match &params {
+                    Value::Object(map) => {
+                        let request_id = map
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                self.hub
+                                    .portal_picker()
+                                    .snapshot()
+                                    .active
+                                    .map(|r| r.request_id)
+                            })
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "portal.confirm requires request_id".to_owned(),
+                                )
+                            })?;
+                        let selected_ids = extract_string_list(map.get("selected_ids"))
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "portal.confirm requires selected_ids".to_owned(),
+                                )
+                            })?;
+                        let persist = map.get("persist").and_then(Value::as_bool).unwrap_or(false);
+                        (request_id, selected_ids, persist)
+                    }
+                    Value::Array(arr) if arr.len() >= 2 => {
+                        let request_id = arr[0]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                self.hub
+                                    .portal_picker()
+                                    .snapshot()
+                                    .active
+                                    .map(|r| r.request_id)
+                            })
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "portal.confirm requires request_id".to_owned(),
+                                )
+                            })?;
+                        let selected_ids = extract_string_list(arr.get(1)).ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "portal.confirm requires selected_ids".to_owned(),
+                            )
+                        })?;
+                        let persist = arr.get(2).and_then(Value::as_bool).unwrap_or(false);
+                        (request_id, selected_ids, persist)
+                    }
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "portal.confirm requires (request_id, selected_ids, persist?)"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                Ok(Value::Bool(self.hub.portal_picker().confirm(
+                    &request_id,
+                    selected_ids,
+                    persist,
+                )))
+            }
+            "cancel" => {
+                let request_id = extract_str(&params, &["request_id"])
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.hub
+                            .portal_picker()
+                            .snapshot()
+                            .active
+                            .map(|r| r.request_id)
+                    });
+                let cancelled = request_id
+                    .as_deref()
+                    .is_some_and(|id| self.hub.portal_picker().cancel(id));
+                Ok(Value::Bool(cancelled))
+            }
+            other => Err(HostError::Unsupported(format!("service.portal.{other}"))),
+        }
+    }
+
     fn copy_clipboard_text(&self, text: &str) -> HostResult<()> {
         let _ = self.hub.clipboard().record_text(text, &["text/plain"]);
         if self.offline_io_sandbox {
@@ -2980,10 +3309,8 @@ impl HostBridge for RealHostBridge {
             ServiceDomain::Clipboard => self.handle_clipboard_call(method, params),
             ServiceDomain::Notifications => self.handle_notifications_call(ext_id, method, params),
             ServiceDomain::Capture => self.handle_capture_call(method, params),
-            ServiceDomain::Polkit | ServiceDomain::Portal => Err(HostError::Unsupported(format!(
-                "service.{}.{method}",
-                domain.as_str()
-            ))),
+            ServiceDomain::Polkit => self.handle_polkit_call(method, params),
+            ServiceDomain::Portal => self.handle_portal_call(method, params),
         }
     }
 
@@ -3528,7 +3855,8 @@ pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
         ServiceSlice::Notifications => ServiceDomain::Notifications,
         ServiceSlice::Capture => ServiceDomain::Capture,
         ServiceSlice::Monitors => ServiceDomain::Compositor,
-        ServiceSlice::Polkit | ServiceSlice::PortalPicker => ServiceDomain::Config,
+        ServiceSlice::Polkit => ServiceDomain::Polkit,
+        ServiceSlice::PortalPicker => ServiceDomain::Portal,
     }
 }
 
@@ -4069,6 +4397,39 @@ fn extract_bool_at(params: &Value, keys: &[&str], pos: usize) -> Option<bool> {
         return Some(v);
     }
     None
+}
+
+fn zeroize_json_value(value: &mut Value) {
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn extract_string_list(value: Option<&Value>) -> Option<Vec<String>> {
+    match value? {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_owned());
+                }
+            }
+            Some(out)
+        }
+        Value::String(single) => Some(vec![single.clone()]),
+        _ => None,
+    }
 }
 
 /// Checks whether any [`ServiceSlice`] revision changed between `prev` and `next`.
@@ -5281,6 +5642,273 @@ return M
                 .is_err()
         );
         offline_hub.stop();
+
+        hub.stop();
+    }
+
+    #[test]
+    fn polkit_and_portal_slice_mappings_and_service_calls_round_trip() {
+        use std::collections::BTreeMap;
+
+        use kylver_services::polkit::PolkitIdentity;
+        use kylver_services::portal_picker::{
+            PortalCandidate, PortalPickerRequest, PortalSourceKind,
+        };
+
+        assert_eq!(slice_to_domain(ServiceSlice::Polkit), ServiceDomain::Polkit);
+        assert_eq!(
+            slice_to_domain(ServiceSlice::PortalPicker),
+            ServiceDomain::Portal
+        );
+        assert_eq!(service_event_topic(ServiceSlice::Polkit), "polkit.changed");
+        assert_eq!(
+            service_event_topic(ServiceSlice::PortalPicker),
+            "portal.changed"
+        );
+
+        let (bridge, hub, _rx) = make_bridge();
+
+        // 1. Polkit empty snapshot/state/status/active/queue
+        let snap = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "snapshot",
+                Value::Null,
+            )
+            .expect("polkit.snapshot");
+        assert_eq!(snap["registered"], json!(false));
+        assert!(snap["active"].is_null());
+        let state = bridge
+            .service_call("kylver.polkit", ServiceDomain::Polkit, "state", Value::Null)
+            .expect("polkit.state");
+        assert_eq!(state, snap);
+        let status = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "status",
+                Value::Null,
+            )
+            .expect("polkit.status");
+        assert_eq!(status, snap);
+        let active_none = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "active",
+                Value::Null,
+            )
+            .expect("polkit.active");
+        assert!(active_none.is_null());
+        let queue_empty = bridge
+            .service_call("kylver.polkit", ServiceDomain::Polkit, "queue", Value::Null)
+            .expect("polkit.queue");
+        assert_eq!(queue_empty, json!([]));
+
+        // 2. Enqueue Polkit prompt with details & multiple identities, then select_identity & cancel
+        let mut details = BTreeMap::new();
+        details.insert("program".to_owned(), "/usr/bin/gparted".to_owned());
+        let _reply_rx = hub.polkit().enqueue_test_prompt_with_details(
+            "cookie-alpha",
+            "org.freedesktop.policykit.exec",
+            "Authentication is required to run GParted",
+            "gparted",
+            details,
+            vec![
+                PolkitIdentity {
+                    kind: "unix-user".to_owned(),
+                    uid: Some(1000),
+                    username: "alice".to_owned(),
+                },
+                PolkitIdentity {
+                    kind: "unix-user".to_owned(),
+                    uid: Some(0),
+                    username: "root".to_owned(),
+                },
+            ],
+        );
+
+        let active = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "active",
+                Value::Null,
+            )
+            .expect("polkit.active after enqueue");
+        assert_eq!(active["cookie"], json!("cookie-alpha"));
+        assert_eq!(active["selected_identity"], json!("alice"));
+        assert_eq!(active["details"]["program"], json!("/usr/bin/gparted"));
+
+        let selected = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "select_identity",
+                json!(["cookie-alpha", "root"]),
+            )
+            .expect("polkit.select_identity");
+        assert_eq!(selected, json!(true));
+        let active_after_sel = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "active",
+                Value::Null,
+            )
+            .expect("polkit.active after select_identity");
+        assert_eq!(active_after_sel["selected_identity"], json!("root"));
+
+        // Submit/respond validation rejects unknown cookie or missing password cleanly
+        assert!(
+            bridge
+                .service_call(
+                    "kylver.polkit",
+                    ServiceDomain::Polkit,
+                    "submit",
+                    json!(["unknown-cookie", "root", "secret-pw"]),
+                )
+                .is_err()
+        );
+        assert!(
+            bridge
+                .service_call(
+                    "kylver.polkit",
+                    ServiceDomain::Polkit,
+                    "respond",
+                    json!({ "cookie": "cookie-alpha" }),
+                )
+                .is_err()
+        );
+
+        let cancelled = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "cancel",
+                json!("cookie-alpha"),
+            )
+            .expect("polkit.cancel");
+        assert_eq!(cancelled, json!(true));
+        assert!(hub.polkit().snapshot().active.is_none());
+
+        // 3. unlock_drive creates a DriveUnlock prompt and returns its cookie
+        let drive_cookie = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "unlock_drive",
+                json!(["/dev/nvme0n1p3", "Backup"]),
+            )
+            .expect("polkit.unlock_drive");
+        assert_eq!(drive_cookie, json!("drive-unlock:/dev/nvme0n1p3"));
+        assert_eq!(
+            bridge
+                .service_call(
+                    "kylver.polkit",
+                    ServiceDomain::Polkit,
+                    "cancel",
+                    Value::Null
+                )
+                .expect("polkit.cancel active drive unlock"),
+            json!(true)
+        );
+
+        // 4. PortalPicker snapshot, active, confirm, cancel round-trip
+        let picker_empty = bridge
+            .service_call(
+                "kylver.portal-picker",
+                ServiceDomain::Portal,
+                "snapshot",
+                Value::Null,
+            )
+            .expect("portal.snapshot");
+        assert_eq!(picker_empty["queue_len"], json!(0));
+        assert!(picker_empty["active"].is_null());
+
+        let req1 = PortalPickerRequest {
+            request_id: "pick-1".to_owned(),
+            app_id: "com.obsproject.Studio".to_owned(),
+            allow_monitors: true,
+            allow_windows: true,
+            multiple: true,
+            allow_persist: true,
+            cursor_mode: 2,
+            candidates: vec![
+                PortalCandidate {
+                    id: "mon:DP-1".to_owned(),
+                    kind: PortalSourceKind::Monitor,
+                    title: "DP-1".to_owned(),
+                    subtitle: "2560×1440".to_owned(),
+                    app_id: None,
+                    width: 2560,
+                    height: 1440,
+                    thumbnail_path: None,
+                },
+                PortalCandidate {
+                    id: "win:42".to_owned(),
+                    kind: PortalSourceKind::Window,
+                    title: "Terminal".to_owned(),
+                    subtitle: "foot".to_owned(),
+                    app_id: Some("foot".to_owned()),
+                    width: 1200,
+                    height: 800,
+                    thumbnail_path: None,
+                },
+            ],
+        };
+        let mut rx1 = hub.portal_picker().enqueue_test_request(req1);
+        let active_pick = bridge
+            .service_call(
+                "kylver.portal-picker",
+                ServiceDomain::Portal,
+                "active",
+                Value::Null,
+            )
+            .expect("portal.active");
+        assert_eq!(active_pick["request_id"], json!("pick-1"));
+
+        let confirmed = bridge
+            .service_call(
+                "kylver.portal-picker",
+                ServiceDomain::Portal,
+                "confirm",
+                json!(["pick-1", ["mon:DP-1", "win:42"], true]),
+            )
+            .expect("portal.confirm");
+        assert_eq!(confirmed, json!(true));
+        let reply1 = rx1
+            .try_recv()
+            .expect("pick-1 reply delivered")
+            .expect("pick-1 ok");
+        assert_eq!(reply1, (true, r#"["mon:DP-1","win:42"]"#.to_owned(), true));
+
+        let req2 = PortalPickerRequest {
+            request_id: "pick-2".to_owned(),
+            app_id: "firefox".to_owned(),
+            allow_monitors: true,
+            allow_windows: false,
+            multiple: false,
+            allow_persist: false,
+            cursor_mode: 1,
+            candidates: vec![],
+        };
+        let mut rx2 = hub.portal_picker().enqueue_test_request(req2);
+        let cancelled_pick = bridge
+            .service_call(
+                "kylver.portal-picker",
+                ServiceDomain::Portal,
+                "cancel",
+                Value::Null,
+            )
+            .expect("portal.cancel");
+        assert_eq!(cancelled_pick, json!(true));
+        let reply2 = rx2
+            .try_recv()
+            .expect("pick-2 reply delivered")
+            .expect("pick-2 cancelled reply");
+        assert_eq!(reply2, (false, "[]".to_owned(), false));
 
         hub.stop();
     }
