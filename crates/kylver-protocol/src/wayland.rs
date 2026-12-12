@@ -123,9 +123,14 @@ mod tests {
     #[test]
     fn client_bindings_expose_expected_enums_and_events() {
         use super::client::kylver_shell_manager_v1::{
-            Edge, Event as ManagerEvent, KeyboardInteractivity, PanelLayer, PanelRole,
+            Edge, Event as ManagerEvent, KeyboardInteractivity, KylverShellManagerV1, PanelLayer,
+            PanelRole,
         };
         use super::client::kylver_shell_panel_v1::Event as PanelEvent;
+        use wayland_client::Proxy;
+
+        assert_eq!(KylverShellManagerV1::interface().version, 2);
+        let _assert_quit_session: fn(&KylverShellManagerV1) = KylverShellManagerV1::quit_session;
 
         assert_eq!(PanelRole::Bar as u32, 0);
         assert_eq!(PanelRole::Launcher as u32, 1);
@@ -234,9 +239,13 @@ mod tests {
     #[test]
     fn server_bindings_expose_expected_enums_and_requests() {
         use super::server::kylver_shell_manager_v1::{
-            Edge, KeyboardInteractivity, PanelLayer, PanelRole, Request as ManagerRequest,
+            Edge, KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+            Request as ManagerRequest,
         };
         use super::server::kylver_shell_panel_v1::Request as PanelRequest;
+        use wayland_server::Resource;
+
+        assert_eq!(KylverShellManagerV1::interface().version, 2);
 
         assert_eq!(PanelRole::Bar as u32, 0);
         assert_eq!(PanelRole::Notification as u32, 5);
@@ -297,6 +306,7 @@ mod tests {
                 let _ = (action, args_json);
             }
             ManagerRequest::Destroy => {}
+            ManagerRequest::QuitSession => {}
         };
 
         let _assert_panel_requests = |req: PanelRequest| match req {

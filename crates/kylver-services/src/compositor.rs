@@ -96,6 +96,7 @@ impl KylverCompositorSnapshot {
                 overview: None,
                 compositor_fps: 60,
                 compositor_cpu_tenths: 12,
+                ..CompositorSnapshot::default()
             },
             connected: false,
         }
@@ -320,6 +321,7 @@ mod tests {
             overview: None,
             compositor_fps: 144,
             compositor_cpu_tenths: 28,
+            ..CompositorSnapshot::default()
         };
 
         let snap = KylverCompositorSnapshot::from_protocol(proto);

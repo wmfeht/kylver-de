@@ -775,6 +775,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             format!("Dispatched {target}.{action}")
         }
         ControlRequest::ShellReload => "Shell reloaded".to_owned(),
+        ControlRequest::ShellRestart => "Shell restarted".to_owned(),
         ControlRequest::Settings { page: Some(page) } => format!("Opened settings ({page})"),
         ControlRequest::Settings { page: None } => "Opened settings".to_owned(),
         ControlRequest::WorkflowReload => "Workflows reloaded".to_owned(),
@@ -1119,6 +1120,7 @@ mod tests {
             overview: None,
             compositor_fps: 240,
             compositor_cpu_tenths: 45,
+            ..CompositorSnapshot::default()
         }
     }
 

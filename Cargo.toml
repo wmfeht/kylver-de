@@ -65,9 +65,10 @@ notify = "8.2"
 # Rune is pinned to one git rev across the workspace alongside its required [patch.crates-io] below.
 rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297", default-features = false, features = ["embedded-fonts", "svg"] }
 rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
-rustix = { version = "1.1", default-features = false, features = ["fs"] }
+rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+signal-hook = "0.3"
 smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
     "desktop",

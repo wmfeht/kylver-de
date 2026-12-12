@@ -2198,6 +2198,7 @@ mod tests {
             overview: None,
             compositor_fps: 0,
             compositor_cpu_tenths: 0,
+            ..CompositorSnapshot::default()
         };
 
         // Window list changed from empty -> 1 window: both Compositor and Launcher slices bump,

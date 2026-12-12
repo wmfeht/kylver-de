@@ -1948,6 +1948,7 @@ mod tests {
             overview: None,
             compositor_fps: 60,
             compositor_cpu_tenths: 10,
+            ..CompositorSnapshot::default()
         });
         let mut snap = hub.snapshot();
         snap.config.bar.background = background;
