@@ -7,6 +7,7 @@ pub mod host;
 pub mod luau_host;
 pub mod overlay_host;
 pub mod panel_runtime;
+pub mod session_lock;
 pub mod signals;
 pub mod surface;
 pub mod wayland;
@@ -36,6 +37,17 @@ pub use overlay_host::{
 };
 pub use panel_runtime::{
     ComponentPanelDriver, CpuPanelRuntime, PanelRuntimeError, RunePanelComponent,
+};
+pub use session_lock::{
+    LockAuthOutcome, LockFontSetupFn, LockMediaInfo, LockOutputRecord, LockPhase, LockPowerAction,
+    LockPowerExecutor, LockRequestReply, LockRuntimeConfig, LockShakeAnimation, LockStateMachine,
+    LockStatusSnapshot, LockSurfaceState, LockUiAction, LockViewFn, MAX_AVATAR_DECODE_ALLOC,
+    MAX_AVATAR_DIM, MAX_AVATAR_FILE_BYTES, MAX_DISPLAYED_PASSWORD_DOTS, MAX_PASSWORD_CHARS,
+    MAX_TARGET_RENDER_DIM, MAX_WALLPAPER_DECODE_ALLOC, MAX_WALLPAPER_DIM, MAX_WALLPAPER_FILE_BYTES,
+    NativeSessionLocker, POWER_CONFIRM_WINDOW, PowerConfirmState, PowerTapOutcome, RgbaImageBuffer,
+    SHAKE_AMPLITUDE_PX, SHAKE_ANIMATION_DURATION, SessionLockError, WallpaperBackdrop,
+    current_hostname, default_lock_view, dispatch_logind_power_action, is_video_extension,
+    load_bounded_avatar,
 };
 pub use signals::{ReceivedSignal, ShutdownSignalWatcher, SignalTrigger};
 pub use surface::{
