@@ -457,6 +457,9 @@ pub struct KylverState {
     pub color_arbiter: ColorControlArbiter,
     /// Compositor Night Light scheduler, persisted `night_light.toml` store, and toggle ramp.
     pub night_light: NightLightManager,
+    /// Last timestamp when a mid-ramp Night Light `CompositorSnapshot` was broadcast to
+    /// `kylver-shell` (throttled to ~100ms during the 1200ms toggle ramp).
+    last_night_light_snapshot_push: Option<Instant>,
     /// Whether this compositor instance is running in `--backend headless` (no Vulkan/GPU context).
     pub headless_mode: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
@@ -859,6 +862,7 @@ impl KylverState {
             gamma_control,
             color_arbiter,
             night_light,
+            last_night_light_snapshot_push: None,
             headless_mode: false,
             state_revision: 1,
             default_top_inset: 0,
@@ -3132,6 +3136,7 @@ impl KylverState {
         let mutated = self.night_light.apply_command(command)?;
         if mutated {
             self.push_shell_state_snapshot();
+            self.last_night_light_snapshot_push = Some(Instant::now());
             self.needs_redraw = true;
         }
         Ok(self.night_light_snapshot())
@@ -3143,17 +3148,32 @@ impl KylverState {
         self.night_light
             .apply_shell_set(enabled, temperature_k, mode);
         self.push_shell_state_snapshot();
+        self.last_night_light_snapshot_push = Some(Instant::now());
         self.needs_redraw = true;
     }
 
-    /// Advances the Night Light toggle ramp and adaptive schedule evaluator, pushing an updated
-    /// [`CompositorSnapshot`] and marking a redraw whenever the effective color temperature or
-    /// schedule state changes.
+    /// Advances the Night Light toggle ramp and adaptive schedule evaluator, marking a redraw
+    /// whenever the effective color temperature or schedule state changes and pushing
+    /// [`CompositorSnapshot`] updates on start, completion, and at most every `100 ms` during an
+    /// active `1200 ms` toggle ramp.
     pub fn tick_night_light(&mut self) -> bool {
+        const RAMP_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+
+        let was_ramping = self.night_light.is_toggle_ramping();
         let changed = self.night_light.tick();
         if changed {
-            self.push_shell_state_snapshot();
             self.needs_redraw = true;
+            let now = Instant::now();
+            let still_ramping = self.night_light.is_toggle_ramping();
+            let should_push = !still_ramping
+                || !was_ramping
+                || self.last_night_light_snapshot_push.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= RAMP_SNAPSHOT_INTERVAL
+                });
+            if should_push {
+                self.push_shell_state_snapshot();
+                self.last_night_light_snapshot_push = Some(now);
+            }
         }
         changed
     }

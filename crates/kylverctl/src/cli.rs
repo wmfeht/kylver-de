@@ -915,6 +915,11 @@ pub fn parse_night_light_temp(raw: &str) -> Result<u32, String> {
         .or_else(|| trimmed.strip_suffix('k'))
         .unwrap_or(trimmed)
         .trim();
+    if numeric.is_empty() || !numeric.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid color temperature `{raw}` (expected integer in {MIN_NIGHT_LIGHT_TEMP_K}..={MAX_NIGHT_LIGHT_TEMP_K})"
+        ));
+    }
     let kelvin: u32 = numeric.parse().map_err(|_| {
         format!(
             "invalid color temperature `{raw}` (expected integer in {MIN_NIGHT_LIGHT_TEMP_K}..={MAX_NIGHT_LIGHT_TEMP_K})"
@@ -939,7 +944,12 @@ pub fn parse_hhmm_minute(raw: &str) -> Result<u16, String> {
             "invalid time `{raw}` (expected 24-hour HH:MM, e.g. 21:00)"
         ));
     };
-    if mm_str.len() != 2 || hh_str.is_empty() || hh_str.len() > 2 {
+    if mm_str.len() != 2
+        || hh_str.is_empty()
+        || hh_str.len() > 2
+        || !hh_str.bytes().all(|b| b.is_ascii_digit())
+        || !mm_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(format!(
             "invalid time `{raw}` (expected 24-hour HH:MM, e.g. 21:00)"
         ));
@@ -2371,10 +2381,13 @@ mod tests {
             &["night-light", "set"],
             &["night-light", "set", "--temp", "1699"],
             &["night-light", "set", "--temp", "6501"],
+            &["night-light", "set", "--temp", "+3400"],
             &["night-light", "set", "--temp", "warm"],
             &["night-light", "set", "--mode", "bogus"],
             &["night-light", "set", "--start", "24:00"],
             &["night-light", "set", "--start", "21:60"],
+            &["night-light", "set", "--start", "+9:30"],
+            &["night-light", "set", "--end", "21:+5"],
             &["night-light", "set", "--end", "9:5"],
             &["night-light", "set", "--lat", "91.0"],
             &["night-light", "set", "--lon", "-181.0"],

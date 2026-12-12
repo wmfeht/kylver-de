@@ -1802,10 +1802,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         .map_or_else(|| state.core.focused_output(), |o| o.id);
                     let color_plan =
                         state.resolve_output_color_policy_for_night_light(output_id, false);
-                    let mut target_spec = OutputRenderTargetSpec::unscaled(
-                        state.core.focused_output(),
-                        surface_host.size(),
-                    );
+                    let mut target_spec =
+                        OutputRenderTargetSpec::unscaled(output_id, surface_host.size());
                     target_spec.color_matrix = color_plan.shader_ctm.map(|ctm| ctm.to_f32_array());
                     let render_res = scene.render_output_frame_into_view(
                         &mut state,

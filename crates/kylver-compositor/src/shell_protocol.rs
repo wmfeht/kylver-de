@@ -1937,11 +1937,11 @@ mod tests {
 
         pump_shell_client(&mut display, &mut state, &conn, &mut queue, &mut client);
 
-        assert_eq!(client.advertised_manager_version, Some(2));
+        assert_eq!(client.advertised_manager_version, Some(3));
         let manager = client
             .manager
             .clone()
-            .expect("trusted client must bind kylver_shell_manager_v1 v2");
+            .expect("trusted client must bind kylver_shell_manager_v1 v3");
         assert!(
             !client.snapshots.is_empty(),
             "initial bind must deliver a state_snapshot"

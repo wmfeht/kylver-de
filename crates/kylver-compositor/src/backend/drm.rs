@@ -22,7 +22,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use kylver_core::{Action, DecorationStyle, Rect, Size, WindowId, WindowPose};
+use kylver_core::{Action, DecorationStyle, OutputId, Rect, Size, WindowId, WindowPose};
 use kylver_gpu::{
     AcquireSyncHandle, ClientBufferId, DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010,
     DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
@@ -955,6 +955,7 @@ struct DrmRuntime {
     shader_ctm: Option<ColorTransformMatrix>,
     has_ctm_color_override: bool,
     hw_ctm_failure_logged: bool,
+    last_night_light_sync: Option<(OutputId, bool, u32)>,
     supports_in_fence: bool,
     scanout_config: ScanoutFormatSelection,
     gbm_swapchain: Swapchain<GbmAllocator<DrmDeviceFd>>,
@@ -1272,6 +1273,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.ctm.reset(&rt.drm, rt.crtc);
                 rt.shader_ctm = None;
                 rt.has_ctm_color_override = false;
+                rt.last_night_light_sync = None;
                 let _ = rt.state.night_light.set_hardware_ctm_active(false);
                 rt.libinput_context.suspend();
                 rt.drm.pause();
@@ -1312,6 +1314,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
                 let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
                 rt.session_active = true;
+                rt.last_night_light_sync = None;
                 sync_drm_night_light(rt);
                 rt.vblank_pending = false;
                 rt.needs_redraw = true;
@@ -1537,6 +1540,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         shader_ctm: None,
         has_ctm_color_override: false,
         hw_ctm_failure_logged: false,
+        last_night_light_sync: None,
         supports_in_fence,
         scanout_config,
         gbm_swapchain,
@@ -1936,6 +1940,11 @@ fn sync_drm_night_light(rt: &mut DrmRuntime) {
         .map_or_else(|| rt.state.core.focused_output(), |o| o.id);
     let gamma_owner_active = rt.state.gamma_control.has_active_lut(output_id);
     let kelvin = rt.state.night_light.effective_kelvin();
+    let sync_key = (output_id, gamma_owner_active, kelvin);
+    if !resumed && rt.last_night_light_sync == Some(sync_key) {
+        return;
+    }
+    rt.last_night_light_sync = Some(sync_key);
     let applied = apply_output_color_plan(
         &rt.drm,
         rt.crtc,
@@ -4565,6 +4574,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
     rt.hw_cursor
         .sync_for_state(&rt.state, rt.scene.ssd_hover.cursor_icon());
+    rt.last_night_light_sync = None;
     sync_drm_night_light(rt);
     rt.needs_redraw = true;
     info!(

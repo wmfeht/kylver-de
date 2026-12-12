@@ -169,13 +169,21 @@ pub fn apply_output_color_plan(
     );
 
     if gamma_owner_active {
-        if let Err(err) = ctm_ctrl.apply_matrix(drm, crtc, ColorTransformMatrix::IDENTITY) {
-            warn!(
-                ?output_id,
-                ?crtc,
-                error = %err,
-                "failed to clear DRM CRTC CTM to identity while yielding to zwlr_gamma_control_v1"
-            );
+        match ctm_ctrl.apply_matrix(drm, crtc, ColorTransformMatrix::IDENTITY) {
+            Ok(_) => {
+                *hw_ctm_failure_logged = false;
+            }
+            Err(err) => {
+                if !*hw_ctm_failure_logged {
+                    warn!(
+                        ?output_id,
+                        ?crtc,
+                        error = %err,
+                        "failed to clear DRM CRTC CTM to identity while yielding to zwlr_gamma_control_v1"
+                    );
+                    *hw_ctm_failure_logged = true;
+                }
+            }
         }
         return AppliedOutputColorPlan {
             plan,
@@ -247,6 +255,9 @@ pub fn apply_output_color_plan(
                         "DRM CRTC hardware CTM rejected by driver; falling back to GPU shader CTM"
                     );
                     *hw_ctm_failure_logged = true;
+                }
+                if ctm_ctrl.is_active() {
+                    let _ = ctm_ctrl.apply_matrix(drm, crtc, ColorTransformMatrix::IDENTITY);
                 }
                 plan.ctm_matrix = ColorTransformMatrix::IDENTITY;
                 plan.shader_ctm = Some(ColorTransformMatrix::from_kelvin(night_light_kelvin));
@@ -1047,6 +1058,7 @@ mod tests {
         live_blobs: HashSet<u64>,
         set_calls: Vec<(u32, u32, u64)>,
         fail_set_property: bool,
+        fail_nonzero_set_property: bool,
     }
 
     struct MockDrmDevice {
@@ -1083,7 +1095,7 @@ mod tests {
         ) -> io::Result<()> {
             let mut st = self.state.borrow_mut();
             st.set_calls.push((handle.into(), prop.into(), value));
-            if st.fail_set_property {
+            if st.fail_set_property || (st.fail_nonzero_set_property && value != 0) {
                 return Err(io::Error::other("simulated kernel CTM rejection"));
             }
             Ok(())
@@ -1401,6 +1413,57 @@ mod tests {
         assert_eq!(resumed.plan.shader_ctm, None);
         assert!(!resumed.plan.has_ctm_color_override);
         assert_eq!(drm.state.borrow().live_blobs.len(), 1);
+    }
+
+    #[test]
+    fn mid_session_ctm_failover_clears_stale_hardware_blob_preventing_double_ctm() {
+        let drm = MockDrmDevice::new();
+        let crtc = test_crtc();
+        let prop = test_prop();
+        let out_id = OutputId(1);
+        let mut ctrl = DrmCtmController::from_probed_property_for_test(prop, true);
+        let mut failure_logged = false;
+
+        // First establish an active hardware CTM blob at 3800K.
+        let initial = apply_output_color_plan(
+            &drm,
+            crtc,
+            &mut ctrl,
+            out_id,
+            false,
+            3800,
+            &mut failure_logged,
+        );
+        assert!(initial.hardware_ctm_active);
+        assert!(ctrl.is_active());
+        assert_eq!(drm.state.borrow().live_blobs.len(), 1);
+
+        // Now reject any subsequent non-zero CTM blob while still accepting `0` (identity bypass).
+        // Failing over to shader CTM at 2700K MUST clear the stale 3800K hardware blob so hardware
+        // CTM and shader CTM are never double-applied!
+        drm.state.borrow_mut().fail_nonzero_set_property = true;
+        let failed_over = apply_output_color_plan(
+            &drm,
+            crtc,
+            &mut ctrl,
+            out_id,
+            false,
+            2700,
+            &mut failure_logged,
+        );
+        assert!(!failed_over.hardware_ctm_active);
+        assert!(failed_over.failed_over_to_shader);
+        assert!(failed_over.plan.has_ctm_color_override);
+        assert_eq!(
+            failed_over.plan.shader_ctm,
+            Some(ColorTransformMatrix::from_kelvin(2700))
+        );
+        assert!(!ctrl.is_active());
+        assert!(
+            drm.state.borrow().live_blobs.is_empty(),
+            "stale active hardware CTM blob must be cleared and destroyed on shader failover"
+        );
+        assert_eq!(drm.state.borrow().set_calls.last(), Some(&(51, 88, 0)));
     }
 
     #[test]
