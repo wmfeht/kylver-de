@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1179,6 +1179,11 @@ const fn default_night_light_night_kelvin() -> u32 {
     4000
 }
 
+fn is_non_empty_runtime_dir(dir: &Path) -> bool {
+    dir.to_str()
+        .map_or_else(|| !dir.as_os_str().is_empty(), |s| !s.trim().is_empty())
+}
+
 /// Returns the per-UID private fallback runtime directory (`$TMPDIR/kylver-runtime-<uid>`)
 /// used when `XDG_RUNTIME_DIR` is unset or empty so control sockets are never placed directly
 /// inside world-writable `/tmp`.
@@ -1187,10 +1192,10 @@ pub fn private_fallback_runtime_dir_with_uid(uid: u32) -> PathBuf {
     std::env::temp_dir().join(format!("kylver-runtime-{uid}"))
 }
 
-/// Returns the per-UID private fallback runtime directory for the current process UID.
+/// Returns the per-UID private fallback runtime directory for the current process effective UID.
 #[must_use]
 pub fn private_fallback_runtime_dir() -> PathBuf {
-    private_fallback_runtime_dir_with_uid(rustix::process::getuid().as_raw())
+    private_fallback_runtime_dir_with_uid(rustix::process::geteuid().as_raw())
 }
 
 /// Deterministic helper for [`socket_path_for_display`] accepting an explicit `uid` for the
@@ -1202,7 +1207,7 @@ pub fn socket_path_for_display_with_uid(
     uid: u32,
 ) -> PathBuf {
     let base = runtime_dir
-        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter(|dir| is_non_empty_runtime_dir(dir))
         .map_or_else(
             || private_fallback_runtime_dir_with_uid(uid),
             Path::to_path_buf,
@@ -1223,8 +1228,8 @@ pub fn socket_path_for_display_with_uid(
 ///
 /// When `wayland_display` is `Some(non_empty)`, the filename is `kylver-<display>.sock`
 /// (with path separators normalized to `_`); otherwise it falls back to `kylver.sock`.
-/// When `runtime_dir` is `None` or empty, [`private_fallback_runtime_dir`] is used instead of
-/// world-writable `/tmp`.
+/// When `runtime_dir` is `None`, empty, or whitespace-only, [`private_fallback_runtime_dir`] is
+/// used instead of world-writable `/tmp`.
 #[must_use]
 pub fn socket_path_for_display(
     runtime_dir: Option<&Path>,
@@ -1233,7 +1238,7 @@ pub fn socket_path_for_display(
     socket_path_for_display_with_uid(
         runtime_dir,
         wayland_display,
-        rustix::process::getuid().as_raw(),
+        rustix::process::geteuid().as_raw(),
     )
 }
 
@@ -1245,8 +1250,8 @@ pub fn default_socket_path() -> PathBuf {
         return PathBuf::from(explicit);
     }
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .filter(|dir| is_non_empty_runtime_dir(dir));
     let wayland_display = std::env::var("WAYLAND_DISPLAY")
         .ok()
         .filter(|v| !v.is_empty());
@@ -1262,7 +1267,7 @@ pub fn default_socket_path() -> PathBuf {
 /// validation, another live daemon owns the socket, `path` is a symlink or non-socket file, or
 /// binding/permission hardening fails.
 pub fn bind_listener(path: &Path) -> Result<UnixListener, IpcError> {
-    let expected_uid = rustix::process::getuid().as_raw();
+    let expected_uid = rustix::process::geteuid().as_raw();
     let mut parent_is_private = false;
 
     if let Some(parent) = path.parent()
@@ -1271,10 +1276,14 @@ pub fn bind_listener(path: &Path) -> Result<UnixListener, IpcError> {
         let is_fallback = parent == private_fallback_runtime_dir_with_uid(expected_uid);
         let existed = fs::symlink_metadata(parent).is_ok();
         if !existed {
-            fs::create_dir_all(parent).map_err(|source| IpcError::Bind {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|source| IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
         }
         let parent_meta = fs::symlink_metadata(parent).map_err(|source| IpcError::Bind {
             path: path.to_path_buf(),
@@ -1355,26 +1364,44 @@ pub fn bind_listener(path: &Path) -> Result<UnixListener, IpcError> {
     {
         let seq = BIND_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_path = parent.join(format!(".k-{pid}-{seq}.sock"));
-        if tmp_path.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
-            let listener = UnixListener::bind(&tmp_path).map_err(|source| IpcError::Bind {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            if let Err(source) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
-                let _ = fs::remove_file(&tmp_path);
+        let stage_dir = parent.join(format!(".k-{pid}-{seq}"));
+        let stage_sock = stage_dir.join("s");
+        if stage_sock.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&stage_dir)
+                .map_err(|source| IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            let listener = match UnixListener::bind(&stage_sock) {
+                Ok(listener) => listener,
+                Err(source) => {
+                    let _ = fs::remove_dir(&stage_dir);
+                    return Err(IpcError::Bind {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            };
+            if let Err(source) = fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600))
+            {
+                let _ = fs::remove_file(&stage_sock);
+                let _ = fs::remove_dir(&stage_dir);
                 return Err(IpcError::Bind {
                     path: path.to_path_buf(),
                     source,
                 });
             }
-            if let Err(source) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
+            if let Err(source) = fs::rename(&stage_sock, path) {
+                let _ = fs::remove_file(&stage_sock);
+                let _ = fs::remove_dir(&stage_dir);
                 return Err(IpcError::Bind {
                     path: path.to_path_buf(),
                     source,
                 });
             }
+            let _ = fs::remove_dir(&stage_dir);
             return Ok(listener);
         }
     }
@@ -1397,11 +1424,11 @@ pub fn bind_listener(path: &Path) -> Result<UnixListener, IpcError> {
 /// effective user ID, returning the verified UID on success.
 ///
 /// # Errors
-/// Returns [`IpcError::UnauthorizedPeer`] if the peer's UID differs from the current UID, or
-/// [`IpcError::Io`] if querying `SO_PEERCRED` fails.
+/// Returns [`IpcError::UnauthorizedPeer`] if the peer's UID differs from the current effective
+/// UID, or [`IpcError::Io`] if querying `SO_PEERCRED` fails.
 pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32, IpcError> {
     let cred = rustix::net::sockopt::socket_peercred(stream).map_err(std::io::Error::from)?;
-    let expected_uid = rustix::process::getuid().as_raw();
+    let expected_uid = rustix::process::geteuid().as_raw();
     check_peer_uid(cred.uid.as_raw(), expected_uid)
 }
 
@@ -1552,6 +1579,12 @@ mod tests {
             std::env::temp_dir()
                 .join("kylver-runtime-1042")
                 .join("kylver.sock")
+        );
+        assert_eq!(
+            socket_path_for_display_with_uid(Some(Path::new("   ")), Some("wayland-0"), 1042),
+            std::env::temp_dir()
+                .join("kylver-runtime-1042")
+                .join("kylver-wayland-0.sock")
         );
         assert_eq!(
             socket_path_for_display(None, Some("wayland-0")),
@@ -2069,7 +2102,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept client");
             let uid = verify_peer_uid(&stream).expect("same-UID peer must pass SO_PEERCRED");
-            assert_eq!(uid, rustix::process::getuid().as_raw());
+            assert_eq!(uid, rustix::process::geteuid().as_raw());
             let req = read_request(&stream).expect("read request");
             assert_eq!(req, ControlRequest::SwitchWorkspace { id: 4 });
             write_response(&mut stream, &ControlResponse::ok("switched")).expect("write response");
@@ -2106,13 +2139,13 @@ mod tests {
         );
         assert_eq!(sock_mode, 0o600, "bound socket must be mode 0600");
 
-        // Also test binding inside a pre-existing 0755 directory (exercises sibling rename path).
+        // Also test binding inside a pre-existing 0755 directory (exercises 0700 staging dir + rename path).
         let shared_dir = temp.path().join("shared-dir");
         fs::create_dir(&shared_dir).expect("create shared dir");
         fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755))
             .expect("chmod 0755 shared dir");
         let shared_sock = shared_dir.join("kylver-shared.sock");
-        let _shared_listener = bind_listener(&shared_sock).expect("bind in 0755 dir");
+        let shared_listener = bind_listener(&shared_sock).expect("bind in 0755 dir");
         let shared_mode = fs::symlink_metadata(&shared_sock)
             .expect("shared socket metadata")
             .permissions()
@@ -2120,7 +2153,24 @@ mod tests {
             & 0o777;
         assert_eq!(
             shared_mode, 0o600,
-            "renamed sibling socket must be mode 0600"
+            "renamed staged socket must be mode 0600"
+        );
+        // Ensure the temporary 0700 staging directory was removed cleanly after rename.
+        let entries: Vec<_> = fs::read_dir(&shared_dir)
+            .expect("read shared dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("kylver-shared.sock")]
+        );
+        // Ensure connections to the renamed socket still reach the bound listener.
+        let _client = UnixStream::connect(&shared_sock).expect("connect to staged socket");
+        let (accepted, _) = shared_listener.accept().expect("accept staged connection");
+        assert_eq!(
+            verify_peer_uid(&accepted).expect("staged peercred"),
+            rustix::process::geteuid().as_raw()
         );
     }
 
@@ -2170,7 +2220,7 @@ mod tests {
     #[test]
     fn verify_peer_uid_accepts_same_uid_and_rejects_mismatch() {
         let (client, server) = UnixStream::pair().expect("unix stream pair");
-        let my_uid = rustix::process::getuid().as_raw();
+        let my_uid = rustix::process::geteuid().as_raw();
         assert_eq!(verify_peer_uid(&server).expect("server peercred"), my_uid);
         assert_eq!(verify_peer_uid(&client).expect("client peercred"), my_uid);
 

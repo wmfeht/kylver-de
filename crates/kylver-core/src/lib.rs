@@ -3239,7 +3239,7 @@ pub fn reduce_with_layout(
             if let Some(id) = state.focused
                 && let Some(win) = state.windows.get(&id)
             {
-                let target = !win.maximized;
+                let target = !win.maximized || win.fullscreen;
                 set_window_maximized(state, id, target, &mut layout_dirty);
             }
         }
@@ -4509,10 +4509,10 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                     win.tiled_rect = pose.rect;
                     if win.maximized && !win.fullscreen {
                         let z = if state.focused == Some(id) {
-                            (MAXIMIZED_TILED_Z + 25).min(FLOATING_BASE_Z - 1)
+                            FLOATING_BASE_Z - 1
                         } else {
-                            let cur = max_tiled_z.min(FLOATING_BASE_Z - 1);
-                            max_tiled_z = (max_tiled_z + 1).min(FLOATING_BASE_Z - 1);
+                            let cur = max_tiled_z.min(FLOATING_BASE_Z - 2);
+                            max_tiled_z = (max_tiled_z + 1).min(FLOATING_BASE_Z - 2);
                             cur
                         };
                         win.desired_pose = WindowPose {
@@ -7653,5 +7653,85 @@ mod tests {
         assert_eq!(state.focused_window(), Some(w3));
         assert!(!state.window(w3).expect("w3").urgent);
         assert!(!state.workspace_has_urgent(2));
+    }
+
+    #[test]
+    fn toggle_maximize_exits_fullscreen_into_maximized_when_maximized_was_preserved() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(&mut state, Action::SetTopInset(32));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        let win_fs = state.window(w1).expect("w1");
+        assert!(win_fs.fullscreen);
+        assert!(win_fs.maximized);
+        assert!(!win_fs.configured_maximized);
+
+        // ToggleMaximize from fullscreen (even when maximized was preserved) must exit fullscreen
+        // into effective maximized state rather than staying fullscreen.
+        let fx = reduce(&mut state, Action::ToggleMaximize);
+        let win = state.window(w1).expect("w1");
+        assert!(!win.fullscreen);
+        assert!(win.maximized);
+        assert!(win.configured_maximized);
+        assert_eq!(win.desired_pose.rect, Rect::new(0.0, 32.0, 1920.0, 1048.0));
+        assert!(fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1920, 1048),
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: true,
+        }));
+    }
+
+    #[test]
+    fn focused_maximized_tiled_window_always_tops_many_unfocused_maximized_tiled_windows() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let mut ids = Vec::new();
+        for _ in 0..30 {
+            let id = state.allocate_window_id();
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+            let _ = reduce(
+                &mut state,
+                Action::SetMaximized {
+                    id,
+                    maximized: true,
+                },
+            );
+            ids.push(id);
+        }
+
+        let focused_id = ids[0];
+        let _ = reduce(&mut state, Action::FocusWindow { id: focused_id });
+        let focused_z = state
+            .window(focused_id)
+            .expect("focused")
+            .desired_pose
+            .z_index;
+        assert_eq!(focused_z, FLOATING_BASE_Z - 1);
+
+        for &other_id in &ids[1..] {
+            let z = state.window(other_id).expect("other").desired_pose.z_index;
+            assert!(
+                z < focused_z,
+                "unfocused maximized tiled window z={z} must be strictly below focused z={focused_z}"
+            );
+            assert!(z <= FLOATING_BASE_Z - 2);
+        }
     }
 }
