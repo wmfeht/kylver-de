@@ -264,6 +264,9 @@ pub enum DirectScanoutFallbackReason {
     UnsupportedFormatOrModifier,
     /// Candidate requires explicit synchronization not supported on this output.
     ExplicitSyncUnavailable,
+    /// Session is currently locked (`ext-session-lock-v1`), forcing GPU compositing so pre-lock
+    /// client framebuffers can never remain scanned out.
+    SessionLocked,
 }
 
 impl fmt::Display for DirectScanoutFallbackReason {
@@ -296,6 +299,7 @@ impl fmt::Display for DirectScanoutFallbackReason {
             Self::ExplicitSyncUnavailable => {
                 f.write_str("candidate requires explicit sync unavailable on this output")
             }
+            Self::SessionLocked => f.write_str("session is locked"),
         }
     }
 }
@@ -1942,6 +1946,7 @@ mod tests {
             DirectScanoutFallbackReason::ColorTransformRequiresComposite,
             DirectScanoutFallbackReason::UnsupportedFormatOrModifier,
             DirectScanoutFallbackReason::ExplicitSyncUnavailable,
+            DirectScanoutFallbackReason::SessionLocked,
         ];
 
         for reason in reasons {
