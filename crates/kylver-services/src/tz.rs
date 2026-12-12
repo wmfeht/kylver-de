@@ -200,29 +200,34 @@ struct SolarEphemeris {
 }
 
 fn solar_ephemeris(unix_secs: f64) -> SolarEphemeris {
+    let unix_secs = if unix_secs.is_finite() {
+        unix_secs
+    } else {
+        0.0
+    };
     let jd = unix_secs / SECS_PER_DAY + UNIX_EPOCH_JD;
     let n = jd - J2000_JD;
 
     // Mean longitude and mean anomaly of the Sun (USNO / Meeus low-precision).
-    let mean_lon = (280.460 + 0.985_647_4 * n).rem_euclid(360.0);
-    let mean_anom_rad = (357.528 + 0.985_600_3 * n).rem_euclid(360.0).to_radians();
+    let mean_lon = wrap_360(280.460 + 0.985_647_4 * n);
+    let mean_anom_rad = wrap_360(357.528 + 0.985_600_3 * n).to_radians();
 
     let ecliptic_lon_deg =
-        (mean_lon + 1.915 * mean_anom_rad.sin() + 0.020 * (2.0 * mean_anom_rad).sin())
-            .rem_euclid(360.0);
+        wrap_360(mean_lon + 1.915 * mean_anom_rad.sin() + 0.020 * (2.0 * mean_anom_rad).sin());
     let ecliptic_lon_rad = ecliptic_lon_deg.to_radians();
 
     let obliquity_rad = (23.439 - 0.000_000_4 * n).to_radians();
 
-    let right_ascension_deg = (obliquity_rad.cos() * ecliptic_lon_rad.sin())
-        .atan2(ecliptic_lon_rad.cos())
-        .to_degrees()
-        .rem_euclid(360.0);
+    let right_ascension_deg = wrap_360(
+        (obliquity_rad.cos() * ecliptic_lon_rad.sin())
+            .atan2(ecliptic_lon_rad.cos())
+            .to_degrees(),
+    );
     let declination_rad = (obliquity_rad.sin() * ecliptic_lon_rad.sin())
         .clamp(-1.0, 1.0)
         .asin();
 
-    let gmst_deg = (280.460_618_37 + 360.985_647_366_29 * n).rem_euclid(360.0);
+    let gmst_deg = wrap_360(280.460_618_37 + 360.985_647_366_29 * n);
     let equation_of_time_min = 4.0 * wrap_180(mean_lon - right_ascension_deg);
 
     SolarEphemeris {
@@ -248,7 +253,8 @@ pub fn subsolar_point(unix_secs: i64) -> (f64, f64) {
 #[must_use]
 pub fn solar_position(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> SolarPosition {
     let eph = solar_ephemeris(unix_secs as f64);
-    let lat_rad = lat_deg.clamp(-90.0, 90.0).to_radians();
+    let lat_rad = sanitize_lat_deg(lat_deg).to_radians();
+    let lon_deg = sanitize_lon_deg(lon_deg);
     let hour_angle_rad = wrap_180(eph.gmst_deg + lon_deg - eph.right_ascension_deg).to_radians();
 
     let sin_alt = (lat_rad.sin() * eph.declination_rad.sin()
@@ -256,9 +262,10 @@ pub fn solar_position(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> SolarPositi
     .clamp(-1.0, 1.0);
     let altitude_deg = sin_alt.asin().to_degrees();
 
-    let az_y = -hour_angle_rad.sin();
-    let az_x = eph.declination_rad.tan() * lat_rad.cos() - lat_rad.sin() * hour_angle_rad.cos();
-    let azimuth_deg = az_y.atan2(az_x).to_degrees().rem_euclid(360.0);
+    let az_y = -eph.declination_rad.cos() * hour_angle_rad.sin();
+    let az_x = eph.declination_rad.sin() * lat_rad.cos()
+        - eph.declination_rad.cos() * lat_rad.sin() * hour_angle_rad.cos();
+    let azimuth_deg = wrap_360(az_y.atan2(az_x).to_degrees());
 
     SolarPosition {
         declination_deg: eph.declination_rad.to_degrees(),
@@ -273,8 +280,8 @@ pub fn solar_position(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> SolarPositi
 /// solar day containing `unix_secs` at `(lat_deg, lon_deg)`.
 #[must_use]
 pub fn daylight_times(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> DaylightTimes {
-    let lat_rad = lat_deg.clamp(-90.0, 90.0).to_radians();
-    let lon_clamped = wrap_180(lon_deg);
+    let lat_rad = sanitize_lat_deg(lat_deg).to_radians();
+    let lon_clamped = sanitize_lon_deg(lon_deg);
 
     // Anchor to the observer's local solar day so longitudes far from UTC compute the right day.
     let approx_local_solar_secs = unix_secs as f64 + lon_clamped * 240.0;
@@ -321,7 +328,7 @@ pub fn daylight_times(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> DaylightTim
                     - set_eph.equation_of_time_min * 60.0;
                 let rise = (rise_noon - rise_ha).round() as i64;
                 let set = (set_noon + set_ha).round() as i64;
-                let duration = (set - rise).clamp(0, 86_400) as u32;
+                let duration = set.saturating_sub(rise).clamp(0, 86_400) as u32;
                 (DaylightKind::Normal, Some(rise), Some(set), duration)
             }
             ZenithCrossing::AlwaysAbove => (DaylightKind::PolarDay, None, None, 86_400),
@@ -358,6 +365,10 @@ enum ZenithCrossing {
 }
 
 fn hour_angle_secs_for_zenith(lat_rad: f64, dec_rad: f64, zenith_deg: f64) -> ZenithCrossing {
+    if !lat_rad.is_finite() || !dec_rad.is_finite() || !zenith_deg.is_finite() {
+        return ZenithCrossing::AlwaysBelow;
+    }
+
     let denom = lat_rad.cos() * dec_rad.cos();
     let cos_z = zenith_deg.to_radians().cos();
     let numerator = cos_z - lat_rad.sin() * dec_rad.sin();
@@ -376,7 +387,7 @@ fn hour_angle_secs_for_zenith(lat_rad: f64, dec_rad: f64, zenith_deg: f64) -> Ze
     } else if cos_ha > 1.0 {
         ZenithCrossing::AlwaysBelow
     } else {
-        let ha_deg = cos_ha.acos().to_degrees();
+        let ha_deg = cos_ha.clamp(-1.0, 1.0).acos().to_degrees();
         ZenithCrossing::Crosses(ha_deg * 240.0)
     }
 }
@@ -389,13 +400,13 @@ pub fn lunar_phase(unix_secs: i64) -> LunarPhase {
     let n = jd - J2000_JD;
 
     // Meeus low-precision geocentric ecliptic longitude of the Moon.
-    let moon_mean_lon = (218.316 + 13.176_396 * n).rem_euclid(360.0);
-    let moon_mean_anom = (134.963 + 13.064_993 * n).rem_euclid(360.0).to_radians();
-    let moon_lon_deg = (moon_mean_lon + 6.289 * moon_mean_anom.sin()).rem_euclid(360.0);
+    let moon_mean_lon = wrap_360(218.316 + 13.176_396 * n);
+    let moon_mean_anom = wrap_360(134.963 + 13.064_993 * n).to_radians();
+    let moon_lon_deg = wrap_360(moon_mean_lon + 6.289 * moon_mean_anom.sin());
 
-    let elongation_deg = (moon_lon_deg - eph.ecliptic_lon_deg).rem_euclid(360.0);
+    let elongation_deg = wrap_360(moon_lon_deg - eph.ecliptic_lon_deg);
     let phase = elongation_deg / 360.0;
-    let illumination = 0.5 * (1.0 - elongation_deg.to_radians().cos());
+    let illumination = (0.5 * (1.0 - elongation_deg.to_radians().cos())).clamp(0.0, 1.0);
     let age_days = phase * SYNODIC_MONTH_DAYS;
 
     let name = classify_lunar_phase(phase);
@@ -409,6 +420,7 @@ pub fn lunar_phase(unix_secs: i64) -> LunarPhase {
 }
 
 fn classify_lunar_phase(phase: f64) -> LunarPhaseName {
+    let phase = if phase.is_finite() { phase } else { 0.0 };
     let bucket = ((phase * 8.0 + 0.5).floor() as i32).rem_euclid(8);
     match bucket {
         0 => LunarPhaseName::NewMoon,
@@ -422,8 +434,40 @@ fn classify_lunar_phase(phase: f64) -> LunarPhaseName {
     }
 }
 
+fn sanitize_lat_deg(lat_deg: f64) -> f64 {
+    if lat_deg.is_finite() {
+        lat_deg.clamp(-90.0, 90.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_lon_deg(lon_deg: f64) -> f64 {
+    wrap_180(lon_deg)
+}
+
+fn wrap_360(deg: f64) -> f64 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let wrapped = deg.rem_euclid(360.0);
+    if wrapped >= 360.0 || wrapped == 0.0 {
+        0.0
+    } else {
+        wrapped
+    }
+}
+
 fn wrap_180(deg: f64) -> f64 {
-    (deg + 180.0).rem_euclid(360.0) - 180.0
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let wrapped = wrap_360(deg);
+    if wrapped >= 180.0 {
+        wrapped - 360.0
+    } else {
+        wrapped
+    }
 }
 
 #[cfg(test)]
@@ -608,5 +652,113 @@ mod tests {
         assert_eq!(first_q.name, LunarPhaseName::FirstQuarter);
         assert!((first_q.illumination - 0.5).abs() < 0.12);
         assert!(first_q.age_days > 5.0 && first_q.age_days < 10.0);
+    }
+
+    #[test]
+    fn solar_position_sanitizes_nonfinite_coordinates() {
+        let equinox_noon = Utc
+            .with_ymd_and_hms(2025, 3, 20, 12, 0, 0)
+            .single()
+            .expect("equinox")
+            .timestamp();
+
+        let nonfinite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let coords = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            51.5074,
+            -90.0,
+            90.0,
+            -180.0,
+            180.0,
+            f64::MAX,
+            f64::MIN,
+        ];
+
+        for &lat in &coords {
+            for &lon in &coords {
+                let pos = solar_position(equinox_noon, lat, lon);
+                assert!(
+                    pos.declination_deg.is_finite(),
+                    "non-finite declination for ({lat}, {lon})"
+                );
+                assert!(
+                    pos.subsolar_lon_deg.is_finite()
+                        && (-180.0..=180.0).contains(&pos.subsolar_lon_deg),
+                    "invalid subsolar_lon_deg {} for ({lat}, {lon})",
+                    pos.subsolar_lon_deg
+                );
+                assert!(
+                    pos.equation_of_time_min.is_finite(),
+                    "non-finite equation_of_time_min for ({lat}, {lon})"
+                );
+                assert!(
+                    pos.altitude_deg.is_finite() && (-90.0..=90.0).contains(&pos.altitude_deg),
+                    "invalid altitude_deg {} for ({lat}, {lon})",
+                    pos.altitude_deg
+                );
+                assert!(
+                    pos.azimuth_deg.is_finite() && (0.0..360.0).contains(&pos.azimuth_deg),
+                    "invalid azimuth_deg {} for ({lat}, {lon})",
+                    pos.azimuth_deg
+                );
+            }
+        }
+
+        let origin = solar_position(equinox_noon, 0.0, 0.0);
+        let with_london_lon = solar_position(equinox_noon, 0.0, -0.1278);
+        let with_london_lat = solar_position(equinox_noon, 51.5074, 0.0);
+
+        for &bad in &nonfinite {
+            assert_eq!(solar_position(equinox_noon, bad, bad), origin);
+            assert_eq!(solar_position(equinox_noon, bad, -0.1278), with_london_lon);
+            assert_eq!(solar_position(equinox_noon, 51.5074, bad), with_london_lat);
+        }
+    }
+
+    #[test]
+    fn daylight_times_sanitizes_nonfinite_coordinates() {
+        let equinox = Utc
+            .with_ymd_and_hms(2025, 3, 20, 12, 0, 0)
+            .single()
+            .expect("equinox")
+            .timestamp();
+
+        let origin = daylight_times(equinox, 0.0, 0.0);
+        let with_tokyo_lon = daylight_times(equinox, 0.0, 139.6503);
+        let with_tokyo_lat = daylight_times(equinox, 35.6762, 0.0);
+
+        assert_eq!(origin.kind, DaylightKind::Normal);
+        assert!(origin.sunrise_unix.is_some());
+        assert!(origin.sunset_unix.is_some());
+
+        for &bad in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(daylight_times(equinox, bad, bad), origin);
+            assert_eq!(daylight_times(equinox, bad, 139.6503), with_tokyo_lon);
+            assert_eq!(daylight_times(equinox, 35.6762, bad), with_tokyo_lat);
+        }
+    }
+
+    #[test]
+    fn angle_wrappers_guard_nonfinite_and_range_bounds() {
+        for &bad in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(wrap_180(bad), 0.0);
+            assert_eq!(wrap_360(bad), 0.0);
+        }
+
+        for &edge in &[-1e-20, -0.0, 0.0, 180.0, -180.0, 360.0, f64::MAX, f64::MIN] {
+            let w360 = wrap_360(edge);
+            assert!(
+                w360.is_finite() && (0.0..360.0).contains(&w360),
+                "wrap_360({edge}) = {w360}"
+            );
+            let w180 = wrap_180(edge);
+            assert!(
+                w180.is_finite() && (-180.0..180.0).contains(&w180),
+                "wrap_180({edge}) = {w180}"
+            );
+        }
     }
 }
