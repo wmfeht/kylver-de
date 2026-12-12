@@ -130,7 +130,7 @@ mod tests {
         use wayland_client::Proxy;
 
         let iface = KylverShellManagerV1::interface();
-        assert_eq!(iface.version, 4);
+        assert_eq!(iface.version, 5);
         assert_eq!(iface.requests[12].name, "quit_session");
         assert_eq!(iface.requests[12].since, 2);
         assert_eq!(iface.requests[13].name, "set_night_light");
@@ -139,6 +139,10 @@ mod tests {
         assert_eq!(iface.requests[14].since, 4);
         assert_eq!(iface.requests[15].name, "request_lock");
         assert_eq!(iface.requests[15].since, 4);
+        assert_eq!(iface.requests[16].name, "switch_keyboard_layout");
+        assert_eq!(iface.requests[16].since, 5);
+        assert_eq!(iface.requests[17].name, "set_keyboard_layout_index");
+        assert_eq!(iface.requests[17].since, 5);
         assert_eq!(iface.events[10].name, "dpms_changed");
         assert_eq!(iface.events[10].since, 4);
         assert_eq!(iface.events[11].name, "lock_state_changed");
@@ -149,6 +153,10 @@ mod tests {
         let _assert_set_dpms: fn(&KylverShellManagerV1, DpmsMode, String) =
             KylverShellManagerV1::set_dpms;
         let _assert_request_lock: fn(&KylverShellManagerV1) = KylverShellManagerV1::request_lock;
+        let _assert_switch_keyboard_layout: fn(&KylverShellManagerV1, i32) =
+            KylverShellManagerV1::switch_keyboard_layout;
+        let _assert_set_keyboard_layout_index: fn(&KylverShellManagerV1, u32) =
+            KylverShellManagerV1::set_keyboard_layout_index;
 
         assert_eq!(PanelRole::Bar as u32, 0);
         assert_eq!(PanelRole::Launcher as u32, 1);
@@ -277,7 +285,7 @@ mod tests {
         use wayland_server::Resource;
 
         let iface = KylverShellManagerV1::interface();
-        assert_eq!(iface.version, 4);
+        assert_eq!(iface.version, 5);
         assert_eq!(iface.requests[12].name, "quit_session");
         assert_eq!(iface.requests[12].since, 2);
         assert_eq!(iface.requests[13].name, "set_night_light");
@@ -286,6 +294,10 @@ mod tests {
         assert_eq!(iface.requests[14].since, 4);
         assert_eq!(iface.requests[15].name, "request_lock");
         assert_eq!(iface.requests[15].since, 4);
+        assert_eq!(iface.requests[16].name, "switch_keyboard_layout");
+        assert_eq!(iface.requests[16].since, 5);
+        assert_eq!(iface.requests[17].name, "set_keyboard_layout_index");
+        assert_eq!(iface.requests[17].since, 5);
         assert_eq!(iface.events[10].name, "dpms_changed");
         assert_eq!(iface.events[10].since, 4);
         assert_eq!(iface.events[11].name, "lock_state_changed");
@@ -365,6 +377,12 @@ mod tests {
                 let _ = (mode, output_name);
             }
             ManagerRequest::RequestLock => {}
+            ManagerRequest::SwitchKeyboardLayout { delta } => {
+                let _ = delta;
+            }
+            ManagerRequest::SetKeyboardLayoutIndex { index } => {
+                let _ = index;
+            }
         };
 
         let _assert_panel_requests = |req: PanelRequest| match req {

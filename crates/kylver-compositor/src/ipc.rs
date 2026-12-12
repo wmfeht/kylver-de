@@ -20,8 +20,8 @@ use std::{
 use anyhow::Context;
 use kylver_core::{Action, DpmsMode, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
-    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, DpmsAction, LockAction,
-    MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
+    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, DpmsAction, InputCommand,
+    LockAction, MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
     bind_listener, socket_path_for_display,
 };
 use kylver_tokens::WallpaperFit;
@@ -457,6 +457,13 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 | ControlRequest::Status
                 | ControlRequest::Lock { .. }
                 | ControlRequest::Dpms { .. }
+                | ControlRequest::Input {
+                    command: InputCommand::Status
+                        | InputCommand::LayoutGet
+                        | InputCommand::LayoutNext
+                        | InputCommand::LayoutPrev
+                        | InputCommand::LayoutSet { .. }
+                }
         )
     {
         return DispatchOutcome::Immediate(ControlResponse::err("session is locked"));
@@ -852,6 +859,63 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                     "dpms-status",
                     json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
                 ),
+            };
+            DispatchOutcome::Immediate(resp)
+        }
+        ControlRequest::Input { command } => {
+            let resp = match command {
+                InputCommand::Status => {
+                    let input = state.public_compositor_snapshot().input;
+                    match serde_json::to_value(&input) {
+                        Ok(data) => ControlResponse::ok_data("input-status", data),
+                        Err(err) => {
+                            ControlResponse::err(format!("failed to serialize input status: {err}"))
+                        }
+                    }
+                }
+                InputCommand::Devices => {
+                    let devices = state.public_compositor_snapshot().input.devices;
+                    match serde_json::to_value(&devices) {
+                        Ok(data) => ControlResponse::ok_data("input-devices", data),
+                        Err(err) => ControlResponse::err(format!(
+                            "failed to serialize input devices: {err}"
+                        )),
+                    }
+                }
+                InputCommand::LayoutGet => {
+                    let keyboard = state.public_compositor_snapshot().input.keyboard;
+                    match serde_json::to_value(&keyboard) {
+                        Ok(data) => ControlResponse::ok_data("keyboard-layout", data),
+                        Err(err) => ControlResponse::err(format!(
+                            "failed to serialize keyboard layout: {err}"
+                        )),
+                    }
+                }
+                InputCommand::LayoutNext => {
+                    state.dispatch(Action::CycleKeyboardLayout { delta: 1 });
+                    ControlResponse::ok("keyboard layout cycle (+1) dispatched")
+                }
+                InputCommand::LayoutPrev => {
+                    state.dispatch(Action::CycleKeyboardLayout { delta: -1 });
+                    ControlResponse::ok("keyboard layout cycle (-1) dispatched")
+                }
+                InputCommand::LayoutSet { target } => {
+                    if let Ok(index) = target.trim().parse::<u32>() {
+                        state.dispatch(Action::SetKeyboardLayoutIndex(index));
+                        ControlResponse::ok(format!("keyboard layout index {index} dispatched"))
+                    } else {
+                        ControlResponse::err(
+                            "named keyboard layout targeting is not yet wired (WP-04-5)",
+                        )
+                    }
+                }
+                InputCommand::Reload
+                | InputCommand::KeyboardSet { .. }
+                | InputCommand::TouchpadSet { .. }
+                | InputCommand::PointerSet { .. }
+                | InputCommand::CursorSet { .. } => {
+                    ControlResponse::err("input runtime reconfiguration is not yet wired (WP-04-5)")
+                }
             };
             DispatchOutcome::Immediate(resp)
         }

@@ -1059,6 +1059,47 @@ export type DisplayBrightnessInfo = {
 	backend: BrightnessBackend?,
 }
 
+export type XkbLayoutEntry = {
+	index: number,
+	code: string,
+	variant: string,
+	name: string,
+	short_code: string,
+}
+
+export type KeyboardLayoutSnapshot = {
+	active_index: number,
+	active_name: string,
+	active_short_code: string,
+	layouts: { XkbLayoutEntry },
+	model: string,
+	options: string,
+	repeat_delay: number,
+	repeat_rate: number,
+}
+
+export type InputDeviceSummary = {
+	sysname: string,
+	name: string,
+	kind: string,
+	vendor_id: number,
+	product_id: number,
+	tap_supported: boolean,
+	natural_scroll_supported: boolean,
+	mapped_output: string?,
+}
+
+export type CursorSnapshot = {
+	theme: string,
+	size: number,
+}
+
+export type InputSnapshot = {
+	keyboard: KeyboardLayoutSnapshot,
+	cursor: CursorSnapshot,
+	devices: { InputDeviceSummary },
+}
+
 export type CompositorSnapshot = {
 	wayland_display: string,
 	active_workspace: number,
@@ -1076,6 +1117,7 @@ export type CompositorSnapshot = {
 	brightness_by_connector: { [string]: DisplayBrightnessInfo }?,
 	locked: boolean?,
 	dpms_on: boolean?,
+	input: InputSnapshot?,
 }
 
 export type ShellCompositorModule = {
@@ -1089,6 +1131,8 @@ export type ShellCompositorModule = {
 	switch_workspace: (workspace_id: number) -> JsonValue,
 	cycle_layout: () -> JsonValue,
 	set_layout: (layout_id: string) -> JsonValue,
+	switch_keyboard_layout: (delta: number?) -> JsonValue,
+	set_keyboard_layout: (index: number) -> JsonValue,
 	focus_window: (window_id: number) -> JsonValue,
 	close_window: (window_id: number) -> JsonValue,
 	toggle_float: (window_id: number) -> JsonValue,

@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use kylver_tokens::{
+    AccelProfile, ClickMethod, DEFAULT_CURSOR_SIZE, DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_RATE,
+    ScrollMethod, TapButtonMap,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -612,6 +616,117 @@ impl DpmsAction {
     }
 }
 
+/// Input device, keyboard layout, touchpad, pointer, and cursor inspection/configuration
+/// subcommands dispatched via IPC (`kylverctl input`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum InputCommand {
+    /// Return a complete [`InputSnapshot`] (keyboard layout, cursor, and connected devices).
+    Status,
+    /// List connected `libinput` devices with hardware metadata and capabilities.
+    Devices,
+    /// Reload `input.toml` layers from disk and re-apply settings live.
+    Reload,
+    /// Query the currently active XKB keyboard layout and repeat parameters.
+    LayoutGet,
+    /// Cycle forward to the next configured XKB keyboard layout (`+1`).
+    LayoutNext,
+    /// Cycle backward to the previous configured XKB keyboard layout (`-1`).
+    LayoutPrev,
+    /// Activate a specific XKB keyboard layout by 0-based index or layout code (e.g. `"de"`).
+    LayoutSet {
+        /// Zero-based layout index string (e.g. `"1"`) or XKB layout code / short code.
+        target: String,
+    },
+    /// Update and persist `[keyboard]` configuration fields in `~/.config/kylver/input.toml`.
+    KeyboardSet {
+        /// Optional comma-separated XKB layouts (e.g. `"us,de,jp"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout: Option<String>,
+        /// Optional comma-separated XKB layout variants.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variant: Option<String>,
+        /// Optional XKB keyboard model (e.g. `"pc105"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Optional comma-separated XKB options (e.g. `"grp:win_space_toggle"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<String>,
+        /// Optional repeat delay in milliseconds (`100..=2000`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_delay: Option<i32>,
+        /// Optional repeat rate in characters per second (`0..=200`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_rate: Option<i32>,
+    },
+    /// Update and persist `[touchpad]` configuration fields in `~/.config/kylver/input.toml`.
+    TouchpadSet {
+        /// Optional tap-to-click toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tap: Option<bool>,
+        /// Optional multi-finger tap button map (`lrm` or `lmr`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tap_button_map: Option<TapButtonMap>,
+        /// Optional natural scroll toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        natural_scroll: Option<bool>,
+        /// Optional clickpad click method (`button-areas`, `clickfinger`, or `none`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        click_method: Option<ClickMethod>,
+        /// Optional scroll method (`two-finger`, `edge`, `on-button-down`, or `no-scroll`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_method: Option<ScrollMethod>,
+        /// Optional disable-while-typing toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dwt: Option<bool>,
+        /// Optional acceleration speed (`-1.0..=1.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_speed: Option<f64>,
+        /// Optional acceleration profile (`adaptive` or `flat`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_profile: Option<AccelProfile>,
+        /// Optional middle-click emulation toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        middle_emulation: Option<bool>,
+        /// Optional left-handed button swap toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_handed: Option<bool>,
+        /// Optional scroll multiplier (`0.1..=10.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_factor: Option<f64>,
+    },
+    /// Update and persist `[pointer]` configuration fields in `~/.config/kylver/input.toml`.
+    PointerSet {
+        /// Optional acceleration speed (`-1.0..=1.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_speed: Option<f64>,
+        /// Optional acceleration profile (`adaptive` or `flat`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_profile: Option<AccelProfile>,
+        /// Optional natural scroll toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        natural_scroll: Option<bool>,
+        /// Optional left-handed button swap toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_handed: Option<bool>,
+        /// Optional middle-click emulation toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        middle_emulation: Option<bool>,
+        /// Optional scroll multiplier (`0.1..=10.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_factor: Option<f64>,
+    },
+    /// Update and persist `[cursor]` theme/size fields in `~/.config/kylver/input.toml`.
+    CursorSet {
+        /// Optional XCursor theme name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
+        /// Optional cursor logical size in pixels (`16..=64`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u32>,
+    },
+}
+
 /// Control request sent over the `kylver` Unix domain socket (typically by `kylverctl`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -767,6 +882,11 @@ pub enum ControlRequest {
     Capture {
         /// Capture operation to execute.
         action: CaptureAction,
+    },
+    /// Query or mutate keyboard layouts, touchpad/pointer settings, cursor, or input devices.
+    Input {
+        /// Input operation to execute.
+        command: InputCommand,
     },
     /// Shut down the compositor session cleanly.
     Quit,
@@ -1053,6 +1173,134 @@ pub struct PanelSummary {
     pub height: u32,
 }
 
+/// Summary of a single configured XKB keyboard layout slot in [`KeyboardLayoutSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XkbLayoutEntry {
+    /// Zero-based XKB layout group index.
+    #[serde(default)]
+    pub index: u32,
+    /// Configured XKB layout code (e.g. `"us"`, `"de"`, `"jp"`).
+    #[serde(default)]
+    pub code: String,
+    /// Configured XKB layout variant for this slot (empty when default).
+    #[serde(default)]
+    pub variant: String,
+    /// Human-readable XKB layout name (e.g. `"English (US)"`).
+    #[serde(default)]
+    pub name: String,
+    /// Short uppercase indicator badge code (e.g. `"US"`, `"DE"`, `"JP"`).
+    #[serde(default)]
+    pub short_code: String,
+}
+
+/// Live XKB keyboard layout and repeat state embedded in [`InputSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLayoutSnapshot {
+    /// Currently active zero-based XKB layout group index.
+    #[serde(default)]
+    pub active_index: u32,
+    /// Human-readable name of the active XKB layout.
+    #[serde(default)]
+    pub active_name: String,
+    /// Short uppercase badge code of the active XKB layout (e.g. `"US"`).
+    #[serde(default)]
+    pub active_short_code: String,
+    /// Ordered list of configured XKB layout slots.
+    #[serde(default)]
+    pub layouts: Vec<XkbLayoutEntry>,
+    /// Active XKB keyboard model (empty for system default).
+    #[serde(default)]
+    pub model: String,
+    /// Active XKB options string (e.g. `"grp:win_space_toggle"`).
+    #[serde(default)]
+    pub options: String,
+    /// Key repeat delay in milliseconds.
+    #[serde(default = "default_repeat_delay")]
+    pub repeat_delay: i32,
+    /// Key repeat rate in characters per second (`0` disables repeat).
+    #[serde(default = "default_repeat_rate")]
+    pub repeat_rate: i32,
+}
+
+impl Default for KeyboardLayoutSnapshot {
+    fn default() -> Self {
+        Self {
+            active_index: 0,
+            active_name: String::new(),
+            active_short_code: String::new(),
+            layouts: Vec::new(),
+            model: String::new(),
+            options: String::new(),
+            repeat_delay: default_repeat_delay(),
+            repeat_rate: default_repeat_rate(),
+        }
+    }
+}
+
+/// Summary of a connected `libinput` input device embedded in [`InputSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDeviceSummary {
+    /// Kernel sysfs device name (e.g. `"event3"`).
+    #[serde(default)]
+    pub sysname: String,
+    /// Human-readable hardware device name.
+    #[serde(default)]
+    pub name: String,
+    /// Classified device kind (e.g. `"keyboard"`, `"touchpad"`, `"pointer"`, `"touch"`, `"tablet"`).
+    #[serde(default)]
+    pub kind: String,
+    /// USB/PCI vendor identifier (`0` when unknown).
+    #[serde(default)]
+    pub vendor_id: u32,
+    /// USB/PCI product identifier (`0` when unknown).
+    #[serde(default)]
+    pub product_id: u32,
+    /// Whether the device supports tap-to-click configuration.
+    #[serde(default)]
+    pub tap_supported: bool,
+    /// Whether the device supports natural scrolling configuration.
+    #[serde(default)]
+    pub natural_scroll_supported: bool,
+    /// Optional Wayland output connector name mapped for touchscreen/tablet input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_output: Option<String>,
+}
+
+/// Live compositor cursor theme and logical size embedded in [`InputSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorSnapshot {
+    /// Active XCursor theme name (e.g. `"Adwaita"`).
+    #[serde(default)]
+    pub theme: String,
+    /// Active cursor logical size in pixels.
+    #[serde(default = "default_cursor_size")]
+    pub size: u32,
+}
+
+impl Default for CursorSnapshot {
+    fn default() -> Self {
+        Self {
+            theme: String::new(),
+            size: default_cursor_size(),
+        }
+    }
+}
+
+/// Live compositor input, keyboard layout, cursor, and device state embedded in
+/// [`CompositorSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSnapshot {
+    /// Active XKB keyboard layout and key-repeat state.
+    #[serde(default)]
+    pub keyboard: KeyboardLayoutSnapshot,
+    /// Active cursor theme and logical size.
+    #[serde(default)]
+    pub cursor: CursorSnapshot,
+    /// Connected input devices tracked by the compositor.
+    #[serde(default)]
+    pub devices: Vec<InputDeviceSummary>,
+}
+
 /// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
 /// `kylverctl status`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1130,6 +1378,9 @@ pub struct CompositorSnapshot {
     /// Whether display outputs are currently powered on (DPMS active).
     #[serde(default = "default_true")]
     pub dpms_on: bool,
+    /// Live keyboard layout, cursor, and connected input device state.
+    #[serde(default)]
+    pub input: InputSnapshot,
 }
 
 impl Default for CompositorSnapshot {
@@ -1159,8 +1410,21 @@ impl Default for CompositorSnapshot {
             xwayland_restart_count: None,
             locked: false,
             dpms_on: true,
+            input: InputSnapshot::default(),
         }
     }
+}
+
+const fn default_repeat_delay() -> i32 {
+    DEFAULT_REPEAT_DELAY_MS
+}
+
+const fn default_repeat_rate() -> i32 {
+    DEFAULT_REPEAT_RATE
+}
+
+const fn default_cursor_size() -> u32 {
+    DEFAULT_CURSOR_SIZE
 }
 
 const fn default_scale_120() -> u32 {
@@ -1767,6 +2031,70 @@ mod tests {
                 page: Some("notifications".to_owned()),
             },
             ControlRequest::WorkflowReload,
+            ControlRequest::Input {
+                command: InputCommand::Status,
+            },
+            ControlRequest::Input {
+                command: InputCommand::Devices,
+            },
+            ControlRequest::Input {
+                command: InputCommand::Reload,
+            },
+            ControlRequest::Input {
+                command: InputCommand::LayoutGet,
+            },
+            ControlRequest::Input {
+                command: InputCommand::LayoutNext,
+            },
+            ControlRequest::Input {
+                command: InputCommand::LayoutPrev,
+            },
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "de".to_owned(),
+                },
+            },
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: Some("us,de,jp".to_owned()),
+                    variant: Some(",nodeadkeys,".to_owned()),
+                    model: Some("pc105".to_owned()),
+                    options: Some("grp:win_space_toggle".to_owned()),
+                    repeat_delay: Some(250),
+                    repeat_rate: Some(40),
+                },
+            },
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: Some(true),
+                    tap_button_map: Some(TapButtonMap::Lmr),
+                    natural_scroll: Some(true),
+                    click_method: Some(ClickMethod::Clickfinger),
+                    scroll_method: Some(ScrollMethod::TwoFinger),
+                    dwt: Some(true),
+                    accel_speed: Some(0.25),
+                    accel_profile: Some(AccelProfile::Adaptive),
+                    middle_emulation: Some(false),
+                    left_handed: Some(false),
+                    scroll_factor: Some(1.2),
+                },
+            },
+            ControlRequest::Input {
+                command: InputCommand::PointerSet {
+                    accel_speed: Some(-0.2),
+                    accel_profile: Some(AccelProfile::Flat),
+                    natural_scroll: Some(false),
+                    left_handed: Some(false),
+                    middle_emulation: Some(true),
+                    scroll_factor: Some(1.5),
+                },
+            },
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: Some("Adwaita".to_owned()),
+                    size: Some(32),
+                },
+            },
             ControlRequest::Quit,
         ];
 
@@ -1894,6 +2222,47 @@ mod tests {
             xwayland_restart_count: Some(0),
             locked: true,
             dpms_on: false,
+            input: InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 1,
+                    active_name: "German".to_owned(),
+                    active_short_code: "DE".to_owned(),
+                    layouts: vec![
+                        XkbLayoutEntry {
+                            index: 0,
+                            code: "us".to_owned(),
+                            variant: String::new(),
+                            name: "English (US)".to_owned(),
+                            short_code: "US".to_owned(),
+                        },
+                        XkbLayoutEntry {
+                            index: 1,
+                            code: "de".to_owned(),
+                            variant: "nodeadkeys".to_owned(),
+                            name: "German".to_owned(),
+                            short_code: "DE".to_owned(),
+                        },
+                    ],
+                    model: "pc105".to_owned(),
+                    options: "grp:win_space_toggle".to_owned(),
+                    repeat_delay: 250,
+                    repeat_rate: 35,
+                },
+                cursor: CursorSnapshot {
+                    theme: "Adwaita".to_owned(),
+                    size: 24,
+                },
+                devices: vec![InputDeviceSummary {
+                    sysname: "event3".to_owned(),
+                    name: "Logitech MX Master 3S".to_owned(),
+                    kind: "pointer".to_owned(),
+                    vendor_id: 0x046d,
+                    product_id: 0x4082,
+                    tap_supported: false,
+                    natural_scroll_supported: true,
+                    mapped_output: Some("DP-1".to_owned()),
+                }],
+            },
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
@@ -1932,7 +2301,7 @@ mod tests {
         assert_eq!(parsed_inactive, inactive);
 
         // Legacy CompositorSnapshot and OutputSummary JSON omitting new multi-output / night_light
-        // / lock / dpms fields must deserialize cleanly with backwards-compatible defaults.
+        // / lock / dpms / input fields must deserialize cleanly with backwards-compatible defaults.
         let legacy_json = r#"{
             "wayland_display": "wayland-1",
             "active_workspace": 1,
@@ -1958,6 +2327,11 @@ mod tests {
         assert_eq!(legacy.xwayland_restart_count, None);
         assert!(!legacy.locked);
         assert!(legacy.dpms_on);
+        assert_eq!(legacy.input, InputSnapshot::default());
+        assert_eq!(legacy.input.keyboard.repeat_delay, DEFAULT_REPEAT_DELAY_MS);
+        assert_eq!(legacy.input.keyboard.repeat_rate, DEFAULT_REPEAT_RATE);
+        assert_eq!(legacy.input.cursor.size, DEFAULT_CURSOR_SIZE);
+        assert!(legacy.input.devices.is_empty());
         assert_eq!(legacy.outputs.len(), 1);
         assert!(legacy.outputs[0].enabled);
         assert_eq!(legacy.outputs[0].serial, "");

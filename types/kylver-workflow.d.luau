@@ -48,6 +48,8 @@ export type KylverActions = {
 	focus_workspace_delta: (delta: number) -> ActionSpec,
 	focus_workspace_previous: () -> ActionSpec,
 	layout_command: (command: string, args: { [string]: LayoutValue }?) -> ActionSpec,
+	cycle_keyboard_layout: (delta: number?) -> ActionSpec,
+	set_keyboard_layout: (index: number) -> ActionSpec,
 }
 
 export type KylverApi = {

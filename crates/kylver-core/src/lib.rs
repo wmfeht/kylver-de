@@ -1666,6 +1666,13 @@ pub enum Action {
         /// Whether urgency should be active.
         urgent: bool,
     },
+    /// Cycle the active XKB keyboard layout group by `delta` (`+1` next, `-1` previous).
+    CycleKeyboardLayout {
+        /// Signed XKB layout step delta (`+1` for next layout, `-1` for previous layout).
+        delta: i32,
+    },
+    /// Activate a specific zero-based XKB keyboard layout group index.
+    SetKeyboardLayoutIndex(u32),
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -1748,6 +1755,13 @@ pub enum Effect {
         /// `true` to power outputs on, `false` to power outputs off.
         powered: bool,
     },
+    /// Cycle the active XKB keyboard layout group by `delta` (`+1` next, `-1` previous).
+    CycleKeyboardLayout {
+        /// Signed XKB layout step delta.
+        delta: i32,
+    },
+    /// Activate a specific zero-based XKB keyboard layout group index.
+    SetKeyboardLayoutIndex(u32),
 }
 
 /// Returns `true` when `action` must be suppressed as a strict no-op while
@@ -1828,7 +1842,9 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::SessionLockConfirmed
         | Action::SessionLockCrashed
         | Action::SessionUnlocked
-        | Action::SetDpms(_) => false,
+        | Action::SetDpms(_)
+        | Action::CycleKeyboardLayout { .. }
+        | Action::SetKeyboardLayoutIndex(_) => false,
     }
 }
 
@@ -3253,6 +3269,12 @@ pub fn reduce_with_layout(
                     win.urgent = urgent;
                 }
             }
+        }
+        Action::CycleKeyboardLayout { delta } => {
+            effects.push(Effect::CycleKeyboardLayout { delta });
+        }
+        Action::SetKeyboardLayoutIndex(index) => {
+            effects.push(Effect::SetKeyboardLayoutIndex(index));
         }
     }
 
@@ -7733,5 +7755,41 @@ mod tests {
             );
             assert!(z <= FLOATING_BASE_Z - 2);
         }
+    }
+
+    #[test]
+    fn keyboard_layout_actions_emit_effects_unlocked_and_while_locked() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+
+        // Unlocked session emits keyboard layout switching effects directly.
+        assert_eq!(
+            reduce(&mut state, Action::CycleKeyboardLayout { delta: 1 }),
+            vec![Effect::CycleKeyboardLayout { delta: 1 }]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::CycleKeyboardLayout { delta: -1 }),
+            vec![Effect::CycleKeyboardLayout { delta: -1 }]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::SetKeyboardLayoutIndex(2)),
+            vec![Effect::SetKeyboardLayoutIndex(2)]
+        );
+
+        // Engage session lock — keyboard layout switching MUST remain allowed so users can pick
+        // the right XKB layout to enter their lock password.
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        assert!(state.is_locked());
+
+        assert_eq!(
+            reduce(&mut state, Action::CycleKeyboardLayout { delta: 1 }),
+            vec![Effect::CycleKeyboardLayout { delta: 1 }]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::SetKeyboardLayoutIndex(0)),
+            vec![Effect::SetKeyboardLayoutIndex(0)]
+        );
+        // Meanwhile, unrelated desktop mutations stay blocked while locked.
+        assert!(reduce(&mut state, Action::ToggleLauncher).is_empty());
     }
 }

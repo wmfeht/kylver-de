@@ -729,6 +729,29 @@ fn build_kylver_api(
             Ok(tbl)
         })?,
     )?;
+    action_tbl.set(
+        "cycle_keyboard_layout",
+        lua.create_function(|lua_ctx, delta: Option<f64>| {
+            let resolved = match delta {
+                None => 1_i32,
+                Some(raw) => parse_i32_arg("cycle_keyboard_layout", "delta", raw)?,
+            };
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "cycle_keyboard_layout")?;
+            tbl.set("delta", resolved)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "set_keyboard_layout",
+        lua.create_function(|lua_ctx, index: f64| {
+            let resolved = parse_u32_arg("set_keyboard_layout", "index", index)?;
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "set_keyboard_layout")?;
+            tbl.set("index", resolved)?;
+            Ok(tbl)
+        })?,
+    )?;
     api.set("action", action_tbl)?;
 
     let defaults_tbl = build_defaults_table(lua, defaults)?;
@@ -877,10 +900,44 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
             }
             Ok(Action::LayoutCommand { command, args })
         }
+        "cycle_keyboard_layout" => {
+            let delta = match tbl.get::<Option<f64>>("delta")? {
+                None => 1_i32,
+                Some(raw) => parse_i32_arg("cycle_keyboard_layout", "delta", raw)?,
+            };
+            Ok(Action::CycleKeyboardLayout { delta })
+        }
+        "set_keyboard_layout" => {
+            let raw: f64 = tbl.get("index")?;
+            let index = parse_u32_arg("set_keyboard_layout", "index", raw)?;
+            Ok(Action::SetKeyboardLayoutIndex(index))
+        }
         other => Err(mlua::Error::RuntimeError(format!(
             "workflow `{plugin_id}` returned unknown action type `{other}`"
         ))),
     }
+}
+
+fn parse_i32_arg(fn_name: &str, arg_name: &str, value: f64) -> mlua::Result<i32> {
+    if !value.is_finite()
+        || value.fract() != 0.0
+        || value < f64::from(i32::MIN)
+        || value > f64::from(i32::MAX)
+    {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{fn_name}: `{arg_name}` must be a finite 32-bit integer, got {value}"
+        )));
+    }
+    Ok(value as i32)
+}
+
+fn parse_u32_arg(fn_name: &str, arg_name: &str, value: f64) -> mlua::Result<u32> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > f64::from(u32::MAX) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{fn_name}: `{arg_name}` must be a non-negative 32-bit integer, got {value}"
+        )));
+    }
+    Ok(value as u32)
 }
 
 fn parse_direction(plugin_id: &str, raw: &str) -> mlua::Result<Direction> {
@@ -1047,6 +1104,77 @@ return M
                 }
             ),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn keyboard_layout_workflow_actions_parse_and_validate_arguments() {
+        let ctx = sample_ctx();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("manifest.toml"),
+            r#"
+id = "test.keyboard_layouts"
+name = "Keyboard Layouts"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            tmp.path().join("init.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Space", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout() }
+    end)
+    kylver.bind("Mod+Shift+Space", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(-1) }
+    end)
+    kylver.bind("Mod+Ctrl+1", function(_ctx)
+        return { kylver.action.set_keyboard_layout(2) }
+    end)
+    kylver.bind("Mod+Ctrl+2", function(_ctx)
+        return { kylver.action.set_keyboard_layout(-1) }
+    end)
+    kylver.bind("Mod+Ctrl+3", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(1.5) }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+
+        let plugin = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load keyboard layout plugin");
+        let next_chord = KeyChord::parse("Mod+Space").expect("parse Mod+Space");
+        let prev_chord = KeyChord::parse("Mod+Shift+Space").expect("parse Mod+Shift+Space");
+        let set_chord = KeyChord::parse("Mod+Ctrl+1").expect("parse Mod+Ctrl+1");
+        let bad_neg_index = KeyChord::parse("Mod+Ctrl+2").expect("parse Mod+Ctrl+2");
+        let bad_float_delta = KeyChord::parse("Mod+Ctrl+3").expect("parse Mod+Ctrl+3");
+
+        assert_eq!(
+            plugin.trigger(&next_chord, &ctx).expect("trigger next"),
+            Some(vec![Action::CycleKeyboardLayout { delta: 1 }])
+        );
+        assert_eq!(
+            plugin.trigger(&prev_chord, &ctx).expect("trigger prev"),
+            Some(vec![Action::CycleKeyboardLayout { delta: -1 }])
+        );
+        assert_eq!(
+            plugin.trigger(&set_chord, &ctx).expect("trigger set"),
+            Some(vec![Action::SetKeyboardLayoutIndex(2)])
+        );
+        assert!(
+            plugin.trigger(&bad_neg_index, &ctx).is_err(),
+            "negative layout index must be rejected"
+        );
+        assert!(
+            plugin.trigger(&bad_float_delta, &ctx).is_err(),
+            "fractional delta must be rejected"
         );
     }
 }
