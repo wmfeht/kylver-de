@@ -131,6 +131,7 @@ use crate::{
     },
     night_light::apply_output_color_plan,
     poll_shell_supervisor,
+    security_context::accept_sandboxed_client,
     session::SessionEnvSync,
     shell_protocol::{ExternalShellTrustConfig, ShellPanelRecord, classify_accepted_client},
     signals::ShutdownSignalWatcher,
@@ -2778,6 +2779,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 .dispatch_clients(&mut rt.state)
                 .context("Wayland client dispatch failed")?;
             register_pending_syncobj_sources(&mut rt);
+            register_pending_security_contexts(&mut rt);
             if rt.state.take_inactive_sync_commit() {
                 signal_inactive_workspace_explicit_sync_points(&rt.state);
             }
@@ -4471,6 +4473,26 @@ fn register_pending_syncobj_sources(rt: &mut DrmRuntime) {
             Ok(())
         }) {
             warn!(error = %err, "failed to insert DRM syncobj blocker source into calloop");
+        }
+    }
+}
+
+fn register_pending_security_contexts(rt: &mut DrmRuntime) {
+    let pending = rt.state.take_pending_security_contexts();
+    for source in pending {
+        let handle = rt.loop_handle.clone();
+        let context = source.context().clone();
+        let cb_context = context.clone();
+        if let Err(err) = handle.insert_source(source, move |stream, &mut (), rt| {
+            let _ = accept_sandboxed_client(&rt.display_handle, stream, &cb_context);
+        }) {
+            warn!(
+                sandbox_engine = ?context.sandbox_engine,
+                app_id = ?context.app_id,
+                instance_id = ?context.instance_id,
+                error = %err,
+                "failed to insert wp_security_context_v1 listener source into DRM calloop"
+            );
         }
     }
 }

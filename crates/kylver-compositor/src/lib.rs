@@ -24,6 +24,7 @@ pub mod output_management;
 pub mod output_registry;
 pub mod perf;
 pub mod rune_surface;
+pub mod security_context;
 pub mod session;
 pub mod session_lock;
 pub mod shell_protocol;

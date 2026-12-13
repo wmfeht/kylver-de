@@ -58,6 +58,7 @@ use crate::{
     logind::{LogindBridge, LogindConfig, SleepInhibitState},
     monitors::logical_output_size,
     poll_shell_supervisor,
+    security_context::SecurityContextHost,
     session::SessionEnvSync,
     shell_protocol::{ExternalShellTrustConfig, classify_accepted_client},
     signals::ShutdownSignalWatcher,
@@ -1735,6 +1736,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         }
     };
 
+    let mut security_contexts = SecurityContextHost::new()
+        .context("failed to initialize security-context listener host")?;
+
     let mut dbus_bridge = DbusBridge::try_start(&state);
 
     let external_trust = (config.shell_ownership == ShellOwnershipMode::ExternalSystemd)
@@ -1951,9 +1955,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 }
             }
 
+            security_contexts.poll(&mut state, &display.handle());
+
             display
                 .dispatch_clients(&mut state)
                 .context("Wayland client dispatch failed")?;
+
+            security_contexts.poll(&mut state, &display.handle());
 
             if let Some(ref mut xw) = xwayland {
                 xw.dispatch(&mut state);

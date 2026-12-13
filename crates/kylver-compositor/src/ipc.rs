@@ -93,6 +93,24 @@ pub fn resolve_control_socket_path(explicit: Option<&Path>, wayland_display: &st
     socket_path_for_display(runtime_dir.as_deref(), Some(wayland_display))
 }
 
+fn accept_peer_if_authorized(
+    socket_path: &Path,
+    stream: UnixStream,
+    verifier: impl FnOnce(&UnixStream) -> Result<u32, kylver_protocol::ipc::IpcError>,
+) -> Option<UnixStream> {
+    match verifier(&stream) {
+        Ok(_uid) => Some(stream),
+        Err(err) => {
+            warn!(
+                path = %socket_path.display(),
+                error = %err,
+                "rejecting control IPC connection from unauthorized peer UID"
+            );
+            None
+        }
+    }
+}
+
 /// Non-blocking Unix domain socket server implementing the `kylverctl` JSON-line control plane.
 pub struct IpcServer {
     listener: UnixListener,
@@ -212,6 +230,13 @@ impl IpcServer {
         loop {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
+                    let Some(stream) = accept_peer_if_authorized(
+                        &self.socket_path,
+                        stream,
+                        kylver_protocol::ipc::verify_peer_uid,
+                    ) else {
+                        continue;
+                    };
                     if let Err(err) = stream.set_nonblocking(true) {
                         debug!(error = %err, "failed to set accepted IPC client non-blocking");
                         continue;
@@ -1961,7 +1986,7 @@ mod tests {
         );
         assert_eq!(
             settings_socket_path_with(None),
-            PathBuf::from("/tmp/kylver-settings.sock")
+            kylver_protocol::ipc::private_fallback_runtime_dir().join("kylver-settings.sock")
         );
 
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
@@ -2510,5 +2535,79 @@ mod tests {
             state.take_pending_dpms_apply(),
             Some((false, Some("HDMI-A-1".to_owned())))
         );
+    }
+
+    #[test]
+    fn peer_uid_enforcement_accepts_same_uid_and_drops_unauthorized_peer() {
+        use std::io::{BufRead, BufReader};
+
+        use kylver_core::Size;
+        use kylver_protocol::ipc::IpcError;
+        use smithay::reexports::wayland_server::Display;
+
+        // 1. Rejection helper drops unauthorized stream immediately so the peer observes EOF.
+        let (server_sock, mut client_sock) = UnixStream::pair().expect("socket pair");
+        let rejected =
+            accept_peer_if_authorized(Path::new("/run/user/1000/kylver.sock"), server_sock, |_| {
+                Err(IpcError::UnauthorizedPeer {
+                    peer_uid: 65_534,
+                    expected_uid: 1000,
+                })
+            });
+        assert!(rejected.is_none());
+        client_sock
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set read timeout");
+        let mut probe = [0_u8; 8];
+        let n = client_sock.read(&mut probe).expect("peer sees clean EOF");
+        assert_eq!(n, 0, "rejected peer socket must be closed immediately");
+
+        // 2. Real `verify_peer_uid` accepts same-UID socket pair.
+        let (srv_ok, _cli_ok) = UnixStream::pair().expect("socket pair");
+        let accepted = accept_peer_if_authorized(
+            Path::new("/run/user/1000/kylver.sock"),
+            srv_ok,
+            kylver_protocol::ipc::verify_peer_uid,
+        );
+        assert!(accepted.is_some());
+
+        // 3. Live `IpcServer::poll` verifies `SO_PEERCRED` and serves a same-UID Status request.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("kylver-peercred.sock");
+        let mut server = IpcServer::bind(sock_path.clone()).expect("bind IpcServer");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-peercred-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let mut peer = UnixStream::connect(&sock_path).expect("connect to IpcServer");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let mut req_line = serde_json::to_string(&ControlRequest::Status).expect("encode");
+        req_line.push('\n');
+        peer.write_all(req_line.as_bytes()).expect("write request");
+        peer.flush().expect("flush request");
+
+        for _ in 0..10 {
+            let _ = server.poll(&mut state);
+            if !server.has_active_io() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut reader = BufReader::new(peer);
+        let mut reply_line = String::new();
+        reader.read_line(&mut reply_line).expect("read reply");
+        let resp: ControlResponse =
+            serde_json::from_str(reply_line.trim()).expect("decode ControlResponse");
+        assert!(matches!(resp, ControlResponse::Ok { .. }));
     }
 }
