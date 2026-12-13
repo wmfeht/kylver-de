@@ -409,6 +409,7 @@ function M.on_action(state: State, action_id: string, payload: JsonValue)
 			if not state.config.always_show and state.revealed then
 				schedule_collapse_timer(state)
 			else
+				state.revealed = false
 				cancel_collapse_timer(state)
 			end
 		end
@@ -482,6 +483,9 @@ function M.on_config_changed(state: State, new_config: JsonObject)
 		state.revealed = false
 		cancel_collapse_timer(state)
 	elseif state.config.always_show then
+		cancel_collapse_timer(state)
+	elseif not state.hovered then
+		state.revealed = false
 		cancel_collapse_timer(state)
 	end
 end

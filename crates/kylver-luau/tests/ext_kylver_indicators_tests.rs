@@ -21,6 +21,8 @@ struct IndicatorsMockState {
     night_light_mode: String,
     night_light_effective_kelvin: u32,
     night_light_target_kelvin: u32,
+    night_light_set_mode_override: Option<String>,
+    night_light_set_kelvin_override: Option<u32>,
     recording: bool,
     mic_active: bool,
     mic_normalized: f64,
@@ -46,6 +48,8 @@ impl Default for IndicatorsMockState {
             night_light_mode: "off".to_owned(),
             night_light_effective_kelvin: 6500,
             night_light_target_kelvin: 4000,
+            night_light_set_mode_override: None,
+            night_light_set_kelvin_override: None,
             recording: false,
             mic_active: false,
             mic_normalized: 0.0,
@@ -227,7 +231,9 @@ impl HostBridge for IndicatorsMockBridge {
                     s.night_light_enabled = enabled;
                     s.night_light_active = enabled;
                 }
-                if let Some(k) = params
+                if let Some(k) = s.night_light_set_kelvin_override {
+                    s.night_light_target_kelvin = k.clamp(1700, 6500);
+                } else if let Some(k) = params
                     .get("kelvin")
                     .or_else(|| params.get("temperature_k"))
                     .and_then(Value::as_u64)
@@ -236,7 +242,9 @@ impl HostBridge for IndicatorsMockBridge {
                     s.night_light_target_kelvin = (k as u32).clamp(1700, 6500);
                 }
                 s.night_light_mode = if s.night_light_enabled {
-                    "manual".to_owned()
+                    s.night_light_set_mode_override
+                        .clone()
+                        .unwrap_or_else(|| "manual".to_owned())
                 } else {
                     "off".to_owned()
                 };
@@ -821,6 +829,17 @@ fn screen_recording_mic_pulse_dot_scales_with_peak_level_and_respects_reduce_mot
             (*diameter - expected_diameter).abs() < 1e-4,
             "normalized={normalized}: expected diameter {expected_diameter}, got {diameter}"
         );
+        let expected_offset = (21.0 - expected_diameter) / 2.0;
+        assert!(
+            matches!(props.style.x, Some(x) if (x - expected_offset).abs() < 1e-4),
+            "normalized={normalized}: expected mic_pulse x={expected_offset}, got {:?}",
+            props.style.x
+        );
+        assert!(
+            matches!(props.style.y, Some(y) if (y - expected_offset).abs() < 1e-4),
+            "normalized={normalized}: expected mic_pulse y={expected_offset}, got {:?}",
+            props.style.y
+        );
         assert_eq!(fill.as_deref(), Some("urgent"));
         assert_eq!(
             props.style.motion,
@@ -844,12 +863,44 @@ fn screen_recording_mic_pulse_dot_scales_with_peak_level_and_respects_reduce_mot
             panic!("missing mic_pulse Dot under reduce_motion");
         };
         assert!((*reduced_diameter - expected_diameter).abs() < 1e-4);
+        assert!(
+            matches!(reduced_props.style.x, Some(x) if (x - expected_offset).abs() < 1e-4),
+            "reduce_motion mic_pulse x mismatch: {:?}",
+            reduced_props.style.x
+        );
+        assert!(
+            matches!(reduced_props.style.y, Some(y) if (y - expected_offset).abs() < 1e-4),
+            "reduce_motion mic_pulse y mismatch: {:?}",
+            reduced_props.style.y
+        );
         assert_eq!(
             reduced_props.style.motion,
             Some(SpringSpec::Preset("none".to_owned())),
             "reduce_motion must disable spring motion on mic_pulse dot"
         );
     }
+
+    // Delivering an unchanged pipewire.changed payload with mic_peak must NOT trigger a
+    // redundant synchronous shell.pipewire.peak_level() poll.
+    bridge.clear_calls();
+    let _ = mgr.deliver_event(
+        "pipewire.changed",
+        json!({
+            "mic_peak": {
+                "active": true,
+                "dbfs": -30.0,
+                "normalized": 1.0
+            }
+        }),
+    );
+    assert!(
+        !bridge
+            .lock_state()
+            .service_calls
+            .iter()
+            .any(|(d, m, _)| *d == ServiceDomain::PipeWire && m == "peak_level"),
+        "unchanged pipewire.changed payload carrying mic_peak must not re-poll peak_level"
+    );
 }
 
 #[test]
@@ -1167,4 +1218,160 @@ fn ipc_targets_indicators_idle_and_nightlight_support_all_actions() {
         panic!("unknown action should return structured error JSON");
     };
     assert_eq!(unknown_err["ok"], json!(false));
+}
+
+#[test]
+fn nightlight_on_ipc_applies_host_returned_mode_and_temperature() {
+    let bridge = Arc::new(IndicatorsMockBridge::default());
+    {
+        let mut s = bridge.lock_state();
+        s.night_light_set_mode_override = Some("schedule".to_owned());
+        s.night_light_set_kelvin_override = Some(3400);
+    }
+    let mut mgr = load_manager(Arc::clone(&bridge));
+
+    // With explicit kelvin argument (uses typed NightLightPatch branch).
+    let Ok(res_with_k) = mgr.on_ipc("nightlight", "on", vec![json!(3900)]) else {
+        panic!("nightlight on with kelvin failed");
+    };
+    assert_eq!(res_with_k["active"], json!(true));
+    assert_eq!(res_with_k["mode"], json!("schedule"));
+    assert_eq!(res_with_k["temperature"], json!(3400));
+    assert_eq!(res_with_k["effective_kelvin"], json!(3400));
+
+    // Turn off, then turn on without kelvin argument (uses boolean branch).
+    let Ok(_) = mgr.on_ipc("nightlight", "off", Vec::new()) else {
+        panic!("nightlight off failed");
+    };
+    {
+        let mut s = bridge.lock_state();
+        s.night_light_set_mode_override = Some("auto-solar".to_owned());
+        s.night_light_set_kelvin_override = Some(3200);
+    }
+    let Ok(res_no_k) = mgr.on_ipc("nightlight", "on", Vec::new()) else {
+        panic!("nightlight on without kelvin failed");
+    };
+    assert_eq!(res_no_k["active"], json!(true));
+    assert_eq!(res_no_k["mode"], json!("auto-solar"));
+    assert_eq!(res_no_k["temperature"], json!(3200));
+    assert_eq!(res_no_k["effective_kelvin"], json!(3200));
+}
+
+#[test]
+fn screen_recording_overlay_actions_pass_video_mode_and_wire_secondary_press() {
+    let bridge = Arc::new(IndicatorsMockBridge::default());
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    bridge.clear_calls();
+
+    // 1. Inactive click -> open_overlay({ mode = "video" })
+    if let Err(err) = mgr.dispatch_action(
+        EXT_ID,
+        "indicator_click",
+        json!({ "id": "screen_recording" }),
+    ) {
+        panic!("inactive screen_recording click failed: {err}");
+    }
+    // 2. Secondary click -> open_overlay({ mode = "video" })
+    if let Err(err) = mgr.dispatch_action(
+        EXT_ID,
+        "indicator_secondary_click",
+        json!({ "id": "screen_recording" }),
+    ) {
+        panic!("screen_recording secondary click failed: {err}");
+    }
+    // 3. IPC `on` -> open_overlay({ mode = "video" })
+    let Ok(ipc_res) = mgr.on_ipc(EXT_ID, "on", vec![json!("screen_recording")]) else {
+        panic!("screen_recording IPC on failed");
+    };
+    assert_eq!(ipc_res["ok"], json!(true));
+
+    let overlay_calls: Vec<Value> = bridge
+        .lock_state()
+        .service_calls
+        .iter()
+        .filter(|(d, m, _)| *d == ServiceDomain::Capture && m == "open_overlay")
+        .map(|(_, _, p)| p.clone())
+        .collect();
+    assert_eq!(
+        overlay_calls,
+        vec![
+            json!({ "mode": "video" }),
+            json!({ "mode": "video" }),
+            json!({ "mode": "video" }),
+        ],
+        "all three open_overlay call sites must pass mode=\"video\""
+    );
+
+    // Active recording button must wire on_secondary_press for right-click overlay access.
+    let _ = mgr.deliver_event(
+        "capture.changed",
+        json!({ "status": { "recording": true } }),
+    );
+    let Some(root) = mgr.render_bar(EXT_ID, &horizontal_ctx()) else {
+        panic!("expected active recording bar node");
+    };
+    let Some(ViewNode::BarIconButton { props, .. }) =
+        find_node_by_key(&root, "indicator.screen_recording.btn")
+    else {
+        panic!("missing indicator.screen_recording.btn");
+    };
+    assert!(
+        props.events.on_secondary_press.is_some(),
+        "recording bar button must bind on_secondary_press"
+    );
+}
+
+#[test]
+fn always_show_true_to_false_does_not_leave_hover_revealed_stuck_true() {
+    let bridge = Arc::new(IndicatorsMockBridge::default());
+    let mut mgr = load_manager(Arc::clone(&bridge));
+
+    // Enable BOTH always_show and hover_reveal.
+    if let Err(err) =
+        mgr.on_config_changed(EXT_ID, json!({ "always_show": true, "hover_reveal": true }))
+    {
+        panic!("config always_show+hover_reveal failed: {err}");
+    }
+    // Hover enter then hover leave while always_show is true.
+    if let Err(err) = mgr.dispatch_action(EXT_ID, "hover_change", json!({ "hovered": true })) {
+        panic!("hover enter failed: {err}");
+    }
+    if let Err(err) = mgr.dispatch_action(EXT_ID, "hover_change", json!({ "hovered": false })) {
+        panic!("hover leave failed: {err}");
+    }
+    // Now disable always_show while keeping hover_reveal=true -> must NOT stay stuck revealed!
+    if let Err(err) = mgr.on_config_changed(
+        EXT_ID,
+        json!({ "always_show": false, "hover_reveal": true }),
+    ) {
+        panic!("config always_show=false failed: {err}");
+    }
+    assert!(
+        mgr.render_bar(EXT_ID, &horizontal_ctx()).is_none(),
+        "disabling always_show while unhovered must collapse back to None immediately"
+    );
+
+    // Also test flipping always_show true -> false while unhovered after a hover-leave
+    // had already started a collapse timer earlier.
+    if let Err(err) = mgr.dispatch_action(EXT_ID, "hover_change", json!({ "hovered": true })) {
+        panic!("second hover enter failed: {err}");
+    }
+    if let Err(err) = mgr.dispatch_action(EXT_ID, "hover_change", json!({ "hovered": false })) {
+        panic!("second hover leave failed: {err}");
+    }
+    if let Err(err) =
+        mgr.on_config_changed(EXT_ID, json!({ "always_show": true, "hover_reveal": true }))
+    {
+        panic!("re-enable always_show failed: {err}");
+    }
+    if let Err(err) = mgr.on_config_changed(
+        EXT_ID,
+        json!({ "always_show": false, "hover_reveal": true }),
+    ) {
+        panic!("disable always_show again failed: {err}");
+    }
+    assert!(
+        mgr.render_bar(EXT_ID, &horizontal_ctx()).is_none(),
+        "switching always_show true -> false while unhovered must reset state.revealed"
+    );
 }

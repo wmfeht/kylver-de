@@ -260,9 +260,17 @@ function M.on_ipc(sub: SubState, action: string, args: { JsonValue }): JsonValue
 		M.on_click(sub)
 	elseif action == "on" or action == "enable" then
 		local kelvin = parse_kelvin_arg(args[1])
-		local ok, res: any = if kelvin ~= nil
-			then pcall(shell.compositor.set_night_light, true, kelvin)
-			else pcall(shell.compositor.set_night_light, true)
+		local ok: boolean
+		local res: any
+		if kelvin ~= nil then
+			local patch: NightLightPatch = {
+				enabled = true,
+				temperature_k = kelvin,
+			}
+			ok, res = pcall(shell.compositor.set_night_light, patch)
+		else
+			ok, res = pcall(shell.compositor.set_night_light, true)
+		end
 		if ok and type(res) == "table" and (type(res.enabled) == "boolean" or type(res.active) == "boolean") then
 			apply_night_light_table(sub, res)
 		elseif ok then

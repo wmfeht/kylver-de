@@ -45,14 +45,14 @@ local function extract_recording(val: any): boolean?
 	return nil
 end
 
-local function apply_peak_payload(sub: SubState, peak: any): boolean
+local function apply_peak_payload(sub: SubState, peak: any): (boolean, boolean)
 	if type(peak) == "number" then
 		local prev_level = sub.mic_level
 		local prev_active = sub.mic_active
 		sub.mic_dbfs = peak
 		sub.mic_level = normalize_dbfs(peak)
 		sub.mic_active = sub.mic_level > 0
-		return sub.mic_level ~= prev_level or sub.mic_active ~= prev_active
+		return true, (sub.mic_level ~= prev_level or sub.mic_active ~= prev_active)
 	end
 	if type(peak) == "table" then
 		local src = if type(peak.mic_peak) == "table" then peak.mic_peak else peak
@@ -60,7 +60,7 @@ local function apply_peak_payload(sub: SubState, peak: any): boolean
 			or type(src.dbfs) == "number"
 			or type(src.active) == "boolean"
 		if not has_peak then
-			return false
+			return false, false
 		end
 		local prev_level = sub.mic_level
 		local prev_active = sub.mic_active
@@ -77,15 +77,20 @@ local function apply_peak_payload(sub: SubState, peak: any): boolean
 		else
 			sub.mic_active = sub.mic_level > 0
 		end
-		return sub.mic_level ~= prev_level or sub.mic_active ~= prev_active
+		return true, (sub.mic_level ~= prev_level or sub.mic_active ~= prev_active)
 	end
-	return false
+	return false, false
 end
 
 local function reset_mic(sub: SubState)
 	sub.mic_active = false
 	sub.mic_level = 0
 	sub.mic_dbfs = -90.0
+end
+
+local function open_video_overlay()
+	local opts: { mode: string? } = { mode = "video" }
+	pcall(shell.capture.open_overlay, opts)
 end
 
 local function poll_mic_peak(sub: SubState): boolean
@@ -96,7 +101,8 @@ local function poll_mic_peak(sub: SubState): boolean
 	end
 	local ok, peak: any = pcall(shell.pipewire.peak_level)
 	if ok and peak ~= nil then
-		return apply_peak_payload(sub, peak)
+		local _had_peak, changed = apply_peak_payload(sub, peak)
+		return changed
 	end
 	return false
 end
@@ -140,6 +146,7 @@ function M.render(sub: SubState, opacity: number, render_ctx: RenderCtx): ViewNo
 		opacity = opacity,
 		tooltip = if sub.active then "Recording screen (click to stop)" else "Screen recording",
 		on_press = ui.action("indicator_click", payload),
+		on_secondary_press = ui.action("indicator_secondary_click", payload),
 	})
 
 	if not sub.active then
@@ -150,6 +157,7 @@ function M.render(sub: SubState, opacity: number, render_ctx: RenderCtx): ViewNo
 	local pulse_diameter = 8 + level * 10
 	local pulse_opacity = if sub.mic_active or level > 0 then (0.25 + level * 0.55) else 0.2
 	local dot_motion: SpringSpec = if render_ctx.reduce_motion then "none" else "snap"
+	local halo_offset = (21 - pulse_diameter) / 2
 
 	return ui.stack({
 		key = "indicator.screen_recording",
@@ -158,20 +166,14 @@ function M.render(sub: SubState, opacity: number, render_ctx: RenderCtx): ViewNo
 		align = "center",
 		justify = "center",
 	}, {
-		ui.box({
-			key = "indicator.screen_recording.mic_pulse_wrap",
-			width = 21,
-			height = 21,
-			align = "center",
-			justify = "center",
-		}, {
-			ui.dot({
-				key = "indicator.screen_recording.mic_pulse",
-				diameter = pulse_diameter,
-				fill = "urgent",
-				opacity = pulse_opacity,
-				motion = dot_motion,
-			}),
+		ui.dot({
+			key = "indicator.screen_recording.mic_pulse",
+			diameter = pulse_diameter,
+			fill = "urgent",
+			opacity = pulse_opacity,
+			motion = dot_motion,
+			x = halo_offset,
+			y = halo_offset,
 		}),
 		btn,
 	})
@@ -183,12 +185,12 @@ function M.on_click(sub: SubState)
 		sub.active = false
 		reset_mic(sub)
 	else
-		pcall(shell.capture.open_overlay, { mode = "record" })
+		open_video_overlay()
 	end
 end
 
 function M.on_secondary_click(_sub: SubState)
-	pcall(shell.capture.open_overlay, { mode = "record" })
+	open_video_overlay()
 end
 
 function M.on_event(sub: SubState, topic: string, payload: any): boolean
@@ -208,8 +210,9 @@ function M.on_event(sub: SubState, topic: string, payload: any): boolean
 			return false
 		end
 		if payload ~= nil then
-			if apply_peak_payload(sub, payload) then
-				return true
+			local had_peak, changed = apply_peak_payload(sub, payload)
+			if had_peak then
+				return changed
 			end
 		end
 		return poll_mic_peak(sub)
@@ -225,7 +228,7 @@ function M.on_ipc(sub: SubState, action: string, _args: { JsonValue }): JsonValu
 			reset_mic(sub)
 		end
 	elseif action == "on" or action == "open" or action == "enable" then
-		pcall(shell.capture.open_overlay, { mode = "record" })
+		open_video_overlay()
 	elseif action == "toggle" then
 		M.on_click(sub)
 	elseif action == "refresh" then
