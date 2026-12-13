@@ -1,5 +1,9 @@
 # Rust build artifacts
 /target/
+/tests/tear/target/
+/tests/tear-ui/target/
+/tests/tear-compositor/target/
+.tear-failures/
 **/*.rs.bk
 *.pdb
 

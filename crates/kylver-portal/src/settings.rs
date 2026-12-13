@@ -151,7 +151,7 @@ pub struct PortalSettings {
 
 impl Default for PortalSettings {
     fn default() -> Self {
-        portal_settings_from_tokens(&SemanticTokens::dark_default())
+        portal_settings_from_tokens(&SemanticTokens::default())
     }
 }
 

@@ -1408,7 +1408,7 @@ fn theme_set_and_roundness_ipc_broadcast_theme_changed_toml() {
     let persisted = std::fs::read_to_string(harness._tmp.path().join("theme.toml"))
         .expect("read persisted theme.toml");
     assert!(persisted.contains("preset = \"tokyo-night\""));
-    assert!(persisted.contains("roundness = 160"));
+    assert!(persisted.contains("roundness = 1.6"));
     if set_deco.is_ok() {
         assert!(persisted.contains("decoration = \"kylver.neon\""));
     }

@@ -353,51 +353,57 @@ impl SurfacePlacement {
                 } else {
                     30.0
                 };
-                let fx = if floating && floating_margin_x.is_finite() {
-                    floating_margin_x.max(0.0)
+                let fx = if floating && floating_margin_x.is_finite() && floating_margin_x > 0.0 {
+                    floating_margin_x
                 } else {
                     0.0
                 };
-                let fy = if floating && floating_margin_y.is_finite() {
-                    floating_margin_y.max(0.0)
+                let fy = if floating && floating_margin_y.is_finite() && floating_margin_y > 0.0 {
+                    floating_margin_y
                 } else {
                     0.0
                 };
                 match edge {
                     BarEdge::Top => {
-                        let w = (mon_w - 2.0 * fx).max(1.0);
+                        let w = (mon_w - 2.0 * fx).clamp(1.0, mon_w);
+                        let h = t.min(mon_h);
+                        let max_y = (mon_h - h).max(0.0);
                         LogicalRect {
-                            x: ((mon_w - w) * 0.5).max(0.0),
-                            y: fy,
+                            x: ((mon_w - w) * 0.5).clamp(0.0, (mon_w - w).max(0.0)),
+                            y: fy.min(max_y),
                             width: w,
-                            height: t.min(mon_h),
+                            height: h,
                         }
                     }
                     BarEdge::Bottom => {
-                        let w = (mon_w - 2.0 * fx).max(1.0);
+                        let w = (mon_w - 2.0 * fx).clamp(1.0, mon_w);
                         let h = t.min(mon_h);
+                        let max_y = (mon_h - h).max(0.0);
                         LogicalRect {
-                            x: ((mon_w - w) * 0.5).max(0.0),
-                            y: (mon_h - h - fy).max(0.0),
+                            x: ((mon_w - w) * 0.5).clamp(0.0, (mon_w - w).max(0.0)),
+                            y: (max_y - fy).max(0.0),
                             width: w,
                             height: h,
                         }
                     }
                     BarEdge::Left => {
-                        let h = (mon_h - 2.0 * fy).max(1.0);
+                        let w = t.min(mon_w);
+                        let h = (mon_h - 2.0 * fy).clamp(1.0, mon_h);
+                        let max_x = (mon_w - w).max(0.0);
                         LogicalRect {
-                            x: fx,
-                            y: ((mon_h - h) * 0.5).max(0.0),
-                            width: t.min(mon_w),
+                            x: fx.min(max_x),
+                            y: ((mon_h - h) * 0.5).clamp(0.0, (mon_h - h).max(0.0)),
+                            width: w,
                             height: h,
                         }
                     }
                     BarEdge::Right => {
-                        let h = (mon_h - 2.0 * fy).max(1.0);
                         let w = t.min(mon_w);
+                        let h = (mon_h - 2.0 * fy).clamp(1.0, mon_h);
+                        let max_x = (mon_w - w).max(0.0);
                         LogicalRect {
-                            x: (mon_w - w - fx).max(0.0),
-                            y: ((mon_h - h) * 0.5).max(0.0),
+                            x: (max_x - fx).max(0.0),
+                            y: ((mon_h - h) * 0.5).clamp(0.0, (mon_h - h).max(0.0)),
                             width: w,
                             height: h,
                         }
@@ -1232,6 +1238,173 @@ mod tests {
                 height: 1080.0,
             }
         );
+    }
+
+    fn assert_rect_within_output(rect: LogicalRect, mon_w: f32, mon_h: f32) {
+        assert!(rect.x.is_finite(), "x must be finite: {rect:?}");
+        assert!(rect.y.is_finite(), "y must be finite: {rect:?}");
+        assert!(rect.width.is_finite(), "width must be finite: {rect:?}");
+        assert!(rect.height.is_finite(), "height must be finite: {rect:?}");
+        assert!(
+            !rect.x.is_sign_negative(),
+            "x must not be negative: {rect:?}"
+        );
+        assert!(
+            !rect.y.is_sign_negative(),
+            "y must not be negative: {rect:?}"
+        );
+        assert!(rect.width > 0.0, "width must be positive: {rect:?}");
+        assert!(rect.height > 0.0, "height must be positive: {rect:?}");
+        assert!(
+            rect.x + rect.width <= mon_w,
+            "rect overflows width {mon_w}: {rect:?}"
+        );
+        assert!(
+            rect.y + rect.height <= mon_h,
+            "rect overflows height {mon_h}: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn bar_placement_clamps_excessive_floating_margins_across_all_edges() {
+        let output = (200.0, 100.0);
+
+        let top = SurfacePlacement::Bar {
+            edge: BarEdge::Top,
+            thickness: 30.0,
+            floating_margin_x: 150.0,
+            floating_margin_y: 90.0,
+        }
+        .resolve_rect(output, true);
+        assert_eq!(
+            top,
+            LogicalRect {
+                x: 99.5,
+                y: 70.0,
+                width: 1.0,
+                height: 30.0,
+            }
+        );
+        assert_rect_within_output(top, output.0, output.1);
+
+        let bottom = SurfacePlacement::Bar {
+            edge: BarEdge::Bottom,
+            thickness: 30.0,
+            floating_margin_x: 150.0,
+            floating_margin_y: 90.0,
+        }
+        .resolve_rect(output, true);
+        assert_eq!(
+            bottom,
+            LogicalRect {
+                x: 99.5,
+                y: 0.0,
+                width: 1.0,
+                height: 30.0,
+            }
+        );
+        assert_rect_within_output(bottom, output.0, output.1);
+
+        let left = SurfacePlacement::Bar {
+            edge: BarEdge::Left,
+            thickness: 40.0,
+            floating_margin_x: 180.0,
+            floating_margin_y: 80.0,
+        }
+        .resolve_rect(output, true);
+        assert_eq!(
+            left,
+            LogicalRect {
+                x: 160.0,
+                y: 49.5,
+                width: 40.0,
+                height: 1.0,
+            }
+        );
+        assert_rect_within_output(left, output.0, output.1);
+
+        let right = SurfacePlacement::Bar {
+            edge: BarEdge::Right,
+            thickness: 40.0,
+            floating_margin_x: 180.0,
+            floating_margin_y: 80.0,
+        }
+        .resolve_rect(output, true);
+        assert_eq!(
+            right,
+            LogicalRect {
+                x: 0.0,
+                y: 49.5,
+                width: 40.0,
+                height: 1.0,
+            }
+        );
+        assert_rect_within_output(right, output.0, output.1);
+
+        for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
+            let huge = SurfacePlacement::Bar {
+                edge,
+                thickness: 32.0,
+                floating_margin_x: f32::MAX,
+                floating_margin_y: f32::MAX,
+            }
+            .resolve_rect(output, true);
+            assert_rect_within_output(huge, output.0, output.1);
+        }
+    }
+
+    #[test]
+    fn bar_placement_sanitizes_negative_and_non_finite_inputs_and_tiny_monitors() {
+        let edges = [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right];
+
+        for edge in edges {
+            // Negative margins (including -0.0) are treated identically to 0.0.
+            let docked = SurfacePlacement::Bar {
+                edge,
+                thickness: 32.0,
+                floating_margin_x: 0.0,
+                floating_margin_y: 0.0,
+            }
+            .resolve_rect((1280.0, 720.0), false);
+
+            for (mx, my) in [(-12.0, -8.0), (-0.0, -0.0)] {
+                let resolved = SurfacePlacement::Bar {
+                    edge,
+                    thickness: 32.0,
+                    floating_margin_x: mx,
+                    floating_margin_y: my,
+                }
+                .resolve_rect((1280.0, 720.0), true);
+                assert_eq!(resolved, docked);
+                assert_rect_within_output(resolved, 1280.0, 720.0);
+            }
+
+            // Non-finite margins, thickness, and output sizes stay bounded within fallback output.
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0] {
+                let resolved = SurfacePlacement::Bar {
+                    edge,
+                    thickness: bad,
+                    floating_margin_x: bad,
+                    floating_margin_y: bad,
+                }
+                .resolve_rect((bad, bad), true);
+                assert_rect_within_output(resolved, DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT);
+            }
+
+            // Tiny monitors where thickness exceeds output dimensions.
+            for tiny in [(20.0, 20.0), (1.0, 1.0)] {
+                for floating in [false, true] {
+                    let resolved = SurfacePlacement::Bar {
+                        edge,
+                        thickness: 48.0,
+                        floating_margin_x: 12.0,
+                        floating_margin_y: 12.0,
+                    }
+                    .resolve_rect(tiny, floating);
+                    assert_rect_within_output(resolved, tiny.0, tiny.1);
+                }
+            }
+        }
     }
 
     #[test]

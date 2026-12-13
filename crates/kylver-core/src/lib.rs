@@ -12,7 +12,7 @@ pub mod overview;
 pub mod session_lock;
 pub mod spring;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -207,12 +207,12 @@ impl WindowPose {
     }
 }
 
-/// Snapshot of a single tiled window passed into a [`LayoutEngine`].
+/// Snapshot of a single workspace window passed into a [`LayoutEngine`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutWindow {
     /// Window identifier.
     pub id: WindowId,
-    /// Zero-based slot index in the tiled order (`0` is master in master-stack layouts).
+    /// Zero-based slot index in workspace order (`0` is master in master-stack layouts).
     pub order: usize,
     /// Whether this window currently has focus.
     pub focused: bool,
@@ -224,10 +224,13 @@ pub struct LayoutWindow {
     pub app_id: String,
     /// Window title (empty when unset).
     pub title: String,
-    /// Whether this window is currently floating.
+    /// Whether this window is currently pinned floating.
     pub floating: bool,
     /// Whether this window is currently fullscreen.
     pub fullscreen: bool,
+    /// Saved floating bounds when present (for pinned floating windows or moved/resized windows
+    /// in floating layouts).
+    pub floating_rect: Option<Rect>,
 }
 
 /// Summary of a single workspace shown in the top-bar workspace switcher.
@@ -340,8 +343,7 @@ pub struct MasterFallbackLayout;
 impl LayoutEngine for MasterFallbackLayout {
     fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
         let mut poses = LayoutOutput::new();
-        let count = input.windows.len();
-        if count == 0 {
+        if input.windows.is_empty() {
             return Ok(poses);
         }
 
@@ -352,9 +354,56 @@ impl LayoutEngine for MasterFallbackLayout {
         let usable_w = (input.output_size.width - outer * 2).max(1);
         let usable_h = (input.output_size.height - top_inset - outer * 2).max(1);
 
+        if input.layout_id == FLOATING_LAYOUT_ID {
+            let count = input.windows.len();
+            let count_i32 = i32::try_from(count).unwrap_or(i32::MAX - 64);
+            let win_w =
+                ((usable_w as f32 * 0.68).round() as i32).clamp(160.min(usable_w), usable_w);
+            let win_h =
+                ((usable_h as f32 * 0.72).round() as i32).clamp(120.min(usable_h), usable_h);
+            let slack_x = (usable_w - win_w).max(0);
+            let slack_y = (usable_h - win_h).max(0);
+            let step = 36_i32;
+            let total_cx = slack_x.min(step.saturating_mul((count_i32 - 1).max(0)));
+            let total_cy = slack_y.min(step.saturating_mul((count_i32 - 1).max(0)));
+            let base_x = outer + (slack_x - total_cx) / 2;
+            let base_y = origin_y + (slack_y - total_cy) / 2;
+
+            for (idx, win) in input.windows.iter().enumerate() {
+                let idx_i32 = i32::try_from(idx).unwrap_or(0);
+                let offset_idx = idx_i32 % 6;
+                let rect = win.floating_rect.unwrap_or_else(|| {
+                    let x = (base_x + offset_idx * step).clamp(outer, outer + slack_x);
+                    let y = (base_y + offset_idx * step).clamp(origin_y, origin_y + slack_y);
+                    Rect::new(x as f32, y as f32, win_w as f32, win_h as f32)
+                });
+                let is_focused = win.focused || input.focused == Some(win.id);
+                let z_index = if is_focused {
+                    count_i32.saturating_add(10)
+                } else {
+                    idx_i32.saturating_add(1)
+                };
+                poses.insert(
+                    win.id,
+                    WindowPose {
+                        rect,
+                        z_index,
+                        decorations: DecorationStyle::FloatingTitlebar,
+                        hover_focusable: false,
+                        ..WindowPose::default()
+                    },
+                );
+            }
+            return Ok(poses);
+        }
+
+        let tiled: Vec<&LayoutWindow> = input.windows.iter().filter(|w| !w.floating).collect();
+        let floating: Vec<&LayoutWindow> = input.windows.iter().filter(|w| w.floating).collect();
+
+        let count = tiled.len();
         if count == 1 {
             poses.insert(
-                input.windows[0].id,
+                tiled[0].id,
                 WindowPose {
                     rect: Rect::new(
                         outer as f32,
@@ -364,63 +413,103 @@ impl LayoutEngine for MasterFallbackLayout {
                     ),
                     z_index: 0,
                     decorations: DecorationStyle::TilingBorder,
+                    hover_focusable: true,
                     ..WindowPose::default()
                 },
             );
-            return Ok(poses);
+        } else if count >= 2 {
+            let ratio = input.master_ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+            let avail_w = (usable_w - inner).max(2);
+            let master_w = ((avail_w as f32 * ratio).round() as i32).clamp(1, avail_w - 1);
+            let stack_w = (avail_w - master_w).max(1);
+            let stack_x = outer + master_w + inner;
+
+            poses.insert(
+                tiled[0].id,
+                WindowPose {
+                    rect: Rect::new(
+                        outer as f32,
+                        origin_y as f32,
+                        master_w as f32,
+                        usable_h as f32,
+                    ),
+                    z_index: 0,
+                    decorations: DecorationStyle::TilingBorder,
+                    hover_focusable: true,
+                    ..WindowPose::default()
+                },
+            );
+
+            let stack = &tiled[1..];
+            let stack_count = stack.len();
+            let stack_count_i32 = i32::try_from(stack_count).unwrap_or(i32::MAX);
+            let total_inner = inner.saturating_mul(stack_count_i32.saturating_sub(1));
+            let avail_h = (usable_h - total_inner).max(stack_count_i32);
+            let total_weight: f32 = stack
+                .iter()
+                .map(|w| w.weight.max(0.1))
+                .sum::<f32>()
+                .max(0.1);
+
+            let mut cur_y = origin_y;
+            for (idx, win) in stack.iter().enumerate() {
+                let idx_i32 = i32::try_from(idx).unwrap_or(0);
+                let h = if idx + 1 == stack_count {
+                    (origin_y + usable_h - cur_y).max(1)
+                } else {
+                    let frac = win.weight.max(0.1) / total_weight;
+                    ((avail_h as f32 * frac).round() as i32).max(1)
+                };
+                poses.insert(
+                    win.id,
+                    WindowPose {
+                        rect: Rect::new(stack_x as f32, cur_y as f32, stack_w as f32, h as f32),
+                        z_index: idx_i32.saturating_add(1),
+                        decorations: DecorationStyle::TilingBorder,
+                        hover_focusable: true,
+                        ..WindowPose::default()
+                    },
+                );
+                cur_y = cur_y.saturating_add(h).saturating_add(inner);
+            }
         }
 
-        let ratio = input.master_ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
-        let avail_w = (usable_w - inner).max(2);
-        let master_w = ((avail_w as f32 * ratio).round() as i32).clamp(1, avail_w - 1);
-        let stack_w = (avail_w - master_w).max(1);
-        let stack_x = outer + master_w + inner;
-
-        poses.insert(
-            input.windows[0].id,
-            WindowPose {
-                rect: Rect::new(
-                    outer as f32,
-                    origin_y as f32,
-                    master_w as f32,
-                    usable_h as f32,
-                ),
-                z_index: 0,
-                decorations: DecorationStyle::TilingBorder,
-                ..WindowPose::default()
-            },
-        );
-
-        let stack = &input.windows[1..];
-        let stack_count = stack.len();
-        let stack_count_i32 = i32::try_from(stack_count).unwrap_or(i32::MAX);
-        let total_inner = inner.saturating_mul(stack_count_i32.saturating_sub(1));
-        let avail_h = (usable_h - total_inner).max(stack_count_i32);
-        let total_weight: f32 = stack
-            .iter()
-            .map(|w| w.weight.max(0.1))
-            .sum::<f32>()
-            .max(0.1);
-
-        let mut cur_y = origin_y;
-        for (idx, win) in stack.iter().enumerate() {
+        // Pinned floating windows sit above tiled windows in tiling fallback mode.
+        let tiled_count_i32 = i32::try_from(tiled.len()).unwrap_or(0);
+        let float_count_i32 = i32::try_from(floating.len()).unwrap_or(0);
+        let float_base_z = FLOATING_BASE_Z.max(tiled_count_i32.saturating_add(10));
+        let default_fw =
+            ((usable_w as f32 * 0.65).round() as i32).clamp(160.min(usable_w), usable_w);
+        let default_fh =
+            ((usable_h as f32 * 0.68).round() as i32).clamp(120.min(usable_h), usable_h);
+        for (idx, win) in floating.iter().enumerate() {
             let idx_i32 = i32::try_from(idx).unwrap_or(0);
-            let h = if idx + 1 == stack_count {
-                (origin_y + usable_h - cur_y).max(1)
+            let rect = win.floating_rect.unwrap_or_else(|| {
+                Rect::new(
+                    (outer + (usable_w - default_fw) / 2) as f32,
+                    (origin_y + (usable_h - default_fh) / 2) as f32,
+                    default_fw as f32,
+                    default_fh as f32,
+                )
+            });
+            let is_focused = win.focused || input.focused == Some(win.id);
+            let z_index = if is_focused {
+                float_base_z
+                    .saturating_add(float_count_i32)
+                    .saturating_add(10)
             } else {
-                let frac = win.weight.max(0.1) / total_weight;
-                ((avail_h as f32 * frac).round() as i32).max(1)
+                float_base_z.saturating_add(idx_i32)
             };
             poses.insert(
                 win.id,
                 WindowPose {
-                    rect: Rect::new(stack_x as f32, cur_y as f32, stack_w as f32, h as f32),
-                    z_index: idx_i32.saturating_add(1),
-                    decorations: DecorationStyle::TilingBorder,
+                    rect,
+                    z_index,
+                    decorations: DecorationStyle::FloatingTitlebar,
+                    hover_focusable: true,
                     ..WindowPose::default()
                 },
             );
-            cur_y = cur_y.saturating_add(h).saturating_add(inner);
         }
 
         Ok(poses)
@@ -692,6 +781,7 @@ pub struct CompositorState {
     session_lock: SessionLockPhase,
     pre_lock_focus: Option<WindowId>,
     dpms_on: bool,
+    overview_saved_decorations: BTreeMap<WindowId, DecorationStyle>,
 }
 
 impl CompositorState {
@@ -732,6 +822,7 @@ impl CompositorState {
             session_lock: SessionLockPhase::Unlocked,
             pre_lock_focus: None,
             dpms_on: true,
+            overview_saved_decorations: BTreeMap::new(),
         }
     }
 
@@ -942,6 +1033,12 @@ impl CompositorState {
             .get(&ws)
             .map(String::as_str)
             .unwrap_or(self.default_layout_id.as_str())
+    }
+
+    /// Returns the map of explicit per-workspace layout selections (`workspace_id -> layout_id`).
+    #[must_use]
+    pub const fn workspace_layouts(&self) -> &BTreeMap<u32, String> {
+        &self.workspace_layouts
     }
 
     /// Returns the active layout plugin ID for the focused output's visible workspace.
@@ -1157,24 +1254,35 @@ impl CompositorState {
         None
     }
 
-    /// Builds an output-local [`LayoutInput`] snapshot for all currently tiled windows on the
-    /// focused output's active workspace.
+    /// Builds an output-local [`LayoutInput`] snapshot for all windows on the focused output's
+    /// active workspace (both tiled and pinned floating so `.luau` layouts own focus and z-index
+    /// behavior).
     #[must_use]
     pub fn layout_input(&self) -> LayoutInput {
         self.layout_input_for_workspace(self.active_workspace)
     }
 
-    /// Builds an output-local [`LayoutInput`] snapshot for all currently tiled windows on
-    /// `workspace`, sized to its owning output's logical dimensions and insets.
+    /// Builds an output-local [`LayoutInput`] snapshot for all windows on `workspace` (both tiled
+    /// and pinned floating so `.luau` layouts own focus and z-index behavior), sized to its owning
+    /// output's logical dimensions and insets.
     #[must_use]
     pub fn layout_input_for_workspace(&self, workspace: u32) -> LayoutInput {
+        let (origin_x, origin_y) = self.output_layout_origin(workspace);
         let mut windows = Vec::new();
         for &id in &self.order {
             if let Some(win) = self.windows.get(&id)
                 && win.workspace == workspace
-                && !win.floating
             {
                 let order = windows.len();
+                let floating_rect = win
+                    .floating_rect
+                    .or_else(|| {
+                        (win.floating
+                            && win.desired_pose.rect.width >= 1.0
+                            && win.desired_pose.rect.height >= 1.0)
+                            .then_some(win.desired_pose.rect)
+                    })
+                    .map(|r| Rect::new(r.x - origin_x, r.y - origin_y, r.width, r.height));
                 windows.push(LayoutWindow {
                     id,
                     order,
@@ -1185,6 +1293,7 @@ impl CompositorState {
                     title: win.title.clone(),
                     floating: win.floating,
                     fullscreen: win.fullscreen,
+                    floating_rect,
                 });
             }
         }
@@ -1580,7 +1689,7 @@ pub enum Action {
         fullscreen: bool,
     },
     /// Register the ordered list of discovered layout plugin IDs (and preferred default) used for
-    /// per-workspace layout cycling on repeated `Mod+<number>` presses.
+    /// Register discovered layout plugins (in canonical cycle order) and the default layout ID.
     SetAvailableLayouts {
         /// Ordered layout plugin IDs (e.g. `["kylver.master", "kylver.dwindle", "kylver.scroll"]`).
         layouts: Vec<String>,
@@ -1591,6 +1700,9 @@ pub enum Action {
     CycleWorkspaceLayout,
     /// Directly set the active workspace's layout to a registered layout plugin ID.
     SetWorkspaceLayout(String),
+    /// Replace per-workspace layout assignments (e.g. restoring or reloading persisted user
+    /// settings from `layouts.toml`). Entries for workspace `0` or unregistered layouts are ignored.
+    SetWorkspaceLayouts(BTreeMap<u32, String>),
     /// Float a window at an explicit logical rectangle (e.g. X11 dialogs/splashes or Steam popups).
     SetFloatingRect {
         /// Target window ID.
@@ -1965,6 +2077,7 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::OutputRemoved { .. }
         | Action::SetOutputInsets { .. }
         | Action::SetAvailableLayouts { .. }
+        | Action::SetWorkspaceLayouts(_)
         | Action::Relayout
         | Action::WindowAdded { .. }
         | Action::WindowRemoved { .. }
@@ -2077,7 +2190,6 @@ pub fn reduce_with_layout(
                 state,
                 output,
                 workspace.max(1),
-                false,
                 &mut layout,
                 &mut effects,
                 &mut layout_dirty,
@@ -2088,7 +2200,6 @@ pub fn reduce_with_layout(
             switch_workspace_internal(
                 state,
                 target_ws,
-                true,
                 &mut layout,
                 &mut effects,
                 &mut layout_dirty,
@@ -2101,7 +2212,6 @@ pub fn reduce_with_layout(
             switch_workspace_internal(
                 state,
                 target_ws,
-                false,
                 &mut layout,
                 &mut effects,
                 &mut layout_dirty,
@@ -2112,7 +2222,6 @@ pub fn reduce_with_layout(
             switch_workspace_internal(
                 state,
                 target_ws,
-                false,
                 &mut layout,
                 &mut effects,
                 &mut layout_dirty,
@@ -2155,14 +2264,34 @@ pub fn reduce_with_layout(
                 layout_dirty = true;
             }
         }
+        Action::SetWorkspaceLayouts(layouts) => {
+            let prev_active_layout = state.active_layout_id().to_owned();
+            let mut next = BTreeMap::new();
+            for (ws, layout_id) in layouts {
+                if ws >= 1 && state.available_layouts.iter().any(|id| id == &layout_id) {
+                    next.insert(ws, layout_id);
+                }
+            }
+            if state.workspace_layouts != next {
+                state.workspace_layouts = next;
+                if state.active_layout_id() != prev_active_layout {
+                    layout_dirty = true;
+                }
+            }
+        }
         Action::SetFloatingRect { id, rect } => {
             if let Some(win) = state.windows.get_mut(&id) {
+                let on_active_ws = win.workspace == state.active_workspace;
                 win.floating = true;
                 win.maximized = false;
                 win.pre_maximize_floating_rect = None;
                 win.floating_rect = Some(rect);
-                win.desired_pose.rect = rect;
-                layout_dirty = true;
+                if !state.overview.active {
+                    win.desired_pose.rect = rect;
+                    if on_active_ws {
+                        layout_dirty = true;
+                    }
+                }
             }
         }
         Action::WindowMetadataChanged { id, app_id, title } => {
@@ -2272,11 +2401,23 @@ pub fn reduce_with_layout(
                 if state.pre_lock_focus == Some(id) {
                     state.pre_lock_focus = None;
                 }
+                state.overview_saved_decorations.remove(&id);
                 if state.grabbed_window() == Some(id) {
                     state.active_grab = None;
                     state.drag_plugin_handled = false;
                     state.snap_tiled_springs = false;
                     state.drop_preview = None;
+                } else if let Some(ActiveGrab::Move { hovered_target, .. }) = &mut state.active_grab
+                    && *hovered_target == Some(id)
+                {
+                    *hovered_target = None;
+                } else if let Some(ActiveGrab::Resize { stack_divider, .. }) =
+                    &mut state.active_grab
+                    && stack_divider
+                        .as_ref()
+                        .is_some_and(|div| div.upper == id || div.lower == id)
+                {
+                    *stack_divider = None;
                 }
                 if was_focused {
                     state.focused = None;
@@ -2316,6 +2457,7 @@ pub fn reduce_with_layout(
                         state.overview.items.clear();
                         state.overview.cards.clear();
                         state.overview.manual_pan = false;
+                        restore_overview_saved_decorations(state);
                     }
                 }
                 layout_dirty = true;
@@ -2327,7 +2469,9 @@ pub fn reduce_with_layout(
             }
         }
         Action::FocusWindow { id } => {
-            if let Some(ws) = state.windows.get(&id).map(|w| w.workspace) {
+            if let Some(ws) = state.windows.get(&id).map(|w| w.workspace)
+                && state.is_workspace_visible(ws)
+            {
                 if let Some(out_id) = state.output_displaying_workspace(ws)
                     && out_id != state.focused_output
                 {
@@ -2376,6 +2520,7 @@ pub fn reduce_with_layout(
                     .layout_input()
                     .windows
                     .into_iter()
+                    .filter(|w| !w.floating)
                     .map(|w| w.id)
                     .collect();
                 if let Some(idx) = tiled.iter().position(|id| *id == focused) {
@@ -2464,6 +2609,7 @@ pub fn reduce_with_layout(
                 .layout_input()
                 .windows
                 .into_iter()
+                .filter(|w| !w.floating)
                 .map(|w| w.id)
                 .collect();
             if tiled.len() >= 2
@@ -2492,7 +2638,9 @@ pub fn reduce_with_layout(
                     &mut effects,
                     &mut layout_dirty,
                 );
-                layout_dirty = true;
+                if ws == state.active_workspace {
+                    layout_dirty = true;
+                }
             }
         }
         Action::ToggleFocusedFloating => {
@@ -2601,7 +2749,10 @@ pub fn reduce_with_layout(
             effects.push(Effect::QuitCompositor);
         }
         Action::BeginMove { window, pointer } => {
-            if let Some(win) = state.windows.get(&window) {
+            if !state.overview.active
+                && let Some(win) = state.windows.get(&window)
+                && state.is_workspace_visible(win.workspace)
+            {
                 let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
                 let origin_output = state
@@ -2666,7 +2817,10 @@ pub fn reduce_with_layout(
             pointer,
             edges,
         } => {
-            if let Some(win) = state.windows.get(&window) {
+            if !state.overview.active
+                && let Some(win) = state.windows.get(&window)
+                && state.is_workspace_visible(win.workspace)
+            {
                 let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
                 let win_floating = win.floating;
@@ -3139,11 +3293,16 @@ pub fn reduce_with_layout(
             if let Some(win) = state.windows.get_mut(&id)
                 && win.fullscreen != fullscreen
             {
+                let ws = win.workspace;
+                let on_active_ws = ws == state.active_workspace;
                 win.fullscreen = fullscreen;
-                if fullscreen && !state.is_locked() {
-                    state.focused = Some(id);
+                let on_visible_ws = state.is_workspace_visible(ws);
+                if on_visible_ws && !state.overview.active {
+                    if fullscreen && on_active_ws && !state.is_locked() {
+                        state.focused = Some(id);
+                    }
+                    layout_dirty = true;
                 }
-                layout_dirty = true;
             }
         }
         Action::ToggleOverview => {
@@ -3231,7 +3390,6 @@ pub fn reduce_with_layout(
                 switch_workspace_internal(
                     state,
                     target_ws,
-                    false,
                     &mut layout,
                     &mut effects,
                     &mut layout_dirty,
@@ -3529,9 +3687,10 @@ pub fn reduce_with_layout(
             .filter(|&ws| state.is_workspace_floating_layout(ws))
             .collect();
         for &id in &state.order {
-            if let Some(win) = state.windows.get_mut(&id)
-                && visible_workspaces.contains(&win.workspace)
-            {
+            let Some(win) = state.windows.get_mut(&id) else {
+                continue;
+            };
+            if visible_workspaces.contains(&win.workspace) {
                 let is_floating_layout = floating_ws.contains(&win.workspace);
                 let should_activate = state.focused == Some(id);
                 let should_tile = !win.floating && !win.fullscreen && !is_floating_layout;
@@ -3561,6 +3720,16 @@ pub fn reduce_with_layout(
                         maximized: should_maximized,
                     });
                 }
+            } else if win.activated {
+                win.activated = false;
+                effects.push(Effect::ConfigureWindow {
+                    id,
+                    size: win.configured_size,
+                    activated: false,
+                    tiled: win.configured_tiled,
+                    fullscreen: win.configured_fullscreen,
+                    maximized: win.configured_maximized,
+                });
             }
         }
     }
@@ -3728,17 +3897,22 @@ fn apply_layout_effects(
                 &input,
             );
         }
-        *layout_dirty = true;
+        if ws == state.active_workspace {
+            *layout_dirty = true;
+        }
     }
     if let Some((fs_id, fullscreen)) = fx.set_fullscreen
         && let Some(win) = state.windows.get_mut(&fs_id)
         && win.fullscreen != fullscreen
     {
+        let on_active_ws = win.workspace == state.active_workspace;
         win.fullscreen = fullscreen;
-        if fullscreen {
-            state.focused = Some(fs_id);
+        if on_active_ws && !state.overview.active {
+            if fullscreen {
+                state.focused = Some(fs_id);
+            }
+            *layout_dirty = true;
         }
-        *layout_dirty = true;
     }
     if let Some((win_ids, target)) = fx.move_to_workspace {
         let target_ws = target.resolve(state.active_workspace);
@@ -3753,7 +3927,7 @@ fn apply_layout_effects(
     }
     if let Some(target) = fx.switch_workspace {
         let target_ws = target.resolve(state.active_workspace);
-        switch_workspace_internal(state, target_ws, false, layout, effects, layout_dirty);
+        switch_workspace_internal(state, target_ws, layout, effects, layout_dirty);
     }
     if let Some(focus_id) = fx.focus
         && state
@@ -4107,7 +4281,6 @@ fn handle_move_window_to_output(
 fn switch_workspace_internal(
     state: &mut CompositorState,
     target_ws: u32,
-    allow_cycle_if_same: bool,
     layout: &mut Option<&mut dyn LayoutEngine>,
     effects: &mut Vec<Effect>,
     layout_dirty: &mut bool,
@@ -4117,7 +4290,6 @@ fn switch_workspace_internal(
         state,
         focused_output,
         target_ws,
-        allow_cycle_if_same,
         layout,
         effects,
         layout_dirty,
@@ -4128,7 +4300,6 @@ fn switch_workspace_on_output_internal(
     state: &mut CompositorState,
     output: OutputId,
     target_ws: u32,
-    allow_cycle_if_same: bool,
     layout: &mut Option<&mut dyn LayoutEngine>,
     effects: &mut Vec<Effect>,
     layout_dirty: &mut bool,
@@ -4215,14 +4386,6 @@ fn switch_workspace_on_output_internal(
             state.overview.camera_x = 0.0;
         }
         *layout_dirty = true;
-    } else if allow_cycle_if_same
-        && output == state.focused_output
-        && !state.overview.active
-        && state.available_layouts.len() > 1
-    {
-        // Pressing Mod+<number> for the already-active workspace cycles its layout!
-        cycle_active_workspace_layout(state);
-        *layout_dirty = true;
     }
 }
 
@@ -4237,6 +4400,7 @@ fn move_windows_to_workspace_internal(
     let target_ws = target_ws.max(1);
     let mut moved_any = false;
     let mut moved_from_active = false;
+    let moved_to_active = target_ws == state.active_workspace;
     let mut suggested_focus: Option<WindowId> = None;
 
     for &id in win_ids {
@@ -4278,16 +4442,20 @@ fn move_windows_to_workspace_internal(
                 suggested_focus = Some(focus_id);
             }
             let new_input = state.layout_input_for_workspace(target_ws);
-            let _ = engine.on_event(
+            if let Ok(fx) = engine.on_event(
                 target_ws,
                 &LayoutEvent::WindowAdded { id, app_id, title },
                 &new_input,
-            );
+            ) && moved_to_active
+                && let Some(focus_id) = fx.focus
+            {
+                suggested_focus = Some(focus_id);
+            }
         }
     }
 
     if moved_any {
-        if moved_from_active {
+        if moved_from_active || moved_to_active {
             let active_still_valid = state.focused.is_some_and(|fid| {
                 state
                     .windows
@@ -4322,6 +4490,7 @@ fn open_overview_internal(
     state.drag_plugin_handled = false;
     state.snap_tiled_springs = false;
     state.drop_preview = None;
+    state.overview_saved_decorations.clear();
     state.overview.active = true;
     state.overview.workspace = ws;
     state.overview.origin_workspace = ws;
@@ -4336,6 +4505,14 @@ fn open_overview_internal(
         .filter(|id| state.overview.items.contains(id))
         .or_else(|| state.overview.items.first().copied());
     *layout_dirty = true;
+}
+
+fn restore_overview_saved_decorations(state: &mut CompositorState) {
+    for (id, decorations) in std::mem::take(&mut state.overview_saved_decorations) {
+        if let Some(win) = state.windows.get_mut(&id) {
+            win.desired_pose.decorations = decorations;
+        }
+    }
 }
 
 fn close_overview_internal(
@@ -4362,9 +4539,10 @@ fn close_overview_internal(
     state.overview.manual_pan = false;
     state.overview.filter_query.clear();
     state.overview.cards.clear();
+    restore_overview_saved_decorations(state);
 
     if state.active_workspace != target_ws {
-        switch_workspace_internal(state, target_ws, false, layout, effects, layout_dirty);
+        switch_workspace_internal(state, target_ws, layout, effects, layout_dirty);
     }
 
     if let Some(win_id) = target_win
@@ -4593,6 +4771,10 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             pose.rect.x += ov_origin_x;
             pose.rect.y += ov_origin_y;
             if let Some(win) = state.windows.get_mut(&id) {
+                state
+                    .overview_saved_decorations
+                    .entry(id)
+                    .or_insert(win.desired_pose.decorations);
                 win.desired_pose = pose;
             }
         }
@@ -4652,7 +4834,7 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             continue;
         }
         let input = state.layout_input_for_workspace(ws);
-        let tiled_poses = if let Some(engine) = layout.as_deref_mut() {
+        let computed_poses = if let Some(engine) = layout.as_deref_mut() {
             match engine.compute(&input) {
                 Ok(poses) => poses,
                 Err(_) => MasterFallbackLayout.compute(&input).unwrap_or_default(),
@@ -4673,22 +4855,40 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
         let offset_x = out_rect.x + insets.left as f32;
         let offset_y = out_rect.y;
         let is_floating_ws = state.is_workspace_floating_layout(ws);
+        let mut handled_floating = BTreeSet::new();
         let mut max_tiled_z = MAXIMIZED_TILED_Z;
-        for (id, mut pose) in tiled_poses {
+        for (id, mut pose) in computed_poses {
             pose.rect.x += offset_x;
             pose.rect.y += offset_y;
             if let Some(win) = state.windows.get_mut(&id)
-                && !win.floating
+                && win.workspace == ws
             {
-                if is_floating_ws {
-                    // Preserve user-dragged/resized floating bounds while honoring floating z-order.
+                if win.floating {
+                    // Layout plugin explicitly owns pinned floating windows' pose (z_index,
+                    // hover_focusable, decorations, rect).
                     if win.maximized && !win.fullscreen {
                         pose.rect = usable_rect;
                         pose.hidden = false;
                         pose.scale = 1.0;
                         pose.opacity = 1.0;
                         pose.rotation = 0.0;
-                        pose.hover_focusable = true;
+                        win.floating_rect = Some(usable_rect);
+                    } else if let Some(saved) = win.floating_rect
+                        && (pose.rect.width <= 1.0 || pose.rect.height <= 1.0)
+                    {
+                        pose.rect = saved;
+                    }
+                    win.desired_pose = pose;
+                    handled_floating.insert(id);
+                } else if is_floating_ws {
+                    // Preserve user-dragged/resized floating bounds while honoring the layout's
+                    // z-order, hover_focusable, and decorations.
+                    if win.maximized && !win.fullscreen {
+                        pose.rect = usable_rect;
+                        pose.hidden = false;
+                        pose.scale = 1.0;
+                        pose.opacity = 1.0;
+                        pose.rotation = 0.0;
                         win.floating_rect = Some(usable_rect);
                     } else if let Some(saved) = win.floating_rect {
                         pose.rect = saved;
@@ -4717,10 +4917,11 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             }
         }
 
-        // Position floating windows on this workspace above tiled windows.
-        let mut floating_z = FLOATING_BASE_Z;
+        // Fallback for custom/third-party layout plugins that omit poses for pinned floating windows.
+        let mut floating_z = if is_floating_ws { 1 } else { FLOATING_BASE_Z };
         for &id in &state.order {
-            if let Some(win) = state.windows.get_mut(&id)
+            if !handled_floating.contains(&id)
+                && let Some(win) = state.windows.get_mut(&id)
                 && win.workspace == ws
                 && win.floating
                 && !win.fullscreen
@@ -4740,6 +4941,7 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                     rect,
                     z_index: z,
                     decorations: DecorationStyle::FloatingTitlebar,
+                    hover_focusable: !is_floating_ws,
                     ..WindowPose::default()
                 };
                 floating_z += 1;
@@ -4903,7 +5105,12 @@ fn compute_stack_divider_grab(
     pointer_y: f32,
 ) -> Option<StackDividerGrab> {
     let ws = state.windows.get(&window)?.workspace;
-    let tiled = state.layout_input_for_workspace(ws).windows;
+    let tiled: Vec<LayoutWindow> = state
+        .layout_input_for_workspace(ws)
+        .windows
+        .into_iter()
+        .filter(|w| !w.floating)
+        .collect();
     if tiled.len() < 3 {
         // Need master + at least 2 stack windows to have a horizontal stack divider.
         return None;
@@ -5354,7 +5561,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_switch_workspace_cycles_per_workspace_layout_independently() {
+    fn switch_workspace_does_not_cycle_layout_and_cycle_action_is_per_workspace() {
         let mut state = CompositorState::new(Size::new(1000, 600));
         let _ = reduce(
             &mut state,
@@ -5370,8 +5577,12 @@ mod tests {
         assert_eq!(state.active_workspace(), 1);
         assert_eq!(state.active_layout_id(), "kylver.master");
 
-        // Repeated Mod+1 cycles workspace 1: master -> dwindle -> scroll -> master.
+        // Repeated Mod+1 (`SwitchWorkspace(1)`) must NOT cycle workspace 1's layout.
         let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // Explicit `CycleWorkspaceLayout` (bar icon click) cycles workspace 1 independently.
+        let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
         assert_eq!(state.active_layout_id(), "kylver.dwindle");
 
         // Switching to workspace 2 starts on default master without altering workspace 1.
@@ -5380,13 +5591,31 @@ mod tests {
         assert_eq!(state.active_layout_id(), "kylver.master");
         assert_eq!(state.workspace_layout_id(1), "kylver.dwindle");
 
-        // Returning to workspace 1 restores dwindle; repeating Mod+1 advances to scroll -> master.
+        // Returning to workspace 1 restores dwindle; repeating SwitchWorkspace(1) leaves it unchanged.
         let _ = reduce(&mut state, Action::SwitchWorkspace(1));
         assert_eq!(state.active_layout_id(), "kylver.dwindle");
         let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_layout_id(), "kylver.dwindle");
+
+        // Explicit `CycleWorkspaceLayout` advances dwindle -> scroll -> master.
+        let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
         assert_eq!(state.active_layout_id(), "kylver.scroll");
-        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
         assert_eq!(state.active_layout_id(), "kylver.master");
+
+        // `SetWorkspaceLayouts` restores persisted assignments and ignores unknown/ws-0 entries.
+        let mut restored = BTreeMap::new();
+        restored.insert(0, "kylver.scroll".to_owned());
+        restored.insert(1, "kylver.scroll".to_owned());
+        restored.insert(3, "kylver.dwindle".to_owned());
+        restored.insert(4, "kylver.unknown".to_owned());
+        let _ = reduce(&mut state, Action::SetWorkspaceLayouts(restored));
+        assert_eq!(state.workspace_layout_id(1), "kylver.scroll");
+        assert_eq!(state.workspace_layout_id(2), "kylver.master");
+        assert_eq!(state.workspace_layout_id(3), "kylver.dwindle");
+        assert_eq!(state.workspace_layout_id(4), "kylver.master");
+        assert!(!state.workspace_layouts().contains_key(&0));
+        assert!(!state.workspace_layouts().contains_key(&4));
     }
 
     #[test]
@@ -8146,5 +8375,915 @@ mod tests {
                 delta_pct: -5,
             })]
         );
+    }
+
+    #[test]
+    fn switching_workspaces_deactivates_off_workspace_windows() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(state.window(w1).expect("w1").configured_tiled);
+        assert!(!state.window(w1).expect("w1").configured_fullscreen);
+
+        // Switching to an empty workspace must deactivate w1 and preserve its size/tiled/fullscreen.
+        let fx = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), None);
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+
+        // Switching to another empty workspace does not re-emit ConfigureWindow for already-inactive w1.
+        let fx_ws3 = reduce(&mut state, Action::SwitchWorkspace(3));
+        assert!(
+            !fx_ws3
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+
+        // Add a fullscreen window on ws 3, then leave via FocusWorkspacePrevious -> deactivates while preserving fullscreen.
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w2,
+                fullscreen: true,
+            },
+        );
+        let w2_size = state.window(w2).expect("w2").configured_size;
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(!state.window(w2).expect("w2").configured_tiled);
+        assert!(state.window(w2).expect("w2").configured_fullscreen);
+
+        let fx_prev = reduce(&mut state, Action::FocusWorkspacePrevious);
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), None);
+        assert!(!state.window(w2).expect("w2").activated);
+        assert!(fx_prev.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: w2_size,
+            activated: false,
+            tiled: false,
+            fullscreen: true,
+            maximized: false,
+        }));
+
+        // Switching back to ws 1 via FocusWorkspaceDelta reactivates w1.
+        let fx_back = reduce(&mut state, Action::FocusWorkspaceDelta(-1));
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(fx_back.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+
+        // Switching directly from ws 1 (w1 active) to ws 3 (w2 present) deactivates w1 and activates w2.
+        let fx_direct = reduce(&mut state, Action::SwitchWorkspace(3));
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(fx_direct.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+        assert!(fx_direct.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: w2_size,
+            activated: true,
+            tiled: false,
+            fullscreen: true,
+            maximized: false,
+        }));
+    }
+
+    #[test]
+    fn moving_focused_window_off_active_workspace_deactivates_it() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        assert!(state.window(w1).expect("w1").activated);
+
+        // MoveFocusedToWorkspace leaves ws 1 empty and deactivates w1.
+        let fx = reduce(&mut state, Action::MoveFocusedToWorkspace(2));
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.window(w1).expect("w1").workspace, 2);
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+
+        // MoveWindowsToWorkspace moving focused w3 off ws 1 deactivates w3 and activates remaining w2.
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let w3_size = state.window(w3).expect("w3").configured_size;
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(state.window(w3).expect("w3").activated);
+        assert!(!state.window(w2).expect("w2").activated);
+
+        let fx_move = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w3],
+                workspace: 2,
+            },
+        );
+        assert_eq!(state.focused_window(), Some(w2));
+        assert_eq!(state.window(w3).expect("w3").workspace, 2);
+        assert!(!state.window(w3).expect("w3").activated);
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(fx_move.contains(&Effect::ConfigureWindow {
+            id: w3,
+            size: w3_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+        assert!(fx_move.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                activated: true,
+                ..
+            } if *id == w2
+        )));
+    }
+
+    #[test]
+    fn overview_workspace_switch_emits_zero_configure_windows_until_confirmed() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        let w2_size = state.window(w2).expect("w2").configured_size;
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(!state.window(w2).expect("w2").activated);
+
+        // Open overview and switch to ws 2: zero ConfigureWindow events emitted.
+        let open_fx = reduce(&mut state, Action::OpenOverview);
+        assert!(
+            !open_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let ws_fx = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert!(
+            !ws_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert!(state.window(w1).expect("w1").activated);
+
+        // Cancel overview -> restores ws 1 with zero ConfigureWindow events.
+        let cancel_fx = reduce(&mut state, Action::CloseOverview { confirm: false });
+        assert!(
+            !cancel_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(!state.window(w2).expect("w2").activated);
+
+        // Re-open overview, switch to ws 2, and confirm -> deactivates w1 and activates w2.
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let ws_fx2 = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert!(
+            !ws_fx2
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let confirm_fx = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(confirm_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+        assert!(confirm_fx.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: w2_size,
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+    }
+
+    #[test]
+    fn overview_confirm_and_auto_exit_restore_off_workspace_floating_decorations() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: Rect::new(120.0, 90.0, 640.0, 420.0),
+            },
+        );
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+        assert!(state.window(w1).expect("w1").activated);
+        assert!(!state.window(w1).expect("w1").configured_tiled);
+
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+
+        // Open overview on ws 1, switch to ws 2, and confirm: w1 must restore FloatingTitlebar
+        // before/with deactivation so compositor SSD insets do not spuriously resize the client.
+        let open_fx = reduce(&mut state, Action::OpenOverview);
+        assert!(
+            !open_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::TilingBorder
+        );
+        let ws_fx = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        assert!(
+            !ws_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let confirm_fx = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert!(!state.is_overview_active());
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(confirm_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: false,
+            fullscreen: false,
+            maximized: false,
+        }));
+
+        // Return to ws 1, re-open overview, switch to ws 2, and auto-exit overview by removing w2.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert!(state.window(w1).expect("w1").activated);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        let remove_fx = reduce(&mut state, Action::WindowRemoved { id: w2 });
+        assert!(!state.is_overview_active());
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::FloatingTitlebar
+        );
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(remove_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: false,
+            fullscreen: false,
+            maximized: false,
+        }));
+    }
+
+    #[test]
+    fn overview_confirm_restores_off_workspace_tab_strip_decorations() {
+        struct TabStripLayout;
+
+        impl LayoutEngine for TabStripLayout {
+            fn compute(
+                &mut self,
+                input: &LayoutInput,
+            ) -> Result<BTreeMap<WindowId, WindowPose>, String> {
+                let mut poses = BTreeMap::new();
+                for w in &input.windows {
+                    poses.insert(
+                        w.id,
+                        WindowPose {
+                            rect: Rect::new(
+                                12.0,
+                                12.0,
+                                (input.output_size.width - 24).max(1) as f32,
+                                (input.output_size.height - 24).max(1) as f32,
+                            ),
+                            decorations: DecorationStyle::TabStrip,
+                            ..WindowPose::default()
+                        },
+                    );
+                }
+                Ok(poses)
+            }
+        }
+
+        let mut engine = TabStripLayout;
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let w1_size = state.window(w1).expect("w1").configured_size;
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::TabStrip
+        );
+
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::TabStrip
+        );
+
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OverviewSwitchWorkspaceDelta(1),
+            Some(&mut engine),
+        );
+        let confirm_fx = reduce_with_layout(
+            &mut state,
+            Action::CloseOverview { confirm: true },
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.decorations,
+            DecorationStyle::TabStrip
+        );
+        assert!(!state.window(w1).expect("w1").activated);
+        assert!(confirm_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: w1_size,
+            activated: false,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+    }
+
+    #[test]
+    fn off_workspace_and_overview_grabs_are_ignored_without_stealing_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // BeginMove and BeginResize targeting w1 (on ws 1) while active_workspace == 2 must be
+        // ignored completely (no grab, no focus theft, no floating mutation, no DragBegin event).
+        engine.events.clear();
+        let move_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (200.0, 200.0),
+            },
+            Some(&mut engine),
+        );
+        assert!(move_fx.is_empty());
+        assert_eq!(state.active_grab(), None);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(engine.events.is_empty());
+
+        let resize_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (200.0, 200.0),
+                edges: Some(ResizeEdges::RIGHT),
+            },
+            Some(&mut engine),
+        );
+        assert!(resize_fx.is_empty());
+        assert_eq!(state.active_grab(), None);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(!state.window(w1).expect("w1").floating);
+        assert!(engine.events.is_empty());
+
+        // While overview is active, BeginMove / BeginResize must be ignored even for windows on
+        // the active workspace (and after switching workspaces inside overview).
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        assert!(state.is_overview_active());
+        engine.events.clear();
+
+        let ov_move_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w2,
+                pointer: (300.0, 300.0),
+            },
+            Some(&mut engine),
+        );
+        let ov_resize_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginResize {
+                window: w2,
+                pointer: (300.0, 300.0),
+                edges: None,
+            },
+            Some(&mut engine),
+        );
+        assert!(ov_move_fx.is_empty());
+        assert!(ov_resize_fx.is_empty());
+        assert_eq!(state.active_grab(), None);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(engine.events.is_empty());
+
+        // Repro: OpenOverview on ws 1 -> OverviewSwitchWorkspaceDelta(1) to empty ws 3 -> BeginMove(w1).
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OverviewSwitchWorkspaceDelta(1),
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 3);
+        assert_eq!(state.focused_window(), None);
+        engine.events.clear();
+
+        let cross_ov_move_fx = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (100.0, 100.0),
+            },
+            Some(&mut engine),
+        );
+        assert!(cross_ov_move_fx.is_empty());
+        assert_eq!(state.active_grab(), None);
+        assert_eq!(state.focused_window(), None);
+        assert!(engine.events.is_empty());
+    }
+
+    #[test]
+    fn off_workspace_and_overview_fullscreen_updates_flag_without_stealing_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Background client w1 on ws 1 requests fullscreen while ws 2 is active:
+        // flag updates, but focus stays on w2 and zero effects are emitted.
+        let bg_fx = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(bg_fx.is_empty());
+
+        // LayoutEffects::set_fullscreen targeting off-workspace w1 must also not steal focus.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: false,
+            },
+            Some(&mut engine),
+        );
+        assert!(!state.window(w1).expect("w1").fullscreen);
+        engine.next_effects = Some(LayoutEffects {
+            handled: true,
+            set_fullscreen: Some((w1, true)),
+            ..LayoutEffects::default()
+        });
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::LayoutCommand {
+                command: "bg_fullscreen".to_owned(),
+                args: BTreeMap::new(),
+            },
+            Some(&mut engine),
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Switching back to ws 1 applies fullscreen pose and configures w1 as fullscreen.
+        let sw_fx = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(sw_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1280, 720),
+            activated: true,
+            tiled: false,
+            fullscreen: true,
+            maximized: false,
+        }));
+
+        // Repro with overview active: OpenOverview -> SwitchWorkspace(3) -> SetFullscreen(w1).
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: false,
+            },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut engine));
+        assert_eq!(state.active_workspace(), 3);
+        assert_eq!(state.focused_window(), None);
+
+        let ov_bg_fx = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.focused_window(), None);
+        assert!(ov_bg_fx.is_empty());
+
+        // On-workspace SetFullscreen during overview updates flag without stealing focus or
+        // emitting ConfigureWindow, and applies cleanly once overview closes.
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        let w3 = state.allocate_window_id();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w3 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w3));
+
+        let ov_active_fx = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w2,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert!(state.window(w2).expect("w2").fullscreen);
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(ov_active_fx.is_empty());
+
+        let close_fx = reduce_with_layout(
+            &mut state,
+            Action::CloseOverview { confirm: true },
+            Some(&mut engine),
+        );
+        assert!(!state.is_overview_active());
+        assert!(close_fx.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                size: Size {
+                    width: 1280,
+                    height: 720,
+                },
+                fullscreen: true,
+                ..
+            } if *id == w2
+        )));
+    }
+
+    #[test]
+    fn off_workspace_focus_window_is_ignored_and_overview_set_floating_rect_preserves_size() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Direct FocusWindow for w1 (on ws 1) while ws 2 is active must be ignored.
+        let focus_fx = reduce(&mut state, Action::FocusWindow { id: w1 });
+        assert!(focus_fx.is_empty());
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // SetFloatingRect on an off-workspace window updates its floating rect without affecting
+        // active workspace focus or emitting active-workspace effects.
+        let off_rect = Rect::new(100.0, 120.0, 500.0, 320.0);
+        let off_float_fx = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: off_rect,
+            },
+        );
+        assert!(off_float_fx.is_empty());
+        assert!(state.window(w1).expect("w1").floating);
+        assert_eq!(state.window(w1).expect("w1").floating_rect, Some(off_rect));
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // SetFloatingRect during overview must not alter desired_pose.rect or emit ConfigureWindow
+        // until overview exits.
+        let w2_before = state.window(w2).expect("w2").desired_pose.rect;
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let target_rect = Rect::new(200.0, 150.0, 480.0, 300.0);
+        let ov_float_fx = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w2,
+                rect: target_rect,
+            },
+        );
+        assert!(ov_float_fx.is_empty());
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.rect.width,
+            w2_before.width
+        );
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.rect.height,
+            w2_before.height
+        );
+
+        let close_fx = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, target_rect);
+        assert!(close_fx.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                size: Size {
+                    width: 480,
+                    height: 300,
+                },
+                tiled: false,
+                ..
+            } if *id == w2
+        )));
+    }
+
+    #[test]
+    fn move_windows_into_empty_active_workspace_focuses_window_and_emits_keyboard_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), None);
+
+        let effects = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1, w2],
+                workspace: 2,
+            },
+        );
+
+        assert_eq!(state.active_workspace_window_order(), vec![w1, w2]);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(
+            effects.contains(&Effect::SetKeyboardFocus { id: Some(w2) }),
+            "expected SetKeyboardFocus for newly focused window: {effects:?}"
+        );
+        assert!(state.window(w2).expect("w2").activated);
+        assert!(!state.window(w1).expect("w1").activated);
+
+        // Moving a previously inactive window (`w1`) into an empty active workspace also emits
+        // `ConfigureWindow` with `activated: true`.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+        assert_eq!(state.focused_window(), None);
+        let ws3_effects = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1],
+                workspace: 3,
+            },
+        );
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(ws3_effects.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+        assert!(
+            ws3_effects.iter().any(|e| matches!(
+                e,
+                Effect::ConfigureWindow {
+                    id,
+                    activated: true,
+                    ..
+                } if *id == w1
+            )),
+            "expected ConfigureWindow with activated=true for w1: {ws3_effects:?}"
+        );
+
+        // Switching back to workspace 2 restores `last_tiled_focus` (`w2`).
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.focused_window(), Some(w2));
+    }
+
+    #[test]
+    fn move_windows_into_non_empty_active_workspace_preserves_existing_valid_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(w3));
+
+        let effects = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1, w2],
+                workspace: 2,
+            },
+        );
+
+        assert_eq!(state.active_workspace_window_order(), vec![w1, w2, w3]);
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SetKeyboardFocus { .. })),
+            "moving into a non-empty active workspace with valid focus must not emit SetKeyboardFocus: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn move_windows_into_empty_active_workspace_uses_layout_focus_suggestion_and_handles_floating()
+    {
+        struct SuggestFirstAddedLayout {
+            target_ws: u32,
+            suggest: Option<WindowId>,
+            focused_events: Vec<(u32, Option<WindowId>, Option<WindowId>)>,
+        }
+
+        impl LayoutEngine for SuggestFirstAddedLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                match event {
+                    LayoutEvent::WindowAdded { id, .. } if workspace == self.target_ws => {
+                        if self.suggest == Some(*id) {
+                            return Ok(LayoutEffects {
+                                focus: Some(*id),
+                                ..LayoutEffects::default()
+                            });
+                        }
+                    }
+                    LayoutEvent::WindowFocused { id, prev_id } => {
+                        self.focused_events.push((workspace, *id, *prev_id));
+                    }
+                    _ => {}
+                }
+                Ok(LayoutEffects::default())
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let mut engine = SuggestFirstAddedLayout {
+            target_ws: 2,
+            suggest: Some(w1),
+            focused_events: Vec::new(),
+        };
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w3 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ToggleFloating { id: w3 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        engine.focused_events.clear();
+
+        let effects = reduce_with_layout(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w1, w2],
+                workspace: 2,
+            },
+            Some(&mut engine),
+        );
+
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(effects.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+        assert_eq!(engine.focused_events, vec![(2, Some(w1), None)]);
+
+        // Moving a floating window into an empty active workspace focuses it and records floating focus.
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut engine));
+        assert_eq!(state.focused_window(), None);
+        let float_effects = reduce_with_layout(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w3],
+                workspace: 3,
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(float_effects.contains(&Effect::SetKeyboardFocus { id: Some(w3) }));
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut engine));
+        assert_eq!(state.focused_window(), Some(w3));
     }
 }

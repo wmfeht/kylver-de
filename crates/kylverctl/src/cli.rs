@@ -562,8 +562,8 @@ pub enum ThemeSubcommand {
     /// Reload TOML theme files from disk and broadcast updates atomically.
     Reload,
 
-    /// Switch to a named theme preset (bundled presets include `kylver-dark`, `kylver-light`,
-    /// `tokyo-night`, `catppuccin-mocha`, `nord`, `gruvbox-dark`).
+    /// Switch to a named theme preset (bundled presets include `kylver`, `kylver-dark`,
+    /// `kylver-light`, `tokyo-night`, `catppuccin-mocha`, `nord`, `gruvbox-dark`).
     Set {
         /// Theme or preset name.
         #[arg(value_name = "NAME", value_parser = parse_non_empty)]
@@ -1181,40 +1181,21 @@ pub struct ParsedRegion {
 /// Returns a human-readable error if the syntax is invalid or width/height is zero.
 pub fn parse_capture_region(raw: &str) -> Result<ParsedRegion, String> {
     let trimmed = raw.trim();
-    let (xy_part, wh_part) = if let Some((a, b)) = trimmed.split_once(' ') {
-        (a.trim(), b.trim())
-    } else if let Some((x_s, rest)) = trimmed.split_once(',') {
-        let Some((y_s, wh_s)) = rest.split_once(',') else {
-            return Err(format!(
-                "invalid region `{raw}`: expected `X,Y,WxH` or `X,Y WxH`"
-            ));
-        };
-        let x: i32 = x_s
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid region X coordinate in `{raw}`"))?;
-        let y: i32 = y_s
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid region Y coordinate in `{raw}`"))?;
-        let (w, h) = parse_wh(wh_s.trim(), raw)?;
-        return Ok(ParsedRegion {
-            x,
-            y,
-            width: w,
-            height: h,
-        });
-    } else {
+    let Some((x_s, after_x)) = trimmed.split_once(',') else {
+        return Err(format!(
+            "invalid region `{raw}`: expected `X,Y,WxH` or `X,Y WxH`"
+        ));
+    };
+    let after_x = after_x.trim_start();
+    let Some((y_s, wh_s)) = after_x
+        .split_once(',')
+        .or_else(|| after_x.split_once(char::is_whitespace))
+    else {
         return Err(format!(
             "invalid region `{raw}`: expected `X,Y,WxH` or `X,Y WxH`"
         ));
     };
 
-    let Some((x_s, y_s)) = xy_part.split_once(',') else {
-        return Err(format!(
-            "invalid region `{raw}`: expected `X,Y,WxH` or `X,Y WxH`"
-        ));
-    };
     let x: i32 = x_s
         .trim()
         .parse()
@@ -1223,7 +1204,7 @@ pub fn parse_capture_region(raw: &str) -> Result<ParsedRegion, String> {
         .trim()
         .parse()
         .map_err(|_| format!("invalid region Y coordinate in `{raw}`"))?;
-    let (width, height) = parse_wh(wh_part, raw)?;
+    let (width, height) = parse_wh(wh_s.trim(), raw)?;
     Ok(ParsedRegion {
         x,
         y,
@@ -1233,7 +1214,7 @@ pub fn parse_capture_region(raw: &str) -> Result<ParsedRegion, String> {
 }
 
 fn parse_wh(part: &str, raw: &str) -> Result<(u32, u32), String> {
-    let Some((w_s, h_s)) = part.split_once('x').or_else(|| part.split_once('X')) else {
+    let Some((w_s, h_s)) = part.split_once(['x', 'X']) else {
         return Err(format!("invalid region size `{part}` in `{raw}`"));
     };
     let w: u32 = w_s
@@ -2887,6 +2868,158 @@ mod tests {
                 .expect("ipc request"),
             ControlRequest::WorkflowReload
         );
+    }
+
+    #[test]
+    fn parses_capture_region_with_optional_whitespace() {
+        let valid_cases = [
+            (
+                "10,20,100x200",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "10, 20, 100x200",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "10,20, 100x200",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "-10, -20, 100X200",
+                ParsedRegion {
+                    x: -10,
+                    y: -20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "10,20 100x200",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "10, 20 100x200",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "10,20  100x200",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "  -5, 15   640x480  ",
+                ParsedRegion {
+                    x: -5,
+                    y: 15,
+                    width: 640,
+                    height: 480,
+                },
+            ),
+            (
+                "10, 20  100 x 200",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "-10,-20 100x200",
+                ParsedRegion {
+                    x: -10,
+                    y: -20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                "10,\t20\t100x200",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+            (
+                " 10 , 20 , 100 x 200 ",
+                ParsedRegion {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 200,
+                },
+            ),
+        ];
+
+        for (raw, expected) in valid_cases {
+            assert_eq!(
+                parse_capture_region(raw),
+                Ok(expected),
+                "expected valid region parse for `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_capture_regions() {
+        let invalid_cases = [
+            "",
+            "   ",
+            "10,20",
+            "10,20,",
+            "10,20,30,100x200",
+            "10,20 30 100x200",
+            "10,20,0x100",
+            "10,20,100x0",
+            "10,20 0x100",
+            "10,20 100x0",
+            "10 20 100x200",
+            "10,20,100x200,300",
+            "10,20 100x200 extra",
+            "10, 100 x 200",
+            "10,20,-100x200",
+            "abc,20,100x200",
+            "10,abc,100x200",
+        ];
+
+        for raw in invalid_cases {
+            assert!(
+                parse_capture_region(raw).is_err(),
+                "expected malformed region `{raw}` to be rejected"
+            );
+        }
     }
 
     #[test]

@@ -1119,7 +1119,14 @@ fn opt_f32(tbl: &Table, key: &str) -> mlua::Result<Option<f32>> {
 fn read_seq_f32(tbl: &Table, index: usize, fallback: f32) -> mlua::Result<f32> {
     match tbl.raw_get::<Value>(index)? {
         Value::Integer(i) => Ok(i as f32),
-        Value::Number(n) if n.is_finite() => Ok(n as f32),
+        Value::Number(n) => {
+            let cast = n as f32;
+            if cast.is_finite() {
+                Ok(cast)
+            } else {
+                Ok(fallback)
+            }
+        }
         _ => Ok(fallback),
     }
 }
@@ -1408,5 +1415,26 @@ return {
                 PathBuf::from("/home/alice/.config/kylver/decorations"),
             ]
         );
+    }
+
+    #[test]
+    fn read_seq_f32_rejects_non_finite_and_f32_overflow_values() {
+        let lua = Lua::new();
+        let tbl = lua.create_table().expect("create table");
+        tbl.raw_set(1, 1e300_f64).expect("set");
+        tbl.raw_set(2, -1e300_f64).expect("set");
+        tbl.raw_set(3, f64::NAN).expect("set");
+        tbl.raw_set(4, f64::INFINITY).expect("set");
+        tbl.raw_set(5, f64::from(f32::MAX)).expect("set");
+        tbl.raw_set(6, f64::from(-f32::MAX)).expect("set");
+        tbl.raw_set(7, 12.5_f64).expect("set");
+
+        assert_eq!(read_seq_f32(&tbl, 1, 8.0).expect("read"), 8.0);
+        assert_eq!(read_seq_f32(&tbl, 2, 8.0).expect("read"), 8.0);
+        assert_eq!(read_seq_f32(&tbl, 3, 8.0).expect("read"), 8.0);
+        assert_eq!(read_seq_f32(&tbl, 4, 8.0).expect("read"), 8.0);
+        assert_eq!(read_seq_f32(&tbl, 5, 8.0).expect("read"), f32::MAX);
+        assert_eq!(read_seq_f32(&tbl, 6, 8.0).expect("read"), -f32::MAX);
+        assert_eq!(read_seq_f32(&tbl, 7, 8.0).expect("read"), 12.5);
     }
 }

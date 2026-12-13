@@ -705,7 +705,11 @@ fn attach_context_menu(
     layer: &mut Vec<El>,
 ) -> El {
     let kit = &look.kit;
-    let point = state.context_menu.as_ref().map(|m| m.point);
+    let active_ctx = state
+        .context_menu
+        .as_ref()
+        .filter(|ctx| state.is_context_menu_valid(ctx));
+    let point = active_ctx.map(|m| m.point);
     let mut menu = context_menu("startmenu-ctx", trigger, point)
         .label("Item actions")
         .standard()
@@ -716,7 +720,7 @@ fn attach_context_menu(
             tx.focus(QUERY_FIELD_KEY, true);
         });
 
-    if let Some(ctx) = &state.context_menu {
+    if let Some(ctx) = active_ctx {
         let item_id = ctx.item_id.clone();
         let label = ctx.label.clone();
         let is_pinned = state.launcher.pins.is_pinned(&item_id);

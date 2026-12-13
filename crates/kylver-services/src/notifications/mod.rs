@@ -1123,13 +1123,18 @@ impl NotificationService {
 
     /// Applies updated [`NotificationsConfig`].
     pub fn update_config(&self, config: NotificationsConfig) {
+        self.update_config_at(config, Instant::now());
+    }
+
+    /// Applies updated [`NotificationsConfig`] at an explicit monotonic instant `now`.
+    pub fn update_config_at(&self, config: NotificationsConfig, now: Instant) {
         let (snap, dirty) = {
             let mut store = self
                 .inner
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed = store.update_config(config);
+            let changed = store.update_config_at(config, now);
             let dirty = store.has_pending_persistence();
             (changed.then(|| store.snapshot()), dirty)
         };
@@ -1426,5 +1431,220 @@ mod tests {
             Some(77)
         );
         assert_eq!(match_notification_window_id(&windows, None, "Slack"), None);
+    }
+
+    #[test]
+    fn replacing_unread_non_transient_with_transient_removes_history_and_marks_dirty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolver = NotificationImageResolver::with_roots_and_cache(
+            Vec::new(),
+            Some(Vec::new()),
+            dir.path().join("ephemeral-images"),
+        );
+        let mut store = NotificationStore::new(
+            NotificationsConfig::default(),
+            NotificationPaths::from_dir(dir.path()),
+        );
+        let now = Instant::now();
+
+        let first = store.ingest(
+            IncomingNotification {
+                app_name: "Downloader".to_owned(),
+                summary: "Starting download".to_owned(),
+                body: "file.iso".to_owned(),
+                expire_timeout: -1,
+                transient: false,
+                ..IncomingNotification::default()
+            },
+            &resolver,
+            now,
+        );
+        assert_eq!(store.snapshot().active_toasts.len(), 1);
+        assert_eq!(store.snapshot().history.len(), 1);
+        assert_eq!(store.snapshot().unread_count, 1);
+        assert!(store.has_pending_persistence());
+
+        store.flush_persistence().expect("flush initial history");
+        assert!(!store.has_pending_persistence());
+
+        // Replace the unread non-transient notification via `replaces_id` with `transient = true`.
+        let replaced = store.ingest(
+            IncomingNotification {
+                app_name: "Downloader".to_owned(),
+                replaces_id: first.id,
+                summary: "Downloading 50%".to_owned(),
+                body: "file.iso".to_owned(),
+                expire_timeout: -1,
+                transient: true,
+                ..IncomingNotification::default()
+            },
+            &resolver,
+            now + Duration::from_millis(250),
+        );
+        assert_eq!(replaced.id, first.id);
+
+        let snap = store.snapshot();
+        assert_eq!(snap.active_toasts.len(), 1);
+        assert_eq!(snap.active_toasts[0].id(), first.id);
+        assert_eq!(snap.active_toasts[0].summary(), "Downloading 50%");
+        assert!(snap.active_toasts[0].record.overlay.transient);
+        assert!(
+            snap.history.is_empty(),
+            "stale non-transient history entry must be removed"
+        );
+        assert_eq!(snap.unread_count, 0);
+        assert!(
+            store.has_pending_persistence(),
+            "removing stale history record must mark history_dirty"
+        );
+
+        // Persisting and reloading from disk must not resurrect the stale record.
+        store.flush_persistence().expect("flush updated history");
+        assert!(!store.has_pending_persistence());
+        let reloaded = NotificationStore::new(
+            NotificationsConfig::default(),
+            NotificationPaths::from_dir(dir.path()),
+        );
+        assert!(reloaded.snapshot().history.is_empty());
+        assert_eq!(reloaded.snapshot().unread_count, 0);
+
+        // Brand-new transient notification must not spuriously mark history_dirty.
+        let _ = store.ingest(
+            IncomingNotification {
+                app_name: "OSD".to_owned(),
+                summary: "Brightness 80%".to_owned(),
+                expire_timeout: -1,
+                transient: true,
+                ..IncomingNotification::default()
+            },
+            &resolver,
+            now + Duration::from_millis(500),
+        );
+        assert!(!store.has_pending_persistence());
+    }
+
+    #[test]
+    fn replacing_read_non_transient_with_transient_preserves_other_unread_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolver = NotificationImageResolver::with_roots_and_cache(
+            Vec::new(),
+            Some(Vec::new()),
+            dir.path().join("ephemeral-images"),
+        );
+        let mut store = NotificationStore::new(
+            NotificationsConfig::default(),
+            NotificationPaths::from_dir(dir.path()),
+        );
+        let now = Instant::now();
+
+        let first = store.ingest(
+            IncomingNotification {
+                app_name: "SyncApp".to_owned(),
+                summary: "Sync queued".to_owned(),
+                sync_tag: Some("sync-job".to_owned()),
+                expire_timeout: -1,
+                transient: false,
+                ..IncomingNotification::default()
+            },
+            &resolver,
+            now,
+        );
+        assert!(store.mark_all_read());
+        assert_eq!(store.snapshot().unread_count, 0);
+
+        let other = store.ingest(
+            IncomingNotification {
+                app_name: "Mail".to_owned(),
+                summary: "Unread message".to_owned(),
+                expire_timeout: -1,
+                transient: false,
+                ..IncomingNotification::default()
+            },
+            &resolver,
+            now + Duration::from_millis(100),
+        );
+        assert_eq!(store.snapshot().history.len(), 2);
+        assert_eq!(store.snapshot().unread_count, 1);
+
+        store.flush_persistence().expect("flush initial history");
+        assert!(!store.has_pending_persistence());
+
+        // Replace the already-read notification via `sync_tag` with `transient = true`.
+        let replaced = store.ingest(
+            IncomingNotification {
+                app_name: "SyncApp".to_owned(),
+                summary: "Syncing live".to_owned(),
+                sync_tag: Some("sync-job".to_owned()),
+                expire_timeout: -1,
+                transient: true,
+                ..IncomingNotification::default()
+            },
+            &resolver,
+            now + Duration::from_millis(200),
+        );
+        assert_eq!(replaced.id, first.id);
+
+        let snap = store.snapshot();
+        assert_eq!(snap.history.len(), 1);
+        assert_eq!(snap.history[0].id, other.id);
+        assert_eq!(
+            snap.unread_count, 1,
+            "removing an already-read entry must not decrement unread_count"
+        );
+        assert!(
+            store.has_pending_persistence(),
+            "removing stale read history entry must mark history_dirty"
+        );
+
+        store.flush_persistence().expect("flush updated history");
+        let reloaded = NotificationStore::new(
+            NotificationsConfig::default(),
+            NotificationPaths::from_dir(dir.path()),
+        );
+        let reloaded_snap = reloaded.snapshot();
+        assert_eq!(reloaded_snap.history.len(), 1);
+        assert_eq!(reloaded_snap.history[0].id, other.id);
+        assert_eq!(reloaded_snap.unread_count, 1);
+    }
+
+    #[test]
+    fn service_update_config_at_resumes_paused_timers_relative_to_virtual_now() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = NotificationsConfig {
+            pause_on_hover: true,
+            default_timeout_ms: 5_000,
+            ..NotificationsConfig::default()
+        };
+        let svc = NotificationService::offline(cfg.clone(), dir.path());
+
+        let t0 = Instant::now();
+        let outcome = svc.ingest_at(
+            IncomingNotification {
+                app_name: "Mail".to_owned(),
+                summary: "Virtual clock check".to_owned(),
+                expire_timeout: 5_000,
+                ..IncomingNotification::default()
+            },
+            t0,
+        );
+        assert!(outcome.shown_toast);
+
+        svc.pause_timers_at(t0 + Duration::from_secs(2));
+        assert!(svc.next_expiry_deadline().is_none());
+
+        let t_resume = t0 + Duration::from_secs(60);
+        cfg.pause_on_hover = false;
+        svc.update_config_at(cfg, t_resume);
+
+        let deadline = svc
+            .next_expiry_deadline()
+            .expect("disabling pause_on_hover should resume paused timers");
+        assert!(deadline > t_resume);
+        assert_eq!(deadline, t_resume + Duration::from_secs(3));
+        assert!(svc.expire_due_at(t_resume).is_empty());
+        assert_eq!(
+            svc.expire_due_at(t_resume + Duration::from_secs(3)),
+            vec![outcome.id]
+        );
     }
 }

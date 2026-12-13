@@ -52,7 +52,7 @@ impl KylverCompositorSnapshot {
                 ],
                 focused_window_id: Some(1),
                 shell_connected: true,
-                theme_name: "kylver-dark".to_owned(),
+                theme_name: "kylver".to_owned(),
                 roundness_percent: 100,
                 workspaces: vec![
                     WorkspaceSnapshot {

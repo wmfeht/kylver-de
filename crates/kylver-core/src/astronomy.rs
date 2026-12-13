@@ -69,29 +69,34 @@ struct SolarEphemeris {
 }
 
 fn solar_ephemeris(unix_secs: f64) -> SolarEphemeris {
+    let unix_secs = if unix_secs.is_finite() {
+        unix_secs
+    } else {
+        0.0
+    };
     let jd = unix_secs / SECS_PER_DAY + UNIX_EPOCH_JD;
     let n = jd - J2000_JD;
 
     // Mean longitude and mean anomaly of the Sun (USNO / Meeus low-precision).
-    let mean_lon = (280.460 + 0.985_647_4 * n).rem_euclid(360.0);
-    let mean_anom_rad = (357.528 + 0.985_600_3 * n).rem_euclid(360.0).to_radians();
+    let mean_lon = wrap_360(280.460 + 0.985_647_4 * n);
+    let mean_anom_rad = wrap_360(357.528 + 0.985_600_3 * n).to_radians();
 
     let ecliptic_lon_deg =
-        (mean_lon + 1.915 * mean_anom_rad.sin() + 0.020 * (2.0 * mean_anom_rad).sin())
-            .rem_euclid(360.0);
+        wrap_360(mean_lon + 1.915 * mean_anom_rad.sin() + 0.020 * (2.0 * mean_anom_rad).sin());
     let ecliptic_lon_rad = ecliptic_lon_deg.to_radians();
 
     let obliquity_rad = (23.439 - 0.000_000_4 * n).to_radians();
 
-    let right_ascension_deg = (obliquity_rad.cos() * ecliptic_lon_rad.sin())
-        .atan2(ecliptic_lon_rad.cos())
-        .to_degrees()
-        .rem_euclid(360.0);
+    let right_ascension_deg = wrap_360(
+        (obliquity_rad.cos() * ecliptic_lon_rad.sin())
+            .atan2(ecliptic_lon_rad.cos())
+            .to_degrees(),
+    );
     let declination_rad = (obliquity_rad.sin() * ecliptic_lon_rad.sin())
         .clamp(-1.0, 1.0)
         .asin();
 
-    let gmst_deg = (280.460_618_37 + 360.985_647_366_29 * n).rem_euclid(360.0);
+    let gmst_deg = wrap_360(280.460_618_37 + 360.985_647_366_29 * n);
     let equation_of_time_min = 4.0 * wrap_180(mean_lon - right_ascension_deg);
 
     SolarEphemeris {
@@ -123,7 +128,8 @@ pub fn subsolar_point(unix_secs: i64) -> (f64, f64) {
 #[must_use]
 pub fn solar_position(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> SolarPosition {
     let eph = solar_ephemeris(unix_secs as f64);
-    let lat_rad = lat_deg.clamp(-90.0, 90.0).to_radians();
+    let lat_rad = sanitize_lat_deg(lat_deg).to_radians();
+    let lon_deg = sanitize_lon_deg(lon_deg);
     let hour_angle_rad = wrap_180(eph.gmst_deg + lon_deg - eph.right_ascension_deg).to_radians();
 
     let sin_alt = (lat_rad.sin() * eph.declination_rad.sin()
@@ -131,9 +137,10 @@ pub fn solar_position(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> SolarPositi
     .clamp(-1.0, 1.0);
     let altitude_deg = sin_alt.asin().to_degrees();
 
-    let az_y = -hour_angle_rad.sin();
-    let az_x = eph.declination_rad.tan() * lat_rad.cos() - lat_rad.sin() * hour_angle_rad.cos();
-    let azimuth_deg = az_y.atan2(az_x).to_degrees().rem_euclid(360.0);
+    let az_y = -eph.declination_rad.cos() * hour_angle_rad.sin();
+    let az_x = eph.declination_rad.sin() * lat_rad.cos()
+        - eph.declination_rad.cos() * lat_rad.sin() * hour_angle_rad.cos();
+    let azimuth_deg = wrap_360(az_y.atan2(az_x).to_degrees());
 
     SolarPosition {
         declination_deg: eph.declination_rad.to_degrees(),
@@ -148,8 +155,8 @@ pub fn solar_position(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> SolarPositi
 /// solar day containing `unix_secs` at `(lat_deg, lon_deg)`.
 #[must_use]
 pub fn daylight_times(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> DaylightTimes {
-    let lat_rad = lat_deg.clamp(-90.0, 90.0).to_radians();
-    let lon_clamped = wrap_180(lon_deg);
+    let lat_rad = sanitize_lat_deg(lat_deg).to_radians();
+    let lon_clamped = sanitize_lon_deg(lon_deg);
 
     // Anchor to the observer's local solar day so longitudes far from UTC compute the right day.
     let approx_local_solar_secs = unix_secs as f64 + lon_clamped * 240.0;
@@ -196,7 +203,7 @@ pub fn daylight_times(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> DaylightTim
                     - set_eph.equation_of_time_min * 60.0;
                 let rise = (rise_noon - rise_ha).round() as i64;
                 let set = (set_noon + set_ha).round() as i64;
-                let duration = (set - rise).clamp(0, 86_400) as u32;
+                let duration = set.saturating_sub(rise).clamp(0, 86_400) as u32;
                 (DaylightKind::Normal, Some(rise), Some(set), duration)
             }
             ZenithCrossing::AlwaysAbove => (DaylightKind::PolarDay, None, None, 86_400),
@@ -233,6 +240,10 @@ enum ZenithCrossing {
 }
 
 fn hour_angle_secs_for_zenith(lat_rad: f64, dec_rad: f64, zenith_deg: f64) -> ZenithCrossing {
+    if !lat_rad.is_finite() || !dec_rad.is_finite() || !zenith_deg.is_finite() {
+        return ZenithCrossing::AlwaysBelow;
+    }
+
     let denom = lat_rad.cos() * dec_rad.cos();
     let cos_z = zenith_deg.to_radians().cos();
     let numerator = cos_z - lat_rad.sin() * dec_rad.sin();
@@ -251,13 +262,45 @@ fn hour_angle_secs_for_zenith(lat_rad: f64, dec_rad: f64, zenith_deg: f64) -> Ze
     } else if cos_ha > 1.0 {
         ZenithCrossing::AlwaysBelow
     } else {
-        let ha_deg = cos_ha.acos().to_degrees();
+        let ha_deg = cos_ha.clamp(-1.0, 1.0).acos().to_degrees();
         ZenithCrossing::Crosses(ha_deg * 240.0)
     }
 }
 
+fn sanitize_lat_deg(lat_deg: f64) -> f64 {
+    if lat_deg.is_finite() {
+        lat_deg.clamp(-90.0, 90.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_lon_deg(lon_deg: f64) -> f64 {
+    wrap_180(lon_deg)
+}
+
+fn wrap_360(deg: f64) -> f64 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let wrapped = deg.rem_euclid(360.0);
+    if wrapped >= 360.0 || wrapped == 0.0 {
+        0.0
+    } else {
+        wrapped
+    }
+}
+
 fn wrap_180(deg: f64) -> f64 {
-    (deg + 180.0).rem_euclid(360.0) - 180.0
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let wrapped = wrap_360(deg);
+    if wrapped >= 180.0 {
+        wrapped - 360.0
+    } else {
+        wrapped
+    }
 }
 
 #[cfg(test)]

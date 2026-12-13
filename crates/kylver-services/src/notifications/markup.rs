@@ -211,17 +211,25 @@ pub fn validate_url(raw: &str) -> Option<String> {
         let addr_part = rest.split('?').next().unwrap_or(rest);
         let (local, domain) = addr_part.split_once('@')?;
         if local.is_empty()
-            || domain.is_empty()
+            || local.starts_with('.')
+            || local.ends_with('.')
+            || local.contains("..")
+            || !local.bytes().all(is_valid_mailto_local_byte)
+        {
+            return None;
+        }
+        if domain.is_empty()
             || domain.contains('@')
             || !domain.contains('.')
             || domain.starts_with('.')
             || domain.ends_with('.')
-        {
-            return None;
-        }
-        if !domain
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            || domain.contains("..")
+            || !domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            || domain
+                .split('.')
+                .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
         {
             return None;
         }
@@ -306,6 +314,30 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
+fn is_valid_mailto_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'.' | b'!'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'/'
+                | b'='
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'{'
+                | b'|'
+                | b'}'
+                | b'~'
+        )
+}
+
 fn is_obfuscated_numeric_ipv4_host(host: &str) -> bool {
     let labels: Vec<&str> = host.split('.').collect();
     if labels.is_empty() {
@@ -355,8 +387,16 @@ fn extract_host_from_url(url: &str) -> Option<String> {
     } else {
         authority.split(':').next()?
     };
-    let clean = host.trim().trim_start_matches("www.");
-    (!clean.is_empty()).then(|| clean.to_ascii_lowercase())
+    let normalized = host.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    let clean = match normalized.strip_prefix("www.") {
+        Some("") => return None,
+        Some(rest) if rest.contains('.') && !rest.starts_with('.') => rest,
+        _ => normalized.as_str(),
+    };
+    Some(clean.to_owned())
 }
 
 fn lift_browser_origin(body: &str) -> (Option<String>, &str) {
@@ -800,4 +840,132 @@ fn collapse_plain_text(spans: &[MarkupSpan]) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_host_strips_www_case_insensitively_without_empty_or_bare_tld() {
+        assert_eq!(
+            extract_host_from_url("https://www.example.com/path").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_host_from_url("https://WWW.Example.COM/path").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_host_from_url("https://Www.Example.com/path").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_host_from_url("https://wWw.Sub.Example.COM:8443/path").as_deref(),
+            Some("sub.example.com")
+        );
+        assert_eq!(
+            extract_host_from_url("http://WWW.GITHUB.COM/kylver/kylver-de").as_deref(),
+            Some("github.com")
+        );
+        // Bare "www." must never produce an empty host.
+        assert_eq!(extract_host_from_url("https://www./"), None);
+        assert_eq!(extract_host_from_url("https://WWW./"), None);
+        // Domain "www.com" must not be collapsed to the bare TLD "com".
+        assert_eq!(
+            extract_host_from_url("https://www.com/news").as_deref(),
+            Some("www.com")
+        );
+        assert_eq!(
+            extract_host_from_url("https://WWW.COM/news").as_deref(),
+            Some("www.com")
+        );
+        // Distinct host prefixes like "www2." must stay intact.
+        assert_eq!(
+            extract_host_from_url("https://WWW2.Example.COM/").as_deref(),
+            Some("www2.example.com")
+        );
+    }
+
+    #[test]
+    fn parse_body_lifts_mixed_case_www_browser_origin() {
+        let anchor_body = "<a href=\"https://WWW.Example.COM/post\">WWW.Example.COM</a>\nNew reply";
+        let parsed_anchor = parse_body(anchor_body, "Firefox", Some("org.mozilla.firefox.desktop"));
+        assert_eq!(parsed_anchor.source_origin.as_deref(), Some("example.com"));
+        assert_eq!(parsed_anchor.body_plain, "New reply");
+
+        let bare_body = "https://Www.Example.COM/post\nNew reply";
+        let parsed_bare = parse_body(bare_body, "Chromium", Some("chromium.desktop"));
+        assert_eq!(parsed_bare.source_origin.as_deref(), Some("example.com"));
+        assert_eq!(parsed_bare.body_plain, "New reply");
+
+        let www_com_body = "https://WWW.COM/post\nNew reply";
+        let parsed_www_com = parse_body(www_com_body, "Firefox", None);
+        assert_eq!(parsed_www_com.source_origin.as_deref(), Some("www.com"));
+    }
+
+    #[test]
+    fn validate_url_rejects_malformed_mailto_addresses() {
+        let invalid = [
+            "mailto:",
+            "mailto:@example.com",
+            "mailto:foo@",
+            "mailto:foo@localhost",
+            "mailto:foo@bar@example.com",
+            "mailto:foo..bar@example.com",
+            "mailto:foo@bar..com",
+            "mailto:foo..bar@example.com?subject=Hi",
+            "mailto:foo@bar..com?subject=Hi",
+            "mailto:.foo@example.com",
+            "mailto:foo.@example.com",
+            "mailto:foo@.example.com",
+            "mailto:foo@example.com.",
+            "mailto:foo@-example.com",
+            "mailto:foo@example-.com",
+            "mailto:foo bar@example.com",
+            "mailto:foo\tbar@example.com",
+            "mailto:foo\nbar@example.com",
+            "mailto:foo#bar@example.com",
+            "mailto:foo,bar@example.com",
+        ];
+        for url in invalid {
+            assert!(
+                validate_url(url).is_none(),
+                "expected malformed mailto URL to be rejected: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_url_accepts_valid_mailto_addresses_and_query_params() {
+        let valid = [
+            "mailto:user@example.com",
+            "mailto:user.name+tag@sub.example.com",
+            "MAILTO:User.Name_1-2@Sub-Domain.Example.COM",
+            "mailto:user.name+tag@sub.example.com?subject=Hello%20World&body=Wait...",
+        ];
+        for url in valid {
+            assert_eq!(
+                validate_url(url).as_deref(),
+                Some(url),
+                "expected valid mailto URL to be accepted: {url}"
+            );
+        }
+
+        let parsed_bad = parse_body(
+            "<a href=\"mailto:foo..bar@example.com\">Email</a>",
+            "Mail",
+            None,
+        );
+        assert!(parsed_bad.spans.iter().all(|s| s.link.is_none()));
+
+        let parsed_good = parse_body(
+            "<a href=\"mailto:user.name+tag@sub.example.com?subject=Hi\">Email</a>",
+            "Mail",
+            None,
+        );
+        assert!(parsed_good.spans.iter().any(|s| {
+            s.link.as_deref() == Some("mailto:user.name+tag@sub.example.com?subject=Hi")
+        }));
+    }
 }

@@ -225,7 +225,7 @@ fn resolve_theme_recursive(
         && let Ok(ov) = ThemeOverride::from_toml_file(&path)
     {
         visited.insert(slug.clone());
-        let mut tokens = SemanticTokens::dark_default();
+        let mut tokens = SemanticTokens::default();
         let _ = ov.apply_to_with_visited(&mut tokens, dirs, visited);
         if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
             tokens.name = slug.clone();
@@ -755,12 +755,12 @@ pub struct ThemeSnapshot {
     pub tokens: SemanticTokens,
     /// Monotonically increasing revision counter bumped on every reload or update.
     pub revision: u64,
-    /// Active built-in preset slug (`"kylver-dark"` by default).
+    /// Active built-in preset slug (`"kylver"` by default).
     pub active_preset: String,
 }
 
 /// Loads layered theme overrides from `system_path` and `user_path` onto the built-in default
-/// (`kylver-dark`), resolving named themes from companion `themes/` directories alongside each
+/// (`kylver`), resolving named themes from companion `themes/` directories alongside each
 /// path.
 ///
 /// Missing, unreadable, or malformed TOML files are skipped gracefully so a broken edit never
@@ -814,7 +814,7 @@ pub fn load_merged_from_layers_with_state(
     themes_dirs: &[PathBuf],
     wallpaper_state_path: Option<&Path>,
 ) -> ThemeSnapshot {
-    let mut tokens = SemanticTokens::dark_default();
+    let mut tokens = SemanticTokens::default();
     let mut active_preset = DEFAULT_PRESET_NAME.to_owned();
     let mut user_overrode_wallpaper = false;
 
@@ -866,7 +866,7 @@ pub struct ThemeStore {
 
 impl Default for ThemeStore {
     fn default() -> Self {
-        Self::new(SemanticTokens::dark_default())
+        Self::new(SemanticTokens::default())
     }
 }
 
@@ -1267,28 +1267,45 @@ impl ThemeStore {
         })
     }
 
-    /// Persists `roundness = <0..=200>` into the configured user `theme.toml`.
+    /// Persists `roundness = <0.0..=2.0>` into the configured user `theme.toml`.
     ///
-    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
+    /// Writes a TOML floating-point multiplier clamped to `[0.0, 2.0]` so every value —
+    /// including `0.01` (1%) and `0.02` (2%), which would collide with legacy integer
+    /// multiplier shorthand `1` / `2` if serialized as integer percentages — round-trips
+    /// accurately on reload.
+    ///
+    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None` and `roundness` is finite.
     ///
     /// # Errors
-    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
+    /// Returns [`TokenError::InvalidValue`] if `roundness` is non-finite (`NaN` or `±Inf`), or
+    /// [`TokenError::InvalidToml`] / [`TokenError::Io`] on parse or filesystem failure.
     pub fn persist_user_roundness(&self, roundness: f32) -> Result<(), TokenError> {
-        let percent = i64::from((clamp_roundness(roundness) * 100.0).round() as u16);
+        if !roundness.is_finite() {
+            return Err(TokenError::InvalidValue(
+                "roundness must be a finite number".to_owned(),
+            ));
+        }
+        let clamped = f32_to_toml_f64(clamp_roundness(roundness));
         self.update_user_toml_table(|table| {
-            table.insert("roundness".to_owned(), toml::Value::Integer(percent));
+            table.insert("roundness".to_owned(), toml::Value::Float(clamped));
         })
     }
 
     /// Persists `[typography] base_size = <px>` into the configured user `theme.toml`.
     ///
     /// Clamps `px` to `[8.0, 28.0]`. Returns `Ok(())` as a no-op when [`Self::user_path`] is
-    /// `None`.
+    /// `None` and `px` is finite.
     ///
     /// # Errors
-    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
+    /// Returns [`TokenError::InvalidValue`] if `px` is non-finite (`NaN` or `±Inf`), or
+    /// [`TokenError::InvalidToml`] / [`TokenError::Io`] on parse or filesystem failure.
     pub fn persist_user_base_size(&self, px: f32) -> Result<(), TokenError> {
-        let clamped = f64::from(px.clamp(8.0, 28.0));
+        if !px.is_finite() {
+            return Err(TokenError::InvalidValue(
+                "typography.base_size must be a finite number".to_owned(),
+            ));
+        }
+        let clamped = f32_to_toml_f64(px.clamp(8.0, 28.0));
         self.update_user_toml_table(|table| {
             let entry = table
                 .entry("typography".to_owned())
@@ -1396,11 +1413,19 @@ fn insert_opt_rgba(table: &mut toml::Table, key: &str, value: Option<Rgba>) {
     }
 }
 
+fn f32_to_toml_f64(value: f32) -> f64 {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    normalized
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or_else(|_| f64::from(normalized))
+}
+
 fn insert_opt_f32(table: &mut toml::Table, key: &str, value: Option<f32>) {
     if let Some(v) = value
         && v.is_finite()
     {
-        table.insert(key.to_owned(), toml::Value::Float(f64::from(v)));
+        table.insert(key.to_owned(), toml::Value::Float(f32_to_toml_f64(v)));
     }
 }
 
@@ -1449,7 +1474,7 @@ fn merge_override_into_toml_table(table: &mut toml::Table, patch: &ThemeOverride
     if let Some(v) = patch.roundness {
         table.insert(
             "roundness".to_owned(),
-            toml::Value::Float(f64::from(clamp_roundness(v))),
+            toml::Value::Float(f32_to_toml_f64(clamp_roundness(v))),
         );
     }
     insert_opt_trimmed_or_remove(table, "decoration", patch.decoration.as_deref());

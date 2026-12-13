@@ -65,6 +65,7 @@ type LayoutWindow = {
 	title: string,
 	floating: boolean,
 	fullscreen: boolean,
+	floating_rect: Rect?,
 }
 
 type LayoutContext = {
@@ -957,14 +958,15 @@ local function reconcile_windows(
 	local win_map = build_window_map(ctx)
 	local tracked: { [number]: boolean } = {}
 
-	-- 1. Prune removed/unlisted windows and empty columns.
+	-- 1. Prune removed/unlisted/floating windows and empty columns.
 	local c = 1
 	while c <= #state.columns do
 		local col = state.columns[c]
 		local w = 1
 		while w <= #col.windows do
 			local wid = col.windows[w].id
-			if win_map[wid] == nil or tracked[wid] then
+			local lw = win_map[wid]
+			if lw == nil or lw.floating or tracked[wid] then
 				remove_window_from_column(col, w, false)
 			else
 				tracked[wid] = true
@@ -982,7 +984,7 @@ local function reconcile_windows(
 	-- 2. Append any untracked tiled windows present in ctx.windows.
 	for i = 1, #ctx.windows do
 		local lw = ctx.windows[i]
-		if not tracked[lw.id] and lw.id ~= exclude_id then
+		if not lw.floating and not tracked[lw.id] and lw.id ~= exclude_id then
 			table.insert(state.columns, make_new_column(lw.id, cfg, nil))
 			tracked[lw.id] = true
 		end
@@ -1746,6 +1748,10 @@ function ScrollLayout.on_event(
 
 	if event.type == "window_added" then
 		local win_map = reconcile_windows(state, ctx, cfg, event.id)
+		local added_win = win_map[event.id]
+		if added_win ~= nil and added_win.floating then
+			return state, { handled = true }
+		end
 		local existing_c, _ = find_window(state, event.id)
 		if existing_c ~= nil then
 			return state, { handled = true }
@@ -2859,6 +2865,53 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 
 				cur_y += h + vp.inner
 			end
+		end
+	end
+
+	-- Pinned floating windows sit cleanly above tiled and maximized-to-edges columns.
+	local floating_windows: { LayoutWindow } = {}
+	for i = 1, #ctx.windows do
+		local lw = ctx.windows[i]
+		if lw.floating then
+			table.insert(floating_windows, lw)
+		end
+	end
+	local float_count = #floating_windows
+	if float_count > 0 then
+		local float_base_z = 100
+		local default_fw = clamp(round(vp.w * 0.65), math.min(MIN_COL_WIDTH_PX, vp.w), vp.w)
+		local default_fh = clamp(round(vp.h * 0.68), math.min(MIN_WIN_HEIGHT_PX, vp.h), vp.h)
+		for idx = 1, float_count do
+			local lw = floating_windows[idx]
+			local is_focused = lw.focused or (lw.id == ctx_focus)
+			local rect: Rect
+			if lw.floating_rect ~= nil then
+				rect = {
+					x = lw.floating_rect.x,
+					y = lw.floating_rect.y,
+					width = math.max(1, lw.floating_rect.width),
+					height = math.max(1, lw.floating_rect.height),
+				}
+			else
+				rect = {
+					x = vp.x0 + round((vp.w - default_fw) * 0.5),
+					y = vp.y0 + round((vp.h - default_fh) * 0.5),
+					width = default_fw,
+					height = default_fh,
+				}
+			end
+
+			poses[lw.id] = {
+				rect = rect,
+				scale = 1.0,
+				anchor = { x = 0.5, y = 0.5 },
+				rotation = 0.0,
+				z_index = if is_focused then float_base_z + float_count + 10 else float_base_z + idx - 1,
+				opacity = 1.0,
+				decorations = "floating_titlebar",
+				hidden = false,
+				hover_focusable = true,
+			}
 		end
 	end
 

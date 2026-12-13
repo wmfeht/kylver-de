@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kylver_kit::ShellFonts;
 use kylver_luau::{
     BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, EnumOption, KeybindCategory, KeybindOverrides,
-    LockscreenKeybindPolicy, SettingFieldKind, SettingFieldSchema, default_keybinds_path,
-    detect_conflicts, format_key_chord, validate_chord,
+    LockscreenKeybindPolicy, SettingFieldKind, SettingFieldSchema, WorkspaceLayoutConfig,
+    default_keybinds_path, default_layouts_config_path, detect_conflicts, format_key_chord,
+    validate_chord,
 };
 use kylver_protocol::ipc::{
     BarAction, CompositorSnapshot, ControlRequest, ControlResponse, DecorationCommand,
@@ -274,6 +275,8 @@ pub struct SettingsDiagnostics {
     pub shell_config_path: PathBuf,
     /// Path to `keybinds.toml`.
     pub keybinds_path: PathBuf,
+    /// Path to `layouts.toml` (persisted per-workspace layout selections).
+    pub layouts_config_path: PathBuf,
     /// Path to `pins.toml`.
     pub pins_path: PathBuf,
     /// Path to `workflows/`.
@@ -1428,6 +1431,7 @@ pub struct LiveSettingsHost {
     theme_store: ThemeStore,
     service_paths: ServicePaths,
     keybinds_path: Option<PathBuf>,
+    layouts_config_path: Option<PathBuf>,
     socket_path: PathBuf,
     shell_fonts: Option<&'static ShellFonts>,
     isolated_paths: bool,
@@ -1445,6 +1449,7 @@ impl LiveSettingsHost {
             theme_store: ThemeStore::load_default(),
             service_paths,
             keybinds_path: default_keybinds_path(),
+            layouts_config_path: default_layouts_config_path(),
             socket_path: compositor_socket_path(),
             shell_fonts,
             isolated_paths: false,
@@ -1486,10 +1491,16 @@ impl LiveSettingsHost {
             wallpaper_state_path,
             service_paths.wallpaper_dirs.clone(),
         );
+        let layouts_config_path = keybinds_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| service_paths.shell_config.as_deref().and_then(Path::parent))
+            .map(|dir| dir.join("layouts.toml"));
         Self {
             theme_store,
             service_paths,
             keybinds_path,
+            layouts_config_path,
             socket_path,
             shell_fonts,
             isolated_paths: true,
@@ -2304,6 +2315,10 @@ impl KylverSettingsHost for LiveSettingsHost {
             .keybinds_path
             .clone()
             .unwrap_or_else(|| config_dir.join("keybinds.toml"));
+        let layouts_config_path = self
+            .layouts_config_path
+            .clone()
+            .unwrap_or_else(|| config_dir.join("layouts.toml"));
         let pins_path = self
             .service_paths
             .pins
@@ -2345,6 +2360,7 @@ impl KylverSettingsHost for LiveSettingsHost {
             themes_dir,
             shell_config_path,
             keybinds_path,
+            layouts_config_path,
             pins_path,
         }
     }
@@ -2385,6 +2401,11 @@ impl KylverSettingsHost for LiveSettingsHost {
                 self.reset_theme_overrides()?;
                 self.save_shell_config(&ShellConfig::default())?;
                 self.reset_all_keybinds()?;
+                if let Some(path) = self.layouts_config_path.as_deref() {
+                    WorkspaceLayoutConfig::default()
+                        .save_atomic(path)
+                        .map_err(|err| format!("Failed to reset layouts.toml: {err}"))?;
+                }
                 Ok(())
             }
             Some(other) => Err(format!("Unknown reset scope `{other}`")),
@@ -3093,7 +3114,7 @@ impl Default for InMemorySettingsHost {
 }
 
 impl InMemorySettingsHost {
-    /// Creates a pre-populated [`InMemorySettingsHost`] with all 6 bundled presets, a sample
+    /// Creates a pre-populated [`InMemorySettingsHost`] with all 7 bundled presets, a sample
     /// custom theme, realistic bar widgets, pinned items, muted apps, and keybinds.
     #[must_use]
     pub fn new() -> Self {
@@ -3324,13 +3345,13 @@ impl InMemorySettingsHost {
             },
         ];
 
-        let initial_tokens = SemanticTokens::dark_default();
+        let initial_tokens = SemanticTokens::default();
         Self {
             inner: Mutex::new(InMemoryInner {
                 theme_snapshot: ThemeSnapshot {
                     tokens: initial_tokens,
                     revision: 1,
-                    active_preset: "kylver-dark".to_owned(),
+                    active_preset: kylver_services::DEFAULT_PRESET_NAME.to_owned(),
                 },
                 catalog,
                 shell_config,
@@ -4090,7 +4111,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
         if let Some(entry) = g.catalog.iter().find(|e| e.slug == active).cloned() {
             g.theme_snapshot.tokens = entry.tokens;
         } else {
-            g.theme_snapshot.tokens = SemanticTokens::dark_default();
+            g.theme_snapshot.tokens = SemanticTokens::default();
         }
         g.theme_snapshot.revision = g.theme_snapshot.revision.saturating_add(1);
         Ok(())
@@ -4512,6 +4533,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
             themes_dir: root.join("themes"),
             shell_config_path: root.join("shell.toml"),
             keybinds_path: root.join("keybinds.toml"),
+            layouts_config_path: root.join("layouts.toml"),
             pins_path: root.join("pins.toml"),
             workflows_dir: root.join("workflows"),
             layouts_dir: root.join("layouts"),

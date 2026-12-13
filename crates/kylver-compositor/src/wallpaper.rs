@@ -346,10 +346,13 @@ pub fn fit_rgba_to_output(
     out_h: u32,
     bg_rgba: [u8; 4],
 ) -> Vec<u8> {
-    let sw = src.width().max(1);
-    let sh = src.height().max(1);
     let out_w = out_w.max(1);
     let out_h = out_h.max(1);
+    let sw = src.width();
+    let sh = src.height();
+    if sw == 0 || sh == 0 {
+        return solid_rgba(out_w, out_h, bg_rgba);
+    }
 
     let filter = if sw > out_w.saturating_mul(2) || sh > out_h.saturating_mul(2) {
         FilterType::Triangle
@@ -410,11 +413,16 @@ pub fn fit_rgba_to_output(
     }
 }
 
-fn blit_centered(src: &RgbaImage, out_w: u32, out_h: u32, bg_rgba: [u8; 4]) -> Vec<u8> {
+fn solid_rgba(out_w: u32, out_h: u32, bg_rgba: [u8; 4]) -> Vec<u8> {
     let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
     for px in dst.as_chunks_mut::<4>().0 {
         *px = bg_rgba;
     }
+    dst
+}
+
+fn blit_centered(src: &RgbaImage, out_w: u32, out_h: u32, bg_rgba: [u8; 4]) -> Vec<u8> {
+    let mut dst = solid_rgba(out_w, out_h, bg_rgba);
 
     let sw = src.width();
     let sh = src.height();
@@ -473,6 +481,38 @@ mod tests {
             &contain[center_offset..center_offset + 4],
             &[0x7f, 0xbb, 0xb3, 0xff]
         );
+    }
+
+    #[test]
+    fn zero_dimension_source_returns_fallback_fill_without_panicking() {
+        let bg = [0x2d, 0x35, 0x3b, 0xff];
+        let fits = [
+            WallpaperFit::Cover,
+            WallpaperFit::Contain,
+            WallpaperFit::Stretch,
+            WallpaperFit::Center,
+        ];
+        let src_dims = [(0, 0), (0, 4), (4, 0)];
+        let out_dims = [(0, 0), (1, 1), (4, 3)];
+
+        for (src_w, src_h) in src_dims {
+            let src = RgbaImage::new(src_w, src_h);
+            for (out_w, out_h) in out_dims {
+                let expected_len = (out_w.max(1) as usize) * (out_h.max(1) as usize) * 4;
+                for fit in fits {
+                    let out = fit_rgba_to_output(&src, fit, out_w, out_h, bg);
+                    assert_eq!(
+                        out.len(),
+                        expected_len,
+                        "unexpected output length for fit={fit:?}, src={src_w}x{src_h}, out={out_w}x{out_h}"
+                    );
+                    assert!(
+                        out.as_chunks::<4>().0.iter().all(|px| *px == bg),
+                        "expected solid bg_rgba fill for fit={fit:?}, src={src_w}x{src_h}, out={out_w}x{out_h}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

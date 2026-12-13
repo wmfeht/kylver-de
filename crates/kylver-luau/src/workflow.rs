@@ -1,12 +1,13 @@
 //! Capability-gated `.luau` keybind & workflow plugin runtime.
 //!
-//! Workflow plugins register keybind handlers via `kylver.bind(chord, handler)` during
-//! `setup(kylver)`. When a bound chord fires, the sandboxed handler returns declarative
+//! Workflow plugins register keybind handlers via `kylver.bind(chord, handler)` (or
+//! `kylver.bind_if_unbound(chord, handler)` for fallback aliases) during `setup(kylver)`.
+//! When a bound chord fires, the sandboxed handler returns declarative
 //! `kylver.action.*` descriptors which are capability-checked and translated into pure
 //! [`kylver_core::Action`] values for the compositor reducer.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -120,8 +121,8 @@ impl LuauWorkflowPlugin {
 
         let effective_defaults = merge_workflow_defaults(&manifest.defaults, overrides);
         let lua = create_sandboxed_vm(&manifest.id)?;
-        let pending_bindings: Arc<Mutex<Vec<(KeyChord, RegistryKey)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let pending_bindings: Arc<Mutex<BTreeMap<KeyChord, RegistryKey>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
 
         let api = build_kylver_api(
             &lua,
@@ -148,12 +149,10 @@ impl LuauWorkflowPlugin {
             Ok(())
         })?;
 
-        let mut bindings = BTreeMap::new();
-        if let Ok(mut guard) = pending_bindings.lock() {
-            for (chord, key) in guard.drain(..) {
-                bindings.insert(chord, key);
-            }
-        }
+        let bindings = pending_bindings
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
 
         Ok(Self {
             manifest,
@@ -644,7 +643,7 @@ fn build_kylver_api(
     lua: &Lua,
     defaults: &BTreeMap<String, DefaultValue>,
     overrides: &KeybindOverrides,
-    pending_bindings: Arc<Mutex<Vec<(KeyChord, RegistryKey)>>>,
+    pending_bindings: Arc<Mutex<BTreeMap<KeyChord, RegistryKey>>>,
 ) -> mlua::Result<Table> {
     let api = lua.create_table()?;
 
@@ -672,15 +671,50 @@ fn build_kylver_api(
     api.set("chord", chord_fn)?;
 
     // `kylver.bind(chord_str, callback)`
+    let bind_pending = Arc::clone(&pending_bindings);
     let bind_fn = lua.create_function(move |lua_ctx, (spec, handler): (String, Function)| {
         let chord = KeyChord::parse(&spec).map_err(mlua::Error::RuntimeError)?;
         let key = lua_ctx.create_registry_value(handler)?;
-        if let Ok(mut guard) = pending_bindings.lock() {
-            guard.push((chord, key));
+        let unused_key = match bind_pending.lock() {
+            Ok(mut guard) => guard.insert(chord, key),
+            Err(_) => Some(key),
+        };
+        if let Some(old_key) = unused_key {
+            let _ = lua_ctx.remove_registry_value(old_key);
         }
         Ok(())
     })?;
     api.set("bind", bind_fn)?;
+
+    // `kylver.bind_if_unbound(chord_str, callback)` binds fallback/alias chords only when no
+    // earlier binding has already claimed the normalized chord.
+    let bind_if_unbound_fn =
+        lua.create_function(move |lua_ctx, (spec, handler): (String, Function)| {
+            let chord = KeyChord::parse(&spec).map_err(mlua::Error::RuntimeError)?;
+            let skip = match pending_bindings.lock() {
+                Ok(guard) => guard.contains_key(&chord),
+                Err(_) => true,
+            };
+            if skip {
+                return Ok(());
+            }
+            let key = lua_ctx.create_registry_value(handler)?;
+            let unused_key = match pending_bindings.lock() {
+                Ok(mut guard) => match guard.entry(chord) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(key);
+                        None
+                    }
+                    Entry::Occupied(_) => Some(key),
+                },
+                Err(_) => Some(key),
+            };
+            if let Some(dropped_key) = unused_key {
+                let _ = lua_ctx.remove_registry_value(dropped_key);
+            }
+            Ok(())
+        })?;
+    api.set("bind_if_unbound", bind_if_unbound_fn)?;
 
     // `kylver.action.*` pure constructors returning declarative action tables
     let action_tbl = lua.create_table()?;
@@ -1460,15 +1494,219 @@ fn parse_direction(plugin_id: &str, raw: &str) -> mlua::Result<Direction> {
 
 fn read_finite_f32(table: &Table, key: &str, fallback: f32) -> mlua::Result<f32> {
     let val: f64 = table.get(key)?;
-    if !val.is_finite() {
+    let cast = val as f32;
+    if !cast.is_finite() {
         return Ok(fallback);
     }
-    Ok(val as f32)
+    Ok(cast)
 }
 
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
+
     use super::*;
+
+    fn test_ctx() -> WorkflowContext {
+        WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: Some(WindowId(1)),
+            window_count: 2,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: "kylver.master".to_owned(),
+            overview_active: false,
+        }
+    }
+
+    fn write_workflow_plugin(dir: &Path, id: &str, script: &str) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!(
+                r#"
+id = "{id}"
+name = "{id}"
+kind = "workflow"
+entry = "keybinds.luau"
+capabilities = ["window.manage", "window.resize", "process.spawn", "session.control"]
+"#
+            ),
+        )
+        .expect("write manifest");
+        std::fs::write(dir.join("keybinds.luau"), script).expect("write script");
+    }
+
+    #[test]
+    fn read_finite_f32_rejects_non_finite_and_f32_overflow_values() {
+        let lua = Lua::new();
+        let tbl = lua.create_table().expect("create table");
+        tbl.set("overflow_pos", 1e300_f64).expect("set");
+        tbl.set("overflow_neg", -1e300_f64).expect("set");
+        tbl.set("nan", f64::NAN).expect("set");
+        tbl.set("inf", f64::INFINITY).expect("set");
+        tbl.set("neg_inf", f64::NEG_INFINITY).expect("set");
+        tbl.set("f32_max", f64::from(f32::MAX)).expect("set");
+        tbl.set("f32_min", f64::from(-f32::MAX)).expect("set");
+        tbl.set("normal", 64.5_f64).expect("set");
+
+        assert_eq!(
+            read_finite_f32(&tbl, "overflow_pos", 0.0).expect("read"),
+            0.0
+        );
+        assert_eq!(
+            read_finite_f32(&tbl, "overflow_neg", 0.0).expect("read"),
+            0.0
+        );
+        assert_eq!(read_finite_f32(&tbl, "nan", 1.5).expect("read"), 1.5);
+        assert_eq!(read_finite_f32(&tbl, "inf", -2.0).expect("read"), -2.0);
+        assert_eq!(read_finite_f32(&tbl, "neg_inf", 3.0).expect("read"), 3.0);
+        assert_eq!(
+            read_finite_f32(&tbl, "f32_max", 0.0).expect("read"),
+            f32::MAX
+        );
+        assert_eq!(
+            read_finite_f32(&tbl, "f32_min", 0.0).expect("read"),
+            -f32::MAX
+        );
+        assert_eq!(read_finite_f32(&tbl, "normal", 0.0).expect("read"), 64.5);
+    }
+
+    #[test]
+    fn workflow_resize_actions_reject_f32_overflow_and_non_finite_numbers() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("resize_bounds");
+        write_workflow_plugin(
+            &dir,
+            "test.resize_bounds",
+            &format!(
+                r#"
+local M = {{}}
+function M.setup(kylver)
+    kylver.bind("Mod+1", function(_ctx)
+        return {{
+            kylver.action.resize_focused(1e300, -1e300),
+            kylver.action.resize_master(1e300),
+        }}
+    end)
+    kylver.bind("Mod+2", function(_ctx)
+        return {{
+            kylver.action.resize_focused(0/0, 1/0),
+            kylver.action.resize_master(-1/0),
+        }}
+    end)
+    kylver.bind("Mod+3", function(_ctx)
+        return {{
+            kylver.action.resize_focused({f32_max}, {f32_neg_max}),
+            kylver.action.resize_master(0.125),
+        }}
+    end)
+end
+return M
+"#,
+                f32_max = f64::from(f32::MAX),
+                f32_neg_max = f64::from(-f32::MAX),
+            ),
+        );
+
+        let plugin = LuauWorkflowPlugin::load_dir(&dir).expect("load plugin");
+        let ctx = test_ctx();
+
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+1").expect("parse"), &ctx)
+                .expect("trigger Mod+1")
+                .expect("bound"),
+            vec![
+                Action::ResizeFocused { dx: 0.0, dy: 0.0 },
+                Action::ResizeMaster { delta: 0.0 },
+            ]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+2").expect("parse"), &ctx)
+                .expect("trigger Mod+2")
+                .expect("bound"),
+            vec![
+                Action::ResizeFocused { dx: 0.0, dy: 0.0 },
+                Action::ResizeMaster { delta: 0.0 },
+            ]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+3").expect("parse"), &ctx)
+                .expect("trigger Mod+3")
+                .expect("bound"),
+            vec![
+                Action::ResizeFocused {
+                    dx: f32::MAX,
+                    dy: -f32::MAX,
+                },
+                Action::ResizeMaster { delta: 0.125 },
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_if_unbound_respects_normalized_chords_and_yields_to_explicit_bind() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("bind_if_unbound");
+        write_workflow_plugin(
+            &dir,
+            "test.bind_if_unbound",
+            r#"
+local M = {}
+function M.setup(kylver)
+    -- Primary bind followed by alias using different modifier alias/casing.
+    kylver.bind("Mod+Page_Up", function(_ctx)
+        return { kylver.action.toggle_launcher() }
+    end)
+    kylver.bind_if_unbound("super+page_up", function(_ctx)
+        return { kylver.action.focus_workspace_delta(-1) }
+    end)
+
+    -- Fallback bind followed by primary bind: primary wins.
+    kylver.bind_if_unbound("Mod+H", function(_ctx)
+        return { kylver.action.focus_direction("left") }
+    end)
+    kylver.bind("mod+h", function(_ctx)
+        return { kylver.action.close_focused() }
+    end)
+
+    -- Unclaimed fallback binds normally.
+    kylver.bind_if_unbound("Mod+U", function(_ctx)
+        return { kylver.action.focus_workspace_delta(-1) }
+    end)
+end
+return M
+"#,
+        );
+
+        let plugin = LuauWorkflowPlugin::load_dir(&dir).expect("load plugin");
+        let ctx = test_ctx();
+
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+Page_Up").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::ToggleLauncher]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+H").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::CloseFocused]
+        );
+        assert_eq!(
+            plugin
+                .trigger(&KeyChord::parse("Mod+U").expect("parse"), &ctx)
+                .expect("trigger")
+                .expect("bound"),
+            vec![Action::FocusWorkspaceDelta(-1)]
+        );
+    }
 
     fn sample_ctx() -> WorkflowContext {
         WorkflowContext {

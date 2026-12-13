@@ -3,7 +3,7 @@
 //! Reads the standard Freedesktop XBEL bookmark file written by desktop applications, verifying
 //! local paths exist on disk and formatting relative timestamps + `~/` parent paths.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,8 +52,8 @@ pub fn parse_recent_xbel(
     if limit == 0 {
         return Vec::new();
     }
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
+    let mut entries: Vec<RecentFile> = Vec::new();
+    let mut seen_indices: HashMap<PathBuf, Option<usize>> = HashMap::new();
     let mut rest = raw;
 
     while let Some(start) = rest.find("<bookmark ") {
@@ -71,11 +71,21 @@ pub fn parse_recent_xbel(
         let Some(path) = file_uri_to_path(&href) else {
             continue;
         };
-        if !seen.insert(path.clone()) {
+
+        if let Some(&existing_idx) = seen_indices.get(&path) {
+            if let Some(existing) = existing_idx.and_then(|idx| entries.get_mut(idx)) {
+                let modified_unix = extract_bookmark_timestamp(attrs);
+                if modified_unix > existing.modified_unix {
+                    existing.modified_unix = modified_unix;
+                    existing.relative_time = format_relative_time(modified_unix, now_unix);
+                }
+            }
             continue;
         }
+
         let is_dir = if check_exists {
             let Ok(meta) = fs::metadata(&path) else {
+                seen_indices.insert(path, None);
                 continue;
             };
             meta.is_dir()
@@ -89,20 +99,18 @@ pub fn parse_recent_xbel(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
         else {
+            seen_indices.insert(path, None);
             continue;
         };
 
-        let modified_unix = extract_xml_attr(attrs, "modified")
-            .or_else(|| extract_xml_attr(attrs, "visited"))
-            .or_else(|| extract_xml_attr(attrs, "added"))
-            .and_then(|ts| parse_iso8601_unix(&ts))
-            .unwrap_or(0);
-
+        let modified_unix = extract_bookmark_timestamp(attrs);
         let parent_display = path
             .parent()
             .map_or_else(String::new, |p| contract_home(p, home));
         let relative_time = format_relative_time(modified_unix, now_unix);
 
+        let idx = entries.len();
+        seen_indices.insert(path.clone(), Some(idx));
         entries.push(RecentFile {
             path,
             name,
@@ -120,6 +128,15 @@ pub fn parse_recent_xbel(
     });
     entries.truncate(limit);
     entries
+}
+
+fn extract_bookmark_timestamp(attrs: &str) -> i64 {
+    ["modified", "visited"]
+        .into_iter()
+        .filter_map(|key| extract_xml_attr(attrs, key).and_then(|ts| parse_iso8601_unix(&ts)))
+        .max()
+        .or_else(|| extract_xml_attr(attrs, "added").and_then(|ts| parse_iso8601_unix(&ts)))
+        .unwrap_or(0)
 }
 
 fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
@@ -247,24 +264,89 @@ fn now_unix_seconds() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Parses an RFC-3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) into Unix seconds.
+/// Parses an RFC-3339 / ISO-8601 timestamp (`YYYY-MM-DD[Tt ]HH:MM:SS(.frac)?(Z|z|±HH:MM)`) into
+/// Unix seconds.
 #[must_use]
 pub fn parse_iso8601_unix(input: &str) -> Option<i64> {
-    let s = input.trim();
-    if s.len() < 19 {
+    let bytes = input.trim().as_bytes();
+    // Minimum valid length is 20 bytes: "YYYY-MM-DDTHH:MM:SSZ"
+    if bytes.len() < 20 {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return None;
     }
+
+    let year = i64::from(parse_ascii_digits(&bytes[0..4])?);
+    let month = parse_ascii_digits(&bytes[5..7])?;
+    let day = parse_ascii_digits(&bytes[8..10])?;
+    let hour = i64::from(parse_ascii_digits(&bytes[11..13])?);
+    let min = i64::from(parse_ascii_digits(&bytes[14..16])?);
+    let sec = i64::from(parse_ascii_digits(&bytes[17..19])?);
+
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+
+    let mut tail = &bytes[19..];
+    if let Some(after_dot) = tail.strip_prefix(b".") {
+        let frac_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return None;
+        }
+        tail = &after_dot[frac_len..];
+    }
+
+    let offset_secs: i64 = match tail {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let off_hour = i64::from(parse_ascii_digits(&[*h1, *h2])?);
+            let off_min = i64::from(parse_ascii_digits(&[*m1, *m2])?);
+            if off_hour > 23 || off_min > 59 {
+                return None;
+            }
+            let magnitude = off_hour * 3_600 + off_min * 60;
+            if *sign == b'+' { magnitude } else { -magnitude }
+        }
+        _ => return None,
+    };
+
     let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+    let local_secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some(local_secs - offset_secs)
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(value)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
@@ -395,5 +477,184 @@ mod tests {
         );
         assert_eq!(unescape_xml("&amp;#39;"), "&#39;");
         assert_eq!(unescape_xml("&unknown; &"), "&unknown; &");
+    }
+
+    #[test]
+    fn deduplicates_xbel_bookmarks_retaining_newest_timestamp() {
+        let now = parse_iso8601_unix("2026-12-02T18:00:00Z").expect("now");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0">
+  <bookmark href="file:///home/alice/older-first.txt" modified="2026-12-01T10:00:00Z"/>
+  <bookmark href="file:///home/alice/middle.txt" modified="2026-12-02T17:30:00Z"/>
+  <bookmark href="file:///home/alice/newer-first.txt" modified="2026-12-02T17:50:00Z"/>
+  <bookmark href="file:///home/alice/equal.txt" modified="2026-12-02T17:00:00Z"/>
+  <bookmark href="file:///home/alice/older-first.txt" modified="2026-12-02T17:55:00Z"/>
+  <bookmark href="file:///home/alice/newer-first.txt" modified="2026-12-01T09:00:00Z"/>
+  <bookmark href="file:///home/alice/equal.txt" modified="2026-12-02T17:00:00Z"/>
+</xbel>"#;
+
+        let files = parse_recent_xbel(xml, Some(Path::new("/home/alice")), now, false, 10);
+        assert_eq!(files.len(), 4);
+
+        assert_eq!(files[0].name, "older-first.txt");
+        assert_eq!(
+            files[0].modified_unix,
+            parse_iso8601_unix("2026-12-02T17:55:00Z").expect("newest")
+        );
+        assert_eq!(files[0].relative_time, "5 min ago");
+
+        assert_eq!(files[1].name, "newer-first.txt");
+        assert_eq!(
+            files[1].modified_unix,
+            parse_iso8601_unix("2026-12-02T17:50:00Z").expect("second")
+        );
+        assert_eq!(files[1].relative_time, "10 min ago");
+
+        assert_eq!(files[2].name, "middle.txt");
+        assert_eq!(files[2].relative_time, "30 min ago");
+
+        assert_eq!(files[3].name, "equal.txt");
+        assert_eq!(
+            files[3].modified_unix,
+            parse_iso8601_unix("2026-12-02T17:00:00Z").expect("equal")
+        );
+        assert_eq!(files[3].relative_time, "1h ago");
+
+        // Verify limit truncation uses the updated newest timestamp.
+        let top_two = parse_recent_xbel(xml, Some(Path::new("/home/alice")), now, false, 2);
+        assert_eq!(top_two.len(), 2);
+        assert_eq!(top_two[0].name, "older-first.txt");
+        assert_eq!(top_two[1].name, "newer-first.txt");
+    }
+
+    #[test]
+    fn deduplicates_xbel_bookmarks_across_uri_forms_and_timestamp_attrs() {
+        let now = parse_iso8601_unix("2026-12-02T18:00:00Z").expect("now");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0">
+  <bookmark href="file:///home/alice/my%20doc.txt" modified="2026-12-02T25:99:99Z" added="2026-12-01T08:00:00Z"/>
+  <bookmark href="file://localhost/home/alice/my%20doc.txt" visited="2026-12-02T17:45:00Z"/>
+</xbel>"#;
+
+        let files = parse_recent_xbel(xml, Some(Path::new("/home/alice")), now, false, 5);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, PathBuf::from("/home/alice/my doc.txt"));
+        assert_eq!(
+            files[0].modified_unix,
+            parse_iso8601_unix("2026-12-02T17:45:00Z").expect("visited")
+        );
+        assert_eq!(files[0].relative_time, "15 min ago");
+    }
+
+    #[test]
+    fn parse_iso8601_unix_accepts_valid_rfc3339_timestamps() {
+        assert_eq!(parse_iso8601_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601_unix("1969-12-31T23:59:59Z"), Some(-1));
+        assert_eq!(
+            parse_iso8601_unix("  1970-01-01t00:00:00z  "),
+            Some(0),
+            "lowercase t/z and surrounding whitespace"
+        );
+        assert_eq!(
+            parse_iso8601_unix("1970-01-01 00:00:00Z"),
+            Some(0),
+            "RFC 3339 space date-time separator"
+        );
+
+        // Leap years: divisible by 4 (not 100) and divisible by 400.
+        let feb29_2024 = parse_iso8601_unix("2024-02-29T12:34:56Z").expect("2024 leap day");
+        let mar01_2024 = parse_iso8601_unix("2024-03-01T12:34:56Z").expect("2024 mar 1");
+        assert_eq!(mar01_2024 - feb29_2024, 86_400);
+
+        let feb29_2000 = parse_iso8601_unix("2000-02-29T00:00:00Z").expect("2000 leap day");
+        let mar01_2000 = parse_iso8601_unix("2000-03-01T00:00:00Z").expect("2000 mar 1");
+        assert_eq!(mar01_2000 - feb29_2000, 86_400);
+
+        // Fractional seconds (GTK/GLib microsecond format).
+        let base = parse_iso8601_unix("2026-12-02T17:48:00Z").expect("base");
+        assert_eq!(parse_iso8601_unix("2026-12-02T17:48:00.1Z"), Some(base));
+        assert_eq!(
+            parse_iso8601_unix("2026-12-02T17:48:00.123456Z"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_iso8601_unix("2026-12-02T17:48:00.123456789Z"),
+            Some(base)
+        );
+
+        // Explicit UTC offsets.
+        assert_eq!(parse_iso8601_unix("2026-12-02T17:48:00+00:00"), Some(base));
+        assert_eq!(parse_iso8601_unix("2026-12-02T17:48:00-00:00"), Some(base));
+        assert_eq!(parse_iso8601_unix("2026-12-02T19:48:00+02:00"), Some(base));
+        assert_eq!(
+            parse_iso8601_unix("2026-12-02T12:18:00.500-05:30"),
+            Some(base)
+        );
+        assert_eq!(parse_iso8601_unix("1970-01-01T02:00:00+02:00"), Some(0));
+        assert_eq!(parse_iso8601_unix("1969-12-31T19:00:00-05:00"), Some(0));
+        assert_eq!(
+            parse_iso8601_unix("2026-12-02T23:59:59+23:59"),
+            Some(parse_iso8601_unix("2026-12-02T00:00:59Z").expect("offset boundary"))
+        );
+    }
+
+    #[test]
+    fn parse_iso8601_unix_rejects_invalid_dates_times_and_formatting() {
+        let invalid_cases = [
+            // Empty / too short / missing timezone
+            "",
+            "2025-01-01",
+            "2025-01-01T00:00:00",
+            "2025-01-01T00:00:00.123",
+            // Invalid clock components
+            "2025-01-01T24:00:00Z",
+            "2025-01-01T25:99:99Z",
+            "2025-01-01T12:60:00Z",
+            "2025-01-01T12:00:60Z",
+            // Invalid calendar components (month/day/leap year)
+            "2025-00-01T00:00:00Z",
+            "2025-13-01T00:00:00Z",
+            "2025-01-00T00:00:00Z",
+            "2025-01-32T00:00:00Z",
+            "2025-04-31T00:00:00Z",
+            "2025-06-31T00:00:00Z",
+            "2025-09-31T00:00:00Z",
+            "2025-11-31T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            // Malformed separators
+            "2025/01/01X00.00.00Z",
+            "2025/01/01T00:00:00Z",
+            "2025-01-01_00:00:00Z",
+            "2025-01-01T00-00-00Z",
+            // Signed or non-digit numeric fields
+            "+025-01-01T00:00:00Z",
+            "-025-01-01T00:00:00Z",
+            "2025-+1-01T00:00:00Z",
+            "2025-01-01T+0:00:00Z",
+            // Bad fractional seconds
+            "2025-01-01T00:00:00.Z",
+            "2025-01-01T00:00:00.12aZ",
+            "2025-01-01T00:00:00,123Z",
+            // Bad timezone offsets and trailing garbage
+            "2025-01-01T00:00:00+24:00",
+            "2025-01-01T00:00:00-24:00",
+            "2025-01-01T00:00:00+02:60",
+            "2025-01-01T00:00:00+0200",
+            "2025-01-01T00:00:00+02.00",
+            "2025-01-01T00:00:00+02:00Z",
+            "2025-01-01T00:00:00Zfoo",
+            "2025-01-01T00:00:00Z extra",
+            "2025-01-01T00:00:00🚀",
+        ];
+
+        for input in invalid_cases {
+            assert_eq!(
+                parse_iso8601_unix(input),
+                None,
+                "expected invalid timestamp to return None: {input:?}"
+            );
+        }
     }
 }

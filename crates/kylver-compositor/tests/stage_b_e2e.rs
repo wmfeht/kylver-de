@@ -713,15 +713,17 @@ local Layout = {}
 function Layout.compute(ctx)
 	local poses = {}
 	for i, win in ipairs(ctx.windows) do
-		poses[win.id] = {
-			rect = { x = 16, y = 16, width = 140, height = 160 },
-			scale = 1.0,
-			anchor = { x = 0.5, y = 0.5 },
-			rotation = 0.0,
-			z_index = i - 1,
-			opacity = 1.0,
-			decorations = "tiling_border",
-		}
+		if not win.floating then
+			poses[win.id] = {
+				rect = { x = 16, y = 16, width = 140, height = 160 },
+				scale = 1.0,
+				anchor = { x = 0.5, y = 0.5 },
+				rotation = 0.0,
+				z_index = i - 1,
+				opacity = 1.0,
+				decorations = "tiling_border",
+			}
+		end
 	end
 	return poses
 end
@@ -742,15 +744,17 @@ local Layout = {}
 function Layout.compute(ctx)
 	local poses = {}
 	for i, win in ipairs(ctx.windows) do
-		poses[win.id] = {
-			rect = { x = 16, y = 16, width = 140, height = 160 },
-			scale = 0.72,
-			anchor = { x = 0.5, y = 0.5 },
-			rotation = 0.45,
-			z_index = i - 1,
-			opacity = 1.0,
-			decorations = "tiling_border",
-		}
+		if not win.floating then
+			poses[win.id] = {
+				rect = { x = 16, y = 16, width = 140, height = 160 },
+				scale = 0.72,
+				anchor = { x = 0.5, y = 0.5 },
+				rotation = 0.45,
+				z_index = i - 1,
+				opacity = 1.0,
+				decorations = "tiling_border",
+			}
+		end
 	end
 	return poses
 end
@@ -888,9 +892,16 @@ return Layout
 
     // 1. Canvas background pixel outside all windows/panels and away from the (0, 0) cursor.
     let bg_px = pixel_at(&rgba_100, out_w, out_w - 4, out_h - 4);
+    let expected_bg = kylver_tokens::SemanticTokens::default().surface.base;
+    let exp_r = (expected_bg.r * 255.0).round() as u8;
+    let exp_g = (expected_bg.g * 255.0).round() as u8;
+    let exp_b = (expected_bg.b * 255.0).round() as u8;
     assert!(
-        bg_px[0] < 45 && bg_px[1] < 50 && bg_px[2] < 65 && bg_px[3] == 255,
-        "canvas background should be dark slate, got {bg_px:?}"
+        bg_px[0].abs_diff(exp_r) <= 3
+            && bg_px[1].abs_diff(exp_g) <= 3
+            && bg_px[2].abs_diff(exp_b) <= 3
+            && bg_px[3] == 255,
+        "canvas background should match default theme surface.base ({exp_r},{exp_g},{exp_b}), got {bg_px:?}"
     );
 
     // 2. Tiled orange window interior pixel.

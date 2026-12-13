@@ -543,7 +543,7 @@ pub struct KylverLook {
 
 impl Default for KylverLook {
     fn default() -> Self {
-        Self::from_tokens(&SemanticTokens::dark_default())
+        Self::from_tokens(&SemanticTokens::default())
     }
 }
 

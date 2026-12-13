@@ -1,14 +1,17 @@
-# Canonical default theme for kylver-de ("kylver-dark").
+# Canonical default theme for kylver-de ("kylver" — Arctic Dusk).
+#
+# Modeled on Everforest Dark Medium's low-glare luminosity and contrast ramp,
+# hue-shifted into calm maritime blue-slate tones with arctic twilight accents.
 #
 # System defaults live at /usr/share/kylver/theme.toml and sparse user overrides
 # live at ~/.config/kylver/theme.toml (or $XDG_CONFIG_HOME/kylver/theme.toml).
 # Any subset of keys may be overridden; omitted fields inherit from the active preset.
 
 # Built-in presets:
-#   "kylver-dark" (default), "tokyo-night", "catppuccin-mocha",
-#   "nord", "gruvbox-dark", "kylver-light"
-preset = "kylver-dark"
-name = "kylver-dark"
+#   "kylver" (default), "kylver-dark", "kylver-light",
+#   "tokyo-night", "catppuccin-mocha", "nord", "gruvbox-dark"
+preset = "kylver"
+name = "kylver"
 is_light = false
 
 # Base corner radius (logical px) and parametric roundness multiplier.
@@ -21,28 +24,28 @@ roundness = 1.0
 decoration = "kylver.default"
 
 [surface]
-base = "#111318"
-raised = "#181b23"
-bar = "#14171ef8"
-elevated = "#1e222c"
-overlay = "#181c25f2"
-accent = "#5e9cff"
-scrim = "#080a0e8c"
+base = "#283641"
+raised = "#303f4b"
+bar = "#1f2a35f8"
+elevated = "#394854"
+overlay = "#283641f2"
+accent = "#73bade"
+scrim = "#0f182194"
 
 [border]
-subtle = "#2e3544"
-base = "#3e485c"
-accent = "#5e9cff"
-danger = "#f06872"
+subtle = "#394854"
+base = "#485966"
+accent = "#73bade"
+danger = "#e47f84"
 
 [text]
-strong = "#e8ecf4"
-base = "#ccd3e0"
-muted = "#8e98ac"
-accent = "#7eb4ff"
-danger = "#f7768e"
-warning = "#e0af68"
-success = "#9ece6a"
+strong = "#d2dee4"
+base = "#bbc9d2"
+muted = "#90a3af"
+accent = "#7ac0e2"
+danger = "#e47f84"
+warning = "#dcbb7f"
+success = "#8bc59a"
 
 [space]
 xs = 4.0
@@ -71,8 +74,8 @@ backdrop_blur = 20.0
 unfocused_multiplier = 1.0
 
 [effects]
-shadow_blur = 20.0
-shadow_spread = 0.0
-shadow_offset_y = 6.0
-glow_blur = 18.0
+shadow_blur = 22.0
+shadow_spread = -1.0
+shadow_offset_y = 7.0
+glow_blur = 0.0
 glow_spread = 0.0

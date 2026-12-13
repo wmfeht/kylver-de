@@ -194,12 +194,13 @@ pub fn discover_wallpapers_in_dirs(
     let system_root = Path::new(SYSTEM_WALLPAPERS_DIR);
 
     // 1. Theme-specific subdirectories matching the active theme first.
-    if let Some(ref slug) = active_slug {
+    if let Some(ref active) = active_slug {
         for root in roots {
             let is_user = !root.starts_with(system_root);
-            let themed_dir = root.join(slug);
-            if themed_dir.is_dir() {
-                collect_images_from_dir(&themed_dir, slug, is_user, &mut seen, &mut out);
+            for (slug, _, dir) in list_theme_subdirs(root) {
+                if slug == *active {
+                    collect_images_from_dir(&dir, active, is_user, &mut seen, &mut out);
+                }
             }
         }
     }
@@ -216,35 +217,47 @@ pub fn discover_wallpapers_in_dirs(
     if include_all_themes {
         for root in roots {
             let is_user = !root.starts_with(system_root);
-            let Ok(entries) = fs::read_dir(root) else {
-                continue;
-            };
-            let mut subdirs: Vec<(String, PathBuf)> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let path = e.path();
-                    if !path.is_dir() {
-                        return None;
-                    }
-                    let name = path.file_name()?.to_str()?;
-                    if name.starts_with('.') {
-                        return None;
-                    }
-                    let slug = normalize_theme_slug(name);
-                    if active_slug.as_deref() == Some(slug.as_str()) {
-                        return None;
-                    }
-                    Some((slug, path))
-                })
-                .collect();
-            subdirs.sort_by(|a, b| a.0.cmp(&b.0));
-            for (slug, dir) in subdirs {
+            for (slug, _, dir) in list_theme_subdirs(root) {
+                if active_slug.as_deref() == Some(slug.as_str()) {
+                    continue;
+                }
                 collect_images_from_dir(&dir, &slug, is_user, &mut seen, &mut out);
             }
         }
     }
 
     out
+}
+
+fn list_theme_subdirs(root: &Path) -> Vec<(String, String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<(String, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = path.file_name()?.to_str()?;
+            if name.starts_with('.') {
+                return None;
+            }
+            let slug = normalize_theme_slug(name);
+            if slug.is_empty() {
+                return None;
+            }
+            Some((slug, name.to_owned(), path))
+        })
+        .collect();
+    subdirs.sort_by(|(slug_a, name_a, _), (slug_b, name_b, _)| {
+        slug_a
+            .cmp(slug_b)
+            .then_with(|| (name_a != slug_a).cmp(&(name_b != slug_b)))
+            .then_with(|| name_a.cmp(name_b))
+    });
+    subdirs
 }
 
 fn collect_images_from_dir(
@@ -410,6 +423,7 @@ impl WallpaperState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn default_wallpaper_dirs_preserves_user_pictures_data_home_and_xdg_data_dirs_priority() {
@@ -438,6 +452,146 @@ mod tests {
         assert_eq!(
             with_custom_pics[1],
             PathBuf::from("/mnt/media/Pics/Wallpapers")
+        );
+    }
+
+    #[test]
+    fn discover_matches_mixed_case_active_theme_dir_with_and_without_all_themes() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let active_dir = root.join("Everforest");
+        let other_dir = root.join("Nord");
+        fs::create_dir_all(&active_dir).expect("mkdir Everforest");
+        fs::create_dir_all(&other_dir).expect("mkdir Nord");
+
+        fs::write(active_dir.join("forest.png"), b"img").expect("write forest.png");
+        fs::write(root.join("global.webp"), b"img").expect("write global.webp");
+        fs::write(other_dir.join("fjord.jpg"), b"img").expect("write fjord.jpg");
+
+        let active_only =
+            discover_wallpapers_in_dirs(std::slice::from_ref(&root), Some("everforest"), false);
+        let active_only_summary: Vec<(&str, &str)> = active_only
+            .iter()
+            .map(|e| (e.filename.as_str(), e.theme_slug.as_str()))
+            .collect();
+        assert_eq!(
+            active_only_summary,
+            vec![("forest.png", "everforest"), ("global.webp", "")]
+        );
+
+        let all_themes =
+            discover_wallpapers_in_dirs(std::slice::from_ref(&root), Some("everforest"), true);
+        let all_themes_summary: Vec<(&str, &str)> = all_themes
+            .iter()
+            .map(|e| (e.filename.as_str(), e.theme_slug.as_str()))
+            .collect();
+        assert_eq!(
+            all_themes_summary,
+            vec![
+                ("forest.png", "everforest"),
+                ("global.webp", ""),
+                ("fjord.jpg", "nord"),
+            ]
+        );
+    }
+
+    #[test]
+    fn discover_matches_underscore_active_theme_dir_with_and_without_all_themes() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let active_dir = root.join("gruvbox_dark");
+        let other_dir = root.join("tokyo_night");
+        fs::create_dir_all(&active_dir).expect("mkdir gruvbox_dark");
+        fs::create_dir_all(&other_dir).expect("mkdir tokyo_night");
+
+        fs::write(active_dir.join("warm.png"), b"img").expect("write warm.png");
+        fs::write(root.join("plain.png"), b"img").expect("write plain.png");
+        fs::write(other_dir.join("neon.png"), b"img").expect("write neon.png");
+
+        for active_name in ["gruvbox-dark", "Gruvbox_Dark"] {
+            let active_only =
+                discover_wallpapers_in_dirs(std::slice::from_ref(&root), Some(active_name), false);
+            let active_only_summary: Vec<(&str, &str)> = active_only
+                .iter()
+                .map(|e| (e.filename.as_str(), e.theme_slug.as_str()))
+                .collect();
+            assert_eq!(
+                active_only_summary,
+                vec![("warm.png", "gruvbox-dark"), ("plain.png", "")]
+            );
+
+            let all_themes =
+                discover_wallpapers_in_dirs(std::slice::from_ref(&root), Some(active_name), true);
+            let all_themes_summary: Vec<(&str, &str)> = all_themes
+                .iter()
+                .map(|e| (e.filename.as_str(), e.theme_slug.as_str()))
+                .collect();
+            assert_eq!(
+                all_themes_summary,
+                vec![
+                    ("warm.png", "gruvbox-dark"),
+                    ("plain.png", ""),
+                    ("neon.png", "tokyo-night"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn discover_collects_multiple_matching_active_theme_dirs_deterministically_and_dedups() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let exact_dir = root.join("gruvbox-dark");
+        let mixed_dir = root.join("Gruvbox_Dark");
+        let underscore_dir = root.join("gruvbox_dark");
+        let hidden_dir = root.join(".gruvbox-dark");
+        let other_dir = root.join("Nord");
+        fs::create_dir_all(&exact_dir).expect("mkdir exact");
+        fs::create_dir_all(&mixed_dir).expect("mkdir mixed");
+        fs::create_dir_all(&underscore_dir).expect("mkdir underscore");
+        fs::create_dir_all(&hidden_dir).expect("mkdir hidden");
+        fs::create_dir_all(&other_dir).expect("mkdir other");
+
+        let exact_img = exact_dir.join("exact.png");
+        fs::write(&exact_img, b"img").expect("write exact.png");
+        fs::write(mixed_dir.join("mixed.png"), b"img").expect("write mixed.png");
+        fs::write(underscore_dir.join("underscore.png"), b"img").expect("write underscore.png");
+        fs::write(hidden_dir.join("secret.png"), b"img").expect("write secret.png");
+        fs::write(other_dir.join("fjord.png"), b"img").expect("write fjord.png");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&exact_img, underscore_dir.join("dup.png"))
+            .expect("symlink duplicate wallpaper");
+
+        // Passing the same root twice also exercises canonical path deduplication.
+        let roots = vec![root.clone(), root];
+        let active_only = discover_wallpapers_in_dirs(&roots, Some("gruvbox-dark"), false);
+        let active_only_summary: Vec<(&str, &str)> = active_only
+            .iter()
+            .map(|e| (e.filename.as_str(), e.theme_slug.as_str()))
+            .collect();
+        assert_eq!(
+            active_only_summary,
+            vec![
+                ("exact.png", "gruvbox-dark"),
+                ("mixed.png", "gruvbox-dark"),
+                ("underscore.png", "gruvbox-dark"),
+            ]
+        );
+
+        let all_themes = discover_wallpapers_in_dirs(&roots, Some("gruvbox-dark"), true);
+        let all_themes_summary: Vec<(&str, &str)> = all_themes
+            .iter()
+            .map(|e| (e.filename.as_str(), e.theme_slug.as_str()))
+            .collect();
+        assert_eq!(
+            all_themes_summary,
+            vec![
+                ("exact.png", "gruvbox-dark"),
+                ("mixed.png", "gruvbox-dark"),
+                ("underscore.png", "gruvbox-dark"),
+                ("fjord.png", "nord"),
+            ]
         );
     }
 }

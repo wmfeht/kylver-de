@@ -36,28 +36,27 @@ pub struct NotchSpec {
     pub notch_floor: Option<f32>,
 }
 
+fn sanitize_positive_f32(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
 impl NotchSpec {
     /// Returns the effective minimum bar thickness (in logical pixels) required to clear the
     /// hardware cutout.
     #[must_use]
     pub fn effective_floor(&self) -> f32 {
-        let raw = self.notch_floor.unwrap_or(self.height);
-        if raw.is_finite() && raw > 0.0 {
-            raw
-        } else {
-            0.0
-        }
+        sanitize_positive_f32(self.notch_floor.unwrap_or(self.height))
     }
 
     /// Raises `bar_size` to `max(bar_size, notch_floor)` when the bar occupies the same edge as
     /// the display cutout.
     #[must_use]
     pub fn effective_bar_size(&self, bar_edge: BarEdge, bar_size: f32) -> f32 {
-        let base = if bar_size.is_finite() && bar_size > 0.0 {
-            bar_size
-        } else {
-            0.0
-        };
+        let base = sanitize_positive_f32(bar_size);
         if self.edge == bar_edge {
             base.max(self.effective_floor())
         } else {
@@ -167,8 +166,9 @@ impl DisplayCutouts {
     /// to at least the connector's notch floor when present.
     #[must_use]
     pub fn effective_bar_size(&self, connector: &str, bar_edge: BarEdge, bar_size: f32) -> f32 {
+        let base = sanitize_positive_f32(bar_size);
         self.get(connector)
-            .map_or(bar_size, |spec| spec.effective_bar_size(bar_edge, bar_size))
+            .map_or(base, |spec| spec.effective_bar_size(bar_edge, base))
     }
 
     /// Returns `true` when `connector` has a top hardware notch requiring the center bar cluster
@@ -305,5 +305,42 @@ mod tests {
         let loaded = DisplayCutouts::from_path(&file).expect("load cutouts");
         assert!(!loaded.is_empty());
         assert_eq!(loaded.effective_bar_size("eDP-1", BarEdge::Top, 30.0), 38.0);
+    }
+
+    #[test]
+    fn effective_bar_size_sanitizes_invalid_sizes_for_missing_and_present_connectors() {
+        let empty = DisplayCutouts::empty();
+        let populated = DisplayCutouts::from_json(r#"{ "eDP-1": { "height": 37 } }"#)
+            .expect("parse populated cutouts");
+
+        let invalid_sizes = [-24.0, -0.0, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let edges = [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right];
+
+        for edge in edges {
+            for size in invalid_sizes {
+                let from_empty = empty.effective_bar_size("DP-1", edge, size);
+                assert_eq!(from_empty, 0.0);
+                assert!(!from_empty.is_sign_negative());
+
+                let from_missing = populated.effective_bar_size("HDMI-A-1", edge, size);
+                assert_eq!(from_missing, 0.0);
+                assert!(!from_missing.is_sign_negative());
+            }
+
+            assert_eq!(empty.effective_bar_size("DP-1", edge, 32.0), 32.0);
+            assert_eq!(populated.effective_bar_size("HDMI-A-1", edge, 32.0), 32.0);
+        }
+
+        // Present connector raises invalid/zero bar_size to the notch floor on matching edge,
+        // and sanitizes to +0.0 on non-matching edges.
+        for size in invalid_sizes {
+            assert_eq!(
+                populated.effective_bar_size("eDP-1", BarEdge::Top, size),
+                37.0
+            );
+            let non_matching = populated.effective_bar_size("eDP-1", BarEdge::Bottom, size);
+            assert_eq!(non_matching, 0.0);
+            assert!(!non_matching.is_sign_negative());
+        }
     }
 }

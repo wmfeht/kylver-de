@@ -22,7 +22,7 @@ use kylver_gpu::{
 };
 use kylver_luau::{
     DecorationPluginRegistry, FocusPolicy, KeybindOverrides, LayoutPluginRegistry, PluginWatcher,
-    WorkflowContext, WorkflowRegistry,
+    WorkflowContext, WorkflowRegistry, WorkspaceLayoutConfig,
 };
 use kylver_protocol::{
     ipc::{
@@ -674,6 +674,10 @@ pub struct KylverState {
     pub plugin_watcher: Option<PluginWatcher>,
     /// Live `notify` filesystem watcher for `~/.config/kylver/keybinds.toml` hot-reloads.
     pub keybinds_watcher: Option<ThemeWatcher>,
+    /// Path to persisted per-workspace layout selections (`~/.config/kylver/layouts.toml`).
+    workspace_layouts_path: Option<PathBuf>,
+    /// Live `notify` filesystem watcher for `~/.config/kylver/layouts.toml` hot-reloads.
+    layouts_config_watcher: Option<ThemeWatcher>,
     /// Live `notify` filesystem watcher for layered `theme.toml` and `themes/*.toml` reloads.
     pub theme_watcher: Option<ThemeWatcher>,
     /// Atomic layered TOML theme store shared with control IPC and `kylver_shell_v1`.
@@ -1295,6 +1299,20 @@ impl KylverState {
         let terminal_cmd =
             std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
 
+        let workspace_layouts_path = theme_store
+            .user_path()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("layouts.toml"));
+        let layouts_config_watcher = workspace_layouts_path.as_ref().and_then(|path| {
+            match ThemeWatcher::new(vec![path.clone()], Vec::new()) {
+                Ok(watcher) => Some(watcher),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize layouts.toml hot-reload watcher");
+                    None
+                }
+            }
+        });
+
         let mut core = CoreState::new(initial_size);
         if let Some(primary) = outputs.get(primary_id) {
             let core_spec = primary.to_core_state(1, 1, OutputInsets::default());
@@ -1309,6 +1327,28 @@ impl KylverState {
                 default_layout,
             },
         );
+        if let Some(ref path) = workspace_layouts_path {
+            match WorkspaceLayoutConfig::load_from_path(path) {
+                Ok(cfg) => {
+                    let mut restored = cfg.resolve_against(core.available_layouts());
+                    if active_layout.is_some() {
+                        // Explicit CLI or test `--layout` override takes precedence on workspace 1.
+                        restored.remove(&1);
+                    }
+                    if !restored.is_empty() {
+                        let _ =
+                            kylver_core::reduce(&mut core, Action::SetWorkspaceLayouts(restored));
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to load layouts.toml; starting with default workspace layouts"
+                    );
+                }
+            }
+        }
 
         let now = Instant::now();
         let spring_config = SpringConfig {
@@ -1336,6 +1376,8 @@ impl KylverState {
             tab_badge_refresh_count: 0,
             plugin_watcher,
             keybinds_watcher,
+            workspace_layouts_path,
+            layouts_config_watcher,
             theme_watcher,
             theme_store,
             input_store,
@@ -2038,11 +2080,22 @@ impl KylverState {
             Action::WindowRemoved { id } => Some(id),
             _ => None,
         };
+        let persist_layout_change = matches!(
+            action,
+            Action::CycleWorkspaceLayout | Action::SetWorkspaceLayout(_)
+        );
+        let prev_workspace_layouts =
+            persist_layout_change.then(|| self.core.workspace_layouts().clone());
         let effects = kylver_core::reduce_with_layout(
             &mut self.core,
             action,
             Some(&mut self.layout_registry),
         );
+        if let Some(prev_layouts) = prev_workspace_layouts
+            && *self.core.workspace_layouts() != prev_layouts
+        {
+            self.persist_workspace_layouts();
+        }
         for effect in effects {
             self.execute_effect(effect);
         }
@@ -2995,6 +3048,45 @@ impl KylverState {
             }
             self.core.window(id).is_some_and(|win| win.app_id == needle)
         })
+    }
+
+    /// Persists the current per-workspace layout map atomically to `~/.config/kylver/layouts.toml`.
+    fn persist_workspace_layouts(&self) {
+        let Some(ref path) = self.workspace_layouts_path else {
+            return;
+        };
+        let cfg = WorkspaceLayoutConfig {
+            workspaces: self.core.workspace_layouts().clone(),
+        };
+        if let Err(err) = cfg.save_atomic(path) {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist workspace layouts to layouts.toml"
+            );
+        } else if let Some(watcher) = &self.layouts_config_watcher {
+            watcher.drain();
+        }
+    }
+
+    /// Reloads persisted per-workspace layout assignments from `layouts.toml`, if configured.
+    pub fn reload_workspace_layouts(&mut self) {
+        let Some(ref path) = self.workspace_layouts_path else {
+            return;
+        };
+        match WorkspaceLayoutConfig::load_from_path(path) {
+            Ok(cfg) => {
+                let resolved = cfg.resolve_against(self.core.available_layouts());
+                self.dispatch(Action::SetWorkspaceLayouts(resolved));
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to reload layouts.toml; keeping current workspace layouts"
+                );
+            }
+        }
     }
 
     /// Reloads `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
@@ -4051,6 +4143,15 @@ impl KylverState {
         if keybinds_changed {
             info!("detected keybinds.toml change; reloading workflows");
             self.workflow_registry.rescan_and_reload();
+        }
+
+        let layouts_config_changed = self
+            .layouts_config_watcher
+            .as_ref()
+            .is_some_and(ThemeWatcher::poll_changed);
+        if layouts_config_changed {
+            info!("detected layouts.toml change; reloading persisted workspace layouts");
+            self.reload_workspace_layouts();
         }
 
         let theme_changed = self
@@ -5341,20 +5442,29 @@ impl KylverState {
             .ok_or_else(|| format!("unknown monitor `{trimmed}`"))?;
 
         if let Some(w) = width {
-            if w == 0 {
-                return Err("monitor width must be > 0".to_owned());
+            if w == 0 || i32::try_from(w).is_err() {
+                return Err(format!(
+                    "monitor width must be in 1..={}, got {w}",
+                    i32::MAX
+                ));
             }
             next.width = w;
         }
         if let Some(h) = height {
-            if h == 0 {
-                return Err("monitor height must be > 0".to_owned());
+            if h == 0 || i32::try_from(h).is_err() {
+                return Err(format!(
+                    "monitor height must be in 1..={}, got {h}",
+                    i32::MAX
+                ));
             }
             next.height = h;
         }
         if let Some(hz) = refresh_mhz {
-            if hz < 1_000 {
-                return Err("monitor refresh_mhz must be >= 1000".to_owned());
+            if hz < 1_000 || i32::try_from(hz).is_err() {
+                return Err(format!(
+                    "monitor refresh_mhz must be in 1000..={}, got {hz}",
+                    i32::MAX
+                ));
             }
             next.refresh_mhz = hz;
         } else if (width.is_some() || height.is_some())
@@ -5389,11 +5499,13 @@ impl KylverState {
         }
         if let Some(mirror) = mirror_of {
             let trimmed_m = mirror.trim();
-            next.mirror_of = if trimmed_m.is_empty() {
-                None
+            if trimmed_m.is_empty() {
+                next.mirror_of = None;
+            } else if trimmed_m.eq_ignore_ascii_case(next.name.trim()) {
+                return Err(format!("monitor `{}` cannot mirror itself", next.name));
             } else {
-                Some(trimmed_m.to_owned())
-            };
+                next.mirror_of = Some(trimmed_m.to_owned());
+            }
         }
         if let Some(en) = enabled {
             next.enabled = en;
@@ -6249,7 +6361,7 @@ impl KylverState {
         if self.core.focused_window() == Some(win_id) {
             return;
         }
-        if self.core.is_overview_active() || self.active_focus_policy() != FocusPolicy::Hover {
+        if self.core.is_overview_active() {
             return;
         }
         if self.pointer.is_grabbed()
@@ -10565,9 +10677,11 @@ mod tests {
 
     #[test]
     fn set_layout_resolves_short_and_full_ids_and_rejects_unknown() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
         let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-        let mut state = KylverState::new(
+        let theme_store = ThemeStore::load_from_paths(None, Some(tmp.path().join("theme.toml")));
+        let mut state = KylverState::new_with_theme_store(
             display.handle(),
             "kylver-state-set-layout-test".to_owned(),
             Size::new(1280, 720),
@@ -10575,6 +10689,7 @@ mod tests {
             Some(&layouts_dir),
             None,
             None,
+            theme_store,
         )
         .expect("init KylverState");
 
@@ -10614,6 +10729,116 @@ mod tests {
         let empty_err = state.set_layout("   ").expect_err("reject empty layout");
         assert!(empty_err.contains("not registered"));
         assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+    }
+
+    #[test]
+    fn workspace_layouts_persist_across_restart_and_hotkey_does_not_cycle() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let theme_path = tmp.path().join("theme.toml");
+        let layouts_toml = tmp.path().join("layouts.toml");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+
+        // Session 1: verify SwitchWorkspace(1) does not cycle layout, CycleWorkspaceLayout &
+        // set_layout persist per-workspace selections to `layouts.toml`.
+        {
+            let display: Display<KylverState> = Display::new().expect("display 1");
+            let theme_store = ThemeStore::load_from_paths(None, Some(theme_path.clone()));
+            let mut state = KylverState::new_with_theme_store(
+                display.handle(),
+                "kylver-persist-layouts-1".to_owned(),
+                Size::new(1280, 720),
+                false,
+                Some(&layouts_dir),
+                None,
+                None,
+                theme_store,
+            )
+            .expect("init state 1");
+
+            assert_eq!(state.core.active_workspace(), 1);
+            assert_eq!(state.core.active_layout_id(), "kylver.master");
+
+            // Repeating Mod+1 (`SwitchWorkspace(1)`) must NOT cycle layout or create layouts.toml.
+            state.dispatch(Action::SwitchWorkspace(1));
+            assert_eq!(state.core.active_layout_id(), "kylver.master");
+            assert!(!layouts_toml.exists());
+
+            // Clicking the workspace bar icon (`CycleWorkspaceLayout`) advances ws 1 -> dwindle
+            // and persists `layouts.toml`.
+            state.dispatch(Action::CycleWorkspaceLayout);
+            assert_eq!(state.core.active_layout_id(), "kylver.dwindle");
+            assert!(layouts_toml.is_file());
+
+            // Switch to ws 2 and pick floating -> both ws 1 and ws 2 are persisted.
+            state.dispatch(Action::SwitchWorkspace(2));
+            let _ = state.set_layout("floating").expect("set ws2 floating");
+            assert_eq!(state.core.workspace_layout_id(1), "kylver.dwindle");
+            assert_eq!(state.core.workspace_layout_id(2), "kylver.floating");
+
+            let saved = WorkspaceLayoutConfig::load_from_path(&layouts_toml).expect("load saved");
+            assert_eq!(
+                saved.workspaces.get(&1).map(String::as_str),
+                Some("kylver.dwindle")
+            );
+            assert_eq!(
+                saved.workspaces.get(&2).map(String::as_str),
+                Some("kylver.floating")
+            );
+        }
+
+        // Session 2: fresh compositor restores both persisted workspace layouts on startup,
+        // and live-reloads external edits to `layouts.toml`.
+        {
+            let display: Display<KylverState> = Display::new().expect("display 2");
+            let theme_store = ThemeStore::load_from_paths(None, Some(theme_path.clone()));
+            let mut state = KylverState::new_with_theme_store(
+                display.handle(),
+                "kylver-persist-layouts-2".to_owned(),
+                Size::new(1280, 720),
+                false,
+                Some(&layouts_dir),
+                None,
+                None,
+                theme_store,
+            )
+            .expect("init state 2");
+
+            assert_eq!(state.core.active_workspace(), 1);
+            assert_eq!(state.core.active_layout_id(), "kylver.dwindle");
+            assert_eq!(state.core.workspace_layout_id(2), "kylver.floating");
+
+            // External edit to layouts.toml updates live state via reload_workspace_layouts().
+            std::fs::write(
+                &layouts_toml,
+                "[workspaces]\n1 = \"scroll\"\n3 = \"floating\"\n",
+            )
+            .expect("write external layouts.toml");
+            state.reload_workspace_layouts();
+            assert_eq!(state.core.workspace_layout_id(1), "kylver.scroll");
+            assert_eq!(state.core.workspace_layout_id(2), "kylver.master");
+            assert_eq!(state.core.workspace_layout_id(3), "kylver.floating");
+        }
+
+        // Session 3: explicit `--layout` CLI/test override takes precedence on workspace 1 while
+        // still restoring other persisted workspaces.
+        {
+            let display: Display<KylverState> = Display::new().expect("display 3");
+            let theme_store = ThemeStore::load_from_paths(None, Some(theme_path));
+            let state = KylverState::new_with_theme_store(
+                display.handle(),
+                "kylver-persist-layouts-3".to_owned(),
+                Size::new(1280, 720),
+                false,
+                Some(&layouts_dir),
+                None,
+                Some("kylver.master"),
+                theme_store,
+            )
+            .expect("init state 3");
+
+            assert_eq!(state.core.workspace_layout_id(1), "kylver.master");
+            assert_eq!(state.core.workspace_layout_id(3), "kylver.floating");
+        }
     }
 
     #[test]
@@ -11287,12 +11512,29 @@ mod tests {
         assert!(state.apply_relative_pointer_motion(delta, delta, 20, 20_000));
         assert_eq!(state.core.focused_window(), Some(w2));
 
-        // 3. `FocusPolicy::Click` (`kylver.floating`) must NOT hover-focus w1.
+        // 3. `kylver.floating` emits `hover_focusable = false` for both regular and pinned
+        //    floating windows and lets a focused regular window rise above a pinned floating one.
         let _ = state.set_layout("floating").expect("switch to floating");
         assert_eq!(state.active_focus_policy(), FocusPolicy::Click);
+        state.dispatch(Action::ToggleFloating { id: w2 });
         for _ in 0..100 {
             let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
         }
+        assert!(
+            !state
+                .core
+                .window(w1)
+                .expect("w1")
+                .desired_pose
+                .hover_focusable
+                && !state
+                    .core
+                    .window(w2)
+                    .expect("w2")
+                    .desired_pose
+                    .hover_focusable,
+            "kylver.floating must emit hover_focusable = false for all windows including pinned floating"
+        );
         let f_r1 = state.visual_pose(w1).expect("w1 floating pose").rect;
         state.apply_pointer_motion(
             (
@@ -11305,8 +11547,35 @@ mod tests {
         assert_eq!(
             state.core.focused_window(),
             Some(w2),
-            "FocusPolicy::Click must not hover-focus another window"
+            "floating layout must not hover-focus another window"
         );
+        // Focusing regular w1 raises it above pinned floating w2, and hovering w2 must not steal
+        // focus back.
+        state.dispatch(Action::FocusWindow { id: w1 });
+        for _ in 0..100 {
+            let _ = state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        assert!(
+            state.core.window(w1).expect("w1").desired_pose.z_index
+                > state.core.window(w2).expect("w2").desired_pose.z_index,
+            "pinned floating w2 must not override z-index in floating mode"
+        );
+        let f_r2 = state.visual_pose(w2).expect("w2 floating pose").rect;
+        state.apply_pointer_motion(
+            (
+                f64::from(f_r2.x + f_r2.width * 0.5),
+                f64::from(f_r2.y + f_r2.height * 0.5),
+            )
+                .into(),
+            35,
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w1),
+            "hovering a pinned floating window in floating mode must not steal focus"
+        );
+        // Restore w2 to non-floating before proceeding to scroll test below.
+        state.dispatch(Action::ToggleFloating { id: w2 });
 
         // 4. `hover_focusable = false` on a peeking edge column in `kylver.scroll` must block
         //    hover focus even though `surface_under_pointer_with_window` hits the surface.
@@ -18074,6 +18343,236 @@ mod tests {
             cli.pinch_ends,
             vec![1],
             "pinch gesture must end with cancelled=1 on session pause"
+        );
+    }
+
+    #[test]
+    fn apply_monitor_set_rejects_dimensions_and_refresh_overflowing_wayland_i32() {
+        use smithay::reexports::wayland_server::Display;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let monitors_path = tmp.path().join("monitors.toml");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-monitor-bounds-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+
+        let initial_info = state.primary_output_info().expect("primary info").clone();
+        let initial_mode = state
+            .primary_output()
+            .expect("primary output")
+            .wl_output
+            .current_mode()
+            .expect("initial mode");
+        let initial_core_size = state.core.output_size();
+        let initial_refresh = state.last_output_refresh_mhz;
+        let overflow_min = u32::try_from(i32::MAX).expect("i32::MAX fits u32") + 1;
+
+        for (width, height, refresh, expected_field) in [
+            (Some(0), None, None, "width"),
+            (Some(overflow_min), None, None, "width"),
+            (Some(u32::MAX), None, None, "width"),
+            (None, Some(0), None, "height"),
+            (None, Some(overflow_min), None, "height"),
+            (None, Some(u32::MAX), None, "height"),
+            (None, None, Some(999), "refresh_mhz"),
+            (None, None, Some(overflow_min), "refresh_mhz"),
+            (None, None, Some(u32::MAX), "refresh_mhz"),
+        ] {
+            let err = state
+                .apply_monitor_set(
+                    &initial_info.name,
+                    width,
+                    height,
+                    refresh,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect_err("out-of-range monitor mode must be rejected");
+            assert!(
+                err.contains(expected_field),
+                "expected error mentioning `{expected_field}`, got `{err}`"
+            );
+            assert_eq!(state.primary_output_info(), Some(&initial_info));
+            assert_eq!(
+                state
+                    .primary_output()
+                    .expect("primary output")
+                    .wl_output
+                    .current_mode(),
+                Some(initial_mode)
+            );
+            assert_eq!(state.core.output_size(), initial_core_size);
+            assert_eq!(state.last_output_refresh_mhz, initial_refresh);
+            assert!(state.take_pending_output_change().is_none());
+            assert!(
+                !monitors_path.exists(),
+                "rejected monitor update must not persist monitors.toml"
+            );
+        }
+
+        // Valid update succeeds and updates both output_info and Wayland OutputMode.
+        let updated = state
+            .apply_monitor_set(
+                &initial_info.name,
+                Some(2560),
+                Some(1440),
+                Some(120_000),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("valid monitor update should succeed");
+        assert_eq!(updated.width, 2560);
+        assert_eq!(updated.height, 1440);
+        assert_eq!(updated.refresh_mhz, 120_000);
+        let current_mode = state
+            .primary_output()
+            .expect("primary output")
+            .wl_output
+            .current_mode()
+            .expect("updated mode");
+        assert_eq!(current_mode.size, (2560, 1440).into());
+        assert_eq!(current_mode.refresh, 120_000);
+        assert!(monitors_path.exists());
+    }
+
+    #[test]
+    fn apply_monitor_set_rejects_self_mirroring_and_allows_other_connector() {
+        use smithay::reexports::wayland_server::Display;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let monitors_path = tmp.path().join("monitors.toml");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-monitor-mirror-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+
+        let name = state
+            .primary_output_info()
+            .expect("primary info")
+            .name
+            .clone();
+        let initial_info = state.primary_output_info().expect("primary info").clone();
+
+        for self_target in [
+            name.clone(),
+            format!("  {name}  "),
+            name.to_ascii_lowercase(),
+        ] {
+            let err = state
+                .apply_monitor_set(
+                    &name,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(self_target.clone()),
+                    None,
+                )
+                .expect_err("self-mirroring must be rejected");
+            assert!(
+                err.contains("cannot mirror itself"),
+                "unexpected error for `{self_target}`: {err}"
+            );
+            assert_eq!(state.primary_output_info(), Some(&initial_info));
+            assert!(state.take_pending_output_change().is_none());
+            assert!(
+                !monitors_path.exists(),
+                "rejected self-mirror must not persist monitors.toml"
+            );
+        }
+
+        // Mirroring another connector name succeeds and trims surrounding whitespace.
+        let _ = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1920,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+        let mirrored = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("  HDMI-A-1  ".to_owned()),
+                None,
+            )
+            .expect("mirroring a different connector should succeed");
+        assert_eq!(mirrored.mirror_of.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(
+            state
+                .outputs
+                .output_by_name(&name)
+                .expect("output by name")
+                .info
+                .mirror_of
+                .as_deref(),
+            Some("HDMI-A-1")
+        );
+
+        // Blank mirror_of clears mirroring.
+        let cleared = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("   ".to_owned()),
+                None,
+            )
+            .expect("clearing mirror_of should succeed");
+        assert_eq!(cleared.mirror_of, None);
+        assert_eq!(
+            state
+                .outputs
+                .output_by_name(&name)
+                .expect("output by name")
+                .info
+                .mirror_of,
+            None
         );
     }
 }

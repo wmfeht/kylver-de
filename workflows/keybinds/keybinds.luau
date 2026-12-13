@@ -74,6 +74,7 @@ type KylverActions = {
 type KylverApi = {
 	chord: (action_id: string, default_chord: string) -> string,
 	bind: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
+	bind_if_unbound: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
 	action: KylverActions,
 	defaults: { [string]: boolean | number | string },
 }
@@ -95,7 +96,7 @@ function Keybinds.setup(kylver: KylverApi)
 		command: string,
 		args: { [string]: LayoutValue }?
 	)
-		kylver.bind(chord, function(ctx)
+		kylver.bind_if_unbound(chord, function(ctx)
 			if is_scroll(ctx) then
 				return { kylver.action.layout_command(command, args) }
 			end
@@ -144,25 +145,25 @@ function Keybinds.setup(kylver: KylverApi)
 	end)
 
 	-- Arrow keys: spatial focus on `kylver.scroll`, incremental resize on other layouts
-	kylver.bind("Mod+Left", function(ctx)
+	kylver.bind_if_unbound("Mod+Left", function(ctx)
 		if is_scroll(ctx) then
 			return { kylver.action.focus_direction("left") }
 		end
 		return { kylver.action.resize_focused(-step, 0) }
 	end)
-	kylver.bind("Mod+Right", function(ctx)
+	kylver.bind_if_unbound("Mod+Right", function(ctx)
 		if is_scroll(ctx) then
 			return { kylver.action.focus_direction("right") }
 		end
 		return { kylver.action.resize_focused(step, 0) }
 	end)
-	kylver.bind("Mod+Up", function(ctx)
+	kylver.bind_if_unbound("Mod+Up", function(ctx)
 		if is_scroll(ctx) then
 			return { kylver.action.focus_direction("up") }
 		end
 		return { kylver.action.resize_focused(0, -step) }
 	end)
-	kylver.bind("Mod+Down", function(ctx)
+	kylver.bind_if_unbound("Mod+Down", function(ctx)
 		if is_scroll(ctx) then
 			return { kylver.action.focus_direction("down") }
 		end
@@ -170,56 +171,56 @@ function Keybinds.setup(kylver: KylverApi)
 	end)
 
 	-- Vim-style directional focus (spatial on `kylver.scroll`, cycle fallback elsewhere)
-	kylver.bind("Mod+H", function(_ctx)
+	kylver.bind_if_unbound("Mod+H", function(_ctx)
 		return { kylver.action.focus_direction("left") }
 	end)
-	kylver.bind("Mod+L", function(_ctx)
+	kylver.bind_if_unbound("Mod+L", function(_ctx)
 		return { kylver.action.focus_direction("right") }
 	end)
-	kylver.bind("Mod+J", function(_ctx)
+	kylver.bind_if_unbound("Mod+J", function(_ctx)
 		return { kylver.action.focus_direction("down") }
 	end)
-	kylver.bind("Mod+K", function(_ctx)
+	kylver.bind_if_unbound("Mod+K", function(_ctx)
 		return { kylver.action.focus_direction("up") }
 	end)
 
 	-- Directional window/column movement (Mod+Ctrl+HJKL and Mod+Ctrl+Arrows)
-	kylver.bind("Mod+Ctrl+H", function(_ctx)
+	kylver.bind_if_unbound("Mod+Ctrl+H", function(_ctx)
 		return { kylver.action.move_direction("left") }
 	end)
-	kylver.bind("Mod+Ctrl+L", function(_ctx)
+	kylver.bind_if_unbound("Mod+Ctrl+L", function(_ctx)
 		return { kylver.action.move_direction("right") }
 	end)
-	kylver.bind("Mod+Ctrl+J", function(_ctx)
+	kylver.bind_if_unbound("Mod+Ctrl+J", function(_ctx)
 		return { kylver.action.move_direction("down") }
 	end)
-	kylver.bind("Mod+Ctrl+K", function(_ctx)
+	kylver.bind_if_unbound("Mod+Ctrl+K", function(_ctx)
 		return { kylver.action.move_direction("up") }
 	end)
-	kylver.bind("Mod+Ctrl+Left", function(_ctx)
+	kylver.bind_if_unbound("Mod+Ctrl+Left", function(_ctx)
 		return { kylver.action.move_direction("left") }
 	end)
-	kylver.bind("Mod+Ctrl+Right", function(_ctx)
+	kylver.bind_if_unbound("Mod+Ctrl+Right", function(_ctx)
 		return { kylver.action.move_direction("right") }
 	end)
-	kylver.bind("Mod+Ctrl+Down", function(_ctx)
+	kylver.bind_if_unbound("Mod+Ctrl+Down", function(_ctx)
 		return { kylver.action.move_direction("down") }
 	end)
-	kylver.bind("Mod+Ctrl+Up", function(_ctx)
+	kylver.bind_if_unbound("Mod+Ctrl+Up", function(_ctx)
 		return { kylver.action.move_direction("up") }
 	end)
 
 	-- Vim-style resize aliases (Mod+Shift+H/J/K/L)
-	kylver.bind("Mod+Shift+H", function(_ctx)
+	kylver.bind_if_unbound("Mod+Shift+H", function(_ctx)
 		return { kylver.action.resize_focused(-step, 0) }
 	end)
-	kylver.bind("Mod+Shift+L", function(_ctx)
+	kylver.bind_if_unbound("Mod+Shift+L", function(_ctx)
 		return { kylver.action.resize_focused(step, 0) }
 	end)
-	kylver.bind("Mod+Shift+K", function(_ctx)
+	kylver.bind_if_unbound("Mod+Shift+K", function(_ctx)
 		return { kylver.action.resize_focused(0, -step) }
 	end)
-	kylver.bind("Mod+Shift+J", function(_ctx)
+	kylver.bind_if_unbound("Mod+Shift+J", function(_ctx)
 		return { kylver.action.resize_focused(0, step) }
 	end)
 
@@ -257,7 +258,7 @@ function Keybinds.setup(kylver: KylverApi)
 	kylver.bind(kylver.chord("window_toggle_fullscreen", "Mod+Shift+F"), function(_ctx)
 		return { kylver.action.toggle_fullscreen() }
 	end)
-	kylver.bind("Mod+V", function(_ctx)
+	kylver.bind_if_unbound("Mod+V", function(_ctx)
 		return { kylver.action.toggle_floating() }
 	end)
 	kylver.bind(kylver.chord("window_switch_float_tile", "Mod+Ctrl+V"), function(_ctx)
@@ -275,11 +276,11 @@ function Keybinds.setup(kylver: KylverApi)
 		return { kylver.action.focus_workspace_previous() }
 	end)
 	kylver.bind(kylver.chord("workspace_up", "Mod+Prior"), focus_ws_prev)
-	kylver.bind("Mod+Page_Up", focus_ws_prev)
-	kylver.bind("Mod+U", focus_ws_prev)
+	kylver.bind_if_unbound("Mod+Page_Up", focus_ws_prev)
+	kylver.bind_if_unbound("Mod+U", focus_ws_prev)
 	kylver.bind(kylver.chord("workspace_down", "Mod+Next"), focus_ws_next)
-	kylver.bind("Mod+Page_Down", focus_ws_next)
-	kylver.bind("Mod+I", focus_ws_next)
+	kylver.bind_if_unbound("Mod+Page_Down", focus_ws_next)
+	kylver.bind_if_unbound("Mod+I", focus_ws_next)
 
 	-- Move entire column between workspaces on `kylver.scroll`
 	bind_scroll_cmd("Mod+Ctrl+Prior", "move_column_to_workspace", { target = "up" })
@@ -288,10 +289,10 @@ function Keybinds.setup(kylver: KylverApi)
 	bind_scroll_cmd("Mod+Ctrl+Page_Down", "move_column_to_workspace", { target = "down" })
 
 	for ws = 1, 9 do
-		kylver.bind("Mod+" .. tostring(ws), function(_ctx)
+		kylver.bind_if_unbound("Mod+" .. tostring(ws), function(_ctx)
 			return { kylver.action.switch_workspace(ws) }
 		end)
-		kylver.bind("Mod+Shift+" .. tostring(ws), function(_ctx)
+		kylver.bind_if_unbound("Mod+Shift+" .. tostring(ws), function(_ctx)
 			return { kylver.action.move_to_workspace(ws) }
 		end)
 	end

@@ -818,12 +818,22 @@ impl ClipboardHistoryInner {
             None => (None, None),
         };
         let size_bytes = u64::try_from(bytes.len()).ok().filter(|&n| n > 0);
+        let path_str = file_path.to_string_lossy().into_owned();
 
         let (entry, updated) = {
             let _tx = self
                 .write_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_referenced = self
+                .entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|e| {
+                    e.entry_type == ClipboardEntryType::Image
+                        && e.path.as_deref() == Some(path_str.as_str())
+                });
             if self.persist_to_disk {
                 self.ensure_dirs()?;
                 write_file_atomic_private(&file_path, bytes)?;
@@ -834,31 +844,51 @@ impl ClipboardHistoryInner {
             } else {
                 None
             };
-            let generation = {
-                let mut g = self
-                    .generation
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *g = g.saturating_add(1);
-                *g
-            };
+            let next_generation = self
+                .generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .saturating_add(1);
 
             let mut entry = ClipboardEntry {
                 id: String::new(),
                 entry_type: ClipboardEntryType::Image,
                 text: None,
-                path: Some(file_path.to_string_lossy().into_owned()),
+                path: Some(path_str.clone()),
                 mime: Some(mime.trim().to_owned()),
                 captured_at: Some(Local::now().format("%A %H:%M").to_string()),
                 inode,
-                generation: Some(generation),
+                generation: Some(next_generation),
                 pinned: false,
                 width,
                 height,
                 size_bytes,
             };
             entry.id = entry.compute_id();
-            self.insert_entry_locked(entry)?
+            match self.insert_entry_locked(entry) {
+                Ok((entry, updated)) => {
+                    *self
+                        .generation
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = next_generation;
+                    if self.persist_to_disk
+                        && !was_referenced
+                        && !updated.iter().any(|e| {
+                            e.entry_type == ClipboardEntryType::Image
+                                && e.path.as_deref() == Some(path_str.as_str())
+                        })
+                    {
+                        let _ = fs::remove_file(&file_path);
+                    }
+                    (entry, updated)
+                }
+                Err(err) => {
+                    if self.persist_to_disk && !was_referenced {
+                        let _ = fs::remove_file(&file_path);
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.notify_subscribers(&updated);
         Ok(Some(entry))
@@ -1123,7 +1153,7 @@ impl ClipboardHistoryService {
         Ok(now_pinned)
     }
 
-    /// Deletes the entry with `id`, removes its image file if orphaned, and persists history.
+    /// Deletes the entry with `id`, persists history, and removes its image file if orphaned.
     ///
     /// # Errors
     /// Returns [`ServiceError`] if persisting the updated history fails.
@@ -1134,18 +1164,23 @@ impl ClipboardHistoryService {
                 .write_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let previous = self
-                .inner
-                .entries
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let mut updated = previous.clone();
-            let before = updated.len();
-            updated.retain(|e| e.id != id);
-            let removed = updated.len() != before;
+            let change = {
+                let guard = self
+                    .inner
+                    .entries
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.iter().any(|e| e.id == id) {
+                    let previous = guard.clone();
+                    let next: Vec<ClipboardEntry> =
+                        guard.iter().filter(|e| e.id != id).cloned().collect();
+                    Some((previous, next))
+                } else {
+                    None
+                }
+            };
 
-            if removed {
+            if let Some((previous, updated)) = change {
                 self.inner.persist_entries_locked(&updated)?;
                 {
                     let mut guard = self
@@ -1172,7 +1207,7 @@ impl ClipboardHistoryService {
     }
 
     /// Clears unpinned clipboard history entries while preserving pinned entries and their image
-    /// blobs, deleting orphaned unpinned images and persisting the updated list.
+    /// blobs, persists the updated list, and deletes orphaned unpinned images.
     ///
     /// Equivalent to [`Self::clear_with_options`]`(false)`.
     ///
@@ -1182,7 +1217,7 @@ impl ClipboardHistoryService {
         self.clear_with_options(false)
     }
 
-    /// Clears clipboard history entries, deleting orphaned images and persisting the updated list.
+    /// Clears clipboard history entries, persists the updated list, and deletes orphaned images.
     ///
     /// - When `include_pinned` is `false`, all pinned entries (and their on-disk image blobs) are
     ///   preserved while all unpinned entries and unreferenced image blobs are removed.
@@ -2363,5 +2398,155 @@ mod tests {
         // History entry was still recorded immediately before external wl-copy timed out.
         assert_eq!(hang_svc.list().len(), 1);
         assert_eq!(hang_svc.list()[0].text.as_deref(), Some("99"));
+    }
+
+    #[test]
+    fn concurrent_list_never_observes_unpersisted_entries() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ClipboardHistoryPaths::from_root(dir.path().to_path_buf());
+        let max_entries = 128;
+        let total_writes = 64;
+        let svc = Arc::new(ClipboardHistoryService::offline(paths.clone(), max_entries));
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(3));
+
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let svc = Arc::clone(&svc);
+            let paths = paths.clone();
+            let done = Arc::clone(&done);
+            let start = Arc::clone(&start);
+            readers.push(thread::spawn(move || {
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    let in_memory = svc.list();
+                    let on_disk =
+                        ClipboardHistoryService::offline(paths.clone(), max_entries).list();
+                    let disk_ids: HashSet<&str> =
+                        on_disk.iter().map(|entry| entry.id.as_str()).collect();
+                    for entry in &in_memory {
+                        assert!(
+                            disk_ids.contains(entry.id.as_str()),
+                            "in-memory entry {:?} was visible before being persisted to disk",
+                            entry.text
+                        );
+                    }
+                }
+            }));
+        }
+
+        start.wait();
+        for i in 0..total_writes {
+            svc.record_text(&format!("entry-{i}"), &["text/plain"])
+                .expect("record text");
+        }
+        done.store(true, Ordering::Release);
+
+        for reader in readers {
+            reader.join().expect("reader thread");
+        }
+
+        let final_mem = svc.list();
+        let final_disk = ClipboardHistoryService::offline(paths, max_entries).list();
+        assert_eq!(final_mem.len(), total_writes);
+        assert_eq!(final_mem, final_disk);
+    }
+
+    #[test]
+    fn persist_failure_preserves_in_memory_state_and_image_blobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ClipboardHistoryPaths::from_root(dir.path().to_path_buf());
+        let svc = ClipboardHistoryService::offline(paths.clone(), 2);
+
+        let notifications = Arc::new(AtomicUsize::new(0));
+        svc.subscribe({
+            let n = Arc::clone(&notifications);
+            move |_| {
+                n.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let img1_bytes = b"existing-image-payload";
+        let img1 = svc
+            .record_image("image/png", img1_bytes, &["image/png"])
+            .expect("img1")
+            .expect("recorded");
+        let img1_path = PathBuf::from(img1.path.as_deref().expect("img1 path"));
+        assert!(img1_path.exists());
+
+        let _text1 = svc
+            .record_text("initial-text", &["text/plain"])
+            .expect("text1")
+            .expect("recorded");
+
+        let expected = svc.list();
+        assert_eq!(expected.len(), 2);
+        let notifications_before_failures = notifications.load(Ordering::SeqCst);
+
+        // Replace clipboard-history.json with a directory so atomic rename fails deterministically.
+        fs::remove_file(&paths.history_file).expect("remove history file");
+        fs::create_dir(&paths.history_file).expect("create blocking directory");
+
+        // 1. Inserting text that would evict img1 fails without touching memory or img1's blob.
+        assert!(svc.record_text("evicting-text", &["text/plain"]).is_err());
+        assert_eq!(svc.list(), expected);
+        assert!(
+            img1_path.exists(),
+            "existing image blob must remain intact on failed text insert"
+        );
+
+        // 2. Inserting a new image fails without touching memory, existing blobs, or leaking the new blob.
+        let new_img_bytes = b"unpersisted-new-image";
+        let new_img_path = paths
+            .image_dir
+            .join(format!("{}.png", sha256_hex(new_img_bytes)));
+        assert!(
+            svc.record_image("image/png", new_img_bytes, &["image/png"])
+                .is_err()
+        );
+        assert_eq!(svc.list(), expected);
+        assert!(
+            img1_path.exists(),
+            "existing image blob must remain intact on failed image insert"
+        );
+        assert!(
+            !new_img_path.exists(),
+            "newly written unreferenced image blob must be cleaned up when persist fails"
+        );
+
+        // 3. Re-recording an already-referenced image fails without deleting its existing blob.
+        assert!(
+            svc.record_image("image/png", img1_bytes, &["image/png"])
+                .is_err()
+        );
+        assert_eq!(svc.list(), expected);
+        assert!(
+            img1_path.exists(),
+            "already-referenced image blob must not be deleted when re-record persist fails"
+        );
+
+        // 4. Deleting img1 fails without mutating memory or removing img1's blob.
+        assert!(svc.delete_entry(&img1.id).is_err());
+        assert_eq!(svc.list(), expected);
+        assert!(
+            img1_path.exists(),
+            "image blob must remain intact when delete_entry persist fails"
+        );
+
+        // 5. Clearing history fails without mutating memory or removing img1's blob.
+        assert!(svc.clear().is_err());
+        assert_eq!(svc.list(), expected);
+        assert!(
+            img1_path.exists(),
+            "image blob must remain intact when clear persist fails"
+        );
+
+        assert_eq!(
+            notifications.load(Ordering::SeqCst),
+            notifications_before_failures,
+            "subscribers must not be notified when persistence fails"
+        );
     }
 }

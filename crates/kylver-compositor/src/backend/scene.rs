@@ -6925,11 +6925,18 @@ mod tests {
             .expect("readback display");
 
         // Background corner pixel at bottom-right (away from the default `(0, 0)` software cursor)
-        // must match theme `surface.base` (dark slate).
+        // must match theme `surface.base` (arctic dusk maritime slate `#283641`).
         let bg = pixel_at(&display_rgba, out_w, out_w - 3, out_h - 3);
+        let expected_bg = kylver_tokens::SemanticTokens::default().surface.base;
+        let exp_r = (expected_bg.r * 255.0).round() as u8;
+        let exp_g = (expected_bg.g * 255.0).round() as u8;
+        let exp_b = (expected_bg.b * 255.0).round() as u8;
         assert!(
-            bg[0] < 40 && bg[1] < 40 && bg[2] < 50 && bg[3] == 255,
-            "bg={bg:?}"
+            bg[0].abs_diff(exp_r) <= 3
+                && bg[1].abs_diff(exp_g) <= 3
+                && bg[2].abs_diff(exp_b) <= 3
+                && bg[3] == 255,
+            "bg={bg:?}, expected≈[{exp_r}, {exp_g}, {exp_b}, 255]"
         );
 
         // Frosted green panel interior at (210, 110) must be visibly greenish (different from bg).
@@ -6989,7 +6996,9 @@ mod tests {
                 .expect("readback filtered");
         let cap_px_filtered = pixel_at(&filtered_rgba, out_w, 260, 25);
         assert!(
-            cap_px_filtered[0] < 50 && cap_px_filtered[1] < 50,
+            cap_px_filtered[0].abs_diff(exp_r) <= 3
+                && cap_px_filtered[1].abs_diff(exp_g) <= 3
+                && cap_px_filtered[2].abs_diff(exp_b) <= 3,
             "capture-overlay must be excluded when exclude_capture_ui=true, got {cap_px_filtered:?}"
         );
         let glass_px_filtered = pixel_at(&filtered_rgba, out_w, 210, 110);

@@ -1,7 +1,8 @@
 --!strict
 
 -- Bundled `kylver.dwindle` layout plugin.
--- Recursively splits the remaining workspace region along its longer axis (BSP / Fibonacci spiral).
+-- Recursively splits the remaining workspace region along its longer axis (BSP / Fibonacci spiral)
+-- for tiled windows, and layers pinned floating windows cleanly above the tiled layer.
 
 type Rect = {
 	x: number,
@@ -15,6 +16,8 @@ type Anchor = {
 	y: number,
 }
 
+type DecorationStyle = "none" | "tiling_border" | "tab_strip" | "floating_titlebar"
+
 type WindowPose = {
 	rect: Rect,
 	scale: number?,
@@ -22,7 +25,9 @@ type WindowPose = {
 	rotation: number?,
 	z_index: number?,
 	opacity: number?,
-	decorations: string?,
+	decorations: DecorationStyle?,
+	hidden: boolean?,
+	hover_focusable: boolean?,
 }
 
 type LayoutWindow = {
@@ -31,9 +36,15 @@ type LayoutWindow = {
 	focused: boolean,
 	weight: number,
 	committed: { width: number, height: number },
+	app_id: string,
+	title: string,
+	floating: boolean,
+	fullscreen: boolean,
+	floating_rect: Rect?,
 }
 
 type LayoutContext = {
+	workspace: number,
 	output: { width: number, height: number },
 	gaps: { outer: number, inner: number, top_inset: number? },
 	master_ratio: number,
@@ -59,8 +70,7 @@ local DwindleLayout = {}
 
 function DwindleLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 	local poses: { [number]: WindowPose } = {}
-	local count = #ctx.windows
-	if count == 0 then
+	if #ctx.windows == 0 then
 		return poses
 	end
 
@@ -70,85 +80,145 @@ function DwindleLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 	local outer = math.max(0, ctx.gaps.outer)
 	local inner = math.max(0, ctx.gaps.inner)
 
-	local rx = outer
-	local ry = top_inset + outer
-	local rw = math.max(1, ctx.output.width - outer * 2)
-	local rh = math.max(1, ctx.output.height - top_inset - outer * 2)
+	local origin_y = top_inset + outer
+	local usable_w = math.max(1, ctx.output.width - outer * 2)
+	local usable_h = math.max(1, ctx.output.height - top_inset - outer * 2)
 
-	local min_ratio = if type(ctx.defaults.min_split_ratio) == "number"
-		then ctx.defaults.min_split_ratio
-		else 0.20
-	local max_ratio = if type(ctx.defaults.max_split_ratio) == "number"
-		then ctx.defaults.max_split_ratio
-		else 0.80
-	local subsplit = if type(ctx.defaults.subsplit_ratio) == "number"
-		then clamp(ctx.defaults.subsplit_ratio, min_ratio, max_ratio)
-		else 0.50
-
-	for i = 1, count do
+	local tiled: { LayoutWindow } = {}
+	local floating: { LayoutWindow } = {}
+	for i = 1, #ctx.windows do
 		local win = ctx.windows[i]
-		if i == count then
-			poses[win.id] = {
+		if win.floating then
+			table.insert(floating, win)
+		else
+			table.insert(tiled, win)
+		end
+	end
+
+	local count = #tiled
+	if count > 0 then
+		local rx = outer
+		local ry = origin_y
+		local rw = usable_w
+		local rh = usable_h
+
+		local min_ratio = if type(ctx.defaults.min_split_ratio) == "number"
+			then ctx.defaults.min_split_ratio
+			else 0.20
+		local max_ratio = if type(ctx.defaults.max_split_ratio) == "number"
+			then ctx.defaults.max_split_ratio
+			else 0.80
+		local subsplit = if type(ctx.defaults.subsplit_ratio) == "number"
+			then clamp(ctx.defaults.subsplit_ratio, min_ratio, max_ratio)
+			else 0.50
+
+		for i = 1, count do
+			local win = tiled[i]
+			if i == count then
+				poses[win.id] = {
+					rect = {
+						x = rx,
+						y = ry,
+						width = math.max(1, rw),
+						height = math.max(1, rh),
+					},
+					scale = 1.0,
+					anchor = { x = 0.5, y = 0.5 },
+					rotation = 0.0,
+					z_index = i - 1,
+					opacity = 1.0,
+					decorations = "tiling_border",
+					hover_focusable = true,
+				}
+				break
+			end
+
+			local ratio = if i == 1
+				then clamp(ctx.master_ratio, min_ratio, max_ratio)
+				else subsplit
+
+			if rw >= rh then
+				local avail_w = math.max(2, rw - inner)
+				local first_w = clamp(round(avail_w * ratio), 1, avail_w - 1)
+				local rest_w = math.max(1, avail_w - first_w)
+				poses[win.id] = {
+					rect = {
+						x = rx,
+						y = ry,
+						width = first_w,
+						height = math.max(1, rh),
+					},
+					scale = 1.0,
+					anchor = { x = 0.0, y = 0.5 },
+					rotation = 0.0,
+					z_index = i - 1,
+					opacity = 1.0,
+					decorations = "tiling_border",
+					hover_focusable = true,
+				}
+				rx = rx + first_w + inner
+				rw = rest_w
+			else
+				local avail_h = math.max(2, rh - inner)
+				local first_h = clamp(round(avail_h * ratio), 1, avail_h - 1)
+				local rest_h = math.max(1, avail_h - first_h)
+				poses[win.id] = {
+					rect = {
+						x = rx,
+						y = ry,
+						width = math.max(1, rw),
+						height = first_h,
+					},
+					scale = 1.0,
+					anchor = { x = 0.5, y = 0.0 },
+					rotation = 0.0,
+					z_index = i - 1,
+					opacity = 1.0,
+					decorations = "tiling_border",
+					hover_focusable = true,
+				}
+				ry = ry + first_h + inner
+				rh = rest_h
+			end
+		end
+	end
+
+	-- Pinned floating windows sit above the tiled layer.
+	local float_count = #floating
+	if float_count > 0 then
+		local float_base_z = math.max(100, count + 10)
+		local default_fw = clamp(round(usable_w * 0.65), math.min(160, usable_w), usable_w)
+		local default_fh = clamp(round(usable_h * 0.68), math.min(120, usable_h), usable_h)
+		for idx = 1, float_count do
+			local win = floating[idx]
+			local is_focused = win.focused or (win.id == ctx.focused_id)
+			local rect: Rect
+			if win.floating_rect ~= nil then
 				rect = {
-					x = rx,
-					y = ry,
-					width = math.max(1, rw),
-					height = math.max(1, rh),
-				},
+					x = win.floating_rect.x,
+					y = win.floating_rect.y,
+					width = math.max(1, win.floating_rect.width),
+					height = math.max(1, win.floating_rect.height),
+				}
+			else
+				rect = {
+					x = outer + round((usable_w - default_fw) * 0.5),
+					y = origin_y + round((usable_h - default_fh) * 0.5),
+					width = default_fw,
+					height = default_fh,
+				}
+			end
+
+			poses[win.id] = {
+				rect = rect,
 				scale = 1.0,
 				anchor = { x = 0.5, y = 0.5 },
 				rotation = 0.0,
-				z_index = i - 1,
+				z_index = if is_focused then float_base_z + float_count + 10 else float_base_z + idx - 1,
 				opacity = 1.0,
-				decorations = "tiling_border",
+				decorations = "floating_titlebar",
+				hover_focusable = true,
 			}
-			break
-		end
-
-		local ratio = if i == 1
-			then clamp(ctx.master_ratio, min_ratio, max_ratio)
-			else subsplit
-
-		if rw >= rh then
-			local avail_w = math.max(2, rw - inner)
-			local first_w = clamp(round(avail_w * ratio), 1, avail_w - 1)
-			local rest_w = math.max(1, avail_w - first_w)
-			poses[win.id] = {
-				rect = {
-					x = rx,
-					y = ry,
-					width = first_w,
-					height = math.max(1, rh),
-				},
-				scale = 1.0,
-				anchor = { x = 0.0, y = 0.5 },
-				rotation = 0.0,
-				z_index = i - 1,
-				opacity = 1.0,
-				decorations = "tiling_border",
-			}
-			rx = rx + first_w + inner
-			rw = rest_w
-		else
-			local avail_h = math.max(2, rh - inner)
-			local first_h = clamp(round(avail_h * ratio), 1, avail_h - 1)
-			local rest_h = math.max(1, avail_h - first_h)
-			poses[win.id] = {
-				rect = {
-					x = rx,
-					y = ry,
-					width = math.max(1, rw),
-					height = first_h,
-				},
-				scale = 1.0,
-				anchor = { x = 0.5, y = 0.0 },
-				rotation = 0.0,
-				z_index = i - 1,
-				opacity = 1.0,
-				decorations = "tiling_border",
-			}
-			ry = ry + first_h + inner
-			rh = rest_h
 		end
 	end
 
