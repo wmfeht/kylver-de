@@ -54,7 +54,7 @@ use kylver_portal::{
 };
 use rustix::process::{Pid, Signal, getuid, kill_process};
 use tokio::{
-    sync::{Notify, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::{Instant, sleep, timeout},
 };
 use wayland_client::protocol::wl_output;
@@ -362,7 +362,7 @@ struct TestPortalPickerInterface {
     calls_count: Arc<AtomicUsize>,
     incoming_tx: mpsc::UnboundedSender<IncomingPickerCall>,
     cancelled_tx: mpsc::UnboundedSender<String>,
-    pending_cancel: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    pending_cancel: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
 }
 
 #[zbus::interface(name = "org.kylver.Shell.PortalPicker")]
@@ -401,11 +401,11 @@ impl TestPortalPickerInterface {
             .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
 
         self.calls_count.fetch_add(1, Ordering::SeqCst);
-        let cancel_notify = Arc::new(Notify::new());
+        let (cancel_tx, cancel_rx) = oneshot::channel();
         self.pending_cancel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(request_id.clone(), Arc::clone(&cancel_notify));
+            .insert(request_id.clone(), cancel_tx);
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.incoming_tx.send(IncomingPickerCall {
@@ -418,7 +418,7 @@ impl TestPortalPickerInterface {
 
         let result = tokio::select! {
             res = reply_rx => res.unwrap_or((false, "[]".to_owned(), false)),
-            () = cancel_notify.notified() => (false, "[]".to_owned(), false),
+            _ = cancel_rx => (false, "[]".to_owned(), false),
         };
 
         self.pending_cancel
@@ -450,13 +450,13 @@ impl TestPortalPickerInterface {
         }
 
         let _ = self.cancelled_tx.send(request_id.clone());
-        if let Some(notify) = self
+        if let Some(cancel_tx) = self
             .pending_cancel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&request_id)
         {
-            notify.notify_waiters();
+            let _ = cancel_tx.send(());
         }
         Ok(())
     }
@@ -601,18 +601,36 @@ impl ScreenCastMediaBackend for MockMediaBackend {
 }
 
 struct MockScreenshotProvider {
-    interactive_started: Arc<Notify>,
-    pick_started: Arc<Notify>,
+    interactive_started_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    pick_started_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     block_pick_until_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MockScreenshotProvider {
     fn new() -> Self {
         Self {
-            interactive_started: Arc::new(Notify::new()),
-            pick_started: Arc::new(Notify::new()),
+            interactive_started_tx: Arc::new(Mutex::new(None)),
+            pick_started_tx: Arc::new(Mutex::new(None)),
             block_pick_until_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    fn arm_interactive_started(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        *self
+            .interactive_started_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        rx
+    }
+
+    fn arm_pick_started(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        *self
+            .pick_started_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        rx
     }
 }
 
@@ -637,9 +655,15 @@ impl ScreenshotProvider for MockScreenshotProvider {
         &'a self,
         cancel_token: RequestCancelToken,
     ) -> ScreenshotFuture<'a, PathBuf> {
-        let started = Arc::clone(&self.interactive_started);
+        let started_tx = Arc::clone(&self.interactive_started_tx);
         Box::pin(async move {
-            started.notify_waiters();
+            if let Some(tx) = started_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(());
+            }
             cancel_token.cancelled().await;
             Err(ScreenshotError::Cancelled)
         })
@@ -649,10 +673,16 @@ impl ScreenshotProvider for MockScreenshotProvider {
         &'a self,
         cancel_token: RequestCancelToken,
     ) -> ScreenshotFuture<'a, (u8, u8, u8)> {
-        let started = Arc::clone(&self.pick_started);
+        let started_tx = Arc::clone(&self.pick_started_tx);
         let block = self.block_pick_until_cancel.load(Ordering::SeqCst);
         Box::pin(async move {
-            started.notify_waiters();
+            if let Some(tx) = started_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(());
+            }
             if block {
                 cancel_token.cancelled().await;
                 return Err(ScreenshotError::Cancelled);
@@ -1024,17 +1054,25 @@ async fn kylver_portal_binary_settings_sync_global_shortcuts_and_replace_on_priv
         "replacement kylver-portal must own a new unique bus name"
     );
 
-    let latest_scheme: OwnedValue = timeout(
-        RPC_TIMEOUT,
-        settings_proxy.call("Read", &(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY)),
-    )
-    .await
-    .expect("replacement Settings.Read timeout")
-    .expect("replacement Settings.Read");
-    assert_eq!(
-        u32::try_from(latest_scheme).expect("scheme u32"),
-        COLOR_SCHEME_PREFER_LIGHT
-    );
+    // Poll until the replacement instance's async compositor sync task pulls COLOR_SCHEME_PREFER_LIGHT.
+    let replace_sync_deadline = Instant::now() + RPC_TIMEOUT;
+    loop {
+        let latest_scheme: OwnedValue = timeout(
+            RPC_TIMEOUT,
+            settings_proxy.call("Read", &(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY)),
+        )
+        .await
+        .expect("replacement Settings.Read timeout")
+        .expect("replacement Settings.Read");
+        if u32::try_from(latest_scheme).expect("scheme u32") == COLOR_SCHEME_PREFER_LIGHT {
+            break;
+        }
+        assert!(
+            Instant::now() < replace_sync_deadline,
+            "replacement kylver-portal did not sync COLOR_SCHEME_PREFER_LIGHT from mock compositor"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
 
     // 8. Verify SIGTERM triggers clean exit with status 0.
     replacement_proc.send_sigterm();
@@ -1585,6 +1623,78 @@ async fn screencast_picker_restore_token_rotation_and_request_close_on_private_b
         .expect("start4 RPC");
     assert_eq!(st4_code, PORTAL_RESPONSE_CANCELLED);
 
+    // 11. Rightful owner (`com.obsproject.Studio`) MUST still be able to redeem token_2 without
+    //     opening the picker, proving the cross-app rejection did not revoke the owner's grant.
+    let sess5 =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/sc/s5").expect("s5");
+    let req_c5 =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/sc/c5").expect("c5");
+    let (c5, _): (u32, HashMap<String, OwnedValue>) = timeout(
+        RPC_TIMEOUT,
+        sc_proxy.call(
+            "CreateSession",
+            &(
+                req_c5,
+                sess5.clone(),
+                app_id,
+                &HashMap::<String, OwnedValue>::new(),
+            ),
+        ),
+    )
+    .await
+    .expect("CreateSession 5 timeout")
+    .expect("CreateSession 5 RPC");
+    assert_eq!(c5, PORTAL_RESPONSE_SUCCESS);
+
+    let req_s5 =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/sc/s5").expect("s5");
+    let (s5_code, _): (u32, HashMap<String, OwnedValue>) = timeout(
+        RPC_TIMEOUT,
+        sc_proxy.call(
+            "SelectSources",
+            &(req_s5, sess5.clone(), app_id, &sel_opts_token2),
+        ),
+    )
+    .await
+    .expect("SelectSources 5 timeout")
+    .expect("SelectSources 5 RPC");
+    assert_eq!(s5_code, PORTAL_RESPONSE_SUCCESS);
+
+    let req_st5 =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/sc/st5").expect("st5");
+    let (st5_code, st5_res): (u32, HashMap<String, OwnedValue>) = timeout(
+        RPC_TIMEOUT,
+        sc_proxy.call(
+            "Start",
+            &(
+                req_st5,
+                sess5.clone(),
+                app_id,
+                "",
+                &HashMap::<String, OwnedValue>::new(),
+            ),
+        ),
+    )
+    .await
+    .expect("Start 5 timeout")
+    .expect("Start 5 RPC");
+    assert_eq!(st5_code, PORTAL_RESPONSE_SUCCESS);
+    assert_eq!(
+        picker_calls_count.load(Ordering::SeqCst),
+        4,
+        "rightful owner redemption of token_2 must auto-match without opening the picker"
+    );
+    let token_3: String = st5_res
+        .get("restore_token")
+        .expect("rotated token_3")
+        .clone()
+        .try_into()
+        .expect("token_3 string");
+    assert_ne!(
+        token_2, token_3,
+        "rightful owner redemption must rotate token_2 to a fresh token_3"
+    );
+
     // Clean shutdown of sessions & watcher.
     sessions.close_all().await;
     session_watcher.shutdown().await;
@@ -1703,7 +1813,7 @@ async fn screenshot_pick_color_and_request_close_on_private_bus() {
     let req_cancel =
         OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/ss/cancel1")
             .expect("req_cancel");
-    let started_wait = provider.interactive_started.notified();
+    let started_rx = provider.arm_interactive_started();
     let ss_proxy_cancel = ss_proxy.clone();
     let req_for_call = req_cancel.clone();
     let interactive_task = tokio::spawn(async move {
@@ -1717,9 +1827,10 @@ async fn screenshot_pick_color_and_request_close_on_private_bus() {
             .await
     });
 
-    timeout(RPC_TIMEOUT, started_wait)
+    timeout(RPC_TIMEOUT, started_rx)
         .await
-        .expect("interactive screenshot did not start");
+        .expect("interactive screenshot did not start")
+        .expect("interactive started sender dropped");
 
     let req_proxy = zbus::proxy::Builder::<Proxy<'static>>::new(&client_conn)
         .destination(PORTAL_BUS_NAME)
@@ -1752,7 +1863,7 @@ async fn screenshot_pick_color_and_request_close_on_private_bus() {
     let req_pick_cancel =
         OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/ss/pick_cancel")
             .expect("req_pick_cancel");
-    let pick_started_wait = provider.pick_started.notified();
+    let pick_started_rx = provider.arm_pick_started();
     let ss_proxy_pick = ss_proxy.clone();
     let req_for_pick = req_pick_cancel.clone();
     let pick_task = tokio::spawn(async move {
@@ -1765,9 +1876,10 @@ async fn screenshot_pick_color_and_request_close_on_private_bus() {
             .await
     });
 
-    timeout(RPC_TIMEOUT, pick_started_wait)
+    timeout(RPC_TIMEOUT, pick_started_rx)
         .await
-        .expect("PickColor did not start");
+        .expect("PickColor did not start")
+        .expect("PickColor started sender dropped");
 
     let pick_req_proxy = zbus::proxy::Builder::<Proxy<'static>>::new(&client_conn)
         .destination(PORTAL_BUS_NAME)

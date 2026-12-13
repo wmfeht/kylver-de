@@ -585,8 +585,8 @@ mod tests {
         .expect("read D-Bus service file");
         let dbus_ini = parse_ini_strict(&dbus_raw).expect("parse D-Bus portal activation service");
         let dbus_svc = dbus_ini
-            .get("D-Bus Service")
-            .expect("[D-Bus Service] section");
+            .get("D-BUS Service")
+            .expect("[D-BUS Service] section");
         assert_eq!(
             dbus_svc.get("Name").map(String::as_str),
             Some(PORTAL_BUS_NAME)

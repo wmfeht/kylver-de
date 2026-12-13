@@ -1402,17 +1402,17 @@ mod tests {
         )
         .expect("read data/org.freedesktop.impl.portal.desktop.kylver.service");
         let portal_dbus = parse_ini_sections(&portal_dbus_raw);
-        assert!(portal_dbus.contains_key("D-Bus Service"));
+        assert!(portal_dbus.contains_key("D-BUS Service"));
         assert_eq!(
-            ini_values(&portal_dbus, "D-Bus Service", "Name"),
+            ini_values(&portal_dbus, "D-BUS Service", "Name"),
             vec![PORTAL_BUS_NAME]
         );
         assert_eq!(
-            ini_values(&portal_dbus, "D-Bus Service", "Exec"),
+            ini_values(&portal_dbus, "D-BUS Service", "Exec"),
             vec!["/usr/bin/kylver-portal"]
         );
         assert_eq!(
-            ini_values(&portal_dbus, "D-Bus Service", "SystemdService"),
+            ini_values(&portal_dbus, "D-BUS Service", "SystemdService"),
             vec!["xdg-desktop-portal-kylver.service"]
         );
 

@@ -1,4 +1,4 @@
-[D-Bus Service]
+[D-BUS Service]
 Name=org.freedesktop.impl.portal.desktop.kylver
 Exec=/usr/bin/kylver-portal
 SystemdService=xdg-desktop-portal-kylver.service
