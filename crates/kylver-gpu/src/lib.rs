@@ -23,8 +23,11 @@ pub use backdrop_blur::{
     MAX_SHADOW_RADIUS_PX, compute_scissor_rect, logical_rect_to_physical_transformed,
 };
 pub use capture_readback::{
-    AsyncCaptureReadback, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
-    CaptureSlotTicket, DEFAULT_CAPTURE_SLOT_COUNT, aligned_bytes_per_row,
+    AsyncCaptureReadback, CAPTURE_BLIT_WGSL, CaptureBlitPlan, CaptureBlitReport,
+    CaptureBlitStrategy, CaptureCropRect, CaptureDmabufFormat, CapturePixelFormat,
+    CaptureReadbackResult, CaptureSlotTicket, DEFAULT_CAPTURE_SLOT_COUNT, DmabufCaptureBlitter,
+    aligned_bytes_per_row, capture_dmabuf_formats_from_modifiers,
+    is_supported_capture_dmabuf_fourcc, select_capture_blit_plan, validate_capture_dmabuf_desc,
 };
 pub use client_import::{
     ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
@@ -53,8 +56,9 @@ pub use direct_scanout::{
     fullscreen_tolerance_for_scale,
 };
 pub use dmabuf_bridge::{
-    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
-    DmabufPanelTarget, ExportedDmabuf, PanelRenderOutput, PanelRenderTarget,
+    CaptureModifierCaps, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
+    DRM_FORMAT_MOD_LINEAR, DmabufPanelTarget, ExportedDmabuf, PanelRenderOutput, PanelRenderTarget,
+    capture_dst_acquire_barrier, capture_dst_release_barrier, validate_capture_modifier_props,
     wgpu_format_to_vk_and_drm,
 };
 pub use error::GpuError;

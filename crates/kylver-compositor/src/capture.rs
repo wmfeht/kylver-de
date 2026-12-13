@@ -1,14 +1,17 @@
 //! Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` protocol server.
 //!
-//! Provides two complementary capture paths sharing a single Stage B `wgpu` readback pipeline
-//! ([`kylver_gpu::AsyncCaptureReadback`], plus a deterministic headless fallback for integration
-//! tests):
-//! - **Native Kylver capture:** PNG screenshots (encoded on a worker thread with optional Wayland
-//!   clipboard copy via `wl-copy`) and hardware-accelerated H.264 MP4 recordings (`ffmpeg` with
-//!   `h264_nvenc` → `h264_vaapi` → `libx264` auto-detection and optional PipeWire/PulseAudio
+//! Provides two complementary capture paths sharing a single Stage B `wgpu` capture pipeline
+//! ([`kylver_gpu::DmabufCaptureBlitter`] for zero-copy GPU-to-DMA-BUF blits and
+//! [`kylver_gpu::AsyncCaptureReadback`] for `wl_shm` / PNG / video readback, plus a deterministic
+//! headless fallback for integration tests):
+//! - **Native Kylver capture:** PNG screenshots (encoded on a worker thread and published directly
+//!   to the compositor Wayland clipboard via [`KylverState::publish_compositor_clipboard`] with
+//!   zero external `wl-copy` dependency) and hardware-accelerated H.264 MP4 recordings (`ffmpeg`
+//!   with `h264_nvenc` → `h264_vaapi` → `libx264` auto-detection and optional PipeWire/PulseAudio
 //!   system/microphone audio).
-//! - **Standard `zwlr_screencopy_manager_v1` (v3):** Lets external Wayland utilities (`grim`,
-//!   color pickers, etc.) capture Kylver outputs and regions directly over Wayland `wl_shm`.
+//! - **Standard `zwlr_screencopy_manager_v1` (v3):** Lets privileged unsandboxed Wayland utilities
+//!   (`grim`, color pickers, recorders) capture specific Kylver `wl_output`s and regions via
+//!   zero-copy `linux_dmabuf` (on hardware Vulkan) or `wl_shm`.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -27,13 +30,17 @@ use std::{
 
 use chrono::Local;
 use image::{ImageBuffer, ImageFormat, Rgba};
-use kylver_core::{Size as CoreSize, WindowId};
-use kylver_gpu::{CaptureCropRect, MemfdPanelHost};
+use kylver_core::{OutputId, Size as CoreSize, WindowId};
+use kylver_gpu::{
+    CaptureCropRect, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DmabufPlaneDesc, MAX_DMABUF_PLANES,
+    MemfdPanelHost, OutputTransform, ScanoutDmabufDesc,
+};
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode,
     CaptureStatusSnapshot, CaptureTarget, WindowSummary,
 };
 use smithay::{
+    backend::allocator::Buffer as AllocatorBuffer,
     reexports::{
         wayland_protocols_wlr::screencopy::v1::server::{
             zwlr_screencopy_frame_v1::{self, Flags as ScreencopyFlags, ZwlrScreencopyFrameV1},
@@ -44,12 +51,14 @@ use smithay::{
             protocol::{wl_buffer::WlBuffer, wl_shm},
         },
     },
-    wayland::shm::with_buffer_contents_mut,
+    utils::{Clock, Monotonic},
+    wayland::{dmabuf::get_dmabuf, shm::with_buffer_contents_mut},
 };
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::scene::{StageBRenderOptions, StageBSceneHost},
+    backend::scene::{OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost},
+    output_registry::{ManagedOutput, OutputRegistry},
     state::KylverState,
 };
 
@@ -86,11 +95,13 @@ struct PendingScreenshot {
     include_cursor: bool,
     copy_to_clipboard: bool,
     save_path: PathBuf,
-    wayland_display: String,
 }
 
 struct ScreencopyFrameSpec {
     resource: ZwlrScreencopyFrameV1,
+    target_output_id: OutputId,
+    target_output_name: String,
+    output_size: (u32, u32),
     region: [i32; 4],
     overlay_cursor: bool,
     pending_buffer: Option<WlBuffer>,
@@ -102,7 +113,7 @@ enum AsyncCaptureCompletion {
         path: String,
         width: u32,
         height: u32,
-        copied_to_clipboard: bool,
+        png_bytes: Option<Vec<u8>>,
     },
     RecordingFinished {
         path: String,
@@ -196,6 +207,14 @@ impl CaptureManager {
                 .any(|f| f.pending_buffer.is_some())
     }
 
+    /// Returns `true` if any ready `zwlr_screencopy_frame_v1` targets `output_id`.
+    #[must_use]
+    pub fn has_pending_screencopy_for_output(&self, output_id: OutputId) -> bool {
+        self.screencopy_frames
+            .values()
+            .any(|f| f.target_output_id == output_id && f.pending_buffer.is_some())
+    }
+
     /// Returns `true` if the active screen recording is due to capture a frame right now.
     #[must_use]
     pub fn recording_frame_due(&self) -> bool {
@@ -269,7 +288,7 @@ impl CaptureManager {
         action: CaptureAction,
         output_size: CoreSize,
         windows: &[WindowSummary],
-        wayland_display: &str,
+        _wayland_display: &str,
         headless: bool,
     ) -> Result<CaptureActionOutcome, String> {
         match action {
@@ -313,7 +332,6 @@ impl CaptureManager {
                     include_cursor,
                     copy_to_clipboard,
                     save_path: path,
-                    wayland_display: wayland_display.to_owned(),
                 });
                 info!(
                     path = %path_str,
@@ -590,31 +608,37 @@ impl CaptureManager {
         None
     }
 
-    /// Drains async completion messages from PNG encoder and `ffmpeg` writer threads.
+    /// Drains async completion messages from PNG encoder and `ffmpeg` writer threads without
+    /// publishing clipboard payloads (reporting `copied_to_clipboard = false` for standalone
+    /// manager callers).
     ///
-    /// Returns any [`CaptureEventPayload`] events that should be sent to `kylver-shell`.
+    /// Compositor threads should call [`KylverState::poll_capture_completions`] (which delegates
+    /// to [`KylverState::drain_capture_completions`] and publishes PNG screenshots natively via
+    /// [`KylverState::publish_compositor_clipboard`]).
     pub fn poll_completions(&mut self) -> Vec<CaptureEventPayload> {
+        self.poll_completions_with_clipboard(|_| false)
+    }
+
+    /// Drains async completion messages from PNG encoder and `ffmpeg` writer threads, invoking
+    /// `publish_clipboard` for any screenshot requesting clipboard publication and reporting the
+    /// exact boolean result in [`CaptureEventPayload::ScreenshotSaved::copied_to_clipboard`].
+    pub fn poll_completions_with_clipboard<F>(
+        &mut self,
+        mut publish_clipboard: F,
+    ) -> Vec<CaptureEventPayload>
+    where
+        F: FnMut(Vec<u8>) -> bool,
+    {
         let mut events = Vec::new();
-
-        // Check if active recording process exited prematurely.
-        if let Some(rec) = &self.active_recording
-            && !rec.alive.load(Ordering::Relaxed)
-            && let Some(mut dead) = self.active_recording.take()
-        {
-            drop(dead.frame_tx.take());
-            if let Some(worker) = dead.worker.take() {
-                let _ = worker.join();
-            }
-        }
-
-        while let Ok(msg) = self.async_rx.try_recv() {
+        for msg in self.drain_raw_completions() {
             match msg {
                 AsyncCaptureCompletion::ScreenshotSaved {
                     path,
                     width,
                     height,
-                    copied_to_clipboard,
+                    png_bytes,
                 } => {
+                    let copied_to_clipboard = png_bytes.is_some_and(&mut publish_clipboard);
                     self.last_screenshot_path = Some(path.clone());
                     events.push(CaptureEventPayload::ScreenshotSaved {
                         path,
@@ -655,9 +679,32 @@ impl CaptureManager {
         events
     }
 
+    fn drain_raw_completions(&mut self) -> Vec<AsyncCaptureCompletion> {
+        // Check if active recording process exited prematurely.
+        if let Some(rec) = &self.active_recording
+            && !rec.alive.load(Ordering::Relaxed)
+            && let Some(mut dead) = self.active_recording.take()
+        {
+            drop(dead.frame_tx.take());
+            if let Some(worker) = dead.worker.take() {
+                let _ = worker.join();
+            }
+        }
+
+        let mut drained = Vec::new();
+        while let Ok(msg) = self.async_rx.try_recv() {
+            drained.push(msg);
+        }
+        drained
+    }
+
     /// Executes pending screenshots, `zwlr_screencopy` frames, and recording ticks deterministically
     /// in `--backend headless` (without a Vulkan/GPU context).
     pub fn process_headless_captures(&mut self) {
+        self.process_headless_captures_with_outputs(None);
+    }
+
+    fn process_headless_captures_with_outputs(&mut self, outputs: Option<&OutputRegistry>) {
         if !self.has_work_due() {
             return;
         }
@@ -672,8 +719,7 @@ impl CaptureManager {
                 w,
                 h,
                 req.save_path,
-                false, // never invoke host wl-copy during headless runs
-                req.wayland_display,
+                req.copy_to_clipboard,
                 self.async_tx.clone(),
             );
         }
@@ -691,6 +737,26 @@ impl CaptureManager {
                 continue;
             };
             if !spec.resource.is_alive() {
+                continue;
+            }
+            if let Some(registry) = outputs
+                && registry
+                    .get(spec.target_output_id)
+                    .is_none_or(|out| !out.enabled)
+            {
+                debug!(
+                    output = %spec.target_output_name,
+                    "failing headless zwlr_screencopy frame: target output is no longer active"
+                );
+                spec.resource.failed();
+                continue;
+            }
+            if get_dmabuf(&buffer).is_ok() {
+                warn!(
+                    output = %spec.target_output_name,
+                    "rejecting DMA-BUF zwlr_screencopy buffer in headless mode without GPU context"
+                );
+                spec.resource.failed();
                 continue;
             }
             let w = u32::try_from(spec.region[2].max(1)).unwrap_or(1);
@@ -741,19 +807,91 @@ impl Drop for CaptureManager {
 }
 
 impl KylverState {
+    /// Drains async capture completions on the compositor thread, publishing screenshot PNG bytes
+    /// natively via [`Self::publish_compositor_clipboard`] before returning [`CaptureEventPayload`]
+    /// notifications for `kylver-shell`.
+    pub fn drain_capture_completions(&mut self) -> Vec<CaptureEventPayload> {
+        let raw = self.capture.drain_raw_completions();
+        let mut events = Vec::with_capacity(raw.len());
+        for msg in raw {
+            match msg {
+                AsyncCaptureCompletion::ScreenshotSaved {
+                    path,
+                    width,
+                    height,
+                    png_bytes,
+                } => {
+                    let copied_to_clipboard = png_bytes.is_some_and(|bytes| {
+                        self.publish_compositor_clipboard(vec![("image/png".to_owned(), bytes)])
+                    });
+                    self.capture.last_screenshot_path = Some(path.clone());
+                    events.push(CaptureEventPayload::ScreenshotSaved {
+                        path,
+                        width,
+                        height,
+                        copied_to_clipboard,
+                    });
+                }
+                AsyncCaptureCompletion::RecordingFinished {
+                    path,
+                    duration_ms,
+                    frames,
+                    width,
+                    height,
+                    error,
+                } => {
+                    if let Some(err) = error {
+                        warn!(path = %path, error = %err, "ffmpeg screen recording exited with error");
+                        events.push(CaptureEventPayload::Error { message: err });
+                    } else {
+                        self.capture.last_recording_path = Some(path.clone());
+                        debug!(
+                            path = %path,
+                            duration_ms,
+                            frames,
+                            width,
+                            height,
+                            "ffmpeg recording file finalized"
+                        );
+                    }
+                }
+                AsyncCaptureCompletion::Error { message } => {
+                    warn!(error = %message, "capture worker error");
+                    events.push(CaptureEventPayload::Error { message });
+                }
+            }
+        }
+        events
+    }
+
+    /// Executes pending headless screenshots, `zwlr_screencopy` frames (validating active
+    /// `wl_output` liveness), and recording ticks in `--backend headless`.
+    pub fn process_headless_captures(&mut self) {
+        if self.core.is_locked() {
+            if let Some(ev) = self.capture.abort_all_for_session_lock() {
+                self.shell.send_capture_event(&ev);
+            }
+            return;
+        }
+        let mut capture = std::mem::take(&mut self.capture);
+        capture.process_headless_captures_with_outputs(Some(&self.outputs));
+        self.capture = capture;
+    }
+
     /// Executes any due Stage B `wgpu` captures (screenshots, `zwlr_screencopy_v1`, and active
-    /// screen recording frames) using [`StageBSceneHost`] and [`kylver_gpu::AsyncCaptureReadback`].
+    /// screen recording frames) using [`StageBSceneHost`], [`kylver_gpu::DmabufCaptureBlitter`],
+    /// and [`kylver_gpu::AsyncCaptureReadback`].
     ///
     /// - Reuses `rendered_output` directly (zero redundant full-scene re-render) whenever no
-    ///   capture UI (`capture-overlay`, `capture-hud`) is visible, `rendered_output` supports
-    ///   [`wgpu::TextureUsages::COPY_SRC`], the capture is not single-window isolated, and cursor
-    ///   inclusion matches `include_software_cursor`.
+    ///   capture UI (`capture-overlay`, `capture-hud`) is visible, `rendered_output` matches the
+    ///   target output and supports the required usages, the capture is not single-window
+    ///   isolated, and cursor inclusion matches `include_software_cursor`.
     /// - Otherwise renders a capture-filtered frame (`exclude_capture_ui: true`) into a pooled
-    ///   offscreen `Rgba8Unorm` capture texture on `scene` before reading back.
-    /// - Uses synchronous [`kylver_gpu::AsyncCaptureReadback::read_region_sync`] for instant
-    ///   screenshots and `zwlr_screencopy_v1`, and non-blocking async staging copies
-    ///   (`encode_copy` / `begin_map` / `try_poll_ready`) for active recordings so VSync never
-    ///   stalls.
+    ///   offscreen `Rgba8Unorm` capture texture on `scene`.
+    /// - Fulfills client DMA-BUF `zwlr_screencopy_v1` buffers via zero-copy
+    ///   [`kylver_gpu::DmabufCaptureBlitter`] (zero CPU readback), falls back cleanly to
+    ///   [`kylver_gpu::AsyncCaptureReadback::read_region_sync`] for `wl_shm` and PNG screenshots,
+    ///   and uses non-blocking async staging copies for active recordings so VSync never stalls.
     pub fn process_wgpu_captures(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -761,45 +899,89 @@ impl KylverState {
         rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
         include_software_cursor: bool,
     ) {
-        let has_in_flight_async = scene.capture_readback.in_flight_count() > 0;
-        if !self.capture.has_work_due() && !has_in_flight_async {
+        let rendered_output_id = rendered_output.map(|_| {
+            self.primary_output()
+                .map_or_else(|| self.core.focused_output(), |out| out.id)
+        });
+        self.process_wgpu_captures_for_output(
+            scene,
+            panel_host,
+            rendered_output_id,
+            rendered_output,
+            include_software_cursor,
+            true,
+        );
+    }
+
+    /// Multi-output aware Stage B `wgpu` capture execution entrypoint.
+    ///
+    /// When `process_primary_work` is `true`, drains screenshots, active recording frames, and
+    /// all ready `zwlr_screencopy_v1` frames (reusing `rendered_output` when `rendered_output_id`
+    /// matches each frame's `target_output_id`). When `process_primary_work` is `false` (for
+    /// secondary DRM output slots), fulfills only ready `zwlr_screencopy_v1` frames targeting
+    /// `rendered_output_id` so they reuse that output's rendered scanout texture with zero
+    /// re-render.
+    pub fn process_wgpu_captures_for_output(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output_id: Option<OutputId>,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        include_software_cursor: bool,
+        process_primary_work: bool,
+    ) {
+        let has_in_flight_async =
+            process_primary_work && scene.capture_readback.in_flight_count() > 0;
+        let has_due = if process_primary_work {
+            self.capture.has_work_due()
+        } else {
+            rendered_output_id
+                .is_some_and(|oid| self.capture.has_pending_screencopy_for_output(oid))
+        };
+        if !has_due && !has_in_flight_async {
             return;
         }
 
         // Move `CaptureManager` out temporarily to avoid simultaneous `&mut self` and
-        // `&mut self.capture` borrows while calling `StageBSceneHost::render_frame_into_view`.
+        // `&mut self.capture` borrows while calling `StageBSceneHost::render_output_frame_into_view`.
         let mut capture = std::mem::take(&mut self.capture);
         capture.process_wgpu_captures_inner(
             self,
             scene,
             panel_host,
+            rendered_output_id,
             rendered_output,
             include_software_cursor,
+            process_primary_work,
         );
         self.capture = capture;
     }
 }
 
 impl CaptureManager {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal capture dispatcher threads state, scene host, panel host, optional rendered output id/texture, cursor flag, and primary-work flag"
+    )]
     fn process_wgpu_captures_inner(
         &mut self,
         state: &mut KylverState,
         scene: &mut StageBSceneHost,
         panel_host: &mut MemfdPanelHost,
+        rendered_output_id: Option<OutputId>,
         rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
         include_software_cursor: bool,
+        process_primary_work: bool,
     ) {
-        // 0. Always drain any previously submitted non-blocking async recording readbacks first.
-        self.drain_async_wgpu_recording_frames(panel_host, scene);
+        if process_primary_work {
+            // 0. Always drain any previously submitted non-blocking async recording readbacks first.
+            self.drain_async_wgpu_recording_frames(panel_host, scene);
+        }
 
         if state.core.is_locked() {
             if let Some(ev) = self.abort_all_for_session_lock() {
                 state.shell.send_capture_event(&ev);
             }
-            return;
-        }
-
-        if !self.has_work_due() {
             return;
         }
 
@@ -809,48 +991,56 @@ impl CaptureManager {
         let output_dims = (out_w, out_h);
 
         // 1. Drain pending instant screenshots synchronously via `read_region_sync`.
-        let screenshots = std::mem::take(&mut self.pending_screenshots);
-        for req in screenshots {
-            let crop = clamp_region_to_crop(req.region, out_w, out_h);
-            let opts = StageBRenderOptions {
-                include_cursor: req.include_cursor,
-                exclude_capture_ui: true,
-                only_window: req.only_window,
-                target_source_key: None,
-            };
-            match scene.capture_region_sync_for_state(
-                state,
-                panel_host,
-                rendered_output,
-                output_dims,
-                crop,
-                opts,
-                include_software_cursor,
-            ) {
-                Ok(result) => {
-                    spawn_png_encoder_worker(
-                        result.rgba,
-                        result.width,
-                        result.height,
-                        req.save_path,
-                        req.copy_to_clipboard,
-                        req.wayland_display,
-                        self.async_tx.clone(),
-                    );
-                }
-                Err(err) => {
-                    let _ = self.async_tx.send(AsyncCaptureCompletion::Error {
-                        message: format!("wgpu screenshot capture failed: {err}"),
-                    });
+        if process_primary_work {
+            let screenshots = std::mem::take(&mut self.pending_screenshots);
+            for req in screenshots {
+                let crop = clamp_region_to_crop(req.region, out_w, out_h);
+                let opts = StageBRenderOptions {
+                    include_cursor: req.include_cursor,
+                    exclude_capture_ui: true,
+                    only_window: req.only_window,
+                    target_source_key: None,
+                };
+                match scene.capture_region_sync_for_state(
+                    state,
+                    panel_host,
+                    rendered_output,
+                    output_dims,
+                    crop,
+                    opts,
+                    include_software_cursor,
+                ) {
+                    Ok(result) => {
+                        spawn_png_encoder_worker(
+                            result.rgba,
+                            result.width,
+                            result.height,
+                            req.save_path,
+                            req.copy_to_clipboard,
+                            self.async_tx.clone(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = self.async_tx.send(AsyncCaptureCompletion::Error {
+                            message: format!("wgpu screenshot capture failed: {err}"),
+                        });
+                    }
                 }
             }
         }
 
-        // 2. Fulfill pending `zwlr_screencopy_frame_v1` requests synchronously.
+        // 2. Fulfill pending `zwlr_screencopy_frame_v1` requests synchronously (zero-copy DMA-BUF
+        //    when client supplied a linux-dmabuf wl_buffer, else wl_shm readback).
         let ready_ids: Vec<ScreencopyFrameId> = self
             .screencopy_frames
             .iter()
-            .filter_map(|(&id, spec)| spec.pending_buffer.is_some().then_some(id))
+            .filter_map(|(&id, spec)| {
+                let _ = spec.pending_buffer.as_ref()?;
+                if !process_primary_work && rendered_output_id != Some(spec.target_output_id) {
+                    return None;
+                }
+                Some(id)
+            })
             .collect();
         for id in ready_ids {
             let Some(mut spec) = self.screencopy_frames.remove(&id) else {
@@ -862,37 +1052,89 @@ impl CaptureManager {
             if !spec.resource.is_alive() {
                 continue;
             }
-            let crop = clamp_region_to_crop(spec.region, out_w, out_h);
+            let Some(target_spec) = state
+                .outputs
+                .get(spec.target_output_id)
+                .filter(|out| out.enabled)
+                .map(output_render_target_spec)
+            else {
+                debug!(
+                    output = %spec.target_output_name,
+                    "failing zwlr_screencopy frame: target wl_output is no longer active"
+                );
+                spec.resource.failed();
+                continue;
+            };
+
+            let (target_w, target_h) = target_spec.physical_size;
+            if (target_w, target_h) != spec.output_size {
+                debug!(
+                    output = %spec.target_output_name,
+                    expected = ?spec.output_size,
+                    actual = ?(target_w, target_h),
+                    "failing zwlr_screencopy frame: target output resized before copy"
+                );
+                spec.resource.failed();
+                continue;
+            }
+            let crop = clamp_region_to_crop(spec.region, target_w, target_h);
             let opts = StageBRenderOptions {
                 include_cursor: spec.overlay_cursor,
                 exclude_capture_ui: true,
                 only_window: None,
                 target_source_key: None,
             };
-            match scene.capture_region_sync_for_state(
-                state,
-                panel_host,
-                rendered_output,
-                output_dims,
-                crop,
-                opts,
-                include_software_cursor,
-            ) {
-                Ok(result) => {
-                    fulfill_screencopy_frame(
-                        &spec.resource,
-                        &buffer,
-                        &result.rgba,
-                        result.width,
-                        result.height,
-                        spec.with_damage,
+
+            match get_dmabuf(&buffer) {
+                Ok(dmabuf) => {
+                    fulfill_screencopy_dmabuf_frame(
+                        state,
+                        scene,
+                        panel_host,
+                        rendered_output,
+                        rendered_output_id,
+                        target_spec,
+                        crop,
+                        opts,
+                        include_software_cursor,
+                        &spec,
+                        dmabuf,
                     );
                 }
-                Err(err) => {
-                    warn!(error = %err, "zwlr_screencopy wgpu capture failed");
-                    spec.resource.failed();
-                }
+                Err(_) => match scene.capture_region_sync_for_output(
+                    state,
+                    panel_host,
+                    rendered_output,
+                    rendered_output_id,
+                    target_spec,
+                    crop,
+                    opts,
+                    include_software_cursor,
+                ) {
+                    Ok(result) => {
+                        fulfill_screencopy_frame(
+                            &spec.resource,
+                            &buffer,
+                            &result.rgba,
+                            result.width,
+                            result.height,
+                            spec.with_damage,
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            output = %spec.target_output_name,
+                            error = %err,
+                            "zwlr_screencopy wgpu wl_shm capture failed"
+                        );
+                        spec.resource.failed();
+                    }
+                },
             }
+        }
+
+        if !process_primary_work {
+            return;
         }
 
         // 3. Queue a non-blocking async staging copy for the active recording if a frame is due.
@@ -1162,7 +1404,6 @@ fn spawn_png_encoder_worker(
     height: u32,
     save_path: PathBuf,
     copy_to_clipboard: bool,
-    wayland_display: String,
     tx: mpsc::Sender<AsyncCaptureCompletion>,
 ) {
     let _ = thread::Builder::new()
@@ -1192,44 +1433,13 @@ fn spawn_png_encoder_worker(
                 });
                 return;
             }
-            let copied = if copy_to_clipboard {
-                copy_png_to_wayland_clipboard(&png_bytes, &wayland_display)
-            } else {
-                false
-            };
             let _ = tx.send(AsyncCaptureCompletion::ScreenshotSaved {
                 path: save_path.to_string_lossy().into_owned(),
                 width,
                 height,
-                copied_to_clipboard: copied,
+                png_bytes: copy_to_clipboard.then_some(png_bytes),
             });
         });
-}
-
-fn copy_png_to_wayland_clipboard(png_bytes: &[u8], wayland_display: &str) -> bool {
-    if wayland_display.is_empty() {
-        return false;
-    }
-    let mut cmd = Command::new("wl-copy");
-    cmd.args(["--type", "image/png"])
-        .env("WAYLAND_DISPLAY", wayland_display)
-        .env_remove("WAYLAND_SOCKET")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        debug!("wl-copy not available; skipping PNG clipboard copy");
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(png_bytes).is_err()
-    {
-        return false;
-    }
-    // `wl-copy` forks a background daemon immediately after EOF on stdin, so waiting briefly
-    // reaps the parent process cleanly without blocking.
-    let _ = child.wait();
-    true
 }
 
 fn probe_ffmpeg_encoder() -> String {
@@ -1445,6 +1655,180 @@ fn run_ffmpeg_writer_thread(
     });
 }
 
+fn output_render_target_spec(managed: &ManagedOutput) -> OutputRenderTargetSpec {
+    let scale =
+        f32::from(u16::try_from(managed.info.scale_120.clamp(60, 480)).unwrap_or(120)) / 120.0;
+    OutputRenderTargetSpec {
+        output_id: managed.id,
+        logical_rect: managed.logical_rect,
+        physical_size: (managed.info.width.max(1), managed.info.height.max(1)),
+        scale,
+        transform: OutputTransform::from_quarter_turns(managed.info.transform),
+        mirror_source: managed.mirror_of,
+        color_matrix: None,
+    }
+}
+
+/// Validates an output-local logical capture region `(x, y, width, height)` against
+/// `logical_size` and scales it into output-local physical pixels within `physical_size`.
+///
+/// Returns `None` if `width <= 0 || height <= 0`, if `(x, y)` is negative, or if the region
+/// extends outside `[0..logical_size.width, 0..logical_size.height]` (including overflow).
+#[must_use]
+pub(crate) fn validate_and_scale_screencopy_region(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    logical_size: CoreSize,
+    physical_size: (u32, u32),
+) -> Option<[i32; 4]> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let log_w = i64::from(logical_size.width.max(1));
+    let log_h = i64::from(logical_size.height.max(1));
+    let x0 = i64::from(x);
+    let y0 = i64::from(y);
+    let x1 = x0.checked_add(i64::from(width))?;
+    let y1 = y0.checked_add(i64::from(height))?;
+    if x0 < 0 || y0 < 0 || x1 > log_w || y1 > log_h {
+        return None;
+    }
+
+    let phys_w = i64::from(physical_size.0.max(1));
+    let phys_h = i64::from(physical_size.1.max(1));
+    if phys_w == log_w && phys_h == log_h {
+        return Some([x, y, width, height]);
+    }
+
+    let px0 = ((x0 * phys_w) / log_w).clamp(0, phys_w - 1);
+    let py0 = ((y0 * phys_h) / log_h).clamp(0, phys_h - 1);
+    let px1 = ((x1 * phys_w + log_w - 1) / log_w).clamp(px0 + 1, phys_w);
+    let py1 = ((y1 * phys_h + log_h - 1) / log_h).clamp(py0 + 1, phys_h);
+    Some([
+        i32::try_from(px0).ok()?,
+        i32::try_from(py0).ok()?,
+        i32::try_from(px1 - px0).ok()?,
+        i32::try_from(py1 - py0).ok()?,
+    ])
+}
+
+fn monotonic_timestamp_parts() -> (u32, u32, u32) {
+    let now = Duration::from(Clock::<Monotonic>::new().now());
+    let secs = now.as_secs();
+    let tv_sec_hi = (secs >> 32) as u32;
+    let tv_sec_lo = (secs & 0xffff_ffff) as u32;
+    let tv_nsec = now.subsec_nanos();
+    (tv_sec_hi, tv_sec_lo, tv_nsec)
+}
+
+fn emit_screencopy_ready(
+    resource: &ZwlrScreencopyFrameV1,
+    width: u32,
+    height: u32,
+    with_damage: bool,
+) {
+    resource.flags(ScreencopyFlags::empty());
+    if with_damage && resource.version() >= 2 {
+        resource.damage(0, 0, width, height);
+    }
+    let (tv_sec_hi, tv_sec_lo, tv_nsec) = monotonic_timestamp_parts();
+    resource.ready(tv_sec_hi, tv_sec_lo, tv_nsec);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zero-copy DMA-BUF screencopy fulfillment threads compositor state, scene host, panel host, rendered output, target spec, crop, options, cursor flag, frame spec, and validated Dmabuf"
+)]
+fn fulfill_screencopy_dmabuf_frame(
+    state: &mut KylverState,
+    scene: &mut StageBSceneHost,
+    panel_host: &mut MemfdPanelHost,
+    rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+    rendered_output_id: Option<OutputId>,
+    target_spec: OutputRenderTargetSpec,
+    crop: CaptureCropRect,
+    opts: StageBRenderOptions,
+    include_software_cursor: bool,
+    spec: &ScreencopyFrameSpec,
+    dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
+) {
+    let Ok(buf_w) = u32::try_from(dmabuf.size().w) else {
+        spec.resource.failed();
+        return;
+    };
+    let Ok(buf_h) = u32::try_from(dmabuf.size().h) else {
+        spec.resource.failed();
+        return;
+    };
+    if buf_w != crop.width || buf_h != crop.height {
+        warn!(
+            output = %spec.target_output_name,
+            buf_w,
+            buf_h,
+            expected_w = crop.width,
+            expected_h = crop.height,
+            "failing zwlr_screencopy DMA-BUF frame: buffer size mismatch"
+        );
+        spec.resource.failed();
+        return;
+    }
+
+    let num_planes = dmabuf.num_planes();
+    if num_planes == 0 || num_planes > MAX_DMABUF_PLANES {
+        warn!(
+            output = %spec.target_output_name,
+            num_planes,
+            "failing zwlr_screencopy DMA-BUF frame: unsupported plane count"
+        );
+        spec.resource.failed();
+        return;
+    }
+
+    let mut planes = Vec::with_capacity(num_planes);
+    for ((fd, offset), stride) in dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()) {
+        planes.push(DmabufPlaneDesc { fd, offset, stride });
+    }
+    if planes.len() != num_planes {
+        spec.resource.failed();
+        return;
+    }
+
+    let fmt = dmabuf.format();
+    let dst_desc = ScanoutDmabufDesc {
+        width: buf_w,
+        height: buf_h,
+        fourcc: fmt.code as u32,
+        modifier: u64::from(fmt.modifier),
+        planes: &planes,
+    };
+
+    match scene.capture_dmabuf_for_output(
+        state,
+        panel_host,
+        rendered_output,
+        rendered_output_id,
+        target_spec,
+        crop,
+        opts,
+        include_software_cursor,
+        &dst_desc,
+    ) {
+        Ok(_report) => {
+            emit_screencopy_ready(&spec.resource, crop.width, crop.height, spec.with_damage);
+        }
+        Err(err) => {
+            warn!(
+                output = %spec.target_output_name,
+                error = %err,
+                "zwlr_screencopy zero-copy DMA-BUF blit failed"
+            );
+            spec.resource.failed();
+        }
+    }
+}
+
 fn fulfill_screencopy_frame(
     resource: &ZwlrScreencopyFrameV1,
     buffer: &WlBuffer,
@@ -1455,18 +1839,7 @@ fn fulfill_screencopy_frame(
 ) {
     match write_rgba_to_shm_argb8888(buffer, rgba, width, height) {
         Ok(()) => {
-            resource.flags(ScreencopyFlags::empty());
-            if with_damage && resource.version() >= 2 {
-                resource.damage(0, 0, width, height);
-            }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            let secs = now.as_secs();
-            let tv_sec_hi = (secs >> 32) as u32;
-            let tv_sec_lo = (secs & 0xffff_ffff) as u32;
-            let tv_nsec = now.subsec_nanos();
-            resource.ready(tv_sec_hi, tv_sec_lo, tv_nsec);
+            emit_screencopy_ready(resource, width, height, with_damage);
         }
         Err(err) => {
             warn!(error = %err, "failed to copy captured pixels into zwlr_screencopy wl_shm buffer");
@@ -1586,31 +1959,26 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
         _dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        let out_size = state.core.output_size();
-        let out_w = out_size.width.max(1);
-        let out_h = out_size.height.max(1);
-
-        let (frame_new, overlay_cursor, region) = match request {
+        let (frame_new, overlay_cursor, output, requested_region) = match request {
             zwlr_screencopy_manager_v1::Request::CaptureOutput {
                 frame,
                 overlay_cursor,
-                output: _,
-            } => (frame, overlay_cursor != 0, [0, 0, out_w, out_h]),
+                output,
+            } => (frame, overlay_cursor != 0, output, None),
             zwlr_screencopy_manager_v1::Request::CaptureOutputRegion {
                 frame,
                 overlay_cursor,
-                output: _,
+                output,
                 x,
                 y,
                 width,
                 height,
-            } => {
-                let x0 = x.clamp(0, out_w - 1);
-                let y0 = y.clamp(0, out_h - 1);
-                let x1 = x.saturating_add(width).clamp(x0 + 1, out_w);
-                let y1 = y.saturating_add(height).clamp(y0 + 1, out_h);
-                (frame, overlay_cursor != 0, [x0, y0, x1 - x0, y1 - y0])
-            }
+            } => (
+                frame,
+                overlay_cursor != 0,
+                output,
+                Some((x, y, width, height)),
+            ),
             zwlr_screencopy_manager_v1::Request::Destroy | _ => return,
         };
 
@@ -1621,12 +1989,69 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
             frame_res.failed();
             return;
         }
+
+        let Some(managed) = state
+            .outputs
+            .output_by_resource(&output)
+            .filter(|out| out.enabled)
+        else {
+            debug!("rejecting zwlr_screencopy_v1 request: wl_output is inactive or unknown");
+            frame_res.failed();
+            return;
+        };
+
+        let target_output_id = managed.id;
+        let target_output_name = managed.info.name.clone();
+        let output_size = (managed.info.width.max(1), managed.info.height.max(1));
+        let logical_size = managed.logical_size();
+        let region = match requested_region {
+            None => {
+                let Ok(phys_w) = i32::try_from(output_size.0) else {
+                    frame_res.failed();
+                    return;
+                };
+                let Ok(phys_h) = i32::try_from(output_size.1) else {
+                    frame_res.failed();
+                    return;
+                };
+                [0, 0, phys_w, phys_h]
+            }
+            Some((x, y, width, height)) => {
+                let Some(validated) = validate_and_scale_screencopy_region(
+                    x,
+                    y,
+                    width,
+                    height,
+                    logical_size,
+                    output_size,
+                ) else {
+                    debug!(
+                        output = %target_output_name,
+                        x,
+                        y,
+                        width,
+                        height,
+                        ?logical_size,
+                        "rejecting zwlr_screencopy_v1 request: region is invalid or out of bounds"
+                    );
+                    frame_res.failed();
+                    return;
+                };
+                validated
+            }
+        };
+
         let width = u32::try_from(region[2].max(1)).unwrap_or(1);
         let height = u32::try_from(region[3].max(1)).unwrap_or(1);
         let stride = width.saturating_mul(4);
 
         frame_res.buffer(wl_shm::Format::Argb8888, width, height, stride);
         if frame_res.version() >= 3 {
+            for fmt in state.capture_dmabuf_formats() {
+                if matches!(fmt.fourcc, DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888) {
+                    frame_res.linux_dmabuf(fmt.fourcc, width, height);
+                }
+            }
             frame_res.buffer_done();
         }
 
@@ -1634,6 +2059,9 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
             id,
             ScreencopyFrameSpec {
                 resource: frame_res,
+                target_output_id,
+                target_output_name,
+                output_size,
                 region,
                 overlay_cursor,
                 pending_buffer: None,
@@ -1793,5 +2221,937 @@ mod tests {
             }
             other => panic!("expected ScreenshotSaved event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_and_scale_screencopy_region_checks_bounds_and_scales_hidpi() {
+        // 1x scale exact match.
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                10,
+                20,
+                100,
+                50,
+                CoreSize::new(1920, 1080),
+                (1920, 1080),
+            ),
+            Some([10, 20, 100, 50])
+        );
+        // 2x HiDPI scale maps logical region into physical pixels.
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                10,
+                20,
+                100,
+                50,
+                CoreSize::new(1920, 1080),
+                (3840, 2160),
+            ),
+            Some([20, 40, 200, 100])
+        );
+        // Zero/negative sizes, negative origin, out-of-bounds, and overflow all return None.
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                0,
+                0,
+                0,
+                10,
+                CoreSize::new(1280, 720),
+                (1280, 720)
+            ),
+            None
+        );
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                0,
+                0,
+                10,
+                -5,
+                CoreSize::new(1280, 720),
+                (1280, 720)
+            ),
+            None
+        );
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                -1,
+                0,
+                10,
+                10,
+                CoreSize::new(1280, 720),
+                (1280, 720)
+            ),
+            None
+        );
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                1200,
+                0,
+                100,
+                10,
+                CoreSize::new(1280, 720),
+                (1280, 720)
+            ),
+            None
+        );
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                i32::MAX,
+                0,
+                10,
+                10,
+                CoreSize::new(1280, 720),
+                (1280, 720)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn zwlr_screencopy_honors_wl_output_blocks_sandboxed_advertises_dmabuf_and_fulfills_shm() {
+        use std::{
+            io::{Read, Seek, SeekFrom},
+            os::{fd::AsFd, unix::net::UnixStream},
+            sync::Mutex,
+        };
+
+        use kylver_gpu::{CaptureDmabufFormat, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR};
+        use kylver_protocol::ipc::OutputSummary;
+        use smithay::{
+            backend::allocator::{Format, Fourcc, Modifier},
+            reexports::wayland_server::{Display, Resource as _},
+        };
+        use wayland_client::backend::{
+            Backend, ObjectData, ObjectId as ClientObjectId,
+            protocol::{Argument, Message},
+        };
+        use wayland_client::{
+            Connection, Dispatch as ClientDispatch, Proxy, QueueHandle,
+            protocol::{
+                wl_buffer as c_wl_buffer, wl_output as c_wl_output, wl_registry,
+                wl_shm as c_wl_shm, wl_shm_pool as c_wl_shm_pool,
+            },
+        };
+        use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+            zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+        };
+
+        use crate::state::ClientState;
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-sc-wp05-5".to_owned(),
+            CoreSize::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+        // Enable zwp_linux_dmabuf_v1 with linear ARGB8888 so we can construct a real client
+        // DMA-BUF wl_buffer to verify clean DMA-BUF rejection/routing in headless mode.
+        state.init_dmabuf(
+            [Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            }],
+            None,
+        );
+
+        let hdmi_id = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            make: "Test".to_owned(),
+            model: "Secondary".to_owned(),
+            description: "Test Secondary".to_owned(),
+            x: 1280,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            transform: 0,
+            enabled: true,
+            focused: false,
+            active_workspace: 2,
+            ..OutputSummary::default()
+        });
+
+        #[derive(Default)]
+        struct FrameLog {
+            shm_buffer: Option<(u32, u32, u32)>,
+            dmabuf_events: Vec<(u32, u32, u32)>,
+            buffer_done: bool,
+            ready_ts: Option<(u32, u32, u32)>,
+            failed: bool,
+        }
+        struct FrameObjData(Arc<Mutex<FrameLog>>);
+        impl ObjectData for FrameObjData {
+            fn event(
+                self: Arc<Self>,
+                _backend: &Backend,
+                msg: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<Arc<dyn ObjectData>> {
+                let mut log = self.0.lock().expect("lock frame log");
+                match msg.opcode {
+                    0 => {
+                        if let [
+                            Argument::Uint(_fmt),
+                            Argument::Uint(w),
+                            Argument::Uint(h),
+                            Argument::Uint(stride),
+                        ] = msg.args.as_slice()
+                        {
+                            log.shm_buffer = Some((*w, *h, *stride));
+                        }
+                    }
+                    2 => {
+                        if let [Argument::Uint(hi), Argument::Uint(lo), Argument::Uint(nsec)] =
+                            msg.args.as_slice()
+                        {
+                            log.ready_ts = Some((*hi, *lo, *nsec));
+                        }
+                    }
+                    3 => log.failed = true,
+                    5 => {
+                        // linux_dmabuf(format, width, height)
+                        if let [Argument::Uint(fmt), Argument::Uint(w), Argument::Uint(h)] =
+                            msg.args.as_slice()
+                        {
+                            log.dmabuf_events.push((*fmt, *w, *h));
+                        }
+                    }
+                    6 => log.buffer_done = true,
+                    _ => {}
+                }
+                None
+            }
+            fn destroyed(&self, _: ClientObjectId) {}
+        }
+
+        struct NoopObjData;
+        impl ObjectData for NoopObjData {
+            fn event(
+                self: Arc<Self>,
+                _: &Backend,
+                _: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<Arc<dyn ObjectData>> {
+                None
+            }
+            fn destroyed(&self, _: ClientObjectId) {}
+        }
+
+        #[derive(Default)]
+        struct ProbeClient {
+            shm: Option<c_wl_shm::WlShm>,
+            dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+            outputs: Vec<(c_wl_output::WlOutput, Option<String>)>,
+            sc_global: Option<(u32, u32)>,
+        }
+        impl ClientDispatch<wl_registry::WlRegistry, ()> for ProbeClient {
+            fn event(
+                s: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_shm" => s.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                        "zwp_linux_dmabuf_v1" => {
+                            s.dmabuf = Some(reg.bind(name, version.min(4), qh, ()));
+                        }
+                        "wl_output" => {
+                            let idx = s.outputs.len();
+                            let out = reg.bind(name, version.min(4), qh, idx);
+                            s.outputs.push((out, None));
+                        }
+                        "zwlr_screencopy_manager_v1" => {
+                            s.sc_global = Some((name, version.min(3)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl ClientDispatch<c_wl_shm::WlShm, ()> for ProbeClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_shm_pool::WlShmPool, ()> for ProbeClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_buffer::WlBuffer, ()> for ProbeClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                _: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for ProbeClient {
+            fn event(
+                _: &mut Self,
+                _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+                _: zwp_linux_dmabuf_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ()> for ProbeClient {
+            fn event(
+                _: &mut Self,
+                _: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+                _: zwp_linux_buffer_params_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_output::WlOutput, usize> for ProbeClient {
+            fn event(
+                s: &mut Self,
+                _: &c_wl_output::WlOutput,
+                ev: c_wl_output::Event,
+                idx: &usize,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_wl_output::Event::Name { name } = ev
+                    && let Some(slot) = s.outputs.get_mut(*idx)
+                {
+                    slot.1 = Some(name);
+                }
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<ProbeClient>,
+                    client: &mut ProbeClient| {
+            for _ in 0..8 {
+                conn.flush().expect("flush");
+                display.dispatch_clients(state).expect("srv dispatch");
+                display.flush_clients().expect("srv flush");
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                queue.dispatch_pending(client).expect("cli dispatch");
+            }
+        };
+
+        // 1. Insert normal client first so we have a real `creator_client_id` for the sandboxed
+        //    security context client.
+        let (srv_sock, cli_sock) = UnixStream::pair().expect("normal pair");
+        let cli_handle = display
+            .handle()
+            .insert_client(srv_sock, Arc::new(ClientState::default()))
+            .expect("insert normal client");
+
+        // Sandboxed client MUST NOT see `zwlr_screencopy_manager_v1`.
+        let (sb_srv, sb_cli) = UnixStream::pair().expect("sandbox pair");
+        let _sb_handle = display
+            .handle()
+            .insert_client(
+                sb_srv,
+                Arc::new(ClientState::sandboxed(
+                    smithay::wayland::security_context::SecurityContext {
+                        sandbox_engine: Some("flatpak".to_owned()),
+                        app_id: Some("org.example.Sandboxed".to_owned()),
+                        instance_id: None,
+                        creator_client_id: cli_handle.id(),
+                    },
+                )),
+            )
+            .expect("insert sandboxed client");
+        let sb_conn = Connection::from_socket(sb_cli).expect("sb conn");
+        let mut sb_queue = sb_conn.new_event_queue::<ProbeClient>();
+        let _sb_reg = sb_conn.display().get_registry(&sb_queue.handle(), ());
+        let mut sb_client = ProbeClient::default();
+        pump(
+            &mut display,
+            &mut state,
+            &sb_conn,
+            &mut sb_queue,
+            &mut sb_client,
+        );
+        assert!(
+            sb_client.sc_global.is_none(),
+            "sandboxed client must not see zwlr_screencopy_manager_v1"
+        );
+
+        // 2. Normal client binds `zwlr_screencopy_manager_v1` v3 and both `wl_output`s.
+        let conn = Connection::from_socket(cli_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<ProbeClient>();
+        let qh = queue.handle();
+        let reg = conn.display().get_registry(&qh, ());
+        let mut client = ProbeClient::default();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let (sc_name, sc_ver) = client.sc_global.expect("screencopy global");
+        assert_eq!(sc_ver, 3);
+        let hdmi_out = client
+            .outputs
+            .iter()
+            .find_map(|(o, name)| (name.as_deref() == Some("HDMI-A-1")).then(|| o.clone()))
+            .expect("HDMI-A-1 wl_output bound");
+
+        let backend = conn.backend();
+        let mgr_id = backend
+            .send_request(
+                Message {
+                    sender_id: reg.id(),
+                    opcode: 0,
+                    args: [
+                        Argument::Uint(sc_name),
+                        Argument::Str(Some(Box::new(
+                            std::ffi::CString::new("zwlr_screencopy_manager_v1").expect("cstr"),
+                        ))),
+                        Argument::Uint(sc_ver),
+                        Argument::NewId(ClientObjectId::null()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(NoopObjData)),
+                Some((ZwlrScreencopyManagerV1::interface(), sc_ver)),
+            )
+            .expect("bind screencopy manager");
+
+        // 3. With empty `capture_dmabuf_formats()`, `capture_output(HDMI-A-1)` advertises
+        //    HDMI-A-1's 1920x1080 dimensions (NOT primary 1280x720!) and zero linux_dmabuf events.
+        let full_log = Arc::new(Mutex::new(FrameLog::default()));
+        let _full_frame = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id.clone(),
+                    opcode: 0, // capture_output
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0),
+                        Argument::Object(hdmi_out.id()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(FrameObjData(Arc::clone(&full_log)))),
+                Some((ZwlrScreencopyFrameV1::interface(), sc_ver)),
+            )
+            .expect("capture_output HDMI-A-1");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        {
+            let log = full_log.lock().expect("lock full_log");
+            assert_eq!(log.shm_buffer, Some((1920, 1080, 1920 * 4)));
+            assert!(log.dmabuf_events.is_empty());
+            assert!(log.buffer_done);
+            assert!(!log.failed);
+        }
+
+        // 4. With GPU DMA-BUF capture formats populated, v3 advertises ARGB8888 + XRGB8888
+        //    `linux_dmabuf` events before `buffer_done`, and `wl_shm` copy succeeds on HDMI-A-1!
+        state.set_capture_dmabuf_formats(vec![
+            CaptureDmabufFormat {
+                fourcc: DRM_FORMAT_ARGB8888,
+                modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+            },
+            CaptureDmabufFormat {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+            },
+            CaptureDmabufFormat {
+                fourcc: DRM_FORMAT_ABGR8888,
+                modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+            },
+        ]);
+        let reg_log = Arc::new(Mutex::new(FrameLog::default()));
+        let reg_frame = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id.clone(),
+                    opcode: 1, // capture_output_region
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0),
+                        Argument::Object(hdmi_out.id()),
+                        Argument::Int(1400), // valid on HDMI-A-1 (1920px wide), out-of-bounds on 1280px primary!
+                        Argument::Int(100),
+                        Argument::Int(64),
+                        Argument::Int(48),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(FrameObjData(Arc::clone(&reg_log)))),
+                Some((ZwlrScreencopyFrameV1::interface(), sc_ver)),
+            )
+            .expect("capture_output_region HDMI-A-1");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        {
+            let log = reg_log.lock().expect("lock reg_log");
+            assert_eq!(log.shm_buffer, Some((64, 48, 64 * 4)));
+            assert_eq!(
+                log.dmabuf_events,
+                vec![(DRM_FORMAT_ARGB8888, 64, 48), (DRM_FORMAT_XRGB8888, 64, 48),]
+            );
+            assert!(log.buffer_done);
+            assert!(!log.failed);
+        }
+
+        // Supply a wl_shm buffer and verify fulfillment delivers monotonic Ready + pixels.
+        let shm = client.shm.as_ref().expect("wl_shm").clone();
+        let buf_len = (64 * 48 * 4) as usize;
+        let mut shm_file = tempfile::tempfile().expect("shm file");
+        shm_file.write_all(&vec![0_u8; buf_len]).expect("zero shm");
+        shm_file.flush().expect("flush shm");
+        let pool = shm.create_pool(shm_file.as_fd(), buf_len as i32, &qh, ());
+        let shm_buf = pool.create_buffer(0, 64, 48, 64 * 4, c_wl_shm::Format::Argb8888, &qh, ());
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: reg_frame,
+                    opcode: 0, // copy
+                    args: [Argument::Object(shm_buf.id())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send copy");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        state.process_headless_captures();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        {
+            let log = reg_log.lock().expect("lock reg_log after copy");
+            assert!(log.ready_ts.is_some(), "expected Ready event");
+            assert!(!log.failed);
+        }
+        shm_file.seek(SeekFrom::Start(0)).expect("seek shm");
+        let mut out_px = vec![0_u8; buf_len];
+        shm_file.read_exact(&mut out_px).expect("read shm");
+        assert_eq!(out_px[3], 255, "captured ARGB8888 pixel must be opaque");
+
+        // 5. Out-of-bounds region fails immediately.
+        let oob_log = Arc::new(Mutex::new(FrameLog::default()));
+        let _oob_frame = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id.clone(),
+                    opcode: 1,
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0),
+                        Argument::Object(hdmi_out.id()),
+                        Argument::Int(1900),
+                        Argument::Int(0),
+                        Argument::Int(64),
+                        Argument::Int(48),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(FrameObjData(Arc::clone(&oob_log)))),
+                Some((ZwlrScreencopyFrameV1::interface(), sc_ver)),
+            )
+            .expect("capture_output_region OOB");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            oob_log.lock().expect("oob").failed,
+            "out-of-bounds region must emit failed() immediately"
+        );
+
+        // 6. Client submitting a DMA-BUF wl_buffer in headless mode (no GPU) cleanly receives
+        //    `failed()` rather than panicking or misrouting into `wl_shm`.
+        let dmabuf_log = Arc::new(Mutex::new(FrameLog::default()));
+        let dmabuf_frame = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id.clone(),
+                    opcode: 1,
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0),
+                        Argument::Object(hdmi_out.id()),
+                        Argument::Int(0),
+                        Argument::Int(0),
+                        Argument::Int(32),
+                        Argument::Int(24),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(FrameObjData(Arc::clone(&dmabuf_log)))),
+                Some((ZwlrScreencopyFrameV1::interface(), sc_ver)),
+            )
+            .expect("capture_output_region for dmabuf rejection");
+        let dmabuf_mgr = client.dmabuf.as_ref().expect("zwp_linux_dmabuf_v1").clone();
+        let params = dmabuf_mgr.create_params(&qh, ());
+        let dummy_fd = tempfile::tempfile().expect("dummy dmabuf file");
+        dummy_fd
+            .set_len(32 * 4 * 24)
+            .expect("size dummy dmabuf file");
+        params.add(dummy_fd.as_fd(), 0, 0, 32 * 4, 0, 0);
+        let dmabuf_wl_buf = params.create_immed(
+            32,
+            24,
+            DRM_FORMAT_ARGB8888,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+            &qh,
+            (),
+        );
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: dmabuf_frame,
+                    opcode: 0,
+                    args: [Argument::Object(dmabuf_wl_buf.id())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send copy with dmabuf");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        state.process_headless_captures();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            dmabuf_log.lock().expect("dmabuf_log").failed,
+            "DMA-BUF screencopy without GPU context must fail cleanly"
+        );
+
+        // 7. Disconnecting/removing HDMI-A-1 causes subsequent capture_output on stale wl_output
+        //    to emit `failed()` immediately!
+        assert!(state.remove_output(hdmi_id).is_some());
+        let dead_log = Arc::new(Mutex::new(FrameLog::default()));
+        let _dead_frame = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id,
+                    opcode: 0,
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0),
+                        Argument::Object(hdmi_out.id()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(FrameObjData(Arc::clone(&dead_log)))),
+                Some((ZwlrScreencopyFrameV1::interface(), sc_ver)),
+            )
+            .expect("capture_output on removed output");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            dead_log.lock().expect("dead_log").failed,
+            "capture_output on removed/inactive wl_output must emit failed() immediately"
+        );
+    }
+
+    #[test]
+    fn screenshot_to_clipboard_publishes_exact_png_over_ext_data_control_and_honest_status() {
+        use std::{
+            io::Read,
+            os::{fd::AsFd, unix::net::UnixStream},
+        };
+
+        use kylver_core::Action;
+        use smithay::reexports::{
+            rustix::pipe::{PipeFlags, pipe_with},
+            wayland_server::Display,
+        };
+        use wayland_client::{
+            Connection, Dispatch as ClientDispatch, QueueHandle,
+            protocol::{wl_registry, wl_seat},
+        };
+        use wayland_protocols::ext::data_control::v1::client::{
+            ext_data_control_device_v1, ext_data_control_manager_v1, ext_data_control_offer_v1,
+        };
+
+        use crate::{data_control::MAX_PERSISTED_MIME_BYTES, state::ClientState};
+
+        #[derive(Default)]
+        struct WatcherState {
+            seat: Option<wl_seat::WlSeat>,
+            manager: Option<ext_data_control_manager_v1::ExtDataControlManagerV1>,
+            device: Option<ext_data_control_device_v1::ExtDataControlDeviceV1>,
+            offer_mimes: HashMap<wayland_client::backend::ObjectId, Vec<String>>,
+            current_offer: Option<ext_data_control_offer_v1::ExtDataControlOfferV1>,
+        }
+        impl ClientDispatch<wl_registry::WlRegistry, ()> for WatcherState {
+            fn event(
+                s: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_seat" => s.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                        "ext_data_control_manager_v1" => {
+                            s.manager = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl ClientDispatch<wl_seat::WlSeat, ()> for WatcherState {
+            fn event(
+                _: &mut Self,
+                _: &wl_seat::WlSeat,
+                _: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<ext_data_control_manager_v1::ExtDataControlManagerV1, ()> for WatcherState {
+            fn event(
+                _: &mut Self,
+                _: &ext_data_control_manager_v1::ExtDataControlManagerV1,
+                _: ext_data_control_manager_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for WatcherState {
+            fn event(
+                s: &mut Self,
+                _: &ext_data_control_device_v1::ExtDataControlDeviceV1,
+                ev: ext_data_control_device_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    ext_data_control_device_v1::Event::DataOffer { id } => {
+                        s.offer_mimes
+                            .insert(wayland_client::Proxy::id(&id), Vec::new());
+                    }
+                    ext_data_control_device_v1::Event::Selection { id } => {
+                        s.current_offer = id;
+                    }
+                    _ => {}
+                }
+            }
+            wayland_client::event_created_child!(WatcherState, ext_data_control_device_v1::ExtDataControlDeviceV1, [
+                ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ext_data_control_offer_v1::ExtDataControlOfferV1, ()),
+            ]);
+        }
+        impl ClientDispatch<ext_data_control_offer_v1::ExtDataControlOfferV1, ()> for WatcherState {
+            fn event(
+                s: &mut Self,
+                proxy: &ext_data_control_offer_v1::ExtDataControlOfferV1,
+                ev: ext_data_control_offer_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_data_control_offer_v1::Event::Offer { mime_type } = ev {
+                    s.offer_mimes
+                        .entry(wayland_client::Proxy::id(proxy))
+                        .or_default()
+                        .push(mime_type);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shot_path = dir.path().join("native-clip.png");
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-clip-shot".to_owned(),
+            CoreSize::new(640, 480),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+
+        let (srv_sock, cli_sock) = UnixStream::pair().expect("watcher pair");
+        let _cli = display
+            .handle()
+            .insert_client(srv_sock, Arc::new(ClientState::default()))
+            .expect("insert watcher");
+        let conn = Connection::from_socket(cli_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<WatcherState>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut watcher = WatcherState::default();
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<WatcherState>,
+                    watcher: &mut WatcherState| {
+            for _ in 0..8 {
+                conn.flush().expect("flush");
+                display.dispatch_clients(state).expect("srv dispatch");
+                display.flush_clients().expect("srv flush");
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                queue.dispatch_pending(watcher).expect("cli dispatch");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut watcher);
+        watcher.device = Some(
+            watcher
+                .manager
+                .as_ref()
+                .expect("ext_data_control_manager_v1")
+                .get_data_device(watcher.seat.as_ref().expect("wl_seat"), &qh, ()),
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut watcher);
+
+        // 1. Capture screenshot with `copy_to_clipboard: true` -> publishes directly without wl-copy!
+        let _ = state
+            .execute_capture_action(CaptureAction::Screenshot {
+                target: CaptureTarget::Region {
+                    x: 8,
+                    y: 12,
+                    width: 48,
+                    height: 32,
+                },
+                include_cursor: false,
+                copy_to_clipboard: true,
+                save_path: Some(shot_path.to_string_lossy().into_owned()),
+            })
+            .expect("queue screenshot");
+        state.process_headless_captures();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saved_event = None;
+        while Instant::now() < deadline {
+            let events = state.drain_capture_completions();
+            if let Some(ev) = events.into_iter().next() {
+                saved_event = Some(ev);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                saved_event,
+                Some(CaptureEventPayload::ScreenshotSaved {
+                    width: 48,
+                    height: 32,
+                    copied_to_clipboard: true,
+                    ..
+                })
+            ),
+            "expected ScreenshotSaved with copied_to_clipboard == true, got {saved_event:?}"
+        );
+
+        // 2. Verify ext-data-control-v1 watcher received exact PNG bytes matching the saved file!
+        pump(&mut display, &mut state, &conn, &mut queue, &mut watcher);
+        let offer = watcher
+            .current_offer
+            .clone()
+            .expect("watcher must receive compositor-published PNG selection offer");
+        let offered_mimes = watcher
+            .offer_mimes
+            .get(&wayland_client::Proxy::id(&offer))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(offered_mimes, vec!["image/png".to_owned()]);
+
+        let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+        offer.receive("image/png".to_owned(), write_fd.as_fd());
+        drop(write_fd);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut watcher);
+
+        let mut pasted_png = Vec::new();
+        std::fs::File::from(read_fd)
+            .read_to_end(&mut pasted_png)
+            .expect("read pasted PNG");
+        let disk_png = fs::read(&shot_path).expect("read saved PNG file");
+        assert_eq!(
+            pasted_png, disk_png,
+            "ext-data-control-v1 clipboard bytes must match saved PNG byte-for-byte"
+        );
+
+        // 3. Honest reporting: locked session MUST report `copied_to_clipboard == false`.
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        let _ = state
+            .capture
+            .async_tx
+            .send(AsyncCaptureCompletion::ScreenshotSaved {
+                path: shot_path.to_string_lossy().into_owned(),
+                width: 48,
+                height: 32,
+                png_bytes: Some(disk_png),
+            });
+        let locked_events = state.drain_capture_completions();
+        assert!(matches!(
+            locked_events.as_slice(),
+            [CaptureEventPayload::ScreenshotSaved {
+                copied_to_clipboard: false,
+                ..
+            }]
+        ));
+
+        // 4. Honest reporting: oversized PNG (> 8 MiB) MUST report `copied_to_clipboard == false`.
+        state.dispatch(Action::SessionUnlocked);
+        assert!(!state.core.is_locked());
+        let _ = state
+            .capture
+            .async_tx
+            .send(AsyncCaptureCompletion::ScreenshotSaved {
+                path: shot_path.to_string_lossy().into_owned(),
+                width: 48,
+                height: 32,
+                png_bytes: Some(vec![0x89; MAX_PERSISTED_MIME_BYTES + 1]),
+            });
+        let oversized_events = state.drain_capture_completions();
+        assert!(matches!(
+            oversized_events.as_slice(),
+            [CaptureEventPayload::ScreenshotSaved {
+                copied_to_clipboard: false,
+                ..
+            }]
+        ));
     }
 }

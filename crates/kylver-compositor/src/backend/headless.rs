@@ -990,7 +990,7 @@ fn run_loop(
             data.state.poll_idle_notifications(Instant::now());
             data.state.ack_headless_shell_frames();
             if !data.state.core.is_locked() {
-                data.state.capture.process_headless_captures();
+                data.state.process_headless_captures();
             }
             let _ = data.state.poll_capture_completions();
             if let Some(ref mut srv) = data.ipc {
