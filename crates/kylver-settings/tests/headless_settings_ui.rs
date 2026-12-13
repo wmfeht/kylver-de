@@ -1903,36 +1903,75 @@ fn audio_page_sinks_sources_overboost_mute_streams_and_live_mic_peak_meter() {
     assert_eq!(host.audio_test_sounds(), 1);
     let _ = step_expect_frame(&mut rt, "audio after per-app streams");
 
-    // 4. Update live MicPeakSnapshot (clipping -> mid-level -> idle) and verify meter redraws.
-    for (label, peak) in [
-        (
-            "audio mic peak clipping",
-            MicPeakSnapshot {
-                active: true,
-                dbfs: -3.0,
-                normalized: 0.95,
-                node_id: Some(71),
-                recorder_app: Some("OBS Studio".to_owned()),
-            },
-        ),
-        (
-            "audio mic peak nominal",
-            MicPeakSnapshot {
-                active: true,
-                dbfs: -30.0,
-                normalized: 0.50,
-                node_id: Some(71),
-                recorder_app: Some("OBS Studio".to_owned()),
-            },
-        ),
-        ("audio mic peak idle", MicPeakSnapshot::default()),
-    ] {
-        let _ = rt.update_state(|state, _| {
-            state.audio.mic_peak = peak;
-            true
-        });
-        let _ = step_expect_frame(&mut rt, label);
-    }
+    // 4. Update live MicPeakSnapshot (clipping -> nominal -> idle) and verify laid-out meter geometry.
+    let find_layout_width = |rt: &CpuPanelRuntime<SettingsState>, key: &str| -> Option<f32> {
+        rt.runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.target[2])
+    };
+
+    let _ = rt.update_state(|state, _| {
+        state.audio.mic_peak = MicPeakSnapshot {
+            active: true,
+            dbfs: -3.0,
+            normalized: 0.95,
+            node_id: Some(71),
+            recorder_app: Some("OBS Studio".to_owned()),
+        };
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "audio mic peak clipping");
+    let clipping_track_w = find_layout_width(&rt, "audio-mic-meter")
+        .expect("clipping audio-mic-meter track must be laid out");
+    assert!(
+        clipping_track_w > 100.0,
+        "expected clipping audio-mic-meter track width > 100.0, got {clipping_track_w}"
+    );
+    let clipping_fill_w = find_layout_width(&rt, "audio-mic-meter-fill")
+        .expect("clipping audio-mic-meter-fill bar must be laid out");
+
+    let _ = rt.update_state(|state, _| {
+        state.audio.mic_peak = MicPeakSnapshot {
+            active: true,
+            dbfs: -30.0,
+            normalized: 0.50,
+            node_id: Some(71),
+            recorder_app: Some("OBS Studio".to_owned()),
+        };
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "audio mic peak nominal");
+    let nominal_track_w = find_layout_width(&rt, "audio-mic-meter")
+        .expect("nominal audio-mic-meter track must be laid out");
+    assert!(
+        nominal_track_w > 100.0,
+        "expected nominal audio-mic-meter track width > 100.0, got {nominal_track_w}"
+    );
+    let nominal_fill_w = find_layout_width(&rt, "audio-mic-meter-fill")
+        .expect("nominal audio-mic-meter-fill bar must be laid out");
+    assert!(
+        clipping_fill_w > nominal_fill_w && nominal_fill_w > 0.0,
+        "expected clipping fill width ({clipping_fill_w}) > nominal fill width ({nominal_fill_w}) > 0.0"
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.audio.mic_peak = MicPeakSnapshot::default();
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "audio mic peak idle");
+    let idle_track_w = find_layout_width(&rt, "audio-mic-meter")
+        .expect("idle audio-mic-meter track must remain laid out");
+    assert!(
+        idle_track_w > 100.0,
+        "expected idle audio-mic-meter track width > 100.0, got {idle_track_w}"
+    );
+    assert!(
+        find_layout_width(&rt, "audio-mic-meter-fill").is_none()
+            && rt.runtime().find("audio-mic-meter-fill").is_none(),
+        "idle MicPeakSnapshot must omit live audio-mic-meter-fill"
+    );
 }
 
 #[test]

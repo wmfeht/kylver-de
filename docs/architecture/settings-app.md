@@ -16,7 +16,7 @@ This document specifies **Kylver Settings** (`kylver-settings`), a standalone, *
 1. **Standalone GPU-Free App via the `memfd` Bridge:** Run `kylver-settings` as a normal compositor-managed `xdg_toplevel` window (`app_id = "org.kylver.Settings"`, `960 × 720` default, `760 × 520` minimum, movable, resizable, tileable, native Kylver Rune SSD, visible in `Mod+O` overview) while rendering 100% GPU-free (`0 MiB` GPU VRAM, `< 20 ms` cold start) through the unprivileged `memfd` Rune surface protocol (**`kylver_rune_surface_v1`**) backed by the compositor's `MemfdPanelHost`.
 2. **Grouped Scrollable Left-Rail Control Center:** Organize all **15 settings pages** into **4 uppercase left-rail sections** (**Personalization**, **Workspace**, **Devices & Connectivity**, **System**) inside a dedicated `bounded_scroll_with_bar` rail viewport (`rail_bar`) with compact `40px` nav rows, global cross-page search with `"Match"` pills, grouped cards with `1px` row dividers, indented sub-rows, override indicators, and Strata-style native Rune controls.
 3. **Exact Live Theme Fidelity:** Derive 100% of colors, surfaces, borders, typography, font scale, parametric corner roundness (`0–200%`), transparency, frosted-glass blur, unfocused window dimming, and motion directly from `kylver-de`'s active `SemanticTokens` (`crates/kylver-tokens/src/tokens.rs`) via `KylverLook` (`crates/kylver-kit/src/look.rs`), updating live without restart whenever the theme changes externally or from within Settings.
-4. **Complete 15-Page Desktop & Hardware Control via Zero-Duplicate-Daemon IPC:** Configure **Appearance**, **Bar**, **Launcher**, **Notifications**, **Keybinds**, **Extensions & Scripts**, **Displays & Color**, **Input**, **Audio**, **Network**, **Bluetooth**, **Power & Lock**, **Startup Apps**, **System & Integrations**, and **About & Diagnostics**. Route all live hardware telemetry and mutations (PipeWire, NetworkManager, BlueZ, UPower, power-profiles-daemon, sysfs backlight/charge-limit, DDC/CI, XDG autostart, idle monitor) through the existing **`"settings"` IPC bridge** on `kylver-shell`'s `ServiceHub` and `kylver`'s compositor control socket — spawning **zero duplicate D-Bus, PipeWire, or `tokio` daemons** inside `kylver-settings`.
+4. **Complete 15-Page Desktop & Hardware Control via Zero-Duplicate-Daemon IPC:** Configure **Appearance**, **Bar**, **Launcher**, **Notifications**, **Keybinds**, **Extensions & Scripts**, **Displays & Color**, **Input**, **Audio**, **Network**, **Bluetooth**, **Power & Lock**, **Startup Apps**, **System & Integrations**, and **About & Diagnostics**. Route live daemon telemetry and mutations (PipeWire, NetworkManager, BlueZ, UPower, power-profiles-daemon, external DDC/CI brightness, notifications, idle monitor) through the **`"settings"` IPC bridge** on `kylver-shell`'s `ServiceHub` and `kylver`'s compositor control socket — while reading/writing local TOML stores, internal sysfs backlight (`kylver_services::monitor`), and `$XDG_CONFIG_HOME/autostart/*.desktop` (`kylver_services::autostart`) directly in `LiveSettingsHost` — spawning **zero duplicate D-Bus, PipeWire, or `tokio` daemons** inside `kylver-settings`.
 5. **Safe Display Configuration & Clean Programmatic `.luau` Editor Handoff:** Protect multi-monitor resolution, refresh rate, scale, rotation, and arrangement edits behind a mandatory **15-second display revert safety banner** (`DisplayRevertPending`). Keep programmatic `.luau` scripting (fancy keybind/workflow logic, tiling layout algorithms, custom decoration code, and extension source) out of scope for GUI forms, offering 1-click **"Open in Editor"** actions with safe copy-on-edit from `/usr/share/kylver/` into `~/.config/kylver/`.
 
 ### Non-Goals
@@ -136,7 +136,7 @@ flowchart LR
     end
 
     subgraph Shell["kylver-shell (GPU-Free Daemon · Single Service Owner)"]
-        SvcHub["ServiceHub ('settings' IPC Bridge)\n(PipeWire, NetworkManager, BlueZ, UPower,\nPowerProfiles, Backlight/DDC, Notif, Idle, Autostart)"]
+        SvcHub["ServiceHub ('settings' IPC Bridge)\n(PipeWire, NetworkManager, BlueZ, UPower,\nPowerProfiles, DDC Brightness, Notif, Idle)"]
         ExtMgr["ExtensionManager\n(Luau Extensions)"]
     end
 
@@ -148,6 +148,7 @@ flowchart LR
     Host -- "Atomic TOML writes" --> KeysToml
     Host -- "Atomic TOML writes" --> PinsToml
     Host -- "Atomic TOML writes" --> HardwareToml
+    Host -- "Atomic .desktop writes\n(kylver_services::autostart)" --> AutostartDir
     Host -- "ControlRequest JSON-line" --> CompIPC
     Host -- "Copy-on-edit + detached spawn" --> Editor
     Editor -- "Save triggers inotify" --> LuauFiles
@@ -162,7 +163,6 @@ flowchart LR
     HardwareToml -- "inotify" --> Watch
     AutostartDir -- "inotify" --> Watch
     CompIPC -- "kylver_shell_v1\n(shell_command target='settings')" --> Shell
-    SvcHub -- "Atomic .desktop writes" --> AutostartDir
     LuauFiles -- "inotify" --> ExtMgr
     LuauFiles -- "inotify" --> CompWF
 ```
@@ -423,33 +423,33 @@ Focused exclusively on **declarative key-chord rebinding** for built-in actions 
 | **15s REVERT SAFETY BANNER** *(conditional)* | Unconfirmed display change guard | Live countdown banner (`"Keep these display settings? Reverting in Ns…"`) + `"Keep Changes"` + `"Revert Now"` buttons | `15 s` automatic revert (`DisplayRevertPending`), ticks at `1 s` even while unfocused | `MonitorCommand::Set` / `monitors.toml` |
 | **ARRANGEMENT** | Monitor layout canvas | Interactive `monitor_arrangement_canvas` with click selection, `24px` magnetic edge snap (`snap_monitor_position`), quick-align buttons, and staged `"Apply"` / `"Reset"` bar | All connected `OutputSummary` displays | `ControlRequest::Monitor` (`MonitorCommand::Set`) & `monitors.toml` |
 | **SELECTED DISPLAY** | Resolution & refresh rate, scale, rotation, mirror, enabled | Mode `choice_menu`, scale segmented/stepper (`scale_120`), rotation (`0° / 90° / 180° / 270°`), mirror selector, output toggle (guards last active output) | Staged in `display_draft_outputs`; applied atomically with 15s revert guard | `kylver` compositor IPC & `monitors.toml` |
-| **BRIGHTNESS** | Internal panel backlight & external monitor DDC/CI | Slider + numeric field (`1–100%` sysfs backlight; `0–100%` per-connector DDC/CI) | Auto-hides unavailable controls gracefully | `kylver-shell` `"settings"` IPC (`backlight-set`, `ddc-set`) |
+| **BRIGHTNESS** | Internal panel backlight & external monitor DDC/CI | Slider + numeric field (`1–100%` sysfs backlight; `0–100%` per-connector DDC/CI) | Auto-hides unavailable controls gracefully | Internal sysfs backlight via `kylver_services::monitor` in `LiveSettingsHost`; external DDC/CI via `kylver-shell` `"settings"` IPC (`monitors-brightness`, `monitor-set-brightness`) |
 | **NIGHT LIGHT & COLOR** | Night Light enable, mode, Kelvin temperature, schedule & transition | Switch, mode (`off / manual / schedule / solar`), Kelvin slider (`1700–6500 K`) with live swatch, schedule start/end & transition minutes | Live hardware CTM status badge | `kylver` compositor IPC & `night_light.toml` |
 
 ### Page 8: Input (`input`)
 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |
 | :--- | :--- | :--- | :--- | :--- |
-| **KEYBOARD** | XKB Layouts (`layout` / `variant`) | Ordered layout slots with `"+ Add Layout"` picker, per-slot variant dropdown, `↑`/`↓` reorder, and remove (guards last layout) | Common XKB layouts + variants | `~/.config/kylver/input.toml` + compositor live reload |
-| | Layout switch shortcut, Caps Lock behavior, Compose, NumLock, Repeat delay/rate | `choice_menu`, switches, steppers (`repeat_delay` ms, `repeat_rate` Hz) | Normalized safe compositor ranges | `input.toml` `[keyboard]` |
-| **MOUSE & POINTER** | Acceleration profile, speed, natural scroll, left-handed, middle-click emulation, scroll factor | Segmented toggles (`Adaptive / Flat`), sliders, switches | `accel_speed` `-1.0..=1.0`, `scroll_factor` `0.1..=10.0` | `input.toml` `[pointer]` |
-| **TOUCHPAD** | Tap-to-click, tap-and-drag, drag lock, click method, scroll method, natural scroll, Disable While Typing (`dwt`) | Switches & segmented toggles (`clickfinger / button-areas`, `two-finger / edge`) | Connected touchpad device badges | `input.toml` `[touchpad]` |
-| **CURSOR & DEVICES** | Cursor theme, cursor size, hide when typing, connected input devices | Discovered XCursor theme `choice_menu`, size stepper (`16–64 px`), read-only device inventory, `"Open input.toml"` & `"Reset Defaults"` | `discover_cursor_themes()` | `input.toml` `[cursor]` |
+| **KEYBOARD LAYOUTS & REPEAT** | XKB Layouts (`layout` / `variant`) | Ordered layout slots with `"+ Add Keyboard Layout"` 24-layout catalog picker, per-slot variant dropdown, `↑`/`↓` reorder, and remove (guards last layout) | 24 common XKB layouts (`COMMON_XKB_LAYOUTS`) + variants | `~/.config/kylver/input.toml` + compositor live reload |
+| | Caps Lock behavior, Layout Switch shortcut, Compose key, Repeat delay & repeat rate | `choice_menu` options + steppers (`repeat_delay` `150–1000 ms`, `repeat_rate` `5–80 Hz`) | Normalized safe compositor ranges | `input.toml` `[keyboard]` |
+| **MOUSE** | Pointer acceleration speed, acceleration profile, natural scrolling, left-handed mode, middle-click emulation | Slider (`-1.00..=+1.00`, snap `0.00`), segmented toggles (`Adaptive / Flat`), switches | `input.toml` `[pointer]` | `input.toml` `[pointer]` |
+| **TOUCHPAD** | Tap-to-click, tap-and-drag, natural scrolling, click method, scroll method, Disable While Typing (`dwt`), touchpad speed | Switches, segmented toggles (`Clickfinger / Button Areas`, `Two-Finger / Edge`), speed slider (`-1.00..=+1.00`) | Connected touchpad device badges | `input.toml` `[touchpad]` |
+| **CURSOR** | Cursor theme, cursor size, connected input devices | Discovered XCursor theme `choice_menu`, segmented cursor size stops (`16, 20, 24, 32, 48 px`), read-only connected device inventory, `"Open input.toml"` & `"Reset Defaults"` | `discover_cursor_themes()` | `input.toml` `[cursor]` |
 
 ### Page 9: Audio (`audio`)
 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |
 | :--- | :--- | :--- | :--- | :--- |
-| **OUTPUT** | Default output sink, volume & mute, test sound | Radio/selectable sink list, slider + field (`0–150%` over-boost), mute toggle, `"Test Sound"` button | Live PipeWire sinks (`PipeWireSnapshot`) | `kylver-shell` `"settings"` IPC (`audio-set-default-sink`, `audio-set-volume`, `audio-set-muted`, `audio-test-sound`) |
-| **INPUT & LIVE MIC METER** | Default input source, gain & mute, live level meter | Selectable source list, gain slider (`0–150%`), mute toggle, `10 Hz` live `level_meter_bar` with dBFS & active recorder badge | Driven by `MicPeakSnapshot` (`100 ms` poll while focused) | `kylver-shell` `"settings"` IPC (`audio-state`, `audio-set-default-source`, `audio-set-volume`, `audio-set-muted`) |
+| **OUTPUT** | Default output sink, volume & mute, test sound | Radio/selectable sink list, slider + field (`0–150%` over-boost), mute toggle, `"Test Sound"` button | Live PipeWire sinks (`PipeWireSnapshot`) | `kylver-shell` `"settings"` IPC (`audio-status`, `audio-set-default-sink`, `audio-set-volume`, `audio-set-muted`, `audio-test-sound`) |
+| **INPUT & LIVE MIC METER** | Default input source, gain & mute, live level meter | Selectable source list, gain slider (`0–150%`), mute toggle, `10 Hz` live `level_meter_bar` with dBFS & active recorder badge | Driven by `MicPeakSnapshot` (`100 ms` poll while focused) | `kylver-shell` `"settings"` IPC (`audio-status`, `audio-set-default-source`, `audio-set-volume`, `audio-set-muted`) |
 | **APPLICATION MIXER** | Per-app playback & recording streams | Per-stream volume slider (`0–150%`) + mute toggle + direction pill | Live `AudioStream` list | `kylver-shell` `"settings"` IPC (`audio-set-stream-volume`, `audio-set-stream-muted`) |
-| **SYSTEM SOUNDS** | System bell mode & notification chime | Segmented toggles (`Audible / Visual / Both / Off`) + chime switch | Persisted shell audio preferences | `shell.toml` `[audio]` / `[notifications]` |
+| **SYSTEM SOUNDS** | System bell mode & notification chime | Segmented toggles (`Sound / Visual / Both / Off`) + chime switch | Persisted shell audio preferences | `shell.toml` `[audio]` / `[notifications]` |
 
 ### Page 10: Network (`network`)
 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |
 | :--- | :--- | :--- | :--- | :--- |
-| **ACTIVE CONNECTIONS** | Ethernet & Wi-Fi telemetry | Connected interface cards with IPv4, gateway, link speed, DNS servers, MAC address, and Disconnect action | Live `NetworkSettingsSnapshot` (`1500 ms` poll while focused) | `kylver-shell` `"settings"` IPC (`network-state`, `network-disconnect`) |
+| **ACTIVE CONNECTIONS** | Ethernet & Wi-Fi telemetry | Connected interface cards with IPv4, gateway, link speed, DNS servers, MAC address, and Disconnect action | Live `NetworkSettingsSnapshot` (`1500 ms` poll while focused) | `kylver-shell` `"settings"` IPC (`network-status`, `network-disconnect`) |
 | **WI-FI & AVAILABLE NETWORKS** | Wi-Fi radio, scan, access points | Master Wi-Fi switch, `"Scan"` button, signal-strength `signal_badge`, lock icon, inline WPA/WPA2/WPA3 passphrase prompt (cleared immediately on connect/cancel) | Secured & open APs | `kylver-shell` `"settings"` IPC (`network-set-wifi`, `network-scan`, `network-connect`) |
 | **SAVED PROFILES** | Persisted NetworkManager connections | Per-profile `Auto-connect` switch & `"Forget"` button | Wi-Fi & wired profiles | `kylver-shell` `"settings"` IPC (`network-set-autoconnect`, `network-forget`) |
 | **VPN** | WireGuard / OpenVPN profiles | Per-VPN active status badge & connect/disconnect switch | Discovered NetworkManager VPN profiles | `kylver-shell` `"settings"` IPC (`network-vpn-toggle`) |
@@ -458,25 +458,25 @@ Focused exclusively on **declarative key-chord rebinding** for built-in actions 
 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |
 | :--- | :--- | :--- | :--- | :--- |
-| **ADAPTER** | Power, discoverable, device scan | Master Bluetooth switch, discoverable switch, `"Scan for Devices"` toggle (`1 s` poll while `discovering == true`) | Default BlueZ adapter (`BluetoothSnapshot`) | `kylver-shell` `"settings"` IPC (`bluetooth-set-powered`, `bluetooth-set-discoverable`, `bluetooth-set-discovery`) |
-| **PAIRED DEVICES** | Known peripherals | Device icon (`Headphones`, `Keyboard`, `Mouse`, `Bluetooth`), live `battery_pill`, Connect/Disconnect button, Trusted switch, and two-step `"Remove"` / `"Confirm"` confirmation | Connected devices sorted first | `kylver-shell` `"settings"` IPC (`bluetooth-connect`, `bluetooth-disconnect`, `bluetooth-set-trusted`, `bluetooth-remove`) |
+| **ADAPTER** | Power, discoverable, device scan | Master Bluetooth switch, discoverable switch, `"Scan for Devices"` toggle (`1 s` poll while `discovering == true`) | Default BlueZ adapter (`BluetoothSnapshot`) | `kylver-shell` `"settings"` IPC (`bluetooth-status`, `bluetooth-set-powered`, `bluetooth-set-discoverable`, `bluetooth-set-discovery`) |
+| **PAIRED DEVICES** | Known peripherals | Device icon (`Headphones`, `Keyboard`, `Mouse`, `Bluetooth`), live `battery_pill`, Connect/Disconnect button, Trusted switch, and two-step `"Remove"` / `"Confirm"` confirmation | Connected devices sorted first | `kylver-shell` `"settings"` IPC (`bluetooth-connect`, `bluetooth-disconnect`, `bluetooth-trust`, `bluetooth-remove`) |
 | **NEARBY DEVICES** | Unpaired discoverable peers | Signal RSSI badge (`signal_badge`) + `"Pair"` button | Sorted by strongest RSSI first | `kylver-shell` `"settings"` IPC (`bluetooth-pair`) |
 
 ### Page 12: Power & Lock (`power-lock`)
 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |
 | :--- | :--- | :--- | :--- | :--- |
-| **POWER PROFILE & BATTERY** | Active profile, battery health & charge limit | Segmented profile picker (`Power Saver / Balanced / Performance`), battery telemetry (`battery_pill`, charge %, rate, health, time remaining), charge-limit switch + percentage stepper (`50–95%`) | Gracefully hides battery/charge-limit cards on desktop hardware | `kylver-shell` `"settings"` IPC (`power-state`, `power-set-profile`, `power-set-charge-limit`) |
-| **HARDWARE ACTIONS** | Lid close & power button behavior | `choice_menu` pickers (`LidCloseAction`, `PowerButtonAction`) | Suspend, lock, ignore, shutdown, etc. | `shell.toml` `[power]` / `[idle]` |
-| **4-STAGE IDLE PIPELINE** | Dim (`screensaver_secs`), Display Off (`dpms_secs`), Lock (`lock_secs`), Suspend (`suspend_secs`), Dim % & Battery-Only Suspend | Steppers + ordering validation warnings + Stay Awake inhibitor switch + active `org.freedesktop.ScreenSaver` app inhibitor list | `0` disables any stage; warns on inverted stage ordering | `shell.toml` `[idle]` & `kylver-shell` `"settings"` IPC (`power-set-stay-awake`) |
-| **LOCK SCREEN** | Appearance & security triggers | Switches for `show_clock`, `show_media_widget`, `blur_wallpaper`, `lock_on_sleep`, `lock_on_vt_return`, and `allow_media_keys_on_lock` | Live-reloaded by `kylver-shell` locker | `shell.toml` `[lock]` & `[idle]` |
+| **POWER PROFILE & BATTERY** | Active profile, battery health & charge limit | Segmented profile picker (`Power Saver / Balanced / Performance`), battery telemetry (`battery_pill`, charge %, rate, health, time remaining), charge-limit switch + percentage stepper (`50–95%`) | Gracefully hides battery/charge-limit cards on desktop hardware | `kylver-shell` `"settings"` IPC (`power-status`, `power-set-profile`, `power-set-charge-limit`) |
+| **HARDWARE ACTIONS** | Lid close on battery, lid close on AC, & power button behavior | `choice_menu` pickers (`PowerTriggerAction`: `Nothing`, `Lock`, `Suspend`, `Hibernate`, `Shutdown`, `Ask`) | Updates `[power]` (`lid_close_battery`, `lid_close_ac`, `power_button`) and syncs `[lock]` (`lid_close_action`, `power_button_action`) | `shell.toml` `[power]` & `[lock]` |
+| **4-STAGE IDLE PIPELINE** | Dim (`screensaver_secs`), Display Off (`dpms_secs`), Lock (`lock_secs`), Suspend (`suspend_secs`), Dim % & Battery-Only Suspend | Steppers + ordering validation warnings + Stay Awake inhibitor switch + active `org.freedesktop.ScreenSaver` app inhibitor list | `0` disables any stage; warns on inverted stage ordering | `shell.toml` `[idle]` & `kylver-shell` `"settings"` IPC (`idle-status`, `power-set-stay-awake`) |
+| **LOCK SCREEN** | Appearance & sleep security | Switches for `show_clock`, `show_media_widget`, `blur_wallpaper`, and `lock_on_sleep` (`"Lock before suspend"`) | Live-reloaded by `kylver-shell` locker | `shell.toml` `[lock]` |
 
 ### Page 13: Startup Apps (`startup`)
 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |
 | :--- | :--- | :--- | :--- | :--- |
-| **TOOLBAR & ADD FORM** | `"+ Add Startup App"` collapsible card | Installed app picker dropdown + Name, Exec, Comment text fields + Terminal switch + `"Add"` / `"Cancel"` | Writes atomic `.desktop` file into `$XDG_CONFIG_HOME/autostart/` | `kylver-shell` `"settings"` IPC (`autostart-create`) |
-| **AUTOSTART APPLICATIONS** | Discovered XDG autostart entries | App icon, name, command, source badge (`System`, `Overridden`, `User`), enable/disable switch, and delete button (user entries only) | Never mutates `/etc/xdg/autostart/`; system disables write sparse user shadows with `Hidden=true` | `kylver-shell` `"settings"` IPC (`autostart-list`, `autostart-set-enabled`, `autostart-remove`) |
+| **TOOLBAR & ADD FORM** | `"+ Add Startup App"` collapsible card | Installed app picker dropdown + Name, Exec, Comment text fields + Terminal switch + `"Add"` / `"Cancel"` | Writes atomic `.desktop` file into `$XDG_CONFIG_HOME/autostart/` | Direct `kylver_services::autostart` atomic helpers in `LiveSettingsHost` |
+| **AUTOSTART APPLICATIONS** | Discovered XDG autostart entries | App icon, name, command, source badge (`System`, `Overridden`, `User`), enable/disable switch, and delete button (user entries only) | Never mutates `/etc/xdg/autostart/`; system disables write sparse user shadows with `Hidden=true` | Direct `kylver_services::autostart` atomic helpers in `LiveSettingsHost` + `ConfigWatcher` live reload |
 
 ### Page 14: System & Integrations (`system`)
 
@@ -554,9 +554,10 @@ Extending `ShellConfig` (`crates/kylver-services/src/config.rs`) with `#[serde(d
 - `[launcher]`: `pinned_layout: PinnedLayout` (`tiles` | `list`), `top_inset_auto: bool`, `top_inset_px: f32`, `backdrop_dim: u8`, `enable_calculator: bool`, `enable_command_runner: bool`, `confirm_power_actions: bool`
 - `[scrollbars]`: `expand_on_hover: bool`, `hover_width: u32` (`6..=24`, default `8`)
 - `[notifications]`: `NotificationsConfig` (reuses `kylver_services::notifications::NotificationsConfig`)
-- `[audio]`: `system_bell_mode: SystemBellMode`
-- `[idle]`: 4-stage `IdleConfig` (`screensaver_secs`, `dim_percent`, `dpms_secs`, `lock_secs`, `suspend_secs`, `suspend_on_battery_only`, `lock_on_sleep`, `lock_on_vt_return`, `allow_media_keys_on_lock`, `lid_close_action`, `power_button_action`)
-- `[lock]`: `show_clock: bool`, `show_media_widget: bool`, `blur_wallpaper: bool`
+- `[audio]` (`AudioPreferencesConfig`): `system_bell_mode: SystemBellMode` (`sound` | `visual` | `both` | `off`)
+- `[idle]` (`IdleConfig`): `screensaver_secs: u64`, `dim_percent: u32`, `dpms_secs: u64`, `lock_secs: u64`, `suspend_secs: u64`, `suspend_on_battery_only: bool`
+- `[power]` (`PowerPolicyConfig`): `lid_close_battery: PowerTriggerAction`, `lid_close_ac: PowerTriggerAction`, `power_button: PowerTriggerAction`, `charge_limit_enabled: bool`, `charge_limit_pct: u8`
+- `[lock]` (`LockConfig`): `pam_service: Option<String>`, `lock_on_sleep: bool`, `lock_on_vt_return: bool`, `allow_media_keys: bool`, `allow_vt_switch_while_locked: bool`, `show_clock: bool`, `show_media_widget: bool`, `blur_wallpaper: bool`, `show_power_pills: bool`, `lid_close_action: LidCloseAction`, `power_button_action: PowerButtonAction`
 - `[extensions]`: `disabled: Vec<String>`, `settings: BTreeMap<String, toml::Table>`
 
 ### 6.3 Keybind Override Store (`~/.config/kylver/keybinds.toml`)
@@ -569,18 +570,21 @@ Pure data module in `kylver-luau`:
 
 ### 6.4 Decoupled Host Trait (`KylverSettingsHost`) & Live `"settings"` IPC Bridge
 
-All 15 UI pages interact exclusively through `Arc<dyn KylverSettingsHost>` (`LiveSettingsHost` in production, `InMemorySettingsHost` in offline headless tests). Rather than initializing duplicate `tokio`, D-Bus, NetworkManager, BlueZ, or PipeWire daemons in `kylver-settings`, `LiveSettingsHost` talks over `kylver.sock` to the compositor and `kylver-shell`'s `ServiceHub`:
+All 15 UI pages interact exclusively through `Arc<dyn KylverSettingsHost>` (`LiveSettingsHost` in production, `InMemorySettingsHost` in offline headless tests). Rather than initializing duplicate `tokio`, D-Bus, NetworkManager, BlueZ, or PipeWire daemons in `kylver-settings`, `LiveSettingsHost` talks over `kylver.sock` to the compositor and `kylver-shell`'s `ServiceHub`, while performing local file/sysfs operations directly:
 
-- **Theme, Config, Pins & Keybinds:** Atomic local TOML stores (`ThemeStore`, `ShellConfig`, `PinStore`, `KeybindOverrides`, `InputConfigStore`) paired with `ConfigWatcher` live reloads (`theme.toml`, `themes/*.toml`, `wallpapers.toml`, `shell.toml`, `keybinds.toml`, `pins.toml`, `input.toml`, `monitors.toml`, `night_light.toml`, and `$XDG_CONFIG_HOME/autostart/*.desktop`).
+- **Local Config, Autostart & Sysfs Backlight:**
+  - Atomic local TOML stores (`ThemeStore`, `ShellConfig`, `PinStore`, `KeybindOverrides`, `InputConfigStore`) paired with `ConfigWatcher` live reloads (`theme.toml`, `themes/*.toml`, `wallpapers.toml`, `shell.toml`, `keybinds.toml`, `pins.toml`, `input.toml`, `monitors.toml`, `night_light.toml`, and `$XDG_CONFIG_HOME/autostart/*.desktop`).
+  - **XDG Autostart (`kylver_services::autostart`):** `LiveSettingsHost` reads `/etc/xdg/autostart/` + `$XDG_CONFIG_HOME/autostart/` and writes atomic user `.desktop` files / sparse system overrides directly (no `autostart-*` IPC verbs on `ServiceHub`).
+  - **Internal Panel Backlight (`kylver_services::monitor`):** `LiveSettingsHost` reads and writes sysfs laptop panel backlight directly via `read_backlight_status` / `set_backlight_percent`.
 - **Compositor IPC (`kylver.sock`):** Status, bar visibility, workspace layout, decoration packs, wallpaper fit/clear/picker, workflow/decoration reload, `MonitorCommand` multi-monitor apply/query, Night Light CTM & schedule apply, and input reload.
 - **Shell `"settings"` IPC Bridge (`ControlRequest::ShellDispatch` → `target = "settings"` on `kylver-shell` `ServiceHub`):**
   - Extensions & Notifications: `list-extensions`, `set-extension-enabled`, `reload-extension`, `update-extension-setting`, `notifications-status`, `set-dnd`, `send-test-notification`, `set-stay-awake`, `bar-state`
-  - Brightness: `backlight-status`, `backlight-set`, `ddc-list`, `ddc-set`
-  - Audio (PipeWire / WirePlumber): `audio-state`, `audio-set-default-sink`, `audio-set-default-source`, `audio-set-volume`, `audio-set-muted`, `audio-set-stream-volume`, `audio-set-stream-muted`, `audio-test-sound`
-  - Network (NetworkManager): `network-state`, `network-set-wifi`, `network-scan`, `network-connect`, `network-disconnect`, `network-forget`, `network-set-autoconnect`, `network-vpn-toggle`
-  - Bluetooth (BlueZ): `bluetooth-state`, `bluetooth-set-powered`, `bluetooth-set-discoverable`, `bluetooth-set-discovery`, `bluetooth-connect`, `bluetooth-disconnect`, `bluetooth-pair`, `bluetooth-set-trusted`, `bluetooth-remove`
-  - Power & Idle (UPower / PPD): `power-state`, `power-set-profile`, `power-set-charge-limit`, `power-set-stay-awake`
-  - Startup Apps & Launcher History: `autostart-list`, `autostart-set-enabled`, `autostart-create`, `autostart-remove`, `clear-command-history`
+  - External Monitor Brightness (DDC/CI): `monitors-brightness`, `monitor-set-brightness`
+  - Audio (PipeWire / WirePlumber): `audio-status`, `audio-set-default-sink`, `audio-set-default-source`, `audio-set-volume`, `audio-set-muted`, `audio-set-stream-volume`, `audio-set-stream-muted`, `audio-test-sound`
+  - Network (NetworkManager): `network-status`, `network-set-wifi`, `network-scan`, `network-connect`, `network-disconnect`, `network-forget`, `network-set-autoconnect`, `network-vpn-toggle`
+  - Bluetooth (BlueZ): `bluetooth-status`, `bluetooth-set-powered`, `bluetooth-set-discoverable`, `bluetooth-set-discovery`, `bluetooth-connect`, `bluetooth-disconnect`, `bluetooth-pair`, `bluetooth-trust`, `bluetooth-remove`
+  - Power & Idle (UPower / PPD / Idle): `power-status`, `idle-status`, `power-set-profile`, `power-set-charge-limit`, `power-set-stay-awake`
+  - Launcher History: `clear-command-history`
 - **Editor Handoff & Maintenance:** Luau config discovery, `open_in_editor(&EditorTarget)`, `open_theme_in_editor`, diagnostics, `reload_all`, `reset_defaults(scope)`, `resolve_font_families`.
 
 ### 6.5 Protocol, Watcher & Polling Architecture
