@@ -1029,4 +1029,304 @@ mod tests {
 
         server.join().expect("server thread finished");
     }
+
+    #[test]
+    fn mock_socket_input_commands_round_trip() {
+        use kylver_protocol::ipc::{
+            CursorSnapshot, InputCommand, InputDeviceSummary, InputSnapshot,
+            KeyboardLayoutSnapshot, XkbLayoutEntry,
+        };
+        use kylver_tokens::{AccelProfile, ClickMethod, ScrollMethod, TapButtonMap};
+
+        let input_snap = InputSnapshot {
+            keyboard: KeyboardLayoutSnapshot {
+                active_index: 0,
+                active_name: "English (US)".to_owned(),
+                active_short_code: "US".to_owned(),
+                layouts: vec![
+                    XkbLayoutEntry {
+                        index: 0,
+                        code: "us".to_owned(),
+                        variant: String::new(),
+                        name: "English (US)".to_owned(),
+                        short_code: "US".to_owned(),
+                    },
+                    XkbLayoutEntry {
+                        index: 1,
+                        code: "de".to_owned(),
+                        variant: String::new(),
+                        name: "German".to_owned(),
+                        short_code: "DE".to_owned(),
+                    },
+                ],
+                model: "pc105".to_owned(),
+                options: "grp:win_space_toggle".to_owned(),
+                repeat_delay: 250,
+                repeat_rate: 35,
+            },
+            cursor: CursorSnapshot {
+                theme: "Adwaita".to_owned(),
+                size: 24,
+            },
+            devices: vec![InputDeviceSummary {
+                sysname: "event4".to_owned(),
+                name: "SynPS/2 Synaptics TouchPad".to_owned(),
+                kind: "touchpad".to_owned(),
+                vendor_id: 0x0002,
+                product_id: 0x0007,
+                tap_supported: true,
+                natural_scroll_supported: true,
+                mapped_output: None,
+            }],
+        };
+
+        let status_reply = ControlResponse::ok_data(
+            "input-status",
+            serde_json::to_value(&input_snap).expect("serialize input snapshot"),
+        );
+        let devices_reply = ControlResponse::ok_data(
+            "input-devices",
+            serde_json::to_value(&input_snap.devices).expect("serialize input devices"),
+        );
+        let layout_reply = ControlResponse::ok_data(
+            "input-layout",
+            serde_json::to_value(&input_snap.keyboard).expect("serialize keyboard snapshot"),
+        );
+
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Input {
+                    command: InputCommand::Status,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::Status,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::Devices,
+                },
+                devices_reply,
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::Reload,
+                },
+                ControlResponse::ok("Input configuration reloaded"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::LayoutGet,
+                },
+                layout_reply,
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::LayoutNext,
+                },
+                ControlResponse::ok("Switched keyboard layout to German [DE]"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::LayoutPrev,
+                },
+                ControlResponse::ok("Switched keyboard layout to English (US) [US]"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::LayoutSet {
+                        target: "de".to_owned(),
+                    },
+                },
+                ControlResponse::ok("Switched keyboard layout to German [DE]"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::KeyboardSet {
+                        layout: Some("us,de".to_owned()),
+                        variant: None,
+                        model: None,
+                        options: Some("grp:win_space_toggle".to_owned()),
+                        repeat_delay: Some(220),
+                        repeat_rate: Some(40),
+                    },
+                },
+                ControlResponse::ok("Keyboard configuration updated"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::TouchpadSet {
+                        tap: Some(true),
+                        tap_button_map: Some(TapButtonMap::Lmr),
+                        natural_scroll: Some(true),
+                        click_method: Some(ClickMethod::Clickfinger),
+                        scroll_method: Some(ScrollMethod::TwoFinger),
+                        dwt: Some(true),
+                        accel_speed: Some(-0.2),
+                        accel_profile: Some(AccelProfile::Adaptive),
+                        middle_emulation: Some(false),
+                        left_handed: Some(false),
+                        scroll_factor: Some(1.25),
+                    },
+                },
+                ControlResponse::ok("Touchpad configuration updated"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::PointerSet {
+                        accel_speed: Some(0.0),
+                        accel_profile: Some(AccelProfile::Flat),
+                        natural_scroll: Some(false),
+                        left_handed: None,
+                        middle_emulation: None,
+                        scroll_factor: Some(1.0),
+                    },
+                },
+                ControlResponse::ok("Pointer configuration updated"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::CursorSet {
+                        theme: Some("breeze".to_owned()),
+                        size: Some(32),
+                    },
+                },
+                ControlResponse::ok("Cursor updated to breeze (32px)"),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "status"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Keyboard:   English (US) [US] (index 0; layouts: US, DE)"));
+        assert!(out.contains("Cursor:     Adwaita (24px)"));
+        assert!(out.contains("event4   touchpad  SynPS/2 Synaptics TouchPad  0002:0007  -"));
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "status", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid input status JSON");
+        assert_eq!(parsed, status_reply);
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "devices"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("SYSNAME  KIND      NAME                        VID:PID    OUTPUT"));
+        assert!(out.contains("event4   touchpad  SynPS/2 Synaptics TouchPad  0002:0007  -"));
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "reload"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Input configuration reloaded");
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "layout", "get"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Active:     English (US) [US] (index 0)"));
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "layout", "next"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Switched keyboard layout to German [DE]");
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "layout", "prev"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Switched keyboard layout to English (US) [US]");
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "layout", "set", "de"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Switched keyboard layout to German [DE]");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "input",
+                "keyboard",
+                "set",
+                "--layout",
+                "us,de",
+                "--options",
+                "grp:win_space_toggle",
+                "--repeat-delay",
+                "220",
+                "--repeat-rate",
+                "40",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Keyboard configuration updated");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "input",
+                "touchpad",
+                "set",
+                "--tap",
+                "true",
+                "--tap-button-map",
+                "lmr",
+                "--natural-scroll",
+                "true",
+                "--click-method",
+                "clickfinger",
+                "--scroll-method",
+                "two-finger",
+                "--dwt",
+                "true",
+                "--accel-speed",
+                "-0.2",
+                "--accel-profile",
+                "adaptive",
+                "--middle-emulation",
+                "false",
+                "--left-handed",
+                "false",
+                "--scroll-factor",
+                "1.25",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Touchpad configuration updated");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "input",
+                "pointer",
+                "set",
+                "--accel-speed",
+                "0.0",
+                "--accel-profile",
+                "flat",
+                "--natural-scroll",
+                "false",
+                "--scroll-factor",
+                "1.0",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Pointer configuration updated");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "input", "cursor", "set", "--theme", "breeze", "--size", "32",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Cursor updated to breeze (32px)");
+
+        server.join().expect("server thread finished");
+    }
 }

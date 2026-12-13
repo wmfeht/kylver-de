@@ -5,9 +5,10 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureStatusSnapshot, CompositorSnapshot, ControlRequest,
-    ControlResponse, DecorationCommand, DpmsAction, InputCommand, IpcError, LauncherAction,
-    LockAction, MonitorCommand, NightLightCommand, NightLightSnapshot, OutputSummary,
-    OverviewAction, PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
+    ControlResponse, DecorationCommand, DpmsAction, InputCommand, InputDeviceSummary,
+    InputSnapshot, IpcError, KeyboardLayoutSnapshot, LauncherAction, LockAction, MonitorCommand,
+    NightLightCommand, NightLightSnapshot, OutputSummary, OverviewAction, PanelSummary,
+    ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
@@ -78,6 +79,19 @@ pub fn format_response(
             action: DpmsAction::Status,
             ..
         } => format_dpms_status(message.as_deref(), data.as_ref()),
+        ControlRequest::Input {
+            command: InputCommand::Status,
+        } => format_input_status(message.as_deref(), data.as_ref()),
+        ControlRequest::Input {
+            command: InputCommand::Devices,
+        } => format_input_devices(message.as_deref(), data.as_ref()),
+        ControlRequest::Input {
+            command: InputCommand::LayoutGet,
+        } => format_input_layout_get(message.as_deref(), data.as_ref()),
+        ControlRequest::Input {
+            command:
+                InputCommand::LayoutNext | InputCommand::LayoutPrev | InputCommand::LayoutSet { .. },
+        } => format_input_layout_change(request, message.as_deref(), data.as_ref()),
         _ => format_action_confirmation(request, message.as_deref(), data.as_ref()),
     };
 
@@ -1042,6 +1056,234 @@ fn format_dpms_status(message: Option<&str>, data: Option<&Value>) -> String {
     }
 }
 
+fn format_input_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(snapshot) = data.and_then(|v| {
+        let obj = v.as_object()?;
+        if !["keyboard", "cursor", "devices"]
+            .iter()
+            .any(|key| obj.contains_key(*key))
+        {
+            return None;
+        }
+        serde_json::from_value::<InputSnapshot>(v.clone()).ok()
+    }) else {
+        return fallback_text(message, data, "Input status ok");
+    };
+
+    let mut out = String::new();
+    let kb = &snapshot.keyboard;
+    let active_label = format_keyboard_active_label(kb);
+    if kb.layouts.is_empty() {
+        let _ = writeln!(out, "Keyboard:   {active_label}");
+    } else {
+        let badges: Vec<&str> = kb
+            .layouts
+            .iter()
+            .map(|entry| {
+                let short = entry.short_code.trim();
+                if !short.is_empty() {
+                    short
+                } else {
+                    non_empty_or(&entry.code, "-")
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "Keyboard:   {active_label} (index {}; layouts: {})",
+            kb.active_index,
+            badges.join(", ")
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "Repeat:     {}",
+        format_repeat_summary(kb.repeat_delay, kb.repeat_rate)
+    );
+    if !kb.model.trim().is_empty() {
+        let _ = writeln!(out, "Model:      {}", kb.model.trim());
+    }
+    if !kb.options.trim().is_empty() {
+        let _ = writeln!(out, "Options:    {}", kb.options.trim());
+    }
+
+    let cursor_theme = non_empty_or(&snapshot.cursor.theme, "default");
+    let _ = writeln!(
+        out,
+        "Cursor:     {cursor_theme} ({}px)",
+        snapshot.cursor.size
+    );
+    let _ = writeln!(out, "Devices:    {}", snapshot.devices.len());
+    if !snapshot.devices.is_empty() {
+        append_indented(&mut out, &render_input_devices_table(&snapshot.devices));
+    }
+
+    out.trim_end().to_owned()
+}
+
+fn format_input_devices(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(devices) = extract_input_devices(data) else {
+        return fallback_text(message, data, "No input devices detected.");
+    };
+    if devices.is_empty() {
+        return "No input devices detected.".to_owned();
+    }
+    render_input_devices_table(&devices)
+}
+
+fn format_input_layout_get(message: Option<&str>, data: Option<&Value>) -> String {
+    if let Some(kb) = extract_keyboard_layout_snapshot(data) {
+        let mut out = String::new();
+        let active_label = format_keyboard_active_label(&kb);
+        let _ = writeln!(
+            out,
+            "Active:     {active_label} (index {})",
+            kb.active_index
+        );
+        let _ = writeln!(
+            out,
+            "Repeat:     {}",
+            format_repeat_summary(kb.repeat_delay, kb.repeat_rate)
+        );
+        if !kb.model.trim().is_empty() {
+            let _ = writeln!(out, "Model:      {}", kb.model.trim());
+        }
+        if !kb.options.trim().is_empty() {
+            let _ = writeln!(out, "Options:    {}", kb.options.trim());
+        }
+        if !kb.layouts.is_empty() {
+            let _ = writeln!(out, "Layouts:    {}", kb.layouts.len());
+            let rows: Vec<Vec<String>> = kb
+                .layouts
+                .iter()
+                .map(|entry| {
+                    let state = if entry.index == kb.active_index {
+                        "active"
+                    } else {
+                        "-"
+                    };
+                    vec![
+                        entry.index.to_string(),
+                        non_empty_or(&entry.code, "-").to_owned(),
+                        non_empty_or(&entry.variant, "-").to_owned(),
+                        non_empty_or(&entry.short_code, "-").to_owned(),
+                        non_empty_or(&entry.name, "-").to_owned(),
+                        state.to_owned(),
+                    ]
+                })
+                .collect();
+            append_indented(
+                &mut out,
+                &format_table(
+                    &["INDEX", "CODE", "VARIANT", "SHORT", "NAME", "STATE"],
+                    &rows,
+                ),
+            );
+        }
+        return out.trim_end().to_owned();
+    }
+
+    if let Some(s) = data
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return s.trim().to_owned();
+    }
+
+    fallback_text(message, data, "unknown")
+}
+
+fn format_input_layout_change(
+    request: &ControlRequest,
+    message: Option<&str>,
+    data: Option<&Value>,
+) -> String {
+    if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+        return msg.trim().to_owned();
+    }
+    if let Some(kb) = extract_keyboard_layout_snapshot(data) {
+        let active_label = format_keyboard_active_label(&kb);
+        return format!("Active layout: {active_label} (index {})", kb.active_index);
+    }
+    format_action_confirmation(request, message, data)
+}
+
+fn format_keyboard_active_label(kb: &KeyboardLayoutSnapshot) -> String {
+    let name = kb.active_name.trim();
+    let short = kb.active_short_code.trim();
+    match (name.is_empty(), short.is_empty()) {
+        (false, false) => format!("{name} [{short}]"),
+        (false, true) => name.to_owned(),
+        (true, false) => short.to_owned(),
+        (true, true) => "unknown".to_owned(),
+    }
+}
+
+fn format_repeat_summary(delay_ms: i32, rate_cps: i32) -> String {
+    if rate_cps <= 0 {
+        format!("{delay_ms}ms delay, repeat disabled")
+    } else {
+        format!("{delay_ms}ms delay, {rate_cps} cps")
+    }
+}
+
+fn render_input_devices_table(devices: &[InputDeviceSummary]) -> String {
+    let rows: Vec<Vec<String>> = devices
+        .iter()
+        .map(|dev| {
+            let vid_pid = if dev.vendor_id == 0 && dev.product_id == 0 {
+                "-".to_owned()
+            } else {
+                format!("{:04x}:{:04x}", dev.vendor_id, dev.product_id)
+            };
+            let output = dev
+                .mapped_output
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            vec![
+                non_empty_or(&dev.sysname, "-").to_owned(),
+                non_empty_or(&dev.kind, "-").to_owned(),
+                non_empty_or(&dev.name, "-").to_owned(),
+                vid_pid,
+                output.to_owned(),
+            ]
+        })
+        .collect();
+    format_table(&["SYSNAME", "KIND", "NAME", "VID:PID", "OUTPUT"], &rows)
+}
+
+fn extract_input_devices(data: Option<&Value>) -> Option<Vec<InputDeviceSummary>> {
+    let value = data?;
+    if let Ok(list) = serde_json::from_value::<Vec<InputDeviceSummary>>(value.clone()) {
+        return Some(list);
+    }
+    let nested = value.get("devices")?;
+    serde_json::from_value::<Vec<InputDeviceSummary>>(nested.clone()).ok()
+}
+
+fn extract_keyboard_layout_snapshot(data: Option<&Value>) -> Option<KeyboardLayoutSnapshot> {
+    let value = data?;
+    let target = value.get("keyboard").unwrap_or(value);
+    let obj = target.as_object()?;
+    let looks_like_keyboard = [
+        "active_index",
+        "active_name",
+        "active_short_code",
+        "layouts",
+        "repeat_delay",
+        "repeat_rate",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key));
+    if !looks_like_keyboard {
+        return None;
+    }
+    serde_json::from_value::<KeyboardLayoutSnapshot>(target.clone()).ok()
+}
+
 fn format_focused_window(focused_id: Option<u64>, windows: &[WindowSummary]) -> String {
     let Some(id) = focused_id else {
         return "none".to_owned();
@@ -1902,5 +2144,179 @@ mod tests {
         )
         .expect("format global dpms status");
         assert_eq!(rendered_global, "DPMS:       on");
+    }
+
+    #[test]
+    fn formats_input_status_devices_and_layout_responses() {
+        use kylver_protocol::ipc::{CursorSnapshot, XkbLayoutEntry};
+
+        let snapshot = InputSnapshot {
+            keyboard: KeyboardLayoutSnapshot {
+                active_index: 1,
+                active_name: "German".to_owned(),
+                active_short_code: "DE".to_owned(),
+                layouts: vec![
+                    XkbLayoutEntry {
+                        index: 0,
+                        code: "us".to_owned(),
+                        variant: String::new(),
+                        name: "English (US)".to_owned(),
+                        short_code: "US".to_owned(),
+                    },
+                    XkbLayoutEntry {
+                        index: 1,
+                        code: "de".to_owned(),
+                        variant: "nodeadkeys".to_owned(),
+                        name: "German".to_owned(),
+                        short_code: "DE".to_owned(),
+                    },
+                ],
+                model: "pc105".to_owned(),
+                options: "grp:win_space_toggle".to_owned(),
+                repeat_delay: 250,
+                repeat_rate: 35,
+            },
+            cursor: CursorSnapshot {
+                theme: "Adwaita".to_owned(),
+                size: 24,
+            },
+            devices: vec![
+                InputDeviceSummary {
+                    sysname: "event3".to_owned(),
+                    name: "AT Translated Set 2".to_owned(),
+                    kind: "keyboard".to_owned(),
+                    vendor_id: 0x0001,
+                    product_id: 0x0001,
+                    tap_supported: false,
+                    natural_scroll_supported: false,
+                    mapped_output: None,
+                },
+                InputDeviceSummary {
+                    sysname: "event7".to_owned(),
+                    name: "ELAN Touchscreen".to_owned(),
+                    kind: "touch".to_owned(),
+                    vendor_id: 0x04f3,
+                    product_id: 0x2a1c,
+                    tap_supported: false,
+                    natural_scroll_supported: false,
+                    mapped_output: Some("eDP-1".to_owned()),
+                },
+                InputDeviceSummary {
+                    sysname: "event9".to_owned(),
+                    name: "Virtual Pointer".to_owned(),
+                    kind: "pointer".to_owned(),
+                    vendor_id: 0,
+                    product_id: 0,
+                    tap_supported: false,
+                    natural_scroll_supported: true,
+                    mapped_output: None,
+                },
+            ],
+        };
+
+        let status_req = ControlRequest::Input {
+            command: InputCommand::Status,
+        };
+        let status_resp = ControlResponse::ok_data(
+            "input-status",
+            serde_json::to_value(&snapshot).expect("serialize input snapshot"),
+        );
+        let status_human =
+            format_response(&status_req, &status_resp, false).expect("human input status");
+        assert!(status_human.contains("Keyboard:   German [DE] (index 1; layouts: US, DE)"));
+        assert!(status_human.contains("Repeat:     250ms delay, 35 cps"));
+        assert!(status_human.contains("Model:      pc105"));
+        assert!(status_human.contains("Options:    grp:win_space_toggle"));
+        assert!(status_human.contains("Cursor:     Adwaita (24px)"));
+        assert!(status_human.contains("Devices:    3"));
+        assert!(status_human.contains("SYSNAME  KIND      NAME                 VID:PID    OUTPUT"));
+        assert!(status_human.contains("event7   touch     ELAN Touchscreen     04f3:2a1c  eDP-1"));
+        assert!(status_human.contains("event9   pointer   Virtual Pointer      -          -"));
+
+        let status_json =
+            format_response(&status_req, &status_resp, true).expect("json input status");
+        let parsed: ControlResponse = serde_json::from_str(&status_json).expect("valid json");
+        assert_eq!(parsed, status_resp);
+
+        // Devices table (both top-level array and wrapped object, plus empty list)
+        let devices_req = ControlRequest::Input {
+            command: InputCommand::Devices,
+        };
+        let devices_resp = ControlResponse::ok_data(
+            "devices",
+            serde_json::to_value(&snapshot.devices).expect("serialize devices"),
+        );
+        let devices_table =
+            format_response(&devices_req, &devices_resp, false).expect("devices table");
+        assert!(
+            devices_table
+                .starts_with("SYSNAME  KIND      NAME                 VID:PID    OUTPUT\n")
+        );
+        assert!(devices_table.contains("event3   keyboard  AT Translated Set 2  0001:0001  -"));
+
+        let wrapped_devices = ControlResponse::ok_data("devices", json!({ "devices": [] }));
+        assert_eq!(
+            format_response(&devices_req, &wrapped_devices, false).expect("empty devices"),
+            "No input devices detected."
+        );
+
+        // Layout get
+        let layout_get_req = ControlRequest::Input {
+            command: InputCommand::LayoutGet,
+        };
+        let layout_get_resp = ControlResponse::ok_data(
+            "layout",
+            serde_json::to_value(&snapshot.keyboard).expect("serialize keyboard snapshot"),
+        );
+        let layout_human =
+            format_response(&layout_get_req, &layout_get_resp, false).expect("layout get");
+        assert!(layout_human.contains("Active:     German [DE] (index 1)"));
+        assert!(layout_human.contains("Layouts:    2"));
+        assert!(layout_human.contains("INDEX  CODE  VARIANT     SHORT  NAME          STATE"));
+        assert!(layout_human.contains("1      de    nodeadkeys  DE     German        active"));
+
+        // Layout next without explicit message uses KeyboardLayoutSnapshot data
+        let layout_next_req = ControlRequest::Input {
+            command: InputCommand::LayoutNext,
+        };
+        let layout_next_resp = ControlResponse::Ok {
+            message: None,
+            data: Some(serde_json::to_value(&snapshot.keyboard).expect("serialize keyboard")),
+        };
+        assert_eq!(
+            format_response(&layout_next_req, &layout_next_resp, false).expect("layout next"),
+            "Active layout: German [DE] (index 1)"
+        );
+
+        // Default confirmations when server omits message and data
+        let empty_ok = ControlResponse::Ok {
+            message: None,
+            data: None,
+        };
+        assert_eq!(
+            format_response(
+                &ControlRequest::Input {
+                    command: InputCommand::Reload,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("input reload"),
+            "Input configuration reloaded"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Input {
+                    command: InputCommand::CursorSet {
+                        theme: Some("breeze".to_owned()),
+                        size: Some(32),
+                    },
+                },
+                &empty_ok,
+                false
+            )
+            .expect("cursor set"),
+            "Cursor settings updated"
+        );
     }
 }
