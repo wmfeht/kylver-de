@@ -844,6 +844,65 @@ fn world_clocks_query_shell_tz_offset_and_skip_invalid_zones() {
             .as_deref(),
         Some("-5h · Yesterday")
     );
+
+    // Non-UTC local timezone case: local date is 2026-06-15 (22:30 PDT, UTC-7) while the
+    // UTC timestamp 1_781_587_800 is already 2026-06-16 05:30:00 UTC. Day-delta badges must
+    // anchor to the local calendar date (`2026-06-15`), so UTC is Tomorrow and PDT is same-day.
+    let bridge_local = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
+        "2026-06-15",
+        "Mon Jun 15",
+        "22:30",
+        "22:30:00",
+        1_781_587_800,
+    )));
+    bridge_local.with_state(|s| {
+        s.tz_offsets.insert("UTC".to_owned(), 0);
+        s.tz_offsets
+            .insert("America/Los_Angeles".to_owned(), -7 * 3600);
+        s.tz_offsets.insert("Asia/Tokyo".to_owned(), 9 * 3600);
+    });
+    let mut mgr_local = load_clock_manager(Arc::clone(&bridge_local));
+    config_changed_ok(
+        &mut mgr_local,
+        json!({ "world_clocks": ["UTC", "America/Los_Angeles", "Asia/Tokyo"] }),
+    );
+    let panel_local = render_panel_ok(&mut mgr_local);
+    assert_eq!(
+        find_node_by_key(&panel_local, "clock-world-time-1")
+            .and_then(first_text)
+            .as_deref(),
+        Some("05:30")
+    );
+    assert_eq!(
+        find_node_by_key(&panel_local, "clock-world-badge-1")
+            .and_then(first_text)
+            .as_deref(),
+        Some("+0h · Tomorrow")
+    );
+    assert_eq!(
+        find_node_by_key(&panel_local, "clock-world-time-2")
+            .and_then(first_text)
+            .as_deref(),
+        Some("22:30")
+    );
+    assert_eq!(
+        find_node_by_key(&panel_local, "clock-world-badge-2")
+            .and_then(first_text)
+            .as_deref(),
+        Some("-7h")
+    );
+    assert_eq!(
+        find_node_by_key(&panel_local, "clock-world-time-3")
+            .and_then(first_text)
+            .as_deref(),
+        Some("14:30")
+    );
+    assert_eq!(
+        find_node_by_key(&panel_local, "clock-world-badge-3")
+            .and_then(first_text)
+            .as_deref(),
+        Some("+9h · Tomorrow")
+    );
 }
 
 #[test]
@@ -984,4 +1043,119 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
     assert_eq!(status["mode"], json!("time_only"));
     assert_eq!(status["show_seconds"], json!(true));
     assert_eq!(status["date_iso"], json!("2025-12-10"));
+}
+
+#[test]
+fn direct_render_panel_reopen_resets_view_to_today() {
+    let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
+        "2025-12-10",
+        "Wed Dec 10",
+        "09:42",
+        "09:42:15",
+        1_765_359_735,
+    )));
+    let mut mgr = load_clock_manager(Arc::clone(&bridge));
+
+    // Initial direct render_panel opens the panel on today's month.
+    let p0 = render_panel_ok(&mut mgr);
+    assert_eq!(
+        find_node_by_key(&p0, "clock-month-title-text")
+            .and_then(first_text)
+            .as_deref(),
+        Some("December 2025")
+    );
+    assert_eq!(
+        ipc_ok(&mut mgr, "status", vec![])["panel_open"],
+        json!(true)
+    );
+
+    // Navigate two months ahead while open; subsequent render_panel must preserve view.
+    dispatch_ok(&mut mgr, "next_month", Value::Null);
+    dispatch_ok(&mut mgr, "next_month", Value::Null);
+    let p_away = render_panel_ok(&mut mgr);
+    assert_eq!(
+        find_node_by_key(&p_away, "clock-month-title-text")
+            .and_then(first_text)
+            .as_deref(),
+        Some("February 2026")
+    );
+
+    // Close panel (e.g. Escape key), then reopen directly via render_panel.
+    dispatch_ok(&mut mgr, "panel_key", json!({ "key": "Escape" }));
+    assert_eq!(
+        ipc_ok(&mut mgr, "status", vec![])["panel_open"],
+        json!(false)
+    );
+
+    // Direct render_panel reopen must reset view_year/view_month back to today.
+    let p_reopened = render_panel_ok(&mut mgr);
+    assert_eq!(
+        find_node_by_key(&p_reopened, "clock-month-title-text")
+            .and_then(first_text)
+            .as_deref(),
+        Some("December 2025")
+    );
+    let status = ipc_ok(&mut mgr, "status", vec![]);
+    assert_eq!(status["panel_open"], json!(true));
+    assert_eq!(status["view_year"], json!(2025));
+    assert_eq!(status["view_month"], json!(12));
+}
+
+#[test]
+fn monitorless_ipc_open_and_escape_dismiss_resets_view_on_reopen() {
+    let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
+        "2025-12-10",
+        "Wed Dec 10",
+        "09:42",
+        "09:42:15",
+        1_765_359_735,
+    )));
+    let mut mgr = load_clock_manager(Arc::clone(&bridge));
+
+    // 1. Monitor-less IPC `open` (must not synthesize a stale `"primary"` monitor key).
+    let res_open = ipc_ok(&mut mgr, "open", vec![]);
+    assert_eq!(res_open["visible"], json!(true));
+    assert_eq!(
+        ipc_ok(&mut mgr, "status", vec![])["panel_open"],
+        json!(true)
+    );
+
+    // 2. Navigate month forward while open.
+    dispatch_ok(&mut mgr, "next_month", Value::Null);
+    let status_nav = ipc_ok(&mut mgr, "status", vec![]);
+    assert_eq!(status_nav["view_year"], json!(2026));
+    assert_eq!(status_nav["view_month"], json!(1));
+
+    // 3. Render panel on "DP-1": records "DP-1" in panel_open_by_monitor and keeps January 2026.
+    let panel_jan = render_panel_ok(&mut mgr);
+    assert_eq!(
+        find_node_by_key(&panel_jan, "clock-month-title-text")
+            .and_then(first_text)
+            .as_deref(),
+        Some("January 2026")
+    );
+
+    // 4. External Escape/backdrop dismiss observed via render_bar("DP-1", panel_open = false).
+    //    Because no synthetic "primary" key leaked, panel_open transitions cleanly to false!
+    let mut mon_closed = default_monitor_ctx();
+    mon_closed.monitor_name = "DP-1".to_owned();
+    mon_closed.panel_open = false;
+    let _ = render_bar_ok(&mut mgr, &mon_closed);
+    assert_eq!(
+        ipc_ok(&mut mgr, "status", vec![])["panel_open"],
+        json!(false)
+    );
+
+    // 5. Reopen on "DP-1" -> view_year/view_month must reset back to today (December 2025).
+    let panel_reopened = render_panel_ok(&mut mgr);
+    assert_eq!(
+        find_node_by_key(&panel_reopened, "clock-month-title-text")
+            .and_then(first_text)
+            .as_deref(),
+        Some("December 2025")
+    );
+    let status_after = ipc_ok(&mut mgr, "status", vec![]);
+    assert_eq!(status_after["panel_open"], json!(true));
+    assert_eq!(status_after["view_year"], json!(2025));
+    assert_eq!(status_after["view_month"], json!(12));
 }

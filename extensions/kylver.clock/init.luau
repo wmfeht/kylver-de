@@ -226,7 +226,10 @@ end
 local function open_panel(state: ClockState, monitor: string?)
 	pcall(shell.ui.open_panel, EXT_ID, monitor)
 	state.panel_open = true
-	state.panel_open_by_monitor[monitor or "primary"] = true
+	state.panel_open_by_monitor = {}
+	if type(monitor) == "string" and monitor ~= "" then
+		state.panel_open_by_monitor[monitor] = true
+	end
 	refresh_clock(state)
 	jump_today(state)
 end
@@ -248,7 +251,10 @@ local function sync_toggle_panel(state: ClockState, monitor: string?)
 	end
 	if next_open then
 		state.panel_open = true
-		state.panel_open_by_monitor[monitor or "primary"] = true
+		state.panel_open_by_monitor = {}
+		if type(monitor) == "string" and monitor ~= "" then
+			state.panel_open_by_monitor[monitor] = true
+		end
 		refresh_clock(state)
 		jump_today(state)
 	else
@@ -365,13 +371,23 @@ end
 
 function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 	local vertical = monitor_ctx.vertical == true
-	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+	local mon: string? = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
 		then monitor_ctx.monitor_name
-		else "primary"
+		else nil
 
-	local was_open = state.panel_open
+	local was_any_open = false
+	for _, is_open in pairs(state.panel_open_by_monitor) do
+		if is_open then
+			was_any_open = true
+			break
+		end
+	end
+
 	local mon_open = monitor_ctx.panel_open == true
-	state.panel_open_by_monitor[mon] = mon_open
+	if mon ~= nil then
+		state.panel_open_by_monitor[mon] = mon_open
+	end
+
 	local any_open = false
 	for _, is_open in pairs(state.panel_open_by_monitor) do
 		if is_open then
@@ -379,9 +395,13 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 			break
 		end
 	end
-	state.panel_open = any_open
-	if any_open and not was_open then
+
+	if any_open and not state.panel_open then
+		state.panel_open = true
+		refresh_clock(state)
 		jump_today(state)
+	elseif was_any_open and not any_open then
+		state.panel_open = false
 	end
 
 	local label = format_display(state, vertical)
@@ -390,7 +410,7 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 		state.snapshot.date_iso,
 		state.snapshot.time_seconds
 	)
-	local toggle_payload: JsonObject = { monitor = mon }
+	local toggle_payload: JsonObject = if mon ~= nil then { monitor = mon } else {}
 
 	return ui.box({
 		key = EXT_ID .. ".bar",
@@ -413,6 +433,15 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 end
 
 function M.render_panel(state: ClockState, panel_ctx: PanelCtx): ViewNode
+	if not state.panel_open then
+		state.panel_open = true
+		state.panel_open_by_monitor = {}
+		refresh_clock(state)
+		jump_today(state)
+	end
+	if type(panel_ctx.monitor_name) == "string" and panel_ctx.monitor_name ~= "" then
+		state.panel_open_by_monitor[panel_ctx.monitor_name] = true
+	end
 	return Panel.render(state, panel_ctx)
 end
 
