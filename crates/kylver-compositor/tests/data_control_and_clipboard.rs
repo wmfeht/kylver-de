@@ -72,7 +72,6 @@ struct AppClient {
     pending_configure: Option<u32>,
     last_button_serial: Option<u32>,
     payloads: HashMap<String, Vec<u8>>,
-    streamed_payloads: HashMap<String, usize>,
     send_requests: Vec<String>,
     cancelled_count: usize,
     offer_mimes: HashMap<ClientObjectId, Vec<String>>,
@@ -319,26 +318,9 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for AppClient {
         match ev {
             wl_data_source::Event::Send { mime_type, fd } => {
                 state.send_requests.push(mime_type.clone());
-                if let Some(&byte_count) = state.streamed_payloads.get(&mime_type) {
-                    // Stream large payloads on a detached writer thread so the Wayland client
-                    // never blocks waiting for pipe capacity.
-                    thread::spawn(move || {
-                        let mut file = File::from(fd);
-                        let chunk = vec![b'X'; 64 * 1024];
-                        let mut remaining = byte_count;
-                        while remaining > 0 {
-                            let n = remaining.min(chunk.len());
-                            if file.write_all(&chunk[..n]).is_err() {
-                                break;
-                            }
-                            remaining -= n;
-                        }
-                    });
-                } else {
-                    let mut file = File::from(fd);
-                    if let Some(bytes) = state.payloads.get(&mime_type) {
-                        let _ = file.write_all(bytes);
-                    }
+                let mut file = File::from(fd);
+                if let Some(bytes) = state.payloads.get(&mime_type) {
+                    let _ = file.write_all(bytes);
                 }
             }
             wl_data_source::Event::Cancelled => {
@@ -1257,6 +1239,10 @@ fn clipboard_persists_across_owner_disconnect_and_respects_explicit_clear() {
         watch_q.roundtrip(&mut watcher).expect("wait promotion");
     }
     assert!(
+        watcher.selection_events > prev_events,
+        "watcher must receive a fresh promoted selection event after Client A disconnects"
+    );
+    assert!(
         watcher.current_offer.is_some(),
         "clipboard must remain populated after Client A disconnects"
     );
@@ -1331,6 +1317,10 @@ fn clipboard_persists_across_owner_disconnect_and_respects_explicit_clear() {
         while client_c.send_requests.is_empty() && Instant::now() < snap_dl {
             c_q.roundtrip(&mut client_c).expect("C snap");
         }
+        assert!(
+            client_c.send_requests.iter().any(|m| m == "text/plain"),
+            "compositor must eagerly snapshot Client C before explicit clear"
+        );
 
         // Now explicitly clear while still live.
         client_c
@@ -1604,7 +1594,10 @@ fn secret_password_manager_hint_is_never_persisted_and_watchers_receive_hint() {
     );
     assert!(
         ext_watcher.current_offer.is_none(),
-        "clipboard must be cleared (empty) after password manager disconnects"
+        "clipboard must be cleared (empty) after password manager disconnects (persistence={:?}, ext_events={}, ext_offer={:?})",
+        state.clipboard_persistence,
+        ext_watcher.selection_events,
+        ext_watcher.current_offer
     );
     assert!(
         wlr_log
@@ -1686,6 +1679,21 @@ fn bounded_memory_cap_rejects_oversized_mime_and_caps_total_bytes_without_stall(
             pump_inproc_ext(&mut display, &mut state, &a_conn, &mut a_q, &mut client_a);
         }
         assert_eq!(client_a.send_requests, vec!["application/octet-stream"]);
+
+        // Ensure `watcher` observes Client A's live selection BEFORE Client A disconnects so the
+        // post-disconnect `Some -> None` clear transition is genuinely exercised.
+        pump_inproc_ext(&mut display, &mut state, &w_conn, &mut w_q, &mut watcher);
+        assert!(
+            watcher.current_offer.is_some(),
+            "watcher must observe Client A's live oversized selection before disconnect"
+        );
+        assert!(
+            watcher
+                .current_offer_mimes()
+                .contains(&"application/octet-stream".to_owned()),
+            "watcher must observe application/octet-stream MIME, got {:?}",
+            watcher.current_offer_mimes()
+        );
 
         // Wait deterministically for the writer thread to finish (the snapshot worker closes the
         // pipe immediately upon exceeding `MAX_PERSISTED_MIME_BYTES`).
