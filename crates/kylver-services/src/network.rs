@@ -507,7 +507,10 @@ pub fn reconcile_vpn_connections(
         if let Some(existing) = by_uuid.get_mut(uuid) {
             let incoming_rank = vpn_state_sort_rank(act.state);
             let current_rank = vpn_state_sort_rank(existing.state);
-            let should_replace = existing.active_path.is_none() || incoming_rank < current_rank;
+            let should_replace = incoming_rank < current_rank
+                || (incoming_rank == current_rank
+                    && existing.active_path.is_none()
+                    && active_path.is_some());
             if should_replace {
                 existing.state = act.state;
                 existing.active = is_activated;
@@ -594,12 +597,26 @@ fn validate_nmcli_uuid(uuid: &str) -> Result<&str, ServiceError> {
     Ok(trimmed)
 }
 
-fn build_nmcli_vpn_args(action: &str, uuid: &str) -> Result<Vec<String>, ServiceError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NmcliVpnAction {
+    Up,
+    Down,
+}
+
+impl NmcliVpnAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+fn build_nmcli_vpn_args(action: NmcliVpnAction, uuid: &str) -> Result<Vec<String>, ServiceError> {
     let safe_uuid = validate_nmcli_uuid(uuid)?;
     Ok(vec![
-        "--".to_owned(),
         "connection".to_owned(),
-        action.to_owned(),
+        action.as_str().to_owned(),
         "uuid".to_owned(),
         safe_uuid.to_owned(),
     ])
@@ -831,8 +848,10 @@ impl NetworkService {
 
             let mut active_state_stream = match MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
-                .interface(NM_ACTIVE_CONNECTION_INTERFACE)
+                .sender(NM_BUS_NAME)
+                .and_then(|b| b.interface(NM_ACTIVE_CONNECTION_INTERFACE))
                 .and_then(|b| b.member("StateChanged"))
+                .and_then(|b| b.path_namespace("/org/freedesktop/NetworkManager/ActiveConnection"))
             {
                 Ok(builder) => MessageStream::for_match_rule(builder.build(), &conn, Some(64))
                     .await
@@ -925,8 +944,14 @@ impl NetworkService {
                         }
                     } => {
                         match sig_opt {
-                            Some(_) => {
+                            Some(Ok(_)) => {
                                 service.refresh_from_dbus(&conn).await;
+                            }
+                            Some(Err(err)) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "NetworkManager active connection signal stream error"
+                                );
                             }
                             None => {
                                 active_state_stream = None;
@@ -1347,8 +1372,9 @@ impl NetworkService {
     /// case-insensitive name.
     ///
     /// Calls `org.freedesktop.NetworkManager.ActivateConnection(settings_path, "/", "/")` via
-    /// D-Bus and falls back to `nmcli -- connection up uuid <uuid>` only when D-Bus returns an
-    /// authorization error or `settings_path` is unavailable. Refreshes the snapshot after success.
+    /// D-Bus and falls back to `nmcli connection up uuid <uuid>` only when D-Bus returns an
+    /// authorization error or `settings_path` is unavailable (with strict UUID validation before
+    /// spawning `nmcli`). Refreshes the snapshot after success.
     ///
     /// # Errors
     /// Returns [`ServiceError::InvalidArgs`] if `uuid_or_name` is empty, unsafe, ambiguous, or
@@ -1400,7 +1426,7 @@ impl NetworkService {
         }
 
         if use_nmcli_fallback {
-            let args = build_nmcli_vpn_args("up", &target.uuid)?;
+            let args = build_nmcli_vpn_args(NmcliVpnAction::Up, &target.uuid)?;
             run_command_with_stdin("nmcli", &args, None).await?;
         }
 
@@ -1412,8 +1438,9 @@ impl NetworkService {
     /// name, or unique case-insensitive name.
     ///
     /// Calls `org.freedesktop.NetworkManager.DeactivateConnection(active_path)` via D-Bus and
-    /// falls back to `nmcli -- connection down uuid <uuid>` only when D-Bus returns an
-    /// authorization error or `active_path` is unavailable. Refreshes the snapshot after success.
+    /// falls back to `nmcli connection down uuid <uuid>` only when D-Bus returns an
+    /// authorization error or `active_path` is unavailable (with strict UUID validation before
+    /// spawning `nmcli`). Refreshes the snapshot after success.
     ///
     /// # Errors
     /// Returns [`ServiceError::InvalidArgs`] if `uuid_or_name` is empty, unsafe, ambiguous,
@@ -1464,7 +1491,7 @@ impl NetworkService {
         }
 
         if use_nmcli_fallback {
-            let args = build_nmcli_vpn_args("down", &target.uuid)?;
+            let args = build_nmcli_vpn_args(NmcliVpnAction::Down, &target.uuid)?;
             run_command_with_stdin("nmcli", &args, None).await?;
         }
 
@@ -2130,23 +2157,144 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_duplicate_uuid_active_connections_never_downgrade_priority() {
+        let saved = vec![saved_conn("/s/1", "uuid-dup", "Corp VPN", "vpn")];
+
+        // Case 1: deactivating followed by activated -> activated wins.
+        let active_upgrade = vec![
+            active_conn(
+                "/a/1",
+                Some("/s/1"),
+                "uuid-dup",
+                "Corp VPN",
+                "vpn",
+                true,
+                NM_ACTIVE_CONNECTION_STATE_DEACTIVATING,
+            ),
+            active_conn(
+                "/a/2",
+                Some("/s/1"),
+                "uuid-dup",
+                "Corp VPN",
+                "vpn",
+                true,
+                NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+            ),
+        ];
+        let (vpns, active_vpn) = reconcile_vpn_connections(&saved, &active_upgrade);
+        assert_eq!(active_vpn.as_deref(), Some("Corp VPN"));
+        assert_eq!(vpns.len(), 1);
+        assert!(vpns[0].active);
+        assert_eq!(vpns[0].state, NM_ACTIVE_CONNECTION_STATE_ACTIVATED);
+        assert_eq!(vpns[0].active_path.as_deref(), Some("/a/2"));
+
+        // Case 2: activated followed by deactivating -> activated is preserved.
+        let active_no_downgrade = vec![active_upgrade[1].clone(), active_upgrade[0].clone()];
+        let (vpns, active_vpn) = reconcile_vpn_connections(&saved, &active_no_downgrade);
+        assert_eq!(active_vpn.as_deref(), Some("Corp VPN"));
+        assert_eq!(vpns.len(), 1);
+        assert!(vpns[0].active);
+        assert_eq!(vpns[0].state, NM_ACTIVE_CONNECTION_STATE_ACTIVATED);
+        assert_eq!(vpns[0].active_path.as_deref(), Some("/a/2"));
+
+        // Case 3: deactivating + activating in both orders -> activating wins.
+        let deact = active_conn(
+            "/a/3",
+            Some("/s/1"),
+            "uuid-dup",
+            "Corp VPN",
+            "vpn",
+            true,
+            NM_ACTIVE_CONNECTION_STATE_DEACTIVATING,
+        );
+        let acting = active_conn(
+            "/a/4",
+            Some("/s/1"),
+            "uuid-dup",
+            "Corp VPN",
+            "vpn",
+            true,
+            NM_ACTIVE_CONNECTION_STATE_ACTIVATING,
+        );
+        for pair in [
+            vec![deact.clone(), acting.clone()],
+            vec![acting.clone(), deact.clone()],
+        ] {
+            let (vpns, active_vpn) = reconcile_vpn_connections(&saved, &pair);
+            assert_eq!(active_vpn, None);
+            assert_eq!(vpns.len(), 1);
+            assert!(!vpns[0].active);
+            assert_eq!(vpns[0].state, NM_ACTIVE_CONNECTION_STATE_ACTIVATING);
+            assert_eq!(vpns[0].active_path.as_deref(), Some("/a/4"));
+        }
+
+        // Case 4: higher-priority activated with active_path="/" must NOT be downgraded by
+        // a lower-priority deactivating entry with a real active_path.
+        let activated_root_path = active_conn(
+            "/",
+            Some("/s/1"),
+            "uuid-dup",
+            "Corp VPN",
+            "vpn",
+            true,
+            NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+        );
+        let (vpns, active_vpn) =
+            reconcile_vpn_connections(&saved, &[activated_root_path.clone(), deact]);
+        assert_eq!(active_vpn.as_deref(), Some("Corp VPN"));
+        assert_eq!(vpns.len(), 1);
+        assert!(vpns[0].active);
+        assert_eq!(vpns[0].state, NM_ACTIVE_CONNECTION_STATE_ACTIVATED);
+        assert_eq!(vpns[0].active_path, None);
+
+        // Case 5: equal-priority activated entry with a real active_path fills missing path.
+        let activated_real_path = active_conn(
+            "/a/5",
+            Some("/s/1"),
+            "uuid-dup",
+            "Corp VPN",
+            "vpn",
+            true,
+            NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+        );
+        let (vpns, active_vpn) =
+            reconcile_vpn_connections(&saved, &[activated_root_path, activated_real_path]);
+        assert_eq!(active_vpn.as_deref(), Some("Corp VPN"));
+        assert_eq!(vpns.len(), 1);
+        assert!(vpns[0].active);
+        assert_eq!(vpns[0].state, NM_ACTIVE_CONNECTION_STATE_ACTIVATED);
+        assert_eq!(vpns[0].active_path.as_deref(), Some("/a/5"));
+    }
+
+    #[test]
     fn nmcli_args_and_auth_error_helpers_guard_option_injection() {
-        let up =
-            build_nmcli_vpn_args("up", "550e8400-e29b-41d4-a716-446655440000").expect("valid uuid");
+        let up = build_nmcli_vpn_args(NmcliVpnAction::Up, "550e8400-e29b-41d4-a716-446655440000")
+            .expect("valid up uuid");
         assert_eq!(
             up,
             vec![
-                "--",
                 "connection",
                 "up",
                 "uuid",
                 "550e8400-e29b-41d4-a716-446655440000"
             ]
         );
-        assert!(build_nmcli_vpn_args("up", "--ask").is_err());
-        assert!(build_nmcli_vpn_args("down", "-evil").is_err());
-        assert!(build_nmcli_vpn_args("up", "bad uuid").is_err());
-        assert!(build_nmcli_vpn_args("up", "").is_err());
+        let down =
+            build_nmcli_vpn_args(NmcliVpnAction::Down, "550e8400-e29b-41d4-a716-446655440000")
+                .expect("valid down uuid");
+        assert_eq!(
+            down,
+            vec![
+                "connection",
+                "down",
+                "uuid",
+                "550e8400-e29b-41d4-a716-446655440000"
+            ]
+        );
+        assert!(build_nmcli_vpn_args(NmcliVpnAction::Up, "--ask").is_err());
+        assert!(build_nmcli_vpn_args(NmcliVpnAction::Down, "-evil").is_err());
+        assert!(build_nmcli_vpn_args(NmcliVpnAction::Up, "bad uuid").is_err());
+        assert!(build_nmcli_vpn_args(NmcliVpnAction::Up, "").is_err());
 
         assert!(is_dbus_auth_error(
             "org.freedesktop.NetworkManager.PermissionDenied: Not authorized"
@@ -2187,6 +2335,17 @@ mod tests {
                     state: NM_ACTIVE_CONNECTION_STATE_UNKNOWN,
                     settings_path: None,
                     active_path: None,
+                },
+                VpnConnection {
+                    uuid: "550e8400-e29b-41d4-a716-446655440003".to_owned(),
+                    name: "Connecting VPN".to_owned(),
+                    vpn_type: "vpn".to_owned(),
+                    active: false,
+                    state: NM_ACTIVE_CONNECTION_STATE_ACTIVATING,
+                    settings_path: Some("/org/freedesktop/NetworkManager/Settings/3".to_owned()),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/3".to_owned(),
+                    ),
                 },
             ],
             active_vpn: Some("Work VPN".to_owned()),
@@ -2254,6 +2413,11 @@ mod tests {
         assert!(matches!(
             svc.vpn_disconnect("550e8400-e29b-41d4-a716-446655440001")
                 .await,
+            Err(ServiceError::Dbus(_))
+        ));
+        // An activating VPN is disconnectable (passes validation and reaches offline D-Bus error).
+        assert!(matches!(
+            svc.vpn_disconnect("Connecting VPN").await,
             Err(ServiceError::Dbus(_))
         ));
         assert!(matches!(svc.refresh().await, Err(ServiceError::Dbus(_))));
